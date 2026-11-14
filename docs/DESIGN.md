@@ -1,6 +1,6 @@
 # [DESIGN]
 
-Model of the product `BRIEF.md` defines: its kinds and levels, how a form is chosen for each part, its catalog, scheduling, lifetimes, daemons, workers, and reconciliation. `SHAPE.md` states what a consumer writes, and `ARCHITECTURE.md` states how this repository builds it. Scope is macOS and Linux. Systems that no decision of `BRIEF.md` names appear here as evidence alone. Bracketed numbers cite rows of section 17. `<name>` stands for a value a writer chooses.
+Model of the product `BRIEF.md` defines: its kinds and levels, how a form is chosen for each part, its catalog, scheduling, daemons, how an app becomes an image, workers, lifetimes, and reconciliation. `SHAPE.md` states what a consumer writes, and `ARCHITECTURE.md` states how this repository builds it. Scope is macOS and Linux. Systems that no decision of `BRIEF.md` names appear here as evidence alone. Bracketed numbers cite rows of section 17. `<name>` stands for a value a writer chooses.
 
 ## [01]-[VERDICT]
 
@@ -8,48 +8,52 @@ Every part of the described product runs in production somewhere, and no system 
 - Requests separated from forms chosen per environment exist in Radius, Score, Crossplane, and Humanitec [01] [02] [03] [04]
 - App models written in a general-purpose language exist in Aspire, Encore, and SST [05] [06] [07]
 - Machines declared whole in code exist in NixOS, with unattended install and deployment by Git push [08] [09] [10]
+- Machines, containers, secrets, and a code host declared in one language with plan and drift exist in Alchemy [60]
 - PostgreSQL with extensions, pooling, and backup preset exists in Pigsty and CloudNativePG [11] [12]
 - One definition feeding development, test, and deployment exists in Aspire and Encore [05] [06]
 - Reconciliation without typed commands exists in comin, Crossplane, and Pulumi Deployments [03] [09] [20]
 - Values of one module accepted by a field of another, with no glue module, exist in Dagger [13]
+- One app model on plain machines and on K3s exists in Dokku [61]
 
 Limits of each system decide what remains to build:
 - Radius, Crossplane, and CloudNativePG run on Kubernetes and declare in YAML, and Score declares in YAML and applies nothing [01] [02] [03] [11]
-- Aspire and Encore model app and resources, and no page read of either declares a rented machine or repository settings [05] [06]
+- Aspire and Encore model app and resources, and neither declares a rented machine or repository settings [05] [06]
 - NixOS covers machine and services in Nix, hosted vendors and repository settings sit outside it [08]
 - Pigsty covers PostgreSQL on Linux through Ansible inventory files [12]
+- Alchemy serves TypeScript alone and drives each vendor API through its own generated client [60]
 
-Unbuilt part: one product that holds account resources, machines, a catalog with a self-hosted and a hosted form per member, apps, sandboxes, and fixtures, on rented or owned Linux machines, with a cluster or without one. Section 14 states its cost.
+Unbuilt part: one product that holds account resources, machines, a catalog with a self-hosted and a hosted form per member, apps built into images, sandboxes, and fixtures, on rented or owned Linux machines, with a cluster or without one, in every language a consumer writes. Section 15 states its cost.
 
 ## [02]-[TERMS]
 
 Words for each part, each with its field term and source:
 
-| [INDEX] | [PLAIN_WORD]                | [FIELD_TERM]          | [MEANING]                                                        | [SOURCE]   |
-| :-----: | :-------------------------- | :-------------------- | :--------------------------------------------------------------- | :--------- |
-|  [01]   | Host, VPS                   | Machine               | Linux system with an address, rented or owned                    | [17]       |
-|  [02]   | Container for a tool        | Application container | One prebuilt program per container                               | [15]       |
-|  [03]   | Container as a sandbox      | System container      | Full Linux distribution sharing a kernel with its machine        | [15]       |
-|  [04]   | Database and its kind       | Backing service       | Service an app consumes over a network                           | [21]       |
-|  [05]   | Kind of thing               | Resource type         | Interface a request names, with inputs and connection outputs    | [01]       |
-|  [06]   | Self-hosted or hosted       | Implementation        | How one resource type is made in one place                       | [01] [22]  |
-|  [07]   | Who supplies it             | Capability provider   | Vendor or own machine behind an implementation                   | [22]       |
-|  [08]   | Whole set of ready things   | Catalog               | Resource types with their implementations                        | [11]       |
-|  [09]   | App                         | Workload              | Built program with its resource requests                         | [02]       |
-|  [10]   | Where it runs               | Compute environment   | Target that takes workloads (machine group, vendor functions)    | [05]       |
-|  [11]   | Setup for a purpose         | Environment           | Named place with its choices of form                             | [01]       |
-|  [12]   | How long a thing stays      | Lifetime              | When a thing stops existing: ephemeral, expiring, or stable      | [05]       |
-|  [13]   | Making reality match        | Reconciliation        | Agent observes actual state and applies desired state            | [23]       |
-|  [14]   | Reality moved               | Drift                 | Gap between actual resources and recorded state                  | [20]       |
-|  [15]   | Nginx and its kind          | Reverse proxy         | Server that takes public requests and forwards each to an app    | [31]       |
-|  [16]   | Site                        | Route                 | Host name and path sent to one app port, with its certificate    | [02]       |
-|  [17]   | Background process          | Daemon                | Program a host's own supervisor starts, keeps running, and stops | [42] [43]  |
-|  [18]   | Background work of an app   | Worker process        | Process type that handles tasks apart from HTTP requests         | [39]       |
-|  [19]   | How a thing is kept running | Keep                  | Value that states start, restart, attempts, readiness, and stop  | Section 08 |
+| [INDEX] | [PLAIN_WORD]                | [FIELD_TERM]          | [MEANING]                                                                | [SOURCE]   |
+| :-----: | :-------------------------- | :-------------------- | :----------------------------------------------------------------------- | :--------- |
+|  [01]   | Host, VPS                   | Machine               | Linux system with an address, rented or owned                            | [17]       |
+|  [02]   | Container for a tool        | Application container | One prebuilt program per container                                       | [15]       |
+|  [03]   | Container as a whole system | System container      | Full Linux distribution sharing a kernel with its machine                | [15]       |
+|  [04]   | Database and its kind       | Backing service       | Service an app consumes over a network                                   | [21]       |
+|  [05]   | Kind of thing               | Resource type         | Interface a request names, with inputs and connection outputs            | [01]       |
+|  [06]   | Self-hosted or hosted       | Implementation        | How one resource type is made in one place                               | [01] [22]  |
+|  [07]   | Who supplies it             | Capability provider   | Vendor or own machine behind an implementation                           | [22]       |
+|  [08]   | Whole set of ready things   | Catalog               | Resource types with their implementations                                | [11]       |
+|  [09]   | App                         | Workload              | Built program with its resource requests                                 | [02]       |
+|  [10]   | Where it runs               | Compute environment   | Target that takes workloads (machine group, vendor functions)            | [05]       |
+|  [11]   | Setup for a purpose         | Environment           | Named place with its choices of form                                     | [01]       |
+|  [12]   | How long a thing stays      | Lifetime              | When a thing stops existing: ephemeral, expiring, or stable              | [05]       |
+|  [13]   | Making reality match        | Reconciliation        | Agent observes actual state and applies desired state                    | [23]       |
+|  [14]   | Reality moved               | Drift                 | Gap between actual resources and recorded state                          | [20]       |
+|  [15]   | Nginx and its kind          | Reverse proxy         | Server that takes public requests and forwards each to an app            | [31]       |
+|  [16]   | Site                        | Route                 | Host name and path sent to one app port, with its certificate            | [02]       |
+|  [17]   | Background process          | Daemon                | Program a host's own supervisor starts, keeps running, and stops         | [42] [43]  |
+|  [18]   | Background work of an app   | Worker process        | Process type that handles tasks apart from HTTP requests                 | [39]       |
+|  [19]   | How a thing is kept running | Keep                  | Value that states start, restart, attempts, readiness, and stop          | Section 08 |
+|  [20]   | What an app is built on     | Base                  | Ecosystem an app's source names, with its package manager and base image | Section 09 |
 
 This file writes four of those terms in the words of `BRIEF.md`: part for a backing service, category for a resource type and member for each product that fills one, form for an implementation, and app for a workload.
 
-Radius calls a form a recipe, Score a provisioner, Humanitec a resource definition, and Crossplane a composition [01] [02] [03] [04]. Account resource is a description coined here for repository, DNS zone, private network, and secret-store project, as no source read gives one term for them. Keep is a word coined here too, for one value that each supervisor reads in its own form.
+Radius calls a form a recipe, Score a provisioner, Humanitec a resource definition, and Crossplane a composition [01] [02] [03] [04]. Account resource is a description used here for repository, DNS zone, private network, secret-store project, and registry, as no source read gives one term for them. Keep is a word of this product too, for one value that each supervisor reads in its own form.
 
 Twelve-factor states the central split: app code makes no distinction between a locally run service and a third-party one, and a deploy swaps one for another by changing a resource handle in config [21]. CNCF states the same for a platform: providers maintain backing implementations, and a platform is a thin consistent layer over them [22]. Score draws the remaining line between workload configuration an app owns and infrastructure configuration a platform owns [02].
 
@@ -57,51 +61,56 @@ Twelve-factor states the central split: app code makes no distinction between a 
 
 Kinds of `BRIEF.md` section 05, each usable alone:
 
-| [INDEX] | [KIND]      | [HOLDS]                                                              | [CARRIED_OUT_BY]                 | [PRODUCES]                           |
-| :-----: | :---------- | :------------------------------------------------------------------- | :------------------------------- | :----------------------------------- |
-|  [01]   | Account     | Repository, DNS zones, private network, secret store, store of state | Engine, at apply                 | Account facts and credentials        |
-|  [02]   | Machine     | Capacity alone: a vendor value, or an address of an owned machine    | Engine, at apply                 | Machine value, address and endpoint  |
-|  [03]   | Environment | Machines, `on`, `hosting`, `scheduling`, `forms`                     | Engine, at resolve               | Form and placement of every part     |
-|  [04]   | Part        | Catalog member with its defaults and forms                           | Engine, at apply                 | Instances, shares, connection values |
-|  [05]   | App         | Source, needs, settings, and processes                               | Engine, at apply                 | Image, routes, releases              |
-|  [06]   | Container   | Image, values, and a lifetime                                        | Engine, at apply or at once      | Container value                      |
-|  [07]   | Daemon      | Command a host's own supervisor runs, with `keep`                    | Engine, through a supervisor     | Daemon value                         |
-|  [08]   | Operation   | Connect, logs, exec, sandbox, and plan by name                       | Engine, at once                  | Sessions, reports, sandboxes         |
-|  [09]   | Fixture     | Part value started for one test                                      | Engine, for one scope            | Connection values                    |
-|  [10]   | Worker      | Handler and its source                                               | Worker library, inside a program | Background work done                 |
-|  [11]   | Vendor      | Machines, code host, DNS, secrets, and hosted forms                  | Engine, at apply                 | Vendor values and form values        |
+| [INDEX] | [KIND]      | [HOLDS]                                                                        | [CARRIED_OUT_BY]                 | [PRODUCES]                           |
+| :-----: | :---------- | :----------------------------------------------------------------------------- | :------------------------------- | :----------------------------------- |
+|  [01]   | Account     | Repository, DNS zones, private network, secret store, store of state, registry | Engine, at apply                 | Account facts and credentials        |
+|  [02]   | Machine     | Capacity alone: a vendor value, or an address of an owned machine              | Engine, at apply                 | Machine value, address and endpoint  |
+|  [03]   | Environment | Machines, `on`, `hosting`, `scheduling`, `servers`, `forms`                    | Engine, at resolve               | Form and placement of every part     |
+|  [04]   | Part        | Catalog member with its defaults and forms                                     | Engine, at apply                 | Instances, shares, connection values |
+|  [05]   | App         | Source, needs, settings, and processes                                         | Engine, at apply                 | Image, routes, releases              |
+|  [06]   | Container   | Image, values, and a lifetime                                                  | Engine, at apply or at once      | Container value                      |
+|  [07]   | Daemon      | Command a host's own supervisor runs, with `keep`                              | Engine, through a supervisor     | Daemon value                         |
+|  [08]   | Operation   | Connect, logs, exec, sandbox, and plan by name                                 | Engine, at once                  | Sessions, reports, sandboxes         |
+|  [09]   | Fixture     | Part value started for one test                                                | Engine, for one scope            | Connection values                    |
+|  [10]   | Worker      | Handler and its source                                                         | Worker library, inside a program | Background work done                 |
+|  [11]   | Vendor      | Machines, code host, DNS, secrets, private network, and hosted forms           | Engine, at apply                 | Vendor values and form values        |
 
 Rules that keep kinds apart:
 - No kind holds logic of another: workers know nothing of infrastructure, and daemons know nothing of containers
 - Kinds join through fields alone: a field of one shape accepts a value another kind produces
 - Values that cross between kinds follow rules [02] and [05] of `SHAPE.md` section 02
 - Each field has a default, and a consumer of one kind never declares another to use it
-- The product takes paths, credentials, and build outputs from its caller and names no build tool or tool manager
-- Vendor modules hold each integration (a machine vendor, a code host, a DNS host, a secret store), and a consumer imports those it uses
+- The product assumes no build tool, tool manager, or orchestrator of a consumer (Nx, Turborepo, mise)
+- A base knows its own ecosystem's package manager and reads it from the lockfile, as a catalog member knows its product
+- Vendor modules hold each integration (a machine vendor, a code host, a DNS host, a secret store, a private network), and a consumer imports those it uses
 - Consumers pass values a vendor module produces, never an adapter for a vendor
 - Packages per language are two, named by role, as `ARCHITECTURE.md` section 04.3 states, and nothing here depends on that split
 
 Fields that join them, as `SHAPE.md` section 03 draws each:
 
-| [INDEX] | [SHAPE]                                          | [FIELD]                                    | [ACCEPTS]                                                                         | [DEFAULT]                                |
-| :-----: | :----------------------------------------------- | :----------------------------------------- | :-------------------------------------------------------------------------------- | :--------------------------------------- |
-|  [01]   | Backend                                          | `account`, `apps`, `environments`, `local` | Vendor values, app values, environment values                                     | None, and `local` exists unstated        |
-|  [02]   | Account                                          | `secrets`, `store`                         | Secret store value, bucket value                                                  | No `store`: files under the user's home  |
-|  [03]   | Machine                                          | Second argument                            | Vendor value of plan and region, or `ssh` value of an owned machine               | None                                     |
-|  [04]   | Environment                                      | `machines`, `on`, `scheduling`             | Machine values, one of them as default, and one word of `scheduling`              | `on` is its one machine, and `'machine'` |
-|  [05]   | Environment                                      | `forms`, `backup`                          | Form values                                                                       | None                                     |
-|  [06]   | Environment                                      | `instances`, `containers`, `daemons`       | Part instances, container values, daemon values                                   | Instances derived, others none           |
-|  [07]   | Environment                                      | `place`, `routes`, `settings`              | Rows that pair a process with a machine, a zone with a target, an app with values | Routes derived, others none              |
-|  [08]   | App                                              | Second argument                            | Source value                                                                      | None                                     |
-|  [09]   | App                                              | `needs`                                    | Part requests, unnamed or named                                                   | None                                     |
-|  [10]   | App                                              | `settings`                                 | `setting` and `secret` values                                                     | None                                     |
-|  [11]   | App                                              | `processes`                                | Process rows                                                                      | One `web` process                        |
-|  [12]   | Part instance, container, daemon                 | `on`                                       | Machine value                                                                     | `on` of its environment                  |
-|  [13]   | Daemon, container, app process, self-hosted part | `keep`                                     | Keep value                                                                        | Per kept thing, section 08.2             |
-|  [14]   | Container, sandbox                               | `lifetime`                                 | Lifetime value                                                                    | Per row of section 10                    |
-|  [15]   | Fixture, sandbox                                 | First argument                             | Part value, or an image for a sandbox                                             | None                                     |
-|  [16]   | Reverse proxy member                             | `responseCache`                            | A plain object                                                                    | None, responses pass uncached            |
-|  [17]   | Catalog member a consumer composes               | `container`                                | Container value                                                                   | None, each member states one             |
+| [INDEX] | [SHAPE]                                          | [FIELD]                                                          | [ACCEPTS]                                                                                         | [DEFAULT]                                                                                  |
+| :-----: | :----------------------------------------------- | :--------------------------------------------------------------- | :------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------- |
+|  [01]   | Backend                                          | `account`, `apps`, `environments`, `local`                       | Vendor values, app values, environment values                                                     | None, and `local` exists unstated                                                          |
+|  [02]   | Account                                          | `repository`, `zones`, `network`, `secrets`, `store`, `registry` | One vendor value each                                                                             | No `network`: public addresses. No `store`: files under the user's home, for `local` alone |
+|  [03]   | Machine                                          | Second argument                                                  | Vendor value of plan and region, or `ssh` value of an owned machine                               | None                                                                                       |
+|  [04]   | Environment                                      | `machines`, `on`, `scheduling`, `servers`                        | Machine values, one of them as default, one word of `scheduling`, and the servers of a cluster    | `on` and `servers` are its one machine, and `'machine'`                                    |
+|  [05]   | Environment                                      | `forms`, `members`, `backup`                                     | Form values and member values                                                                     | Catalog defaults, and no backup                                                            |
+|  [06]   | Environment                                      | `instances`, `containers`, `daemons`                             | Part instances, container values, daemon values                                                   | Instances derived, others none                                                             |
+|  [07]   | Environment                                      | `apps`, `place`, `routes`, `settings`                            | App values, and rows that pair a process with a machine, a zone with a target, an app with values | Every app, routes derived, others none                                                     |
+|  [08]   | App                                              | Second argument                                                  | Source value: a base with a project folder, `files`, or `image`                                   | None                                                                                       |
+|  [09]   | App                                              | `needs`                                                          | Part requests, unnamed or named                                                                   | None                                                                                       |
+|  [10]   | App                                              | `settings`                                                       | `setting` and `secret` values                                                                     | None                                                                                       |
+|  [11]   | App                                              | `processes`                                                      | Process rows, each with `entry`, `port`, `replicas`, `keep`                                       | One `web` process, one replica                                                             |
+|  [12]   | Part instance, container, daemon                 | `on`                                                             | Machine value                                                                                     | `on` of its environment                                                                    |
+|  [13]   | Part instance                                    | `major`, `serves`                                                | A major of a part that stores data, and apps or named requests                                    | The catalog's major at creation, and every app                                             |
+|  [14]   | Daemon, container, app process, self-hosted part | `keep`                                                           | Keep value                                                                                        | Per kept thing, section 08.2                                                               |
+|  [15]   | Container, sandbox                               | `lifetime`                                                       | Lifetime value                                                                                    | Per row of section 11                                                                      |
+|  [16]   | Fixture, sandbox                                 | First argument                                                   | Part value, or an image for a sandbox                                                             | None                                                                                       |
+|  [17]   | Fixture                                          | `instance`                                                       | `'shared'` or `'own'`                                                                             | `'shared'`                                                                                 |
+|  [18]   | Reverse proxy member                             | `responseCache`                                                  | A plain object                                                                                    | None, responses pass uncached                                                              |
+|  [19]   | Catalog member a consumer composes               | `container`                                                      | Container value                                                                                   | None, each member states one                                                               |
+
+Rows [18] and [19] are outside the first build, as sections 06.3 and 06.2 state.
 
 Precedent for that form:
 - Dagger modules accept a `Service` or `Container` of another module through a constructor argument, with no glue module [13]
@@ -114,8 +123,8 @@ Consumers hold rows and nothing else. A consuming repository states account, mac
 - New environment: one environment row
 - New app: rows in its own folder, and one line at root
 - New member of a category: one catalog member
-- Self-hosted to hosted: one word, or one value under `forms`, with data moved as section 14 states
-- Machines to cluster: one word, with data moved as section 14 states
+- Self-hosted to hosted: one word, or one value under `forms`, with data moved as section 15 states
+- Machines to cluster: one word, with data moved as section 15 states
 
 Logger setup is a fair comparison for every kind. A program configures its logger once where it starts, and code logs through one interface without knowing a destination. Here a backend states values once where it starts, and code that needs a machine, a container, a daemon, or a worker receives one configured.
 
@@ -123,19 +132,20 @@ Logger setup is a fair comparison for every kind. A program configures its logge
 
 Levels of a backend and what a declaration at each one states:
 
-| [INDEX] | [LEVEL]     | [STATES]                                                   | [DEPENDS_ON]       |
-| :-----: | :---------- | :--------------------------------------------------------- | :----------------- |
-|  [01]   | Account     | Repository, DNS zones, private network, secret store       | Vendor credentials |
-|  [02]   | Machine     | Name, and a vendor value or an address of an owned machine | Account            |
-|  [03]   | Environment | Name, machines, `on`, `hosting`, `scheduling`, `forms`     | Machines, catalog  |
-|  [04]   | Instance    | One running part (PostgreSQL server `main`)                | Environment        |
-|  [05]   | App         | Source, needs, settings, and processes                     | Environment        |
+| [INDEX] | [LEVEL]     | [STATES]                                                             | [DEPENDS_ON]       |
+| :-----: | :---------- | :------------------------------------------------------------------- | :----------------- |
+|  [01]   | Account     | Repository, DNS zones, private network, secret store, store of state | Vendor credentials |
+|  [02]   | Machine     | Name, and a vendor value or an address of an owned machine           | Account            |
+|  [03]   | Environment | Name, machines, `on`, `hosting`, `scheduling`, `forms`               | Machines, catalog  |
+|  [04]   | Instance    | One running part (PostgreSQL server `main`)                          | Environment        |
+|  [05]   | App         | Source, needs, settings, and processes                               | Environment        |
 
 Rules that separate levels:
 - Machines hold capacity alone, a machine row names no service
 - Environments place instances on machines or at vendors, and an environment with one machine places every self-hosted instance there
-- An environment's `on` is its default machine: implied with one machine, required with several, and a plan refuses by name without it
+- Under `'machine'` an environment's `on` is its default machine: implied with one machine, required with several, and a plan refuses by name without it
 - `on` is also a field of what an environment declares (an instance, a container, a daemon), and an app process moves by a `place(process, machine)` row
+- Under `'cluster'` an environment's `on` is refused, and `on` of a thing and a `place` row are a required node constraint, as section 07.4 states
 - A machine is in one environment
 - A rented machine is created through its vendor's provider, and an owned one is reached by `ssh`, with its key in the account's secret store by machine name
 - Apps request a share of an instance (database on a server, bucket in a store, key prefix in a cache), never a server
@@ -144,10 +154,11 @@ Rules that separate levels:
 - An explicit instance replaces the derived one for its member in that environment, and only a second instance of one member states `serves`
 - An app row states no instance class: a dedicated instance is a second one whose `serves` names that app
 - An unnamed request is private to its app under the id `<app>.<key>`, and a named request is shared by passing its value
-- Catalog members hold every setting a writer never repeats (version policy, ports, sockets, roles, tuning, backup, metrics)
+- Every app of a backend runs in every environment, and `apps` of an environment narrows that
+- Catalog members hold every setting a writer never repeats (version policy, ports, roles, tuning, backup, metrics)
 - Each level reads outputs of its dependency alone: apps read connection values, instances machine facts, machines account facts
 
-Score separates share from server in its default provisioners: `postgres` provisions a database on a shared instance and `postgres-instance` a dedicated instance [02].
+Score separates share from server in its default provisioners: `postgres` provisions a database on a shared instance and `postgres-instance` a dedicated instance [02]. Aspire draws the same two levels as a server resource with child database resources [68].
 
 Ten machines for unrelated purposes are ten machine rows and as many environments as purposes, since an environment groups machines with choices of form [01]. Placement is one field (`on`) whose default is its environment's own `on`, and it accepts a machine value, so each language's compiler checks that a named machine exists. Swapping a machine edits that one value, and a hundred machine rows are a hundred values that field accepts.
 
@@ -157,9 +168,11 @@ flowchart LR
     request --> choice{"Form"}
     environment["Environment rows"] -->|hosting, scheduling, forms| choice
     catalog["Catalog member"] -->|forms| choice
-    choice -->|self-hosted| placed["Instance on a machine or in a cluster"]
+    choice -->|self-hosted, machine| placed["Instance in a container on a machine"]
+    choice -->|self-hosted, cluster| scheduled["Instance as a StatefulSet in a cluster"]
     choice -->|hosted| bought["Instance at a vendor"]
     placed --> share["Share"]
+    scheduled --> share
     bought --> share
     share -->|connection values| rows
 ```
@@ -175,79 +188,129 @@ Choice of form for a request follows one order, most specific winning:
 
 Radius applies that order to parameters, environment values overriding recipe-pack values, and Humanitec to definitions, most specific criteria winning [01] [04].
 
-`SHAPE.md` section 03.2 states values and defaults of `hosting` and `scheduling`, and how `hosting: 'vendor'` finds its vendor.
+`SHAPE.md` section 03.2 states values and defaults of `hosting` and `scheduling`, and how `hosting: 'vendor'` finds its vendor. A category that no vendor of a backend offers under `hosting: 'vendor'` is refused at planning by name.
 
 Consequences for a writer:
 - App rows never name a form, vendor, machine, port of a part, or credential
 - One edited word moves every category of an environment between self-hosted and hosted, and one value under `forms` moves one category
 - Options a form lacks fail planning with part, option, and form named, before any change applies
-- Connection values reach an app as environment variables, one per output of a member, named `<KEY>_<PROPERTY>` from its `needs` keys (`DB_URL`, `FILES_BUCKET`)
-- App code reads them through an accessor file the engine generates per app, in that app's language, as `SHAPE.md` section 05.1 draws
-- Settings and secrets an app declares reach it the same way, with an environment's `set` rows applied, and a plan refuses a missing secret by name
+- An option that only some forms support is marked on its field in the engine, and each generated builder's doc comment carries that mark
+- A hosted form takes the options of its vendor's service this product integrates, and no raw provider setting passes through
 - Categories left out of every app and every environment create nothing
+
+Connection values and settings reach a process as environment variables under one prefix:
+- A connection value is `ZIRBANA_<KEY>_<PROPERTY>`, from an app's `needs` key and one property of its category (`ZIRBANA_DB_URL`, `ZIRBANA_FILES_BUCKET`)
+- A setting or a secret is `ZIRBANA_<SETTING>`, with an environment's `set` rows applied, and a plan refuses a missing secret by name
+- A key or a setting name is written in upper case with an underscore at each word boundary
+- Both share one namespace, and two names that yield one variable are refused at check
+- The prefix keeps every name clear of `PATH`, `HOME`, and an app's own variables, as SST prefixes its links and Aspire prefixes by resource name [92] [68]
+- Each category has one fixed property vocabulary that every member of it emits, modelled on Aspire's connection properties [68]
+- A relational database gives `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`, and a queue or a stream gives `STORE`, `URL`, and `NAME`
+- App code reads them through an accessor file the engine generates per app, in that app's language, as `SHAPE.md` section 05.1 draws
+- A declared container maps part outputs to the variable names its image reads, through its `env`
 
 Tool configuration is output of the engine. Aspire emits `docker-compose.yaml` from its app model as a publish artifact, and no person writes that file [05]. Generated YAML, INI, or XML that code never reads back satisfies a no-YAML requirement, and hand-written YAML that code parses does not.
 
 ## [06]-[CATALOG]
 
+Every category has members this product integrates, each a choice a consumer can set. One of them is the default used when nothing is set, so a bare request is always valid. Anything outside the catalog is a container or a composed part.
+
+### [06.1]-[CATEGORIES]
+
 Capabilities divide by who asks for them. An app requests a share of some, and an environment holds others for every app:
 
-| [INDEX] | [CAPABILITY]          | [ASKED_BY]  | [DEFAULT]            | [SHARE]            | [RUNS_AS]         |
-| :-----: | :-------------------- | :---------- | :------------------- | :----------------- | :---------------- |
-|  [01]   | Relational database   | App         | PostgreSQL           | Database and roles | Server            |
-|  [02]   | Embedded database     | App         | SQLite               | File on a volume   | Library in app    |
-|  [03]   | Embedded analytics    | App         | DuckDB               | File or memory     | Library in app    |
-|  [04]   | Analytical database   | App         | ClickHouse           | Database and user  | Server            |
-|  [05]   | Object storage        | App         | S3 interface         | Bucket and key     | Server or vendor  |
-|  [06]   | Cache                 | App         | Valkey               | Key prefix         | Server or vendor  |
-|  [07]   | Queue or stream       | App         | None until requested | Topic              | Server or vendor  |
-|  [08]   | Reverse proxy and TLS | Environment | Nginx or Traefik     | Route per app      | Server or vendor  |
-|  [09]   | Identity              | Environment | Forward auth         | Policy per app     | Server or vendor  |
-|  [10]   | Telemetry             | Environment | OTLP collector       | Endpoint for all   | Server or vendor  |
-|  [11]   | Backup                | Environment | Object storage       | Path per instance  | Vendor or machine |
-|  [12]   | Secrets               | Account     | Secret store         | Named values       | Vendor            |
-|  [13]   | DNS                   | Account     | Zone                 | Records per route  | Vendor            |
+| [INDEX] | [CATEGORY]            | [ASKED_BY]  | [DEFAULT]             | [OTHER_MEMBERS] | [SHARE]            | [RUNS_AS]               |
+| :-----: | :-------------------- | :---------- | :-------------------- | :-------------- | :----------------- | :---------------------- |
+|  [01]   | Relational database   | App         | PostgreSQL            | None            | Database and roles | Server or vendor        |
+|  [02]   | Embedded database     | App         | SQLite                | None            | File on a volume   | Library in app          |
+|  [03]   | Embedded analytics    | App         | DuckDB                | None            | File on a volume   | Library in app          |
+|  [04]   | Analytical database   | App         | ClickHouse            | None            | Database and user  | Server                  |
+|  [05]   | Object storage        | App         | SeaweedFS             | RustFS, Garage  | Bucket and key     | Server or vendor        |
+|  [06]   | Cache                 | App         | Valkey                | None            | Key prefix         | Server or vendor        |
+|  [07]   | Queue                 | App         | PostgreSQL            | None            | Queue              | Share of a server       |
+|  [08]   | Stream                | App         | Valkey                | None            | Stream             | Server                  |
+|  [09]   | Reverse proxy and TLS | Environment | Traefik               | nginx           | Route per app      | Server or vendor        |
+|  [10]   | Identity              | Environment | None                  | None            | Policy per app     | Outside the first build |
+|  [11]   | Telemetry             | Environment | ClickHouse as storage | Victoria        | Endpoint for all   | Outside the first build |
+|  [12]   | Backup                | Environment | Object storage        | None            | Path per instance  | Vendor or machine       |
+|  [13]   | Secrets               | Account     | Secret store          | None            | Named values       | Vendor                  |
+|  [14]   | DNS                   | Account     | Zone                  | None            | Records per route  | Vendor                  |
 
 Placement of products that prompt category questions:
-- PostgreSQL is sole default of its category, and a document or key-value store is a separate category that stays empty until an app requests it
+- PostgreSQL is sole member of its category, and a document or key-value store is a separate category that stays empty until an app requests it
 - DuckDB belongs beside SQLite, not beside PostgreSQL or ClickHouse: it runs inside its host process and targets analytical queries [27]
-- Embedded databases have no instance, and their catalog members supply a volume and a backup path alone
 - ClickHouse is a server for analytical queries, and one use of it is storage behind telemetry
 - Metrics, logs, and traces are one capability an environment holds, and apps reach it through one OTLP endpoint
-- Telemetry storage engines are internal to a form of that capability
-- Victoria is an alternative storage for telemetry: Pigsty builds its monitoring on Victoria with Grafana [12]
-- Backup is no app request: each stateful member states how it backs up, and `backup` of an environment states where
+- Telemetry storage is ClickHouse, the analytical member, and Victoria is its other member: Pigsty builds its monitoring on Victoria with Grafana [12]
+- Identity is a category with no member
+- Backup is no app request: each form of a stateful member states how it backs up, and `backup` of an environment states where
 - Domains, DNS, and machines are infrastructure that parts and apps stand on
+- A default changes by one edited line of the catalog, and no app or environment row changes with it
 
-Nginx belongs to row [08], and it defines neither a machine nor a site:
+Rows with one member need no selection, and rows with a default need none either. A consumer selects only by naming another member or another form in an environment.
+
+### [06.2]-[MEMBERS_AND_FORMS]
+
+A category, a member, and a form each state their own part of one interface:
+
+| [INDEX] | [LEVEL]  | [STATES]            | [MEANING]                                                                           |
+| :-----: | :------- | :------------------ | :---------------------------------------------------------------------------------- |
+|  [01]   | Category | Share kind          | What one app receives: a database and roles, a bucket and a key                     |
+|  [02]   | Category | Property vocabulary | Outputs every member of it emits, each one an environment variable of an app        |
+|  [03]   | Member   | Options             | Fields a consumer may set, each marked by the forms that support it                 |
+|  [04]   | Member   | Image pin           | One pin file per member, by digest, that an updater bumps                           |
+|  [05]   | Member   | Forms               | One per value that selects it: `machine`, `cluster`, or a vendor's name             |
+|  [06]   | Form     | Resources           | Containers, volumes, files, cluster objects, or vendor resources one instance needs |
+|  [07]   | Form     | Readiness           | The check that says an instance serves                                              |
+|  [08]   | Form     | Share procedure     | Observe, create, retire: a share is reconciled inside a running server              |
+|  [09]   | Form     | Backup and restore  | How its data is copied out and brought back                                         |
+|  [10]   | Form     | Upgrade             | How a new release is taken, and how stored data is converted                        |
+
+- Backup, restore, and upgrade belong to a form, never to a member: a vendor database has no exec, and an operator runs its own upgrade [73]
+- A share is no data: creating a database, roles, and grants, or a bucket and a key, happens inside a running server, drifts, and carries no label
+- Aspire creates databases by SQL when a server is ready, and Pigsty in SQL templates [68] [74]
+- An embedded member (SQLite, DuckDB) has no instance: it states a volume, a path output, and a backup command, and nothing else
+- A member's `machine` form is its image in a container with a volume, and its first `cluster` form is that same image as a StatefulSet with a volume claim [80]
+- An operator form (CloudNativePG for PostgreSQL) is a later form of a member, selected as any form is [11]
+- Hosted forms ignore scheduling, and each carries the options of its vendor's service this product integrates
+- Self-hosted forms carry "the full list of functionality we integrate", in the owner's words, and a hosted form "just the API/SDK of provider integrated"
+
+Members enter a category by one rule, which keeps each default replaceable:
+- Each category holds one default and any count of other members, each written once against its category's interface
+- Entry needs an open license, a release inside one year, its category's common interface, and a stated backup path
+- Each member states which scheduling choices of section 07 it has a form for, and whether it runs on one machine, many, or both
+- Members with an archived repository leave their category
+- A consumer adds a member the catalog lacks by composing one from containers, without the upgrade and backup logic shipped members hold
+- Composed parts are outside the first build, and one states its outputs as named output kinds, as data
+
+### [06.3]-[REVERSE_PROXY]
+
+Nginx and Traefik are the members of row [09] of section 06.1, and neither defines a machine or a site:
 - Nginx is an HTTP web server, reverse proxy, content cache, load balancer, and TCP/UDP proxy [31]
 - Its category is reverse proxy: an instance receives public traffic, ends TLS, and forwards each request to an app
+- Traefik is the default and is built first, and nginx follows at step [07] of `ARCHITECTURE.md` section 08
 - Under `'machine'` each machine runs one instance on ports 80 and 443 for apps placed there, and each route name is a DNS record that points at that machine
 - Under `'cluster'` one Gateway API implementation serves an environment, Traefik through its provider [49] and nginx through NGINX Gateway Fabric [48]
-- Nginx and Traefik are members of that row, Caddy holds it in Uncloud [17], and a vendor proxy in front of a machine is its hosted form
+- Caddy holds this row in Uncloud [17], and a vendor proxy in front of a machine is its hosted form
 - Sites are shares of that instance, as databases are shares of a server: Score names one `route` on a shared Nginx instance [02]
 - App rows state no proxy configuration: an app with one process that has a port, under an account with one zone, yields its route, certificate, and DNS record
 - Every other route is a `route(zone, target, { host, path })` row of an environment, and it takes a zone value
 - Routes are plain values (hostname, port, health path, access policy), and each member writes them in its own form
-- Machines are capacity under that instance, and replacing Nginx with another member changes one catalog member and no app row
+- The engine configures a proxy through files it writes, never through container labels
+- Labels are fixed for a container's life, so a changed route would recreate its app, and a process placed on another machine is invisible to a label provider
+- Machines are capacity under that instance, and replacing one member with another changes one catalog member and no app row
 - Static sites are apps: an app built from a folder of files yields a file-server container every member routes to as an app
-- Response caching starts when `responseCache` is passed to a member of an environment, and no value means no caching
-- A response cache stated per app is question [08] of `SHAPE.md` section 10
-- One member is built first, and the second follows at step [07] of `ARCHITECTURE.md` section 08
 - Load balancing is a setting of a reverse proxy member, never a separate row an app requests
 
 Members differ in mechanism alone, and each row below is written once in its member:
 
-| [INDEX] | [CONCERN]      | [NGINX]                           | [TRAEFIK]                              | [SOURCE]  |
-| :-----: | :------------- | :-------------------------------- | :------------------------------------- | :-------- |
-|  [01]   | Route source   | Generated `server` block, reload  | Container labels, read without restart | [31] [53] |
-|  [02]   | Certificates   | `ngx_http_acme_module`, HTTP-01   | ACME resolver, TLS challenge           | [46] [53] |
-|  [03]   | Forward auth   | `auth_request` subrequest         | `forwardauth` middleware               | [47] [53] |
-|  [04]   | Response cache | `proxy_cache` of its proxy module | Souin plugin, configured by labels     | [31] [50] |
-|  [05]   | Static files   | File-server container             | File-server container, none built in   | [52]      |
-|  [06]   | Cluster form   | NGINX Gateway Fabric              | Kubernetes Gateway provider            | [48] [49] |
-
-Traefik's own HTTP cache middleware is part of Traefik Enterprise [51].
+| [INDEX] | [CONCERN]    | [NGINX]                                                         | [TRAEFIK]                                                    | [SOURCE]       |
+| :-----: | :----------- | :-------------------------------------------------------------- | :----------------------------------------------------------- | :------------- |
+|  [01]   | Route source | Generated `server` block, reload                                | File provider, files the engine writes, read without restart | [31] [75]      |
+|  [02]   | Certificates | `nginx-acme` module, HTTP-01 and TLS-ALPN-01, no wildcard names | ACME resolver, TLS challenge                                 | [76] [53]      |
+|  [03]   | Forward auth | `auth_request` subrequest                                       | `forwardauth` middleware                                     | [47] [53]      |
+|  [04]   | Static files | File-server container                                           | File-server container, none built in                         | [52]           |
+|  [05]   | Cluster form | NGINX Gateway Fabric, Gateway API v1.6                          | Kubernetes Gateway provider, certificates by cert-manager    | [48] [49] [75] |
 
 Concerns a reverse proxy member fixes, each seen in Traefik as one project runs it [53], whose values are evidence and never defaults:
 
@@ -263,13 +326,20 @@ Concerns a reverse proxy member fixes, each seen in Traefik as one project runs 
 
 Row [06] keeps a client from setting `Remote-User` itself and passing as a signed-in user.
 
-`responseCache` holds HTTP response caching as a plain object (`{ ttl }`), and a reverse proxy accepts it under every member:
-- `ttl` is its drawn field, and what is cached (methods, paths), cache key, purge, and storage are defaults this product holds
-- Identical behavior under every member is owed as proof [13] of `ARCHITECTURE.md` section 09, since Traefik's side rests on a plugin that section 16 lists as unverified
-- Storage is memory or disk of a reverse proxy instance, or a key prefix on a cache member (Valkey), which machines share and restarts keep
-- Apps read and write key-value data through their own cache share, and no app code reads an HTTP cache
+`responseCache` holds HTTP response caching as a plain object (`{ ttl }`) on a reverse proxy member. Response caching is outside the first build: Traefik's side rests on Souin, a plugin that runs in Traefik's interpreter behind an `experimental` block [50], and Traefik's own HTTP cache middleware is part of Traefik Enterprise [51]. Apps read and write key-value data through their own cache share, and no app code reads an HTTP cache.
 
-Redis belongs to row [06], and it is set at each level with one meaning per level:
+### [06.4]-[OBJECT_STORAGE_AND_CACHE]
+
+Object storage shows why the entry rule exists. MinIO's repository is archived, and its README states it is no longer maintained [35]:
+
+| [INDEX] | [MEMBER]  | [STANDING] | [LICENSE]  | [NEWEST_RELEASE]                                | [STATED_SCOPE]                                                                             | [SOURCE]  |
+| :-----: | :-------- | :--------- | :--------- | :---------------------------------------------- | :----------------------------------------------------------------------------------------- | :-------- |
+|  [01]   | SeaweedFS | Default    | Apache-2.0 | `4.53`, 2026-11-08                              | One binary serving S3, POSIX files, and S3 Tables                                          | [34]      |
+|  [02]   | RustFS    | Member     | Apache-2.0 | `1.0.5`, 2026-11-10, with `1.0.0` on 2026-09-16 | Single node and distributed modes, lifecycle, replication                                  | [33]      |
+|  [03]   | Garage    | Member     | AGPL-3.0   | Tag `v2.5.0`                                    | Clusters of nodes at separate sites, with no versioning, policies, object lock, or tagging | [32] [77] |
+|  [04]   | MinIO     | No member  | AGPL-3.0   | 2025-10-16, archived                            | Unmaintained                                                                               | [35]      |
+
+Redis belongs to row [06] of section 06.1, and it is set at each level with one meaning per level:
 - Redis is a product, and its category is cache: a data structure server serving key-value workloads over a network [41]
 - Valkey is that row's default member, forked from Redis before Redis changed license [41]
 - Catalog level states its category once: interface (Redis protocol), members, memory limit, eviction, and persistence
@@ -279,49 +349,110 @@ Redis belongs to row [06], and it is set at each level with one meaning per leve
 - Hosted counterpart is any vendor service that speaks its protocol, reached by `hosting` or by one value under `forms`
 - Durable key-value data (sessions, locks, job state) is a separate request with backup, since eviction and durability conflict in one instance
 
-Rows with one member need no selection, and rows with a default need none either. A consumer selects only by naming another member or another form in an environment.
+### [06.5]-[QUEUE_AND_STREAM]
 
-Members enter a category by one rule, which keeps each default replaceable:
-- Each category holds one default and any count of alternatives, each written once against its category's interface
-- Entry needs an open license, a release inside one year, its category's common interface, and a stated backup path
-- Each member states which scheduling choices of section 07 it has a form for, and whether it runs on one machine, many, or both
-- Each member states options, forms, resources, share, outputs, backup, and upgrade, as `ARCHITECTURE.md` section 06 lists
-- Defaults change by one edited line of the catalog, and no app or environment row changes with it
-- Members with an archived repository leave their category
-- A consumer adds a member the catalog lacks by composing one from containers, without the upgrade and backup logic shipped members hold
+Queue and stream are two categories, each with one default:
+- A queue's default is PostgreSQL, through the queue extension that section 06.6 names
+- A queue has no instance of its own: its self-hosted form is a share on the environment's PostgreSQL instance, reached at the direct endpoint, never the pooled one
+- A stream's default is Valkey streams, as an instance form of its own with no eviction and an append-only file
+- A stream never shares a cache instance: a cache evicts, and BullMQ requires `maxmemory-policy noeviction` and persistence of the Redis that holds its work [90]
+- Valkey is a member of two categories, cache and stream, with one image pin
+- What an app's accessor returns for either is `{ store, url, name }`, where `store` is the member's word
+- The engine installs a queue's SQL in a backend, and the worker library's own `install` call does so in a program with no backend
+- Encore has no PostgreSQL queue, and River, Oban, Graphile Worker, pg-boss, and BullMQ all serve one [69] [89]
 
-Object storage shows why that rule exists. MinIO's repository is archived, and its README states it is no longer maintained [35]:
+### [06.6]-[POSTGRESQL]
 
-| [INDEX] | [MEMBER]  | [LICENSE]  | [NEWEST_RELEASE]     | [STATED_SCOPE]                                            | [SOURCE] |
-| :-----: | :-------- | :--------- | :------------------- | :-------------------------------------------------------- | :------- |
-|  [01]   | RustFS    | Apache-2.0 | `1.0.5`, 2026-11-10  | Single node and distributed modes, lifecycle, replication | [33]     |
-|  [02]   | Garage    | AGPL-3.0   | Tag `v2.5.0`         | Clusters of nodes at separate sites, small to medium size | [32]     |
-|  [03]   | SeaweedFS | Apache-2.0 | `4.53`, 2026-11-08   | One binary serving S3, POSIX files, and S3 Tables         | [34]     |
-|  [04]   | MinIO     | AGPL-3.0   | 2025-10-16, archived | Unmaintained                                              | [35]     |
+Everything the PostgreSQL member fixes, as the example of a part set once. This subsection is the one place that names the member's tools, and `research/postgres-19.md` holds the facts behind it:
 
-Garage is an S3-compatible object store built for self-hosting across machines at different sites [32]. Choosing a default among members is measurement against entry criteria on a target machine, from candidates of `research/backend-map.md`, and open question [01] of `BRIEF.md` holds it for every category.
+| [INDEX] | [CONCERN]                   | [PRESET]                                                                                                     | [DONE_BY]               | [SOURCE]  |
+| :-----: | :-------------------------- | :----------------------------------------------------------------------------------------------------------- | :---------------------- | :-------- |
+|  [01]   | Version                     | Major 19 at its release candidate, held per instance until a writer states `major`                           | Catalog                 | [97]      |
+|  [02]   | Image                       | The official `postgres` image at tag `19rc2`, with PGDG packages added                                       | This repository's build | [30] [98] |
+|  [03]   | Extensions                  | Three levels: installed in the image of an instance, preloaded per instance, created per database            | PGDG packages           | [74] [98] |
+|  [04]   | Transport                   | TCP with SCRAM on a Docker network, the private network address across machines, vendor TLS when hosted      | The server              | [68] [96] |
+|  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it for session features                                      | PgBouncer               | [100]     |
+|  [06]   | Roles                       | Migrator owns schema, runtime holds data privileges alone                                                    | The server              | [74]      |
+|  [07]   | Tuning                      | Memory settings computed when the container starts, from its host                                            | The image's entrypoint  | [74]      |
+|  [08]   | Backup                      | Continuous WAL archive, base backups on a timer, a verify after each, point-in-time recovery                 | pgBackRest              | [99]      |
+|  [09]   | Queue                       | SQL-only install, a share on the instance                                                                    | pgmq                    | [88]      |
+|  [10]   | Structure                   | A folder of SQL, compared and applied by a one-off container from the instance's image                       | pgschema                | [71]      |
+|  [11]   | Upgrade                     | `pg_upgrade --swap --jobs`, which keeps optimizer statistics, with the old major's image kept in the catalog | The server              | [96]      |
+|  [12]   | Telemetry                   | Statement statistics and slow-plan logging on: `pg_stat_statements`, `auto_explain`                          | The server              | [96]      |
+|  [13]   | Identifiers, checksums, I/O | UUIDv7, data checksums on, asynchronous I/O                                                                  | The server              | [96]      |
 
-Contents a catalog member fixes for PostgreSQL, as an example of everything set once:
+What the server does itself takes no outside tool. PostgreSQL 19 has no connection pooler, no job scheduler, no queue, and no DDL export functions, so those jobs keep the four tools of rows [05], [08], [09], and [10] [96].
 
-| [INDEX] | [CONCERN]  | [PRESET]                                                                     |
-| :-----: | :--------- | :--------------------------------------------------------------------------- |
-|  [01]   | Version    | Newest release the catalog names, with a major held until a writer states it |
-|  [02]   | Extensions | Named set available, each app row enables members by name                    |
-|  [03]   | Transport  | Unix socket on one machine, TLS across machines, vendor TLS when hosted      |
-|  [04]   | Pooling    | Pooler in front of every runtime connection                                  |
-|  [05]   | Roles      | Migrator owns schema, runtime holds data privileges alone                    |
-|  [06]   | Tuning     | Memory settings computed from machine size                                   |
-|  [07]   | Backup     | Continuous archive and scheduled base backup to environment target           |
-|  [08]   | Telemetry  | Statement statistics and slow-plan logging on                                |
+Image:
+- No `19` tag exists until general availability, planned for 2026-11-19, so the pin is `19rc2` [30] [97]
+- In PGDG the server package sits in component `19` and extension packages in `main` [98]
+- pgBackRest and PgBouncer are PGDG packages, pgschema is a release binary, and pgmq is SQL [99] [100] [71] [88]
+
+Extensions:
+- An app's request lists extensions by name, and those names act at three levels that Pigsty keeps apart as install, preload, and create [74]
+- A shared instance installs the union of its apps' lists, and each database creates its own
+- Extensions are PGDG packages installed in the instance's own image
+- Confirmed for 19 in PGDG: pgvector 0.8.7, PostGIS 3.7.0, pg_cron 1.6.8, pg_partman 5.5.0 [98]
+- Not installable on 19, and refused at planning by name: TimescaleDB, ParadeDB `pg_search`
+- An extension preloaded per instance takes effect at a restart of that instance
+
+Preset configuration follows 19 [96]:
+- `io_min_workers` and `io_max_workers` are set, since `io_workers` is removed
+- TOAST compression is lz4, and JIT is off, both the defaults of 19
+- `max_locks_per_transaction` is 128
+- Authentication is SCRAM alone: MD5 warns, and RADIUS is removed
+
+Connections:
+- Containers on one machine reach an instance over TCP with SCRAM on a Docker network, as Aspire does [68], and a Unix socket is no default
+- `URL` is the direct endpoint and `POOL_URL` the pooled one
+- Transaction pooling breaks session features (`LISTEN`, session locks), so the queue and structure changes use the direct endpoint
+- Memory settings are computed at container start from host facts, as Pigsty's templates do [74], so resolving reads no machine
+
+Queue:
+- pgmq gives `read` with a visibility timeout, `set_vt` to renew, `read_ct` as attempts, `archive`, and `headers` [88]
+- Sending is one SQL function, `pgmq.send`, public by this product's documentation, so a process sends without the worker library and inside its own transaction
+- pgmq states PostgreSQL 14 to 18 [88]
+
+Structure:
+- An app's request names a folder of SQL (`postgres({ structure: './sql' })`), and a value built in code would be a second schema language
+- pgschema 1.14.1 is Apache-2.0, ships release binaries, and tests PostgreSQL 14 to 18 [71]
+- `pg-schema-diff` is no candidate: it stops at PostgreSQL 17 and ships no binary [70]
+- The tool is built into the instance's image and run as a one-off container from it, on the instance's network
+- A change that loses data is applied only when the structure value allows its hazard kind, in the diff tool's own words, as a committed value, so delivery stays one merge
+- Changes that add are applied before a release starts, and changes that remove are applied after the old release has stopped
+
+Backup:
+- WAL archiving is continuous, and it is standing configuration of the instance: an `archive_command` and the tool inside its image
+- Base backups run from a timer the supervisor driver writes per stateful instance, and the backup tool's own verify runs after each
+- pgBackRest states support through 19beta4 [99]
+- `backup` of an environment states the target, and with none a plan warns
+
+Upgrade:
+- The server's own `pg_upgrade --swap --jobs` runs in a one-off container, and no outside upgrade image is used
+- `pg_upgrade` to 19 refuses a cluster with btree_gist indexes on `inet` or `cidr`, and the upgrade procedure refuses such an instance by name before it stops anything [96]
+- Full-text, `pg_trgm`, and `fuzzystrmatch` indexes need a reindex after an upgrade to 19, and the procedure runs it [96]
 
 Evidence that such a member is an existing product class:
-- Pigsty packages PostgreSQL with 575 extensions, pooling, point-in-time recovery, and monitoring preset [12]
+- Pigsty packages PostgreSQL with extensions, pooling, point-in-time recovery, and monitoring preset [12]
 - CloudNativePG mounts each extension as its own image, a catalog holds image references, and a cluster enables an extension by name [11]
 - NixOS takes `services.postgresql.extensions` as a list of names and builds a matching server package with no Dockerfile [08]
 
-Version policy is newest by default, and consumer code names no version. Newest is the release that the catalog of an installed release of this product names, so a part rises when a project raises this product, and resolving needs no network. Minor releases are taken with it. A major release of a part that stores data is an operation this product runs: a PostgreSQL major upgrade needs a dump and reload or `pg_upgrade`, since data directory format changes between majors [24]. Each stateful member for that reason states how its stored data is converted, and the engine runs that conversion. A major release of a part that stores data is held until a writer states it. Whether the catalog may name a prerelease of a part that stores data is question [03] of `BRIEF.md` section 11. NixOS sets its major explicitly and never floats it [08], which is what held means here.
+### [06.7]-[VERSIONS_AND_UPGRADES]
 
-No consumer writes a build file: the engine generates a Dockerfile in memory and sends it through Docker's build API, which decision [06] of section 15 allows as it does every generated tool file. Images with no hand-written build file have precedent in each route: packages composed by name in Nix [08], extension images mounted beside an unchanged base image [11], and containers built through an API in code [13].
+Version policy is newest by default, and consumer code names no version beyond a held major:
+- Newest is the release that the catalog of an installed release of this product names, so a part rises when a project raises this product, and resolving makes no network call
+- Each member pins its image by digest in one pin file, which an updater bumps
+- Minor releases are taken with a release of this product
+- The catalog names a prerelease of a part that stores data where one is the newest
+- A major release of a part that stores data is an operation this product runs: a PostgreSQL major upgrade needs a dump and reload or `pg_upgrade`, since data directory format changes between majors [24]
+- Each form of a stateful member for that reason states how its stored data is converted, and the engine runs that conversion
+- An instance keeps the major it was created with, and a writer states another as `instance(postgres, 'main', { major: 19 })`, the one place consumer code names a version
+- When the catalog's major moves past an instance's, a plan stops by name until a writer states `major`
+- A major upgrade with no `backup` target is refused: CloudNativePG calls an in-place upgrade "an exceptional operation that carries inherent risks" and strongly recommends a full backup first [73]
+- A conversion needs the old major's binaries and extension files, so the catalog keeps an image of each major it can upgrade from
+- That is the one exception to the rule that no code serves an older version
+- pgautoupgrade ships bare old-major builds with no extension libraries [72], which is why each kept image is the member's own
+- NixOS sets its major explicitly and never floats it [08], which is what held means here
 
 ## [07]-[DOCKER_AND_SCHEDULING]
 
@@ -334,15 +465,22 @@ Tools that run containers sit at separate levels, and each level has its own cho
 |  [03]   | Kubernetes    | Platform managing containerized workloads across nodes | Environment scheduling | Environment field | [37]     |
 |  [04]   | K3s           | Kubernetes distribution in one binary                  | Environment scheduling | Environment field | [38]     |
 
+### [07.1]-[DOCKER]
+
 Docker is the one container engine. Its client reaches a daemon through an endpoint, and a context holds everything one client needs to manage one daemon [40]. An operating system decides only where that daemon runs and which endpoint reaches it:
 
-| [INDEX] | [COMPUTER]       | [DAEMON_RUNS]                        | [ENDPOINT]                         |
-| :-----: | :--------------- | :----------------------------------- | :--------------------------------- |
-|  [01]   | Linux            | On that computer                     | `unix:///var/run/docker.sock` [40] |
-|  [02]   | Mac              | Inside Colima's virtual machine [36] | Socket of that virtual machine     |
-|  [03]   | Deployed machine | On that machine                      | One context per machine [40]       |
+| [INDEX] | [COMPUTER]       | [DAEMON_RUNS]                        | [ENDPOINT]                                      |
+| :-----: | :--------------- | :----------------------------------- | :---------------------------------------------- |
+|  [01]   | Linux            | On that computer                     | `unix:///var/run/docker.sock` [40]              |
+|  [02]   | Mac              | Inside Colima's virtual machine [36] | Socket of that virtual machine                  |
+|  [03]   | Deployed machine | On that machine                      | Its socket, through a stream forwarded over SSH |
 
-Developer computers are Macs and Linux computers, and every machine is Linux. Row [02] of both tables is for that reason never a setting of a backend. On a Mac this product installs, configures, and runs that guest system through Colima on first use. Colima's own defaults are 2 CPUs and 2 GiB memory, its default runtime is Docker, and a Docker client works after `colima start` with no further setup [36].
+Developer computers are Macs and Linux computers, and every machine is Linux. Row [02] of both tables is for that reason never a setting of a backend:
+- On a Mac this product installs, configures, and runs that guest system through Colima on first use
+- Colima needs two host programs beside itself, `lima` and the `docker` client, and the product fetches all three [83]
+- Colima's own defaults are 2 CPUs and 2 GiB memory, which do not link a Rust or a .NET build, so the product sizes the guest for builds and `docker` of `local` states another size [36]
+- Colima starts with `--activate=false`, so a user's active Docker context stays as it is [83]
+- On a Linux developer computer with no Docker the engine installs it with Docker's own script at a pinned version, asking for sudo once
 
 No Docker profile exists for a consumer to select. Differences divide by owner, and each owner states its part once:
 
@@ -361,36 +499,89 @@ Consequences for a declared container:
 - One container declaration runs unchanged on Linux, under Colima, and on a deployed machine
 - Each machine row yields one endpoint in state, and this computer is the one implied machine of `local`, an environment every backend has
 
+Docker objects are their own record, by the model Docker Compose proves [66]:
+- Each object carries a project label, a config-hash label, and an image-digest label
+- A container is recreated when its config hash or its image digest differs from the wanted one
+- The canonical byte form of that hash is frozen and tested, since any change to it would recreate every container of every consumer
+- A labelled object that no row wants is an orphan, found by its labels
+- No state file holds a Docker object
+
+### [07.2]-[MACHINES]
+
 What a machine holds under `'machine'` is a fixed baseline, and nothing else is managed on its host:
-- Docker Engine, the join to the account's private network, the product's `tend` job of section 08.5, and daemon units this product writes
+- Docker Engine, the join to the account's private network where one is stated, the product's `tend` timer of section 08.5, and daemon units this product writes
+- Docker is installed by Docker's own convenience script at a pinned version, as Kamal, Coolify, Dokploy, and Uncloud install it [62] [64] [65]
 - One converge path over SSH brings a rented and an owned machine to that baseline, so it rises with each release of this product
 - Cloud-init of a rented machine installs the access key alone
 - No general package or file management exists: a thing beyond the baseline is a container or a declared daemon
 - A machine is in one environment: one reverse proxy instance holds its ports 80 and 443, and a daemon's name carries one environment
 
+How the engine reaches a machine:
+- One SSH connection per machine carries everything: the baseline, supervisor files, Docker's API through a forwarded stream to its socket, the registry tunnel of section 09.2, and a build
+- `ssh({ host, user })` of an owned machine requires a user with passwordless sudo, since the baseline writes system units
+- An account states its private network as a value (`network: tailscale.tailnet()`), and it is optional
+- With no private network, machines are reached at their public address
+- Containers on two machines of one environment reach each other over the private network address, which the baseline binds
+- With no private network, a part or a process placed across machines is refused at planning
+- The `tend` timer runs the engine's own Linux binary, which the deploying computer copies to the machine, as `ARCHITECTURE.md` section 04.3 states
+
+### [07.3]-[SCHEDULING]
+
 Cluster or not is one field of an environment, `scheduling`:
 - `'machine'`: each machine runs Docker Engine, an environment places each instance on one machine, and no scheduler moves it
-- `'cluster'`: machines join as nodes, and a scheduler places, restarts, and replaces containers [37]
+- `'cluster'`: the machines of an environment are the nodes of one K3s cluster, and a scheduler places, restarts, and replaces containers [37] [38]
 
 Rules that keep scheduling choices from mixing:
 - Scheduling is stated once per environment, never per machine, instance, or app
-- Self-hosted forms exist per scheduling choice: PostgreSQL is a container with a pooler under `'machine'` and an operator-managed cluster under `'cluster'` [11]
+- Self-hosted forms exist per scheduling choice: a member's `machine` form is a container with a volume, and its `cluster` form a StatefulSet with a volume claim
 - Hosted forms ignore scheduling
 - Choice of form reads category, then `hosting`, then `scheduling`
-- Machines take their baseline from scheduling: Docker Engine under `'machine'`, node software under `'cluster'`
-- App rows are identical under both values, and an option that needs a scheduler (replicas spread across machines) fails planning under `'machine'`
+- Machines take their baseline from scheduling: Docker Engine under `'machine'`, K3s under `'cluster'`
+- App rows are identical under both values
+- `replicas` is a field of a process row, with a default of one
+- Under `'machine'` replicas run on the machines a `place` row names, with no scheduler, as Kamal runs one role on many hosts and Uncloud places by a list of machines [62] [64]
+- Under `'machine'` replicas of a routed process on two machines are refused, since one proxy instance per machine routes to processes on its own machine
+- Under `'cluster'` the scheduler spreads replicas
 - One environment holds one scheduling choice, and separate environments can differ
-- `'cluster'` over one machine is valid: K3s runs every control plane component in one process [38]
-- Nodes under `'cluster'` take a container runtime from their distribution, as K3s packages containerd [38], and no Docker row applies to them
 - `local` is `'machine'` on a developer computer, with its daemon and endpoint derived from that computer's operating system
-- An app process and a container under `'cluster'` are workloads, and each carries the `keep` value it carries under `'machine'`
-- A daemon's `scope`, `user`, `start: 'login'`, and `binary` are refused under `'cluster'`, and its remaining fields map to workload settings
-- `on` and `place` name a machine under `'machine'`, and what they mean under `'cluster'` is question [10] of `SHAPE.md` section 10
-- `machine` names a kind and a value of `scheduling`, the single accepted double use that `SHAPE.md` section 02 states
+- `machine` names a kind and a value of `scheduling`, an accepted double use that `SHAPE.md` section 02 states
+
+Precedent for one field with identical app rows: Score generates Compose files or Kubernetes manifests from one workload file and its workload has no placement field [02], Aspire calls its target a compute environment and requires explicit binding when one model holds more than one [05], a Radius environment names its namespace or cluster [01], and Dokku keeps one app model over its default scheduler and its K3s scheduler [61].
+
+### [07.4]-[CLUSTER]
+
+A cluster is K3s that this product installs on an environment's declared machines:
+- `servers` of an environment names the machines that run the K3s server, and every other machine joins as an agent
+- One machine implies `servers`, and an even count of servers is refused
+- `'cluster'` over one machine is valid: K3s runs every control plane component in one process [38]
+- A K3s server needs 2 cores and 2 GB of memory, and an agent 512 MB [78]
+- Two environments never share a cluster, since a machine is in one environment
+- Nodes run the containerd that K3s packages, and no Docker row applies to them [38]
+- A node has no Docker daemon to build on or load into, so under a cluster a registry is an account resource [78]
+
+Parts a cluster needs beside K3s, each installed as part of the cluster baseline:
+- A registry, since Dokku on K3s also "requires usage of a docker registry" [61]
+- cert-manager, since Traefik issues no certificate for a Gateway API listener by itself and its documentation names cert-manager for that [75]
+- A storage class for volume claims
+- One Gateway API implementation per environment, in place of the Traefik that K3s ships with its Gateway provider off [78]
+
+Placement under a cluster:
+- An environment's `on` is refused there: a default machine for everything would put every workload of a cluster on one node
+- `on` of an instance or a container, and a `place` row, is a required node constraint: a node selector on a label the engine sets on each node
+- It is never a preference, since a plan could not say whether reality matches one
+- Every peer with placement uses a hard constraint: Incus `--target`, Uncloud's machine list, CloudNativePG's node selector [15] [64] [73]
+
+What each thing becomes under a cluster:
+- An app process or a container with a volume is a StatefulSet, and any other is a Deployment
+- A part instance takes its member's `cluster` form
+- A daemon stays what it is: a systemd unit on the node its `on` names, written by the supervisor driver over SSH, with every field honored
+- `keep` is read as section 08.2 states, and what a workload controller cannot honor is refused by name
+- `ephemeral` and `expiring` lifetimes are refused there by name
+- Cluster objects are the driver's record, written by server-side apply under one field manager, with labels
+
+The schema carries `'cluster'` from the first build, and a plan refuses it by name until the cluster step of `ARCHITECTURE.md` section 08. No cluster form of a member and no cluster driver exists before that step.
 
 Kubernetes for that reason sits beside no other part of a backend. It is neither a part nor a machine: it is how an environment runs every self-hosted thing, stated once and read by each catalog member. Writers of app rows never see it.
-
-Precedent for one field with identical app rows: Score generates Compose files or Kubernetes manifests from one workload file [02], Aspire calls its target a compute environment and requires explicit binding when one model holds more than one [05], and a Radius environment names its namespace or cluster [01].
 
 ## [08]-[DAEMONS_AND_KEEP]
 
@@ -400,19 +591,21 @@ Two concepts take two words. A daemon is a kind: a program that a host's own sup
 
 Each level has its own supervisor:
 
-| [INDEX] | [LEVEL]        | [SUPERVISOR]         | [KEEPS_RUNNING]                              | [SOURCE] |
-| :-----: | :------------- | :------------------- | :------------------------------------------- | :------- |
-|  [01]   | Mac            | `launchd`            | Agent per logged-in user, daemon per system  | [42]     |
-|  [02]   | Linux computer | `systemd`            | Service unit                                 | [43]     |
-|  [03]   | Machine        | `systemd`            | Service unit, Docker's daemon among them     | [43]     |
-|  [04]   | Docker Engine  | Docker's daemon      | Container, by restart policy                 | [44]     |
-|  [05]   | Cluster        | Workload controllers | Pods of a Deployment, StatefulSet, DaemonSet | [45]     |
+| [INDEX] | [LEVEL]        | [SUPERVISOR]         | [KEEPS_RUNNING]                          | [SOURCE] |
+| :-----: | :------------- | :------------------- | :--------------------------------------- | :------- |
+|  [01]   | Mac            | `launchd`            | Agent per user, daemon per system        | [42]     |
+|  [02]   | Linux computer | `systemd`            | Service unit                             | [43]     |
+|  [03]   | Machine        | `systemd`            | Service unit, Docker's daemon among them | [43]     |
+|  [04]   | Docker Engine  | Docker's daemon      | Container, by restart policy             | [44]     |
+|  [05]   | Cluster        | Workload controllers | Pods of a Deployment or a StatefulSet    | [45]     |
 
 What each source states:
-- `launchd` starts daemons on demand, continuously, or at timed intervals, and an agent runs only while its user is logged in [42]
+- `launchd` starts daemons on demand, continuously, or at timed intervals, and an agent in a `gui/<uid>` domain runs only while its user is logged in [42]
 - Service units of `systemd` describe a process systemd controls and supervises, and `Restart=` states whether it restarts after exit [43]
 - Docker restarts a container by policy (`no`, `on-failure`, `always`, `unless-stopped`) and advises against process managers for containers [44]
-- Kubernetes controllers keep a stated count of pods running, and a DaemonSet runs one pod on every matching node [45]
+- Docker's `on-failure` policy "doesn't restart the container if the daemon restarts", and `no` never starts one [85]
+- Docker does not restart an unhealthy container: Kamal and Coolify each act on container health themselves [62] [65]
+- Kubernetes controllers keep a stated count of pods running, and a Deployment accepts no restart policy but `Always` [45] [79]
 
 Supervisors nest. On a machine `systemd` keeps Docker's daemon running and that daemon keeps containers running, and on a Mac `launchd` keeps a guest system running that holds both.
 
@@ -420,9 +613,9 @@ Which supervisor runs a program separates a daemon from a container:
 - A program that `launchd` or `systemd` runs directly is a daemon, and a program that Docker runs is a container
 - A part stays a part under either: its form decides its supervisor
 - App and worker processes are containers with `keep`, never daemons inside containers
-- Under `scheduling: 'cluster'` a workload controller runs what Docker runs on a machine: an app process and a container are workloads with that same `keep` value
+- Under `scheduling: 'cluster'` a workload controller runs what Docker runs on a machine, and a daemon stays a systemd unit on its node
 - A worker on a bare host with no Docker is a daemon whose `command` is the program that calls `run(...)`, and neither side knows the other
-- The product's own host programs (Docker or Colima, `tend`, the network client) are daemons it declares for itself
+- Colima on a Mac is a daemon the product writes for itself, with the key set of Lima's own autostart [82]
 - Daemons are declared in an environment only, `local` or a named one
 - `local` is an environment whose one implied machine is this computer, and no machine value stands for it
 - `daemon` is an import of the declaring package, and it needs a root, since the backend name marks whose a daemon is
@@ -432,21 +625,26 @@ Which supervisor runs a program separates a daemon from a container:
 
 `keep` is a field of a daemon, a container, and an app process. On a part it applies to a self-hosted container form alone, and on a hosted or embedded form it is refused:
 
-| [INDEX] | [FIELD]    | [VALUES]                                                        | [DEFAULT]                                   | [LAUNCHD]                                                  | [SYSTEMD]                        | [DOCKER]                             | [CLUSTER]           | [WHERE_NOT_HONORED]                                                                                                   |
-| :-----: | :--------- | :-------------------------------------------------------------- | :------------------------------------------ | :--------------------------------------------------------- | :------------------------------- | :----------------------------------- | :------------------ | :-------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `start`    | `'boot'`, `'login'`, `'manual'`                                 | `'login'` on `local`, `'boot'` on a machine | `RunAtLoad`                                                | `WantedBy=`                      | With Docker's daemon                 | On apply            | `'boot'` under user scope: lingering on Linux, refused on a Mac. `'login'` on a container or under a cluster: refused |
-|  [02]   | `restart`  | `'never'`, `'on-failure'`, `'always'`                           | `'on-failure'`                              | `KeepAlive` absent, `{ SuccessfulExit: false }`, or `true` | `Restart=`                       | `no`, `on-failure`, `unless-stopped` | Workload controller | Nowhere                                                                                                               |
-|  [03]   | `attempts` | A count, or `'unlimited'`                                       | `'unlimited'`                               | None, a 10 second `ThrottleInterval` alone                 | `StartLimitBurst=`               | `on-failure:N` alone                 | Unread, section 16  | A count on a Mac: refused. A count with `'always'` on a container: refused                                            |
-|  [04]   | `ready`    | `{ http }`, `{ tcp }`, `{ exec }`, or `'notify'`, with `within` | Ready once started                          | None                                                       | `Type=notify` for `'notify'`     | Health check                         | Probe               | `'notify'` off systemd: refused                                                                                       |
-|  [05]   | `stop`     | `{ signal, within }`                                            | `TERM`, 10 seconds                          | `ExitTimeOut`, `TERM` then `KILL` alone                    | `KillSignal=`, `TimeoutStopSec=` | Stop signal and timeout              | Termination period  | A signal other than `TERM` on a Mac: refused                                                                          |
+| [INDEX] | [FIELD]    | [VALUES]                                                        | [DEFAULT]                                               | [LAUNCHD]                                                                                                            | [SYSTEMD]                                                                                          | [DOCKER]                                                                                   | [CLUSTER]                                           | [WHERE_REFUSED]                                                                                                                            |
+| :-----: | :--------- | :-------------------------------------------------------------- | :------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- | :-------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `start`    | `'boot'`, `'login'`, `'manual'`                                 | Per kept thing, the table below                         | Domain and folder for boot against login, with `RunAtLoad`. `'manual'`: `launchctl disable`, and `enable` at a start | `enable` under `WantedBy=`, with lingering for `'boot'` under user scope                           | `'boot'`: the restart policy starts it with Docker's daemon                                | On apply                                            | `'boot'` under user scope on a Mac. `'login'` on a container or under a cluster. `'boot'` on a container whose `restart` is not `'always'` |
+|  [02]   | `restart`  | `'never'`, `'on-failure'`, `'always'`                           | `'always'` for a container, `'on-failure'` for a daemon | `KeepAlive` absent, `{ SuccessfulExit: false }`, or `true`                                                           | `Restart=` with `RestartSec=`                                                                      | `no`, `on-failure`, `unless-stopped`                                                       | Always, by its controller                           | `'never'` and `'on-failure'` under a cluster                                                                                               |
+|  [03]   | `attempts` | A count, or `'unlimited'`                                       | `'unlimited'`                                           | None, a 10 second `ThrottleInterval` alone                                                                           | `StartLimitIntervalSec=0`, or `StartLimitBurst=` with `StartLimitIntervalSec=infinity` for a count | `on-failure:N` alone                                                                       | None                                                | A count on a Mac. A count with `'always'` on a container. A count under a cluster                                                          |
+|  [04]   | `ready`    | `{ http }`, `{ tcp }`, `{ exec }`, or `'notify'`, with `within` | Ready once started                                      | Probed by the engine                                                                                                 | `Type=notify` for `'notify'`, else probed by the engine                                            | `{ exec }` is a Docker health check, and `{ http }` and `{ tcp }` are probed by the engine | A startup probe for `within`, and a readiness probe | `'notify'` off systemd                                                                                                                     |
+|  [05]   | `stop`     | `{ signal, within }`                                            | `TERM`, 10 seconds                                      | `ExitTimeOut`, `TERM` then `KILL` alone                                                                              | `KillSignal=`, `TimeoutStopSec=`                                                                   | Stop signal and timeout                                                                    | `within` is the termination grace period            | A signal other than `TERM` on a Mac. A signal under a cluster, unless the image states it                                                  |
 
 - A value a supervisor cannot honor is refused at planning, with field, value, and supervisor named
-- Under `scheduling: 'cluster'` the cluster driver reads `keep` into workload settings
+- Docker has one setting for start and restart: a container that must start at boot needs `restart: 'always'`, which is a container's default [85]
+- launchd's `KeepAlive` implies `RunAtLoad`, so `start: 'manual'` on a Mac is `launchctl disable`, and a start enables the job [54]
+- systemd's own start limit is 5 starts in 10 seconds, so `'unlimited'` writes `StartLimitIntervalSec=0`, and a count also counts manual starts [84]
+- `ready` is a start gate at apply: `{ http }` and `{ tcp }` are probed by the engine from outside a container, since a health check runs inside an image that may hold no client
+- Under a cluster the engine waits on the rollout's progress deadline, and a long-running workload restarts always [79]
 - Backoff is no field, and it differs per supervisor: a flat 10 seconds under launchd [54], `RestartSteps=` and `RestartMaxDelaySec=` under systemd, and doubling from 100 milliseconds to one minute under Docker [56]
-- `ready` is a start gate that the engine polls at apply
-- Continuous liveness probes are not offered: of these supervisors a workload controller alone restarts a thing on a failed probe, and the engine is no resident watcher
+- Continuous liveness probes are not offered: the engine is no resident watcher, and no supervisor here gives one to a bare process
 - Sockets handed over by a supervisor are not offered: launchd and systemd pass them by different protocols a program must implement
 - A unit of systemd that reaches its start limit is not restarted, and lingering starts a user's manager at boot [59]
+- An ephemeral lifetime with a `restart` other than `'never'` is refused, since Docker's `AutoRemove` and a restart policy exclude each other
+- A container's logs use Docker's `local` driver, which rotates by default at 20 MB and 5 files, set once in the machine baseline [85]
 - Docker's own setting is `docker: { start: 'login' }` of `local`, and with no value the engine starts Docker on first use
 
 Things that run continuously take `keep` with defaults that fit them:
@@ -456,68 +654,169 @@ Things that run continuously take `keep` with defaults that fit them:
 |  [01]   | Declared daemon                           | Login on `local`, boot on a machine | On failure        | Its `command`                        |
 |  [02]   | Docker on a Mac                           | By the engine, on first use         | On failure        | Size of guest system, start at login |
 |  [03]   | Docker Engine on Linux                    | Boot                                | Always            | Nothing                              |
-|  [04]   | Part instance, self-hosted in a container | With Docker's daemon                | Always            | Stop time limit of a slow store      |
-|  [05]   | App process                               | With Docker's daemon                | Always            | Nothing                              |
-|  [06]   | Worker process                            | With Docker's daemon                | Always            | Stop time limit for work in progress |
-|  [07]   | Reconcile agent, under pull               | Boot                                | Always            | Poll interval                        |
-|  [08]   | Sandbox                                   | Manual                              | Never             | Lifetime                             |
+|  [04]   | Declared container                        | Boot                                | Always            | Its image                            |
+|  [05]   | Part instance, self-hosted in a container | Boot                                | Always            | Stop time limit of a slow store      |
+|  [06]   | App process                               | Boot                                | Always            | Nothing                              |
+|  [07]   | Worker process                            | Boot                                | Always            | Stop time limit for work in progress |
+|  [08]   | Sandbox, development part, fixture        | Manual                              | Never             | Lifetime                             |
 
 ### [08.3]-[DAEMON_FIELDS]
 
 Fields of a daemon beside `keep`, and what each becomes under its supervisor:
 
-| [INDEX] | [FIELD]          | [VALUES]                         | [DEFAULT]                                    | [LAUNCHD]                                               | [SYSTEMD]                                         | [WHERE_NOT_HONORED]                                              |
-| :-----: | :--------------- | :------------------------------- | :------------------------------------------- | :------------------------------------------------------ | :------------------------------------------------ | :--------------------------------------------------------------- |
-|  [01]   | `command`        | Program and its arguments        | Required                                     | `ProgramArguments`                                      | `ExecStart=`                                      | Nowhere: its program is resolved to an absolute path at planning |
-|  [02]   | `binary`         | Present, or `file(...)`          | Present on the host                          | Uploaded to the product's folder                        | Uploaded to the product's folder                  | Stated under a cluster: refused                                  |
-|  [03]   | `scope`          | `'user'`, `'system'`             | `'user'` on `local`, `'system'` on a machine | `~/Library/LaunchAgents` or `/Library/LaunchDaemons`    | `~/.config/systemd/user` or `/etc/systemd/system` | Stated under a cluster: refused                                  |
-|  [04]   | `env`, `secrets` | A map, and references to secrets | None                                         | `EnvironmentVariables`, in a property list of mode 0600 | `EnvironmentFile=` of mode 0600                   | Nowhere                                                          |
-|  [05]   | `cwd`            | A path                           | The product's folder                         | `WorkingDirectory`                                      | `WorkingDirectory=`                               | Nowhere                                                          |
-|  [06]   | `user`           | A name                           | Invoking user, or root                       | `UserName`, system scope alone                          | `User=`, system scope alone                       | Under user scope, or stated under a cluster: refused             |
-|  [07]   | `limits`         | `{ memory, cpus, files }`        | None                                         | Resource limits alone                                   | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=`         | `memory` and `cpus` on a Mac: refused                            |
-|  [08]   | `after`          | Daemon values                    | None                                         | None                                                    | `After=` with `Wants=`                            | On a Mac: refused                                                |
-|  [09]   | `logs`           | `{ max }`, a size                | 50 MB                                        | `StandardOutPath`, with no rotation                     | Journal                                           | On a Mac `tend` rotates                                          |
-|  [10]   | `on`             | Machine value                    | `on` of its environment                      | None                                                    | None                                              | Nowhere                                                          |
+| [INDEX] | [FIELD]          | [VALUES]                         | [DEFAULT]                                    | [LAUNCHD]                                                                                                   | [SYSTEMD]                                         | [WHERE_REFUSED]                                                  |
+| :-----: | :--------------- | :------------------------------- | :------------------------------------------- | :---------------------------------------------------------------------------------------------------------- | :------------------------------------------------ | :--------------------------------------------------------------- |
+|  [01]   | `command`        | Program and its arguments        | Required                                     | `ProgramArguments`                                                                                          | `ExecStart=`                                      | Nowhere: its program is resolved to an absolute path at planning |
+|  [02]   | `binary`         | Present, or `file(...)`          | Present on the host                          | Uploaded to the product's folder                                                                            | Uploaded to the product's folder                  | Nowhere                                                          |
+|  [03]   | `scope`          | `'user'`, `'system'`             | `'user'` on `local`, `'system'` on a machine | `gui/<uid>` with `~/Library/LaunchAgents`, `user/<uid>` over SSH, or `system` with `/Library/LaunchDaemons` | `~/.config/systemd/user` or `/etc/systemd/system` | Nowhere                                                          |
+|  [04]   | `env`, `secrets` | A map, and references to secrets | A default `PATH` alone                       | `EnvironmentVariables`, in a property list of mode 0600                                                     | `EnvironmentFile=` of mode 0600                   | Nowhere                                                          |
+|  [05]   | `cwd`            | A path                           | The product's folder                         | `WorkingDirectory`                                                                                          | `WorkingDirectory=`                               | Nowhere                                                          |
+|  [06]   | `user`           | A name                           | Invoking user, or root                       | `UserName`, system scope alone                                                                              | `User=`, system scope alone                       | Under user scope                                                 |
+|  [07]   | `limits`         | `{ memory, cpus, files }`        | None                                         | Resource limits alone                                                                                       | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=`         | `memory` and `cpus` on a Mac                                     |
+|  [08]   | `after`          | Daemon values                    | None                                         | None                                                                                                        | `After=` with `Wants=`                            | On a Mac                                                         |
+|  [09]   | `logs`           | `{ max }`, a size                | 50 MB                                        | `StandardOutPath`, a file `tend` rotates                                                                    | `StandardOutput=append:`, a file `tend` rotates   | Nowhere                                                          |
+|  [10]   | `on`             | Machine value                    | `on` of its environment                      | None                                                                                                        | None                                              | Nowhere                                                          |
 
-- A container takes `command` and `on` with the same meaning, and its logs take Docker's size options
+- A container takes `command` and `on` with the same meaning
 - `binary` is present or uploaded, and no package of a distribution is installed for a daemon
-- `launchd` has no dependency model and ignores `UserName` for agents [54]
-- Under `scheduling: 'cluster'` the cluster driver reads every field of a daemon that is not refused there into workload settings, and `logs` into node log settings
+- `launchd` has no dependency model and reads `UserName` in the system domain alone [54]
+- Boot against login on launchd is decided by domain and folder, by Homebrew's rule: `system` for root, `user/<uid>` over SSH, and `gui/<uid>` otherwise [81]
+- Every daemon states a default `PATH`, as Lima, Homebrew, and Ollama each set one, and no `ProcessType` is written [81] [82]
+- systemd caps its journal as a whole and never per unit, so a daemon's output goes to a file that `tend` rotates, on Linux as on a Mac [84]
+- Under `scheduling: 'cluster'` every row holds as written, since a K3s node runs systemd
 
 Rules for a consumer:
 - Consumers state values of those fields and never name a supervisor, a unit file, or a property list
 - Every field but `command` has a default, and a daemon declared with `command` alone is complete
-- Supervisor files are generated output, as decision [06] of section 15 states for every tool file
+- Supervisor files are generated output, as decision [06] of section 16 states for every tool file
 - Project-specific choices are values (start at login, size, time limits), and every mechanism is written once
-- Cells of both tables that rest on no page read are listed in section 16
 
 ### [08.4]-[ENGINE]
 
 What the engine does for every daemon, with no field to configure it:
 
-| [INDEX] | [CONCERN]             | [ENGINE_DOES]                                                                                              |
-| :-----: | :-------------------- | :--------------------------------------------------------------------------------------------------------- |
-|  [01]   | Identity              | Names each daemon `zirbana.<backend>.<environment>.<name>`, as launchd label and as unit name              |
-|  [02]   | Removal               | Lists files by that prefix, then boots out or disables and deletes each one no row wants                   |
-|  [03]   | Drift                 | Renders the wanted file and compares its bytes with disk                                                   |
-|  [04]   | Loaded against wanted | Carries a hash of a spec as an environment variable of a daemon and as a label of a container              |
-|  [05]   | Update                | `bootout` then `bootstrap` on launchd, and `daemon-reload` then restart on systemd                         |
-|  [06]   | Own jobs              | Installs a versioned copy of itself in its own folder, since a unit cannot point into a project's packages |
-|  [07]   | Files                 | Writes property lists and units itself, as `ARCHITECTURE.md` section 02.2 states                           |
+| [INDEX] | [CONCERN]             | [ENGINE_DOES]                                                                                                                       |
+| :-----: | :-------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Identity              | Names each daemon `zirbana.<backend>.<environment>.<name>`, as launchd label and as unit name                                       |
+|  [02]   | Removal               | Lists files by that prefix, then boots out or disables and deletes each one no row wants                                            |
+|  [03]   | Drift                 | Renders the wanted file and compares its bytes with disk                                                                            |
+|  [04]   | Loaded against wanted | Carries a hash of a spec as an environment variable of a daemon and as a label of a container                                       |
+|  [05]   | Update                | On launchd `bootout`, a wait until the job has left, `enable`, then `bootstrap`. On systemd `daemon-reload`, `enable`, then restart |
+|  [06]   | Status                | Reads `launchctl list <label>` on launchd, and a unit's own properties on systemd                                                   |
+|  [07]   | Own copy              | Installs a versioned copy of itself in its own folder, since a unit cannot point into a project's packages                          |
+|  [08]   | Files                 | Writes property lists and units itself, as `ARCHITECTURE.md` section 02.2 states                                                    |
 
 - Any change converges by restart, and update behavior is no field
 - Docker changes restart policy and resources of a container in place and recreates it for anything else [58]
-- Status of a unit comes from systemd's own properties, and a status source on launchd is owed as a trial of section 16, since output of `launchctl print` is no stable interface [55]
+- Output of `launchctl print` is no stable interface [55], and `launchctl list <label>` is the status source a long-lived peer reads [81]
 
 ### [08.5]-[TEND]
 
-`tend` is one timer job per host, owned by this product:
-- It sweeps expiry of containers, as section 10 states
-- It rotates logs of daemons on a Mac, where launchd writes a file and rotates nothing
-- It is a daemon the product declares for itself, on this computer and in the baseline of each machine
+`tend` is one timer per host, owned by this product, and it is no daemon of the daemon kind:
+- The supervisor driver writes it: a systemd timer with `OnCalendar=` and `Persistent=true`, and on a Mac a launchd job with `StartCalendarInterval`
+- Both catch up a run missed while a computer slept or was off [54] [84]
+- The timer runs the engine's own `tend` command
+- It sweeps expiry of containers, as section 11 states
+- It removes orphaned fixtures and ephemeral things whose session is gone, as section 12 states
+- It rotates log files of daemons
+- It sits on this computer and in the baseline of each machine
 - It is why no resident agent is needed for expiry on a computer that no scheduled run reaches
 
-## [09]-[WORKERS]
+## [09]-[APPS_AND_IMAGES]
+
+An app's source value names its project folder on a named base, never a build output. The engine builds that folder into an image inside a container, and an app reaches a machine as a registry reference by digest.
+
+### [09.1]-[BUILD]
+
+Source values, as `SHAPE.md` section 03.3 draws each:
+
+| [INDEX] | [SOURCE]                    | [NAMES]                              | [DEFAULT_BUILD]              | [RECIPE_OF_ITS_PACKAGE_MANAGER]                                                             |
+| :-----: | :-------------------------- | :----------------------------------- | :--------------------------- | :------------------------------------------------------------------------------------------ |
+|  [01]   | `node(folder, { build })`   | A package folder of a pnpm workspace | The package's `build` script | `pnpm fetch` from the lockfile, offline install, build, `pnpm --filter <app> --prod deploy` |
+|  [02]   | `python(folder, { build })` | A project folder of a uv workspace   | None                         | `uv sync --frozen --no-install-workspace`, copy, `uv sync --locked --no-editable`           |
+|  [03]   | `dotnet(project)`           | A project file                       | `dotnet publish`             | `dotnet publish -a $TARGETARCH` in a build-platform stage                                   |
+|  [04]   | `rust(folder, { bin })`     | A crate folder and its binary        | The binary Cargo names       | `cargo build --release --locked` under cache mounts for the registry and `target`           |
+|  [05]   | `files(folder)`             | A folder that needs no build         | None                         | Copied onto the file-server image                                                           |
+|  [06]   | `files(folder, { from })`   | The output folder of a base's build  | That base's own              | That base's build runs, and the named output folder is served                               |
+|  [07]   | `image(reference)`          | An image by digest                   | None                         | None: built by a consumer's own means                                                       |
+
+- The engine generates a multi-stage Dockerfile in memory per base and sends it through Docker's build API, which decision [06] of section 16 allows as it does every generated tool file
+- Each base follows its package manager's own published recipe, and nothing is built on the deploying computer's own toolchain
+- A Node or Python install made on a Mac holds Mac-only native code and is wrong in a Linux image: uv's guide states that a virtual environment "is platform specific" [94]
+- `build` is an argument list run inside the build stage after the install
+- A consumer states `build` only where a workspace tool owns the build (`build: ['pnpm', 'nx', 'build', 'portfolio']`), and that is where a consumer names such a tool
+- The engine finds the workspace root by the base's lockfile at or above the folder
+- The build context is the committed tree, the files Git tracks, so a laptop and CI build the same input, by Kamal's clean-clone rule [62]
+- No `.dockerignore` and no build file is written by a consumer
+- Toolchain versions come from each ecosystem's own fields (`packageManager` and `engines`, `requires-python`, `TargetFramework`, `rust-toolchain.toml`), else from the catalog's newest stable
+- Base images are pinned by digest in one pin file per base, as members are
+- `image(reference)` is the one escape, and no Dockerfile field exists
+- Build caches are cache mounts inside Docker, never a host's caches
+
+Form of a generated Dockerfile, for `node('./apps/portfolio')`, whose exact text is the engine's:
+
+```dockerfile
+FROM node:26-slim@sha256:<pin> AS build
+WORKDIR /repo
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+RUN --mount=type=cache,target=/store pnpm fetch --store-dir /store
+COPY . .
+RUN --mount=type=cache,target=/store pnpm install --offline --frozen-lockfile --store-dir /store
+RUN pnpm --filter portfolio run build
+RUN pnpm --filter portfolio --prod deploy /out
+FROM node:26-slim@sha256:<pin>
+WORKDIR /app
+COPY --from=build /out .
+```
+
+Routes refused as the main path, each a peer of `research/builder-review.md`:
+
+| [INDEX] | [ROUTE]                            | [PEERS]                         | [REFUSED_BECAUSE]                                                                                                                                     |
+| :-----: | :--------------------------------- | :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Detection by an outside builder    | Railpack                        | Version 0.x, detection and base images would belong to an outside project, and one provider serves one context root where a polyglot root has several |
+|  [02]   | Buildpacks                         | Cloud Native Buildpacks, Paketo | A second toolchain, and Paketo's Node buildpack lists no pnpm                                                                                         |
+|  [03]   | A Dockerfile a consumer owns       | Kamal, SST, Fly.io              | A build file a consumer writes and keeps                                                                                                              |
+|  [04]   | A host build with layer assembly   | .NET SDK, ko, Jib, Encore       | Sound only where output is portable                                                                                                                   |
+|  [05]   | A host install patched per package | SST, Alchemy                    | A hand-kept list of native packages                                                                                                                   |
+
+Rows rest on source [95]. Outside the first build: build-time settings that a bundler bakes into an image, private-registry tokens as build secrets, and layer assembly without a daemon as a fast path for .NET.
+
+### [09.2]-[IMAGES]
+
+Platform:
+- An image is built for its machine's architecture, and emulation is never chosen
+- Stages whose output is portable (a Node bundle, .NET) run on the building daemon's own platform
+- Stages that produce architecture-specific files run on a daemon of the target's architecture: this computer's when it matches, else the target machine's own daemon, over the SSH connection the engine already holds, as Kamal's `remote` builder does [62]
+- The generated workflow picks a runner of the machine's architecture
+
+Rebuild:
+- A rebuild is decided by a hash of an app's inputs, its context and its generated Dockerfile, carried as a label on the image
+- An image digest decides nothing, since identical builds can differ in digest
+- `plan` compares hashes, and only `apply` builds
+- `up` runs apps through `exec` with no image
+
+Transport:
+- Every app image is a registry reference by digest
+- Under `'machine'` the registry is tunnelled: a registry on the deploying computer, reached from each machine by an SSH remote forward, which is Kamal's mechanism [62]
+- A tunnelled registry needs no account resource
+- Under `'cluster'` a registry is an account resource, since a node has no Docker daemon to load into
+
+### [09.3]-[RELEASES]
+
+Replacing a release of an app process follows one sequence, which is kamal-proxy's [63]:
+1. Start the new container beside the old, with no published port
+2. Gate on its health
+3. Switch the proxy's route to it
+4. Drain the old one
+5. Stop the old one
+
+- A process with no port follows that order without the route: start, gate on health, then stop the old one
+- Stop-first applies to a process that holds a host port and to a single holder of a volume, which is Uncloud's rule [64]
+- Settings and connection values reach a release as its variables, and a changed value is a new release
+- Structure changes that add are applied before a release starts, and changes that remove after the old release has stopped
+- A part instance is no release: Kamal states the same of its accessories, which a deploy leaves alone [16]
+
+## [10]-[WORKERS]
 
 Worker names separate things, and none is a catalog category:
 - Worker process is a process type of an app: twelve-factor gives HTTP requests to a web process and background tasks to a worker process [39]
@@ -529,19 +828,25 @@ The worker builder is neutral and knows nothing of infrastructure. `SHAPE.md` se
 
 What each source needs and promises as a process of an app:
 
-| [INDEX] | [SOURCE]   | [NEEDS]                                                | [PROMISES]                                                                                    |
-| :-----: | :--------- | :----------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
-|  [01]   | `queue`    | Queue share under `needs`                              | At least once, no ordering, a lease renewed while a handler runs, a dead place after attempts |
-|  [02]   | `stream`   | Stream share under `needs`                             | Replay from a position, and order for one reader per stream                                   |
-|  [03]   | `schedule` | Timer in that process, and a lock store under replicas | Refusal at process start, by name, when replicated with no lock store                         |
-|  [04]   | `request`  | A port of its own on its process row                   | A listener apart from the app's server                                                        |
-|  [05]   | `memory`   | Nothing beyond that process                            | Work with no broker                                                                           |
+| [INDEX] | [SOURCE]   | [NEEDS]                                          | [PROMISES]                                                                                    | [MECHANISM]                                                                                            |
+| :-----: | :--------- | :----------------------------------------------- | :-------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------- |
+|  [01]   | `queue`    | Queue share under `needs`, or `memory()`         | At least once, no ordering, a lease renewed while a handler runs, a dead place after attempts | A visibility timeout per message, and a read count as attempts                                         |
+|  [02]   | `stream`   | Stream share under `needs`                       | Replay from a position, and order for one reader                                              | The worker's name as consumer group, its position in the store, and a lease key that allows one reader |
+|  [03]   | `schedule` | A cron expression and the queue it enqueues into | Each time slot enqueued once                                                                  | A store-side dedup per slot, as Graphile Worker, pg-boss, and BullMQ do [89]                           |
 
-- `concurrency` above one on a `stream` source is refused, since a stream read by a group of consumers spreads its entries across them
+- `memory()` is a constructor, and what it returns is a queue with no store: the same fields and promises with no durability
+- A memory queue is the test mode and the form for a program with no backend, as Apalis, Oban, and River each offer one for tests
+- No source listens for HTTP: no worker library read has an HTTP listener as a source, and a webhook is a route of the app's own server that calls `send`
+- A schedule is correct under replicas with no knowledge of replicas, since the store deduplicates each slot
+- A schedule's queue belongs to its worker alone, and cron is read in UTC
+- A schedule over a memory queue is single-process, and its promise says so
+- One worker reads one queue in one program, and a second is refused by name
+- Records of a stream arrive in batches, and a start position is a field
+- `concurrency` above one on a `stream` source is refused, and under replicas all but one replica of a stream worker idle on the lease
+- Lease renewal stops when a handler's `timeout` passes, and the old handler may still be running
 - `timeout` is cooperative: it reaches a handler through its language's own cancellation
+- Cancel and shutdown reach a language through poll, as Temporal's core delivers them [91]
 - An option a member cannot honor is refused by name
-- Replicas of one process share one lock store for a `schedule` source, a `queue` lease is per message, and a `stream` allows one reader per stream
-- Those rules are what make a worker correct under replicas, on a machine and in a cluster alike
 - `research/packaging-and-workers.md` records what each store means for a lease, for ordering, and for a dead place
 
 How a worker meets a backend, with neither side knowing the other's logic:
@@ -549,120 +854,147 @@ How a worker meets a backend, with neither side knowing the other's logic:
 - Needs of an app are shared by every process of that app
 - Image, restart policy, credentials, telemetry endpoint, and queue address are derived, and no row states them
 - Nothing about a worker's schedule or queue reaches a deploy: a worker process is long-running, and its sources run inside it
-- A process with no port is replaced by stopping it and then starting its successor, so one copy holds a schedule
 - A path inside one port is app code, and a path that splits one host name across processes is a declared route
-- The library's link to a backend is plain data: what an app's accessor returns, or an address
-- Sending is part of the library, and a process that only sends also loads its native core
+- The library's link to a backend is plain data: what an app's accessor returns, `{ store, url, name }`, or that value stated by hand
+- Sending is part of the library and goes through its core, and with the default store it is also one public SQL function, as section 06.6 states
+- River, pg-boss, and Graphile Worker likewise let a caller enqueue inside its own transaction [89]
+- A payload is JSON on the wire, typed where each language wraps a queue, with no schema across languages, as no peer ships one
 
-Redis is no requirement of a worker. A `queue` source needs a member of row [07] of section 06, and PostgreSQL, a cache member with durable delivery, or a vendor queue can each answer it.
+Redis is no requirement of a worker. A `queue` source needs a member of row [07] of section 06.1, and a `stream` source one of row [08].
 
 Encore shows declared sources in production: an app declares Pub/Sub topics and cron jobs in code, runs them in memory locally, and gets vendor queues when deployed [06].
 
-## [10]-[LIFETIMES]
+## [11]-[LIFETIMES]
 
 Lifetime states when a thing stops existing, and it has three values:
-- Ephemeral: removed when it stops or when its caller is gone
+- Ephemeral: removed when it stops or when its session's last connection closes
 - Expiring: removed after a stated time, which a stated condition (activity) can renew
 - Stable: removed by a stated act of a person alone
 
 Lifetime belongs to an instance, never to a category. One catalog member serves every row below:
 
-| [INDEX] | [KIND]           | [LIFETIME]           | [CREATED_BY]       | [ENDS_WHEN]               | [DATA]                 | [STATE_UNIT]        |
-| :-----: | :--------------- | :------------------- | :----------------- | :------------------------ | :--------------------- | :------------------ |
-|  [01]   | Account resource | Stable               | Reconcile          | Never, removal is refused | Protected              | Account             |
-|  [02]   | Machine          | Stable               | Reconcile          | Row removed and retired   | On volumes and backups | One per machine     |
-|  [03]   | Part instance    | Stable               | Reconcile          | Row marked retired        | Outlives versions      | One per environment |
-|  [04]   | App release      | Stable               | Reconcile on merge | Next release replaces it  | In its shares          | One per app         |
-|  [05]   | Sandbox          | Expiring, or stable  | One command        | Stated time, or by hand   | Disposable             | None of a backend   |
-|  [06]   | Development part | Ephemeral, or stable | `up`               | Session end, or kept      | Disposable             | None                |
-|  [07]   | Fixture          | Ephemeral            | Test process       | Scope end, or caller gone | None                   | None                |
+| [INDEX] | [KIND]           | [LIFETIME]                       | [CREATED_BY]       | [ENDS_WHEN]                          | [DATA]                 | [STATE_UNIT]        |
+| :-----: | :--------------- | :------------------------------- | :----------------- | :----------------------------------- | :--------------------- | :------------------ |
+|  [01]   | Account resource | Stable                           | Reconcile          | Never, removal is refused            | Protected              | Account             |
+|  [02]   | Machine          | Stable                           | Reconcile          | Row removed and retired              | On volumes and backups | One per machine     |
+|  [03]   | Part instance    | Stable                           | Reconcile          | Row marked retired                   | Outlives versions      | One per environment |
+|  [04]   | App release      | Stable                           | Reconcile on merge | Next release replaces it             | In its shares          | One per app         |
+|  [05]   | Sandbox          | Expiring, or stable              | One command        | Stated time, or by hand              | Disposable             | None of a backend   |
+|  [06]   | Development part | Ephemeral container, kept volume | `up`               | Session end                          | Kept on its volume     | None                |
+|  [07]   | Fixture          | Ephemeral                        | Test process       | Scope end, or last connection closed | None                   | None                |
 
 Reasons for each boundary:
 - State units follow lifetimes, since a plan for one unit cannot destroy things of another
 - Removing a stateful row never deletes data: removal marks an instance retired, and deletion is a separate stated act
 - Rows [05] to [07] never enter a state unit of a backend, which keeps a failed test or closed editor from changing one
-- Aspire names two lifetimes for row [06]: session ends with its host process, persistent survives it and is recreated when configuration changes [05]
+- Row [06] is Aspire's default: a container that ends with its session, over a volume that stays [05]
+- `ephemeral` and `expiring` are refused under a cluster by name
 
 Row [05] is a container made on a whim, designed as follows:
 - One command takes a part value or an image, and returns connection values
+- It is an application container [15]
+- It runs on this computer unless `on` names a machine
 - It sits outside every environment, and labels on its container are its record
 - Its lifetime is expiring by default and stable where stated
-- Where it runs is question [09] of section 15, and what counts as activity that renews it is question [10]
 - No sandbox receives production credentials or a share of a production instance
-- Sandboxes for installing tools are system containers or virtual machines, and a sandbox of one part is an application container [15]
 
 Where expiry is kept, for every container with a lifetime:
 - Policy and first deadline are labels, which Docker fixes for the life of a container [57]
-- A renewed deadline is one marked file per thing, on the host that runs it
+- A renewed deadline is one marked file per thing, on the host where `tend` runs
 - A lost file falls back to the label, so a loss fails toward removal
 - `tend` of section 08.5 sweeps each host and removes what has expired
+- An ephemeral container is created with Docker's `AutoRemove`, so a stop removes it with no sweep
 - Lifetimes apply to containers, and a declared daemon has none
 
-Existing forms of each part: Coder creates workspaces from templates and stops or deletes idle ones [14], Incus deletes an ephemeral instance when it stops [15], and Pulumi destroys a stack at a stated time [20]. Dormancy deletion in Coder and time-to-live stacks in Pulumi are paid features [14] [20], which leaves expiry to a sweep of this product.
+What renews an expiring thing, as `renew: 'activity'`:
+- An act through the engine: `connect`, `exec`, or `logs`
+- A change in the container's network counters between two sweeps of `tend`
+- A renewal bumps a deadline in steps, and only near that deadline, which is Coder's rule [86]
+- Modal counts a running `exec` and an open tunnel connection as activity, and E2B a stated act alone [87]
 
-## [11]-[TESTS]
+Existing forms of each part: Coder creates workspaces from templates and stops or deletes idle ones [14], Incus deletes an ephemeral instance when it stops and has no expiry key for an instance [15], and Pulumi destroys a stack at a stated time [20]. Dormancy deletion in Coder and time-to-live stacks in Pulumi are paid features [14] [20], which leaves expiry to a sweep of this product.
+
+## [12]-[TESTS]
 
 Rules for fixtures:
 - Fixtures are ephemeral: the engine starts one for a scope of test code and removes it at that scope's end, and no state unit knows it
-- A killed test process leaves nothing, since an ephemeral thing ends when the engine loses its caller
 - A fixture is the part value an app declares, started from that member's catalog image with its extensions and settings
-- An app's accessor file also names its fixtures by `needs` key, so a test in any language starts one with no declaring code
+- An app's accessor file holds its fixtures by `needs` key, each one the declared part value, so a test in any language starts one without running the definition
 - Tests never reach a development or deployed instance
 - Test dependencies enter a project with their first importing test
 
+Who owns cleanup:
+- One detached engine process per user, on a Unix socket, owns the cleanup of every fixture and ephemeral thing
+- It is keyed by engine version and exits when idle
+- Each caller holds a connection under a session label, and the process counts connections per label
+- After the last connection of a label closes, it removes every container, volume, and network of that label
+- It sits outside its caller's process tree, so a killed test, an interrupt, or a cancelled CI run that kills a whole process group leaves it running
+- Both peers that solve this place the owner outside the tree: Testcontainers' Ryuk in a container that counts connections, and Aspire's orchestrator started detached with its caller's process id [67] [68]
+- One Ryuk serves every Testcontainers language, and a Rust library with in-process cleanup alone leaks on an uncatchable kill [67]
+- Containers are created with Docker's `AutoRemove`, and `tend` is the backstop for whatever outlives that process
+
 Choice by what a test needs:
 
-| [INDEX] | [TEST_NEEDS]                             | [USES]                                          |
-| :-----: | :--------------------------------------- | :---------------------------------------------- |
-|  [01]   | Logic alone                              | No fixture                                      |
-|  [02]   | SQL with no extension or server behavior | In-process engine                               |
-|  [03]   | Database on a production-like server     | One server per run, one fresh database per test |
-|  [04]   | Control of a server process              | One container per test                          |
+| [INDEX] | [TEST_NEEDS]                             | [USES]                                                               | [STATED_AS]                                 |
+| :-----: | :--------------------------------------- | :------------------------------------------------------------------- | :------------------------------------------ |
+|  [01]   | Logic alone                              | No fixture                                                           | Nothing                                     |
+|  [02]   | SQL with no extension or server behavior | In-process engine                                                    | A test's own choice, outside this product   |
+|  [03]   | Database on a production-like server     | One server per test run, one fresh database per test from a template | `fixture(part)`, the default for PostgreSQL |
+|  [04]   | Control of a server process              | One container per scope                                              | `fixture(part, { instance: 'own' })`        |
 
 Evidence per row:
 - Row [02]: PGlite is PostgreSQL compiled to WASM inside a client library, started and discarded per test [26]
-- Row [03]: Encore creates separate test databases with `fsync` off and in-memory files [06]
-- Row [03]: Testcontainers restores a PostgreSQL snapshot between tests [19]
+- Row [03]: Encore serves test databases from one cluster with a template database per run (`CREATE DATABASE … TEMPLATE`) [69]
+- Row [03]: Testcontainers restores a PostgreSQL snapshot between tests by a template database [19]
 - Row [03]: Aspire starts its whole app model for a test on random ports and removes it on dispose [05]
 - Row [04]: tests that pause a server or cut its network need a container no other test shares
 
-Testcontainers proves rows [03] and [04] as a library: containers are declared in test code, and a reaper container removes leftovers [19]. It is one library and one reaper per language, and here the engine does that work once for every language, so no second container library enters a project. GitHub service containers fail the requirements: they are workflow YAML, need a Linux runner, and exist in CI alone [25].
+Testcontainers proves rows [03] and [04] as a library: containers are declared in test code, and a reaper container removes leftovers [19]. It is one library per language, and here the engine does that work once for every language, so no second container library enters a project. GitHub service containers fail the requirements: they are workflow YAML, need a Linux runner, and exist in CI alone [25].
 
-## [12]-[RECONCILIATION]
+## [13]-[RECONCILIATION]
 
 OpenGitOps states four properties: desired state is declarative, versioned and immutable, pulled automatically, and continuously reconciled [23].
 
 Path from a declaration to reality:
-1. Pull requests change rows, and CI plans every affected state unit, posts each plan, and fails where a committed accessor file is stale
+1. Pull requests change rows, and CI plans every affected state unit, posts each plan, and fails where a committed accessor file or the workflow file is stale
 2. Merge to a main branch plans those units again and applies each in dependency order: account, machines, environments, apps
 3. Scheduled runs plan every unit and report drift, and `tend` on each host removes expired things
 4. A failed apply stops its unit where it failed and fails its run, and the next plan reads what exists
 
 No person types a deploy command on that path. Pulumi offers scheduled drift detection with remediation as a paid feature [20], and here a scheduled plan of the engine does that work.
 
-Drivers of the engine reconcile, and `ARCHITECTURE.md` section 02 states what each reaches and which record it keeps. Limits of what a scheduled plan sees:
-- Drift is found in what a driver reads: labelled Docker objects, marked files and units on a machine, cluster objects, and vendor resources in state
-- A thing made by hand beside those (a package, an unmarked file, an unlabelled container) is unseen
-- A change on a machine stays until the next scheduled run, unless question [01] of section 15 settles on pull
+Reconciliation is push:
+- A person's computer or a CI run reaches each machine and applies, and no agent on a machine polls a repository
+- Every deploy peer read pushes: Kamal, Coolify, Dokploy, and Uncloud [62] [64] [65]
+- `tend` already runs on each host for what must happen between runs
+- comin shows pull as a resident agent that polls Git from each NixOS machine [09], and it fits no fixed baseline on a stock distribution
+- A change made by hand on a machine stays until the next scheduled run
 
-One entry serves every caller. Local development, CI, and scheduled runs call the engine with an environment name, and nothing is done once in a workflow file, again in a shell script, and again in a build tool. A delivery workflow file in a consuming repository is generated output that no person edits, as decision [06] of section 15 states for every tool file. It is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form, and it is no workflow builder. What writes it and keeps it current is question [06] of `SHAPE.md` section 10.
+Drivers of the engine reconcile, and `ARCHITECTURE.md` section 02 states what each reaches and which record it keeps. Limits of what a scheduled plan sees:
+- Drift is found in what a driver reads: labelled Docker objects, marked files and units on a machine, shares inside a running server, cluster objects, and vendor resources in state
+- A thing made by hand beside those (a package, an unmarked file, an unlabelled container) is unseen
+- A stateful instance whose machine or form changes with no move stated is refused by name, and no plan moves data by itself
+
+One entry serves every caller. Local development, CI, and scheduled runs call the engine with an environment name, and nothing is done once in a workflow file, again in a shell script, and again in a build tool. A delivery workflow file in a consuming repository is generated output that no person edits, as decision [06] of section 16 states for every tool file. It is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form, and it is no workflow builder. `generate` writes it with the accessor files, and the plan run's stale check guards it.
 
 Operations take a name and nothing else:
 
-| [INDEX] | [OPERATION] | [INPUT]                           | [DERIVED_FROM_STATE]                                          |
-| :-----: | :---------- | :-------------------------------- | :------------------------------------------------------------ |
-|  [01]   | Connect     | Machine or instance name          | Address, user, key, host key, client program                  |
-|  [02]   | Logs        | Machine, instance, app, or daemon | Log source and time range default                             |
-|  [03]   | Exec        | Name and command                  | Same as connect                                               |
-|  [04]   | Sandbox     | Part or image, lifetime           | Connection values, and a place by question [09] of section 15 |
-|  [05]   | Plan        | Nothing or one unit name          | Affected units                                                |
+| [INDEX] | [OPERATION] | [INPUT]                           | [DERIVED_FROM_STATE]                                            |
+| :-----: | :---------- | :-------------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Connect     | Machine or instance name          | Address, user, key, host key, client program                    |
+|  [02]   | Logs        | Machine, instance, app, or daemon | Log source and time range default                               |
+|  [03]   | Exec        | Name and command                  | Same as connect                                                 |
+|  [04]   | Sandbox     | Part or image, lifetime, and `on` | Connection values, on this computer unless `on` names a machine |
+|  [05]   | Plan        | Nothing or one unit name          | Affected units                                                  |
 
 Starting from nothing has an irreducible manual part:
 - One person opens vendor accounts and creates one credential in each
-- That person places each credential in one secret store, and names that store under `account`
-- A backend with only `local` or owned machines needs nothing more: its stored state sits in files under that person's home
-- Any other backend names one bucket under `account`, which that person creates, since no unit can create the store its own record sits in
-- The root key of stored state lives in that secret store, or in a key file under home for `local`
+- That person places each credential in one secret store, under its provider's own variable name (`HCLOUD_TOKEN`), and names that store under `account`
+- The engine reads each credential by that name and passes it to OpenTofu
+- A backend with `local` alone needs nothing more: its stored state sits in files under that person's home
+- Any environment with machines names one bucket under `account`, which that person creates, since no unit can create the store its own record sits in
+- A bucket serves owned machines too: a CI run that applies on merge holds no file from a person's home
+- The root key of stored state lives in that secret store, or in a key file under home for `local`, and it feeds OpenTofu's state encryption [93]
 - That person runs a first apply from their own computer, since no CI identity exists before it
 - Bootstrap unit creates secret-store configs, repository settings, and CI identity from those credentials
 - Reconciliation by CI takes every later change
@@ -670,212 +1002,268 @@ Starting from nothing has an irreducible manual part:
 
 Other systems carry such a step: nixos-anywhere needs SSH access to an existing machine [10], and Radius needs a Kubernetes cluster for its control plane [01].
 
-Push and pull are both in use. CI pushing over a private network gives declarative, versioned, and scheduled reconciliation. Pull needs an agent on each machine: comin polls a Git repository from each NixOS machine and deploys a commit within 60 seconds [09]. Uncloud takes the opposite position and prefers imperative operations over reconciliation [17]. Question [01] of section 15 holds that choice.
+## [14]-[PRIOR_SYSTEMS]
 
-## [13]-[PRIOR_SYSTEMS]
+Search covered systems found by description through web search on 2026-11-12, then documentation of each row, and on 2026-11-14 the source of the rows that `research/builder-review.md` records:
 
-Search covered systems found by description through web search on 2026-11-12, then documentation of each row:
-
-| [INDEX] | [SYSTEM]       | [PROVES]                                                      | [STOPS_AT]                               |
-| :-----: | :------------- | :------------------------------------------------------------ | :--------------------------------------- |
-|  [01]   | Radius         | Type as interface, recipe per environment                     | Kubernetes control plane, YAML and Bicep |
-|  [02]   | Score          | Workload file with typed resource requests                    | YAML, generates files, applies nothing   |
-|  [03]   | Crossplane     | Custom types over continuous reconciliation                   | Kubernetes, YAML                         |
-|  [04]   | Humanitec      | Most specific definition wins per context                     | Vendor product                           |
-|  [05]   | Aspire         | App model in C# or TypeScript for run, test, and deploy       | No machine or account level              |
-|  [06]   | Encore         | Resources declared in app code, test databases                | Own framework, cloud through its service |
-|  [07]   | SST            | Typed links from resource to runtime code                     | AWS and Cloudflare components            |
-|  [08]   | NixOS          | Machine and services whole in code                            | Nix language, no vendor resources        |
-|  [09]   | comin          | Pull reconciliation of machines from Git                      | NixOS and nix-darwin                     |
-|  [10]   | nixos-anywhere | Unattended install over SSH                                   | Needs a reachable machine                |
-|  [11]   | CloudNativePG  | Extensions by name from an image catalog                      | Kubernetes 1.33 or later, PostgreSQL 18  |
-|  [12]   | Pigsty         | PostgreSQL distribution with presets                          | Ansible inventory, one capability        |
-|  [13]   | Dagger         | Containers and services in code, values passed across modules | Pipeline lifetime                        |
-|  [14]   | Coder          | Template once, instance per request, idle stop                | Development workspaces                   |
-|  [15]   | Incus          | System container, application container, VM under one command | Imperative commands                      |
-|  [16]   | Kamal          | Accessories on named machines                                 | YAML, accessories outside deploys        |
-|  [17]   | Uncloud        | Machines joined without a control plane                       | Compose files, imperative by choice      |
-|  [18]   | Dokploy        | Databases and apps on own machines                            | State in its database, dashboard first   |
-|  [19]   | Testcontainers | Test-lifetime containers declared in test code                | Tests alone                              |
-|  [20]   | Pulumi Cloud   | Scheduled drift runs, stacks with expiry                      | Paid tiers                               |
+| [INDEX] | [SYSTEM]                          | [PROVES]                                                                                     | [STOPS_AT]                                                |
+| :-----: | :-------------------------------- | :------------------------------------------------------------------------------------------- | :-------------------------------------------------------- |
+|  [01]   | Radius                            | Type as interface, recipe per environment                                                    | Kubernetes control plane, YAML and Bicep                  |
+|  [02]   | Score                             | Workload file with typed resource requests                                                   | YAML, generates files, applies nothing                    |
+|  [03]   | Crossplane                        | Custom types over continuous reconciliation                                                  | Kubernetes, YAML                                          |
+|  [04]   | Humanitec                         | Most specific definition wins per context                                                    | Vendor product                                            |
+|  [05]   | Aspire                            | App model in C#, TypeScript, or Python for run, test, and deploy                             | No machine or account level                               |
+|  [06]   | Encore                            | Resources declared in app code, test databases                                               | Own framework, cloud through its service                  |
+|  [07]   | SST                               | Typed links from resource to runtime code                                                    | AWS and Cloudflare components                             |
+|  [08]   | NixOS                             | Machine and services whole in code                                                           | Nix language, no vendor resources                         |
+|  [09]   | comin                             | Pull reconciliation of machines from Git                                                     | NixOS and nix-darwin                                      |
+|  [10]   | nixos-anywhere                    | Unattended install over SSH                                                                  | Needs a reachable machine                                 |
+|  [11]   | CloudNativePG                     | Extensions by name from an image catalog, upgrades run by an operator                        | Kubernetes 1.35 or later for image volumes, PostgreSQL 18 |
+|  [12]   | Pigsty                            | PostgreSQL distribution with presets                                                         | Ansible inventory, one capability                         |
+|  [13]   | Dagger                            | Containers and services in code, values passed across modules                                | Pipeline lifetime                                         |
+|  [14]   | Coder                             | Template once, instance per request, idle stop                                               | Development workspaces                                    |
+|  [15]   | Incus                             | System container, application container, VM under one command                                | Imperative commands                                       |
+|  [16]   | Kamal                             | Accessories on named machines, releases switched by its proxy, a registry tunnelled over SSH | YAML, a Dockerfile, no Kubernetes                         |
+|  [17]   | Uncloud                           | Machines joined without a control plane, placement as a list                                 | Compose files, imperative by choice                       |
+|  [18]   | Dokploy                           | Databases and apps on own machines                                                           | State in its database, Swarm on every server              |
+|  [19]   | Testcontainers                    | Test-lifetime containers declared in test code, one reaper outside the test                  | Tests alone                                               |
+|  [20]   | Pulumi Cloud                      | Scheduled drift runs, stacks with expiry                                                     | Paid tiers                                                |
+|  [21]   | Alchemy                           | Machines, Docker, secrets, and a code host in one language, with plan and drift              | TypeScript alone, own client per vendor                   |
+|  [22]   | Dokku                             | One app model on plain machines and on K3s                                                   | Apps alone, a registry and cert-manager under K3s         |
+|  [23]   | Docker Compose                    | Labels and a frozen config hash as the only record                                           | One daemon, YAML                                          |
+|  [24]   | Railpack, Cloud Native Buildpacks | Image from source with no build file                                                         | Detection outside the product, or a second toolchain      |
 
 Nearest whole systems:
+- Alchemy covers account resources, machines, and containers in code with plan and drift, in one language [60]
 - Aspire with its Radius target joins an app model in code to recipes per environment, as a prototype that needs Kubernetes [05]
 - NixOS with comin and nixos-anywhere covers machine, services, install, and reconciliation [08] [09] [10]
 - NixOS lacks hosted forms, account resources, and app requests
 
-Aspire states its own boundary: it is no cloud provider or production runtime [05]. Its Docker Compose target writes files and applies them with a container runtime where its CLI runs [05].
+Aspire states its own boundary: it is no cloud provider or production runtime [05]. Its Docker Compose target writes files and applies them with a container runtime where its CLI runs [05]. Aspire shipped a container resource republished as a hosted one and marks that route obsolete, in favour of a separate hosted resource type [68], which is why option marking per form exists before any hosted form here.
 
-## [14]-[COSTS]
+Absence of one system covering every level holds for the rows of this section alone.
+
+## [15]-[COSTS]
 
 Costs of the unbuilt part, each with its evidence:
 - Catalogs are maintained products: each member and form is code that follows upstream releases and runs major upgrades of stored data [24]
+- Bases are maintained too: each follows its package manager's recipe and its base image
 - Shared interfaces narrow to what every form offers, and a feature of one vendor has no place in a shared row
 - Changed rows move no data: twelve-factor swapping concerns app code [21], and moving a database between forms or machines is a migration
-- A changed placement or form moves no data unless a move is stated, and what a plan then does is question [06] of section 15
+- A changed placement or form of a stateful instance is refused until a move is stated
 - Machines under `'machine'` have no scheduler, which leaves placement, restart, and replacement of a release to the engine
 - One machine has no failover, and a major upgrade of a stateful part there stops that part while it runs
 - Radius, Crossplane, and CloudNativePG stand on Kubernetes [01] [03] [11], and Score needs none and generates files without running them [02]
 - Each scheduling choice an environment can state doubles self-hosted forms of every member, and each added member multiplies them again
+- A cluster adds a registry, cert-manager, and a storage class to what an account and an environment hold [61]
 - Machines to cluster moves every stateful instance, which is a data migration and no row edit
 - One schema serves every language, and a changed shape is a change of that contract for every declaring package at once
+- The catalog keeps an image of each major of a stateful part that it can upgrade from
+- A prerelease of a part that stores data carries tools that state no support for it yet, which the trials of `ARCHITECTURE.md` section 09 run
 - Companies selling infrastructure derived from code closed or stalled: Wing Cloud shut down in April 2025 [28]
 - Klotho published its newest release on 2024-08-21 [29]
 - Aspire and Encore published releases in November and October 2026 [05] [06]
 
 Scope that keeps cost bounded: members a first consumer requests, one self-hosted form each until the last build step adds its cluster form, declaring in one language first, and a hosted form only where that consumer uses one.
 
-## [15]-[DECISIONS]
+## [16]-[DECISIONS]
 
 Decisions of `BRIEF.md` section 10 govern. Decided for the model, each with its reason:
 
-| [INDEX] | [DECISION]                                                                                                                | [REASON]                                                                                                                |
-| :-----: | :------------------------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Member, form, and instance are separate                                                                                   | Rows [01] to [04] of section 13 separate them                                                                           |
-|  [02]   | Apps request shares, environments own instances                                                                           | Data outlives apps, shares isolate apps                                                                                 |
-|  [03]   | One `hosting` choice per environment, `forms` per category                                                                | One choice stated once, most specific wins                                                                              |
-|  [04]   | Lifetime sits on an instance                                                                                              | One member serves deploy, sandbox, session, and test                                                                    |
-|  [05]   | Machine rows and every non-secret value sit in code                                                                       | Review, history, and types at edit time                                                                                 |
-|  [06]   | Tool files are generated and never parsed                                                                                 | Code is source, files are output                                                                                        |
-|  [07]   | Merge applies, schedule checks drift, no hand deploy                                                                      | Every GitOps property but pull, without an agent                                                                        |
-|  [08]   | Fixtures are ephemeral, started by the engine from catalog images                                                         | Tested server equals deployed server                                                                                    |
-|  [09]   | App rows stay beside each app                                                                                             | Adding an app edits its own file and one line at root                                                                   |
-|  [10]   | Kinds join through fields that accept plain values                                                                        | No kind holds logic of another                                                                                          |
-|  [11]   | Daemon is a kind a host's supervisor runs, and keep is one value for everything kept                                      | Two concepts take two words (council review, 2026-11-14)                                                                |
-|  [12]   | Cache rows are identical for self-hosted and hosted                                                                       | App code makes no distinction between them                                                                              |
-|  [13]   | An environment's `on` is its default machine, and an app process moves by a `place` row                                   | A choice sits at its highest level, and apps name no machine (council review, 2026-11-14)                               |
-|  [14]   | A route takes a zone value, and is derived only for one process with a port under one zone                                | A derived route must have one reading (council review, 2026-11-14)                                                      |
-|  [15]   | An app declares its settings and secrets, and an environment overrides them                                               | Values differ per environment, and secret values stay in the secret store (council review, 2026-11-14)                  |
-|  [16]   | Connection values are `<KEY>_<PROPERTY>` variables, read through a generated accessor                                     | One variable cannot carry a bucket and its key, and a generated file serves every language (council review, 2026-11-14) |
-|  [17]   | An unnamed request is private to its app, and a named one is shared by passing it                                         | Identity of a shared thing must survive in a document (council review, 2026-11-14)                                      |
-|  [18]   | An app row states no instance class, and a second instance with `serves` is the dedicated one                             | Environments own instances (council review, 2026-11-14)                                                                 |
-|  [19]   | Nothing of a worker's sources reaches a deploy                                                                            | A worker process is long-running, and one copy holds a schedule (council review, 2026-11-14)                            |
-|  [20]   | Expiry sits in labels and one marked file per thing, swept by `tend`                                                      | Labels are fixed at creation, and a lost file fails toward removal (council review, 2026-11-14)                         |
-|  [21]   | One store holds everything stored, generated credentials among them                                                       | One owner, one lock, and one key (council review, 2026-11-14)                                                           |
-|  [22]   | A machine holds a fixed baseline, converged over SSH, and sits in one environment                                         | No configuration tool is written anew, and the baseline rises with each release (council review, 2026-11-14)            |
-|  [23]   | A rented machine is created through its vendor's provider, and an owned one is reached by `ssh`                           | Decision [18] of `BRIEF.md`, and a machine is rented or owned (council review, 2026-11-14)                              |
-|  [24]   | An image is built from a Dockerfile the engine generates in memory                                                        | Decision [06] allows every generated tool file (council review, 2026-11-14)                                             |
-|  [25]   | Catalog members write backup and upgrade as procedures against a trait drivers implement                                  | Procedures stated as data need an interpreter (council review, 2026-11-14)                                              |
-|  [26]   | `scheduling` is one field of an environment, `'machine'` or `'cluster'`, and each self-hosted member has a form per value | Adding a cluster to a model shaped without one is a refactor, and building its driver late is not (owner, 2026-11-14)   |
-
-Open, each with what decides it:
-
-| [INDEX] | [QUESTION]                                                                    | [OPTIONS]                                                                        | [DECIDED_BY]                                        |
-| :-----: | :---------------------------------------------------------------------------- | :------------------------------------------------------------------------------- | :-------------------------------------------------- |
-|  [01]   | Push or pull                                                                  | CI over private network, agent per machine                                       | Tolerance for drift between scheduled runs          |
-|  [02]   | Sandbox form                                                                  | Application container, system container, VM                                      | Share of sandboxes that install tools               |
-|  [03]   | Telemetry storage default                                                     | ClickHouse, Victoria                                                             | Measured memory on smallest machine                 |
-|  [04]   | Local development parts                                                       | Ephemeral or stable lifetime by default                                          | Start time of stable instances                      |
-|  [05]   | Self-hosted queue member                                                      | Cache member with durable delivery, database table, broker                       | First app with a `queue` source                     |
-|  [06]   | Stateful instance whose machine or form changes with no move stated           | Plan refuses until a move is run, engine moves data by backup and restore        | Downtime a first consumer accepts for a move        |
-|  [07]   | Replacing a release of an app process that has a port                         | New beside old with its route switched when ready, stop then start               | Trial under each reverse proxy member               |
-|  [08]   | How an app image reaches a machine, with no dependence on the private network | Built on that machine's daemon, loaded over SSH, registry as an account resource | Build load a small machine bears                    |
-|  [09]   | Where a sandbox runs                                                          | This computer, or a named machine                                                | Trial on a computer no scheduled run reaches        |
-|  [10]   | What renews an expiring thing                                                 | Connection through the engine, traffic counters of its container, a stated act   | What Docker reports with no agent inside            |
-|  [11]   | Docker on a Linux developer computer                                          | Installed by the engine from that distribution's packages, required present      | Whether an install as root is accepted on first use |
-
-A process with no port is outside question [07]: it is replaced by stopping it and then starting its successor, as section 09 states.
-
-## [16]-[UNVERIFIED]
-
-Claims not held to a full read or a direct check:
-- Unverified: whether a given machine vendor's Terraform provider creates and destroys machines, its provider reference decides it
-- Unverified: whether extension images mount beside PostgreSQL on Docker Engine without Kubernetes, Docker's image mount reference decides it
-- Unverified: whether a newer PostgreSQL 19 release exists than `19rc1`, eight Docker Hub tags were read [30] and postgresql.org's release list decides it
-- Unverified: memory use of ClickHouse against Victoria on a small machine, a measurement on that machine decides question [03]
-- Unverified: memory K3s needs on a small machine beside its workloads, a measurement on that machine decides it
-- Unverified: whether Aspire's Docker Compose target applies to a remote machine, its Docker integration page decides it
-- Unverified: absence of one system covering every level, which holds for rows of section 13 alone
-- Unverified: what Humanitec runs on and how it is licensed, its product documentation decides it
-- Unverified: which Pulumi plans include drift schedules and time-to-live stacks beyond those its pages name, its pricing page decides it
-- Unverified: whether Garage runs on one machine and supports bucket lifecycle rules, its features page decides it
-- Unverified: best member per category, since members beyond object storage were not compared and a comparison on a target machine decides each
-- Unverified: which vendors offer a hosted cache over the Redis protocol, each vendor product page decides it
-- Unverified: whether Valkey gives durable queue delivery fit for question [05], its streams and persistence pages decide it
-- Unverified: which BuildKit features differ between Colima and a Linux daemon, one build per system decides it
-- Unverified: `MemoryMax=` and `CPUQuota=` as the systemd settings behind `limits` of section 08.3, written from memory, its manual pages decide it
-- Unverified: size options of Docker's `json-file` logging behind `logs` of a container, written from memory, Docker's logging reference decides it
-- Unverified: how `launchd` treats an exit by signal under `{ SuccessfulExit: false }`, written from memory, one trial decides it
-- Unverified: retention per unit of systemd's journal (`LogNamespace=`) and `LoadCredential=`, since the page `systemd.exec` was cut off before both
-- Owed trial: whether a `user/<uid>` domain of `launchd` runs agents before a login at the screen, a restart followed by SSH decides it
-- Owed trial: a stable source of status on `launchd`, `launchctl list <label>` against `launchctl print` decides it
-- Owed trial: whether Docker restarts an unhealthy container, which its pages do not state, one trial decides it
-- PM2 and s6 were not read for section 08
-- Rows marked Excerpt or Partial in section 17 rest on less than a full read, and a full read of each page confirms or corrects them
-- Nitric and tsdevstack appeared in search and were not read
-- Unverified: whether Souin caches responses on Traefik v3.8, its plugin page and one trial decide it, as one forum report saw no effect [50]
-- Unverified: whether `ngx_http_acme_module` supports DNS-01, which wildcard certificates need, its nginx.org reference decides it
-- Unverified: which Gateway API version NGINX Gateway Fabric 2.8 conforms to, its release notes decide it
-- Unverified: whether a prerelease of Kubernetes or K3s newer than 1.37 exists, since `research/versions.md` reads neither, and their release lists decide it
-- Unverified: which workload setting `attempts` of section 08.2 becomes under a cluster, no page was read for it, and Kubernetes' workload reference decides it
+| [INDEX] | [DECISION]                                                                                                                                       | [REASON]                                                                                                                            |
+| :-----: | :----------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Member, form, and instance are separate                                                                                                          | Rows [01] to [04] of section 14 separate them                                                                                       |
+|  [02]   | Apps request shares, environments own instances                                                                                                  | Data outlives apps, shares isolate apps                                                                                             |
+|  [03]   | One `hosting` choice per environment, `forms` per category                                                                                       | One choice stated once, most specific wins                                                                                          |
+|  [04]   | Lifetime sits on an instance                                                                                                                     | One member serves deploy, sandbox, session, and test                                                                                |
+|  [05]   | Machine rows and every non-secret value sit in code                                                                                              | Review, history, and types at edit time                                                                                             |
+|  [06]   | Tool files are generated and never parsed                                                                                                        | Code is source, files are output                                                                                                    |
+|  [07]   | Merge applies, schedule checks drift, no hand deploy                                                                                             | Every GitOps property but pull, without an agent                                                                                    |
+|  [08]   | Fixtures are ephemeral, started by the engine from catalog images                                                                                | Tested server equals deployed server                                                                                                |
+|  [09]   | App rows stay beside each app                                                                                                                    | Adding an app edits its own file and one line at root                                                                               |
+|  [10]   | Kinds join through fields that accept plain values                                                                                               | No kind holds logic of another                                                                                                      |
+|  [11]   | Daemon is a kind a host's supervisor runs, and keep is one value for everything kept                                                             | Two concepts take two words (council review, 2026-11-14)                                                                            |
+|  [12]   | Cache rows are identical for self-hosted and hosted                                                                                              | App code makes no distinction between them                                                                                          |
+|  [13]   | An environment's `on` is its default machine, and an app process moves by a `place` row                                                          | A choice sits at its highest level, and apps name no machine (council review, 2026-11-14)                                           |
+|  [14]   | A route takes a zone value, and is derived only for one process with a port under one zone                                                       | A derived route must have one reading (council review, 2026-11-14)                                                                  |
+|  [15]   | An app declares its settings and secrets, and an environment overrides them                                                                      | Values differ per environment, and secret values stay in the secret store (council review, 2026-11-14)                              |
+|  [16]   | Connection values are `ZIRBANA_<KEY>_<PROPERTY>` variables and settings `ZIRBANA_<SETTING>`, read through a generated accessor                   | One variable cannot carry a bucket and its key, and no name collides with `PATH` or an app's own (builder review, 2026-11-14)       |
+|  [17]   | An unnamed request is private to its app, and a named one is shared by passing it                                                                | Identity of a shared thing must survive in a document (council review, 2026-11-14)                                                  |
+|  [18]   | An app row states no instance class, and a second instance with `serves` is the dedicated one                                                    | Environments own instances (council review, 2026-11-14)                                                                             |
+|  [19]   | Nothing of a worker's sources reaches a deploy                                                                                                   | A worker process is long-running, and its store makes it correct under replicas (builder review, 2026-11-14)                        |
+|  [20]   | Expiry sits in labels and one marked file per thing, swept by `tend`                                                                             | Labels are fixed at creation, and a lost file fails toward removal (council review, 2026-11-14)                                     |
+|  [21]   | One store holds everything stored, generated credentials among them                                                                              | One owner, one lock, and one key (council review, 2026-11-14)                                                                       |
+|  [22]   | A machine holds a fixed baseline, converged over SSH, and sits in one environment                                                                | No configuration tool is written anew, and the baseline rises with each release (council review, 2026-11-14)                        |
+|  [23]   | A rented machine is created through its vendor's provider, and an owned one is reached by `ssh`                                                  | Decision [18] of `BRIEF.md`, and a machine is rented or owned (council review, 2026-11-14)                                          |
+|  [24]   | An image is built inside a container from a multi-stage Dockerfile the engine generates in memory per base                                       | An install made on a Mac is wrong in a Linux image, and decision [06] allows every generated tool file (builder review, 2026-11-14) |
+|  [25]   | Each form of a member states its own resources and procedures, against a trait drivers implement                                                 | A vendor database has no exec, and an operator runs its own upgrade (builder review, 2026-11-14)                                    |
+|  [26]   | `scheduling` is one field of an environment, `'machine'` or `'cluster'`, and each self-hosted member has a form per value                        | Adding a cluster to a model shaped without one is a refactor, and building its driver late is not (owner, 2026-11-14)               |
+|  [27]   | Every category names its default member, and no default waits on a measurement                                                                   | A bare request is always valid (owner, 2026-11-14)                                                                                  |
+|  [28]   | Object storage defaults to SeaweedFS, with RustFS and Garage as members                                                                          | Apache-2.0 and established, where RustFS reached 1.0 on 2026-09-16 and Garage lacks S3 calls (builder review, 2026-11-14)           |
+|  [29]   | A queue defaults to PostgreSQL as a share on the environment's instance, and a stream to Valkey streams as an instance of its own                | A cache evicts, and a queue needs no server of its own (builder review, 2026-11-14)                                                 |
+|  [30]   | Traefik is the default reverse proxy, configured through files the engine writes                                                                 | Labels are fixed for a container's life and blind across machines (builder review, 2026-11-14)                                      |
+|  [31]   | Identity has no member and telemetry stores in ClickHouse, both outside the first build                                                          | Identity has no researched pick, and ClickHouse is already the analytical member (builder review, 2026-11-14)                       |
+|  [32]   | A category states its share kind and property vocabulary, a member its options, pin, and forms, and a form everything else                       | Each level owns what varies with it (builder review, 2026-11-14)                                                                    |
+|  [33]   | A share is reconciled by a procedure: observe, create, retire                                                                                    | It lives inside a running server, drifts, and carries no label (builder review, 2026-11-14)                                         |
+|  [34]   | A member's first cluster form is its plain image as a StatefulSet, and an operator form is a later form                                          | Exec and copy still work, as score-k8s ships (builder review, 2026-11-14)                                                           |
+|  [35]   | A cluster is K3s the product installs, with `servers` named by the environment, an even count refused, and no cluster shared by two environments | A machine is in one environment, and a control plane needs a quorum (builder review, 2026-11-14)                                    |
+|  [36]   | Under a cluster an environment's `on` is refused, and `on` of a thing and a `place` row are a required node constraint                           | A plan cannot verify a preference (builder review, 2026-11-14)                                                                      |
+|  [37]   | A daemon under a cluster stays a systemd unit on the node its `on` names                                                                         | A daemon has a command and no image, and a K3s node runs systemd (builder review, 2026-11-14)                                       |
+|  [38]   | Under a cluster `restart: 'never'` and `'on-failure'`, `attempts`, a `stop.signal`, and `ephemeral` and `expiring` lifetimes are refused by name | A workload controller honors none of them (builder review, 2026-11-14)                                                              |
+|  [39]   | A cluster's baseline holds cert-manager, a storage class, and a registry                                                                         | Gateway API listeners, volume claims, and nodes with no Docker daemon need them (builder review, 2026-11-14)                        |
+|  [40]   | `replicas` is a field of a process row, and replicas of a routed process on two machines are refused under `'machine'`                           | Replicas on plain machines need no scheduler, and one proxy per machine routes to its own machine (builder review, 2026-11-14)      |
+|  [41]   | Every app image is a registry reference by digest, tunnelled over SSH under `'machine'` and an account resource under `'cluster'`                | No account resource is needed for machines, and a node cannot load an image (builder review, 2026-11-14)                            |
+|  [42]   | A release is replaced by start, health gate, switch, drain, stop, with stop-first for a host-port holder and a single holder of a volume         | Kamal's and Uncloud's proven rules (builder review, 2026-11-14)                                                                     |
+|  [43]   | Docker is installed by its own convenience script at a pinned version, on machines and on a Linux developer computer                             | Kamal, Coolify, Dokploy, and Uncloud do so (builder review and owner, 2026-11-14)                                                   |
+|  [44]   | An account's private network is an optional value, and cross-machine placement without one is refused                                            | Machines are reachable at a public address, and parts are not exposed on one (builder review, 2026-11-14)                           |
+|  [45]   | The file form of the store serves `local` alone                                                                                                  | A CI run that applies on merge holds no file from a person's home (builder review, 2026-11-14)                                      |
+|  [46]   | Docker objects carry a project label, a frozen config hash, and an image-digest label                                                            | Compose's proven model (builder review, 2026-11-14)                                                                                 |
+|  [47]   | `ready` by `{ http }` and `{ tcp }` is probed by the engine from outside a container                                                             | A health check runs inside an image that may hold no client (builder review, 2026-11-14)                                            |
+|  [48]   | Under Docker `start: 'boot'` requires `restart: 'always'`, a container's default                                                                 | Docker has one setting for both (builder review, 2026-11-14)                                                                        |
+|  [49]   | `tend` is a timer the supervisor driver writes, outside the daemon kind                                                                          | A daemon has no schedule field, and a native timer catches up a missed run (builder review, 2026-11-14)                             |
+|  [50]   | An expiring thing is renewed by an act through the engine or by a change in its network counters between two sweeps                              | Both are read with no agent inside the container (builder review, 2026-11-14)                                                       |
+|  [51]   | A sandbox is an application container, on this computer unless `on` names a machine                                                              | One part or one image per sandbox (builder review, 2026-11-14)                                                                      |
+|  [52]   | A development part is a container ephemeral to its session over a kept volume                                                                    | Aspire's default (builder review, 2026-11-14)                                                                                       |
+|  [53]   | Reconciliation is push                                                                                                                           | Every deploy peer read pushes, and `tend` already runs on each host (builder review, 2026-11-14)                                    |
+|  [54]   | A stateful instance whose machine or form changes with no move stated is refused                                                                 | A changed row moves no data (builder review, 2026-11-14)                                                                            |
+|  [55]   | One detached engine process per user owns fixture and ephemeral cleanup, with `AutoRemove` and `tend` behind it                                  | A cleanup owner inside its caller's process tree dies with it (builder review, 2026-11-14)                                          |
+|  [56]   | A PostgreSQL fixture is a fresh database per test on one server per run, and a container per scope by `instance: 'own'`                          | Encore's mechanism, with a container for tests that control a server (builder review, 2026-11-14)                                   |
+|  [57]   | An accessor's `fixtures` hold the declared part value                                                                                            | A test in any language starts a fixture without running the definition (builder review, 2026-11-14)                                 |
+|  [58]   | A writer states a held major on an instance, and a plan stops when the catalog's major moves past it                                             | The one place consumer code names a version (builder review, 2026-11-14)                                                            |
+|  [59]   | A major upgrade with no `backup` target is refused, and the catalog keeps an image of each major it can upgrade from                             | An upgrade carries risk, and a conversion needs the old major's files (builder review, 2026-11-14)                                  |
+|  [60]   | Database structure is a folder of SQL a request names, and a change that loses data needs its hazard kind allowed as a committed value           | The diff tool takes SQL, and delivery stays one merge (builder review, 2026-11-14)                                                  |
+|  [61]   | Structure changes that add precede a release, and changes that remove follow the stop of the old one                                             | An old release still reads what a removal drops (builder review, 2026-11-14)                                                        |
+|  [62]   | Base backups run from a timer per stateful instance, with the backup tool's verify after each                                                    | The engine is no resident watcher (builder review, 2026-11-14)                                                                      |
+|  [63]   | PostgreSQL extensions act at three levels, memory tuning is computed at container start, and transport between containers is TCP with SCRAM      | Pigsty's split, pure resolving, and Aspire's transport (builder review, 2026-11-14)                                                 |
+|  [64]   | The PostgreSQL member uses no outside tool where the server does the job, and four tools elsewhere: pgmq, pgschema, pgBackRest, PgBouncer        | PostgreSQL 19 has no pooler, queue, scheduler, or DDL export (owner and research, 2026-11-14)                                       |
+|  [65]   | An app's source is its project folder on a named base, `build` is an argument list, and `image` is the one escape                                | A base knows its ecosystem, and a consumer names a workspace tool in one place (builder review, 2026-11-14)                         |
+|  [66]   | A build's context is the committed tree, found from the base's lockfile                                                                          | A laptop and CI build the same input (builder review, 2026-11-14)                                                                   |
+|  [67]   | An image is built for its machine's architecture, on a daemon of that architecture, never by emulation                                           | Architecture-specific stages need a native daemon (builder review, 2026-11-14)                                                      |
+|  [68]   | A rebuild is decided by a hash of an app's inputs, carried as a label                                                                            | Identical builds can differ in digest (builder review, 2026-11-14)                                                                  |
+|  [69]   | `rust` is a base in the first build                                                                                                              | Owner, 2026-11-14                                                                                                                   |
+|  [70]   | Worker sources are `queue`, `stream`, and `schedule`, and `memory()` returns a queue with no store                                               | No worker library has an HTTP listener as a source (builder review, 2026-11-14)                                                     |
+|  [71]   | `schedule(cron, { into })` enqueues into its worker's own queue, deduplicated per time slot by the store, in UTC                                 | Correct under replicas with no knowledge of replicas (builder review, 2026-11-14)                                                   |
+|  [72]   | A stream worker's name is its consumer group, with its position and a lease key in the store, and one worker reads one queue                     | One reader needs a mechanism (builder review, 2026-11-14)                                                                           |
+|  [73]   | A payload is JSON on the wire with no schema across languages                                                                                    | No peer ships one (builder review, 2026-11-14)                                                                                      |
+|  [74]   | A vendor's credential is held under its provider's own variable name in the account's secret store                                               | No second name to keep (builder review, 2026-11-14)                                                                                 |
+|  [75]   | A category no vendor offers under `hosting: 'vendor'` is refused, and a hosted form takes integrated options alone                               | A plan states what it cannot do (builder review, 2026-11-14)                                                                        |
+|  [76]   | Response caching and composed parts are outside the first build                                                                                  | Traefik's side rests on an experimental plugin, and a composed part lacks upgrade and backup logic (builder review, 2026-11-14)     |
+|  [77]   | The workflow file is written by `generate` and guarded by the plan run's stale check                                                             | One generated file, kept current as accessor files are (builder review, 2026-11-14)                                                 |
 
 ## [17]-[SOURCES]
 
-Pages read on 2026-11-12, each with its repository tag or commit where one exists and how much was read:
+### [17.1]-[PAGES]
 
-| [INDEX] | [SOURCE]                                             | [VERSION]                    | [READ]     |
-| :-----: | :--------------------------------------------------- | :--------------------------- | :--------- |
-|  [01]   | Radius concepts: types, recipes, environments        | Docs `86b1e7bd49`, `v0.62.0` | Full       |
-|  [02]   | Score overview and Compose provisioners              | Docs `c46073eedd`, `0.49.0`  | Full       |
-|  [03]   | Crossplane introduction and compositions             | `v2.4`                       | Partial    |
-|  [04]   | Humanitec resource definitions                       | Read date                    | Excerpt    |
-|  [05]   | Aspire documentation text file                       | `v13.6.5`                    | Partial    |
-|  [06]   | Encore infrastructure config, testing, posts         | `v1.58.8`                    | Partial    |
-|  [07]   | SST linking and components                           | `v4.17.2`                    | Excerpt    |
-|  [08]   | NixOS manual, PostgreSQL chapter                     | Branch `release-26.05`       | Partial    |
-|  [09]   | Readme of `comin`                                    | `v0.14.0`                    | Full       |
-|  [10]   | README of `nixos-anywhere`                           | `1.13.0`                     | Partial    |
-|  [11]   | CloudNativePG image volume extensions                | `v1.30.1`                    | Partial    |
-|  [12]   | Pigsty README                                        | `v4.5.0`                     | Partial    |
-|  [13]   | Dagger services page and API reference               | `v0.21.11`                   | Full       |
-|  [14]   | Coder workspace lifecycle and schedules              | `v2.38.7`                    | Excerpt    |
-|  [15]   | Incus instance types, creation, properties           | `v7.6.0`                     | Full       |
-|  [16]   | Kamal accessories                                    | `v2.12.0`                    | Partial    |
-|  [17]   | Uncloud README                                       | `v0.22.0`                    | Partial    |
-|  [18]   | Dokploy architecture and databases                   | `v0.31.1`                    | Excerpt    |
-|  [19]   | Testcontainers for Node.js documentation             | `v12.2.1`                    | Partial    |
-|  [20]   | Pulumi time-to-live stacks and drift                 | Read date                    | Partial    |
-|  [21]   | Twelve-Factor App, backing services                  | 2017                         | Full       |
-|  [22]   | CNCF Platforms White Paper                           | Read date                    | Partial    |
-|  [23]   | OpenGitOps principles                                | `v1.0.0`                     | Full       |
-|  [24]   | PostgreSQL versioning policy                         | Read date                    | Partial    |
-|  [25]   | GitHub Docker service containers                     | Read date                    | Partial    |
-|  [26]   | PGlite introduction                                  | Read date                    | Full       |
-|  [27]   | Why DuckDB                                           | Read date                    | Partial    |
-|  [28]   | Wing Cloud closure                                   | 2025-04-09                   | Excerpt    |
-|  [29]   | Klotho releases                                      | `v0.7.2`, 2024-08-21         | Full       |
-|  [30]   | Docker Hub tags of `postgres`                        | Tags updated 2026-11-11      | Partial    |
-|  [31]   | Home page of nginx                                   | Read date                    | Partial    |
-|  [32]   | Garage README and tags                               | Tag `v2.5.0`                 | Full       |
-|  [33]   | RustFS README                                        | `1.0.5`                      | Partial    |
-|  [34]   | SeaweedFS README                                     | `4.53`                       | Excerpt    |
-|  [35]   | MinIO README and repository state                    | Archived, 2025-10-16         | Partial    |
-|  [36]   | Colima README                                        | `v0.10.3`                    | Partial    |
-|  [37]   | Kubernetes overview                                  | Read date, `v1.37.2`         | Partial    |
-|  [38]   | K3s documentation home                               | Read date, `v1.37.2+k3s1`    | Full       |
-|  [39]   | Twelve-Factor App, concurrency                       | 2017                         | Full       |
-|  [40]   | Docker Engine overview and Docker contexts           | Read date                    | Partial    |
-|  [41]   | Valkey README                                        | `9.1.3`                      | Partial    |
-|  [42]   | Apple, Creating Launch Daemons and Agents            | Archive page, read date      | Partial    |
-|  [43]   | Manual page `systemd.service`                        | systemd 262                  | Partial    |
-|  [44]   | Docker, Start containers automatically               | Read date                    | Partial    |
-|  [45]   | Kubernetes workloads                                 | Read date, `v1.37.2`         | Partial    |
-|  [46]   | NGINX native ACME announcement                       | 2025-08                      | Excerpt    |
-|  [47]   | Module `ngx_http_auth_request_module`                | Read date                    | Excerpt    |
-|  [48]   | NGINX Gateway Fabric documentation                   | `2.8`                        | Excerpt    |
-|  [49]   | Traefik Kubernetes Gateway API provider              | `v3.8`                       | Excerpt    |
-|  [50]   | Souin Traefik middleware and plugin page             | Read date                    | Excerpt    |
-|  [51]   | Traefik Enterprise HTTP cache middleware             | Read date                    | Excerpt    |
-|  [52]   | Traefik forum, static files behind Traefik           | Read date                    | Excerpt    |
-|  [53]   | Rasm `infra/platform-stack.ts`                       | Commit `18b19d2df`           | Full       |
-|  [54]   | Manual page `launchd.plist`                          | Read date                    | Unrecorded |
-|  [55]   | Manual page `launchctl`                              | Read date                    | Unrecorded |
-|  [56]   | Docker reference of `docker container run`           | Read date                    | Unrecorded |
-|  [57]   | Docker object labels                                 | Read date                    | Unrecorded |
-|  [58]   | Docker reference of `docker container update`        | Read date                    | Unrecorded |
-|  [59]   | Manual pages `systemd.unit`, `loginctl`, `sd_notify` | Read date                    | Unrecorded |
+Pages read on 2026-11-12, each with its repository tag or commit where one exists and how much was read. Rows [54], [55], and [60] to [100] were read on 2026-11-14:
 
-Partial marks a page read from its start through every passage cited, and Excerpt marks search passages alone. Rows [54] to [59] were read on 2026-11-14, and Unrecorded marks a page whose reader stated no extent.
+| [INDEX] | [SOURCE]                                                                            | [VERSION]                           | [READ]     |
+| :-----: | :---------------------------------------------------------------------------------- | :---------------------------------- | :--------- |
+|  [01]   | Radius concepts: types, recipes, environments                                       | Docs `86b1e7bd49`, `v0.62.0`        | Full       |
+|  [02]   | Score overview and Compose provisioners                                             | Docs `c46073eedd`, `0.49.0`         | Full       |
+|  [03]   | Crossplane introduction and compositions                                            | `v2.4`                              | Partial    |
+|  [04]   | Humanitec resource definitions                                                      | Read date                           | Excerpt    |
+|  [05]   | Aspire documentation text file                                                      | `v13.6.5`                           | Partial    |
+|  [06]   | Encore infrastructure config, testing, posts                                        | `v1.58.8`                           | Partial    |
+|  [07]   | SST linking and components                                                          | `v4.17.2`                           | Excerpt    |
+|  [08]   | NixOS manual, PostgreSQL chapter                                                    | Branch `release-26.05`              | Partial    |
+|  [09]   | Readme of `comin`                                                                   | `v0.14.0`                           | Full       |
+|  [10]   | README of `nixos-anywhere`                                                          | `1.13.0`                            | Partial    |
+|  [11]   | CloudNativePG image volume extensions                                               | `v1.30.1`                           | Partial    |
+|  [12]   | Pigsty README                                                                       | `v4.5.0`                            | Partial    |
+|  [13]   | Dagger services page and API reference                                              | `v0.21.11`                          | Full       |
+|  [14]   | Coder workspace lifecycle and schedules                                             | `v2.38.7`                           | Excerpt    |
+|  [15]   | Incus instance types, creation, properties                                          | `v7.6.0`                            | Full       |
+|  [16]   | Kamal accessories                                                                   | `v2.12.0`                           | Partial    |
+|  [17]   | Uncloud README                                                                      | `v0.22.0`                           | Partial    |
+|  [18]   | Dokploy architecture and databases                                                  | `v0.31.1`                           | Excerpt    |
+|  [19]   | Testcontainers for Node.js documentation                                            | `v12.2.1`                           | Partial    |
+|  [20]   | Pulumi time-to-live stacks and drift                                                | Read date                           | Partial    |
+|  [21]   | Twelve-Factor App, backing services                                                 | 2017                                | Full       |
+|  [22]   | CNCF Platforms White Paper                                                          | Read date                           | Partial    |
+|  [23]   | OpenGitOps principles                                                               | `v1.0.0`                            | Full       |
+|  [24]   | PostgreSQL versioning policy                                                        | Read date                           | Partial    |
+|  [25]   | GitHub Docker service containers                                                    | Read date                           | Partial    |
+|  [26]   | PGlite introduction                                                                 | Read date                           | Full       |
+|  [27]   | Why DuckDB                                                                          | Read date                           | Partial    |
+|  [28]   | Wing Cloud closure                                                                  | 2025-04-09                          | Excerpt    |
+|  [29]   | Klotho releases                                                                     | `v0.7.2`, 2024-08-21                | Full       |
+|  [30]   | Docker Hub tags of `postgres`                                                       | `19rc2`, read 2026-11-14            | Partial    |
+|  [31]   | Home page of nginx                                                                  | Read date                           | Partial    |
+|  [32]   | Garage README and tags                                                              | Tag `v2.5.0`                        | Full       |
+|  [33]   | RustFS README                                                                       | `1.0.5`                             | Partial    |
+|  [34]   | SeaweedFS README                                                                    | `4.53`                              | Excerpt    |
+|  [35]   | MinIO README and repository state                                                   | Archived, 2025-10-16                | Partial    |
+|  [36]   | Colima README                                                                       | `v0.10.3`                           | Partial    |
+|  [37]   | Kubernetes overview                                                                 | Read date, `v1.37.2`                | Partial    |
+|  [38]   | K3s documentation home                                                              | Read date, `v1.37.2+k3s1`           | Full       |
+|  [39]   | Twelve-Factor App, concurrency                                                      | 2017                                | Full       |
+|  [40]   | Docker Engine overview and Docker contexts                                          | Read date                           | Partial    |
+|  [41]   | Valkey README                                                                       | `9.1.3`                             | Partial    |
+|  [42]   | Apple, Creating Launch Daemons and Agents                                           | Archive page, read date             | Partial    |
+|  [43]   | Manual page `systemd.service`                                                       | systemd 262                         | Partial    |
+|  [44]   | Docker, Start containers automatically                                              | Read date                           | Partial    |
+|  [45]   | Kubernetes workloads                                                                | Read date, `v1.37.2`                | Partial    |
+|  [46]   | NGINX native ACME announcement                                                      | 2025-08                             | Excerpt    |
+|  [47]   | Module `ngx_http_auth_request_module`                                               | Read date                           | Excerpt    |
+|  [48]   | NGINX Gateway Fabric documentation and README                                       | `2.8`                               | Excerpt    |
+|  [49]   | Traefik Kubernetes Gateway API provider                                             | `v3.8`                              | Excerpt    |
+|  [50]   | Souin Traefik middleware, plugin page, and README                                   | Read date                           | Excerpt    |
+|  [51]   | Traefik Enterprise HTTP cache middleware                                            | Read date                           | Excerpt    |
+|  [52]   | Traefik forum, static files behind Traefik                                          | Read date                           | Excerpt    |
+|  [53]   | Rasm `infra/platform-stack.ts`                                                      | Commit `18b19d2df`                  | Full       |
+|  [54]   | Manual page `launchd.plist`                                                         | macOS 27.0.1                        | Files      |
+|  [55]   | Manual page `launchctl`                                                             | macOS 27.0.1                        | Files      |
+|  [56]   | Docker reference of `docker container run`                                          | Read date                           | Unrecorded |
+|  [57]   | Docker object labels                                                                | Read date                           | Unrecorded |
+|  [58]   | Docker reference of `docker container update`                                       | Read date                           | Unrecorded |
+|  [59]   | Manual pages `systemd.unit`, `loginctl`, `sd_notify`                                | Read date                           | Unrecorded |
+|  [60]   | Alchemy packages `hetzner` and `State`                                              | `2.0.0-beta.87`, commit `b50f3f51`  | Files      |
+|  [61]   | Dokku K3s scheduler documentation                                                   | Branch `master`                     | Files      |
+|  [62]   | Kamal: app boot, registry, Docker install, health                                   | Commit `e3ec7b6`, after `v2.12.0`   | Files      |
+|  [63]   | kamal-proxy router and README                                                       | Commit `01ec8b8`                    | Partial    |
+|  [64]   | Uncloud deploy strategy and install script                                          | `v0.22.0`                           | Files      |
+|  [65]   | Coolify and Dokploy server setup                                                    | `v4.7.5`, `v0.31.2`                 | Files      |
+|  [66]   | Docker Compose reconciliation, config hash, labels                                  | `5.7.1`                             | Files      |
+|  [67]   | Testcontainers Ryuk, Node reaper, Rust watchdog                                     | Ryuk `0.14.0`                       | Files      |
+|  [68]   | Aspire source: PostgreSQL hosting, connection properties, orchestrator host         | Commit `3ed1c75`                    | Files      |
+|  [69]   | Encore test databases and runtime configuration                                     | Commit `8a7465a`                    | Files      |
+|  [70]   | `pg-schema-diff` README, tests, plan source                                         | `1.0.9`                             | Files      |
+|  [71]   | `pgschema` README, release assets, and workflows                                    | `1.14.1`                            | Files      |
+|  [72]   | pgautoupgrade entrypoint and Dockerfile                                             | Read date                           | Files      |
+|  [73]   | CloudNativePG upgrades, backup, storage                                             | `v1.30.1`                           | Files      |
+|  [74]   | Pigsty PostgreSQL defaults and tuning templates                                     | `4.6.0`                             | Files      |
+|  [75]   | Traefik Kubernetes advanced page and releases                                       | `v3.7.19`, `v3.8` at `rc.3`         | Files      |
+|  [76]   | `nginx-acme` README and the official image's Dockerfile                             | `0.4.2`                             | Files      |
+|  [77]   | Garage S3 compatibility                                                             | Read date                           | Full       |
+|  [78]   | K3s requirements, registry mirror, networking services                              | `v1.37.2+k3s1`                      | Files      |
+|  [79]   | Kubernetes website: Deployment, pod lifecycle, assigning pods to nodes              | Branch `main`                       | Files      |
+|  [80]   | score-k8s default provisioners                                                      | Branch `main`                       | Files      |
+|  [81]   | Homebrew services, and `kardianos/service`                                          | Branch `master`                     | Files      |
+|  [82]   | Lima autostart                                                                      | `2.3.0`                             | Files      |
+|  [83]   | Colima start command and Docker runtime                                             | `0.10.3`, commit `49dfe87`          | Files      |
+|  [84]   | systemd manual sources: unit, exec, timer                                           | `262.2`                             | Files      |
+|  [85]   | Docker documentation source: start containers automatically, `local` log driver     | Branch `main`                       | Files      |
+|  [86]   | Coder activity bump and reporter                                                    | `2.38.7`                            | Files      |
+|  [87]   | Modal sandboxes and E2B sandbox pages                                               | Read date                           | Partial    |
+|  [88]   | pgmq README and workflows                                                           | `v1.13.1`                           | Files      |
+|  [89]   | Graphile Worker cron, pg-boss timekeeper, BullMQ job scheduler, River periodic jobs | Branch heads                        | Files      |
+|  [90]   | BullMQ, going to production                                                         | Read date                           | Partial    |
+|  [91]   | Temporal `sdk-rust`: C bridge and activity task messages                            | Commit `c451292`                    | Files      |
+|  [92]   | SST run, state provider, and Python SDK                                             | Commit `6bb81a1`                    | Files      |
+|  [93]   | OpenTofu state encryption                                                           | `v1.13.9`                           | Files      |
+|  [94]   | uv Docker guide                                                                     | Read date                           | Unrecorded |
+|  [95]   | Railpack, Cloud Native Buildpacks, and Paketo documentation                         | Read date                           | Unrecorded |
+|  [96]   | PostgreSQL 19 release notes                                                         | Dated 2026-10-09                    | Partial    |
+|  [97]   | PostgreSQL 19 RC 2 announcement and roadmap                                         | 2026-11-12                          | Partial    |
+|  [98]   | PGDG apt repository, `trixie-pgdg`                                                  | Read date                           | Partial    |
+|  [99]   | pgBackRest releases                                                                 | `2.60.0`, with `2.59.2` for 19beta4 | Partial    |
+|  [100]  | PgBouncer release and CI workflow                                                   | `1.26.1`                            | Files      |
+
+Partial marks a page read from its start through every passage cited, Excerpt marks search passages alone, Files marks named source files read from a clone or a raw fetch at the stated version, and Unrecorded marks a page whose reader stated no extent. `research/builder-review.md` holds what rows [60] to [95] state, and `research/postgres-19.md` what rows [96] to [100] state, each with what its reader could not confirm.
+
+Not read: PM2 and s6 for section 08, Nitric and tsdevstack, what Humanitec runs on and how it is licensed, and which Pulumi plans include drift schedules and time-to-live stacks beyond those its pages name.
+
+### [17.2]-[ADDRESSES]
 
 Address of each row:
 - [01]: https://github.com/radius-project/docs/tree/86b1e7bd49/docs/content/concepts
@@ -930,6 +1318,7 @@ Address of each row:
 - [48]: https://docs.nginx.com/nginx-gateway-fabric/
 - [49]: https://doc.traefik.io/traefik/v3.8/reference/install-configuration/providers/kubernetes/kubernetes-gateway/
 - [50]: https://docs.souin.io/docs/middlewares/tr%C3%A6fik/ and https://plugins.traefik.io/plugins/6294728cffc0cd18356a97c2/souin
+- [50]: https://github.com/darkweak/souin/blob/master/README.md
 - [51]: https://doc.traefik.io/traefik-enterprise/middlewares/http-cache/
 - [52]: https://community.traefik.io/t/is-it-always-necessary-to-use-another-webserver-to-deliver-static-files-or-is-traefik-v2-also-able-to-do-that/5287
 - [53]: https://github.com/bsamiee/Rasm/blob/18b19d2df/infra/platform-stack.ts
@@ -939,3 +1328,48 @@ Address of each row:
 - [57]: https://docs.docker.com/engine/manage-resources/labels/
 - [58]: https://docs.docker.com/reference/cli/docker/container/update/
 - [59]: no address recorded, pages named by title alone
+- [60]: https://github.com/alchemy-run/alchemy/tree/main/packages/hetzner/src and https://github.com/alchemy-run/alchemy/tree/main/packages/alchemy/src/State
+- [61]: https://github.com/dokku/dokku/blob/master/docs/deployment/schedulers/k3s.md
+- [62]: https://github.com/basecamp/kamal/blob/main/lib/kamal/commands/docker.rb, with `lib/kamal/cli/app/boot.rb`, `lib/kamal/commands/registry.rb`, and `lib/kamal/cli/build/port_forwarding.rb` of that repository
+- [63]: https://github.com/basecamp/kamal-proxy/blob/main/internal/server/router.go
+- [64]: https://github.com/psviderski/uncloud/blob/main/scripts/install.sh, with `pkg/client/deploy/strategy.go` of that repository
+- [65]: no address recorded, files named by path: Coolify `app/Actions/Server/InstallDocker.php` and `app/Jobs/ApplicationDeploymentJob.php`, Dokploy `packages/server/src/setup/server-setup.ts`
+- [66]: https://github.com/docker/compose/blob/main/pkg/compose/reconcile.go and https://github.com/docker/compose/blob/main/internal/confighash/hash.go
+- [66]: https://github.com/docker/compose/blob/main/pkg/compose/observed_state.go and https://github.com/docker/compose/blob/main/pkg/api/labels.go
+- [67]: https://github.com/testcontainers/moby-ryuk/blob/main/reaper.go and https://github.com/testcontainers/testcontainers-node/blob/main/packages/testcontainers/src/reaper/reaper.ts
+- [67]: https://github.com/testcontainers/testcontainers-rs/blob/main/testcontainers/src/watchdog.rs
+- [68]: https://github.com/microsoft/aspire/blob/main/src/Aspire.Hosting.PostgreSQL/PostgresBuilderExtensions.cs and https://github.com/microsoft/aspire/blob/main/docs/specs/connection-properties.md
+- [68]: https://github.com/microsoft/aspire/blob/main/src/Aspire.Hosting/Dcp/DcpHost.cs and https://github.com/microsoft/aspire/blob/main/src/Aspire.Hosting.Azure.PostgreSQL/AzurePostgresExtensions.cs
+- [69]: https://github.com/encoredev/encore/blob/main/cli/daemon/sqldb/db.go and https://github.com/encoredev/encore/blob/main/runtimes/core/src/infracfg.rs
+- [70]: https://github.com/stripe/pg-schema-diff/blob/main/README.md and https://github.com/stripe/pg-schema-diff/blob/main/.github/workflows/run-tests.yaml
+- [71]: https://github.com/pgplex/pgschema/blob/main/README.md and https://github.com/pgplex/pgschema/blob/main/.github/workflows/release.yml
+- [72]: https://github.com/pgautoupgrade/docker-pgautoupgrade
+- [73]: https://github.com/cloudnative-pg/cloudnative-pg/blob/main/docs/src/postgres_upgrades.md and https://github.com/cloudnative-pg/cloudnative-pg/blob/main/docs/src/backup.md
+- [74]: https://github.com/pgsty/pigsty/blob/main/roles/pgsql/defaults/main.yml and https://github.com/pgsty/pigsty/blob/main/roles/pgsql/templates/oltp.yml
+- [75]: https://github.com/traefik/traefik/blob/master/docs/content/expose/kubernetes/advanced.md and https://github.com/traefik/traefik/releases
+- [76]: https://github.com/nginx/nginx-acme/blob/main/README.md and https://github.com/nginxinc/docker-nginx/blob/master/mainline/debian/Dockerfile
+- [77]: https://garagehq.deuxfleurs.fr/documentation/reference-manual/s3-compatibility/
+- [78]: https://docs.k3s.io/, pages `installation/requirements.md`, `registry-mirror.md`, and `networking-services.md` of its source
+- [79]: https://github.com/kubernetes/website/blob/main/content/en/docs/concepts/workloads/controllers/deployment.md, with `pod-lifecycle.md` and `assign-pod-node.md` of that repository
+- [80]: https://github.com/score-spec/score-k8s/blob/main/internal/provisioners/default/zz-default.provisioners.yaml
+- [81]: https://github.com/Homebrew/brew/blob/master/Library/Homebrew/service.rb and https://github.com/kardianos/service/blob/master/service_darwin.go
+- [82]: https://github.com/lima-vm/lima/tree/master/pkg/autostart
+- [83]: https://github.com/abiosoft/colima/blob/main/cmd/start.go, with `environment/container/docker/docker.go` of that repository
+- [84]: https://github.com/systemd/systemd/blob/main/man/systemd.unit.xml, with `systemd.exec.xml` and `systemd.timer.xml` of that folder
+- [85]: https://github.com/docker/docs/blob/main/content/manuals/engine/containers/start-containers-automatically.md, with `content/manuals/engine/logging/drivers/local.md` of that repository
+- [86]: https://github.com/coder/coder/blob/main/coderd/workspacestats/activitybump.go
+- [87]: https://modal.com/docs/guide/sandboxes and https://docs.e2b.dev/sandbox
+- [88]: https://github.com/pgmq/pgmq
+- [89]: https://github.com/graphile/worker/blob/main/src/cron.ts and https://github.com/timgit/pg-boss/blob/master/src/timekeeper.ts
+- [89]: https://github.com/taskforcesh/bullmq/blob/HEAD/src/commands/updateJobScheduler-12.lua and https://github.com/riverqueue/river/blob/HEAD/periodic_job.go
+- [90]: https://docs.bullmq.io/guide/going-to-production
+- [91]: https://github.com/temporalio/sdk-rust/blob/HEAD/crates/sdk-core-c-bridge/src/worker.rs
+- [92]: https://github.com/anomalyco/sst/blob/dev/pkg/project/run.go and https://github.com/anomalyco/sst/blob/dev/sdk/python/src/sst/__init__.py
+- [93]: https://github.com/opentofu/opentofu/blob/v1.13.9/website/docs/language/state/encryption.mdx
+- [94]: no address recorded, page named by title alone
+- [95]: no address recorded, pages named by title alone
+- [96]: https://www.postgresql.org/docs/19/release-19.html
+- [97]: https://www.postgresql.org/about/news/postgresql-187-1712-1616-1520-1425-and-19-rc-2-released-3442/ and https://www.postgresql.org/developer/roadmap/
+- [98]: https://apt.postgresql.org/pub/repos/apt/dists/trixie-pgdg/Release
+- [99]: https://github.com/pgbackrest/pgbackrest/releases/tag/release/2.59.2
+- [100]: https://github.com/pgbouncer/pgbouncer/blob/master/.github/workflows/pgbouncer-ci.yml
