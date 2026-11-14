@@ -73,7 +73,7 @@ Kinds of `BRIEF.md` section 05, each usable alone:
 Rules that keep kinds apart:
 - No kind holds logic of another: workers know nothing of infrastructure, and daemons know nothing of containers
 - Kinds join through fields alone: a field of one shape accepts a value another kind produces
-- Values are plain data, and a reference is a value passed, never a name repeated as text
+- Values that cross between kinds follow rules [02] and [05] of `SHAPE.md` section 02
 - Each field has a default, and a consumer of one kind never declares another to use it
 - The product takes paths, credentials, and build outputs from its caller and names no build tool or tool manager
 - Vendor modules hold each integration (a machine vendor, a code host, a DNS host, a secret store), and a consumer imports those it uses
@@ -82,21 +82,21 @@ Rules that keep kinds apart:
 
 Fields that join them, as `SHAPE.md` section 03 draws each:
 
-| [INDEX] | [SHAPE]                                  | [FIELD]                          | [ACCEPTS]                                       | [DEFAULT]                      |
-| :-----: | :--------------------------------------- | :------------------------------- | :---------------------------------------------- | :----------------------------- |
-|  [01]   | Backend                                  | `apps`, `environments`           | App values, environment values                  | None                           |
-|  [02]   | Machine                                  | Second argument                  | Vendor value of plan and region                 | None                           |
-|  [03]   | Environment                              | `machines`                       | Machine values                                  | None                           |
-|  [04]   | Environment                              | `exceptions`, `backup`           | Form values                                     | None                           |
-|  [05]   | Environment                              | `parts`, `containers`, `daemons` | Part instances, container values, daemon values | Instances derived, others none |
-|  [06]   | App                                      | `needs`                          | Part values                                     | None                           |
-|  [07]   | App                                      | `processes`                      | Process rows                                    | One `web` process              |
-|  [08]   | Part instance, container, daemon         | `on`                             | Machine value                                   | Derived placement              |
-|  [09]   | Shape that runs continuously             | `daemon`                         | Daemon fields                                   | Per shape, section 08          |
-|  [10]   | Container, sandbox                       | `lifetime`                       | Lifetime value                                  | Per row of section 10          |
-|  [11]   | Fixture, sandbox                         | First argument                   | Part value, or an image for a sandbox           | None                           |
-|  [12]   | Reverse proxy, for an app or environment | Response cache                   | Cache value                                     | None, responses pass uncached  |
-|  [13]   | Catalog member a consumer composes       | `container`                      | Container value                                 | None, each member states one   |
+| [INDEX] | [SHAPE]                            | [FIELD]                                    | [ACCEPTS]                                       | [DEFAULT]                         |
+| :-----: | :--------------------------------- | :----------------------------------------- | :---------------------------------------------- | :-------------------------------- |
+|  [01]   | Backend                            | `account`, `apps`, `environments`, `local` | Vendor values, app values, environment values   | None, and `local` exists unstated |
+|  [02]   | Machine                            | Second argument                            | Vendor value of plan and region                 | None                              |
+|  [03]   | Environment                        | `machines`                                 | Machine values                                  | None                              |
+|  [04]   | Environment                        | `exceptions`, `backup`                     | Form values                                     | None                              |
+|  [05]   | Environment                        | `parts`, `containers`, `daemons`           | Part instances, container values, daemon values | Instances derived, others none    |
+|  [06]   | App                                | `needs`                                    | Part values                                     | None                              |
+|  [07]   | App                                | `processes`                                | Process rows                                    | One `web` process                 |
+|  [08]   | Part instance, container, daemon   | `on`                                       | Machine value                                   | Derived placement                 |
+|  [09]   | Shape that runs continuously       | `daemon`                                   | Daemon fields                                   | Per shape, section 08             |
+|  [10]   | Container, sandbox                 | `lifetime`                                 | Lifetime value                                  | Per row of section 10             |
+|  [11]   | Fixture, sandbox                   | First argument                             | Part value, or an image for a sandbox           | None                              |
+|  [12]   | Reverse proxy member               | `cache`                                    | Cache value                                     | None, responses pass uncached     |
+|  [13]   | Catalog member a consumer composes | `container`                                | Container value                                 | None, each member states one      |
 
 Precedent for that form:
 - Dagger modules accept a `Service` or `Container` of another module through a constructor argument, with no glue module [13]
@@ -109,7 +109,7 @@ Consumers hold rows and nothing else. A consuming repository states account, mac
 - New environment: one environment row
 - New app: rows in its own folder, and one line at root
 - New member of a category: one catalog member
-- Self-hosted to hosted: one word, or one value under `exceptions`
+- Self-hosted to hosted: one word, or one value under `exceptions`, with data moved as section 14 states
 - Machines to cluster: one word, with data moved as section 14 states
 
 Logger setup is a fair comparison for every kind. A program configures its logger once where it starts, and code logs through one interface without knowing a destination. Here a backend states values once where it starts, and code that needs a machine, a container, a daemon, or a worker receives one configured.
@@ -129,10 +129,10 @@ Levels of a backend and what a declaration at each one states:
 Rules that separate levels:
 - Machines hold capacity alone, a machine row names no service
 - Environments place instances on machines or at vendors, and an environment with one machine places every self-hosted instance there
+- Placement over several machines has no rule yet, as question [06] of `SHAPE.md` section 10 holds
 - Apps request a share of an instance (database on a server, bucket in a store, key prefix in a cache), never a server
 - Environments own instances, and an instance outlives every app that takes a share of it
 - Instances are derived: a first request for a member in an environment creates one shared instance there
-- `parts` of an environment states an instance that needs its own values or its own machine
 - Catalog members hold every setting a writer never repeats (version policy, ports, sockets, roles, tuning, backup, metrics)
 - Each level reads outputs of its dependency alone: apps read connection values, instances machine facts, machines account facts
 
@@ -164,13 +164,10 @@ Choice of form for a request follows one order, most specific winning:
 
 Radius applies that order to parameters, environment values overriding recipe-pack values, and Humanitec to definitions, most specific criteria winning [01] [04].
 
-Values of those fields:
-- `hosting` is `'self'` or `'vendor'`, with `'self'` as default
-- `scheduling` is `'machine'` or `'cluster'`, with `'machine'` as default
-- `hosting: 'vendor'` resolves each category to the one vendor module of a backend that offers it, and two candidates fail planning by name
+`SHAPE.md` section 03.2 states values and defaults of `hosting` and `scheduling`, and how `hosting: 'vendor'` finds its vendor.
 
 Consequences for a writer:
-- App rows never name a form, vendor, machine, port, or credential
+- App rows never name a form, vendor, machine, port of a part, or credential
 - One edited word moves every category of an environment between self-hosted and hosted, and one value under `exceptions` moves one category
 - Options a form lacks fail planning with part, option, and form named, before any change applies
 - Connection values reach an app under names its `needs` keys chose (`db`, `files`)
@@ -195,7 +192,7 @@ Capabilities divide by who asks for them. An app requests a share of some, and a
 |  [09]   | Identity              | Environment | Forward auth         | Policy per app     | Server or vendor  |
 |  [10]   | Telemetry             | Environment | OTLP collector       | Endpoint for all   | Server or vendor  |
 |  [11]   | Backup                | Environment | Object storage       | Path per instance  | Vendor or machine |
-|  [12]   | Secrets               | Environment | Secret store         | Named values       | Vendor            |
+|  [12]   | Secrets               | Account     | Secret store         | Named values       | Vendor            |
 |  [13]   | DNS                   | Account     | Zone                 | Records per route  | Vendor            |
 
 Placement of products that prompt category questions:
@@ -212,7 +209,7 @@ Placement of products that prompt category questions:
 Nginx belongs to row [08], and it defines neither a machine nor a site:
 - Nginx is an HTTP web server, reverse proxy, content cache, load balancer, and TCP/UDP proxy [31]
 - Its category is reverse proxy: an instance receives public traffic, ends TLS, and forwards each request to an app
-- Under `machine` each machine runs one instance on ports 80 and 443 for apps placed there, and each route name is a CNAME to that machine
+- Under `machine` each machine runs one instance on ports 80 and 443 for apps placed there, and each route name is a DNS record that points at that machine
 - Under `cluster` one Gateway API implementation serves an environment, Traefik through its provider [49] and nginx through NGINX Gateway Fabric [48]
 - Nginx and Traefik are members of that row, Caddy holds it in Uncloud [17], and a vendor proxy in front of a machine is its hosted form
 - Sites are shares of that instance, as databases are shares of a server: Score names one `route` on a shared Nginx instance [02]
@@ -220,7 +217,8 @@ Nginx belongs to row [08], and it defines neither a machine nor a site:
 - Routes are plain values (hostname, port, health path, access policy), and each member writes them in its own form
 - Machines are capacity under that instance, and replacing Nginx with another member changes one catalog member and no app row
 - Static sites are apps: an app built from a folder of files yields a file-server container every member routes to as an app
-- Response caching starts when a cache value is passed for an app or an environment, under every member, and no value means no caching
+- Response caching starts when a cache value is passed to a member of an environment, under every member, and no value means no caching
+- A response cache stated per app is question [14] of `SHAPE.md` section 10
 - Load balancing is a setting of a reverse proxy member, never a separate row an app requests
 
 Members differ in mechanism alone, and each row below is written once in its member:
@@ -236,17 +234,17 @@ Members differ in mechanism alone, and each row below is written once in its mem
 
 Traefik's own HTTP cache middleware is part of Traefik Enterprise [51].
 
-Contents a reverse proxy member fixes, each taken from Traefik as Rasm runs it [53]:
+Concerns a reverse proxy member fixes, each seen in Traefik as one project runs it [53], whose values are evidence and never defaults:
 
-| [INDEX] | [CONCERN]    | [PRESET]                                                                    |
-| :-----: | :----------- | :-------------------------------------------------------------------------- |
-|  [01]   | Entrypoints  | Ports 80 and 443, HTTP redirected to HTTPS                                  |
-|  [02]   | Certificates | ACME on machines with a public address, account and keys on a kept volume   |
-|  [03]   | Exposure     | Containers routed only when a route value names them                        |
-|  [04]   | Timeouts     | Read timeout of 30 minutes on HTTPS, for long uploads                       |
-|  [05]   | Health       | Ping check of the proxy, health path per route                              |
-|  [06]   | Access       | Forward auth chain that strips identity headers a client sends, then checks |
-|  [07]   | DNS          | One CNAME per route to its machine                                          |
+| [INDEX] | [CONCERN]    | [PRESET]                                                                        |
+| :-----: | :----------- | :------------------------------------------------------------------------------ |
+|  [01]   | Entrypoints  | Ports 80 and 443, HTTP redirected to HTTPS                                      |
+|  [02]   | Certificates | ACME on machines with a public address, account and keys on a kept volume       |
+|  [03]   | Exposure     | Containers routed only when a route value names them                            |
+|  [04]   | Timeouts     | Read timeout with a default of its member, raised by one value for long uploads |
+|  [05]   | Health       | Ping check of the proxy, health path per route                                  |
+|  [06]   | Access       | Forward auth chain that strips identity headers a client sends, then checks     |
+|  [07]   | DNS          | One record per route, pointing at its machine                                   |
 
 Row [06] keeps a client from setting `Remote-User` itself and passing as a signed-in user.
 
@@ -305,7 +303,7 @@ Evidence that such a member is an existing product class:
 - CloudNativePG mounts each extension as its own image, a catalog holds image references, and a cluster enables an extension by name [11]
 - NixOS takes `services.postgresql.extensions` as a list of names and builds a matching server package with no Dockerfile [08]
 
-Version policy is newest by default, and consumer code names no version. Minor releases follow upstream. A major release of a part that stores data is an operation this product runs: a PostgreSQL major upgrade needs a dump and reload or `pg_upgrade`, since data directory format changes between majors [24]. Each stateful member for that reason states how its stored data is converted, and the engine runs that conversion. One setting states whether a major release is taken as it appears or held until a person allows it, and open question [05] of `BRIEF.md` holds its default. NixOS sets its major explicitly and never floats it [08], which is what held means here.
+Version policy is newest by default, and consumer code names no version. Newest is the release that the catalog of an installed release of this product names, so a part rises when a project raises this product, and resolving needs no network. Minor releases are taken with it. A major release of a part that stores data is an operation this product runs: a PostgreSQL major upgrade needs a dump and reload or `pg_upgrade`, since data directory format changes between majors [24]. Each stateful member for that reason states how its stored data is converted, and the engine runs that conversion. One setting states whether a major release is taken as it appears or held until a person allows it, and open question [05] of `BRIEF.md` holds its default. NixOS sets its major explicitly and never floats it [08], which is what held means here.
 
 Images without Dockerfiles have precedent in each route: packages composed by name in Nix [08], extension images mounted beside an unchanged base image [11], and containers built through an API in code [13].
 
@@ -335,7 +333,7 @@ No Docker profile exists for a consumer to select. Differences divide by owner, 
 | [INDEX] | [DIFFERENCE]                                 | [OWNER]                                     |
 | :-----: | :------------------------------------------- | :------------------------------------------ |
 |  [01]   | Endpoint of a daemon                         | Derived from this computer or a machine row |
-|  [02]   | Size, mounts, and ports of a guest system    | `engine` of `local`, with defaults          |
+|  [02]   | Size, mounts, and ports of a guest system    | `docker` of `local`, with defaults          |
 |  [03]   | Daemon settings of a deployed machine        | Machine base system this product writes     |
 |  [04]   | Logging, restart, health, stop, and limits   | Container defaults of this product          |
 |  [05]   | Image, values, and departures from a default | Consumer                                    |
@@ -433,12 +431,7 @@ Worker names separate things, and none is a catalog category:
 - Vendor function platforms (Cloudflare Workers) are hosted compute environments, and one place a worker runs
 - A worker is background work of any program, written as app code against the runtime library, and no app requests one as a part
 
-The worker builder is neutral and knows nothing of infrastructure:
-- One builder (`worker`) serves every kind of background work, in a backend declared here, in a program with no backend, and on a vendor's function platform
-- `source` states where work comes from: `queue`, `stream`, `schedule`, `request`, or `local`
-- A worker runs as its own process, inside another process, or as a vendor's function, and its handler is identical under each
-- Polling, leases, acknowledgment, retry, shutdown, limits, and telemetry sit in one shared Rust core, bound into each language
-- Handlers are app code: a declaration names an entry of that code in a process row and holds none of it
+The worker builder is neutral and knows nothing of infrastructure. `SHAPE.md` section 05 draws it, its sources, and where a worker runs, and `ARCHITECTURE.md` section 05 states its shared core.
 
 What each source needs where a worker runs:
 
@@ -452,11 +445,9 @@ What each source needs where a worker runs:
 
 How a worker meets a backend, with neither side knowing the other's logic:
 - A process row of an app states that a process exists, since nothing else tells a machine to start it
-- A source names a key of `needs` (`queue('uploads')`), and the engine sets that connection value for every process of that app
 - Needs of an app are shared by every process of that app
 - Image, restart policy, credentials, telemetry endpoint, and queue address are derived, and no row states them
 - How a deploy learns a worker's schedule or queue is open: read from the built app, or stated again in its process row, as row [04] of `SHAPE.md` section 10 holds
-- A program with no backend passes an address to its source, or uses `local` and needs nothing
 
 Redis is no requirement of a worker. A `queue` source needs a member of row [07] of section 06, and PostgreSQL, a cache member with durable delivery, or a vendor queue can each answer it.
 
@@ -471,32 +462,33 @@ Lifetime states when a thing stops existing, and it has three values:
 
 Lifetime belongs to an instance, never to a category. One catalog member serves every row below:
 
-| [INDEX] | [KIND]           | [LIFETIME]           | [CREATED_BY]        | [ENDS_WHEN]               | [DATA]                 | [STATE_UNIT]        |
-| :-----: | :--------------- | :------------------- | :------------------ | :------------------------ | :--------------------- | :------------------ |
-|  [01]   | Account resource | Stable               | Reconcile           | Never, removal is refused | Protected              | Account             |
-|  [02]   | Machine          | Stable               | Reconcile           | Row removed and retired   | On volumes and backups | One per machine     |
-|  [03]   | Part instance    | Stable               | Reconcile           | Row marked retired        | Outlives versions      | One per environment |
-|  [04]   | App release      | Stable               | Reconcile on merge  | Next release replaces it  | In its shares          | One per app         |
-|  [05]   | Preview app      | Expiring             | Pull request opened | Pull request closed       | Disposable             | One per preview     |
-|  [06]   | Sandbox          | Expiring, or stable  | One command         | Stated time, or by hand   | Disposable             | None of a backend   |
-|  [07]   | Development part | Ephemeral, or stable | `up`                | Session end, or kept      | Disposable             | None                |
-|  [08]   | Fixture          | Ephemeral            | Test process        | Scope end, or caller gone | None                   | None                |
+| [INDEX] | [KIND]           | [LIFETIME]           | [CREATED_BY]       | [ENDS_WHEN]               | [DATA]                 | [STATE_UNIT]        |
+| :-----: | :--------------- | :------------------- | :----------------- | :------------------------ | :--------------------- | :------------------ |
+|  [01]   | Account resource | Stable               | Reconcile          | Never, removal is refused | Protected              | Account             |
+|  [02]   | Machine          | Stable               | Reconcile          | Row removed and retired   | On volumes and backups | One per machine     |
+|  [03]   | Part instance    | Stable               | Reconcile          | Row marked retired        | Outlives versions      | One per environment |
+|  [04]   | App release      | Stable               | Reconcile on merge | Next release replaces it  | In its shares          | One per app         |
+|  [05]   | Sandbox          | Expiring, or stable  | One command        | Stated time, or by hand   | Disposable             | None of a backend   |
+|  [06]   | Development part | Ephemeral, or stable | `up`               | Session end, or kept      | Disposable             | None                |
+|  [07]   | Fixture          | Ephemeral            | Test process       | Scope end, or caller gone | None                   | None                |
 
 Reasons for each boundary:
-- State units follow lifetimes, since a plan for one unit cannot destroy members of another
+- State units follow lifetimes, since a plan for one unit cannot destroy things of another
 - Removing a stateful row never deletes data: removal marks an instance retired, and deletion is a separate stated act
-- Rows [05] and [06] differ from [04] by lifetime alone, and an open pull request is what renews row [05]
-- Rows [06] to [08] never enter a state unit of a backend, which keeps a failed test or closed editor from changing one
-- Aspire names two lifetimes for row [07]: session ends with its host process, persistent survives it and is recreated when configuration changes [05]
+- Rows [05] to [07] never enter a state unit of a backend, which keeps a failed test or closed editor from changing one
+- Aspire names two lifetimes for row [06]: session ends with its host process, persistent survives it and is recreated when configuration changes [05]
 
-Row [06] is a container made on a whim, designed as follows:
+Row [05] is a container made on a whim, designed as follows:
 - One command takes a part value or an image, and returns connection values
-- It sits outside every environment, and labels on its container with an expiry time in the engine's ledger are its whole record
-- Its lifetime is expiring by default and stable where stated, and a scheduled run removes expired sandboxes
+- It sits outside every environment, and labels on its container are its record
+- Docker fixes labels when a container is created, so a renewed expiry needs a second place
+- Its lifetime is expiring by default and stable where stated, and a sweep removes expired sandboxes
+- Where it runs, where a renewed expiry is kept, and what sweeps a computer no scheduled run reaches are question [13] of section 15
+- What counts as activity that renews it is question [14] of section 15
 - No sandbox receives production credentials or a share of a production instance
 - Sandboxes for installing tools are system containers or virtual machines, and a sandbox of one part is an application container [15]
 
-Existing forms of each part: Coder creates workspaces from templates and stops or deletes idle ones [14], Incus deletes an ephemeral instance when it stops [15], and Pulumi destroys a stack at a stated time [20]. Dormancy deletion in Coder and time-to-live stacks in Pulumi are paid features [14] [20], which leaves expiry to a scheduled run of this product.
+Existing forms of each part: Coder creates workspaces from templates and stops or deletes idle ones [14], Incus deletes an ephemeral instance when it stops [15], and Pulumi destroys a stack at a stated time [20]. Dormancy deletion in Coder and time-to-live stacks in Pulumi are paid features [14] [20], which leaves expiry to a sweep of this product.
 
 ## [11]-[TESTS]
 
@@ -531,33 +523,34 @@ OpenGitOps states four properties: desired state is declarative, versioned and i
 
 Path from a declaration to reality:
 1. Pull requests change rows, and CI plans every affected state unit and posts each plan
-2. Merge to a main branch applies those plans in dependency order: account, machines, environments, apps
-3. Scheduled runs plan every unit, report drift, and remove expired previews and sandboxes
-4. Failed applies leave their unit at its last applied state and fail their run
+2. Merge to a main branch plans those units again and applies each in dependency order: account, machines, environments, apps
+3. Scheduled runs plan every unit, report drift, and remove expired things
+4. A failed apply stops its unit where it failed and fails its run, and the next plan reads what exists
 
 No person types a deploy command on that path. Pulumi offers scheduled drift detection with remediation as a paid feature [20], and here a scheduled plan of the engine does that work.
 
-Who reconciles what, as `ARCHITECTURE.md` section 02 builds it:
-- Drivers of the engine reconcile: each reads a live system, compares it with what is wanted, and changes it
-- Containers, machine contents, daemons, and cluster workloads keep no second record: labels and marked files on a live system say what this product owns
-- Vendor resources alone pass through OpenTofu, beneath the vendor driver, since a vendor API cannot say which resources a backend owns
-- A small ledger holds what no live system can: retired marks, expiry times, and which unit was applied at which commit
+Drivers of the engine reconcile, and `ARCHITECTURE.md` section 02 states what each reaches and which record it keeps. Limits of what a scheduled plan sees:
+- Drift is found in what a driver reads: labelled Docker objects, marked files and units on a machine, and vendor resources in state
+- A thing made by hand beside those (a package, an unmarked file, an unlabelled container) is unseen
+- A change on a machine stays until the next scheduled run, unless question [02] of section 15 settles on pull
 
 One entry serves every caller. Local development, CI, and scheduled runs call the engine with an environment name, and nothing is done once in a workflow file, again in a shell script, and again in a build tool. A delivery workflow file in a consuming repository is generated output that no person edits, as decision [06] of section 15 states for every tool file.
 
 Operations take a name and nothing else:
 
-| [INDEX] | [OPERATION] | [INPUT]                           | [DERIVED_FROM_STATE]                         |
-| :-----: | :---------- | :-------------------------------- | :------------------------------------------- |
-|  [01]   | Connect     | Machine or instance name          | Address, user, key, host key, client program |
-|  [02]   | Logs        | Machine, instance, app, or daemon | Log source and time range default            |
-|  [03]   | Run         | Name and command                  | Same as connect                              |
-|  [04]   | Sandbox     | Part or image, lifetime           | Machine with capacity, connection values     |
-|  [05]   | Plan        | Nothing or one unit name          | Affected units                               |
+| [INDEX] | [OPERATION] | [INPUT]                           | [DERIVED_FROM_STATE]                                          |
+| :-----: | :---------- | :-------------------------------- | :------------------------------------------------------------ |
+|  [01]   | Connect     | Machine or instance name          | Address, user, key, host key, client program                  |
+|  [02]   | Logs        | Machine, instance, app, or daemon | Log source and time range default                             |
+|  [03]   | Run         | Name and command                  | Same as connect                                               |
+|  [04]   | Sandbox     | Part or image, lifetime           | Connection values, and a place by question [13] of section 15 |
+|  [05]   | Plan        | Nothing or one unit name          | Affected units                                                |
 
 Starting from nothing has an irreducible manual part:
 - One person opens vendor accounts and creates one credential in each
-- That person places each credential in one secret store and names one state store
+- That person places each credential in one secret store, and creates and names one state store
+- No unit can create that store, since every unit's record sits in it
+- That person runs a first apply from their own computer, since no CI identity exists before it
 - Bootstrap unit creates secret-store configs, repository settings, and CI identity from those credentials
 - Reconciliation by CI takes every later change
 - Bootstrap unit reads no value that it declares
@@ -605,8 +598,10 @@ Aspire states its own boundary: it is no cloud provider or production runtime [0
 Costs of the unbuilt part, each with its evidence:
 - Catalogs are maintained products: each member and form is code that follows upstream releases and runs major upgrades of stored data [24]
 - Shared interfaces narrow to what every form offers, and a feature of one vendor has no place in a shared row
-- Changed rows move no data: twelve-factor swapping concerns app code [21], and moving a database between forms is a migration
-- Machines under `machine` have no scheduler, which leaves placement, restart, rolling replacement, and failover to the engine
+- Changed rows move no data: twelve-factor swapping concerns app code [21], and moving a database between forms or machines is a migration
+- What a plan does when a stateful instance changes machine or form is question [09] of section 15
+- Machines under `machine` have no scheduler, which leaves placement, restart, and replacement of a release to the engine
+- One machine has no failover, and a major upgrade of a stateful part there stops that part while it runs
 - Radius, Crossplane, and CloudNativePG stand on Kubernetes [01] [03] [11], and Score needs none and generates files without running them [02]
 - Each scheduling choice an environment can state doubles self-hosted forms of every member, and each added member multiplies them again
 - Machines to cluster moves every stateful instance, which is a data migration and no row edit
@@ -619,47 +614,42 @@ Scope that keeps cost bounded: members a first consumer requests, one self-hoste
 
 ## [15]-[DECISIONS]
 
-Decisions of `BRIEF.md` section 10 govern. Decided for the model, each with its reason:
+Decisions of `BRIEF.md` section 10 govern and are not repeated here. Decided for the model, each with its reason:
 
 | [INDEX] | [DECISION]                                                        | [REASON]                                              |
 | :-----: | :---------------------------------------------------------------- | :---------------------------------------------------- |
 |  [01]   | Member, form, and instance are separate                           | Rows [01] to [04] of section 13 separate them         |
 |  [02]   | Apps request shares, environments own instances                   | Data outlives apps, shares isolate apps               |
 |  [03]   | One `hosting` choice per environment, `exceptions` per category   | One choice stated once, most specific wins            |
-|  [04]   | Lifetime sits on an instance                                      | One member serves deploy, preview, sandbox, and test  |
+|  [04]   | Lifetime sits on an instance                                      | One member serves deploy, sandbox, session, and test  |
 |  [05]   | Machine rows and every non-secret value sit in code               | Review, history, and types at edit time               |
 |  [06]   | Tool files are generated and never parsed                         | Code is source, files are output                      |
 |  [07]   | Merge applies, schedule checks drift, no hand deploy              | Every GitOps property but pull, without an agent      |
 |  [08]   | Fixtures are ephemeral, started by the engine from catalog images | Tested server equals deployed server                  |
-|  [09]   | Parts default to newest, and the product runs major upgrades      | Data format changes between majors                    |
-|  [10]   | App rows stay beside each app                                     | Adding an app edits its own file and one line at root |
-|  [11]   | `scheduling` is one field of an environment                       | One statement configures every self-hosted member     |
-|  [12]   | Product sits in its own repository                                | No convention of one consumer enters it               |
-|  [13]   | Categories hold a default and replaceable alternatives            | Members go unmaintained, as MinIO did                 |
-|  [14]   | Kinds are separate, with packaging per language open              | Each is usable alone, as section 03 states            |
-|  [15]   | Kinds join through fields that accept plain values                | No kind holds logic of another                        |
-|  [16]   | Daemon is one declaration, supervisor follows placement           | Fields equal at every level, mechanisms differ        |
-|  [17]   | The product names no build tool or tool manager of a consumer     | Any project can import it with its own tools          |
-|  [18]   | Docker is the one container engine, on macOS and Linux alone      | One endpoint model, no second engine to implement     |
-|  [19]   | Cache rows are identical for self-hosted and hosted               | App code makes no distinction between them            |
-|  [20]   | Each vendor integration is a module of this product               | No consumer writes an adapter for a vendor            |
-|  [21]   | Nginx and Traefik are alternative reverse proxy members           | One per environment, default chosen by measurement    |
-|  [22]   | A reverse proxy runs per machine under `machine`                  | Each machine takes public traffic for its own apps    |
-|  [23]   | Static sites run as file-server containers                        | Traefik serves no files, app rows stay identical      |
-|  [24]   | Response caching is one cache value a reverse proxy accepts       | Swapping members changes no app row                   |
+|  [09]   | App rows stay beside each app                                     | Adding an app edits its own file and one line at root |
+|  [10]   | Kinds join through fields that accept plain values                | No kind holds logic of another                        |
+|  [11]   | Daemon is one declaration, supervisor follows placement           | Fields equal at every level, mechanisms differ        |
+|  [12]   | Cache rows are identical for self-hosted and hosted               | App code makes no distinction between them            |
 
 Open, each with what decides it:
 
-| [INDEX] | [QUESTION]                       | [OPTIONS]                                                  | [DECIDED_BY]                                |
-| :-----: | :------------------------------- | :--------------------------------------------------------- | :------------------------------------------ |
-|  [01]   | Scheduling of first environments | `machine` alone, `cluster` alone, both built               | Machine count, need to move instances       |
-|  [02]   | Push or pull                     | CI over private network, agent per machine                 | Tolerance for drift between scheduled runs  |
-|  [03]   | Sandbox form                     | Application container, system container, VM                | Share of sandboxes that install tools       |
-|  [04]   | Machine creation                 | Create through vendor API, adopt by name                   | Vendor API coverage                         |
-|  [05]   | Telemetry storage default        | ClickHouse, Victoria                                       | Measured memory on smallest machine         |
-|  [06]   | Local development parts          | Ephemeral or stable lifetime by default                    | Start time of stable instances              |
-|  [07]   | Instance class in an app row     | Shared alone, shared or dedicated                          | First app needing isolation from other apps |
-|  [08]   | Self-hosted queue member         | Cache member with durable delivery, database table, broker | First app with a `queue` source             |
+| [INDEX] | [QUESTION]                                      | [OPTIONS]                                                                                          | [DECIDED_BY]                                        |
+| :-----: | :---------------------------------------------- | :------------------------------------------------------------------------------------------------- | :-------------------------------------------------- |
+|  [01]   | Scheduling of first environments                | `machine` alone, `cluster` alone, both built                                                       | Machine count, need to move instances               |
+|  [02]   | Push or pull                                    | CI over private network, agent per machine                                                         | Tolerance for drift between scheduled runs          |
+|  [03]   | Sandbox form                                    | Application container, system container, VM                                                        | Share of sandboxes that install tools               |
+|  [04]   | Machine creation                                | Create through vendor API, adopt by name                                                           | Vendor API coverage                                 |
+|  [05]   | Telemetry storage default                       | ClickHouse, Victoria                                                                               | Measured memory on smallest machine                 |
+|  [06]   | Local development parts                         | Ephemeral or stable lifetime by default                                                            | Start time of stable instances                      |
+|  [07]   | Instance class in an app row                    | Shared alone, shared or dedicated                                                                  | First app needing isolation from other apps         |
+|  [08]   | Self-hosted queue member                        | Cache member with durable delivery, database table, broker                                         | First app with a `queue` source                     |
+|  [09]   | Stateful instance whose machine or form changes | Plan refuses until a move is run, engine moves data by backup and restore                          | Downtime a first consumer accepts for a move        |
+|  [10]   | Replacing an app release on one machine         | New beside old with its route switched when ready, stop then start                                 | Trial under each reverse proxy member               |
+|  [11]   | How an app image reaches a machine              | Built on that machine's daemon, loaded over SSH, registry as an account resource                   | Build load a small machine bears                    |
+|  [12]   | Where generated credentials of a part are kept  | Secret store of an account, encrypted ledger, derived from one root key                            | What a developer computer with no account can hold  |
+|  [13]   | Sandbox place, renewed expiry, and sweep        | This computer or a named machine, ledger file or state store, sweep at engine start or by a daemon | Trial on a computer no scheduled run reaches        |
+|  [14]   | What renews an expiring thing                   | Connection through the engine, traffic counters of its container, a stated act                     | What Docker reports with no agent inside            |
+|  [15]   | Docker on a Linux developer computer            | Installed by the engine from that distribution's packages, required present                        | Whether an install as root is accepted on first use |
 
 Question [01] decides most cost. Each scheduling choice doubles self-hosted forms of every member. `cluster` brings existing implementations (rows [01], [03], [11] of section 13) and its own operating weight, and `machine` keeps weight low and leaves scheduling to the engine.
 
@@ -682,7 +672,6 @@ Claims not held to a full read or a direct check:
 - Unverified: which BuildKit features differ between Colima and a Linux daemon, one build per system decides it
 - Unverified: field table cells of section 08 beyond `Restart=`, restart policy, and controllers, which rest on no page read here
 - Unverified: which `launchd` keys express restart on failure and start at login, `launchd.plist` manual page decides it
-- Unverified: whether `colima start --foreground` runs cleanly as a direct `launchd` agent with no second supervisor, a trial on a Mac decides it
 - Rows marked Excerpt or Partial in section 17 rest on less than a full read, and a full read of each page confirms or corrects them
 - Nitric and tsdevstack appeared in search and were not read
 - Unverified: whether Souin caches responses on Traefik v3.8, its plugin page and one trial decide it, as one forum report saw no effect [50]
