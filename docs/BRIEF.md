@@ -1,6 +1,6 @@
 # [BRIEF]
 
-Brief for a new product in its own repository. It states what the product is, which problems it solves, who uses it and how, and what is decided. `substrate` is a working name for the folder alone. `<product>` stands for the undecided product name in every file.
+Brief for a new product in its own repository. It states what the product is, which problems it solves, who uses it and how, and what is decided. `substrate` is a working name for the folder alone. `<product>` stands for the undecided product name in every file, and `<Product>` for that name where a language capitalizes it.
 
 ## [01]-[PRODUCT]
 
@@ -10,13 +10,15 @@ Consumers state what they want. The product holds everything else: correct setti
 
 Three things are published, and they are one product:
 
-| [INDEX] | [PIECE]         | [IS]                                                                    | [A_CONSUMER_SEES]                      |
-| :-----: | :-------------- | :---------------------------------------------------------------------- | :------------------------------------- |
-|  [01]   | Engine          | One program holding every piece of logic, with a command line           | A dependency its SDK brings, and a CLI |
-|  [02]   | SDK             | Typed declarations for one language, generated from the engine's schema | What it imports to declare and to test |
-|  [03]   | Runtime library | Code that runs inside an app: workers, and reading connection values    | What app code imports                  |
+| [INDEX] | [PIECE]           | [IS]                                                                    | [A_CONSUMER_SEES]                                                 |
+| :-----: | :---------------- | :---------------------------------------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | Engine            | One program holding every piece of logic, with a command line           | A binary its declaring package brings, and a CLI                  |
+|  [02]   | Declaring package | Typed declarations for one language, generated from the engine's schema | What a definition imports to declare, and a test to get a fixture |
+|  [03]   | Worker library    | Code that runs inside a program: receiving and sending background work  | What app code imports, only where it has such work                |
 
-It is an SDK and an API at once: the engine has one schema and one protocol, and each SDK is that protocol's typed face in one language. Logic is written once, in the engine, so a consumer in TypeScript, Python, or C# gets identical behavior.
+The engine also writes one accessor file per app, in that app's language, through which app code reads what its declaration requested. That file is generated code a project commits, and it imports nothing of this product.
+
+It is an SDK and an API at once: the engine has one schema and one document format, and each declaring package is that schema's typed face in one language. Logic is written once, in the engine, so a consumer in TypeScript, Python, or C# gets identical behavior.
 
 ## [02]-[AUDIENCE]
 
@@ -59,45 +61,45 @@ Problems of present practice that it removes:
 
 Choices that are stated once:
 
-| [INDEX] | [CHOICE]                   | [STATED_AT] | [EFFECT]                                              |
-| :-----: | :------------------------- | :---------- | :---------------------------------------------------- |
-|  [01]   | Self-hosted or hosted      | Environment | Every part takes that form, with exceptions per part  |
-|  [02]   | Single machines or cluster | Environment | Every self-hosted part takes its form for that choice |
-|  [03]   | Which machine              | One field   | Parts, containers, and daemons move by changing it    |
-|  [04]   | Which member of a category | Environment | Catalog defaults serve until `members` names another  |
+| [INDEX] | [CHOICE]                   | [STATED_AT]            | [EFFECT]                                                                  |
+| :-----: | :------------------------- | :--------------------- | :------------------------------------------------------------------------ |
+|  [01]   | Self-hosted or hosted      | Environment, `hosting` | Every part takes that form, and `forms` names another per category        |
+|  [02]   | Which machine              | Environment, `on`      | Everything lands there, and one field or one row places a thing elsewhere |
+|  [03]   | Which member of a category | Environment, `members` | Catalog defaults serve until `members` names another                      |
 
 ## [05]-[KINDS]
 
 What a consumer can declare or use. Names are working names:
 
-| [INDEX] | [KIND]      | [IS]                                                           | [CONSUMER_STATES]                 | [PLANE] |
-| :-----: | :---------- | :------------------------------------------------------------- | :-------------------------------- | :------ |
-|  [01]   | Account     | Code host repository, DNS zones, private network, secret store | One value per vendor              | Declare |
-|  [02]   | Machine     | Rented or owned computer, as capacity alone                    | Vendor value: plan and region     | Declare |
-|  [03]   | Environment | Machines with the choices of section 04                        | Machines, and choices that differ | Declare |
-|  [04]   | Part        | Ready backend part from the catalog, self-hosted or hosted     | Part name, with optional values   | Declare |
-|  [05]   | App         | Built program, its processes, and parts it needs               | Source and needs                  | Declare |
-|  [06]   | Container   | Docker container for any purpose, with a lifetime              | Image and values                  | Declare |
-|  [07]   | Daemon      | Process started, kept running, and stopped                     | What runs, and how it is kept     | Declare |
-|  [08]   | Operation   | Connect, read logs, run a command, make a sandbox              | A name                            | Act     |
-|  [09]   | Fixture     | Catalog part started for one test                              | Part value                        | Test    |
-|  [10]   | Worker      | Background work of any program: queue, schedule, stream, local | Handler and its source            | Run     |
-|  [11]   | Vendor      | One module per vendor a consumer uses                          | Its credential, once              | Declare |
+| [INDEX] | [KIND]      | [IS]                                                                           | [CONSUMER_STATES]                              | [PLANE] |
+| :-----: | :---------- | :----------------------------------------------------------------------------- | :--------------------------------------------- | :------ |
+|  [01]   | Account     | Code host repository, DNS zones, private network, secret store, store of state | One value per vendor                           | Declare |
+|  [02]   | Machine     | Rented or owned computer, as capacity alone                                    | Vendor value of plan and region, or an address | Declare |
+|  [03]   | Environment | Machines with the choices of section 04                                        | Machines, and choices that differ              | Declare |
+|  [04]   | Part        | Ready backend part from the catalog, self-hosted or hosted                     | Part name, with optional values                | Declare |
+|  [05]   | App         | Built program, its processes, settings, and parts it needs                     | Source and needs                               | Declare |
+|  [06]   | Container   | Docker container for any purpose, with a lifetime                              | Image and values                               | Declare |
+|  [07]   | Daemon      | Program a host's own supervisor runs directly                                  | Command, and how it is kept                    | Declare |
+|  [08]   | Operation   | Connect, read logs, run a command, make a sandbox                              | A name                                         | Act     |
+|  [09]   | Fixture     | Catalog part started for one test                                              | Part value, or a key of `needs`                | Test    |
+|  [10]   | Worker      | Background work of any program: queue, stream, schedule, request, memory       | Handler and its source                         | Run     |
+|  [11]   | Vendor      | One module per vendor a consumer uses                                          | Its credential, once                           | Declare |
 
 `SHAPE.md` states the four planes and draws each kind as a consumer writes it. Rules that hold across kinds:
 - Machine rows name no service, and app rows name no machine, vendor, port of a part, or credential
+- A machine holds a fixed baseline this product writes and sits in one environment, and everything else on it is a container or a declared daemon
 - Each catalog category has a default member and replaceable alternatives, chosen as its best maintained open-source products
 - Each member has a self-hosted form and, where vendors sell one, a hosted form behind one interface
 - Self-hosted forms carry every setting this product integrates, and hosted forms set what that vendor's API exposes
 - Options a chosen form lacks are refused at planning with that option named, before anything changes
-- Parts default to the newest release that each release of this product names, and consumer code names no version
+- Parts default to the newest release that the installed release of this product names, and consumer code names no version
 - Major releases of a part that stores data convert its stored files, and this product runs that conversion itself
-- One setting states whether a major release is taken as it appears or held until a person allows it
+- A major release of a part that stores data is held until a writer states it
 - App database structure is declared as a wanted state, compared with a live database, and each difference applied
-- Docker is the one container engine on a developer computer and on a single machine, and on a Mac the product installs, configures, and runs its Linux guest through Colima
-- Nodes of a cluster run the container runtime their distribution packages, and no consumer meets it
+- Docker is the one container engine on a developer computer and on a machine, and on a Mac the product installs, configures, and runs its Linux guest through Colima
 - Container lifetime is ephemeral, expiring with an optional renewing condition, or stable
-- What keeps a daemon running follows where it is placed: launchd on a Mac, systemd on Linux, Docker for a container, a cluster for cluster workloads
+- Daemon and keep are two words: a daemon is a program that launchd on a Mac or systemd on Linux runs directly, and keep is the value that states how any continuously running thing is kept
+- App and worker processes are containers that Docker keeps, and a daemon holds a worker only on a host with no Docker
 - Workers are neutral: one builder serves any kind of background work, in a backend or outside one, and knows nothing of infrastructure
 - Vendor integrations belong to this product, and no consumer writes an adapter for one
 
@@ -128,7 +130,7 @@ Products that cover one part of this one. None found matches it whole, and each 
 |  [19]   | CloudNativePG, pgautoupgrade   | PostgreSQL major upgrade run without a person    | One part                              | Part       |
 |  [20]   | Atlas, pg-schema-diff, pgroll  | Database structure applied from a declared state | Structure of one database kind        | Part       |
 
-Rows rest on `DESIGN.md`, `research/iac-tools.md`, `research/backend-map.md`, and `research/engine-and-sdk.md`. That search covered about 25 systems and proves no absence beyond them.
+Rows rest on `DESIGN.md`, `research/iac-tools.md`, `research/backend-map.md`, `research/engine-and-sdk.md`, and `research/packaging-and-workers.md`. That search covered about 25 systems and proves no absence beyond them.
 
 What this product adds is its shape, since most parts exist:
 - One kit, where a project today combines five or more of those peers, each with its own file format and its own idea of a machine, a part, and an app
@@ -140,14 +142,17 @@ What this product adds is its shape, since most parts exist:
 ## [07]-[SCOPE]
 
 Inside:
-- Developer computers running macOS on Apple silicon or Linux, and machines running Linux
-- Docker as container engine on developer computers and single machines, and clusters over those machines
+- Developer computers running macOS on Apple silicon or Linux, and machines running Linux, rented or owned
+- Docker as container engine on developer computers and machines
 - Self-hosted parts and hosted parts behind one interface
-- SDKs for TypeScript, Python, and C# first, each generated
+- Declaring in TypeScript, Python, and C#, then Rust, each generated, with TypeScript built first
+- A worker library for Node, Python, .NET, and Rust, built together
 
 Outside:
 - Windows, and every second container engine
-- App frameworks and app code beyond what the runtime library holds
+- A cluster across machines, in the first spec
+- Running a worker as a vendor's function, in the first spec
+- App frameworks and app code beyond what the worker library holds
 - Operating a hosting service for others
 - Conventions, build tools, or tool managers of any one consumer
 
@@ -171,68 +176,91 @@ Outside:
 
 A rule of the product, set by its owner so that nothing old is carried from its first day:
 - Each release supports the newest stable version of everything it stands on, and nothing older
+- Newest is the version the installed catalog names, so a part rises when a project raises this product, and planning makes no network call
 - Supported versions only rise, and no code exists to serve an older one
 - Experimental, alpha, and preview dependencies count as usable where they are the newest way to do a thing
-- A standard replaces its predecessors outright: Gateway API and no Ingress, OTLP and no second telemetry protocol, ACME and no manual certificate
+- A standard replaces its predecessors outright: OTLP and no second telemetry protocol, ACME and no manual certificate
 - Nothing is deprecated slowly before a first stable release: a wrong shape is removed in the release that finds it
 - `ARCHITECTURE.md` lists each floor with the version read on the day it was written
 
+What the rule binds is what this product installs and runs: its engine, definition programs, catalog images, and tools. The worker library is loaded by a consumer's own app, and it is built on stable interfaces (Node-API, Python's stable ABI, a C interface for .NET), so it loads on older runtimes with no code written for them. No code exists there to serve an older version, which is what the rule forbids. A part that stores data takes no release candidate. Decision [33] of section 10 records this reading, and the owner's confirmation of it is pending.
+
 ## [10]-[DECISIONS]
 
-| [INDEX] | [DECISION]                                                                    | [DECIDED]  |
-| :-----: | :---------------------------------------------------------------------------- | :--------- |
-|  [01]   | Product sits in its own repository and is planned before it is built          | 2026-11-12 |
-|  [02]   | Kinds of section 05 are separate, and workers and daemons are uncoupled       | 2026-11-12 |
-|  [03]   | Vendor integrations are part of this product                                  | 2026-11-12 |
-|  [04]   | Docker is its one container engine, and its Mac guest is the product's work   | 2026-11-12 |
-|  [05]   | Supported systems are macOS and Linux                                         | 2026-11-12 |
-|  [06]   | Container lifetime is ephemeral, expiring with optional renewal, or stable    | 2026-11-12 |
-|  [07]   | No dependence on a consumer's tool manager                                    | 2026-11-12 |
-|  [08]   | Single machines or cluster is one choice at environment level                 | 2026-11-12 |
-|  [09]   | Machines are declared in any number and selected by one field                 | 2026-11-12 |
-|  [10]   | Self-hosted or hosted is one choice at environment level with a default       | 2026-11-12 |
-|  [11]   | Each part is complete by default, and each category holds its best members    | 2026-11-12 |
-|  [12]   | Parts default to newest, and the product performs upgrades of stored data     | 2026-11-12 |
-|  [13]   | Reverse proxy members are nginx and Traefik, one per machine without cluster  | 2026-11-13 |
-|  [14]   | Static sites run as file-server containers under every reverse proxy member   | 2026-11-13 |
-|  [15]   | Response caching starts from one cache value, identical under every member    | 2026-11-13 |
-|  [16]   | Engine is written in Rust, and SDKs are generated from its schema             | 2026-11-13 |
-|  [17]   | Parts missing in Rust are separate helper programs behind a thin adapter      | 2026-11-13 |
-|  [18]   | OpenTofu runs beneath the engine for vendor resources, unseen by consumers    | 2026-11-13 |
-|  [19]   | One repository and one version for engine, SDKs, and runtime libraries        | 2026-11-13 |
-|  [20]   | Newest only, as section 09 states                                             | 2026-11-13 |
-|  [21]   | Workers are a neutral builder for any background work, not for backends alone | 2026-11-13 |
+| [INDEX] | [DECISION]                                                                                                                             | [DECIDED]                                                |
+| :-----: | :------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
+|  [01]   | Product sits in its own repository and is planned before it is built                                                                   | 2026-11-12                                               |
+|  [02]   | Kinds of section 05 are separate, and workers and daemons are uncoupled                                                                | 2026-11-12                                               |
+|  [03]   | Vendor integrations are part of this product                                                                                           | 2026-11-12                                               |
+|  [04]   | Docker is its one container engine, and its Mac guest is the product's work                                                            | 2026-11-12                                               |
+|  [05]   | Supported systems are macOS and Linux                                                                                                  | 2026-11-12                                               |
+|  [06]   | Container lifetime is ephemeral, expiring with optional renewal, or stable                                                             | 2026-11-12                                               |
+|  [07]   | No dependence on a consumer's tool manager                                                                                             | 2026-11-12                                               |
+|  [08]   | A cluster across machines is outside the first spec                                                                                    | Owner, 2026-11-14                                        |
+|  [09]   | Machines are declared in any number and selected by one field                                                                          | 2026-11-12                                               |
+|  [10]   | Self-hosted or hosted is one choice at environment level with a default                                                                | 2026-11-12                                               |
+|  [11]   | Each part is complete by default, and each category holds its best members                                                             | 2026-11-12                                               |
+|  [12]   | Parts default to newest, and the product performs upgrades of stored data                                                              | 2026-11-12                                               |
+|  [13]   | Reverse proxy members are nginx and Traefik, one per machine                                                                           | 2026-11-13                                               |
+|  [14]   | Static sites run as file-server containers under every reverse proxy member                                                            | 2026-11-13                                               |
+|  [15]   | Response caching is one `responseCache` value under every member, held on proof [13] of `ARCHITECTURE.md`, with one member built first | Council review, 2026-11-14                               |
+|  [16]   | Engine is written in Rust, and declaring packages are generated from its schema                                                        | 2026-11-13                                               |
+|  [17]   | Parts missing in Rust are separate helper programs behind a thin adapter                                                               | 2026-11-13                                               |
+|  [18]   | OpenTofu runs beneath the engine for vendor resources, unseen by consumers                                                             | 2026-11-13                                               |
+|  [19]   | One repository and one version for engine, declaring packages, and worker library                                                      | 2026-11-13                                               |
+|  [20]   | Newest only, as section 09 states                                                                                                      | 2026-11-13                                               |
+|  [21]   | Workers are a neutral builder for any background work, not for backends alone                                                          | 2026-11-13                                               |
+|  [22]   | Newest is the version the installed catalog names, and planning makes no network call                                                  | Owner, 2026-11-14                                        |
+|  [23]   | A major release of a part that stores data is held until a writer states it                                                            | Owner, 2026-11-14                                        |
+|  [24]   | One generated GitHub Actions file plans on a pull request and applies on merge                                                         | Owner, 2026-11-14                                        |
+|  [25]   | The Rust worker crate ships with the first languages, and declaring in Rust comes fourth                                               | Owner, 2026-11-14                                        |
+|  [26]   | A definition is a program that prints one document, and declaring needs no live protocol                                               | Council review, 2026-11-14                               |
+|  [27]   | Declaring is built for TypeScript first, then Python and C#, then Rust                                                                 | Council review, 2026-11-14, owner's confirmation pending |
+|  [28]   | App code reads a generated accessor file per app, in that app's language                                                               | Council review, 2026-11-14                               |
+|  [29]   | One store holds everything stored, under a user's home or in one bucket                                                                | Council review, 2026-11-14                               |
+|  [30]   | Daemon is a kind a host's supervisor runs, and keep is the value of how a thing is kept                                                | Council review, 2026-11-14                               |
+|  [31]   | A machine is rented or owned, holds a fixed baseline, and sits in one environment                                                      | Council review, 2026-11-14                               |
+|  [32]   | Two packages per language, named by role: `<product>` and the worker package                                                           | Council review, 2026-11-14, owner's confirmation pending |
+|  [33]   | Newest only binds what the product installs and runs, and the worker library loads on older runtimes                                   | Council review, 2026-11-14, owner's confirmation pending |
+|  [34]   | Running a worker as a vendor's function is outside the first spec                                                                      | Council review, 2026-11-14                               |
 
 Decision [18] replaces the Pulumi recommendation of `research/iac-tools.md`. That review chose Pulumi in part because its programs are written in real languages, and this product supplies that surface itself.
 
+Decision [24] is no workflow builder: it is one file, in YAML because GitHub accepts no other form, so that nobody deploys by hand.
+
+Decision [27] changes no scope. Section 07 lists every language, and what the first build holds so that a later language costs a generator is in `ARCHITECTURE.md` section 04.
+
+Decision [32] names `<product>` as a development dependency that holds declaring, test fixtures, the CLI, and the engine, and the worker package as a production dependency of an app that receives or sends work. `SHAPE.md` section 09 draws the lines each language adds.
+
 ## [11]-[OPEN]
 
-| [INDEX] | [QUESTION]                                            | [SETTLED_BY]                                                   |
-| :-----: | :---------------------------------------------------- | :------------------------------------------------------------- |
-|  [01]   | Names of this product and its modules                 | Owner                                                          |
-|  [02]   | How packages are split per language                   | Owner, after reading worker use in section 05 of `SHAPE.md`    |
-|  [03]   | Default member of each category                       | Comparison on a target machine, from `research/backend-map.md` |
-|  [04]   | First environments: single machines, cluster, or both | Build order of `ARCHITECTURE.md` proposes machines first       |
-|  [05]   | Default for a major release: taken or held            | Risk a first consumer accepts for stored data                  |
-|  [06]   | Whether newest includes release candidates of parts   | Owner, with decision [20] pointing to yes                      |
-|  [07]   | Marking of each option by form that supports it       | Catalog design, so a writer sees it before planning            |
-|  [08]   | Open questions of shape                               | Section 10 of `SHAPE.md`                                       |
-|  [09]   | Open questions of design                              | Section 15 of `DESIGN.md`                                      |
-|  [10]   | Proofs owed before parts are built on                 | Section 09 of `ARCHITECTURE.md`                                |
+| [INDEX] | [QUESTION]                                      | [SETTLED_BY]                                                   |
+| :-----: | :---------------------------------------------- | :------------------------------------------------------------- |
+|  [01]   | Name of this product                            | Owner, with the checks of `research/names.md`                  |
+|  [02]   | Confirmation of decisions [27], [32], and [33]  | Owner                                                          |
+|  [03]   | Default member of each category                 | Comparison on a target machine, from `research/backend-map.md` |
+|  [04]   | Marking of each option by form that supports it | Catalog design, so a writer sees it before planning            |
+|  [05]   | Open questions of shape                         | Section 10 of `SHAPE.md`                                       |
+|  [06]   | Open questions of design                        | Section 15 of `DESIGN.md`                                      |
+|  [07]   | Proofs owed before parts are built on           | Section 09 of `ARCHITECTURE.md`                                |
+
+A chosen name becomes the lowercase name of the folder and of the repository.
 
 ## [12]-[DOCUMENTS]
 
-| [INDEX] | [FILE]                       | [HOLDS]                                                    | [STANDING]                  |
-| :-----: | :--------------------------- | :--------------------------------------------------------- | :-------------------------- |
-|  [01]   | `BRIEF.md`                   | This brief                                                 | Governs every other file    |
-|  [02]   | `SHAPE.md`                   | End state as a consumer writes and runs it                 | Specification               |
-|  [03]   | `DESIGN.md`                  | Model: levels, catalog, lifetimes, daemons, reconciliation | Specification               |
-|  [04]   | `ARCHITECTURE.md`            | How this repository builds the product                     | Specification               |
-|  [05]   | `research/backend-map.md`    | Every area and category of a backend, with candidates      | Reference                   |
-|  [06]   | `research/engine-and-sdk.md` | How one core serves many languages, and what to reuse      | Reference, 2026-11-13       |
-|  [07]   | `research/iac-tools.md`      | Tools the engine could stand on                            | Reference, verdict replaced |
-|  [08]   | `research/rasm-audit.md`     | One real project with the problems of section 03           | Record                      |
-|  [09]   | `research/first-brief.md`    | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces    | Record, replaced by this    |
-|  [10]   | `research/ORIGIN.md`         | Owner's words that started this work                       | Record, binds nothing       |
+| [INDEX] | [FILE]                              | [HOLDS]                                                          | [STANDING]                  |
+| :-----: | :---------------------------------- | :--------------------------------------------------------------- | :-------------------------- |
+|  [01]   | `BRIEF.md`                          | This brief                                                       | Governs every other file    |
+|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                       | Specification               |
+|  [03]   | `DESIGN.md`                         | Model: levels, catalog, lifetimes, daemons, reconciliation       | Specification               |
+|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product                           | Specification               |
+|  [05]   | `research/backend-map.md`           | Every area and category of a backend, with candidates            | Reference                   |
+|  [06]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse            | Reference, 2026-11-13       |
+|  [07]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages | Reference, 2026-11-14       |
+|  [08]   | `research/names.md`                 | How projects are named, and checks of candidate names            | Reference, 2026-11-14       |
+|  [09]   | `research/iac-tools.md`             | Tools the engine could stand on                                  | Reference, verdict replaced |
+|  [10]   | `research/rasm-audit.md`            | One real project with the problems of section 03                 | Record                      |
+|  [11]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces          | Record, replaced by this    |
+|  [12]   | `research/ORIGIN.md`                | Owner's words that started this work                             | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.
