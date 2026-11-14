@@ -11,7 +11,7 @@ zirbana
 │   ├── resolver        # model to resources: defaults, forms, placement, refusals; pure
 │   ├── planner         # units, ordering, wanted against live
 │   ├── executor        # apply: carries out a plan through drivers, looks up procedures
-│   ├── drivers         # docker, machine, supervisor, vendor, network, ssh: a folder each, and fetch
+│   ├── drivers         # docker, machine, supervisor, vendor, network, ssh, git: a folder each, and fetch
 │   ├── catalog         # one folder per category, one folder per member, one file per form; bases
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key

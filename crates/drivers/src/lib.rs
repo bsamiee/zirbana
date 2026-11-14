@@ -5,6 +5,7 @@ use zirbana_types as _;
 
 mod docker;
 mod fetch;
+mod git;
 mod machine;
 mod network;
 mod ssh;

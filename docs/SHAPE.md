@@ -196,7 +196,9 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - An app's second argument is its source, as a machine's second argument is its capacity
 - A path in a source value is read from the repository's root, where the definition sits
 - A source names the app's project folder on a named base, never a build output: `node(folder)`, `python(folder)`, `dotnet(project)`, `rust(folder, { bin })`
-- The engine builds that folder into an image inside a container, and no build file, ignore file, or build step is written by a consumer
+- The engine builds that folder into an image inside a container, and no build file, ignore file for builds, or build step is written by a consumer
+- A build takes the working tree as Git would commit it: tracked files as they sit on disk, and untracked files that no ignore rule matches
+- A person builds what they see, committed or not, and a file Git ignores enters no build
 - `build` is an argument list run after the install, and its default is the base's own convention: the package's `build` script, `dotnet publish`, the binary Cargo names
 - A consumer states `build` only where a workspace tool owns the build, and that is the one place a consumer names such a tool
 - `files(folder)` is a folder that needs no build, and `files(folder, { from })` serves the named output folder of a base's build
@@ -371,6 +373,9 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `up`, `plan`, `apply`, and `generate` also write each app's accessor file
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `up` runs apps through `exec` with no image, and images are built at apply
+- `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build ("HEAD <rev> and 3 changed files", listed)
+- Nothing is refused for being uncommitted, and nothing is left out in silence
+- A new untracked file above 1 MiB is refused by name until it is committed or ignored
 - Each command is also a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool an agent can call
 - `plan` and `apply` are commands a person can type and delivery never needs: a merge applies, as section 08 draws
 - A sandbox is an application container with a lifetime and no environment, so it needs no file and no state unit of a backend

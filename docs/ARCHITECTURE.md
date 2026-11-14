@@ -1,6 +1,6 @@
 # [ARCHITECTURE]
 
-How this repository builds the product of `BRIEF.md`: its pieces, what each is written in, how one implementation reaches every language, how the repository is laid out, in which order it is built, and which trials it owes. `SHAPE.md` states what a consumer sees, and `DESIGN.md` states the model those pieces implement. Facts cited as `[E]` rest on `research/engine-and-sdk.md`, `[P]` on `research/packaging-and-workers.md`, `[V]` on `research/versions.md`, `[B]` on `research/builder-review.md`, `[R]` on `research/rust-architecture.md`, and `[G]` on `research/postgres-19.md`.
+How this repository builds the product of `BRIEF.md`: its pieces, what each is written in, how one implementation reaches every language, how the repository is laid out, in which order it is built, and which trials it owes. `SHAPE.md` states what a consumer sees, and `DESIGN.md` states the model those pieces implement. Facts cited as `[E]` rest on `research/engine-and-sdk.md`, `[P]` on `research/packaging-and-workers.md`, `[V]` on `research/versions.md`, `[B]` on `research/builder-review.md`, `[R]` on `research/rust-architecture.md`, `[G]` on `research/postgres-19.md`, and `[I]` on `research/build-input.md`.
 
 ## [01]-[FORM]
 
@@ -95,6 +95,7 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 |  [04]   | `vendor`     | Anything behind a vendor API                     | OpenTofu, driven as a program                                       | OpenTofu state, held by the store   |
 |  [05]   | `network`    | Machines on an account's private network         | `tailscaled` in userspace mode, driven as a program                 | None                                |
 |  [06]   | `ssh`        | Every machine                                    | One SSH client, `russh`, shared by drivers [01] to [03]             | None                                |
+|  [07]   | `git`        | The working tree of a consuming repository       | `gix`, in process                                                   | A snapshot commit under its own ref |
 
 - Drivers [01] to [03] keep no second copy of reality: a live system is asked what exists, and labels and marked files say what this product owns
 - Docker objects carry a project label, a config-hash label in a frozen canonical byte form, and an image-digest label, which is Docker Compose's model `[B]`
@@ -107,6 +108,10 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 - Driver [03] writes property lists and units itself: the `service-manager` crate runs on the local host alone, uses the legacy `launchctl load`, and reads no drift `[B]`
 - Driver [03] also writes the `tend` timer and the backup timer of each stateful instance
 - Driver [01] builds an image from a multi-stage Dockerfile the engine generates in memory and sends through Docker's build API, so no consumer writes a build file
+- Driver [07] reads a working tree and writes its snapshot as one Git tree object, and it touches no index, branch, or stash of a user `[I]`
+- `gix` writes that snapshot, since `git2` runs no external filter and the `ignore` crate drops tracked files that match an ignore pattern `[I]`
+- Driver [01] reads an app's paths in `docker/context.rs`, "context" being Docker's word, and sends them from the snapshot as one deterministic archive
+- A pnpm or Cargo closure is read from the snapshot's manifests and lockfile, and a uv or .NET closure by that tool's own command in a container of that base, kept under the tree ids of those manifests `[I]`
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 - Drivers implement the traits of procedures that `types` defines, against which each form of a catalog member writes its share procedure, backup, restore, and upgrade
 - A cluster driver joins this table at step [08] of section 08: it reaches K3s through the Kubernetes API, and cluster objects are its record
@@ -164,6 +169,8 @@ Rust is the engine's language, and some things exist only as programs in another
 - Row [04] is the route for anything that exists only as a library: a small program in that library's language, built and released from this repository
 - The engine's own Linux binary is fetched the same way when a Mac deploys, as section 04.3 states
 - Tools of a catalog member are no helper programs: the structure-diff tool, the backup tool, and the pooler of PostgreSQL sit in that member's image `[G]`
+- `git` is no helper program: the `git` driver writes a snapshot in process, and the `git` program is its fallback under trial [26] of section 09
+- `uv` and `dotnet` are no helper programs and are never fetched: each runs in a container of its base to read an app's closure, and no tool of an app is needed on the deploying computer
 
 ## [04]-[SCHEMA_AND_PACKAGES]
 
@@ -269,7 +276,7 @@ How the engine binary arrives through each registry `[B]`:
 
 One version serves every package:
 - The Cargo workspace version is the source
-- maturin reads it for both Python packages, and `Directory.Build.props` holds it for .NET
+- maturin reads it for both Python packages, so locking them needs Cargo, and `Directory.Build.props` holds it for .NET
 - One task writes it into the other manifests
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job, and no release tool's configuration is carried
@@ -348,7 +355,7 @@ zirbana
 │   ├── resolver        # model to resources: defaults, forms, placement, refusals; pure
 │   ├── planner         # units, ordering, wanted against live
 │   ├── executor        # apply: carries out a plan through drivers, looks up procedures
-│   ├── drivers         # docker, machine, supervisor, vendor, network, ssh: a folder each, and fetch
+│   ├── drivers         # docker, machine, supervisor, vendor, network, ssh, git: a folder each, and fetch
 │   ├── catalog         # one folder per category, one folder per member, one file per form; bases
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
@@ -400,7 +407,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 
 ### [06.2]-[TOOLS_AND_TASKS]
 
-- The workspace has a virtual root manifest with `resolver = "3"`, `[workspace.package]`, and internal crates in `[workspace.dependencies]`
+- The workspace has a virtual root manifest with `resolver = "3"`, `[workspace.package]`, and an internal crate in `[workspace.dependencies]` once a crate uses it
 - `[workspace.lints.rust]` and `[workspace.lints.clippy]` are filled, as all 24 projects read that carry the table fill it `[R]`
 - `default-members` leaves out the binding crates and `live-tests`, so a root `cargo check` needs no Python
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
@@ -409,7 +416,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 - `cargo xtask` does the work that needs the Rust types: `zirbana.schema.json` and generated source, each with a check mode
 - `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does `[B]`
 - The pnpm workspace sits at the repository root, as Biome, Rolldown, oxc, and Rspack keep theirs `[B]`
-- Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and PyO3 for the worker
+- Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker, stated once its binding exists
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
 - Precedent: Biome runs `just` with `xtask` crates for codegen, Restate's `xtask` writes its config schema and docs, and Temporal's sdk-dotnet runs mise tasks `[B]`
 - The repository holds no license file, no `deny.toml`, and no release tool's configuration
@@ -575,7 +582,7 @@ The one list of what only running code settles. Each is a small trial, done befo
 |  [10]   | pgmq, pgschema, pgBackRest, and PgBouncer each run on `19rc2`                                                    | One send and read, one structure diff and apply with a change that loses data named, one backup with verify and restore, one pooled and one direct connection |  [00]  |
 |  [11]   | pgschema handles syntax that only PostgreSQL 19 has                                                              | One structure folder that uses such syntax, diffed and applied                                                                                                |  [00]  |
 |  [12]   | The PostgreSQL image builds from the official `19rc2` image with PGDG packages, on both architectures            | One image with the four confirmed extensions, each created in a database                                                                                      |  [00]  |
-|  [13]   | A pnpm workspace app with a shared package builds through the engine's Docker client                             | An in-memory Dockerfile, cache mounts, and the committed tree as context, on Colima and on Linux                                                              |  [00]  |
+|  [13]   | A pnpm workspace app with a shared package builds through the engine's Docker client                             | An in-memory Dockerfile, cache mounts, and the snapshot's archive as context, on Colima and on Linux                                                          |  [00]  |
 |  [14]   | `pnpm deploy` yields a runnable app from a real workspace                                                        | One app of a workspace deployed and started                                                                                                                   |  [00]  |
 |  [15]   | Builds of identical input compare equal by input hash                                                            | Two builds of one tree, with hashes compared and digests recorded                                                                                             |  [00]  |
 |  [16]   | One annotated shape generates TypeScript builders, and generated Python builders print the same golden documents | One part with options, generated in both and compared                                                                                                         |  [01]  |
@@ -585,6 +592,11 @@ The one list of what only running code settles. Each is a small trial, done befo
 |  [20]   | `MemoryMax=` and `CPUQuota=` hold under a user manager                                                           | One user-scope unit with both limits on each target distribution                                                                                              |  [02]  |
 |  [21]   | One SSH converge path brings a rented and an owned machine to one baseline                                       | Prepare both, edit a unit by hand, plan, and see the change                                                                                                   |  [04]  |
 |  [22]   | A release is replaced under Traefik's file provider with no failed request                                       | One app replaced under load: start beside, gate, switch, drain, stop                                                                                          |  [04]  |
-|  [23]   | A large repository's build context transfers over SSH in usable time                                             | One transfer of the first consumer's committed tree, timed                                                                                                    |  [04]  |
+|  [23]   | A large repository's build context transfers over SSH in usable time                                             | One transfer of one app's archive from the first consumer's repository, timed                                                                                 |  [04]  |
 |  [24]   | Each base's build fits the smallest machine                                                                      | Peak memory of one build per base, measured there                                                                                                             |  [04]  |
 |  [25]   | Builds in CI are fast with a registry cache                                                                      | Cold and warm build times of one app per base                                                                                                                 |  [05]  |
+|  [26]   | The tree id that `gix` writes equals the one `git` writes                                                        | One repository with line-ending settings, a large-file-storage path, a clean filter, symlinks, and an executable bit, with the `git` program as fallback      |  [00]  |
+|  [27]   | A laptop with uncommitted work and a shallow CI clone of that same content give one tree id                      | Both snapshots written, and their ids compared                                                                                                                |  [00]  |
+|  [28]   | Each base's closure is right on the first consumer's workspace                                                   | One app per base built from its closure's context alone                                                                                                       |  [00]  |
+|  [29]   | Each base's closure is read with Docker alone, and a static reading equals the tool's own                        | `uv export --only-emit-local` and `dotnet msbuild -getItem` in a container, and pnpm and Cargo manifests against `pnpm ls` and `cargo metadata`               |  [00]  |
+|  [30]   | A laptop and a CI runner share a registry cache for equal input                                                  | One app built on each from one snapshot, with the second build's `COPY` steps cached                                                                          |  [05]  |
