@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Zirbana/Zirbana.csproj" />
+  <Project Path="Zirbana.Worker/Zirbana.Worker.csproj" />
+</Solution>

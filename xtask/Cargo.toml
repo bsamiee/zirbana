@@ -1,0 +1,9 @@
+[package]
+name = "xtask"
+description = "Repository tasks, run as cargo xtask, driving each language's own build tool"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true

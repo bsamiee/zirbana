@@ -1,0 +1,15 @@
+[package]
+name = "zirbana-worker-node"
+description = "One native library: Node-API for Node"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+zirbana-worker.workspace = true

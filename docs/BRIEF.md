@@ -1,6 +1,6 @@
 # [BRIEF]
 
-Brief for a new product in its own repository. It states what the product is, which problems it solves, who uses it and how, and what is decided. `substrate` is a working name for the folder alone. `<product>` stands for the undecided product name in every file, and `<Product>` for that name where a language capitalizes it.
+Brief for a new product in its own repository. It states what the product is, which problems it solves, who uses it and how, and what is decided. The product's name is Zirbana, from Persian زیربنا (zirbanā): substructure, infrastructure, literally under-building. Its repository and folder are lowercase `zirbana`.
 
 ## [01]-[PRODUCT]
 
@@ -61,11 +61,12 @@ Problems of present practice that it removes:
 
 Choices that are stated once:
 
-| [INDEX] | [CHOICE]                   | [STATED_AT]            | [EFFECT]                                                                  |
-| :-----: | :------------------------- | :--------------------- | :------------------------------------------------------------------------ |
-|  [01]   | Self-hosted or hosted      | Environment, `hosting` | Every part takes that form, and `forms` names another per category        |
-|  [02]   | Which machine              | Environment, `on`      | Everything lands there, and one field or one row places a thing elsewhere |
-|  [03]   | Which member of a category | Environment, `members` | Catalog defaults serve until `members` names another                      |
+| [INDEX] | [CHOICE]                   | [STATED_AT]               | [EFFECT]                                                                  |
+| :-----: | :------------------------- | :------------------------ | :------------------------------------------------------------------------ |
+|  [01]   | Self-hosted or hosted      | Environment, `hosting`    | Every part takes that form, and `forms` names another per category        |
+|  [02]   | Machines or a cluster      | Environment, `scheduling` | Every self-hosted part takes its form for that choice                     |
+|  [03]   | Which machine              | Environment, `on`         | Everything lands there, and one field or one row places a thing elsewhere |
+|  [04]   | Which member of a category | Environment, `members`    | Catalog defaults serve until `members` names another                      |
 
 ## [05]-[KINDS]
 
@@ -97,10 +98,13 @@ What a consumer can declare or use. Names are working names:
 - A major release of a part that stores data is held until a writer states it
 - App database structure is declared as a wanted state, compared with a live database, and each difference applied
 - Docker is the one container engine on a developer computer and on a machine, and on a Mac the product installs, configures, and runs its Linux guest through Colima
+- Nodes of a cluster run the container runtime their distribution packages, and no consumer meets it
 - Container lifetime is ephemeral, expiring with an optional renewing condition, or stable
 - Daemon and keep are two words: a daemon is a program that launchd on a Mac or systemd on Linux runs directly, and keep is the value that states how any continuously running thing is kept
 - App and worker processes are containers that Docker keeps, and a daemon holds a worker only on a host with no Docker
+- Under `scheduling: 'cluster'` an app process and a container are workloads with that same keep value, and a daemon's `scope`, `user`, `start: 'login'`, and `binary` are refused
 - Workers are neutral: one builder serves any kind of background work, in a backend or outside one, and knows nothing of infrastructure
+- The worker library is for self-hosted backends and for general worker creation in any program
 - Vendor integrations belong to this product, and no consumer writes an adapter for one
 
 ## [06]-[PEERS]
@@ -143,14 +147,13 @@ What this product adds is its shape, since most parts exist:
 
 Inside:
 - Developer computers running macOS on Apple silicon or Linux, and machines running Linux, rented or owned
-- Docker as container engine on developer computers and machines
+- Docker as container engine on developer computers and machines, and clusters over those machines
 - Self-hosted parts and hosted parts behind one interface
 - Declaring in TypeScript, Python, and C#, then Rust, each generated, with TypeScript built first
 - A worker library for Node, Python, .NET, and Rust, built together
 
 Outside:
 - Windows, and every second container engine
-- A cluster across machines, in the first spec
 - Running a worker as a vendor's function, in the first spec
 - App frameworks and app code beyond what the worker library holds
 - Operating a hosting service for others
@@ -175,54 +178,60 @@ Outside:
 ## [09]-[NEWEST_ONLY]
 
 A rule of the product, set by its owner so that nothing old is carried from its first day:
-- Each release supports the newest stable version of everything it stands on, and nothing older
-- Newest is the version the installed catalog names, so a part rises when a project raises this product, and planning makes no network call
-- Supported versions only rise, and no code exists to serve an older one
-- Experimental, alpha, and preview dependencies count as usable where they are the newest way to do a thing
-- A standard replaces its predecessors outright: OTLP and no second telemetry protocol, ACME and no manual certificate
+- Code and configuration are shaped for the newest version of each tool
+- Where a newer version already exists as an alpha, a beta, a preview, or a release candidate, they are shaped for that one exclusively
+- Nothing is written for an older version: no split, no fallback, no compatibility branch
+- No exclusion logic exists either: the product neither checks for an older runtime nor refuses one, and it simply is not shaped for one
+- Newest of a part is the version the installed catalog names, so a part rises when a project raises this product, and planning makes no network call
+- A standard replaces its predecessors outright: Gateway API and no Ingress, OTLP and no second telemetry protocol, ACME and no manual certificate
 - Nothing is deprecated slowly before a first stable release: a wrong shape is removed in the release that finds it
-- `ARCHITECTURE.md` lists each floor with the version read on the day it was written
+- `ARCHITECTURE.md` section 07 lists what a release is shaped for, each version read on the day it was written, and `research/versions.md` records the facts behind that list
 
-What the rule binds is what this product installs and runs: its engine, definition programs, catalog images, and tools. The worker library is loaded by a consumer's own app, and it is built on stable interfaces (Node-API, Python's stable ABI, a C interface for .NET), so it loads on older runtimes with no code written for them. No code exists there to serve an older version, which is what the rule forbids. A part that stores data takes no release candidate. Decision [33] of section 10 records this reading, and the owner's confirmation of it is pending.
+The owner's reason, in the owner's words: "the point is we land day one on the newest, so that essentially becomes the debt we will need to keep, not adding more now unnecessarily".
+
+Whether the catalog may name a prerelease of a part that stores data is question [03] of section 11.
 
 ## [10]-[DECISIONS]
 
-| [INDEX] | [DECISION]                                                                                                                             | [DECIDED]                                                |
-| :-----: | :------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
-|  [01]   | Product sits in its own repository and is planned before it is built                                                                   | 2026-11-12                                               |
-|  [02]   | Kinds of section 05 are separate, and workers and daemons are uncoupled                                                                | 2026-11-12                                               |
-|  [03]   | Vendor integrations are part of this product                                                                                           | 2026-11-12                                               |
-|  [04]   | Docker is its one container engine, and its Mac guest is the product's work                                                            | 2026-11-12                                               |
-|  [05]   | Supported systems are macOS and Linux                                                                                                  | 2026-11-12                                               |
-|  [06]   | Container lifetime is ephemeral, expiring with optional renewal, or stable                                                             | 2026-11-12                                               |
-|  [07]   | No dependence on a consumer's tool manager                                                                                             | 2026-11-12                                               |
-|  [08]   | A cluster across machines is outside the first spec                                                                                    | Owner, 2026-11-14                                        |
-|  [09]   | Machines are declared in any number and selected by one field                                                                          | 2026-11-12                                               |
-|  [10]   | Self-hosted or hosted is one choice at environment level with a default                                                                | 2026-11-12                                               |
-|  [11]   | Each part is complete by default, and each category holds its best members                                                             | 2026-11-12                                               |
-|  [12]   | Parts default to newest, and the product performs upgrades of stored data                                                              | 2026-11-12                                               |
-|  [13]   | Reverse proxy members are nginx and Traefik, one per machine                                                                           | 2026-11-13                                               |
-|  [14]   | Static sites run as file-server containers under every reverse proxy member                                                            | 2026-11-13                                               |
-|  [15]   | Response caching is one `responseCache` value under every member, held on proof [13] of `ARCHITECTURE.md`, with one member built first | Council review, 2026-11-14                               |
-|  [16]   | Engine is written in Rust, and declaring packages are generated from its schema                                                        | 2026-11-13                                               |
-|  [17]   | Parts missing in Rust are separate helper programs behind a thin adapter                                                               | 2026-11-13                                               |
-|  [18]   | OpenTofu runs beneath the engine for vendor resources, unseen by consumers                                                             | 2026-11-13                                               |
-|  [19]   | One repository and one version for engine, declaring packages, and worker library                                                      | 2026-11-13                                               |
-|  [20]   | Newest only, as section 09 states                                                                                                      | 2026-11-13                                               |
-|  [21]   | Workers are a neutral builder for any background work, not for backends alone                                                          | 2026-11-13                                               |
-|  [22]   | Newest is the version the installed catalog names, and planning makes no network call                                                  | Owner, 2026-11-14                                        |
-|  [23]   | A major release of a part that stores data is held until a writer states it                                                            | Owner, 2026-11-14                                        |
-|  [24]   | One generated GitHub Actions file plans on a pull request and applies on merge                                                         | Owner, 2026-11-14                                        |
-|  [25]   | The Rust worker crate ships with the first languages, and declaring in Rust comes fourth                                               | Owner, 2026-11-14                                        |
-|  [26]   | A definition is a program that prints one document, and declaring needs no live protocol                                               | Council review, 2026-11-14                               |
-|  [27]   | Declaring is built for TypeScript first, then Python and C#, then Rust                                                                 | Council review, 2026-11-14, owner's confirmation pending |
-|  [28]   | App code reads a generated accessor file per app, in that app's language                                                               | Council review, 2026-11-14                               |
-|  [29]   | One store holds everything stored, under a user's home or in one bucket                                                                | Council review, 2026-11-14                               |
-|  [30]   | Daemon is a kind a host's supervisor runs, and keep is the value of how a thing is kept                                                | Council review, 2026-11-14                               |
-|  [31]   | A machine is rented or owned, holds a fixed baseline, and sits in one environment                                                      | Council review, 2026-11-14                               |
-|  [32]   | Two packages per language, named by role: `<product>` and the worker package                                                           | Council review, 2026-11-14, owner's confirmation pending |
-|  [33]   | Newest only binds what the product installs and runs, and the worker library loads on older runtimes                                   | Council review, 2026-11-14, owner's confirmation pending |
-|  [34]   | Running a worker as a vendor's function is outside the first spec                                                                      | Council review, 2026-11-14                               |
+| [INDEX] | [DECISION]                                                                                                                                                               | [DECIDED]                  |
+| :-----: | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------- |
+|  [01]   | Product sits in its own repository and is planned before it is built                                                                                                     | 2026-11-12                 |
+|  [02]   | Kinds of section 05 are separate, and workers and daemons are uncoupled                                                                                                  | 2026-11-12                 |
+|  [03]   | Vendor integrations are part of this product                                                                                                                             | 2026-11-12                 |
+|  [04]   | Docker is its one container engine, and its Mac guest is the product's work                                                                                              | 2026-11-12                 |
+|  [05]   | Supported systems are macOS and Linux                                                                                                                                    | 2026-11-12                 |
+|  [06]   | Container lifetime is ephemeral, expiring with optional renewal, or stable                                                                                               | 2026-11-12                 |
+|  [07]   | No dependence on a consumer's tool manager                                                                                                                               | 2026-11-12                 |
+|  [08]   | Machines or a cluster is one `scheduling` choice of an environment, and a cluster is part of the model from the first build                                              | Owner, 2026-11-14          |
+|  [09]   | Machines are declared in any number and selected by one field                                                                                                            | 2026-11-12                 |
+|  [10]   | Self-hosted or hosted is one choice at environment level with a default                                                                                                  | 2026-11-12                 |
+|  [11]   | Each part is complete by default, and each category holds its best members                                                                                               | 2026-11-12                 |
+|  [12]   | Parts default to newest, and the product performs upgrades of stored data                                                                                                | 2026-11-12                 |
+|  [13]   | Reverse proxy members are nginx and Traefik, one per machine without a cluster                                                                                           | 2026-11-13                 |
+|  [14]   | Static sites run as file-server containers under every reverse proxy member                                                                                              | 2026-11-13                 |
+|  [15]   | Response caching is one `responseCache` value under every member, held on proof [13] of `ARCHITECTURE.md`, with one member built first                                   | Council review, 2026-11-14 |
+|  [16]   | Engine is written in Rust, and declaring packages are generated from its schema                                                                                          | 2026-11-13                 |
+|  [17]   | Parts missing in Rust are separate helper programs behind a thin adapter                                                                                                 | 2026-11-13                 |
+|  [18]   | OpenTofu runs beneath the engine for vendor resources, unseen by consumers                                                                                               | 2026-11-13                 |
+|  [19]   | One repository and one version for engine, declaring packages, and worker library                                                                                        | 2026-11-13                 |
+|  [20]   | Newest only, as section 09 states                                                                                                                                        | 2026-11-13                 |
+|  [21]   | Workers are a neutral builder for any background work, not for backends alone                                                                                            | 2026-11-13                 |
+|  [22]   | Newest is the version the installed catalog names, and planning makes no network call                                                                                    | Owner, 2026-11-14          |
+|  [23]   | A major release of a part that stores data is held until a writer states it                                                                                              | Owner, 2026-11-14          |
+|  [24]   | One generated GitHub Actions file plans on a pull request and applies on merge                                                                                           | Owner, 2026-11-14          |
+|  [25]   | The Rust worker crate ships with the first languages, and declaring in Rust comes fourth                                                                                 | Owner, 2026-11-14          |
+|  [26]   | A definition is a program that prints one document, and declaring needs no live protocol                                                                                 | Council review, 2026-11-14 |
+|  [27]   | Declaring is built for TypeScript first, then Python and C#, then Rust                                                                                                   | Owner, 2026-11-14          |
+|  [28]   | App code reads a generated accessor file per app, in that app's language                                                                                                 | Council review, 2026-11-14 |
+|  [29]   | One store holds everything stored, under a user's home or in one bucket                                                                                                  | Council review, 2026-11-14 |
+|  [30]   | Daemon is a kind a host's supervisor runs, and keep is the value of how a thing is kept                                                                                  | Council review, 2026-11-14 |
+|  [31]   | A machine is rented or owned, holds a fixed baseline, and sits in one environment                                                                                        | Council review, 2026-11-14 |
+|  [32]   | Two packages per language, named by role: `zirbana` and the worker package                                                                                               | Owner, 2026-11-14          |
+|  [33]   | Code and configuration are shaped for the newest version of each tool, a prerelease of a newer one included, with no code for an older version and none that refuses one | Owner, 2026-11-14          |
+|  [34]   | Running a worker as a vendor's function is outside the first spec, and the worker library serves self-hosted backends and any program                                    | Owner, 2026-11-14          |
+|  [35]   | The product's name is Zirbana, and its repository and folder are lowercase `zirbana`                                                                                     | Owner, 2026-11-14          |
+
+Decision [08] places `scheduling` and each member's cluster form in the model, the schema, and the member interface from step [01] of `ARCHITECTURE.md` section 08, and builds the cluster driver and each cluster form at its last step. Its reason is the owner's: adding a cluster to a model shaped without one is a refactor, and building its driver late is not.
 
 Decision [18] replaces the Pulumi recommendation of `research/iac-tools.md`. That review chose Pulumi in part because its programs are written in real languages, and this product supplies that surface itself.
 
@@ -230,37 +239,37 @@ Decision [24] is no workflow builder: it is one file, in YAML because GitHub acc
 
 Decision [27] changes no scope. Section 07 lists every language, and what the first build holds so that a later language costs a generator is in `ARCHITECTURE.md` section 04.
 
-Decision [32] names `<product>` as a development dependency that holds declaring, test fixtures, the CLI, and the engine, and the worker package as a production dependency of an app that receives or sends work. `SHAPE.md` section 09 draws the lines each language adds.
+Decision [32] names `zirbana` as a development dependency that holds declaring, test fixtures, the CLI, and the engine, and the worker package as a production dependency of an app that receives or sends work. On NuGet a tool package is no reference, and question [11] of `SHAPE.md` section 10 holds what carries the CLI there. `SHAPE.md` section 09 draws the lines each language adds.
+
+Decision [35] gives every name that follows: the CLI `zirbana`, the declaring package `zirbana` on npm and PyPI and `Zirbana` on NuGet, the worker library `@zirbana/worker`, `zirbana-worker`, and `Zirbana.Worker`, per-platform packages under the `@zirbana` scope, and the identity prefix `zirbana.<backend>.<environment>.<name>`.
 
 ## [11]-[OPEN]
 
-| [INDEX] | [QUESTION]                                      | [SETTLED_BY]                                                   |
-| :-----: | :---------------------------------------------- | :------------------------------------------------------------- |
-|  [01]   | Name of this product                            | Owner, with the checks of `research/names.md`                  |
-|  [02]   | Confirmation of decisions [27], [32], and [33]  | Owner                                                          |
-|  [03]   | Default member of each category                 | Comparison on a target machine, from `research/backend-map.md` |
-|  [04]   | Marking of each option by form that supports it | Catalog design, so a writer sees it before planning            |
-|  [05]   | Open questions of shape                         | Section 10 of `SHAPE.md`                                       |
-|  [06]   | Open questions of design                        | Section 15 of `DESIGN.md`                                      |
-|  [07]   | Proofs owed before parts are built on           | Section 09 of `ARCHITECTURE.md`                                |
-
-A chosen name becomes the lowercase name of the folder and of the repository.
+| [INDEX] | [QUESTION]                                                           | [SETTLED_BY]                                                   |
+| :-----: | :------------------------------------------------------------------- | :------------------------------------------------------------- |
+|  [01]   | Default member of each category                                      | Comparison on a target machine, from `research/backend-map.md` |
+|  [02]   | Marking of each option by form that supports it                      | Catalog design, so a writer sees it before planning            |
+|  [03]   | Whether the catalog may name a prerelease of a part that stores data | Owner                                                          |
+|  [04]   | Open questions of shape                                              | Section 10 of `SHAPE.md`                                       |
+|  [05]   | Open questions of design                                             | Section 15 of `DESIGN.md`                                      |
+|  [06]   | Proofs owed before parts are built on                                | Section 09 of `ARCHITECTURE.md`                                |
 
 ## [12]-[DOCUMENTS]
 
-| [INDEX] | [FILE]                              | [HOLDS]                                                          | [STANDING]                  |
-| :-----: | :---------------------------------- | :--------------------------------------------------------------- | :-------------------------- |
-|  [01]   | `BRIEF.md`                          | This brief                                                       | Governs every other file    |
-|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                       | Specification               |
-|  [03]   | `DESIGN.md`                         | Model: levels, catalog, lifetimes, daemons, reconciliation       | Specification               |
-|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product                           | Specification               |
-|  [05]   | `research/backend-map.md`           | Every area and category of a backend, with candidates            | Reference                   |
-|  [06]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse            | Reference, 2026-11-13       |
-|  [07]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages | Reference, 2026-11-14       |
-|  [08]   | `research/names.md`                 | How projects are named, and checks of candidate names            | Reference, 2026-11-14       |
-|  [09]   | `research/iac-tools.md`             | Tools the engine could stand on                                  | Reference, verdict replaced |
-|  [10]   | `research/rasm-audit.md`            | One real project with the problems of section 03                 | Record                      |
-|  [11]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces          | Record, replaced by this    |
-|  [12]   | `research/ORIGIN.md`                | Owner's words that started this work                             | Record, binds nothing       |
+| [INDEX] | [FILE]                              | [HOLDS]                                                                | [STANDING]                  |
+| :-----: | :---------------------------------- | :--------------------------------------------------------------------- | :-------------------------- |
+|  [01]   | `BRIEF.md`                          | This brief                                                             | Governs every other file    |
+|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                             | Specification               |
+|  [03]   | `DESIGN.md`                         | Model: levels, catalog, lifetimes, daemons, reconciliation             | Specification               |
+|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product                                 | Specification               |
+|  [05]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                  | Reference                   |
+|  [06]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                  | Reference, 2026-11-13       |
+|  [07]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages       | Reference, 2026-11-14       |
+|  [08]   | `research/names.md`                 | How projects are named, and checks of candidate names                  | Reference, 2026-11-14       |
+|  [09]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on | Reference, 2026-11-14       |
+|  [10]   | `research/iac-tools.md`             | Tools the engine could stand on                                        | Reference, verdict replaced |
+|  [11]   | `research/rasm-audit.md`            | One real project with the problems of section 03                       | Record                      |
+|  [12]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                | Record, replaced by this    |
+|  [13]   | `research/ORIGIN.md`                | Owner's words that started this work                                   | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

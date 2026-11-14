@@ -1,0 +1,12 @@
+[package]
+name = "zirbana-plan"
+description = "Units, ordering, wanted against live, apply, and the trait of procedures"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zirbana-schema.workspace = true

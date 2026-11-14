@@ -1,0 +1,15 @@
+[package]
+name = "zirbana-worker-python"
+description = "One native library: PyO3 for Python"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+zirbana-worker.workspace = true

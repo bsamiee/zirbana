@@ -1,6 +1,6 @@
 # [NAMES]
 
-Facts for one open decision, the name of this product: how projects with foreign-word names are named, how coined names were formed, and what each candidate word means and already names. Research agents read each page on 2026-11-14, and every row names its page. No row recommends a name, and `BRIEF.md` section 11 holds the decision for the owner.
+Facts behind one decision, the name of this product: how projects with foreign-word names are named, how coined names were formed, and what each candidate word means and already names. Research agents read each page on 2026-11-14, and every row names its page. No row recommends a name. The owner chose Zirbana on 2026-11-14, as decision [35] of `BRIEF.md` records, and section 08 holds what was read of that name.
 
 ## [01]-[FOREIGN_WORD_NAMES]
 
@@ -357,3 +357,12 @@ Further names, checked on the four package registries alone:
 - Unverified: why Qdrant drops its vowels, and Kestra's clipping from "orchestration", which rests on press alone
 - Unverified: any trademark register, since none was searched directly
 - Unverified: names marked Unanswered in section 06
+
+## [08]-[ZIRBANA]
+
+Availability of the name `zirbana`, read on 2026-11-14:
+- `zirbana` is free on crates.io, on npm as a package and as an organization, on PyPI, and on NuGet
+- The GitHub account name `zirbana` is held by an empty personal account created 2021-09-12
+- `zirbana.com` and `zirbana.io` are registered
+
+Chosen: Zirbana (owner, 2026-11-14)

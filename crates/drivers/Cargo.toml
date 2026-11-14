@@ -1,0 +1,13 @@
+[package]
+name = "zirbana-drivers"
+description = "Docker, machine, supervisor, vendor, network, cluster, and helper programs: one module each"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zirbana-plan.workspace = true
+zirbana-store.workspace = true

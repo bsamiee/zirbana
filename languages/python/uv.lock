@@ -1,0 +1,19 @@
+version = 1
+revision = 5
+requires-python = ">=3.16"
+
+[manifest]
+members = [
+    "zirbana",
+    "zirbana-worker",
+]
+
+[[package]]
+name = "zirbana"
+version = "0.0.0"
+source = { virtual = "zirbana" }
+
+[[package]]
+name = "zirbana-worker"
+version = "0.0.0"
+source = { virtual = "worker" }

@@ -1,0 +1,12 @@
+[package]
+name = "zirbana-generate"
+description = "Per language: declaring package, accessor"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zirbana-schema.workspace = true

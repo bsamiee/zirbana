@@ -1,6 +1,6 @@
 # [SHAPE]
 
-End state of this product as a consuming project sees it: what a consumer writes, where, in which form, and what happens when it runs. `BRIEF.md` states why the product exists, `DESIGN.md` states its model, and `ARCHITECTURE.md` states how this repository builds it. `<product>` stands for the product's undecided name, `<Product>` for that name where a language capitalizes it, and `<name>` for a value a writer chooses. Vendor modules in sketches (`hetzner`, `cloudflare`, `github`, `doppler`, `backblaze`) stand for whichever vendors a project uses.
+End state of this product as a consuming project sees it: what a consumer writes, where, in which form, and what happens when it runs. `BRIEF.md` states why the product exists, `DESIGN.md` states its model, and `ARCHITECTURE.md` states how this repository builds it. `<name>` stands for a value a writer chooses. Vendor modules in sketches (`hetzner`, `cloudflare`, `github`, `doppler`, `backblaze`) stand for whichever vendors a project uses.
 
 ## [01]-[PLANES]
 
@@ -59,6 +59,7 @@ Rule [04] in practice:
 - `run` is the call that starts workers, `exec` is the act that runs a command, `entry` is a file of app code, and `command` is an argument list
 - `local` is the environment of this computer, and `memory` is the worker source that needs no broker
 - Daemon is a kind and keep is a value, as section 03.4 draws
+- `machine` is a kind and also a value of `scheduling`, and that is the single accepted double use of a word
 - `queue` is one concept on two planes: the declaring package requests one, and the worker library reads from it and sends to it
 
 ## [03]-[DECLARE]
@@ -69,12 +70,12 @@ A project holds one backend definition where it starts, as a program holds one l
 
 ```typescript
 // backend.ts
-import { backend, environment, machine } from '<product>';
-import { backblaze } from '<product>/backblaze';
-import { cloudflare } from '<product>/cloudflare';
-import { doppler } from '<product>/doppler';
-import { github } from '<product>/github';
-import { hetzner } from '<product>/hetzner';
+import { backend, environment, machine } from 'zirbana';
+import { backblaze } from 'zirbana/backblaze';
+import { cloudflare } from 'zirbana/cloudflare';
+import { doppler } from 'zirbana/doppler';
+import { github } from 'zirbana/github';
+import { hetzner } from 'zirbana/hetzner';
 import { portfolio } from './apps/portfolio/app.ts';
 
 const web = machine('web', hetzner.server({ size: '<plan>', region: '<region>' }));
@@ -108,6 +109,7 @@ environment('production', {
     machines: [web, box],
     on: web,
     hosting: 'self',
+    scheduling: 'machine',
     forms: [cloudflare.r2()],
     members: [traefik({ responseCache: { ttl: '10m' } })],
     backup: backblaze.b2('<bucket>'),
@@ -120,22 +122,27 @@ environment('production', {
 |  [01]   | `machines`   | Machine values                    | None             | Capacity this environment may place things on                        |
 |  [02]   | `on`         | Machine value                     | Its one machine  | Where everything lands unless a field or a `place` row names another |
 |  [03]   | `hosting`    | `'self'`, `'vendor'`              | `'self'`         | Form every part takes unless `forms` names another                   |
-|  [04]   | `forms`      | Form values                       | None             | One part category takes that form, against `hosting`                 |
-|  [05]   | `members`    | Member values                     | Catalog defaults | A category is served by that member, with its values                 |
-|  [06]   | `backup`     | Form value of a store             | None, plan warns | Where every stateful part of this environment backs up               |
-|  [07]   | `instances`  | `instance(member, name, {...})`   | Derived          | A tuned, second, or placed instance, named by its writer             |
-|  [08]   | `apps`       | App values                        | Every app        | Narrows which apps of this backend run here                          |
-|  [09]   | `place`      | `place(process, machine)` rows    | None             | One app process runs on a machine other than `on`                    |
-|  [10]   | `routes`     | `route(zone, target, {...})` rows | Derived          | Host names and paths that reach a process or a container             |
-|  [11]   | `settings`   | `set(app, {...})` rows            | Each app's own   | Values of an app's settings in this environment                      |
-|  [12]   | `containers` | Container values                  | None             | Containers of this environment, each placed by `on`                  |
-|  [13]   | `daemons`    | Daemon values                     | None             | Programs a host's supervisor runs here, each placed by `on`          |
+|  [04]   | `scheduling` | `'machine'`, `'cluster'`          | `'machine'`      | Docker per machine, or one cluster across those machines             |
+|  [05]   | `forms`      | Form values                       | None             | One part category takes that form, against `hosting`                 |
+|  [06]   | `members`    | Member values                     | Catalog defaults | A category is served by that member, with its values                 |
+|  [07]   | `backup`     | Form value of a store             | None, plan warns | Where every stateful part of this environment backs up               |
+|  [08]   | `instances`  | `instance(member, name, {...})`   | Derived          | A tuned, second, or placed instance, named by its writer             |
+|  [09]   | `apps`       | App values                        | Every app        | Narrows which apps of this backend run here                          |
+|  [10]   | `place`      | `place(process, machine)` rows    | None             | One app process runs on a machine other than `on`                    |
+|  [11]   | `routes`     | `route(zone, target, {...})` rows | Derived          | Host names and paths that reach a process or a container             |
+|  [12]   | `settings`   | `set(app, {...})` rows            | Each app's own   | Values of an app's settings in this environment                      |
+|  [13]   | `containers` | Container values                  | None             | Containers of this environment, each placed by `on`                  |
+|  [14]   | `daemons`    | Daemon values                     | None             | Programs a host's supervisor runs here, each placed by `on`          |
 
 - Instances are derived: a first request for PostgreSQL in an environment creates one shared server there, and no row states it
 - `instances` exists for an instance that needs its own values or its own machine, and `instance` is one builder for every member
 - An explicit instance replaces the derived one for its member in that environment
 - Only a second instance of one member states `serves: [...]`, which takes apps or named requests as values
 - A machine is in one environment
+- `scheduling` is stated once per environment, never per machine, instance, or app, and separate environments can differ
+- Under `'machine'` each machine runs Docker Engine, and an environment places each instance on one machine
+- Under `'cluster'` the machines of an environment join as nodes, and a scheduler places, restarts, and replaces containers
+- App rows are identical under both values of `scheduling`
 - `hosting: 'vendor'` resolves each category to the one vendor of this backend that offers it, and two candidates fail planning by name
 - What a category takes when no vendor offers it is question [07] of section 10
 - `members` names a member other than its category's default, and a member takes its own values there
@@ -146,7 +153,7 @@ environment('production', {
 
 ```typescript
 // apps/portfolio/app.ts
-import { app, bucket, cache, node, postgres, queue, secret, setting, stream } from '<product>';
+import { app, bucket, cache, node, postgres, queue, secret, setting, stream } from 'zirbana';
 
 export const uploads = queue('uploads');
 
@@ -179,7 +186,7 @@ export const portfolio = app('portfolio', node('./dist'), {
 On this computer, with nothing else declared:
 
 ```typescript
-import { backend, container, daemon, expiring } from '<product>';
+import { backend, container, daemon, expiring } from 'zirbana';
 
 export default backend('tools', {
     local: {
@@ -194,8 +201,8 @@ export default backend('tools', {
 On a machine a project owns:
 
 ```typescript
-import { backend, container, daemon, environment, file, machine, ssh } from '<product>';
-import { doppler } from '<product>/doppler';
+import { backend, container, daemon, environment, file, machine, ssh } from 'zirbana';
+import { doppler } from 'zirbana/doppler';
 
 const box = machine('box', ssh({ host: '<address>', user: '<user>' }));
 
@@ -222,6 +229,7 @@ export default backend('tools', {
 - `keep` states how a continuously running thing is kept: `start`, `restart`, `attempts`, `ready`, `stop`
 - `keep` is one value for a daemon, a container, and an app process, and a self-hosted container form of a part takes it too
 - `keep` on a hosted or embedded form of a part is refused
+- Under `scheduling: 'cluster'` a container and an app process are workloads with that same `keep` value, and a daemon's `scope`, `user`, `start: 'login'`, and `binary` are refused
 - `containers` and `daemons` are fields of any environment, and each takes `on` to land on a machine other than its environment's
 - A project that needs one daemon and no backend writes that `local` block alone, and its root name is what marks the daemon as its own
 - `lifetime` is `ephemeral()`, `expiring(time, { renew })`, or `stable()`, and it states when a container stops existing
@@ -246,6 +254,7 @@ environment('production', {
 - `on` is also a field of each thing an environment declares: an instance, a container, a daemon
 - An app names no machine, so an app process that runs elsewhere is one `place(process, machine)` row
 - Changing a placement moves no stored data unless a move is stated, and question [06] of `DESIGN.md` section 15 holds what a plan then does
+- `on` and `place` name a machine under `scheduling: 'machine'`, and what they mean under `'cluster'` is question [10] of section 10
 - `route(zone, target, { host, path })` takes a zone value and a process or container value, never a host name as text alone
 - A route is derived only when an app has one process with a port and the account has one zone
 - Every other route is declared: a second zone, a second process with a port, or a container
@@ -291,21 +300,21 @@ const search = part('search', {
 
 Acts take a name and nothing else. Addresses, keys, and users come from state:
 
-| [INDEX] | [COMMAND]                            | [DOES]                                                               |
-| :-----: | :----------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | `<product> plan [environment]`       | Shows what applying would change, and changes nothing                |
-|  [02]   | `<product> apply [environment]`      | Makes reality match the definition                                   |
-|  [03]   | `<product> up`                       | Starts the local environment for a working session                   |
-|  [04]   | `<product> emit`                     | Prints the document a definition produces                            |
-|  [05]   | `<product> generate`                 | Writes each app's accessor file                                      |
-|  [06]   | `<product> connect <name>`           | Opens a shell on a machine, or a client on a part                    |
-|  [07]   | `<product> logs <name>`              | Reads logs of a machine, part, app, or daemon                        |
-|  [08]   | `<product> exec <name> -- <command>` | Runs one command there, or on this computer with an app's values set |
-|  [09]   | `<product> sandbox <part or image>`  | Makes a container outside every environment                          |
+| [INDEX] | [COMMAND]                          | [DOES]                                                               |
+| :-----: | :--------------------------------- | :------------------------------------------------------------------- |
+|  [01]   | `zirbana plan [environment]`       | Shows what applying would change, and changes nothing                |
+|  [02]   | `zirbana apply [environment]`      | Makes reality match the definition                                   |
+|  [03]   | `zirbana up`                       | Starts the local environment for a working session                   |
+|  [04]   | `zirbana emit`                     | Prints the document a definition produces                            |
+|  [05]   | `zirbana generate`                 | Writes each app's accessor file                                      |
+|  [06]   | `zirbana connect <name>`           | Opens a shell on a machine, or a client on a part                    |
+|  [07]   | `zirbana logs <name>`              | Reads logs of a machine, part, app, or daemon                        |
+|  [08]   | `zirbana exec <name> -- <command>` | Runs one command there, or on this computer with an app's values set |
+|  [09]   | `zirbana sandbox <part or image>`  | Makes a container outside every environment                          |
 
 - Every command starts from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `up`, `plan`, `apply`, and `generate` also write each app's accessor file
-- `<product> exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
+- `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - Each command is also a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool an agent can call
 - `plan` and `apply` are commands a person can type and delivery never needs: a merge applies, as section 08 draws
 - A sandbox is a container with a lifetime and no environment, so it needs no file and no state unit of a backend
@@ -320,7 +329,7 @@ App code touches this product in two places: a generated file it reads, and a li
 
 ```typescript
 // apps/portfolio/src/server.ts
-import { resources } from '../<product>.gen.ts';
+import { resources } from '../zirbana.gen.ts';
 
 const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from DB_URL, db.host from DB_HOST
 ```
@@ -328,7 +337,7 @@ const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from 
 - Connection values reach a process as environment variables, one per output of a member: `<KEY>_<PROPERTY>` (`DB_URL`, `DB_HOST`, `FILES_BUCKET`)
 - Any language reads those variables with no library, and the accessor is a typed reading of them
 - The engine writes one accessor per app, in that app's language, taken from its base: `node`, `python`, `dotnet`
-- It sits at `apps/<app>/<product>.gen.<ext>`, written with an underscore where a language's module names hold no dot
+- It sits at `apps/<app>/zirbana.gen.<ext>`: `zirbana.gen.ts`, `zirbana_gen.py`, or `Zirbana.Gen.cs`
 - `up`, `plan`, `apply`, and `generate` each write it, a project commits it, and the plan run of delivery fails when it is stale
 - It holds names alone, reads environment variables, imports no package of this product, and returns plain data
 - It changes only when its app's declaration does
@@ -336,12 +345,12 @@ const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from 
 
 ### [05.2]-[WORKER]
 
-A worker is background work of any program, and it is built from one import. This product's worker is neutral: it serves a backend declared here and a program with no backend alike:
+A worker is background work of any program, and it is built from one import. The worker library is for self-hosted backends and for general worker creation in any program, and running a worker as a vendor's function is outside the first spec. This product's worker is neutral: it serves a backend declared here and a program with no backend alike:
 
 ```typescript
 // apps/portfolio/src/work.ts
-import { memory, queue, request, run, schedule, stream, worker } from '@<product>/worker';
-import { resources } from '../<product>.gen.ts';
+import { memory, queue, request, run, schedule, stream, worker } from '@zirbana/worker';
+import { resources } from '../zirbana.gen.ts';
 
 const r = resources();
 const uploads = queue<Upload>(r.uploads);
@@ -361,8 +370,8 @@ Sending work is part of that library, from any process:
 
 ```typescript
 // apps/portfolio/src/server.ts
-import { queue, send } from '@<product>/worker';
-import { resources } from '../<product>.gen.ts';
+import { queue, send } from '@zirbana/worker';
+import { resources } from '../zirbana.gen.ts';
 
 const uploads = queue<Upload>(resources().uploads);
 await send(uploads, { id: '<id>' }, { delay: '10s' });
@@ -379,7 +388,7 @@ Fields of a worker:
 |  [05]   | `retry`       | `attempts`, `backoff`, `cap` of a delay, and `dead`, the place work goes after its attempts |
 |  [06]   | Hooks         | Functions called around each piece of work                                                  |
 
-- The worker library is its own package: `@<product>/worker` on npm, `<product>-worker` on PyPI and crates.io, `<Product>.Worker` on NuGet
+- The worker library is its own package: `@zirbana/worker` on npm, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` on NuGet
 - It depends on nothing else of this product, and its link to a backend is plain data
 - `queue(r.uploads)` takes what the accessor returns, and `queue({ url: '<address>' })` takes an address in a program with no backend
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and question [09] of section 10 holds what makes two sides agree
@@ -401,15 +410,17 @@ One builder serves every kind of worker. What differs is one field, `source`:
 - `concurrency` above one on a `stream` source is refused
 - A `schedule` source under replicas with no lock store fails when its process starts, by name
 - An option a member cannot honor is refused by name
+- Replicas of one process share one lock store for a `schedule` source, a `queue` lease is per message, and a `stream` allows one reader per stream
+- Those rules are what make a worker correct under replicas, on a machine and in a cluster alike
 - Durable multi-step work (each finished step saved) is a further source of this one builder, drawn when its member is chosen
 
 Where a worker runs is a second choice, and handlers never change with it:
 
-| [INDEX] | [RUNS_AS]                          | [STARTED_BY]                                          | [KEPT_BY]                          |
-| :-----: | :--------------------------------- | :---------------------------------------------------- | :--------------------------------- |
-|  [01]   | Its own process                    | `run(...)`, as a process row of an app                | Docker, as a container with `keep` |
-|  [02]   | Inside another process             | `run(...)` beside a server in one program             | Whatever keeps that process        |
-|  [03]   | A program on a host with no Docker | `run(...)`, in the program a daemon's `command` names | launchd or systemd                 |
+| [INDEX] | [RUNS_AS]                          | [STARTED_BY]                                          | [KEPT_BY]                                                                        |
+| :-----: | :--------------------------------- | :---------------------------------------------------- | :------------------------------------------------------------------------------- |
+|  [01]   | Its own process                    | `run(...)`, as a process row of an app                | Docker, as a container with `keep`, or a cluster, as a workload with that `keep` |
+|  [02]   | Inside another process             | `run(...)` beside a server in one program             | Whatever keeps that process                                                      |
+|  [03]   | A program on a host with no Docker | `run(...)`, in the program a daemon's `command` names | launchd or systemd                                                               |
 
 What a consumer never writes, since the library's core holds it once for every language:
 - Polling, leases, and acknowledgment of each message, so a crash returns work and success removes it, and a handler can see one message twice
@@ -430,8 +441,8 @@ How it meets a backend, with neither side knowing the other's logic:
 ## [06]-[TEST]
 
 ```typescript
-import { postgres } from '<product>';
-import { fixture } from '<product>/test';
+import { postgres } from 'zirbana';
+import { fixture } from 'zirbana/test';
 
 await using db = await fixture(postgres({ extensions: ['vector'] }));
 ```
@@ -439,8 +450,8 @@ await using db = await fixture(postgres({ extensions: ['vector'] }));
 A test of an app asks by a key of that app's `needs`, in that app's language:
 
 ```typescript
-import { fixture } from '<product>/test';
-import { fixtures } from '../<product>.gen.ts';
+import { fixture } from 'zirbana/test';
+import { fixtures } from '../zirbana.gen.ts';
 
 await using db = await fixture(fixtures.db);
 ```
@@ -448,13 +459,19 @@ await using db = await fixture(fixtures.db);
 - A fixture is the same part value an app declares, started from the same image, for the length of one scope
 - The engine starts and removes it, so no second container library enters a project
 - A fixture by key is a name alone, plain data its accessor returns, so a test in Python or C# passes it with no declaring code
-- `fixture` and the engine that starts it arrive with `<product>` as a development dependency, in every language
+- `fixture` and the engine that starts it arrive with `zirbana` as a development dependency, in every language
 - A fixture holds one session with the engine for as long as its scope lasts
 - A killed test process leaves nothing: ephemeral lifetime ends when the engine loses its caller, owed as proof [03] of `ARCHITECTURE.md` section 09
 
 ## [07]-[LANGUAGES]
 
 A project writes its definition in one language, and its apps can be in any.
+
+Each language integration is thin:
+- The declaring package is generated plain-data builders plus one call that prints the document
+- The accessor file is generated and reads environment variables
+- The worker binding is the one place with per-language code: calling handlers, limiting concurrency, and cancelling, in that language's own way
+- That binding sits over a core that holds polling, retry, and leases
 
 ### [07.1]-[DECLARING]
 
@@ -467,7 +484,7 @@ emit(backend("<name>", apps=[portfolio], environments=[environment("production",
 ```
 
 ```csharp
-#:package <Product>@<version>
+#:package Zirbana@<version>
 var web = Machine("web", Hetzner.Server(size: "<plan>", region: "<region>"));
 var portfolio = App("portfolio", Node("./dist"), needs: new() { ["db"] = Postgres(extensions: ["vector"]) });
 Emit(Backend("<name>", apps: [portfolio], environments: [Environment("production", machines: [web])]));
@@ -501,8 +518,8 @@ Accessor and worker library exist in every app language from the first build. Py
 
 ```python
 import asyncio
-from <product>_worker import queue, run, send, worker
-from .<product>_gen import resources
+from zirbana_worker import queue, run, send, worker
+from .zirbana_gen import resources
 
 r = resources()
 uploads = queue(r.uploads, Upload)
@@ -518,7 +535,7 @@ asyncio.run(main())
 C#:
 
 ```csharp
-using static <Product>.Worker.Workers;
+using static Zirbana.Worker.Workers;
 var r = Resources.Load();
 var uploads = Queue<Upload>(r.Uploads);
 var resize = Worker("resize", source: uploads, handle: Shrink, timeout: "2m", retry: new(attempts: 5));
@@ -543,7 +560,7 @@ flowchart LR
     resolve --> units["State units"]
     units --> plan["Plan: wanted against live"]
     plan --> apply["Apply, in dependency order"]
-    apply --> reality["Machines, containers, vendor services"]
+    apply --> reality["Machines, clusters, containers, vendor services"]
     reality -.->|read back| plan
 ```
 
@@ -592,7 +609,8 @@ flowchart LR
     keep["Keep value: start, restart, attempts, ready, stop"] --> what{"Kept thing"}
     what -->|daemon on a Mac| launchd["launchd job, written by engine"]
     what -->|daemon on Linux| systemd["systemd unit, written by engine"]
-    what -->|container, app process, part| docker["Docker restart, health, and stop settings"]
+    what -->|container, app process, part, on a machine| docker["Docker restart, health, and stop settings"]
+    what -->|container, app process, part, in a cluster| controller["Workload settings, kept by a workload controller"]
 ```
 
 A working session on a developer's computer:
@@ -619,14 +637,16 @@ Everything of this product inside a consuming repository:
 ```text
 <repository>
 ├── backend.ts                        # account, machines, environments
-├── <manifest>                        # <product> as a development dependency
+├── <manifest>                        # zirbana as a development dependency
 ├── apps
 │   └── <app>
 │       ├── app.ts                    # this app: source, needs, settings, processes
-│       ├── <product>.gen.<ext>       # generated accessor, committed, never edited
+│       ├── zirbana.gen.<ext>         # generated accessor, committed, never edited
 │       ├── <manifest>                # worker package, only where this app receives or sends work
 │       └── src                       # app code
-└── .github/workflows/<product>.yml   # generated workflow, never edited
+└── .github/workflows
+    ├── zirbana.yml                   # generated workflow, never edited
+    └── actions.lock                  # lockfile of that workflow's actions
 ```
 
 Absent from that repository: a container build file, a Compose file, a service file, hand-written YAML, a shell script that deploys, a `.env` file, a per-computer setting, and an adapter for any vendor.
@@ -634,8 +654,8 @@ Absent from that repository: a container build file, a Compose file, a service f
 Lines each language adds. TypeScript, at the root and then in an app with workers:
 
 ```jsonc
-"devDependencies": { "<product>": "<version>" }
-"dependencies":    { "@<product>/worker": "<version>" }
+"devDependencies": { "zirbana": "<version>" }
+"dependencies":    { "@zirbana/worker": "<version>" }
 ```
 
 Python and Rust, in an app:
@@ -643,45 +663,49 @@ Python and Rust, in an app:
 ```toml
 # pyproject.toml
 [project]
-dependencies = ["<product>-worker==<version>"]
+dependencies = ["zirbana-worker==<version>"]
 [dependency-groups]
-dev = ["<product>==<version>"]
+dev = ["zirbana==<version>"]
 
 # Cargo.toml
 [dependencies]
-<product>-worker = "<version>"
+zirbana-worker = "<version>"
 ```
 
 C#, in an app's project file:
 
 ```xml
-<PackageReference Include="<Product>.Worker" Version="<version>" />
+<PackageReference Include="Zirbana.Worker" Version="<version>" />
 ```
 
-- `<product>` holds declaring, test fixtures (`<product>/test`), the CLI, and the engine, and it is a development dependency
+- `zirbana` holds declaring, test fixtures (`zirbana/test`), the CLI, and the engine, and it is a development dependency
 - The worker package is a production dependency only of an app that receives or sends work
 - An app with no workers adds nothing, since its accessor file needs no package
-- In Python and .NET `<product>` holds the CLI, the engine, and fixtures before it holds declaring
-- A C# test project adds `<Product>` with `PrivateAssets="all"`, and a C# definition names it on its own first line
-- The engine arrives inside `<product>` as hidden per-platform packages, and no install script runs
+- In Python and .NET `zirbana` holds the CLI, the engine, and fixtures before it holds declaring
+- A C# test project adds `Zirbana` with `PrivateAssets="all"`, and a C# definition names it on its own first line
+- NuGet refuses a .NET tool package as a reference, so `Zirbana` there holds declaring and fixtures, and question [11] of section 10 holds what carries the CLI and the engine
+- The engine arrives inside `zirbana` as hidden per-platform packages, and no install script runs
 - Precedent: Prisma, Drizzle, and Trigger.dev place a tool package in development dependencies and a library package in production dependencies of one manifest, Dagster does so in a Python `dev` group, and Temporal names its packages by role, as `research/packaging-and-workers.md` records
 - The workflow file is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form
+- `actions.lock` is the workflow lockfile of GitHub Actions, and it pins each action that workflow uses
 
 ## [10]-[OPEN]
 
 Open in shape, each settled by design before its part is built:
 
-| [INDEX] | [QUESTION]                                                                                                          | [CHOICES]                                                                                |
-| :-----: | :------------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------- |
-|  [01]   | Form of outputs for a part a consumer composes                                                                      | Named output kinds as data, with composed parts outside the first build                  |
-|  [02]   | How each vendor's own credential is named                                                                           | A field of `account` per vendor value, or a name the secret store holds                  |
-|  [03]   | Whether environments list apps or apps list nothing                                                                 | Every app in every environment, narrowed by `apps`                                       |
-|  [04]   | Where an app declares its database structure                                                                        | A folder of SQL its request names, or a value built in code                              |
-|  [05]   | What makes a build output before a delivery run applies, native modules built on a Mac for a Linux image among them | A build command stated in an app's source, or a step of a consumer's own workflow        |
-|  [06]   | What writes the workflow file and keeps it current                                                                  | Apply of the account through its code host, or a command a person runs                   |
-|  [07]   | What a category takes under `hosting: 'vendor'` when no vendor offers it                                            | Refused at planning by name, or self-hosted with a plan warning                          |
-|  [08]   | Whether an app process states a response cache of its own                                                           | A member value alone, or a field of a process row                                        |
-|  [09]   | How sender and receiver agree on a payload type across languages                                                    | Stated where each language wraps a queue, or a schema declared as data, which is undrawn |
+| [INDEX] | [QUESTION]                                                                                                          | [CHOICES]                                                                                     |
+| :-----: | :------------------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------- |
+|  [01]   | Form of outputs for a part a consumer composes                                                                      | Named output kinds as data, with composed parts outside the first build                       |
+|  [02]   | How each vendor's own credential is named                                                                           | A field of `account` per vendor value, or a name the secret store holds                       |
+|  [03]   | Whether environments list apps or apps list nothing                                                                 | Every app in every environment, narrowed by `apps`                                            |
+|  [04]   | Where an app declares its database structure                                                                        | A folder of SQL its request names, or a value built in code                                   |
+|  [05]   | What makes a build output before a delivery run applies, native modules built on a Mac for a Linux image among them | A build command stated in an app's source, or a step of a consumer's own workflow             |
+|  [06]   | What writes the workflow file and keeps it current                                                                  | Apply of the account through its code host, or a command a person runs                        |
+|  [07]   | What a category takes under `hosting: 'vendor'` when no vendor offers it                                            | Refused at planning by name, or self-hosted with a plan warning                               |
+|  [08]   | Whether an app process states a response cache of its own                                                           | A member value alone, or a field of a process row                                             |
+|  [09]   | How sender and receiver agree on a payload type across languages                                                    | Stated where each language wraps a queue, or a schema declared as data, which is undrawn      |
+|  [10]   | What `on` and `place` mean under `scheduling: 'cluster'`                                                            | A node its scheduler must use, a preference its scheduler may leave, or a refusal at planning |
+|  [11]   | Which NuGet package carries `dotnet zirbana` and the engine, since a tool package is no reference                   | A tool package named as its command, as `dotnet-ef` is, or a program that `Zirbana` starts    |
 
 ## [11]-[COVERAGE]
 
@@ -692,7 +716,7 @@ Each owner statement of `ORIGIN.md`, and the sketch that answers it:
 |  [01]   | An app "only needs to just simply lists" its rows | `needs` of section 03.3                                    |
 |  [02]   | "a filed to set a host", even with 100 defined    | `machines` and `on`, sections 03.2 and 03.5                |
 |  [03]   | Self-hosted or hosted "not a per line item thing" | `hosting` with `forms`, section 03.2                       |
-|  [04]   | Cluster or not as "the highest level thing"       | Outside the first spec, `BRIEF.md` section 07              |
+|  [04]   | Cluster or not as "the highest level thing"       | `scheduling`, section 03.2                                 |
 |  [05]   | "create a container for w/e i want"               | `container` and `sandbox`, sections 03.4 and 04            |
 |  [06]   | A daemon made "like a logger", accepted by shapes | `daemon` as an import, and `keep` as a field, section 03.4 |
 |  [07]   | Mac or Linux "just works"                         | `local` with no row, section 03.4                          |

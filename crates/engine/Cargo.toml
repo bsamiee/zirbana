@@ -1,0 +1,21 @@
+[package]
+name = "zirbana-engine"
+description = "The program: command line, emit, check, held session, MCP, lifetimes, operations, wiring of every engine crate"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "zirbana"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+zirbana-schema.workspace = true
+zirbana-resolve.workspace = true
+zirbana-plan.workspace = true
+zirbana-drivers.workspace = true
+zirbana-store.workspace = true
+zirbana-generate.workspace = true

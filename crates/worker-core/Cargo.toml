@@ -1,0 +1,8 @@
+[package]
+name = "zirbana-worker-core"
+description = "Decisions only: no I/O, no clock, no async runtime"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

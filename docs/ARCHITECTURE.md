@@ -1,6 +1,6 @@
 # [ARCHITECTURE]
 
-How this repository builds the product of `BRIEF.md`: its pieces, what each is written in, how one implementation reaches every language, how the repository is laid out, and in which order it is built. `SHAPE.md` states what a consumer sees, and `DESIGN.md` states the model those pieces implement. Facts cited as `[E]` rest on `research/engine-and-sdk.md`, and facts cited as `[P]` on `research/packaging-and-workers.md`.
+How this repository builds the product of `BRIEF.md`: its pieces, what each is written in, how one implementation reaches every language, how the repository is laid out, and in which order it is built. `SHAPE.md` states what a consumer sees, and `DESIGN.md` states the model those pieces implement. Facts cited as `[E]` rest on `research/engine-and-sdk.md`, facts cited as `[P]` on `research/packaging-and-workers.md`, and facts cited as `[V]` on `research/versions.md`.
 
 ## [01]-[FORM]
 
@@ -34,7 +34,14 @@ flowchart TB
     engine --> other
     engine --> docker["Docker Engine API"]
     engine --> machines["Machines, over SSH"]
+    engine --> cluster["Kubernetes API, under cluster scheduling"]
 ```
+
+Each language integration is thin:
+- The declaring package is generated plain-data builders plus one call that prints the document
+- The accessor file is generated and reads environment variables
+- The worker binding is the one place with per-language code: calling handlers, limiting concurrency, and cancelling, in that language's own way
+- That binding sits over a core that holds polling, retry, and leases
 
 Why this form, against the others real projects use `[E]`:
 
@@ -83,16 +90,19 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 |  [03]   | Supervisor | Daemons on this computer or a machine    | launchd property lists and systemd units it writes | Those files                         |
 |  [04]   | Vendor     | Anything behind a vendor API             | OpenTofu, driven as a program                      | OpenTofu state, held by the store   |
 |  [05]   | Network    | Machines on an account's private network | `tailscale` crate inside the engine                | None                                |
+|  [06]   | Cluster    | Workloads on Kubernetes                  | Kubernetes API                                     | Cluster objects                     |
 
 - Drivers [01] to [03] keep no second copy of reality: a live system is asked what exists, and labels and marked files say what this product owns
 - Driver [04] keeps a record, since no vendor API is certain to say which resources a backend owns, and OpenTofu keeps that record
-- A machine's baseline is fixed: Docker Engine, the private network join, the product's `tend` job, and daemon units this product writes
+- A machine's baseline under `scheduling: 'machine'` is fixed: Docker Engine, the private network join, the product's `tend` job, and daemon units this product writes
 - Driver [02] offers no general package or file management, and everything beyond the baseline is a container or a declared daemon
 - One SSH converge path serves rented and owned machines, so the baseline rises with each release of this product
 - Cloud-init on a rented machine installs the access key and nothing else
 - Driver [03] writes property lists and units itself: the `service-manager` crate lacks readiness, stop, logs, limits, and status
 - Driver [01] builds an image from a Dockerfile the engine generates in memory and sends through Docker's build API, so no consumer writes a build file
 - Driver [05] stands on preview software, and section 07 states its trial and its fallback
+- Driver [06] serves `scheduling: 'cluster'`: it reads `keep` and the fields of a daemon into workload settings, and cluster objects are its record
+- Driver [06] is a module of crate `drivers` like every other, built at step [08] of section 08
 - How an app image reaches a machine is question [08] of `DESIGN.md` section 15, and no answer to it may depend on the private network
 - Drivers implement one narrow trait of procedures (exec, copy, snapshot), against which catalog members write backup and upgrade
 
@@ -113,7 +123,7 @@ Stored state has one owner, the `store` crate:
 - A backend with only `local` or owned machines needs no bucket
 - The root key lives in the account's secret store, or in a key file under the user's home for `local`
 - OpenTofu runs without a lock of its own, since the engine's lock per unit is the one lock
-- What is read live and what is stored: Docker objects and daemons are read from labels and marked files, and vendor resources and secrets are stored
+- What is read live and what is stored: Docker objects, daemons, and cluster objects are read from the systems that hold them, and vendor resources and secrets are stored
 - A container's expiry is no part of the store: `DESIGN.md` section 10 states where it sits
 
 ### [02.4]-[OPENTOFU]
@@ -168,7 +178,7 @@ flowchart LR
 - Hand-written code per declaring package is small: emit a document, and start the engine with arguments
 - An accessor generator reads a document alone, so an app's language needs no declaring package
 
-Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records that order and that the owner's confirmation of it is pending. What the first build holds so that a later language costs a generator and nothing else:
+Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records that order. What the first build holds so that a later language costs a generator and nothing else:
 
 | [INDEX] | [HELD_FROM_THE_FIRST_BUILD]                                    | [KEEPS_OUT]                                       |
 | :-----: | :------------------------------------------------------------- | :------------------------------------------------ |
@@ -183,39 +193,44 @@ Python and C# declaring follow once Rasm, the first consumer, runs on this produ
 
 How a definition runs, with no host for any language inside the engine:
 
-| [INDEX] | [LANGUAGE] | [A_CONSUMER_RUNS]          | [WHAT_RUNS_THE_FILE]                                             |
-| :-----: | :--------- | :------------------------- | :--------------------------------------------------------------- |
-|  [01]   | TypeScript | `npx <product> plan`       | Node, started by the engine on `backend.ts` with no build step   |
-|  [02]   | Python     | `python -m <product> plan` | Python, started by the engine                                    |
-|  [03]   | C#         | `dotnet <product> plan`    | .NET, started by the engine, which runs `backend.cs` as one file |
-|  [04]   | Any        | `<product> logs <name>`    | The same: every command emits again                              |
+| [INDEX] | [LANGUAGE] | [A_CONSUMER_RUNS]        | [WHAT_RUNS_THE_FILE]                                             |
+| :-----: | :--------- | :----------------------- | :--------------------------------------------------------------- |
+|  [01]   | TypeScript | `npx zirbana plan`       | Node, started by the engine on `backend.ts` with no build step   |
+|  [02]   | Python     | `python -m zirbana plan` | Python, started by the engine                                    |
+|  [03]   | C#         | `dotnet zirbana plan`    | .NET, started by the engine, which runs `backend.cs` as one file |
+|  [04]   | Any        | `zirbana logs <name>`    | The same: every command emits again                              |
 
 - A definition is a program that prints one document, and the engine reads that document from its output
-- `<product> emit` prints that same document for tests and for CI
+- `zirbana emit` prints that same document for tests and for CI
 - Declaring needs no live protocol, since a declaration is plain data and passes no handle or callback
 - A call of an act from a declaring package starts the engine with arguments and reads JSON back
-- One held session exists, JSON-RPC 2.0 over standard input and output `[E]`: for fixtures, whose lifetime is their caller's, and for MCP
-- Engine serves its operations to agents as MCP tools over that session
+- One held session exists, JSON-RPC 2.0 over standard input and output `[E]`: for fixtures alone, whose lifetime is their caller's
+- Engine serves its operations to agents as MCP tools, each request alone with no held session
+- Revision 2026-07-28 of the Model Context Protocol is stateless: no `initialize` handshake, `server/discover` required, and logs to stderr `[V]`
 - Node strips types from a project's own files and refuses files under `node_modules`, so a declaring package ships as JavaScript with type declarations
 - A definition file holds erasable syntax alone `[E]`, so a closed set of words is a union a writer passes as text, never an `enum`
-- `dotnet <product>` is a .NET tool, and `backend.cs` names `<Product>` and its version on its first line, since a one-file program has no project file
+- `backend.cs` names `Zirbana` and its version on its first line, since a one-file program has no project file
+- `dotnet zirbana` is a .NET tool, and NuGet refuses a tool package as a reference of a project or of a `#:package` line, with error NU1212 on SDK 11.0.100
+- `Zirbana` on NuGet is for that reason the referenced package, and which package carries `dotnet zirbana` is question [11] of `SHAPE.md` section 10
 
 ### [04.3]-[PACKAGES]
 
-Two packages per language, named by role. Decision [32] of `BRIEF.md` records this and that the owner's confirmation of it is pending:
+Two packages per language, named by role, as decision [32] of `BRIEF.md` records:
 
-| [INDEX] | [PACKAGE]            | [NAMED]                                                                           | [HOLDS]                               | [DEPENDENCY_OF]                                   |
-| :-----: | :------------------- | :-------------------------------------------------------------------------------- | :------------------------------------ | :------------------------------------------------ |
-|  [01]   | Declaring            | `<product>` on npm and PyPI, `<Product>` on NuGet                                 | Declaring, test fixtures, CLI, engine | A repository's root, for development              |
-|  [02]   | Worker               | `@<product>/worker`, `<product>-worker` on PyPI and crates.io, `<Product>.Worker` | Worker builder, sending, native core  | An app that receives or sends work, in production |
-|  [03]   | Engine, per platform | Hidden beneath `<product>`                                                        | One engine binary                     | `<product>`, and never named by a consumer        |
+| [INDEX] | [PACKAGE]            | [NAMED]                                                                     | [HOLDS]                               | [DEPENDENCY_OF]                                   |
+| :-----: | :------------------- | :-------------------------------------------------------------------------- | :------------------------------------ | :------------------------------------------------ |
+|  [01]   | Declaring            | `zirbana` on npm and PyPI, `Zirbana` on NuGet                               | Declaring, test fixtures, CLI, engine | A repository's root, for development              |
+|  [02]   | Worker               | `@zirbana/worker`, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` | Worker builder, sending, native core  | An app that receives or sends work, in production |
+|  [03]   | Engine, per platform | Under the `@zirbana` scope on npm, hidden beneath `zirbana`                 | One engine binary                     | `zirbana`, and never named by a consumer          |
 
 - An app with no workers adds nothing: its accessor file imports no package
 - The engine reaches a project as a per-platform package: npm optional dependencies, Python wheels, and platform-specific .NET tool packages `[E]`
+- On npm each per-platform package is an exact-version entry of `optionalDependencies`, with `os`, `cpu`, and `libc` fields `[V]`
 - No install script runs, since pnpm and Bun refuse them by default `[E]`
 - One package with subpaths would bring that engine binary into every production image, since per-platform optional dependencies install with whatever imports them
-- `<product>` on PyPI and NuGet ships early as CLI, engine, and fixtures, before it holds declaring
-- A C# definition is a one-file program that starts `#:package <Product>@<version>`, so `<Product>` enters no app's project file, and a test project adds it with `PrivateAssets="all"`
+- `zirbana` on PyPI and NuGet ships early as CLI, engine, and fixtures, before it holds declaring
+- On NuGet `Zirbana` holds declaring and test fixtures, and question [11] of `SHAPE.md` section 10 holds what carries the CLI and the engine there
+- A C# definition is a one-file program that starts `#:package Zirbana@<version>`, so `Zirbana` enters no app's project file, and a test project adds it with `PrivateAssets="all"`
 - Peers that split one manifest this way: Prisma, Drizzle, Trigger.dev, and Dagster `[P]`
 - Temporal names its packages by role, and `-runtime` as a name appears in compilers and code generators alone `[P]`
 - `-sdk` names the in-app library on npm, PyPI, and crates.io, and `Sdk` names a build-time package on NuGet `[P]`, so these files say declaring package and worker library
@@ -240,37 +255,37 @@ Code inside an app cannot be a declaration, so it has a library of its own. Its 
 
 Which runtimes that core reaches `[P]`:
 
-| [INDEX] | [RUNTIME]     | [ROUTE]                                     | [STANDING]                                                   |
-| :-----: | :------------ | :------------------------------------------ | :----------------------------------------------------------- |
-|  [01]   | Node, Bun     | Node-API                                    | In the first build                                           |
-|  [02]   | Python        | PyO3                                        | In the first build                                           |
-|  [03]   | .NET          | A C interface                               | In the first build                                           |
-|  [04]   | Rust          | The `worker` crate itself                   | In the first build                                           |
-|  [05]   | Ruby          | A native binding, by the same route         | Later                                                        |
-|  [06]   | Deno          | Node-API                                    | Works with caveats: a local `node_modules` and `--allow-ffi` |
-|  [07]   | Go            | purego, or a WebAssembly host               | Not promised                                                 |
-|  [08]   | Java          | None: both precedents wrote Java separately | Not promised                                                 |
-|  [09]   | Edge runtimes | None: they forbid native modules            | Not promised                                                 |
+| [INDEX] | [RUNTIME]     | [ROUTE]                                     | [STANDING]                                                          |
+| :-----: | :------------ | :------------------------------------------ | :------------------------------------------------------------------ |
+|  [01]   | Node, Bun     | Node-API                                    | In the first build                                                  |
+|  [02]   | Python        | PyO3                                        | In the first build                                                  |
+|  [03]   | .NET          | A C interface                               | In the first build                                                  |
+|  [04]   | Rust          | The `worker` crate itself                   | In the first build                                                  |
+|  [05]   | Ruby          | A native binding, by the same route         | Later                                                               |
+|  [06]   | Deno          | None                                        | No target: its runtime development ends, announced 2026-10-09 `[V]` |
+|  [07]   | Go            | purego, or a WebAssembly host               | Not promised                                                        |
+|  [08]   | Java          | None: both precedents wrote Java separately | Not promised                                                        |
+|  [09]   | Edge runtimes | None: they forbid native modules            | Not promised                                                        |
 
-Running a worker as a vendor's function is outside the first spec, by decision [34] of `BRIEF.md`.
+Running a worker as a vendor's function is outside the first spec, by decision [34] of `BRIEF.md`: the worker library is for self-hosted backends and for general worker creation in any program.
 
 The worker library is a track of its own that needs no engine: the Rust core and crate first, then the Node, Python, and .NET bindings, beside steps [02] to [04] of section 08.
 
 ## [06]-[REPOSITORY]
 
-One repository, one Cargo workspace, one version. It is a single product released as one. No workspace tool sits above Cargo, which means no Nx, Turbo, or Bazel: each language's own tool builds its packages, driven by `xtask`:
+One repository, one Cargo workspace, one version. It is a single product released as one. No workspace tool sits above Cargo, which means no Nx, Turbo, or Bazel: each language's own tool builds its packages, driven by `cargo xtask`:
 
 ```text
-<product>
+zirbana
 ├── crates
 │   ├── schema          # every declarable shape with schema.json derived from it, and resource types later crates share
 │   ├── resolve         # model to resources: defaults, forms, placement, refusals
 │   ├── plan            # units, ordering, wanted against live, apply, and the trait of procedures
-│   ├── drivers         # docker, machine, supervisor, vendor, network, and helper programs: one module each
+│   ├── drivers         # docker, machine, supervisor, vendor, network, cluster, and helper programs: one module each
 │   ├── catalog         # one folder per category, one file per member
 │   ├── vendors         # one file per vendor: typed values to provider resources
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
-│   ├── engine          # the program: command line, emit, held session, MCP, lifetimes, operations, wiring of every crate
+│   ├── engine          # the program: command line, emit, check, held session, MCP, lifetimes, operations, wiring of every engine crate
 │   ├── generate        # per language: declaring package, accessor
 │   ├── worker-core     # decisions only: no I/O, no clock, no async runtime
 │   ├── worker          # published worker crate: source drivers, poll and complete
@@ -278,17 +293,27 @@ One repository, one Cargo workspace, one version. It is a single product release
 │   ├── worker-python   # one native library
 │   └── worker-dotnet   # one native library
 ├── languages
-│   ├── typescript      # <product>, worker
-│   ├── python          # <product>, worker
-│   └── dotnet          # <Product>, <Product>.Worker
+│   ├── typescript      # zirbana, worker
+│   ├── python          # zirbana, worker
+│   └── dotnet          # Zirbana, Zirbana.Worker
 ├── tests
 │   ├── documents       # one definition per case, with its golden document
 │   └── live            # real Docker, real machines
-├── xtask               # drives each language's own build tool
-└── docs
+├── xtask               # repository tasks, run as cargo xtask, driving each language's own build tool
+├── docs
+├── rust-toolchain.toml # exact Rust channel
+└── mise.toml           # Node, pnpm, Python, uv, .NET, OpenTofu
 ```
 
 Per-platform packages are release output, and no source folder holds them.
+
+Tool versions are pinned in two files at the repository root, and repository tasks run through `cargo xtask`:
+- `rust-toolchain.toml` holds an exact Rust channel
+- `mise.toml` holds Node, pnpm, Python, uv, .NET, and OpenTofu
+- Both pin this repository's own tools, and no consumer meets either
+- Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
+- Precedent: Temporal's sdk-core pins its tools in `mise.toml`, and Biome and Restate run their tasks through `xtask` `[V]`
+- Basis: main agent, 2026-11-14, from `research/versions.md`
 
 Which crate may use which. A crate boundary exists where this direction must hold, and the compiler enforces it:
 
@@ -304,7 +329,9 @@ flowchart BT
     catalog --> plan
     drivers["drivers"] --> plan
     drivers --> store["store"]
-    engine["engine"] --> resolve
+    engine["engine"] --> schema
+    engine --> resolve
+    engine --> plan
     engine --> drivers
     engine --> store
     engine --> generate
@@ -328,7 +355,7 @@ Rules that keep it from becoming what `research/rasm-audit.md` describes:
 |  [07]   | A declaring package is generated, and only its emit and its start of the engine are written by hand | Languages that drift apart                       |
 |  [08]   | A shape enters `schema` only with a sketch in `SHAPE.md`                                            | Fields nobody asked for                          |
 |  [09]   | A file past about 400 lines is split by what it holds, never by size                                | Mega files, and arbitrary splits                 |
-|  [10]   | No code serves an older version of anything, as `BRIEF.md` section 09 states                        | Compatibility layers                             |
+|  [10]   | No code serves an older version of anything, and none refuses one, as `BRIEF.md` section 09 states  | Compatibility layers, and version gates          |
 |  [11]   | Everything stored passes through `store`                                                            | A second record with its own lock and key        |
 
 One catalog member is one implementation of one interface, which is what makes rule [03] hold:
@@ -336,40 +363,51 @@ One catalog member is one implementation of one interface, which is what makes r
 | [INDEX] | [A_MEMBER_STATES]  | [MEANING]                                                                |
 | :-----: | :----------------- | :----------------------------------------------------------------------- |
 |  [01]   | Options            | Fields a consumer may set, each marked by form that supports it          |
-|  [02]   | Forms              | Self-hosted, and hosted per vendor that sells it                         |
+|  [02]   | Forms              | Self-hosted per scheduling choice, and hosted per vendor that sells it   |
 |  [03]   | Resources          | Containers, volumes, files, and vendor resources one instance needs      |
 |  [04]   | Share              | What one app receives: a database and roles, a bucket and a key          |
 |  [05]   | Outputs            | Connection values of a share, each one an environment variable of an app |
 |  [06]   | Backup and restore | How its data is copied out and brought back                              |
 |  [07]   | Upgrade            | How a new release is taken, and how stored data is converted             |
 
-Rows [01] to [05] are data that `resolve` reads. Rows [06] and [07] are procedures: a member writes each as code against the narrow trait of section 02.2 (exec, copy, snapshot), and a driver carries out each step. A cluster form is no part of this interface in the first spec.
+Rows [01] to [05] are data that `resolve` reads. Rows [06] and [07] are procedures: a member writes each as code against the narrow trait of section 02.2 (exec, copy, snapshot), and a driver carries out each step. A cluster form is part of this interface from step [01] of section 08, and each member's cluster form is built at step [08].
 
-## [07]-[FLOORS]
+## [07]-[SHAPED_FOR]
 
-Newest stable version of everything on 2026-11-13, from `[E]` and from section 17 of `DESIGN.md` for row [07]. `BRIEF.md` section 09 states the rule, and each release moves these up:
+What code and configuration of this repository are shaped for on 2026-11-14, from `[V]`, and from section 17 of `DESIGN.md` for row [16]. `BRIEF.md` section 09 states the rule, decision [33] of `BRIEF.md` records it, and each release moves these up:
 
-| [INDEX] | [THING]       | [FLOOR]                                         | [CONSEQUENCE]                                               |
-| :-----: | :------------ | :---------------------------------------------- | :---------------------------------------------------------- |
-|  [01]   | Rust          | 1.100                                           | Newest language edition, no older compiler tested           |
-|  [02]   | Node          | 26                                              | Definitions run as TypeScript with no build step            |
-|  [03]   | Python        | 3.15                                            | None                                                        |
-|  [04]   | .NET          | 11                                              | Definitions run as one file                                 |
-|  [05]   | Docker Engine | The API version the installed `bollard` carries | 1.52 at `bollard` 0.21.1, where Engine 29 serves 1.56 `[E]` |
-|  [06]   | OpenTofu      | 1.13                                            | State encryption always on                                  |
-|  [07]   | PostgreSQL    | Newest stable major on release day              | No branch for an older major, and no release candidate      |
-|  [08]   | macOS         | Newest, Apple silicon alone                     | No Intel build                                              |
-|  [09]   | Linux         | x86-64 and arm64, systemd                       | No second init system                                       |
+| [INDEX] | [THING]                | [SHAPED_FOR]                                       | [STANDING]                                                                                   | [SHAPE_IT_GIVES]                                                                                                                                |
+| :-----: | :--------------------- | :------------------------------------------------- | :------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Rust                   | 1.100.0, edition 2024                              | Stable, 2026-11-12                                                                           | Resolver 3, `[workspace.lints]`, and an exact channel in `rust-toolchain.toml`                                                                  |
+|  [02]   | TypeScript             | 7.1                                                | Beta, 2026-10-20                                                                             | The binary is `tsc`, defaults are `strict`, `module: esnext`, and `types: []`, and the compiler API is `typescript/sync` and `typescript/async` |
+|  [03]   | Node                   | 27                                                 | Alpha `v27.0.0-alpha.0.1.0`, 2026-11-12, and Current on 2027-04-22                           | Type stripping on by default with erasable syntax only, and Node-API 10                                                                         |
+|  [04]   | Bun                    | 1.4                                                | Stable                                                                                       | None, and Deno is no target: its runtime development ends, announced 2026-10-09                                                                 |
+|  [05]   | pnpm                   | 12                                                 | Stable                                                                                       | Settings in `pnpm-workspace.yaml`, and `allowBuilds`                                                                                            |
+|  [06]   | npm                    | 12                                                 | Stable                                                                                       | None                                                                                                                                            |
+|  [07]   | Python                 | 3.16                                               | Alpha `3.16.0a2`, 2026-11-10, and final on 2027-10-05                                        | The free-threaded stable ABI `abi3t` (PEP 803) and the `PyModExport` hook (PEP 793), both final in 3.15                                         |
+|  [08]   | uv                     | 0.13                                               | Stable                                                                                       | `[dependency-groups]`                                                                                                                           |
+|  [09]   | PyO3, maturin          | 0.30, 1.16                                         | Stable                                                                                       | The `abi3t` feature                                                                                                                             |
+|  [10]   | .NET, C#               | 11, 15                                             | Released 2026-11-10, and no .NET 12 preview exists                                           | `union` types, `closed` hierarchies, file-based programs with `#:package`, `.slnx`, and native libraries under `runtimes/{rid}/native`          |
+|  [11]   | csbindgen              | 1.9.8                                              | Stable                                                                                       | None                                                                                                                                            |
+|  [12]   | napi                   | 3.16                                               | Stable                                                                                       | Per-platform packages by exact-version `optionalDependencies`, with `os`, `cpu`, and `libc` fields                                              |
+|  [13]   | schemars               | 1.2                                                | Stable                                                                                       | JSON Schema 2020-12                                                                                                                             |
+|  [14]   | bollard                | 0.21.1                                             | Stable                                                                                       | Docker Engine API 1.52, where Engine 29.9.3 serves 1.56 and the release candidate of 29.10 serves 1.57                                          |
+|  [15]   | OpenTofu               | 1.13.9                                             | Stable, and 1.14 has no tag                                                                  | State encryption always on                                                                                                                      |
+|  [16]   | Kubernetes, K3s        | 1.37                                               | `v1.37.2` and `v1.37.2+k3s1`, read 2026-11-12, and a prerelease of a newer one is unverified | Gateway API alone, no Ingress                                                                                                                   |
+|  [17]   | GitHub Actions         | Workflow lockfile `.github/workflows/actions.lock` | Generally available 2026-10-28                                                               | `pull_request_target` is blocked by default in public repositories from 2026-12-02                                                              |
+|  [18]   | Model Context Protocol | Revision 2026-07-28                                | Newest revision                                                                              | Stateless: no `initialize` handshake, `server/discover` required, and logs to stderr                                                            |
+|  [19]   | PostgreSQL             | Newest major the catalog names                     | Question [03] of `BRIEF.md` section 11 holds whether that may be a prerelease                | No branch for an older major                                                                                                                    |
+|  [20]   | macOS                  | Newest, Apple silicon alone                        | Not read for `[V]`                                                                           | No Intel build                                                                                                                                  |
+|  [21]   | Linux                  | x86-64 and arm64, systemd                          | Not read for `[V]`                                                                           | No second init system                                                                                                                           |
 
-These floors bind what this product installs and runs: the engine, definition programs, catalog images, and tools. Rows [02] to [04] bind a definition, and they do not bind an app that loads the worker library:
+Row [14] is the one place a dependency bounds the newest: the engine speaks the Docker Engine API version that `bollard` carries. Row [18] is why MCP is served per request with no held session, and the held session of section 04.2 exists for fixtures alone.
 
-| [INDEX] | [WORKER_LIBRARY_FOR] | [BUILT_ON]                | [CONSEQUENCE]                                            |
-| :-----: | :------------------- | :------------------------ | :------------------------------------------------------- |
-|  [01]   | Node                 | Node-API                  | Loads on older runtimes with no code written for them    |
-|  [02]   | Python               | Python's stable ABI, abi3 | The same                                                 |
-|  [03]   | .NET                 | A C interface             | The same, and .NET 10 is the LTS release beside 11 `[E]` |
-
-Decision [33] of `BRIEF.md` records that reading of the rule, and the owner's confirmation of it is pending.
+No row is a floor:
+- Code and configuration are shaped for the newest version of each tool
+- Where a newer version already exists as an alpha, a beta, a preview, or a release candidate, they are shaped for that one exclusively
+- Nothing is written for an older version: no split, no fallback, no compatibility branch
+- No exclusion logic exists either: the product neither checks for an older runtime nor refuses one, and it simply is not shaped for one
+- A manifest names a version where its own tool requires one or defaults one, which states a shape and checks nothing: `TargetFramework`, and `requires-python`, which uv writes from the pinned interpreter when a manifest lacks it
 
 Preview software used as it stands, by decision [20] of `BRIEF.md`: `tailscale` crate 0.7 `[E]`, behind the network driver, for reaching machines from inside the engine where an account's private network is a tailnet. Proof [07] of section 09 tries it before anything is built on it, and its fallback is stock `tailscaled` in userspace mode as a fetched helper program of section 03.
 
@@ -380,18 +418,22 @@ Trials come first, and each later step ends with something a consumer can use:
 | [INDEX] | [STEP]              | [BUILDS]                                                                                                                                                           | [A_CONSUMER_CAN_THEN]                                            |
 | :-----: | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
 |  [00]   | Trials              | Each proof of section 09 marked for this step                                                                                                                      | Nothing: each trial decides a later step                         |
-|  [01]   | Spine in TypeScript | `schema`, emit, check, `resolve`, golden documents, the Python generator in CI                                                                                     | Write one definition and read its document                       |
+|  [01]   | Spine in TypeScript | `schema`, emit, check, `resolve`, golden documents, the Python generator in CI, with `scheduling` and the cluster form of the member interface in each             | Write one definition and read its document                       |
 |  [02]   | This computer       | Docker driver, Colima adapter, containers, lifetimes, a local daemon, `tend`                                                                                       | Run any container or daemon on a Mac or Linux, unchanged         |
 |  [03]   | Parts               | PostgreSQL, a cache, object storage, `up`, `exec`, fixtures, accessor generators for three languages                                                               | Develop and test against real parts, which is Rasm's first use   |
 |  [04]   | One machine         | `store`, OpenTofu, one machine vendor, an owned machine, DNS, Docker over SSH, one proxy member, app image, route, settings and secrets, backup, `logs`, `connect` | Run an app on a machine, end to end from a laptop                |
 |  [05]   | Delivery            | Workflow file, drift run                                                                                                                                           | Merge, and see a change applied                                  |
 |  [06]   | Remaining acts      | Remaining acts, sandbox, MCP                                                                                                                                       | Reach anything by name                                           |
 |  [07]   | Breadth             | Python and C# declaring, second members, hosted forms, major upgrades, Rust declaring                                                                              | Declare in a second language, and choose among members and forms |
+|  [08]   | Cluster             | Cluster driver, cluster form of each member                                                                                                                        | Change one word to run on a cluster                              |
 
 - Step [00] comes first because a failed trial changes a design, and no code is built on an untried claim
 - Step [01] is checked through golden documents: one definition per case, each with the document it must print
 - Step [02] comes before machines because it proves the hardest promise, one declaration on every computer, with no account anywhere
 - Step [04] is run from a laptop, since a first apply has no CI identity, as `DESIGN.md` section 12 states
+- The model, the schema, every table, and the member interface carry the cluster from step [01], so step [08] adds a driver and forms and changes no shape
+- Step [08] is last because adding a cluster to a model shaped without one is a refactor, and building its driver late is not
+- Until step [08], a plan refuses `scheduling: 'cluster'` by name, as it refuses any form a member lacks
 - The worker library is a parallel track from step [02] on, as section 05 states: Rust core and crate, then Node, Python, and .NET bindings
 - Tests run against real Docker through this product's own fixtures, and no driver is replaced by a fake
 
