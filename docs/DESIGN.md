@@ -80,7 +80,7 @@ Rules that keep kinds apart:
 - Kinds join through fields alone: a field of one shape accepts a value another kind produces
 - Values that cross between kinds follow rules [02] and [05] of `SHAPE.md` section 02
 - Each field has a default, and a consumer of one kind never declares another to use it
-- The product assumes no build tool, tool manager, or orchestrator of a consumer (Nx, Turborepo, mise)
+- The product assumes no build tool, tool manager, or orchestrator of a consumer
 - A base knows its own ecosystem's package manager and reads it from the lockfile, as a catalog member knows its product
 - Vendor modules hold each integration (a machine vendor, a code host, a DNS host, a secret store, a private network), and a consumer imports those it uses
 - Consumers pass values a vendor module produces, never an adapter for a vendor
@@ -509,7 +509,8 @@ Docker objects are their own record, by the model Docker Compose proves [66]:
 ### [07.2]-[MACHINES]
 
 What a machine holds under `'machine'` is a fixed baseline, and nothing else is managed on its host:
-- Docker Engine, the join to the account's private network where one is stated, the product's `tend` timer of section 08.5, and daemon units this product writes
+- Docker Engine, Git, the join to the account's private network where one is stated, the product's `tend` timer of section 08.5, and daemon units this product writes
+- Git is there because Docker's builder fetches a build's input with it, as section 09.1 states, and Docker's own package recommends it [109]
 - Docker is installed by Docker's own convenience script at a pinned version, as Kamal, Coolify, Dokploy, and Uncloud install it [62] [64] [65]
 - One converge path over SSH brings a rented and an owned machine to that baseline, so it rises with each release of this product
 - Cloud-init of a rented machine installs the access key alone
@@ -517,7 +518,7 @@ What a machine holds under `'machine'` is a fixed baseline, and nothing else is 
 - A machine is in one environment: one reverse proxy instance holds its ports 80 and 443, and a daemon's name carries one environment
 
 How the engine reaches a machine:
-- One SSH connection per machine carries everything: the baseline, supervisor files, Docker's API through a forwarded stream to its socket, the registry tunnel of section 09.2, and a build
+- One SSH connection per machine carries everything: the baseline, supervisor files, Docker's API through a forwarded stream to its socket, the registry tunnel of section 09.2, the Git endpoint of section 09.1, and a build
 - `ssh({ host, user })` of an owned machine requires a user with passwordless sudo, since the baseline writes system units
 - An account states its private network as a value (`network: tailscale.tailnet()`), and it is optional
 - With no private network, machines are reached at their public address
@@ -743,8 +744,13 @@ Source values, as `SHAPE.md` section 03.3 draws each:
 - The engine generates a multi-stage Dockerfile in memory per base and sends it through Docker's build API, which decision [06] of section 16 allows as it does every generated tool file
 - Each base follows its package manager's own published recipe, and nothing is built on the deploying computer's own toolchain
 - A Node or Python install made on a Mac holds Mac-only native code and is wrong in a Linux image: uv's guide states that a virtual environment "is platform specific" [94]
-- `build` is an argument list run inside the build stage after the install
-- A consumer states `build` only where a workspace tool owns the build (`build: ['pnpm', 'nx', 'build', 'portfolio']`), and that is where a consumer names such a tool
+- A source value's settings are plain configuration a project states: `build`, `cache`, and `env`
+- `build` is an argument list run inside the build stage after the install, at the workspace root (`build: ['pnpm', 'run', 'bundle']`)
+- `cache` lists folders kept between builds as cache mounts, for whatever a project's own build writes there
+- `env` maps each variable a build reads to a setting value of the app, since a bundler bakes such values into its output
+- A secret is refused in a build's `env`, by name: what a bundler bakes in is public
+- No install setting exists: an install comes from the lockfile
+- The product knows bases and nothing else of a consumer's build: it detects no workspace tool, reads no file of one, asks none for its inputs, and passes none's cache or settings through by name
 - The engine finds the workspace root by the base's lockfile at or above the folder
 - A build's input is the working tree as Git would commit it: tracked files as they sit on disk, and untracked files that no ignore rule matches
 - Ignored files are no input, and a person builds what they see
@@ -753,6 +759,8 @@ Source values, as `SHAPE.md` section 03.3 draws each:
 - Base images are pinned by digest in one pin file per base, as members are
 - `image(reference)` is the one escape, and no Dockerfile field exists
 - Build caches are cache mounts inside Docker, never a host's caches
+- Which files reach an image is each base's own packaging rule: `pnpm deploy` takes a package's `files`, else its ignore files, a Python build backend makes the wheel that is installed, `dotnet publish` takes its items, and a Rust image takes the binary [110]
+- `files(folder)` serves the folder as it is
 
 Snapshot:
 - Before a build the engine writes that input as one Git tree object, the snapshot, without touching a user's index, branch, or stash
@@ -761,44 +769,58 @@ Snapshot:
 - The `ignore` crate is not used for a Git repository: it drops files that are tracked and match an ignore pattern [101]
 - The snapshot's tree id names the input, and it is content-addressed, so equal content gives an equal id on any computer
 - In a clean CI checkout that id equals the tree of `HEAD`, shallow or not, so a laptop and CI agree by construction
-- A working copy of Jujutsu is read the same way
-- `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build ("HEAD <rev> and 3 changed files", listed)
-- Nothing is refused for being uncommitted, and nothing is left out in silence
-- A new untracked file above 1 MiB is refused by name until it is committed or ignored, which is Jujutsu's limit for new files [102]
-- A path under large-file storage whose object is absent is refused by name, since a pointer file would be built
-- A submodule inside an app's paths that is not checked out or holds uncommitted work is refused by name
-- In a folder that is no Git repository the engine walks it under its ignore files and computes the same kind of tree id directly, and its image carries no revision
+- In a Jujutsu workspace the snapshot is the tree of its working-copy commit, which keeps that user's own tracking settings [102]
+- The snapshot is limited by Git pathspecs to the paths builds need: one status pass over root files and workspace manifests, then one over each app's paths [101]
+- A file outside every app's paths is never read, hashed, or stored
+- `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
+- Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
+- A path under large-file storage inside an app's paths is refused by name, since BuildKit's Git source checks out its pointer file [109]
+- A submodule inside an app's paths whose remote the builder cannot reach, or that holds uncommitted work, is refused by name
+- In a folder that is no Git repository the engine walks it under its ignore files and writes that snapshot into a repository of its own, in its own folder, so the same transport serves it, and its image carries no revision
 
 An app's paths:
-- The build context holds every manifest of the workspace, the root files of its ecosystem, and the source of the app and of the workspace packages it depends on
-- Every manifest travels because a workspace is valid only with each member's manifest present: uv's Docker guide states that a lockfile cannot be checked without them [94]
+- An app's paths are every manifest of the workspace, the root files of its ecosystem, and the source of the app and of the workspace packages it depends on
+- Every manifest is among them because a workspace is valid only with each member's manifest present: uv's Docker guide states that a lockfile cannot be checked without them [94]
 - Root files are the lockfile, the workspace file, toolchain files, and shared configuration
 - That closure is read with nothing kept by a consumer: pnpm from `workspace:` links between `package.json` files, Cargo from path dependencies in its manifests and members in `Cargo.lock`, uv from `uv export --package <app> --only-emit-local`, and .NET from evaluated `ProjectReference` items
 - pnpm and Cargo closures are read from the snapshot's manifests and lockfile, where they are stated literally, and no program runs [103]
 - uv and .NET closures are exact only as their own tool evaluates them, so the engine runs that tool in a container of that base, over the snapshot's manifests [103]
 - That reading is kept under the tree ids of those manifests, so it runs again only when a manifest changes
-- No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker alone
+- No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker and Git alone
 - That tool is the app's own, which a computer that runs the app through `up` already holds
 - One reading per base serves every computer, so a laptop and CI name the same paths
-- Where an app states `build`, a workspace tool owns the build and may read any file, so its context is the whole snapshot
-- The bytes sent are taken from the snapshot tree, never read again from disk, so what is built is exactly what is named
-- They travel as one deterministic archive: sorted entries, owner and group 0, modes from Git, and one fixed time, the committer time of `HEAD`
-- A laptop and a CI runner thereby compute equal cache keys, since BuildKit hashes owner and mode [104]
-- `SOURCE_DATE_EPOCH` and `rewrite-timestamp` are set from that same time
+- Where an app states `build`, the engine cannot know what that command reads, so its paths are the workspace, and its snapshot is the working tree as Git would commit it
+
+How a builder gets the snapshot:
+- The builder fetches the snapshot with Git, which BuildKit does natively, so what is built is exactly what is named and no file is read again from disk [109]
+- The engine writes the ref `refs/zirbana/snapshots/<tree>`, which for a clean tree points at `HEAD`
+- It serves the repository from the deploying computer on a loopback port
+- A machine's daemon reaches that port through an SSH remote forward, on the connection that carries the registry of section 09.2, and a local daemon reaches it on loopback
+- A generated Dockerfile begins with a `src` stage that fetches the snapshot, and every later stage copies from it, so its text is constant
+- `SOURCE` is the Git URL with that ref and its commit as checksum, a named ref and never a bare commit, so the builder's kept repository offers what it has [109]
+- A first build fetched 36 MB in a test, and the next, after one changed file, under 1 kB, as `research/build-input.md` records
+- The build request carries the Dockerfile alone
+- The builder's checkout fixes modes from Git and owner root, so equal snapshots give equal `COPY` keys on any client [104] [109]
+- `SOURCE_DATE_EPOCH` and `rewrite-timestamp` are set from the committer time of `HEAD`
 - A generated Dockerfile copies manifests and root files, installs, then copies the closure's source, then builds, and it never copies everything before the install
+- For a default build the closure chooses those `COPY --from=src` lines, which keeps an unrelated change from invalidating an app's layers
+- Git is on the deploying computer and in a machine's baseline, as section 07.2 states
 
 Form of a generated Dockerfile, for `node('./apps/portfolio')`, whose exact text is the engine's:
 
 ```dockerfile
+FROM scratch AS src
+ARG SOURCE
+ADD ${SOURCE} /
 FROM node:26-slim@sha256:<pin> AS build
 WORKDIR /repo
-COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY --from=src pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 RUN --mount=type=cache,target=/store pnpm fetch --store-dir /store
-COPY apps/portfolio/package.json apps/portfolio/
-COPY packages/<package>/package.json packages/<package>/
+COPY --from=src apps/portfolio/package.json apps/portfolio/
+COPY --from=src packages/<package>/package.json packages/<package>/
 RUN --mount=type=cache,target=/store pnpm install --offline --frozen-lockfile --store-dir /store
-COPY apps/portfolio apps/portfolio
-COPY packages/<package> packages/<package>
+COPY --from=src apps/portfolio apps/portfolio
+COPY --from=src packages/<package> packages/<package>
 RUN pnpm --filter portfolio run build
 RUN pnpm --filter portfolio --prod deploy /out
 FROM node:26-slim@sha256:<pin>
@@ -806,7 +828,7 @@ WORKDIR /app
 COPY --from=build /out .
 ```
 
-One manifest line exists per member of the workspace, and one source line per workspace package of the closure.
+One manifest line exists per member of the workspace, and one source line per workspace package of the closure. Where an app states `build`, one line copies the whole `src` stage after the install, its command stands where the default build does, and each `cache` folder is a cache mount of that step.
 
 Routes refused as the main path, each a peer of `research/builder-review.md`:
 
@@ -818,7 +840,7 @@ Routes refused as the main path, each a peer of `research/builder-review.md`:
 |  [04]   | A host build with layer assembly   | .NET SDK, ko, Jib, Encore       | Sound only where output is portable                                                                                                                   |
 |  [05]   | A host install patched per package | SST, Alchemy                    | A hand-kept list of native packages                                                                                                                   |
 
-Rows rest on source [95]. Outside the first build: build-time settings that a bundler bakes into an image, private-registry tokens as build secrets, layer assembly without a daemon as a fast path for .NET, and incremental file sync to a build daemon that persists, which is merged in `bollard` and in no release [104].
+Rows rest on source [95]. Outside the first build: private-registry tokens as build secrets, layer assembly without a daemon as a fast path for .NET, and file sync and registry layers as transports of a snapshot, where file sync compares size and modification time alone and went stale in a test [109].
 
 Inputs refused, each with its evidence in `research/build-input.md`:
 
@@ -840,16 +862,21 @@ Platform:
 
 Rebuild:
 - A rebuild is decided by a hash over the tree ids of an app's paths, its generated Dockerfile, and its base pins, carried as a label on the image
-- Git has hashed every file already, so no file is read again, and a change outside an app's paths rebuilds nothing of it
-- An image digest decides nothing, since identical builds can differ in digest
-- `plan` compares that hash with the label on the current image, and only `apply` builds
+- That one rule holds with no knowledge of any build tool
+- For a base's default build an app's paths are its closure, so a change in them rebuilds it, and a change outside them rebuilds nothing of it
+- Where an app states `build`, its paths are the workspace, so any change in the snapshot runs its build
+- That app's `cache` folders make an unaffected build short, and a release follows only where the layer digests of the built image differ from those of the one running
+- The values that an app's `env` names enter that hash, since a changed value changes what is built
+- Git has hashed every file already, so no file is read again
+- An image digest decides no rebuild, since identical builds can differ in digest
+- `plan` compares that hash with the label on the current image and says which of the two cases holds for each app, and only `apply` builds
 - BuildKit's own cache keys of `COPY` are content-based and ignore modification times, so the engine keeps no second rule for cache hits [104]
 - `up` runs apps through `exec` with no image
 
 Labels:
 - An image carries `org.opencontainers.image.revision`, the commit of `HEAD`
 - It carries the snapshot's tree id, and whether uncommitted work entered
-- For a build with uncommitted work the engine also writes a snapshot commit, parent `HEAD`, under `refs/zirbana/snapshots/<tree>`, so `git show` gives back exactly what shipped
+- For a build with uncommitted work the ref `refs/zirbana/snapshots/<tree>` points at a snapshot commit the engine writes, parent `HEAD`, so `git show` gives back exactly what shipped
 
 Transport:
 - Every app image is a registry reference by digest
@@ -1192,7 +1219,7 @@ Decisions of `BRIEF.md` section 10 govern. Decided for the model, each with its 
 |  [62]   | Base backups run from a timer per stateful instance, with the backup tool's verify after each                                                    | The engine is no resident watcher (builder review, 2026-11-14)                                                                      |
 |  [63]   | PostgreSQL extensions act at three levels, memory tuning is computed at container start, and transport between containers is TCP with SCRAM      | Pigsty's split, pure resolving, and Aspire's transport (builder review, 2026-11-14)                                                 |
 |  [64]   | The PostgreSQL member uses no outside tool where the server does the job, and four tools elsewhere: pgmq, pgschema, pgBackRest, PgBouncer        | PostgreSQL 19 has no pooler, queue, scheduler, or DDL export (owner and research, 2026-11-14)                                       |
-|  [65]   | An app's source is its project folder on a named base, `build` is an argument list, and `image` is the one escape                                | A base knows its ecosystem, and a consumer names a workspace tool in one place (builder review, 2026-11-14)                         |
+|  [65]   | An app's source is its project folder on a named base, `build`, `cache`, and `env` are its settings, and `image` is the one escape               | A base knows its ecosystem, and a project states the rest as plain configuration (builder review and owner, 2026-11-14)             |
 |  [66]   | A build's input is the working tree as Git would commit it, written as one Git tree object whose id names it                                     | A person builds what they see, and a laptop and CI agree by construction (build-input research, 2026-11-14)                         |
 |  [67]   | An image is built for its machine's architecture, on a daemon of that architecture, never by emulation                                           | Architecture-specific stages need a native daemon (builder review, 2026-11-14)                                                      |
 |  [68]   | A rebuild is decided by a hash over the tree ids of an app's paths, its generated Dockerfile, and its base pins, carried as a label              | Git has hashed every file, and identical builds can differ in digest (build-input research, 2026-11-14)                             |
@@ -1206,19 +1233,25 @@ Decisions of `BRIEF.md` section 10 govern. Decided for the model, each with its 
 |  [76]   | Response caching and composed parts are outside the first build                                                                                  | Traefik's side rests on an experimental plugin, and a composed part lacks upgrade and backup logic (builder review, 2026-11-14)     |
 |  [77]   | The workflow file is written by `generate` and guarded by the plan run's stale check                                                             | One generated file, kept current as accessor files are (builder review, 2026-11-14)                                                 |
 |  [78]   | The snapshot is written in process with `gix`, and `git2` and the `ignore` crate are not used for it                                             | `git2` runs no external filter, and `ignore` drops tracked files an ignore pattern matches (build-input research, 2026-11-14)       |
-|  [79]   | `plan` and `apply` state the revision and each uncommitted and untracked file of a build, and refuse nothing for being uncommitted               | Nothing is left out in silence (build-input research, 2026-11-14)                                                                   |
-|  [80]   | A new untracked file above 1 MiB, a large-file-storage path with no object, and a submodule with uncommitted work are refused by name            | A stray file, a pointer file, or an unseen edit would be built (build-input research, 2026-11-14)                                   |
-|  [81]   | A build context holds every manifest of the workspace, its root files, and the closure's source, or the whole snapshot under `build`             | A workspace needs each member's manifest, and a workspace tool may read any file (build-input research, 2026-11-14)                 |
-|  [82]   | pnpm and Cargo closures are read from manifests, and uv and .NET closures by their own tool in a container of that base                         | A deploying computer and a CI runner hold Docker alone, and each reading is exact (build-input research, 2026-11-14)               |
-|  [83]   | Context bytes come from the snapshot tree as one deterministic archive, and a generated Dockerfile copies source after the install               | What is built is what is named, and BuildKit hashes owner and mode (build-input research, 2026-11-14)                               |
+|  [79]   | `plan` and `apply` state the revision and each uncommitted and untracked file of a build with its size, and refuse none of them                  | Nothing is left out in silence (build-input research, 2026-11-14)                                                                   |
+|  [80]   | Inside an app's paths, a large-file-storage path and a submodule the builder cannot reach or that holds uncommitted work are refused by name     | A pointer file would be built, and a submodule is fetched from its own remote (build-input research, 2026-11-14)                    |
+|  [81]   | An app's paths are every manifest of the workspace, its root files, and the closure's source, or the workspace under `build`                     | A workspace needs each member's manifest, and the engine cannot know what a stated command reads (build-input research, 2026-11-14) |
+|  [82]   | pnpm and Cargo closures are read from manifests, and uv and .NET closures by their own tool in a container of that base                          | A deploying computer and a CI runner hold Docker and Git alone, and each reading is exact (build-input research, 2026-11-14)        |
+|  [83]   | A builder fetches the snapshot with Git from a ref the deploying computer serves, and a generated Dockerfile copies source after the install     | What is built is what is named, and a kept repository makes a later fetch small (build-input research, 2026-11-14)                  |
 |  [84]   | An image carries its revision, its snapshot's tree id, and whether uncommitted work entered, with a snapshot commit under a ref                  | `git show` gives back exactly what shipped (build-input research, 2026-11-14)                                                       |
-|  [85]   | A folder that is no Git repository is walked under its ignore files into the same kind of tree id, with no revision                              | An input has a name with Git or without it (build-input research, 2026-11-14)                                                       |
+|  [85]   | A folder that is no Git repository is walked under its ignore files into a repository the engine keeps, with no revision                         | An input has a name with Git or without it (build-input research, 2026-11-14)                                                       |
+|  [86]   | The product knows bases and nothing else of a consumer's build: it detects no workspace tool, reads no file of one, and asks none for its inputs | A build is what each project configures (owner, 2026-11-14)                                                                         |
+|  [87]   | The snapshot is limited by Git pathspecs to the paths builds need                                                                                | A file outside every app's paths is never read, hashed, or stored (build-input research, 2026-11-14)                                |
+|  [88]   | Where an app states `build`, any change in the snapshot runs its build, and a release follows only where the built image's content differs       | The engine cannot know what a stated command reads, and `cache` folders keep such a build short (build-input research, 2026-11-14)  |
+|  [89]   | Which files reach an image is each base's own packaging rule                                                                                     | Each ecosystem states it already (build-input research, 2026-11-14)                                                                 |
+|  [90]   | In a Jujutsu workspace the snapshot is the tree of its working-copy commit                                                                       | That tree keeps a user's own tracking settings (build-input research, 2026-11-14)                                                   |
+|  [91]   | Git is on the deploying computer and in a machine's baseline                                                                                     | A builder fetches with it, and equal snapshots give equal `COPY` keys on any client (build-input research, 2026-11-14)              |
 
 ## [17]-[SOURCES]
 
 ### [17.1]-[PAGES]
 
-Pages read on 2026-11-12, each with its repository tag or commit where one exists and how much was read. Rows [54], [55], and [60] to [108] were read on 2026-11-14:
+Pages read on 2026-11-12, each with its repository tag or commit where one exists and how much was read. Rows [54], [55], and [60] to [110] were read on 2026-11-14:
 
 | [INDEX] | [SOURCE]                                                                            | [VERSION]                           | [READ]     |
 | :-----: | :---------------------------------------------------------------------------------- | :---------------------------------- | :--------- |
@@ -1330,8 +1363,10 @@ Pages read on 2026-11-12, each with its repository tag or commit where one exist
 |  [106]  | Nix Git fetcher and issue 7107                                                      | Branch `master`                     | Files      |
 |  [107]  | werf giterminism, GoReleaser's dirty-state page, and pnpm issue 6646                | Branch heads                        | Files      |
 |  [108]  | Skaffold issue 7822 and buildx Git metadata                                         | Branch heads                        | Files      |
+|  [109]  | BuildKit Git source and file sync, Git protocol version 2, Docker's package         | BuildKit 0.35.0, Git 2.56.1         | Files      |
+|  [110]  | pnpm deploy, uv build backend, `dotnet publish` items                               | pnpm 12.20, uv 0.13.7               | Unrecorded |
 
-Partial marks a page read from its start through every passage cited, Excerpt marks search passages alone, Files marks named source files read from a clone or a raw fetch at the stated version, and Unrecorded marks a page whose reader stated no extent. `research/builder-review.md` holds what rows [60] to [95] state, `research/postgres-19.md` what rows [96] to [100] state, and `research/build-input.md` what rows [101] to [108] state, each with what its reader could not confirm.
+Partial marks a page read from its start through every passage cited, Excerpt marks search passages alone, Files marks named source files read from a clone or a raw fetch at the stated version, and Unrecorded marks a page whose reader stated no extent. `research/builder-review.md` holds what rows [60] to [95] state, `research/postgres-19.md` what rows [96] to [100] state, and `research/build-input.md` what rows [101] to [110] state, each with what its reader could not confirm.
 
 Not read: PM2 and s6 for section 08, Nitric and tsdevstack, what Humanitec runs on and how it is licensed, and which Pulumi plans include drift schedules and time-to-live stacks beyond those its pages name.
 
@@ -1459,3 +1494,8 @@ Address of each row:
 - [107]: https://github.com/werf/werf/blob/main/docs/pages_en/usage/project_configuration/giterminism.md and https://goreleaser.com/errors/dirty
 - [107]: https://github.com/pnpm/pnpm/issues/6646
 - [108]: https://github.com/GoogleContainerTools/skaffold/issues/7822 and https://github.com/docker/buildx/blob/master/build/git.go
+- [109]: https://github.com/moby/buildkit/blob/v0.35.0/source/git/source.go and https://github.com/moby/buildkit/issues/7241
+- [109]: https://github.com/moby/buildkit/blob/v0.35.0/source/local/source.go and https://github.com/git/git/blob/v2.56.1/Documentation/gitprotocol-v2.adoc
+- [109]: https://github.com/docker/docker-ce-packaging/blob/main/deb/common/control
+- [110]: https://pnpm.io/cli/deploy and https://docs.astral.sh/uv/concepts/build-backend/
+- [110]: https://learn.microsoft.com/en-us/visualstudio/msbuild/evaluate-items-and-properties

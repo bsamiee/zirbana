@@ -184,7 +184,7 @@ Every source value, one per kind of app:
 
 ```typescript
 app('portfolio', node('./apps/portfolio'), {...});
-app('portfolio', node('./apps/portfolio', { build: ['pnpm', 'nx', 'build', 'portfolio'] }), {...});
+app('portfolio', node('./apps/portfolio', { build: ['pnpm', 'run', 'bundle'], cache: ['.cache'], env: { API_URL: apiUrl } }), {...});
 app('ingest', python('./apps/ingest'), {...});
 app('api', dotnet('./apps/api/Api.csproj'), {...});
 app('tiler', rust('./apps/tiler', { bin: 'tiler' }), {...});
@@ -199,8 +199,13 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - The engine builds that folder into an image inside a container, and no build file, ignore file for builds, or build step is written by a consumer
 - A build takes the working tree as Git would commit it: tracked files as they sit on disk, and untracked files that no ignore rule matches
 - A person builds what they see, committed or not, and a file Git ignores enters no build
-- `build` is an argument list run after the install, and its default is the base's own convention: the package's `build` script, `dotnet publish`, the binary Cargo names
-- A consumer states `build` only where a workspace tool owns the build, and that is the one place a consumer names such a tool
+- A source value's settings are plain configuration a project states: `build`, `cache`, and `env`
+- `build` is an argument list run after the install at the workspace root, and its default is the base's own convention: the package's `build` script, `dotnet publish`, the binary Cargo names
+- `cache` lists folders kept between builds, for whatever a project's own build writes there
+- `env` maps each variable its build reads to a setting value of that app (`const apiUrl = setting('<url>')`), since a bundler bakes such values into its output
+- A secret is refused in a build's `env`, by name: what a bundler bakes in is public
+- No install setting exists: an install comes from the lockfile
+- The product knows bases and nothing else of a project's build, so a stated `build` is a command it runs and never reads
 - `files(folder)` is a folder that needs no build, and `files(folder, { from })` serves the named output folder of a base's build
 - `image(reference)` names an image by digest for anything the bases cannot build, and no Dockerfile field exists
 - `needs` requests a share of a part under a key this app chose, and that key names what app code reads
@@ -335,6 +340,7 @@ environment('production', {
 - An environment overrides a setting with `set(app, {...})`
 - Secret values live in the account's secret store, and a plan refuses a missing one by name
 - Both reach app code through the accessor of section 05.1, beside connection values
+- A setting that `env` of the app's source names also reaches its build, at its value in that environment
 - Settings and `needs` keys share one namespace of variables, and two names that yield one variable fail at check
 
 ### [03.7]-[COMPOSED_PART]
@@ -373,9 +379,9 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `up`, `plan`, `apply`, and `generate` also write each app's accessor file
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `up` runs apps through `exec` with no image, and images are built at apply
-- `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build ("HEAD <rev> and 3 changed files", listed)
-- Nothing is refused for being uncommitted, and nothing is left out in silence
-- A new untracked file above 1 MiB is refused by name until it is committed or ignored
+- `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
+- Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
+- `plan` states for each app what rebuilds it: a change in its own paths, or any change where it states `build`
 - Each command is also a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool an agent can call
 - `plan` and `apply` are commands a person can type and delivery never needs: a merge applies, as section 08 draws
 - A sandbox is an application container with a lifetime and no environment, so it needs no file and no state unit of a backend

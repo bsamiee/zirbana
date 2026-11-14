@@ -263,9 +263,11 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [55]   | Crates are `types`, `resolver`, `planner`, `executor`, `drivers`, `catalog`, `providers`, `store`, `codegen`, the binary `zirbana`, `worker-core`, `worker`, and `worker-c`      | Architecture review, 2026-11-14  |
 |  [56]   | Language packages sit under `packages`, golden documents under `tests/fixtures`, live tests in `live-tests`, and the interface description is `zirbana.schema.json`              | Architecture review, 2026-11-14  |
 |  [57]   | Planning and execution are separate crates, and the traits of procedures sit in `types`                                                                                          | Architecture review, 2026-11-14  |
-|  [58]   | A build's input is the working tree as Git would commit it, written as one Git tree object whose id names it, and nothing is refused for being uncommitted                       | Build-input research, 2026-11-14 |
+|  [58]   | A build's input is the working tree as Git would commit it, written as one Git tree object whose id names it, and nothing is refused for being uncommitted or for its size       | Build-input research, 2026-11-14 |
 |  [59]   | A rebuild is decided by a hash over the tree ids of an app's paths, its generated Dockerfile, and its base pins                                                                  | Build-input research, 2026-11-14 |
-|  [60]   | A build context holds every manifest of the workspace, its root files, and the source of the app's closure, read with nothing kept by a consumer                                 | Build-input research, 2026-11-14 |
+|  [60]   | An app's paths are every manifest of the workspace, its root files, and the source of its closure, read with nothing kept by a consumer                                          | Build-input research, 2026-11-14 |
+|  [61]   | The product knows bases and nothing else of a consumer's build, and `build`, `cache`, and `env` of a source value are plain configuration a project states                       | Owner, 2026-11-14                |
+|  [62]   | A builder fetches a build's input with Git from the deploying computer, and Git is in a machine's baseline                                                                       | Build-input research, 2026-11-14 |
 
 Decision [08] places `scheduling` in the model and the schema from step [01] of `ARCHITECTURE.md` section 08, and builds the cluster driver and each member's cluster form at its last step. Until then a plan refuses `'cluster'` by name. Its reason is the owner's: adding a cluster to a model shaped without one is a refactor, and building its driver late is not.
 
@@ -283,7 +285,7 @@ Decision [38] is one edited line of the catalog per default. `DESIGN.md` section
 
 Decisions [55] to [57] rest on a reading of 31 Rust repositories that `research/rust-architecture.md` records. "The engine" stays the word of every file for the program, and only its crate is named `zirbana`. `ARCHITECTURE.md` section 06 draws the tree.
 
-Decisions [58] to [60] rest on `research/build-input.md`, and `DESIGN.md` section 09 states the input, its snapshot, and an app's paths.
+Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.md` section 09 states the input, its snapshot, an app's paths, and how a builder fetches them. Decision [61] is the owner's: a build is what each project configures, and no tool of one consumer is a design input.
 
 ## [11]-[DOCUMENTS]
 

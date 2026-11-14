@@ -401,3 +401,275 @@ Every claim above that no page or test confirmed, in one place:
 - How Sapling hashes uncommitted work, and that Graphite and Netlify's CLI hold no snapshot mechanism and no flag
 - The exact gix calls, by one of two readers
 - Docker Build Cloud's minutes, and WarpBuild's documentation
+
+## [13]-[TRANSPORT_TO_A_BUILDER]
+
+How a snapshot reaches a builder. Run on 2026-11-14 on Colima with Docker 29.9.3, whose embedded BuildKit is v0.34.2, and on `moby/buildkit:v0.35.0` containers, with buildx v0.39.0 and Git 2.56.1. The test repository holds 36 MB of incompressible files and one small app, and a proxy that counts bytes measured every transfer:
+
+| [INDEX] | [ROUTE]                                                                                                                            | [FIRST_BUILD]                                             | [NEXT_BUILD_AFTER_ONE_CHANGED_FILE]                                            |
+| :-----: | :--------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | Git context `git://host:9419/mono#refs/zirbana/snapshots/<tree>`, a ref that is no branch, served by `git daemon`                  | 36,146,789 B                                              | 797 B                                                                          |
+|  [02]   | That route as `?ref=refs/zirbana/snapshots/<tree>&checksum=<commit>`, three builds in a row                                        | 36,146,801 B                                              | 791 B, then 842 B                                                              |
+|  [03]   | `?commit=<sha>&fetch-by-commit=true` against a fresh URL                                                                           | 36,146,688 B                                              | 36,146,686 B, the whole tree again                                             |
+|  [04]   | One commit built a second time                                                                                                     | `ls-remote` alone, 392 B                                  | Not run                                                                        |
+|  [05]   | One snapshot under a second URL                                                                                                    | Cached, since the cache key is the commit and not the URL | A new snapshot on the new URL fetched all 36 MB: one shared repository per URL |
+|  [06]   | A commit no ref names, fetched from `git daemon` with `allowAnySHA1InWant=false`                                                   | Works over protocol version 2                             | Not run                                                                        |
+|  [07]   | Classic `/build` through curl with `version=2`, a Dockerfile as the whole archive, and `ADD --checksum=<c> git://…?subdir=apps/a`  | Works, 732 B                                              | After an unrelated change every `ADD` layer and `RUN` was `CACHED`             |
+|  [08]   | `FROM scratch AS src`, `ARG SOURCE`, `ADD ${SOURCE} /`, then `COPY --from=src apps/a …` and a read-only bind mount                 | Works, with the Dockerfile's text constant                | After an unrelated change every `COPY` and `RUN` was `CACHED`, 1,000 B         |
+|  [09]   | A context image of one layer per folder, pushed to a registry, as `--build-context src=docker-image://…` on a fresh second builder | 36,150,024 B                                              | 4,756 B                                                                        |
+|  [10]   | Local file sync through buildx, `COPY apps/a` beside a folder of 78 MB                                                             | 99 B, since the copied paths alone are requested          | Not run                                                                        |
+|  [11]   | Local file sync, `COPY . /src`                                                                                                     | 78.72 MB                                                  | 10.67 kB                                                                       |
+|  [12]   | File sync after an edit of equal size with its modification time held                                                              | Not run                                                   | Not sent again: 86 B, `COPY` and `RUN` `CACHED`, and stale output              |
+|  [13]   | A thin bundle of `HEAD~1..HEAD` fetched into an empty repository                                                                   | "Repository lacks these prerequisite commits"             | Not run                                                                        |
+
+BuildKit's Git source, v0.35.0:
+- It accepts `http`, `https`, `ssh`, `git`, and scp-style URLs alone, with no `file://` and no local path — <https://github.com/moby/buildkit/blob/v0.35.0/util/gitutil/git_url.go>
+- Its URL query keys are `ref`, `tag`, `branch`, `subdir`, `checksum` or `commit`, `keep-git-dir`, `submodules`, `mtime`, and `fetch-by-commit` — <https://github.com/moby/buildkit/blob/v0.35.0/frontend/dockerfile/dfgitutil/git_ref.go>
+- It keeps one bare repository per remote URL, under `CachePolicyRetain` — <https://github.com/moby/buildkit/blob/v0.35.0/source/git/source.go#L178-L277>
+- A named ref is fetched as `fetch --depth=1 --no-tags origin --force -- <ref>:tags/<ref>`, so the ref is stored and offered as a "have" on the next fetch
+- A bare SHA runs `fetch --tags [--unshallow]` and stores no ref, and `fetch-by-commit` fetches at depth 1 and stores none either, which is row [03] — <https://github.com/moby/buildkit/blob/v0.35.0/source/git/source.go#L1070-L1088>
+- `subdir` checks out the whole tree and then moves the folder, and `source/git` holds no `--filter` and no sparse checkout
+- Submodules run `submodule update --init --recursive --depth=1` against their own remotes — <https://github.com/moby/buildkit/blob/v0.35.0/source/git/source.go#L1284-L1297>
+- Authentication is a `GIT_AUTH_TOKEN` or `GIT_AUTH_HEADER` secret, or an SSH agent socket forwarded over the session, and no Git over the session itself exists — <https://github.com/moby/buildkit/blob/v0.35.0/source/git/source.go#L418-L510>
+- Large-file storage is not supported, a checkout holds pointer files, and both issues are open — <https://github.com/moby/buildkit/issues/7241>, <https://github.com/moby/buildkit/issues/7000>
+- With `SOURCE_DATE_EPOCH` set, a Git context takes each file's modification time from the commit — <https://github.com/moby/buildkit/blob/v0.35.0/frontend/dockerui/context.go#L91-L93>
+- The checkout on a builder fixes modes from Git, owner root, and the umask
+- Git protocol version 2: "Wants can be anything and are not limited to advertised objects" — <https://github.com/git/git/blob/v2.56.1/Documentation/gitprotocol-v2.adoc>
+- The `docker-ce` package lists `git` under Recommends — <https://github.com/docker/docker-ce-packaging/blob/main/deb/common/control>
+- Apple's Command Line Tools ship `git-daemon`, seen on the test Mac, and GitHub's `ubuntu-24.04` runner ships Git 2.56.1 — <https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md>
+- `git daemon --export-all --base-path=<repos> --listen=127.0.0.1 --port=<port>` served every Git route above, and a daemon inside Colima reached it at `host.lima.internal`, in a test
+
+Git bundles, BuildKit v0.30 and later:
+- A bundle comes from `oci-layout+blob://` or `docker-image+blob://`, in the LLB API alone, with nothing in the Dockerfile frontend or buildx — <https://github.com/moby/buildkit/pull/6711>
+- A bundle is imported into a new, empty temporary repository, so it must be complete, which is row [13], and each new commit sends the whole snapshot — <https://github.com/moby/buildkit/blob/v0.35.0/source/git/bundle.go#L102-L157>
+
+Docker's classic `/build` endpoint:
+- `remote=<url>` becomes the context, and no named contexts exist — <https://github.com/moby/moby/blob/docker-v29.9.3/daemon/internal/builder-next/builder.go#L296-L338>
+- With a Git context the Dockerfile is read from the repository unless `dockerfilekey` is set, which `/build` cannot set, and `<Dockerfile>.dockerignore` is read from the Dockerfile's own source — <https://github.com/moby/buildkit/blob/v0.35.0/frontend/dockerui/config.go#L342-L430>
+- `ADD <git url>` works through `/build`, since the URL sits in the Dockerfile's text, which is row [07]
+- Classic `/build` through `bollard` 0.21.1 serves no secrets and no ssh
+
+Named contexts:
+- Their forms are `docker-image`, `git`, `http`, `oci-layout` served from a client's session, `local`, and `input:`, an LLB definition sent as a frontend input — <https://github.com/moby/buildkit/blob/v0.35.0/frontend/dockerui/namedcontext.go>
+
+File sync:
+- Its default comparison is metadata: size, modification time, mode, and owner, with no check of content, which is row [12] — <https://github.com/moby/buildkit/blob/v0.35.0/source/local/source.go#L85-L90>, <https://github.com/tonistiigi/fsutil/blob/master/diff_containerd.go>
+- Its cache is keyed by a session's shared key, so a second computer reuses nothing — <https://github.com/moby/buildkit/blob/v0.35.0/source/local/source.go#L209>
+
+Cache and garbage collection:
+- A read-only bind mount, or one that mounts a whole source, takes a content-based cache key on its selected path — <https://github.com/moby/buildkit/blob/v0.35.0/solver/llbsolver/ops/exec.go#L325-L360>
+- Default collection drops local sources, cache mounts, and Git checkouts after 48 hours unused once over 512 MB, and other records, the shared Git repository among them, after 60 days unused — <https://github.com/moby/buildkit/blob/v0.35.0/cmd/buildkitd/config/gcpolicy.go#L77-L90>
+- Cache mounts are exported to no cache backend, Docker's documentation names `buildkit-cache-dance` v3.4.0 for that, and issue 1512 is open — <https://github.com/docker/docs/blob/main/content/manuals/build/ci/github-actions/cache.md>, <https://github.com/moby/buildkit/issues/1512>
+
+Rust and helper programs:
+- `bollard` `master`: file sync serves a real directory (`cap_std::fs::Dir`) alone — <https://github.com/fussybeaver/bollard/blob/master/src/grpc/filesync.rs>
+- `bollard` `master`: direct LLB solves export to a local directory, or to the Moby image store through pull request 841 — <https://github.com/fussybeaver/bollard/pull/841>
+- `bollard` `master`: named contexts are image, Git, or HTTP URLs, with no `oci-layout` provider, and none of this is in a release, 0.21.1 being the newest — <https://github.com/fussybeaver/bollard/blob/master/src/grpc/build.rs>
+- gix has no push and no server-side upload-pack, and it writes packs without delta compression — <https://github.com/GitoxideLabs/gitoxide/blob/main/crate-status.md>
+- buildx v0.39.0 is 62 to 65 MiB and buildctl's macOS archive is 15 MiB, both Apache-2.0 — <https://github.com/docker/buildx/releases/tag/v0.39.0>
+- buildx gives Git contexts, named contexts, incremental file sync, registry cache export, secrets, ssh, provenance with `vcs`, `SOURCE_DATE_EPOCH`, and `rewrite-timestamp`, and it gives no large-file storage and no bundle mode
+- buildx reports through `--progress=rawjson` and `--metadata-file`, with no typed API in process
+
+What each route to a builder needs:
+- `git push` to a bare repository on a machine needs `git-receive-pack` there and a `git://` or `ssh://` server beside it, since BuildKit takes no local path, and gix cannot push
+- A Git endpoint served from the deploying computer needs Git on both sides and one port forward, sends a whole tree once per machine as a compressed pack, then new objects alone, and cannot narrow paths at fetch time
+- A fetch from a code host by commit needs a token secret, and a fresh builder in CI downloads the whole tree on every run
+- A context image in a registry needs its writer to produce OCI layers and to choose a layering, which is row [09]
+
+## [14]-[PLATFORM_BUILD_SETTINGS]
+
+How 20 rows of platforms and tools state one app's build, and what decides that an app builds again:
+
+| [INDEX] | [PLATFORM]                       | [BUILD_ROOT]                                                                       | [FILES_OUTSIDE_IT]                                                             | [WHEN_AN_APP_REBUILDS]                                                                                                                                                                                                            | [KEPT_BY_HAND]                                                     |
+| :-----: | :------------------------------- | :--------------------------------------------------------------------------------- | :----------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------- |
+|  [01]   | Vercel                           | Root Directory                                                                     | Included by default since 2020-08-27 (`sourceFilesOutsideRootDirectory`)       | "Skip unaffected projects", Turborepo's package graph over `package.json` dependencies and the lockfile: opt-in on 2024-07-22, default on 2025-02-24, lockfile-aware on 2025-03-20, and it needs GitHub and explicit dependencies | Nothing in the default case                                        |
+|  [02]   | Netlify                          | `base`, where install and build run                                                | The whole repository when the package directory alone is set                   | `git diff` of the base directory, and it "triggers a build of all connected sites"                                                                                                                                                | A path list in `ignore`                                            |
+|  [03]   | Cloudflare Pages, Workers Builds | Root directory                                                                     | UNVERIFIED                                                                     | Watch paths, with include `*` by default, on Workers since 2024-12-29                                                                                                                                                             | A path list                                                        |
+|  [04]   | Render                           | `rootDir`                                                                          | "not available … at build time"                                                | `buildFilter.paths` and `ignoredPaths`                                                                                                                                                                                            | A path list                                                        |
+|  [05]   | Railway                          | Root Directory, or the repository root for a "shared" monorepo                     | None in isolated mode                                                          | Watch Paths, filled once by auto-import since 2025-09-12                                                                                                                                                                          | A path list                                                        |
+|  [06]   | Fly.io                           | `fly deploy [dir]`, which is also the context                                      | Only where the context is set wider                                            | None                                                                                                                                                                                                                              | Context and Dockerfile                                             |
+|  [07]   | Heroku                           | The `APP_BASE` buildpack deletes the rest of the repository                        | None                                                                           | Every push                                                                                                                                                                                                                        | `APP_BASE`                                                         |
+|  [08]   | Cloud Build, Cloud Run           | `--dockerfile-dir`, or the source directory                                        | UNVERIFIED                                                                     | `includedFiles` and `ignoredFiles`                                                                                                                                                                                                | A path list                                                        |
+|  [09]   | AWS Amplify                      | `appRoot`, and `buildPath: /` runs at the repository root                          | Yes under `buildPath: /`                                                       | `AMPLIFY_DIFF_DEPLOY` compares `appRoot`                                                                                                                                                                                          | `AMPLIFY_MONOREPO_APP_ROOT`                                        |
+|  [10]   | Azure Static Web Apps            | `app_location`                                                                     | UNVERIFIED                                                                     | `paths` of GitHub Actions                                                                                                                                                                                                         | A path list                                                        |
+|  [11]   | DigitalOcean                     | `source_dir`, with the whole repository cloned                                     | Yes, at build time                                                             | Every push                                                                                                                                                                                                                        | `cd` inside commands                                               |
+|  [12]   | Coolify, Dokploy                 | Base Directory, Build Path                                                         | The context is that folder                                                     | Watch Paths, by Coolify's own glob matcher and by `micromatch` in Dokploy                                                                                                                                                         | A path list                                                        |
+|  [13]   | Paketo buildpacks                | `BP_NODE_PROJECT_PATH`                                                             | `project.toml` include and exclude                                             | None                                                                                                                                                                                                                              | Path settings, and no pnpm support, with issue 594 open since 2022 |
+|  [14]   | Kamal 2.12                       | `builder.context`                                                                  | Whatever the context holds                                                     | None                                                                                                                                                                                                                              | `context`, `dockerfile`                                            |
+|  [15]   | Aspire 13.6.5                    | The app folder, through `WithDockerfileBuilder(appDirectory…)`                     | None, and `pnpm-workspace.yaml` is copied only where it sits in the app folder | UNVERIFIED                                                                                                                                                                                                                        | A hand-written `WithDockerfile(contextPath)`                       |
+|  [16]   | SST v4                           | `image.context`, default `"."`                                                     | Whatever the context holds                                                     | Sites build again on every deploy                                                                                                                                                                                                 | `context`, `copyFiles`                                             |
+|  [17]   | Encore                           | The folder of `encore.app`, with the workspace root at the nearest `.git` above it | `bundle_source` includes the whole workspace                                   | A prebuild hook runs `turbo build --filter=…^...` or `nx build-deps`                                                                                                                                                              | A hook                                                             |
+|  [18]   | Dagger 0.21                      | `+defaultPath`                                                                     | `+ignore` patterns                                                             | The layer cache                                                                                                                                                                                                                   | Patterns                                                           |
+|  [19]   | Docker Bake                      | `context`, with named `contexts`                                                   | The paths `COPY` reads alone travel, through BuildKit `FollowPaths`            | None                                                                                                                                                                                                                              | `context`, `contexts`                                              |
+|  [20]   | GitHub Actions                   | None                                                                               | None                                                                           | `paths` and `paths-ignore`, with limits at 3,000 files and 1,000 commits, and a skipped required check stays "Pending"                                                                                                            | A path list                                                        |
+
+Sources of that table:
+- <https://vercel.com/docs/monorepos>, <https://vercel.com/changelog/new-monorepo-projects-now-skip-builds-with-unchanged-code-by-default>
+- <https://docs.netlify.com/build/configure-builds/ignore-builds/>
+- <https://developers.cloudflare.com/workers/ci-cd/builds/build-watch-paths/>
+- <https://render.com/docs/monorepo-support>, <https://docs.railway.com/guides/monorepo>
+- <https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-monorepo/>
+- <https://github.com/Dokploy/dokploy/blob/42fe79c/packages/server/src/utils/watch-paths/should-deploy.ts>
+- <https://github.com/dotnet/aspire/blob/main/src/Aspire.Hosting.JavaScript/JavaScriptHostingExtensions.cs>
+- <https://github.com/encoredev/encore/blob/main/pkg/dockerbuild/spec.go>
+- <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax>
+
+Platforms that detect a workspace tool from files of a repository:
+- Vercel's `fs-detectors` look for `turbo.json`, `turbo.jsonc`, or a `turbo` key, and for `nx.json`, then set the build command `turbo run build` or `cd <root> && npx nx build <project>`, the ignore command `npx turbo-ignore`, and Remote Cache with no setting, with zero-configuration import since 2022-11-15 — <https://github.com/vercel/vercel/blob/main/packages/fs-detectors/src/monorepos/get-monorepo-default-settings.ts>
+- Netlify's `@netlify/build-info` writes `turbo run build --filter <name>` and `nx run <project>:build`, announced 2023-08-11 — <https://github.com/netlify/build/tree/main/packages/build-info/src/build-systems>
+- Nixpacks reads `turbo.json` or `nx.json` and runs `nx run <app>:build:production` — <https://github.com/railwayapp/nixpacks/blob/144b4f9/src/providers/node/nx.rs>
+- Railpack runs `nx build <project>` for Next.js apps alone, set by `RAILPACK_NX_APP`, since v0.32.0 of 2026-07-22, and for Turborepo adds a cache mount for its local cache alone, since v0.42.0 of 2026-10-15 — <https://github.com/railwayapp/railpack/blob/f52ebcd/core/providers/node/nx.go>
+- Amplify detects Nx, Turborepo, and npm, Yarn, and pnpm workspaces, since 2023-06-29
+- `turbo-ignore` runs `turbo run build --filter="<ws>...[<ref>]" --dry=json`, and it is deprecated for Vercel's own skipping and `turbo query affected --packages <name> --exit-code` — <https://github.com/vercel/turborepo/blob/main/packages/turbo-ignore/src/ignore.ts>
+- `nx-ignore` runs `nx show projects --affected --json --base=<sha> --head=HEAD` — <https://github.com/nrwl/nx-labs/tree/main/packages/nx-ignore>
+
+Counts by what decides a rebuild, where one platform can sit in several rows:
+
+| [INDEX] | [APPROACH]                                                         | [PLATFORMS]                                                                                                                   | [COUNT] |
+| :-----: | :----------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :-----: |
+|  [01]   | Path lists kept by hand                                            | Netlify, Cloudflare, Render, Railway, Cloud Build, Amplify, Azure, Coolify, Dokploy, GitHub Actions with `dorny/paths-filter` |   10    |
+|  [02]   | A workspace tool: detect it, run its build, or ask it what changed | Vercel, Netlify, Amplify, Nixpacks, Railpack, Encore                                                                          |    6    |
+|  [03]   | The whole repository as context, with a tool's cache               | Vercel, Railpack, Dagger, DigitalOcean                                                                                        |    4    |
+|  [04]   | A graph the platform narrows itself                                | Vercel alone, on Turborepo's package graph                                                                                    |    1    |
+|  [05]   | No rebuild decision                                                | Fly, Heroku, Paketo, Kamal, Aspire, SST, Bake, DigitalOcean                                                                   |    8    |
+
+- Vercel moved from path lists and the Ignored Build Step to tool detection in 2022-11, to built-in graph skipping in 2024-07, made it the default in 2025-02 and lockfile-aware in 2025-03, and then deprecated `turbo-ignore`
+- Turborepo added `--affected` in v2.1 on 2024-08-27
+- Nx shipped `@nx/docker` in 21.4.0 on 2025-08-15, which adds `docker:build` with inputs `production` and `^production`
+- Later moves of the other platforms are path lists: Cloudflare's watch paths of 2024-12, and Railway's watch paths filled once at import of 2025-09
+
+What those platforms take as the settings of a build:
+
+| [INDEX] | [SETTING]                     | [PLATFORMS]                                                                                                                                                                                                                                                                       |
+| :-----: | :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Build command                 | A shell string almost everywhere: Vercel through `sh -c`, Netlify through bash, Render, Railway, DigitalOcean, Amplify as bash lines, and Railpack with each entry under `sh -c`. Aspire alone takes a script name with `string[]? args` (`WithBuildScript`)                      |
+|  [02]   | Install command               | Offered by Vercel, Coolify, Railpack, Nixpacks, and Aspire. Absent from Netlify, Cloudflare, Render, and DigitalOcean, which take an install from the lockfile with flags                                                                                                         |
+|  [03]   | Output folder                 | Stated by static hosts (`outputDirectory`, `publish`, `output_dir`, `baseDirectory`), and by no container host                                                                                                                                                                    |
+|  [04]   | Build-time values and secrets | Vercel, Netlify, Cloudflare, Render, Railway as sealed values with Railpack secret mounts, Fly (`--build-secret`), Kamal (`args`, `secrets`), Aspire (`WithBuildArg`, `WithBuildSecret`), Bake (`secret`), DigitalOcean (`BUILD_TIME`), and Google Cloud (`--set-build-env-vars`) |
+|  [05]   | Where a stated command runs   | Decided by the root setting (Root Directory, `base`, `buildPath`, `source_dir`) and never by the command, and Vercel's Nx preset writes `cd <root> &&` into the command itself                                                                                                    |
+
+- The settings those platforms share are a root folder, a build command, an optional install command, an output folder, and build-time values and secrets
+- Vite and Next.js put values of the environment into a bundle at build time
+- No platform read decides a build's context from whether a build command is stated
+- UNVERIFIED: the files outside a build root on Cloudflare, Cloud Build, and Azure Static Web Apps, and what makes an Aspire app build again
+
+## [15]-[WORKSPACE_TOOLS]
+
+What workspace tools expose about the files a build reads. Nx 24.0.6 and Turborepo 2.11.11 were run on 2026-11-14 on small workspaces, and on one Nx copy of 304 projects and 30,611 files for timing. moon, pnpm, uv, .NET, and Cargo were run, and the other tools were read from documentation and source.
+
+Nx 24.0.6:
+
+| [INDEX] | [QUESTION]       | [ANSWER]                                                                                                                                                                                              |
+| :-----: | :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Command          | `nx show target inputs <project>:<target> --json`, since Nx 22.6, with keys `project`, `target`, `files`, `runtime`, `environment`, `external`, and `depOutputs`, and empty arrays left out           |
+|  [02]   | Task closure     | `nx run <p>:<t> --graph=stdout`, or `=file.json`, prints the task graph and a hash plan per task and runs nothing                                                                                     |
+|  [03]   | Graph            | `nx graph --file=graph.json` gives nodes and dependencies, each edge typed `static` or `implicit`                                                                                                     |
+|  [04]   | Programmatic     | `HashPlanInspector.inspectTaskInputs` returns the inputs of every task of a graph and is internal, and `createProjectGraphAsync` is public                                                            |
+|  [05]   | Offline          | Yes, under `NX_DAEMON=false NX_NO_CLOUD=true`                                                                                                                                                         |
+|  [06]   | Needs an install | Yes: with no `node_modules` it stops with "Could not find Nx modules", and plugins run their own toolchains while building the graph, as `@nx/dotnet` 24.0.6 starts `dotnet` for its MSBuild analyzer |
+|  [07]   | Speed, measured  | 0.69 s on 4 projects. On 304 projects and 30,611 files: 3.5 s cold, 1.2 s warm, and 1.1 s after one edit                                                                                              |
+
+- `nx show target inputs` landed in pull request 34414 on 2026-02-20 and first shipped in Nx 22.6.0 on 2026-03-18 — <https://github.com/nrwl/nx/blob/master/packages/nx/src/command-line/show/show-target/inputs.ts>
+- A library linked through `tsconfig` `paths` alone and imported from source became a `static` edge with its files listed, in a test, which confirms a claim that sections 05 and 12 mark UNVERIFIED
+- It always lists `nx.json`, `.gitignore`, and `.nxignore` — <https://github.com/nrwl/nx/blob/master/packages/nx/src/native/tasks/hash_planner.rs>
+- It leaves out `pnpm-lock.yaml` and the root `package.json`, hashing npm packages by resolved name, and it leaves out spec files, unrelated libraries, and the root `.env`, while an app's own `apps/<app>/.env` is listed
+- It lists one task at a time: an app's `build` did not list a declared input of the dependency task it runs through `^build`, so a full set is the union over every task of `--graph` — <https://github.com/nrwl/nx/blob/master/packages/nx/src/hasher/check-task-files.ts>
+- Through a pipe its JSON stopped at 65,536 or 131,072 bytes of 845,900, and redirected to a file it was complete, with no Nx issue found that reports it
+- A target with a custom hasher exits 1, and no first-party `@nx/{js,jest,vite,webpack,esbuild,next,dotnet,gradle}` 24.0.6 executor declares one
+- An import of `../../../shared/config.json` from outside its project was no input, `--check` agreed, and `nx build` read that file
+- Nx finds such reads through Sandboxing and Ultracache alone, both Nx Cloud features that need Nx 24, with Sandboxing on a dedicated cluster and Ultracache recordings in CI alone — <https://github.com/nrwl/nx/blob/master/astro-docs/src/content/docs/kb/sandboxing.mdoc>, <https://github.com/nrwl/nx/blob/master/astro-docs/src/content/docs/kb/ultracache-nx-versions.mdoc>
+- Issue 36239 is open: `externalDependencies` is ignored when combined with `^` inputs — <https://github.com/nrwl/nx/issues/36239>
+- A copy that held the union of task inputs, pnpm's root files, and every manifest passed `pnpm install --offline --frozen-lockfile`, Nx built its graph over it, and its build failed on `shared/config.json` alone, then passed once that file was added to the target's `inputs`
+- Nx has no pruning of source: its recipe builds on a host, `nx prune` runs `@nx/js:prune-lockfile` and `@nx/js:copy-workspace-modules`, the Dockerfile does `COPY dist .`, and `generatePackageJson` is a legacy option — <https://github.com/nrwl/nx/blob/master/astro-docs/src/content/docs/kb/deploying-node-projects.mdoc>
+- `@nx/docker` infers a `docker:build` target that runs `docker build .` from a project's folder after a host build — <https://github.com/nrwl/nx/blob/master/astro-docs/src/content/docs/kb/release-docker-images.mdoc>
+- Its cache is `.nx/cache` locally, a remote cache is Nx Cloud or a self-hosted server built to Nx's OpenAPI description (`NX_SELF_HOSTED_REMOTE_CACHE_SERVER`), and Docker layer caching is an Nx Cloud add-on — <https://github.com/nrwl/nx/blob/master/astro-docs/src/content/docs/kb/self-hosted-caching.mdoc>, <https://github.com/nrwl/nx/blob/master/astro-docs/src/content/docs/kb/docker-layer-caching.mdoc>
+- `HashPlanInspector` — <https://github.com/nrwl/nx/blob/master/packages/nx/src/hasher/hash-plan-inspector.ts>
+
+Turborepo 2.11.11:
+- `turbo run build --filter=<app> --dry=json` gives each task's `inputs` as package-relative paths with Git blob hashes, `globalCacheInputs.files`, and `hashOfExternalDependencies`, and its model is package-based, so a library linked through `tsconfig` `paths` alone was invisible — <https://turborepo.dev/docs/reference/run>
+- `turbo prune <app> --docker` wrote `json/`, `full/` with a fixed list of root files, and a pruned lockfile, and it left out `tsconfig.base.json`, the paths-linked library, and a file read from outside the package, so a build inside `out/full` failed — <https://github.com/vercel/turborepo/blob/main/apps/docs/content/docs/reference/prune.mdx>, <https://github.com/vercel/turborepo/blob/main/crates/turborepo-prune/src/lib.rs>
+- `globalDependencies` are copied by prune only under the future flag `pruneIncludesGlobalFiles` — <https://github.com/vercel/turborepo/blob/main/crates/turborepo-turbo-json/src/future_flags.rs>
+- Its documented Docker recipe does `COPY . .` into a stage, installs the turbo binary there, and prunes inside the build, so the whole context is sent — <https://github.com/vercel/turborepo/blob/main/apps/docs/content/docs/guides/tools/docker.mdx>
+- `turbo query` answers `file(path){dependencies}` by tracing imports, for JavaScript and TypeScript alone, through fields with no description in its schema, and it found both the paths-linked library and the outside file — <https://github.com/vercel/turborepo/blob/main/apps/docs/content/docs/reference/query.mdx>
+- Cargo, uv, and Go workspaces each sit behind an experimental future flag
+
+Other tools, by the nearest command to "the files this build reads":
+
+| [INDEX] | [TOOL]     | [NEAREST_COMMAND]                                                                                       | [STANDING]                                                                                  | [GAPS]                                                                     |
+| :-----: | :--------- | :------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------- |
+|  [01]   | moon 2.6.5 | `moon task <t> --json` gives globs unexpanded, and the expanded list comes from `moon hash` after a run | `--json` is documented, WASM plugins download on first run, and no `node_modules` is needed | `docker scaffold` dropped a root task input, and moon must be in the image |
+|  [02]   | Rush 5.182 | `rush list --json`, and its input snapshot API is `@internal` and `@beta`                               | Reads Git                                                                                   | `rush deploy` copies the `npm pack` set                                    |
+|  [03]   | Bazel 9.3  | `query kind("source file", deps())`, and `aquery --output=jsonproto`                                    | A versioned proto, and it fetches external repositories                                     | `select()` over-approximates, and inputs found at run time are missed      |
+|  [04]   | Pants 2.33 | `filedeps --transitive`, and `peek` as JSON                                                             | Documented                                                                                  | `file` and `resource` targets must be declared                             |
+|  [05]   | Lage 2.17  | `lage info` gives globs, and `getInputFiles` sits in `@lage-run/hasher`                                 | Reads Git                                                                                   | Files outside a package                                                    |
+|  [06]   | Lerna 10.1 | None of its own: it defers to Nx, pinned to `nx >=23.1 <24`                                             | Not read                                                                                    | Not read                                                                   |
+|  [07]   | pnpm 12.20 | `--filter app... list --json --depth -1`, which includes `path`                                         | Works with no `node_modules`                                                                | Projects, not files                                                        |
+|  [08]   | Cargo      | `.d` dep-info files, the truest set, written by a build alone                                           | `cargo metadata --offline`                                                                  | A `.d` file omits manifests, the lockfile, and values of the environment   |
+|  [09]   | uv 0.13    | `export --only-emit-local`, a hidden flag, and `workspace metadata` under schema `"preview"`            | Offline                                                                                     | Package folders alone                                                      |
+|  [10]   | .NET 11    | `dotnet msbuild -getItem` as JSON, with no restore                                                      | Documented                                                                                  | Generated items and items a package supplies, before a restore             |
+|  [11]   | Gradle 9.9 | None without running a build                                                                            | Not read                                                                                    | Not read                                                                   |
+
+- Row [07] confirms by test a claim that sections 05 and 12 mark UNVERIFIED: the JSON of pnpm's `list` includes paths
+- Sources of that table: <https://moonrepo.dev/docs/commands/docker/scaffold>, <https://rushjs.io/pages/maintainer/deploying/>, <https://bazel.build/query/aquery>, <https://www.pantsbuild.org/stable/docs/using-pants/project-introspection>, <https://github.com/microsoft/lage/blob/main/packages/hasher/src/getInputFiles.ts>, <https://github.com/lerna/lerna/blob/main/packages/lerna/package.json>, <https://pnpm.io/cli/deploy>, <https://doc.rust-lang.org/cargo/reference/build-cache.html>, <https://github.com/astral-sh/uv/blob/main/crates/uv-cli/src/lib.rs>, <https://learn.microsoft.com/en-us/visualstudio/msbuild/evaluate-items-and-properties>, <https://docs.gradle.org/current/userguide/build_cache_debugging.html>
+- Docker's `/build` exports images alone, since `Type` must be `moby` — <https://github.com/moby/moby/blob/master/api/swagger.yaml>
+- UNVERIFIED: that the union of inputs over a task graph covers the own inputs of every task a target `dependsOn`, and how long one reading of an Nx graph takes inside a container
+
+## [16]-[UNTRACKED_FILES]
+
+How Git and tools treat a file nobody has added, and which files reach an artifact. Run on 2026-11-14 with git 2.56.0, jj 0.47.1, cargo nightly 1.102, pnpm 12.20.0, npm 11.20.0, uv 0.13.7, and .NET SDK 11.0.100.
+
+Git itself:
+- `git add -N` records "only the fact that the path will be added later": `git ls-files` lists the file with the empty blob's id, `git status --porcelain=v2` shows `1 .A N...`, `git diff` shows its content, `git diff --cached` shows nothing, and `git write-tree` leaves the file out, in a test — <https://git-scm.com/docs/git-add>
+- Under `git commit -a`, "new files you have not told Git about are not affected" — <https://git-scm.com/docs/git-commit>
+- Nix runs `git add --intent-to-add` on files it creates, at `src/libfetchers/git.cc` lines 525 to 538 and `src/nix/flake.cc` lines 985 to 997 — <https://github.com/NixOS/nix/blob/master/src/libfetchers/git.cc>
+- A colocated jj repository writes intent-to-add entries into Git's index for every new file jj tracks, and leaves a file it did not track as plain `?`, in a test
+- `git archive` honours `export-ignore` of `.gitattributes`, read from the archived tree, or from the working tree under `--worktree-attributes`, in a test, and gix `worktree_stream` honours it too
+- BuildKit does not read `export-ignore`, and `linguist-generated`, `binary`, and `export-subst` state nothing of membership
+- `status.showUntrackedFiles=no` hides untracked files from `git status` alone, in a test
+- `core.excludesFile` and `.git/info/exclude` are ignore lists, and `core.bigFileThreshold`, 512 MiB by default, changes how Git stores large files and never what is tracked
+- Sparse checkout narrows what is checked out, and never what is untracked
+- gix takes a pathspec on its status walk, as the `patterns` argument of `Repository::status` and `index_worktree_status` in gix 0.90.0, `gix/src/status/index_worktree.rs`
+- A status limited to root files and to manifest globs read from each workspace file (`:(glob)apps/*/package.json`) found a new untracked member manifest and never listed a 1 MB file at the repository's root, in a test
+- UNVERIFIED: that no Git maintainer has stated a position on tools that add untracked files by themselves, and that Cargo does not read `export-ignore`
+
+How tools decide:
+- jj does not refuse a file above `snapshot.max-new-file-size`: it prints a warning, leaves the file untracked, and exits 0, in a test, and `jj file track --include-ignored` or a higher limit passes it
+- jj's failure of a snapshot became a warning in commit 168c797, and its limit protects jj's own content store: "I always cared about the size of the content store, not so much about secrets" — <https://github.com/jj-vcs/jj/issues/5278>
+- jj contributors call the size test a heuristic that misses a folder of many small files, and a request to make such files detectable by a program is open through issues 8021 and 8375 — <https://github.com/jj-vcs/jj/issues/10542>
+- jj's automatic tracking is disputed: issue 323, with 28 reactions, closed by adding `snapshot.auto-track`, and a request to default it to `none()` was declined with "that is just never going to happen" — <https://github.com/jj-vcs/jj/issues/323>, <https://github.com/jj-vcs/jj/issues/8168>
+- A snapshot made by Git's rules took in a file that jj had left untracked for its size, in a test
+- Nix flakes take tracked files alone, intent-to-add included, to avoid "accidentally copying `result` symlinks or `nixos.qcow2` images into the store" — <https://github.com/NixOS/nix/issues/7107>
+- Nix contributors name `git add -N` as the way around it, and a member says lazy trees remove the large-file problem, work whose present form is "do not copy, not even hash entire sources" — <https://github.com/NixOS/nix/issues/7107#issuecomment-1883510675>, <https://github.com/NixOS/nix/issues/7107#issuecomment-1368434056>, <https://github.com/NixOS/nix/issues/16720>
+- Cargo with no `include` packages every file but those an ignore rule matches, sub-packages, and `target` — <https://doc.rust-lang.org/cargo/reference/manifest.html#the-exclude-and-include-fields>
+- Cargo refuses a tree with uncommitted work without `--allow-dirty`, and with it packed `.env`, a 3 MB `dump.bin`, and an intent-to-add file, with no check of size, in a test
+- `npm pack` and `pnpm pack` take the `files` field, else `.npmignore`, else `.gitignore`, and never read Git's tracking, in a test
+- pnpm 12.20 warns when `pack` would ship dotenv files, and "pnpm 13 will refuse to pack dotenv files that "files" does not list" — <https://github.com/pnpm/pnpm/blob/main/pnpm/crates/pack/src/dotenv.rs>
+- `pnpm deploy` copied `.env` with no warning, in a test
+- GitButler held a size limit for untracked files and switched it off: "Inactive for now while it's hard to tell if it's safe *not* to pick up everything" — <https://github.com/gitbutlerapp/gitbutler/blob/master/crates/gitbutler-oplog/src/oplog.rs>
+- git-branchless leaves untracked files out because they "might contain sensitive data … or might be very large" — <https://github.com/arxanas/git-branchless/blob/master/git-branchless-lib/src/git/snapshot.rs>
+- Dagger applies `.gitignore` to module directories, listed in its changelog under pull request 10883 — <https://github.com/dagger/dagger/blob/main/CHANGELOG.md>
+- Turborepo, Nx, Garden, and Okteto include untracked files with no rule of size, and werf `--dev` applies `.gitignore` alone, as sections 01 and 04 record, so jj alone holds a size limit
+
+What each ecosystem states as the content of an image:
+
+| [INDEX] | [BASE]            | [THE_IMAGE_TAKES]                              | [RULE]                                                                                                                                                                                                                                     | [INPUT_SET_ITS_TOOL_CAN_NAME]                                                                                |
+| :-----: | :---------------- | :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+|  [01]   | Node              | The output of `pnpm deploy`                    | `files`, else `.npmignore`, else `.gitignore`, and `deployAllFiles` copies everything. With `files: ["dist"]` stray files stayed out, and with no `files` a `.env` and a 1.5 MB dump shipped, in a test                                    | None: `files` lists outputs (`dist`), not what a build reads (`src`)                                         |
+|  [02]   | Python            | A wheel installed into the virtual environment | `uv_build` takes the module root, readme, license, and `source-include`, and Hatchling's source distribution takes every file not ignored. Both wheels held the module alone, and a stray `data.json` inside the module shipped, in a test | The source distribution set of `uv_build`, and uv 0.13.7 has no `uv build --list`, in a test                 |
+|  [03]   | .NET              | The output of `dotnet publish`                 | A console project published no stray file, and the Web SDK published root `*.json` and `wwwroot/**`, in a test                                                                                                                             | The evaluated items of `dotnet msbuild -getItem:Content,None,Compile`, and MSBuild targets can read any file |
+|  [04]   | Rust              | The binary                                     | Nothing of the folder                                                                                                                                                                                                                      | `cargo package --list`, which gives that same Git-based set                                                  |
+|  [05]   | A folder of files | The whole folder                               | No rule of an ecosystem                                                                                                                                                                                                                    | None                                                                                                         |
+
+- Sources: <https://pnpm.io/cli/deploy>, <https://docs.astral.sh/uv/concepts/build-backend/>
+- A stray file reaches an image through a folder of files, a Node package with no `files`, the .NET Web SDK's `wwwroot` and root JSON, and a Python module folder
+
+Guards that exist for secrets and large files:
+- GitHub push protection scans pushes and uploads alone — <https://docs.github.com/en/code-security/secret-scanning/introduction/about-push-protection>
+- gitleaks v8.30.1 scans any folder through `dir` and has `--max-target-megabytes` — <https://github.com/gitleaks/gitleaks>
+- `git lfs migrate info --above` examines commits alone, and it did not report an untracked 3 MB file, in a test
+- No Docker build check looks at a context's content or size: `CopyIgnoredFile` compares against `.dockerignore`, and `SecretsUsedInArgOrEnv` checks the text of instructions — <https://docs.docker.com/reference/build-checks/>
+
+What a stray untracked file costs, in tests:
+- A snapshot of a whole tree read, hashed, and stored a 500 MB file that no build used: 5.7 s, and `.git` grew from 2.2 MB to 509 MB, with a snapshot ref then holding it
+- A status from a copied index ran in 0.16 to 0.24 s on 68,607 files, as section 10 records
+- Reasoned and not run: a size limit of 1 MiB stops a new 2 MB font or wasm file and passes a 900 KB `.env.production`
