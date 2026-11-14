@@ -773,9 +773,8 @@ An app's paths:
 - The build context holds every manifest of the workspace, the root files of its ecosystem, and the source of the app and of the workspace packages it depends on
 - Every manifest travels because a workspace is valid only with each member's manifest present: uv's Docker guide states that a lockfile cannot be checked without them [94]
 - Root files are the lockfile, the workspace file, toolchain files, and shared configuration
-- That closure is read with nothing kept by a consumer: pnpm from `workspace:` links between `package.json` files, uv from `uv export --package <app> --only-emit-local`, Cargo from `cargo metadata`, and .NET from evaluated `ProjectReference` items
-- pnpm's links are literal in its manifests, so the engine reads them from the snapshot and runs no program
-- pnpm and Cargo closures are read from the snapshot's manifests and lockfile, where they are stated literally [103]
+- That closure is read with nothing kept by a consumer: pnpm from `workspace:` links between `package.json` files, Cargo from path dependencies in its manifests and members in `Cargo.lock`, uv from `uv export --package <app> --only-emit-local`, and .NET from evaluated `ProjectReference` items
+- pnpm and Cargo closures are read from the snapshot's manifests and lockfile, where they are stated literally, and no program runs [103]
 - uv and .NET closures are exact only as their own tool evaluates them, so the engine runs that tool in a container of that base, over the snapshot's manifests [103]
 - That reading is kept under the tree ids of those manifests, so it runs again only when a manifest changes
 - No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker alone
