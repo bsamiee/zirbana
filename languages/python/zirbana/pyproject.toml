@@ -2,4 +2,4 @@
 name = "zirbana"
 version = "0.0.0"
 description = "Declaring, test fixtures, CLI, engine"
-requires-python = ">=3.16"
+requires-python = ">=3.15"
