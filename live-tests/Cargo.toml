@@ -1,0 +1,9 @@
+[package]
+name = "zirbana-live-tests"
+version.workspace = true
+edition.workspace = true
+description = "One Cargo package against real Docker and real machines"
+publish = false
+
+[lints]
+workspace = true

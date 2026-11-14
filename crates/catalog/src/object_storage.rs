@@ -1,1 +1,3 @@
-//! Object storage: asked by an app, whose share is a bucket and key.
+//! Object storage: an app's share is a bucket and a key.
+
+mod seaweedfs;

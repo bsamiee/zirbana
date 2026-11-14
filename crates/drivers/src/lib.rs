@@ -1,14 +1,12 @@
-//! Docker, machine, supervisor, vendor, network, cluster, and helper programs: one module each.
+//! Drivers make resources real: each one reads a live system, compares, and changes it.
 
-use zirbana_plan as _;
 use zirbana_store as _;
+use zirbana_types as _;
 
-mod cluster;
-mod colima;
 mod docker;
+mod fetch;
 mod machine;
 mod network;
-mod pg_schema_diff;
+mod ssh;
 mod supervisor;
-mod tofu;
 mod vendor;

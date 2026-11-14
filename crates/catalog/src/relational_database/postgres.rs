@@ -1,1 +1,3 @@
-//! PostgreSQL, sole default of its category.
+//! PostgreSQL, the default member of its category.
+
+mod machine;

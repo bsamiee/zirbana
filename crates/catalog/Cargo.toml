@@ -1,13 +1,12 @@
 [package]
 name = "zirbana-catalog"
-description = "One folder per category, one file per member"
 version.workspace = true
 edition.workspace = true
+description = "One folder per category, one folder per member, one file per form; bases"
 publish = false
+
+[dependencies]
+zirbana-types.workspace = true
 
 [lints]
 workspace = true
-
-[dependencies]
-zirbana-schema.workspace = true
-zirbana-plan.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "zirbana-codegen"
+version.workspace = true
+edition.workspace = true
+description = "Per language: builders of a declaring package, accessor"
+publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+zirbana-catalog.workspace = true
+zirbana-providers.workspace = true
+
+[lints]
+workspace = true

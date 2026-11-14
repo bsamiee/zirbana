@@ -4,4 +4,21 @@ pnpm = "12.18.0"
 python = "3.15.2"
 uv = "0.13.8"
 dotnet = "11.0.100"
-opentofu = "1.13.9"
+
+[tasks."dotnet:build"]
+description = "Build both .NET packages"
+run = "dotnet build packages/dotnet/Zirbana.slnx"
+
+[tasks."javascript:install"]
+description = "Install the pnpm workspace"
+run = "pnpm install"
+
+[tasks."python:build"]
+description = "Build the zirbana wheel through maturin, with the engine binary inside"
+dir = "packages/python"
+run = "uv build --wheel --package zirbana"
+
+[tasks."python:lock"]
+description = "Write uv.lock of both Python packages"
+dir = "packages/python"
+run = "uv lock"

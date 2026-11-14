@@ -1,9 +1,15 @@
 [package]
 name = "xtask"
-description = "Repository tasks, run as cargo xtask, driving each language's own build tool"
 version.workspace = true
 edition.workspace = true
+description = "Codegen and checks that need the Rust types"
 publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+zirbana-catalog.workspace = true
+zirbana-providers.workspace = true
+zirbana-codegen.workspace = true
 
 [lints]
 workspace = true

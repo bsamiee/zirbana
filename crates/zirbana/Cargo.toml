@@ -1,0 +1,20 @@
+[package]
+name = "zirbana"
+version.workspace = true
+edition.workspace = true
+description = "The engine: one program holding every piece of logic, with a command line"
+publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+zirbana-resolver.workspace = true
+zirbana-planner.workspace = true
+zirbana-executor.workspace = true
+zirbana-drivers.workspace = true
+zirbana-catalog.workspace = true
+zirbana-providers.workspace = true
+zirbana-store.workspace = true
+zirbana-codegen.workspace = true
+
+[lints]
+workspace = true

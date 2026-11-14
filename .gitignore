@@ -1,6 +1,6 @@
 /target/
 node_modules/
 .venv/
-__pycache__/
-/languages/dotnet/*/bin/
-/languages/dotnet/*/obj/
+/packages/python/dist/
+/packages/dotnet/*/bin/
+/packages/dotnet/*/obj/

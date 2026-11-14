@@ -1,1 +1,3 @@
-//! Docker driver: containers, volumes, networks, images, through the Docker Engine API, local socket or over SSH.
+//! Containers, volumes, networks, images, builds, through the Docker Engine API, on a local socket or a stream forwarded over SSH.
+
+mod colima;

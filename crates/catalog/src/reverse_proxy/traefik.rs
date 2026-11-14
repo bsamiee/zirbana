@@ -1,1 +1,3 @@
-//! Traefik, a member of the reverse proxy category.
+//! Traefik, the default member of its category.
+
+mod machine;

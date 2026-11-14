@@ -1,11 +1,11 @@
 [package]
 name = "zirbana-worker"
-description = "Published worker crate: source drivers, poll and complete"
 version.workspace = true
 edition.workspace = true
-
-[lints]
-workspace = true
+description = "The Rust API over worker-core"
 
 [dependencies]
 zirbana-worker-core.workspace = true
+
+[lints]
+workspace = true

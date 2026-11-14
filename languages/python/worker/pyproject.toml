@@ -1,5 +1,0 @@
-[project]
-name = "zirbana-worker"
-version = "0.0.0"
-description = "Worker builder, sending, native core"
-requires-python = ">=3.15"

@@ -1,13 +1,13 @@
 [package]
 name = "zirbana-drivers"
-description = "Docker, machine, supervisor, vendor, network, cluster, and helper programs: one module each"
 version.workspace = true
 edition.workspace = true
+description = "Drivers make resources real: each one reads a live system, compares, and changes it"
 publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+zirbana-store.workspace = true
 
 [lints]
 workspace = true
-
-[dependencies]
-zirbana-plan.workspace = true
-zirbana-store.workspace = true

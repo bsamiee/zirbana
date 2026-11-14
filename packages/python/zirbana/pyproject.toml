@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "zirbana"
+description = "Declaring, test fixtures, CLI, engine"
+requires-python = ">=3.15"
+dynamic = ["version"]
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "../../../crates/zirbana/Cargo.toml"

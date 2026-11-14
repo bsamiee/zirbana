@@ -1,9 +1,3 @@
-//! Published worker crate: source drivers, poll and complete.
+//! The Rust API over worker-core.
 
 use zirbana_worker_core as _;
-
-mod memory;
-mod queue;
-mod request;
-mod schedule;
-mod stream;

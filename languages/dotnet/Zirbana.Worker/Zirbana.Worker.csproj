@@ -1,7 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <TargetFramework>net11.0</TargetFramework>
-    <Version>0.0.0</Version>
-    <Description>Worker builder, sending, native core</Description>
-  </PropertyGroup>
-</Project>

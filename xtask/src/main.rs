@@ -1,3 +1,8 @@
-//! Repository tasks, run as cargo xtask, driving each language's own build tool.
+//! Codegen and checks that need the Rust types.
+
+use zirbana_catalog as _;
+use zirbana_codegen as _;
+use zirbana_providers as _;
+use zirbana_types as _;
 
 fn main() {}

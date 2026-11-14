@@ -1,0 +1,12 @@
+[package]
+name = "zirbana-planner"
+version.workspace = true
+edition.workspace = true
+description = "Units, ordering, wanted against live"
+publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+
+[lints]
+workspace = true

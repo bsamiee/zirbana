@@ -1,3 +1,3 @@
-//! Relational database: asked by an app, whose share is a database and roles.
+//! Relational database: an app's share is a database and roles.
 
 mod postgres;

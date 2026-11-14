@@ -1,0 +1,12 @@
+[package]
+name = "zirbana-providers"
+version.workspace = true
+edition.workspace = true
+description = "One file per vendor: typed vendor values to provider resources"
+publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+
+[lints]
+workspace = true

@@ -1,40 +1,40 @@
 # Zirbana
 
-A software development kit for a whole backend: a project imports it in its own language and declares machines, containers, backend parts, apps, background processes, and background work as short values in code. An engine this product ships makes real systems match those declarations and keeps them matched.
+Zirbana is a software development kit for a whole backend: a project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product ships makes real systems match those declarations and keeps them matched.
 
 Read `docs/BRIEF.md` first.
 
 ```text
 zirbana
 ├── crates
-│   ├── schema          # every declarable shape with schema.json derived from it, and resource types later crates share
-│   ├── resolve         # model to resources: defaults, forms, placement, refusals
-│   ├── plan            # units, ordering, wanted against live, apply, and the trait of procedures
-│   ├── drivers         # docker, machine, supervisor, vendor, network, cluster, and helper programs: one module each
-│   ├── catalog         # one folder per category, one file per member
-│   ├── vendors         # one file per vendor: typed values to provider resources
+│   ├── types           # document shapes, the interface description derived from them, and the traits of procedures
+│   ├── resolver        # model to resources: defaults, forms, placement, refusals; pure
+│   ├── planner         # units, ordering, wanted against live
+│   ├── executor        # apply: carries out a plan through drivers, looks up procedures
+│   ├── drivers         # docker, machine, supervisor, vendor, network, ssh: a folder each, and fetch
+│   ├── catalog         # one folder per category, one folder per member, one file per form; bases
+│   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
-│   ├── engine          # the program: command line, emit, check, held session, MCP, lifetimes, operations, wiring of every engine crate
-│   ├── generate        # per language: declaring package, accessor
-│   ├── worker-core     # decisions only: no I/O, no clock, no async runtime
-│   ├── worker          # published worker crate: source drivers, poll and complete
-│   ├── worker-node     # one native library
-│   ├── worker-python   # one native library
-│   └── worker-dotnet   # one native library
-├── languages
-│   ├── typescript      # zirbana, worker
-│   ├── python          # zirbana, worker
+│   ├── codegen         # per language: builders of a declaring package, accessor
+│   ├── zirbana         # the binary: src/commands, check, session, mcp, lifetimes
+│   ├── worker-core     # poll and complete on serialized messages, stores, decisions
+│   ├── worker          # the Rust API over worker-core; published
+│   └── worker-c        # the C interface over worker-core
+├── packages
+│   ├── javascript      # zirbana, worker (with its Node-API binding crate: Cargo.toml, src, src-js)
+│   ├── python          # zirbana, worker (with its PyO3 binding crate: Cargo.toml, src, python)
 │   └── dotnet          # Zirbana, Zirbana.Worker
-├── tests
-│   ├── documents       # one definition per case, with its golden document
-│   └── live            # real Docker, real machines
-├── xtask               # repository tasks, run as cargo xtask, driving each language's own build tool
+├── tests               # one Cargo package; fixtures holds golden documents
+├── live-tests          # one Cargo package against real Docker and real machines
+├── xtask               # codegen and checks that need the Rust types
 ├── docs
-├── rust-toolchain.toml # exact Rust channel
-└── mise.toml           # Node, pnpm, Python, uv, .NET, OpenTofu
+├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  .cargo/config.toml
+├── mise.toml           # runtimes and tasks
+└── package.json  pnpm-workspace.yaml  pnpm-lock.yaml
 ```
 
-Commands that exist today:
-- `mise install` installs the tools `mise.toml` pins
-- `cargo check --workspace` checks every crate
-- `cargo xtask` runs the repository tasks, of which none exists yet
+```sh
+cargo check --workspace         # every crate, the two binding crates included
+cargo clippy --workspace
+mise tasks                      # javascript:install, python:lock, python:build, dotnet:build
+```

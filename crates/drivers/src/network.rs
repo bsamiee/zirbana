@@ -1,1 +1,3 @@
-//! Network driver: machines on an account's private network, through the `tailscale` crate inside the engine.
+//! Machines on an account's private network, through `tailscaled` in userspace mode, driven as a program.
+
+mod tailscaled;

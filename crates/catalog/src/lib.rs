@@ -1,15 +1,11 @@
-//! One folder per category, one file per member.
+//! One folder per category, one folder per member, one file per form; bases.
 
-use zirbana_plan as _;
-use zirbana_schema as _;
+use zirbana_types as _;
 
-mod analytical_database;
+mod bases;
 mod cache;
-mod embedded_analytics;
-mod embedded_database;
-mod identity;
 mod object_storage;
-mod queue_or_stream;
+mod queue;
 mod relational_database;
 mod reverse_proxy;
-mod telemetry;
+mod stream;

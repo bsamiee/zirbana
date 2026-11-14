@@ -1,9 +1,12 @@
 [package]
 name = "zirbana-store"
-description = "Everything stored: OpenTofu state, ledger, credentials, locks, root key"
 version.workspace = true
 edition.workspace = true
+description = "Everything stored: OpenTofu state, ledger, credentials, locks, root key"
 publish = false
+
+[dependencies]
+zirbana-types.workspace = true
 
 [lints]
 workspace = true

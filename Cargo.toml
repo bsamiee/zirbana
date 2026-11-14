@@ -1,37 +1,31 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/schema",
-    "crates/resolve",
-    "crates/plan",
-    "crates/drivers",
-    "crates/catalog",
-    "crates/vendors",
-    "crates/store",
-    "crates/engine",
-    "crates/generate",
-    "crates/worker-core",
-    "crates/worker",
-    "crates/worker-node",
-    "crates/worker-python",
-    "crates/worker-dotnet",
-    "xtask",
-]
+members = ["crates/*", "packages/javascript/worker", "packages/python/worker", "tests", "live-tests", "xtask"]
+default-members = ["crates/*", "tests", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
 
-[workspace.lints]
-
 [workspace.dependencies]
-zirbana-schema = { path = "crates/schema" }
-zirbana-resolve = { path = "crates/resolve" }
-zirbana-plan = { path = "crates/plan" }
+zirbana-types = { path = "crates/types" }
+zirbana-resolver = { path = "crates/resolver" }
+zirbana-planner = { path = "crates/planner" }
+zirbana-executor = { path = "crates/executor" }
 zirbana-drivers = { path = "crates/drivers" }
 zirbana-catalog = { path = "crates/catalog" }
-zirbana-vendors = { path = "crates/vendors" }
+zirbana-providers = { path = "crates/providers" }
 zirbana-store = { path = "crates/store" }
-zirbana-generate = { path = "crates/generate" }
-zirbana-worker-core = { path = "crates/worker-core", version = "0.0.0" }
-zirbana-worker = { path = "crates/worker", version = "0.0.0" }
+zirbana-codegen = { path = "crates/codegen" }
+zirbana-worker-core = { path = "crates/worker-core" }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+exit = "warn"
+get_unwrap = "warn"
+print_stderr = "warn"
+print_stdout = "warn"

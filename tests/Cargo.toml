@@ -1,0 +1,9 @@
+[package]
+name = "zirbana-tests"
+version.workspace = true
+edition.workspace = true
+description = "One Cargo package; fixtures holds golden documents"
+publish = false
+
+[lints]
+workspace = true

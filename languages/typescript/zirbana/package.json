@@ -1,6 +1,0 @@
-{
-    "name": "zirbana",
-    "version": "0.0.0",
-    "description": "Declaring, test fixtures, CLI, engine",
-    "type": "module"
-}

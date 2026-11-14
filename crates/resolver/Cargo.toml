@@ -1,0 +1,14 @@
+[package]
+name = "zirbana-resolver"
+version.workspace = true
+edition.workspace = true
+description = "Model to resources: defaults, forms, placement, refusals; pure"
+publish = false
+
+[dependencies]
+zirbana-types.workspace = true
+zirbana-catalog.workspace = true
+zirbana-providers.workspace = true
+
+[lints]
+workspace = true

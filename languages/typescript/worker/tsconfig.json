@@ -1,7 +1,0 @@
-{
-    "compilerOptions": {
-        "declaration": true,
-        "erasableSyntaxOnly": true
-    },
-    "include": ["src"]
-}

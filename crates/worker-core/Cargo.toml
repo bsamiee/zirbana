@@ -1,8 +1,12 @@
 [package]
 name = "zirbana-worker-core"
-description = "Decisions only: no I/O, no clock, no async runtime"
 version.workspace = true
 edition.workspace = true
+description = "Poll and complete on serialized messages, stores, decisions"
+
+[features]
+postgres = []
+valkey = []
 
 [lints]
 workspace = true
