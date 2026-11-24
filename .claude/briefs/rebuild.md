@@ -12,7 +12,11 @@ The rebuild follows `code:refactor` in its own order: remove, then one structure
 - Remove each declaration that states no fact of its own: a type an owner already states, a variant no caller branches on, a wrapper that forwards, a helper with one reader, a parameter every caller passes alike, a public item no consumer names, a dependency row no code imports
 - Call the member of std, a nightly feature, or a crate in place of code that restates it, even where the member is the less convenient one
 - Turn cases into data one function reads, and arms that differ by a value into one table or one relation
-- Deepen as hard as you reduce: a capability the specs promise that the target lacks, a refusal that names no subject, an input class it mishandles. Depth arrives through a crate member or a stronger form, never beside the code
+- Deepen as hard as you reduce, and prove it by a list made before any edit: each capability the specs state for these files, whole, partial, or absent
+- That list reads each decision of `docs/DESIGN.md` and each line of `docs/SHAPE.md` in the files' scope, and each input class a writer can send them
+- Beside it, list each member of every crate the files use that would complete a capability, replace code, or widen what input they serve
+- A capability found partial or absent is completed in this pass across its whole scope, through a crate member or a stronger form, never beside the code
+- A pass that only removes is half a pass, and a file left as it was names the advanced input it serves and each crate member it calls
 - Make it cheaper: one pass where there were two, no allocation where a borrow serves, no feature or derive that buys nothing
 
 Limits:
@@ -32,7 +36,8 @@ Report:
 1. What each file is for, and what changed in it
 2. Counts before and after for each file: lines, types, variants, public items, dependency rows. A count that did not fall states why
 3. Each declaration you kept, with the fact it states
-4. The last lines of each check, verbatim
-5. Any spec line the code now contradicts, as `path:line`, for the session that directs you
+4. The capability list: each capability whole, partial, or absent before the pass, what the pass completed, and each crate member it now calls
+5. The last lines of each check, verbatim
+6. Any spec line the code now contradicts, as `path:line`, for the session that directs you
 
 Files:

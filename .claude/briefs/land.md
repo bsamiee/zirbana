@@ -10,6 +10,7 @@ Then, for each finding in the report's order:
 - Apply it where it is right
 - Do better where it points the right way and a stronger form exists: fewer lines, types, and public items, a crate member in place of code, one structure in place of two, more capability for the same surface
 - Refuse it where it is wrong, with the fact that refutes it: a spec line, a crate source line, or a run
+- A finding that completes a capability the specs state for these files is never refused for the lines it adds, only for a fact: the capability is whole already, belongs to a later slice, or is wrong
 
 You explore nothing the report and its consumers do not reach, you reopen no decision `docs/STANDARD.md` or `docs/DESIGN.md` records, and you hand no finding on: each is applied, bettered, or refused in this pass.
 

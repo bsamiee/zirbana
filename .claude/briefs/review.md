@@ -12,7 +12,7 @@ What to find, most important first:
 2. Hand-written code that std, a nightly feature, a crate of `[workspace.dependencies]`, or a ledger crate already provides. Name the member and the line you read it at
 3. Types, variants, derives, fields, public items, functions, parameters, files, and dependency rows that can go with no loss of capability, and any two that can be one
 4. Forms that cannot carry the whole product without a type or a branch per case. `docs/research/shapes.md` counts the surface: 40 builders, 151 fields, 30 closed sets, 77 refusals. Give the form that carries it
-5. Depth the target lacks: a capability the specs promise, a refusal that names no subject, an input class it mishandles, a capability one crate feature gives
+5. Depth the target lacks, as a list and not a sample: each capability the specs state for the target, decision by decision, as whole, partial, or absent, with the code that completes each partial or absent one, and each member of the crates it uses that would complete one, replace code, or widen the input it serves
 6. Cost: an allocation, copy, clone, second pass, or buffer another form avoids, and compile-time cost (a feature, a derive, a generic) that buys nothing
 7. The target's tests: each tautological, vacuous, weak, echo, coupled, or change-detector test by the names of `skills/test/SKILL.md`, each case missing at a limit, and each test to delete
 8. Compression and loose types: a function past about 60 lines, a line made wider in place of a declaration, a chain a reader must unpick to follow, a stage that copies its input's fields into a type of its own, and an option whose default needs no context
@@ -20,7 +20,8 @@ What to find, most important first:
 Rules:
 - Nothing is settled because it exists. Review what the file should be, not what an earlier pass kept
 - A finding that adds a type, a public item, or a dependency shows what it removes in return, or names the capability of the specs it gives
-- Say plainly where a file is right and stays as it is
+- Say plainly where a file is right and stays as it is, by that list: a report with no depth finding states that every capability of the specs in scope is whole
+- Depth outranks tidiness: a capability completed across its whole scope is worth more than a line removed
 - A claim about a crate you did not read in source is marked `Unverified:`
 
 Report, in this order:
