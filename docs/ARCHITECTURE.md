@@ -106,7 +106,7 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 - Cloud-init on a rented machine installs the access key and nothing else
 - Driver [06] is one client for everything: `bollard`'s own SSH route starts the system `ssh` program, so the engine hands Docker's socket to `bollard` as a custom transport over a `russh` stream `[B]`
 - Driver [03] writes property lists and units itself: the `service-manager` crate runs on the local host alone, uses the legacy `launchctl load`, and reads no drift `[B]`
-- Driver [03] also writes the `tend` timer and the backup timer of each stateful instance
+- Driver [03] writes the `tend` timer and the backup timer of each stateful instance
 - Driver [01] builds an image from a multi-stage Dockerfile the engine generates in memory and sends through Docker's build API, so no consumer writes a build file
 - Driver [07] reads a working tree and writes its snapshot as one Git tree object, limited by pathspecs to the paths builds need, and it touches no index, branch, or stash of a user `[I]`
 - Driver [07] writes the ref `refs/zirbana/snapshots/<tree>` and serves the repository on a loopback port with `git daemon`, and a machine's daemon reaches that port through an SSH remote forward `[I]`
@@ -116,7 +116,7 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 - Drivers implement the traits of procedures that `types` defines, against which each form of a catalog member writes its share procedure, backup, restore, and upgrade
 - A cluster driver joins this table at step [08] of section 08: it reaches K3s through the Kubernetes API, and cluster objects are its record
-- No cluster module exists before that step: the word lives in `types`, and a plan refuses it by name
+- No cluster module exists before that step: the word sits in `types`, and a plan refuses it by name
 
 ### [02.3]-[STORE]
 
@@ -126,14 +126,14 @@ Stored state has one owner, the `store` crate:
 | :-----: | :------------------------------ | :--------------------------------------------------------------------- |
 |  [01]   | OpenTofu state, per unit        | No vendor API says which resources a backend owns                      |
 |  [02]   | Ledger                          | Retired marks, held majors, and which unit was applied at which commit |
-|  [03]   | Generated credentials of a part | A live system should never hand one out                                |
+|  [03]   | Generated credentials of a part | A live system must never hand one out                                  |
 |  [04]   | One engine lock per unit        | Two runs at once must be refused                                       |
 |  [05]   | One root key                    | Everything above is encrypted with it                                  |
 
 - One interface has two forms: files under the user's home, and one S3-compatible bucket
 - The file form serves `local` alone
 - Any environment with machines needs the bucket that `account.store` names, since a CI run that applies on merge holds no file from a person's home
-- The root key lives in the account's secret store, or in a key file under the user's home for `local`
+- The root key sits in the account's secret store, or in a key file under the user's home for `local`
 - The engine's lock per unit is the one lock, taken by a conditional write (`If-None-Match`) on the bucket
 - What is read live and what is stored: Docker objects, daemons, shares, and cluster objects are read from the systems that hold them, and vendor resources and secrets are stored
 - A container's expiry is no part of the store: `DESIGN.md` section 11 states where it sits
@@ -193,7 +193,7 @@ flowchart LR
 
 - Engine and schema cannot disagree, since they are the same types
 - `zirbana.schema.json` is the interface description every generator reads, derived from the Rust types by schemars with `extend` annotations
-- It states, per builder: its name, the module it lives in (`zirbana/hetzner`), its positional fields, which fields are references to which kind, closed sets, defaults, the forms that support each option, and the outputs a member gives an accessor
+- It states, per builder: its name, the module that holds it (`zirbana/hetzner`), its positional fields, which fields are references to which kind, closed sets, defaults, the forms that support each option, and the outputs a member gives an accessor
 - A data-shape schema alone has no place for those, and Pulumi's package schema and Dagger's are purpose-built descriptions for the same reason `[B]`
 - It sits at the repository root under its product's name, as `uv.schema.json` and `ruff.schema.json` do `[R]`
 - `cargo xtask` writes it, with a check mode in CI, and a change to it is a visible change in review
@@ -238,10 +238,10 @@ How a definition runs, with no host for any language inside the engine:
 - Module `session` of the binary is that process, and Testcontainers' Ryuk and Aspire's detached orchestrator are its precedent `[B]`
 - Engine serves its operations to agents as MCP tools, each request alone
 - Revision 2026-07-28 of the Model Context Protocol is stateless: no `initialize` handshake, `server/discover` required, and logs to stderr `[V]`
-- Node strips types from a project's own files and refuses files under `node_modules`, so a declaring package ships as JavaScript with type declarations
+- Node strips types from a project's own files and refuses files under `node_modules`, so a declaring package is published as JavaScript with type declarations
 - A definition file holds erasable syntax alone `[E]`, so a closed set of words is a union a writer passes as text, never an `enum`
 - `backend.cs` names `Zirbana` and its version on its first line, since a one-file program has no project file
-- `Zirbana` ships `build/Zirbana.props` with static usings, so a one-file definition compiles with no `using` line `[B]`
+- `Zirbana` includes `build/Zirbana.props` with static usings, so a one-file definition compiles with no `using` line `[B]`
 
 ### [04.3]-[PACKAGES]
 
@@ -271,7 +271,7 @@ How the engine binary arrives through each registry `[B]`:
 - Per-platform packages are release output, and no source folder holds them
 - `@zirbana/worker` states no `engines`, and the worker wheel is built for both ABIs, `abi3` and `abi3t`
 - Both Python packages state `requires-python = ">=3.15"`
-- `zirbana` on PyPI and NuGet ships early as CLI, engine, and fixtures, before it holds declaring
+- `zirbana` on PyPI and NuGet is published early as CLI, engine, and fixtures, before it holds declaring
 - A package on a Mac holds the Mac binary alone, so for a machine the deploying computer fetches the sibling Linux platform package, checks its registry integrity hash, and copies the binary over SSH
 - Peers that split one manifest this way: Prisma, Drizzle, Trigger.dev, and Dagster `[P]`
 - Temporal names its packages by role, and `-runtime` as a name appears in compilers and code generators alone `[P]`
@@ -322,7 +322,7 @@ The binding contract is defined once, as serialized messages:
 
 - Cancellation and shutdown reach a language through poll, as Temporal's activity task does `[B]`
 - A handler receives a context of id and attempt, and attempt is the envelope's read count
-- Lease renewal stops when a handler's `timeout` passes, and the old handler may still be running
+- Lease renewal stops when a handler's `timeout` passes, and the old handler can still be running
 - Dispatch, concurrency primitives, and cancellation belong to each language, which is why `timeout` is cooperative
 - The envelope carries `traceparent` in its headers, and each language's layer opens the span through its own OpenTelemetry API
 - The core exports no spans, since a span the core exported could not parent a handler's own
@@ -392,7 +392,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 |  [03]   | `planner`     | Units, ordering, wanted against live                                                                              | Omicron `nexus-reconfigurator-planning`, `polars-plan`                      |
 |  [04]   | `executor`    | Apply through drivers                                                                                             | Omicron `nexus-reconfigurator-execution`, `polars-mem-engine`               |
 |  [05]   | `drivers`     | A folder per driver, the program a driver stands on inside that folder, and `fetch`                               | Vector `sinks`, `restate-metadata-providers`, diesel                        |
-|  [06]   | `catalog`     | Category folder, a member as one file until its second form, and `bases` with one module per base | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs` |
+|  [06]   | `catalog`     | Category folder, a member as one file until its second form, and `bases` with one module per base                 | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs` |
 |  [07]   | `providers`   | One file per vendor, with that provider's version and lock hashes                                                 | `restate-metadata-providers`, nixpacks `providers`, OpenTofu's own term     |
 |  [08]   | `store`       | Everything stored                                                                                                 | `restate-metadata-store`, `uv-state`, Omicron `ledger`                      |
 |  [09]   | `codegen`     | Builder generator and accessor writers, per language                                                              | `uniffi_bindgen`, `typeshare-core`                                          |
@@ -447,8 +447,6 @@ flowchart BT
     drivers["drivers"] --> types
     drivers --> store
     codegen["codegen"] --> types
-    codegen --> catalog
-    codegen --> providers
     zirbana["zirbana, the binary"] --> resolver
     zirbana --> executor
     zirbana --> drivers
@@ -462,7 +460,7 @@ flowchart BT
 - The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
 - `catalog` and `providers` link no crate that does I/O, which `deny.toml` checks
 - A plan names a procedure as data, and `executor` looks it up
-- `xtask` uses `types`, `catalog`, `providers`, and `codegen`
+- `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen`, `types`, and each crate that owns option types
 - No worker crate uses an engine crate and the reverse, and the `tests` package alone may use both
 
 ### [06.4]-[RULES]
@@ -577,21 +575,21 @@ The one list of what only running code settles. Each is a small trial, done befo
 
 | [INDEX] | [CLAIM]                                                                                                          | [TRIAL]                                                                                                                                                       | [STEP] |
 | :-----: | :--------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ | :----: |
-|  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit      | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`                                      ||  [01]  |
+|  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit      | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`                                      |  [01]  |
 |  [02]   | The config hash of a Docker object has one frozen canonical byte form                                            | Golden hashes compared across two builds of the engine, then one container changed by hand, planned, and seen                                                 |  [00]  |
-|  [03]   | The session process removes what a killed caller leaves                                                          | A test runner's whole process group killed and its fixtures seen removed, then the session process killed too and `tend` seen removing                        ||  [02]  |
-|  [04]   | The store's lock by conditional write holds on the chosen bucket                                                 | State in one bucket of a store that is not AWS, with two runs at once and one refused by `If-None-Match`                                                      ||  [04]  |
-|  [05]   | Engine drives `tofu` from generated JSON with a local backend, state copied from and to the store, encrypted     | One DNS record and one rented machine created, drifted, and corrected                                                                                         ||  [04]  |
-|  [06]   | One `russh` client reaches Docker's socket through a forwarded stream and carries a registry by remote forward   | One container run and one image pulled on a machine through `bollard`'s custom transport                                                                      ||  [04]  |
-|  [07]   | `tailscaled` in userspace mode reaches a machine from CI with no stored key                                      | One command run on one machine, and one image-sized transfer with its throughput measured                                                                     ||  [05]  |
-|  [08]   | One Rust core binds into Node, Python, and .NET                                                                  | One queue handler through Node-API, PyO3 under both ABIs, and the C interface                                                                                 ||  [02]  |
-|  [09]   | Each base image loads the worker library's native module                                                         | One handler run in the image of each base, on glibc and on musl                                                                                               ||  [02]  |
-|  [10]   | pgmq, pgschema, pgBackRest, and PgBouncer each run on `19rc2`                                                    | One send and read, one structure diff and apply with a change that loses data named, one backup with verify and restore, one pooled and one direct connection ||  [03]  |
-|  [11]   | pgschema handles syntax that only PostgreSQL 19 has                                                              | One structure folder that uses such syntax, diffed and applied                                                                                                ||  [03]  |
-|  [12]   | The PostgreSQL image builds from the official `19rc2` image with PGDG packages, on both architectures            | One image with the four confirmed extensions, each created in a database                                                                                      ||  [03]  |
-|  [13]   | A pnpm workspace app with a shared package builds through the engine's Docker client                             | An in-memory Dockerfile, cache mounts, and the snapshot fetched with Git, on Colima and on Linux                                                              ||  [04]  |
-|  [14]   | `pnpm deploy` yields a runnable app from a real workspace                                                        | One app of a workspace deployed and started                                                                                                                   ||  [04]  |
-|  [15]   | Builds of identical input compare equal by input hash                                                            | Two builds of one tree, with hashes compared and digests recorded                                                                                             ||  [04]  |
+|  [03]   | The session process removes what a killed caller leaves                                                          | A test runner's whole process group killed and its fixtures seen removed, then the session process killed too and `tend` seen removing                        |  [02]  |
+|  [04]   | The store's lock by conditional write holds on the chosen bucket                                                 | State in one bucket of a store that is not AWS, with two runs at once and one refused by `If-None-Match`                                                      |  [04]  |
+|  [05]   | Engine drives `tofu` from generated JSON with a local backend, state copied from and to the store, encrypted     | One DNS record and one rented machine created, drifted, and corrected                                                                                         |  [04]  |
+|  [06]   | One `russh` client reaches Docker's socket through a forwarded stream and carries a registry by remote forward   | One container run and one image pulled on a machine through `bollard`'s custom transport                                                                      |  [04]  |
+|  [07]   | `tailscaled` in userspace mode reaches a machine from CI with no stored key                                      | One command run on one machine, and one image-sized transfer with its throughput measured                                                                     |  [05]  |
+|  [08]   | One Rust core binds into Node, Python, and .NET                                                                  | One queue handler through Node-API, PyO3 under both ABIs, and the C interface                                                                                 |  [02]  |
+|  [09]   | Each base image loads the worker library's native module                                                         | One handler run in the image of each base, on glibc and on musl                                                                                               |  [02]  |
+|  [10]   | pgmq, pgschema, pgBackRest, and PgBouncer each run on `19rc2`                                                    | One send and read, one structure diff and apply with a change that loses data named, one backup with verify and restore, one pooled and one direct connection |  [03]  |
+|  [11]   | pgschema handles syntax that only PostgreSQL 19 has                                                              | One structure folder that uses such syntax, diffed and applied                                                                                                |  [03]  |
+|  [12]   | The PostgreSQL image builds from the official `19rc2` image with PGDG packages, on both architectures            | One image with the four confirmed extensions, each created in a database                                                                                      |  [03]  |
+|  [13]   | A pnpm workspace app with a shared package builds through the engine's Docker client                             | An in-memory Dockerfile, cache mounts, and the snapshot fetched with Git, on Colima and on Linux                                                              |  [04]  |
+|  [14]   | `pnpm deploy` yields a runnable app from a real workspace                                                        | One app of a workspace deployed and started                                                                                                                   |  [04]  |
+|  [15]   | Builds of identical input compare equal by input hash                                                            | Two builds of one tree, with hashes compared and digests recorded                                                                                             |  [04]  |
 |  [16]   | One annotated shape generates TypeScript builders, and generated Python builders print the same golden documents | One part with options, generated in both and compared                                                                                                         |  [01]  |
 |  [17]   | maturin builds the `zirbana` wheel and its source distribution from a manifest outside the package's folder      | One wheel and one source distribution built and installed                                                                                                     |  [01]  |
 |  [18]   | Colima runs cleanly under launchd in foreground                                                                  | One Mac, restart, sleep, and wake                                                                                                                             |  [02]  |
@@ -602,10 +600,10 @@ The one list of what only running code settles. Each is a small trial, done befo
 |  [23]   | A builder on a machine fetches a snapshot ref with Git through the SSH forward, and a second fetch is small      | A first build and a second after one changed file, on a large repository, with each fetch measured                                                            |  [04]  |
 |  [24]   | Each base's build fits the smallest machine                                                                      | Peak memory of one build per base, measured there                                                                                                             |  [04]  |
 |  [25]   | Builds in CI are fast with a registry cache                                                                      | Cold and warm build times of one app per base                                                                                                                 |  [05]  |
-|  [26]   | The tree id that `gix` writes equals the one `git` writes                                                        | One repository with line-ending settings, a large-file-storage path, a clean filter, symlinks, and an executable bit, with the `git` program as fallback      ||  [04]  |
-|  [27]   | A laptop with uncommitted work and a shallow CI clone of that same content give one tree id                      | Both snapshots written, and their ids compared                                                                                                                ||  [04]  |
-|  [28]   | Each base's closure is right on a large workspace                                                                | One app per base built from its closure's paths alone                                                                                                         ||  [04]  |
-|  [29]   | Each base's closure is read with Docker alone, and a static reading equals the tool's own                        | `uv export --only-emit-local` and `dotnet msbuild -getItem` in a container, and pnpm and Cargo manifests against `pnpm ls` and `cargo metadata`               ||  [04]  |
+|  [26]   | The tree id that `gix` writes equals the one `git` writes                                                        | One repository with line-ending settings, a large-file-storage path, a clean filter, symlinks, and an executable bit, with the `git` program as fallback      |  [04]  |
+|  [27]   | A laptop with uncommitted work and a shallow CI clone of that same content give one tree id                      | Both snapshots written, and their ids compared                                                                                                                |  [04]  |
+|  [28]   | Each base's closure is right on a large workspace                                                                | One app per base built from its closure's paths alone                                                                                                         |  [04]  |
+|  [29]   | Each base's closure is read with Docker alone, and a static reading equals the tool's own                        | `uv export --only-emit-local` and `dotnet msbuild -getItem` in a container, and pnpm and Cargo manifests against `pnpm ls` and `cargo metadata`               |  [04]  |
 |  [30]   | One snapshot fetched by a laptop's daemon and by a CI runner's gives equal `COPY` keys                           | One app built on each from one snapshot over a shared registry cache, with the second build's `COPY` steps cached                                             |  [05]  |
-|  [31]   | A pathspec-limited snapshot gives each app's paths the tree ids a full one gives                                 | Both written on a large tree with a new file outside every app's paths, with ids and times compared                                                           ||  [04]  |
+|  [31]   | A pathspec-limited snapshot gives each app's paths the tree ids a full one gives                                 | Both written on a large tree with a new file outside every app's paths, with ids and times compared                                                           |  [04]  |
 |  [32]   | A stated `build` with a `cache` folder makes no release when nothing it reads changed                            | One such app built twice with a change elsewhere in the snapshot, the second build short and no release made                                                  |  [04]  |

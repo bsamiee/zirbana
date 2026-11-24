@@ -4,15 +4,15 @@ expression: members
 ---
 {
   "xtask": {
-    "dependencies": 12,
+    "dependencies": 11,
     "files": 3,
-    "lines": 173,
-    "structs": 2,
+    "lines": 160,
+    "structs": 1,
     "enums": 2,
     "variants": 7,
     "traits": 0,
     "aliases": 0,
-    "functions": 9,
+    "functions": 7,
     "public": 3
   },
   "zirbana": {
@@ -40,12 +40,12 @@ expression: members
     "public": 0
   },
   "zirbana-codegen": {
-    "dependencies": 9,
+    "dependencies": 6,
     "files": 13,
-    "lines": 239,
-    "structs": 5,
-    "enums": 4,
-    "variants": 7,
+    "lines": 387,
+    "structs": 6,
+    "enums": 5,
+    "variants": 10,
     "traits": 0,
     "aliases": 0,
     "functions": 5,

@@ -89,9 +89,9 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 
 ## [04]-[PERFORMANCE]
 
-- Two profiles ship: `release` for the bindings a consumer's process loads, which unwind, and `dist` for the engine binary, which aborts
+- Two profiles exist: `release` for the bindings a consumer's process loads, which unwind, and `dist` for the engine binary, which aborts
 - Both build with one codegen unit, full link-time optimization, and stripped symbols
-- The engine binary rides inside npm, PyPI, and NuGet packages, so its size is a cost of every consumer: no dependency enters for one call a ledger crate already makes
+- npm, PyPI, and NuGet packages include the engine binary, so its size is a cost of every consumer: no dependency enters for one call a ledger crate already makes
 - Static musl builds take an allocator of their own, chosen with the first measurement of the engine under load
 - A measurement decides each choice above a default: `cargo build --timings`, `cargo bloat`, `cargo llvm-lines`, and `-Zprint-type-sizes`
 - Binary size and build time join the census once the engine has a first command, where a count is stable across computers
@@ -110,7 +110,7 @@ flowchart LR
 
 | [INDEX] | [LANE]  | [DOES]                                                                                                                             | [ENDS_WITH]                                               |
 | :-----: | :------ | :--------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------- |
-|  [01]   | Front   | Derive: read the ledger crate at its pinned release. Then a failing test, then the smallest code that passes it                    | A green gate, and a census that grew                      |
+|  [01]   | Front   | Derive: read the ledger crate at its pinned release, then a failing test, then the smallest code that passes it                    | A green gate, and a census that grew                      |
 |  [02]   | Rebuild | Rewrites one landed phase against `rust:coding` and `code:refactor`: remove, merge, turn cases into data, replace code by a member | A green gate, and a census that fell                      |
 |  [03]   | Deepen  | Takes one stated weakness of one rebuilt phase: a naive algorithm, a shallow shape, an allocation, a missing refusal               | A green gate, a new test or measurement, a census at rest |
 
@@ -137,7 +137,7 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 | :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :------ | :-------- | :------- |
 |  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed  | Landed    |          |
 |  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed  | Landed    |          |
-|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open    |           |          |
+|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open    | Landed    |          |
 |  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors |         |           |          |
 |  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  |         |           |          |
 |  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |         |           |          |
@@ -169,7 +169,6 @@ What a session does before it writes, at its start and after its context is comp
 3. Run `mise run gate`, and read `git status` and `git log` for what the last session left
 4. Find the open cell of section 06, and continue that lane of that phase
 5. At each landed lane, compare what landed with this file and the specs, and correct a file only where the two differ
-6. Before a ledger crate is first used, read its source at the pinned release under `~/.cargo/registry/src`
 
 ## [08]-[OPEN]
 

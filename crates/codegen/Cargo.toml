@@ -6,15 +6,15 @@ description = "Per language: builders of a declaring package, accessor"
 publish = false
 
 [dependencies]
-zirbana-types.workspace = true
-zirbana-catalog.workspace = true
-zirbana-providers.workspace = true
 derive_more.workspace = true
 genco.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
 
 [lints]
 workspace = true

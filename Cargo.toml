@@ -38,7 +38,7 @@ clap = { version = "4.6.9", default-features = false, features = ["derive", "err
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["display"] } # The words of a fieldless enum
+derive_more = { version = "2.1.1", default-features = false, features = ["display", "from_str"] } # The words of a fieldless enum, printed and read
 
 # --- [SERIALIZATION]
 
@@ -55,6 +55,17 @@ genco = { version = "0.20.1", default-features = false, features = ["std"] } # S
 
 nutype = { version = "0.8.0", default-features = false, features = ["serde", "std"] } # Checked values whose constructor is their one way in
 
+# --- [COLLECTIONS]
+
+nonempty-collections = { version = "1.4.0", default-features = false, features = ["serde"] } # Lists that hold at least one item: an argument list, and the refusals of one document
+validated            = { version = "1.0.0", default-features = false }                       # Independent checks that join every refusal in place of stopping at the first
+
+# --- [TIME_AND_SIZE]
+
+bytesize = { version = "2.7.0", default-features = false, features = ["serde", "std"] } # Sizes a document writes as text with a unit, SI and IEC
+croner   = { version = "5.0.0", default-features = false, features = ["jiff", "std"] }  # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
+jiff     = { version = "1.0.2", default-features = false, features = ["serde", "std"] } # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
+
 # --- [FILES]
 
 fs-err = { version = "3.3.2", default-features = false }   # File calls whose `io::Error` names operation and path
@@ -68,6 +79,7 @@ syn            = { version = "3.0.10", default-features = false, features = ["fu
 # --- [TESTING]
 
 insta  = { version = "1.49.0", default-features = false, features = ["json"] } # Golden documents and the census as committed snapshots
+proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
 
 # --- [LINTS] ----------------------------------------------------------------------------

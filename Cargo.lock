@@ -351,6 +351,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nonempty-collections"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "988fb92b275335f315a9bddf7a8881a02c79c6084e9a626f656f12c50776a045"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "nutype"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -762,6 +771,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "fs-err",
+ "nonempty-collections",
  "rstest",
  "schemars",
  "serde",
@@ -769,9 +779,7 @@ dependencies = [
  "serde_path_to_error",
  "sysexits",
  "thiserror",
- "zirbana-catalog",
  "zirbana-codegen",
- "zirbana-providers",
  "zirbana-types",
 ]
 
@@ -803,13 +811,11 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "genco",
+ "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "thiserror",
- "zirbana-catalog",
- "zirbana-providers",
- "zirbana-types",
 ]
 
 [[package]]

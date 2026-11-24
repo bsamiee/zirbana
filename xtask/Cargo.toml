@@ -7,11 +7,10 @@ publish = false
 
 [dependencies]
 zirbana-types.workspace = true
-zirbana-catalog.workspace = true
-zirbana-providers.workspace = true
 zirbana-codegen.workspace = true
 clap.workspace = true
 fs-err.workspace = true
+nonempty-collections.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
