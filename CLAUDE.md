@@ -69,8 +69,8 @@ Dispatch:
 - Opus agents are told to read their brief file and follow it
 - `agy` runs take a brief as prompt: `agy -p "$(cat .claude/briefs/<brief>.md) <target>" --disable-slash-commands --model gemini-4-neon --effort xhigh --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --print-timeout 60m > <report>.json`
 - Agents work in this checkout, never in a worktree, and no two running agents own one file
-- Agents run their own crate's checks once, at the end (`cargo fmt -p`, `cargo clippy -p`, `cargo nextest run -p`), and never `git add` or `git commit`
-- The directing session alone runs workspace-wide checks, the lint library, bans, and the gate, once per commit, and sends each finding to its file's agent
+- Agents run their own crate's checks once, at the end (`cargo fmt -p`, `cargo clippy -p`, `cargo dylint -p`, `cargo nextest run -p`), and never `git add` or `git commit`
+- The directing session alone runs workspace-wide checks, bans, and the gate, once per commit, and sends each finding to its file's agent
 
 Phases:
 - Slices run in order where one reads another's types, and at once everywhere else, as section 06 of `docs/STANDARD.md` states

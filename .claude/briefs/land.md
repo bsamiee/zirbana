@@ -22,7 +22,7 @@ How changes are made:
 - A deleted test is deleted whole, with any fixture nothing else reads.
 - A count that rises (lines, types, variants, public items, dependencies) names the capability of the specs it buys.
 
-When the pass is done, run three checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets`, and `cargo nextest run -p <crate>`, the last two also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo dylint`, `cargo deny`, `mise run gate`, or the census: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
+When the pass is done, run four checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and `cargo nextest run -p <crate>`, the second and the last also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the census: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
 
 Report:
 
