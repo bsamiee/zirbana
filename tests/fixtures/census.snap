@@ -118,8 +118,8 @@ expression: members
   "zirbana-planner": {
     "dependencies": 8,
     "files": 2,
-    "lines": 199,
-    "wide_lines": 12,
+    "lines": 191,
+    "wide_lines": 11,
     "structs": 1,
     "enums": 1,
     "variants": 5,
@@ -174,14 +174,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 22,
     "files": 8,
-    "lines": 3972,
-    "wide_lines": 223,
+    "lines": 3828,
+    "wide_lines": 211,
     "structs": 1,
     "enums": 3,
     "variants": 13,
     "traits": 0,
     "aliases": 5,
-    "functions": 232,
+    "functions": 227,
     "long_functions": 1,
     "public": 0
   },

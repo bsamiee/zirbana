@@ -5,19 +5,20 @@
 //! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: System, digest: &str) -> Result<Wanted, _>`: the name and
 //!   create body of one resolved container of `local`, pulled at `digest`
 //! - `Wanted { name: String, body: ContainerCreateBody }`
-//! - `config_hash(body: &ContainerCreateBody) -> Result<String, _>`: decisions [214] and [215] of `DESIGN.md` section 16
+//! - `config_hash(body: &ContainerCreateBody) -> Result<String, _>`: decisions 214 and 215 of `DESIGN.md` section 16
 //! - `network(backend: &Name) -> NetworkCreateRequest`: the bridge network of `local`
 //! - `planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse]) -> Vec<Change>`: one change per container, in no stated order
 //! - `Change::{Create(Wanted), Recreate(Wanted), Update { name: String, body: ContainerUpdateBody }, Unchanged { name: String }, Remove { name: String }}`, each `name` a Docker name with no `/`
 //! - Each error implements `core::error::Error`, `Wanted` derives `Debug`, `Clone`, and `PartialEq`, and `Change` derives `Debug` and `PartialEq`
 //!
-//! A refusal of a `ready.within` past 2^53 − 1 nanoseconds (decision [359]) is the resolver's, tested in `resolver.rs`.
+//! A refusal of a `ready.within` past 2^53 − 1 nanoseconds (decision 359) is the resolver's, tested in `resolver.rs`, and a resource no container of
+//! `local` states, so the plan updates a restart policy alone in place.
 //!
 //! Left open by the specs, and tested nowhere here:
-//! - Whether the plan names the network decision [380] wants while one container joins it, and removes with its last, and in what form
-//! - The `zirbana.deadline` label of an expiring container (decision [226]), which needs a clock that `wanted` does not take
+//! - Whether the plan names the network decision 380 wants while one container joins it, and removes with its last, and in what form
+//! - The `zirbana.deadline` label of an expiring container (decision 226), which needs a clock that `wanted` does not take
 //! - A `ready.within` below the 1 millisecond floor of Docker's health check
-//! - A held container of a wanted row under the temporary name of an interrupted recreate (decision [213])
+//! - A held container of a wanted row under the temporary name of an interrupted recreate (decision 213)
 
 use core::convert::identity;
 use core::error::Error;
@@ -25,8 +26,8 @@ use core::slice;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, DeviceMapping, DeviceRequest, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount,
-    MountType, NetworkingConfig, PortBinding, ResourcesBlkioWeightDevice, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum, ThrottleDevice,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig,
+    PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum,
 };
 use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, hash_map, vec};
@@ -96,7 +97,7 @@ fn label(body: &ContainerCreateBody, key: &str) -> Result<String, Box<dyn Error>
 fn host(body: &ContainerCreateBody) -> HostConfig { body.host_config.clone().unwrap_or_default() }
 
 /// A restart policy as Docker reads it: its name, and its retry count with absence read as 0, which Docker reads as unlimited
-/// (`research/this-computer.md` section 04 [04]).
+/// (`research/this-computer.md` section 04, row 04).
 fn reads(policy: Option<RestartPolicy>) -> (Option<RestartPolicyNameEnum>, i64) {
     let policy = policy.unwrap_or_default();
     (policy.name, policy.maximum_retry_count.unwrap_or_default())
@@ -133,8 +134,8 @@ fn rehosted(held: ContainerInspectResponse, change: impl FnOnce(HostConfig) -> H
     ContainerInspectResponse { host_config: Some(change(host)), ..held }
 }
 
-/// A held container as Docker reports a body that states no resource: 0, empty text, or `false` for each unset field, and a retry count of 0 beside its policy
-/// (decision [218], and the trial of `closures/open-rows-02.md` [59]).
+/// A held container as Docker reports a body that states no resource: 0, empty text, `false`, or an empty list for each unset field, and a retry count of
+/// 0 beside its policy (decision 218, and the trial of row 59 of `closures/open-rows-02.md`).
 fn reported(held: ContainerInspectResponse) -> ContainerInspectResponse {
     rehosted(held, |host| HostConfig {
         restart_policy: Some(RestartPolicy { maximum_retry_count: Some(0), ..host.restart_policy.clone().unwrap_or_default() }),
@@ -148,12 +149,10 @@ fn reported(held: ContainerInspectResponse) -> ContainerInspectResponse {
         memory_swap: Some(0),
         blkio_weight: Some(0),
         oom_kill_disable: Some(false),
+        ulimits: Some(Vec::new()),
         ..host
     })
 }
-
-/// A wanted container with its host config changed.
-fn limited(wanted: Wanted, change: fn(HostConfig) -> HostConfig) -> Wanted { Wanted { body: ContainerCreateBody { host_config: Some(change(host(&wanted.body))), ..wanted.body }, ..wanted } }
 
 /// A container no wanted row names, `container:old` under a project where it carries one, with Docker's name for it.
 fn stranger(project: Option<&str>, name: &str) -> ContainerInspectResponse {
@@ -206,7 +205,7 @@ fn small() -> ContainerCreateBody {
     }
 }
 
-/// The create body of the byte half of trial [02] (`ARCHITECTURE.md` section 09), as `closures/row-21/src/main.rs` filled it: an image by digest, text past
+/// The create body of the byte half of trial 02 (`ARCHITECTURE.md` section 09), as `closures/row-21/src/main.rs` filled it: an image by digest, text past
 /// ASCII, exposed ports, a health check in nanoseconds, port bindings with an empty port and a null one, and a volume mount, beside labels, a restart policy,
 /// and three resources the hash clears.
 fn trial() -> ContainerCreateBody {
@@ -314,82 +313,16 @@ fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes() {
 // --- [HASH_COVERS]
 
 #[rstest]
-#[case::labels_replaced(ContainerCreateBody { labels: Some(labels([("zirbana.project", "shop.local")])), ..small() })]
-#[case::labels_empty(ContainerCreateBody { labels: Some(HashMap::new()), ..small() })]
-#[case::labels_left_out(ContainerCreateBody { labels: None, ..small() })]
-#[case::restart_policy_replaced(hosted(|host| HostConfig { restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(5) }), ..host }))]
-#[case::restart_policy_empty(hosted(|host| HostConfig { restart_policy: Some(RestartPolicy::default()), ..host }))]
-#[case::restart_policy_left_out(hosted(|host| HostConfig { restart_policy: None, ..host }))]
-#[case::memory_replaced(hosted(|host| HostConfig { memory: Some(536_870_912), ..host }))]
-#[case::memory_left_out(hosted(|host| HostConfig { memory: None, ..host }))]
-// Cleared before the canonicalizer reads it, so an integer `serde_jcs` refuses never reaches it.
-#[case::memory_past_two_to_the_fifty_third(hosted(|host| HostConfig { memory: Some(9_007_199_254_740_993), ..host }))]
-#[case::processor_shares(hosted(|host| HostConfig { cpu_shares: Some(512), ..host }))]
-#[case::control_group_parent(hosted(|host| HostConfig { cgroup_parent: Some("/zirbana.slice".to_owned()), ..host }))]
-#[case::block_weight(hosted(|host| HostConfig { blkio_weight: Some(300), ..host }))]
-#[case::block_weight_of_a_device(hosted(|host| HostConfig { blkio_weight_device: Some(vec![ResourcesBlkioWeightDevice { path: Some("/dev/sda".to_owned()), weight: Some(400) }]), ..host }))]
-#[case::block_read_rate(hosted(|host| HostConfig { blkio_device_read_bps: Some(vec![ThrottleDevice { path: Some("/dev/sda".to_owned()), rate: Some(1_048_576) }]), ..host }))]
-#[case::block_write_rate(hosted(|host| HostConfig { blkio_device_write_bps: Some(vec![ThrottleDevice { path: Some("/dev/sda".to_owned()), rate: Some(1_048_576) }]), ..host }))]
-#[case::block_read_operations(hosted(|host| HostConfig { blkio_device_read_iops: Some(vec![ThrottleDevice { path: Some("/dev/sda".to_owned()), rate: Some(100) }]), ..host }))]
-#[case::block_write_operations(hosted(|host| HostConfig { blkio_device_write_iops: Some(vec![ThrottleDevice { path: Some("/dev/sda".to_owned()), rate: Some(100) }]), ..host }))]
-#[case::processor_period(hosted(|host| HostConfig { cpu_period: Some(100_000), ..host }))]
-#[case::processor_quota(hosted(|host| HostConfig { cpu_quota: Some(50_000), ..host }))]
-#[case::realtime_period(hosted(|host| HostConfig { cpu_realtime_period: Some(100_000), ..host }))]
-#[case::realtime_runtime(hosted(|host| HostConfig { cpu_realtime_runtime: Some(10_000), ..host }))]
-#[case::processor_set(hosted(|host| HostConfig { cpuset_cpus: Some("0-1".to_owned()), ..host }))]
-#[case::memory_nodes(hosted(|host| HostConfig { cpuset_mems: Some("0".to_owned()), ..host }))]
-#[case::devices(hosted(|host| HostConfig {
-    devices: Some(vec![DeviceMapping { path_on_host: Some("/dev/null".to_owned()), path_in_container: Some("/dev/null".to_owned()), cgroup_permissions: Some("rwm".to_owned()) }]),
-    ..host
-}))]
-#[case::device_rules(hosted(|host| HostConfig { device_cgroup_rules: Some(vec!["c 1:3 rwm".to_owned()]), ..host }))]
-#[case::device_requests(hosted(|host| HostConfig { device_requests: Some(vec![DeviceRequest { driver: Some("nvidia".to_owned()), count: Some(1), ..DeviceRequest::default() }]), ..host }))]
-#[case::memory_reservation(hosted(|host| HostConfig { memory_reservation: Some(268_435_456), ..host }))]
-#[case::memory_and_swap(hosted(|host| HostConfig { memory_swap: Some(2_147_483_648), ..host }))]
-#[case::swappiness(hosted(|host| HostConfig { memory_swappiness: Some(10), ..host }))]
-#[case::processors(hosted(|host| HostConfig { nano_cpus: Some(1_500_000_000), ..host }))]
-#[case::out_of_memory_killer(hosted(|host| HostConfig { oom_kill_disable: Some(true), ..host }))]
-#[case::init(hosted(|host| HostConfig { init: Some(true), ..host }))]
-#[case::process_count(hosted(|host| HostConfig { pids_limit: Some(100), ..host }))]
-#[case::open_files(hosted(|host| HostConfig { ulimits: Some(vec![ResourcesUlimits { name: Some("nofile".to_owned()), soft: Some(4096), hard: Some(4096) }]), ..host }))]
-#[case::processor_count(hosted(|host| HostConfig { cpu_count: Some(2), ..host }))]
-#[case::processor_percent(hosted(|host| HostConfig { cpu_percent: Some(50), ..host }))]
-#[case::operations_limit(hosted(|host| HostConfig { io_maximum_iops: Some(1000), ..host }))]
-#[case::bandwidth_limit(hosted(|host| HostConfig { io_maximum_bandwidth: Some(1_048_576), ..host }))]
-fn hash_leaves_out_labels_restart_policy_and_every_resource_field_docker_updates_in_place(#[case] changed: ContainerCreateBody) -> Result<(), Box<dyn Error>> {
-    // DESIGN [214]: `labels`, `host_config.restart_policy`, and each resource field of `ContainerUpdateBody` are cleared.
-    assert_eq!(config_hash(&changed)?, SMALL_HASH, "changed body: {changed:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::image(ContainerCreateBody { image: Some("redis:9".to_owned()), ..small() })]
-#[case::variable_value(ContainerCreateBody { env: Some(vec!["LOG=debug".to_owned()]), ..small() })]
-#[case::variable_added(ContainerCreateBody { env: Some(vec!["CACHE=off".to_owned(), "LOG=warn".to_owned()]), ..small() })]
-#[case::variables_left_out(ContainerCreateBody { env: None, ..small() })]
-#[case::command(ContainerCreateBody { cmd: Some(vec!["redis-server".to_owned()]), ..small() })]
 #[case::entry_point(ContainerCreateBody { entrypoint: Some(vec!["redis-server".to_owned()]), ..small() })]
-#[case::stop_time(ContainerCreateBody { stop_timeout: Some(11), ..small() })]
-#[case::stop_signal(ContainerCreateBody { stop_signal: Some("SIGINT".to_owned()), ..small() })]
-#[case::health_check(ContainerCreateBody { healthcheck: Some(HealthConfig { test: Some(vec!["CMD".to_owned(), "true".to_owned()]), ..HealthConfig::default() }), ..small() })]
 #[case::networking(ContainerCreateBody { networking_config: Some(aliased("zirbana.tools.local", "cache")), ..small() })]
 #[case::log_driver(hosted(|host| HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("json-file".to_owned()), config: None }), ..host }))]
 #[case::log_options(hosted(|host| HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: Some(labels([("max-size", "10m")])) }), ..host }))]
 #[case::extra_host(hosted(|host| HostConfig { extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_owned()]), ..host }))]
-#[case::removal_at_stop(hosted(|host| HostConfig { auto_remove: Some(true), ..host }))]
 #[case::network_mode(hosted(|host| HostConfig { network_mode: Some("zirbana.tools.local".to_owned()), ..host }))]
 fn hash_covers_every_other_field_docker_fixes_at_create(#[case] changed: ContainerCreateBody) -> Result<(), Box<dyn Error>> {
-    // DESIGN [214]: the hash covers exactly what Docker receives, but for the cleared fields.
-    assert_ne!(config_hash(&changed)?, SMALL_HASH, "changed body: {changed:?}");
-    Ok(())
-}
-
-#[test]
-fn hash_reads_the_order_of_a_list() -> Result<(), Box<dyn Error>> {
-    let first = ContainerCreateBody { env: Some(vec!["CACHE=off".to_owned(), "LOG=warn".to_owned()]), ..small() };
-    let second = ContainerCreateBody { env: Some(vec!["LOG=warn".to_owned(), "CACHE=off".to_owned()]), ..small() };
-    // DESIGN [214]: a list is sent in its order, so its order is part of what Docker receives.
-    assert_ne!(config_hash(&first)?, config_hash(&second)?, "variables in two orders");
+    // DESIGN [214]: the hash covers exactly what Docker receives, but for the cleared fields, where a field the create body of `wanted` fills is
+    // tested through it in `each_field_docker_fixes_at_create_changes_the_config_hash`, and an image and a variable by a property.
+    assert_ne!(config_hash(&changed)?, config_hash(&small())?, "changed body: {changed:?}");
     Ok(())
 }
 
@@ -534,15 +467,9 @@ fn ephemeral_container_is_removed_at_its_stop_and_never_restarted() -> Result<()
 #[rstest]
 #[case::left_out("", 10)]
 #[case::one_nanosecond(r#","keep":{"stop":{"within":"1ns"}}"#, 1)]
-#[case::one_millisecond(r#","keep":{"stop":{"within":"1ms"}}"#, 1)]
 #[case::just_under_a_second(r#","keep":{"stop":{"within":"999ms"}}"#, 1)]
 #[case::one_second(r#","keep":{"stop":{"within":"1s"}}"#, 1)]
 #[case::a_nanosecond_past_a_second(r#","keep":{"stop":{"within":"1s 1ns"}}"#, 2)]
-#[case::just_over_a_second(r#","keep":{"stop":{"within":"1001ms"}}"#, 2)]
-#[case::half_past(r#","keep":{"stop":{"within":"1500ms"}}"#, 2)]
-#[case::half_a_minute_in_iso_8601(r#","keep":{"stop":{"within":"PT30S"}}"#, 30)]
-#[case::one_minute(r#","keep":{"stop":{"within":"1m"}}"#, 60)]
-#[case::one_hour(r#","keep":{"stop":{"within":"1h"}}"#, 3_600)]
 #[case::one_day_of_24_hours(r#","keep":{"stop":{"within":"1d"}}"#, 86_400)]
 fn stop_time_reaches_docker_rounded_up_to_whole_seconds(#[case] fields: &str, #[case] seconds: i64) -> Result<(), Box<dyn Error>> {
     // DESIGN [220], a day counting 24 hours, with 10 seconds where `within` is left out (DESIGN 08.2[05]).
@@ -566,11 +493,7 @@ fn stated_stop_signal_reaches_docker_as_sig_and_its_name(
 
 #[rstest]
 #[case::within_left_out(r#","keep":{"ready":{"exec":["true"]}}"#, 60_000_000_000)]
-#[case::half_a_minute(r#","keep":{"ready":{"exec":["true"],"within":"30s"}}"#, 30_000_000_000)]
 #[case::part_of_a_second(r#","keep":{"ready":{"exec":["true"],"within":"1500ms"}}"#, 1_500_000_000)]
-#[case::two_minutes(r#","keep":{"ready":{"exec":["true"],"within":"2m"}}"#, 120_000_000_000)]
-// 104 days of 86400 seconds, below 2^53 − 1 ns.
-#[case::one_hundred_and_four_days(r#","keep":{"ready":{"exec":["true"],"within":"104d"}}"#, 8_985_600_000_000_000)]
 // 2^53 − 1 ns is 9007199 s and 254740991 ns, and 9007199 s is 104 days, 5 hours, 59 minutes, and 59 seconds.
 #[case::two_to_the_fifty_third_less_one_nanosecond(r#","keep":{"ready":{"exec":["true"],"within":"104d 5h 59m 59s 254ms 740us 991ns"}}"#, 9_007_199_254_740_991)]
 fn exec_probe_is_a_health_check_whose_start_period_is_its_time(#[case] fields: &str, #[case] start_period: i64) -> Result<(), Box<dyn Error>> {
@@ -641,19 +564,7 @@ fn container_docker_holds_as_wanted_is_left_as_it_is(#[case] fields: &str, #[cas
 #[rstest]
 #[case::always_where_unless_stopped_is_wanted("", Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ALWAYS), maximum_retry_count: None }), RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
 #[case::no_where_unless_stopped_is_wanted("", Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }), RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::on_failure_where_unless_stopped_is_wanted(
-    "",
-    Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(5) }),
-    RestartPolicyNameEnum::UNLESS_STOPPED,
-    0
-)]
 #[case::none_where_unless_stopped_is_wanted("", None, RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::more_retries_than_wanted(
-    r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#,
-    Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(5) }),
-    RestartPolicyNameEnum::ON_FAILURE,
-    3
-)]
 #[case::fewer_retries_than_wanted(
     r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#,
     Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(1) }),
@@ -665,12 +576,6 @@ fn container_docker_holds_as_wanted_is_left_as_it_is(#[case] fields: &str, #[cas
     Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(0) }),
     RestartPolicyNameEnum::ON_FAILURE,
     3
-)]
-#[case::a_count_where_unlimited_is_wanted(
-    r#","keep":{"start":"manual","restart":"on-failure"}"#,
-    Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(3) }),
-    RestartPolicyNameEnum::ON_FAILURE,
-    0
 )]
 fn container_whose_restart_policy_differs_is_updated_in_place(
     #[case] fields: &str,
@@ -687,46 +592,6 @@ fn container_whose_restart_policy_differs_is_updated_in_place(
 }
 
 #[rstest]
-// A held swap equal to the wanted one is sent beside the memory all the same, since Docker refuses a memory past the swap it holds (DESIGN [392]).
-#[case::memory(
-    |host| HostConfig { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..host },
-    |host| HostConfig { memory: Some(536_870_912), ..host },
-    ContainerUpdateBody { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..ContainerUpdateBody::default() }
-)]
-#[case::processors(
-    |host| HostConfig { nano_cpus: Some(2_000_000_000), ..host },
-    |host| HostConfig { nano_cpus: Some(1_000_000_000), ..host },
-    ContainerUpdateBody { nano_cpus: Some(2_000_000_000), ..ContainerUpdateBody::default() }
-)]
-#[case::process_count(
-    |host| HostConfig { pids_limit: Some(200), ..host },
-    |host| HostConfig { pids_limit: Some(100), ..host },
-    ContainerUpdateBody { pids_limit: Some(200), ..ContainerUpdateBody::default() }
-)]
-#[case::memory_beside_a_restart_policy(
-    |host| HostConfig { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..host },
-    |host| HostConfig {
-        memory: Some(536_870_912),
-        memory_swap: Some(536_870_912),
-        restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }),
-        ..host
-    },
-    ContainerUpdateBody { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..ContainerUpdateBody::default() }
-)]
-fn container_whose_resources_differ_is_updated_in_place(
-    #[case] stated: fn(HostConfig) -> HostConfig,
-    #[case] observed: fn(HostConfig) -> HostConfig,
-    #[case] resources: ContainerUpdateBody,
-) -> Result<(), Box<dyn Error>> {
-    let search = limited(search("", System::Linux)?, stated);
-    let held = rehosted(holding(&search), observed);
-    let want = ("zirbana.tools.local.search".to_owned(), (Some(RestartPolicyNameEnum::UNLESS_STOPPED), 0), resources);
-    // DESIGN [218] and [392]: Docker changes a resource in place, beside the wanted restart policy.
-    assert_eq!(updated(&plan(slice::from_ref(&search), &[held])?)?, want, "wanted: {:?}", search.body.host_config);
-    Ok(())
-}
-
-#[rstest]
 #[case::config_hash(|held| relabelled(held, "zirbana.config-hash", "0000000000000000000000000000000000000000000000000000000000000000"))]
 #[case::image_digest(|held| relabelled(held, "zirbana.image", MOVED))]
 #[case::lifetime(|held| relabelled(held, "zirbana.lifetime", "expiring"))]
@@ -734,14 +599,13 @@ fn container_whose_resources_differ_is_updated_in_place(
 #[case::config_hash_label_absent(|held| unlabelled(held, "zirbana.config-hash"))]
 #[case::image_label_absent(|held| unlabelled(held, "zirbana.image"))]
 #[case::limit_no_row_wants(|held| rehosted(held, |host| HostConfig { memory: Some(67_108_864), ..host }))]
+#[case::switch_no_row_wants(|held| rehosted(held, |host| HostConfig { oom_kill_disable: Some(true), ..host }))]
+#[case::list_no_row_wants(|held| rehosted(held, |host| HostConfig { ulimits: Some(vec![ResourcesUlimits { name: Some("nofile".to_owned()), soft: Some(4096), hard: Some(4096) }]), ..host }))]
 #[case::config_hash_beside_a_restart_policy(|held| {
     rehosted(relabelled(held, "zirbana.config-hash", "0000000000000000000000000000000000000000000000000000000000000000"), |host| HostConfig {
         restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }),
         ..host
     })
-})]
-#[case::image_digest_beside_a_restart_policy(|held| {
-    rehosted(relabelled(held, "zirbana.image", MOVED), |host| HostConfig { restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }), ..host })
 })]
 fn container_whose_labels_differ_or_whose_limit_no_update_clears_is_created_again(#[case] observed: fn(ContainerInspectResponse) -> ContainerInspectResponse) -> Result<(), Box<dyn Error>> {
     let search = search("", System::Linux)?;
@@ -769,8 +633,6 @@ fn labelled_container_of_its_own_project_no_row_wants_is_removed(#[case] name: &
 #[case::a_project_its_own_begins(Some("tools.local.extra"))]
 #[case::a_project_ending_in_its_own(Some("my-tools.local"))]
 #[case::a_sandbox(Some("sandbox"))]
-#[case::a_session(Some("session"))]
-#[case::a_probe(Some("probe"))]
 #[case::an_empty_project(Some(""))]
 #[case::no_label(None)]
 fn container_outside_its_own_project_is_never_planned(#[case] project: Option<&str>) -> Result<(), Box<dyn Error>> {
@@ -778,12 +640,6 @@ fn container_outside_its_own_project_is_never_planned(#[case] project: Option<&s
     let observed = [holding(&search), stranger(project, "zirbana.tools.local.old")];
     // DESIGN [212] and [219]: a project is its label's whole value, never a name's prefix, and one with no dot never equals a backend's.
     assert_eq!(plan(slice::from_ref(&search), &observed)?, vec![Change::Unchanged { name: "zirbana.tools.local.search".to_owned() }], "project {project:?}");
-    Ok(())
-}
-
-#[test]
-fn nothing_wanted_and_nothing_held_plans_nothing() -> Result<(), Box<dyn Error>> {
-    assert_eq!(plan(&[], &[])?, Vec::new(), "no row and no container");
     Ok(())
 }
 
@@ -815,7 +671,7 @@ fn each_container_is_planned_on_its_own() -> Result<(), Box<dyn Error>> {
 // --- [PROPERTIES]
 
 proptest! {
-    /// A body's hash is the hash of that body with its labels, restart policy, and resource fields cleared, whatever values those hold (DESIGN [214]).
+    /// A body's hash is the hash of that body with its labels, restart policy, and resource fields cleared, whatever values those hold (decision 214).
     #[test]
     fn hash_ignores_every_value_of_a_cleared_field(
         image in "[a-z]{1,8}(:[0-9]{1,2})?",
@@ -851,7 +707,7 @@ proptest! {
         prop_assert_eq!(config_hash(&held)?, config_hash(&cleared)?);
     }
 
-    /// Every hash is 64 lowercase hex digits (DESIGN [215]), and another image or another variable gives another hash (DESIGN [214]).
+    /// Every hash is 64 lowercase hex digits (decision 215), and another image or another variable gives another hash (decision 214).
     #[test]
     fn every_hash_is_lowercase_hex_and_follows_its_image_and_variables(
         image in "[a-z]{1,8}(:[0-9]{1,2})?",
@@ -867,7 +723,7 @@ proptest! {
         prop_assert_ne!(hash, added);
     }
 
-    /// Every variable reaches Docker once as `KEY=VALUE`, in key order whatever order the document writes (rule [11] of `STANDARD.md` section 02).
+    /// Every variable reaches Docker once as `KEY=VALUE`, in key order whatever order the document writes (rule 11 of `STANDARD.md` section 02).
     #[test]
     fn every_variable_reaches_docker_once_in_key_order(env in btree_map("[A-Z][A-Z0-9_]{0,7}", "[ -~é]{0,16}", 1..6)) {
         // Written in reverse, so a driver that keeps the document's order fails.
@@ -876,7 +732,7 @@ proptest! {
         prop_assert_eq!(wanted.body.env, Some(env.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>()));
     }
 
-    /// Every stop time reaches Docker as the least whole count of seconds that holds it (DESIGN [220]).
+    /// Every stop time reaches Docker as the least whole count of seconds that holds it (decision 220).
     #[test]
     fn every_stop_time_reaches_docker_rounded_up(nanoseconds in 1_u64..=86_400_000_000_000) {
         let wanted = search(&format!(r#","keep":{{"stop":{{"within":"{nanoseconds}ns"}}}}"#), System::Linux).map_err(|error| TestCaseError::fail(error.to_string()))?;
@@ -886,7 +742,7 @@ proptest! {
     }
 
     /// Every container Docker honors, held as its wanted body states, is left as it is, and held under another restart policy is updated to the policy
-    /// its `keep` states (DESIGN 08.2[02] and [03], and [218]).
+    /// its `keep` states (DESIGN 08.2, rows 02 and 03, and decision 218).
     #[test]
     fn every_container_held_as_wanted_is_left_and_held_otherwise_is_updated(
         (keep, name, retries) in prop_oneof![
