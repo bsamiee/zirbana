@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ignore::WalkBuilder;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use zirbana_codegen::CodegenError;
@@ -54,14 +55,15 @@ impl From<XtaskError> for sysexits::ExitCode {
 }
 
 /// The part of a package manifest this task reads.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Manifest {
     version: String,
 }
 
 /// Runs `command` over the repository at `root`, against each file the Rust types state there.
 ///
-/// A generated file is one under the deepest folder that holds every file a package's generator writes, unless an ignore file names it.
+/// A generated file is one under the deepest folder that holds every file a package's generator writes, unless an ignore file of the repository
+/// names it, in a Git checkout and in an export of one alike.
 pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
     let description = schemars::schema_for!(Document);
     let packages = [
@@ -75,12 +77,13 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
     let walked = generated
         .iter()
         .filter_map(|modules| modules.iter().filter_map(|(path, _)| path.parent()).reduce(|left, right| left.ancestors().find(|ancestor| right.starts_with(ancestor)).unwrap_or(left)))
-        .flat_map(|folder| ignore::Walk::new(root.join(folder)))
-        .filter_map(|entry| match entry {
-            Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => entry.path().strip_prefix(root).ok().map(|path| Ok(path.to_path_buf())),
+        .flat_map(|folder| WalkBuilder::new(root.join(folder)).require_git(false).git_global(false).git_exclude(false).build())
+        .filter_map(|entry| match &entry {
+            Ok(entry) if let Some(source) = entry.error() => Some(Err(source.clone())),
+            Ok(entry) if entry.file_type().is_some_and(|kind| !kind.is_dir()) => entry.path().strip_prefix(root).ok().map(|path| Ok(path.to_path_buf())),
             Ok(_) => None,
-            Err(source) if source.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound) => None,
-            Err(source) => Some(Err(source)),
+            Err(source) if source.depth() == Some(0) && source.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound) => None,
+            Err(source) => Some(Err(source.clone())),
         })
         .collect::<Result<BTreeSet<_>, _>>()?;
     let mut schema = serde_json::to_string_pretty(&description)?;

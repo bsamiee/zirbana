@@ -167,7 +167,9 @@ class ExecProbe(TypedDict):
     within: NotRequired[Duration | None]
     """How long a start may take to succeed."""
 
-Files = TypedDict("Files", {"folder": "str", "from": "NotRequired[Base | None]"})
+type _FilesFolder = str
+type _FilesFrom = Base
+Files = TypedDict("Files", {"folder": _FilesFolder, "from": NotRequired[_FilesFrom | None]})
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
 
 type Http = str
