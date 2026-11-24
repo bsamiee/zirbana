@@ -186,3 +186,7 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [17]   | pgmq keeps finished and dead work by age only for a partitioned queue, which needs `pg_partman`                                        | Phase [W1]                               |
 |  [18]   | `napi` and `pyo3-async-runtimes` each start a tokio runtime of their own unless handed the core's                                      | Phase [W3]                               |
 |  [20]   | `plist` requires `time` and a second `base64`, and `jsonrpsee`'s macro emits `async_trait`, which `clippy.toml` refuses                | Phase [05]                               |
+|  [21]   | The config hash takes Compose's model and cannot take its bytes, which are Go's `json.Marshal` and not RFC 8785                        | Trial [02], before phase [05]            |
+|  [22]   | Docker's install script adds no user to the `docker` group, so "sudo once" of decision [43] of `BRIEF.md` does not reach the socket    | Owner decision, before phase [05]        |
+|  [23]   | Colima forwards published ports alone, so a probe from outside cannot reach `{ http }` or `{ tcp }` of a container on a Mac            | Owner decision, before phase [05]        |
+|  [24]   | A detached session process needs `setsid`, which is `unsafe` or unstable, or a re-execution of the engine with a detach flag           | Phase [05]                               |
