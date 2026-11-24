@@ -1,33 +1,33 @@
 //! Apply of `local` on real Docker: the planner's steps, carried out by the executor through the Docker driver in their order and under a bound,
 //! pull an image by its tag at the digest `plan` read, create the project's network and its containers, start each whose `start` is `'boot'`,
-//! recreate, update, and remove what the document no longer holds, and leave a plan with nothing to do (decisions 213, 216 to 219, 380, 398,
-//! 405, and 428).
+//! recreate, update in place, and remove what the document no longer holds, a running ephemeral container among them, and leave a plan with
+//! nothing to do, and a step that fails ends the apply with each of its failures (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and 428).
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. Each case's backend is
 //! `zirbana-trial-<case>`, so its containers are `zirbana.zirbana-trial-<case>.local.<name>` and its network `zirbana.zirbana-trial-<case>.local`,
 //! and each case removes every container and network of its project before it asserts. The case that pulls by tag removes `TAG` before and
 //! after it.
 
-use core::assert_matches;
+#![feature(exit_status_error)]
+
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
+use std::process::Stdio;
 
-use bollard::errors::Error as DockerError;
 use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
-use bollard::query_parameters::{CreateImageOptions, RemoveImageOptions};
+use bollard::query_parameters::RemoveImageOptions;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
+use nonempty_collections::NEVec;
 use tokio::process::Command;
-use zirbana_document::{Document, decoded};
-use zirbana_drivers::docker::{Docker, DriverError, changed, digest, observed, reached};
+use zirbana_document::{Document, DocumentError, decoded};
+use zirbana_drivers::docker::{Docker, DriverError, digest, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, HeldError, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, network, planned, wanted};
 use zirbana_resolver::{Os, resolved};
-
-/// An image by its tag alone, which no other case reads, so `plan` asks its registry for its digest and `apply` pulls it.
-const TAG: &str = "busybox:1.37.0-uclibc";
+use zirbana_types::{Name, Refusal};
 
 /// An image pinned by digest, which `plan` reads with no registry.
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
@@ -35,64 +35,76 @@ const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9
 /// Changes of one step carried out at once.
 const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
 
+/// What a case fails at before it asserts.
+#[derive(Debug, thiserror::Error)]
+enum Unapplied {
+    #[error(transparent)]
+    Document(#[from] DocumentError),
+    #[error("the resolver refused the document: {0:?}")]
+    Resolved(NEVec<Refusal>),
+    #[error(transparent)]
+    Wanted(#[from] serde_json::Error),
+    #[error("a container outside the project holds a wanted name: {0:?}")]
+    Held(NEVec<HeldError>),
+    #[error("apply failed: {0:?}")]
+    Applied(NEVec<DriverError>),
+    #[error("the first plan pulls no image")]
+    Unpulled,
+    #[error(transparent)]
+    Driver(#[from] DriverError),
+    #[error(transparent)]
+    Docker(#[from] bollard::errors::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Runs the `docker` program, its errors written where the case's are, returning what it printed, and failing where it exits other than 0.
+async fn cli(arguments: &[&str]) -> io::Result<String> {
+    let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
+    output.status.exit_ok().map_err(io::Error::other)?;
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
 /// The socket of the daemon the `docker` program reaches.
-async fn socket() -> Result<PathBuf, Box<dyn Error>> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
-    output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
-    let host = str::from_utf8(&output.stdout)?.trim_end();
+async fn socket() -> io::Result<PathBuf> {
+    let host = cli(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
+    let host = host.trim_end();
     Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
-/// Runs the `docker` program, returning what it printed, failing where it exits other than 0.
-async fn cli(arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("docker").args(arguments).output().await?;
-    output.status.success().ok_or_else(|| format!("docker {} ended with {}: {}", arguments.join(" "), output.status, String::from_utf8_lossy(&output.stderr)))?;
-    Ok(String::from_utf8(output.stdout)?)
-}
-
 /// A document of backend `zirbana-trial-<case>` whose `local` holds these containers.
-fn local(case: &str, containers: &str) -> Result<Document, Box<dyn Error>> {
-    Ok(decoded(format!(r#"{{"schema":"{}","backend":"zirbana-trial-{case}","local":{{"containers":[{containers}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())?)
+fn local(case: &str, containers: &str) -> Result<Document, DocumentError> {
+    decoded(format!(r#"{{"schema":"{}","backend":"zirbana-trial-{case}","local":{{"containers":[{containers}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())
 }
 
-/// The steps of a document's `local`, from the digest of each image, what is wanted, and what the driver observes, each step in one order, or
-/// each wanted name a container outside the project holds.
-async fn planned_of(docker: &Docker, document: &Document) -> Result<Result<[Vec<Change>; 3], Vec<HeldError>>, Box<dyn Error>> {
+/// The steps of a document's `local`, from the digest of each image, what is wanted, and what the driver observes, each step in one order, and
+/// failing where a container outside the project holds a wanted name.
+async fn plan(docker: &Docker, document: &Document) -> Result<[Vec<Change>; 3], Unapplied> {
     let system = cfg_select! {
         target_os = "macos" => Os::Macos,
         _ => Os::Linux,
     };
-    let containers = resolved(document, system).map_err(|refusals| format!("refused at resolve: {refusals:?}"))?.containers;
+    let containers = resolved(document, system).map_err(Unapplied::Resolved)?.containers;
     let wanted = stream::iter(containers)
-        .then(async |container| Ok::<_, Box<dyn Error>>(wanted(&document.backend, &container, system, &digest(docker, &container.image).await?, None)?))
+        .then(async |container| Ok::<_, Unapplied>(wanted(&document.backend, &container, system, &digest(docker, &container.image).await?, None)?))
         .try_collect::<Vec<_>>()
         .await?;
     let (held, networks, listed) = observed(docker, &document.backend).await?;
-    Ok(planned(&document.backend, &wanted, &held, &networks, &listed).map(|steps| steps.map(sorted)).map_err(|held| held.into_iter().collect()))
-}
-
-/// The steps of a document's `local`, failing where a container outside the project holds a wanted name.
-async fn plan(docker: &Docker, document: &Document) -> Result<[Vec<Change>; 3], Box<dyn Error>> { Ok(planned_of(docker, document).await?.map_err(|held| format!("refused: {held:?}"))?) }
-
-/// The changes of one step in one order, by the image or name each acts on, since no line orders the changes of a step.
-fn sorted(mut step: Vec<Change>) -> Vec<Change> {
-    step.sort_by_cached_key(|change| match change {
-        Change::Pull { image, digest: _ } => image.clone(),
-        Change::CreateNetwork(network) => network.name.clone(),
-        Change::Create(wanted) | Change::Recreate(wanted) => wanted.name.clone(),
-        Change::RemoveNetwork { name } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
-    });
-    step
-}
-
-/// Applies a document's `local`, joining every failure of the step that failed.
-async fn apply(docker: &Docker, document: &Document) -> Result<(), Box<dyn Error>> {
-    let steps = plan(docker, document).await?;
-    applied(docker, steps, BOUND).await.map_err(|failures| format!("apply failed: {failures:?}").into())
+    // The changes of one step in one order, by the image or name each acts on, since no line orders the changes of a step.
+    let sorted = |mut step: Vec<Change>| {
+        step.sort_by_cached_key(|change| match change {
+            Change::Pull { image, digest: _ } => image.clone(),
+            Change::CreateNetwork(created) => created.name.clone(),
+            Change::Create(made) | Change::Recreate(made) => made.name.clone(),
+            Change::RemoveNetwork { name } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
+        });
+        step
+    };
+    Ok(planned(&document.backend, &wanted, &held, &networks, &listed).map_err(Unapplied::Held)?.map(sorted))
 }
 
 /// Removes every container and network of backend `zirbana-trial-<case>` by its project label, and each container named under its project.
-async fn cleared(case: &str) -> Result<(), Box<dyn Error>> {
+async fn cleared(case: &str) -> io::Result<()> {
     let label = format!("label=zirbana.project=zirbana-trial-{case}.local");
     let named = format!("name=^/zirbana\\.zirbana-trial-{case}\\.local\\.");
     let containers = [cli(&["ps", "--all", "--quiet", "--filter", &label]).await?, cli(&["ps", "--all", "--quiet", "--filter", &named]).await?].concat();
@@ -109,30 +121,26 @@ async fn cleared(case: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Removes an image, where Docker holds it.
-async fn unpulled(docker: &Docker, image: &str) -> Result<(), DockerError> {
-    match docker.remove_image(image, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
-        Ok(_) | Err(DockerError::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// What Docker holds under a container's name.
-async fn held(docker: &Docker, name: &str) -> Result<ContainerInspectResponse, DockerError> { docker.inspect_container(name, None).await }
-
 /// Whether a held container runs.
 fn running(held: &ContainerInspectResponse) -> Option<bool> { held.state.as_ref()?.running }
 
 #[tokio::test]
 async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply";
+    // An image by its tag alone, which no other case reads, so `plan` asks its registry for its digest and `apply` pulls it.
+    const TAG: &str = "busybox:1.37.0-uclibc";
     let docker = reached(&socket().await?)?;
-    unpulled(&docker, TAG).await?;
+    let unpulled = async || match docker.remove_image(TAG, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
+        Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
+        Err(error) => Err(error),
+    };
+    unpulled().await?;
     cleared(CASE).await?;
     let first = format!(
         r#"{{"id":"container:search","image":"{TAG}","command":["sleep","3600"],"keep":{{"ready":{{"exec":["true"],"within":"20s"}}}}}},
         {{"id":"container:cache","image":"{TAG}","command":["sleep","3600"],"keep":{{"start":"manual","restart":"always"}}}},
-        {{"id":"container:old","image":"{TAG}","command":["sleep","3600"]}}"#
+        {{"id":"container:old","image":"{TAG}","command":["sleep","3600"]}},
+        {{"id":"container:temp","image":"{TAG}","command":["sleep","3600"],"lifetime":"ephemeral","keep":{{"restart":"never"}}}}"#
     );
     let second = format!(
         r#"{{"id":"container:search","image":"{TAG}","command":["sleep","3600"],"env":{{"EXTRA":"1"}},"keep":{{"ready":{{"exec":["true"],"within":"20s"}}}}}},
@@ -141,30 +149,54 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let (first, second, last) = (local(CASE, &first)?, local(CASE, &second)?, local(CASE, "")?);
     let name = |container: &str| format!("zirbana.zirbana-trial-{CASE}.local.{container}");
     let unchanged = |containers: &[&str]| [vec![], containers.iter().map(|container| Change::Unchanged { name: name(container) }).collect(), vec![]];
+    let inspected = async |container: &str| docker.inspect_container(&name(container), None).await;
+    let apply = async |document: &Document| applied(&docker, plan(&docker, document).await?, BOUND).await.map_err(Unapplied::Applied);
     let run = Box::pin(async {
-        apply(&docker, &first).await?;
+        let steps = plan(&docker, &first).await?;
+        let read = steps.iter().flatten().find_map(|change| match change {
+            Change::Pull { image: _, digest } => Some(digest.clone()),
+            Change::CreateNetwork(_)
+            | Change::RemoveNetwork { name: _ }
+            | Change::Create(_)
+            | Change::Recreate(_)
+            | Change::Update { name: _, body: _ }
+            | Change::Unchanged { name: _ }
+            | Change::Remove { name: _ } => None,
+        });
+        let read = read.ok_or(Unapplied::Unpulled)?;
+        applied(&docker, steps, BOUND).await.map_err(Unapplied::Applied)?;
         let pulled = docker.inspect_image(TAG).await?.repo_digests.unwrap_or_default();
-        let after_first = (plan(&docker, &first).await?, running(&held(&docker, &name("search")).await?), running(&held(&docker, &name("cache")).await?));
-        apply(&docker, &second).await?;
-        let (search, cache) = (held(&docker, &name("search")).await?, held(&docker, &name("cache")).await?);
+        let made = (inspected("search").await?, inspected("cache").await?, inspected("temp").await?);
+        let after_first = plan(&docker, &first).await?;
+        // Started by hand, so its removal stops it first and Docker removes it at that stop (decision 406).
+        cli(&["start", &name("temp")]).await?;
+        apply(&second).await?;
+        let (search, cache) = (inspected("search").await?, inspected("cache").await?);
         let (held_second, _, _) = observed(&docker, &first.backend).await?;
         let after_second = (plan(&docker, &second).await?, search, cache, held_second.into_iter().filter_map(|held| held.name).collect::<Vec<_>>());
-        apply(&docker, &last).await?;
+        apply(&last).await?;
         let (containers, networks, _) = observed(&docker, &first.backend).await?;
-        Ok::<_, Box<dyn Error>>((pulled, after_first, after_second, plan(&docker, &last).await?, containers.len(), networks.len()))
+        Ok::<_, Unapplied>((read, pulled, made, after_first, after_second, plan(&docker, &last).await?, containers.len(), networks.len()))
     })
     .await;
-    let (removed, unpulled) = (cleared(CASE).await, unpulled(&docker, TAG).await);
-    let (pulled, (first_plan, search_runs, cache_runs), (second_plan, search, cache, mut names), last_plan, containers, networks) = run?;
+    let (removed, unpulled) = (cleared(CASE).await, unpulled().await);
+    let (read, pulled, (made_search, made_cache, made_temp), first_plan, (second_plan, search, cache, mut names), last_plan, containers, networks) = run?;
     removed?;
     unpulled?;
-    let wanted = digest(&docker, TAG).await?;
-    assert!(pulled.iter().any(|held| held.ends_with(&format!("@{wanted}"))), "DESIGN [217]: {TAG} pulled at {wanted}, the digest `plan` read, where Docker holds {pulled:?}");
-    assert_eq!(first_plan, unchanged(&["cache", "old", "search"]), "a plan after the first apply has nothing to do");
-    assert_eq!((search_runs, cache_runs), (Some(true), Some(false)), "DESIGN [405]: `'boot'` is started once created, and `'manual'` left stopped");
+    assert!(pulled.iter().any(|held| held.ends_with(&format!("@{read}"))), "DESIGN [217]: {TAG} pulled at {read}, the digest `plan` read, where Docker holds {pulled:?}");
+    assert_eq!(first_plan, unchanged(&["cache", "old", "search", "temp"]), "a plan after the first apply has nothing to do");
+    let made = [&made_search, &made_cache, &made_temp].map(running);
+    assert_eq!(made, [Some(true), Some(false), Some(false)], "DESIGN [405] and [406]: `'boot'` is started once created, and `'manual'` and ephemeral left stopped");
+    assert_eq!(made_temp.host_config.and_then(|host| host.auto_remove), Some(true), "DESIGN [406]: an ephemeral container is removed at its stop");
     assert_eq!(second_plan, unchanged(&["cache", "search"]), "a plan after the second apply has nothing to do");
     names.sort();
-    assert_eq!(names, [format!("/{}", name("cache")), format!("/{}", name("search"))], "DESIGN [213] and [219]: `old` is removed, and the recreate leaves no container beside `search`");
+    assert_eq!(
+        names,
+        [format!("/{}", name("cache")), format!("/{}", name("search"))],
+        "DESIGN [213] and [219]: `old` and the running `temp` are removed, and the recreate leaves no container beside `search`"
+    );
+    assert!(search.id != made_search.id, "DESIGN [213]: `search` is a new container, where it holds the id {:?}", search.id);
+    assert_eq!(cache.id, made_cache.id, "DESIGN [218]: `cache` is updated in place, the container the first apply made");
     let env = search.config.and_then(|config| config.env).unwrap_or_default();
     assert!(env.contains(&"EXTRA=1".to_owned()), "DESIGN [213]: the recreated `search` runs its new variable, where it holds {env:?}");
     assert_eq!(search.state.and_then(|state| state.running), Some(true), "DESIGN [213] and [405]: the recreated `search` is started under its name");
@@ -176,36 +208,12 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
 }
 
 #[tokio::test]
-async fn name_docker_holds_outside_the_project_fails_the_plan_and_its_holder_is_left_as_it_is() -> Result<(), Box<dyn Error>> {
-    const CASE: &str = "apply-held";
-    let (docker, name) = (reached(&socket().await?)?, format!("zirbana.zirbana-trial-{CASE}.local.search"));
-    cleared(CASE).await?;
-    docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-    let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"]}}"#))?;
-    let run = async {
-        let id = cli(&["create", "--name", &name, BASE, "sleep", "3600"]).await?.trim_end().to_owned();
-        let planned = planned_of(&docker, &document).await?;
-        let (held, networks) = (held(&docker, &name).await?, cli(&["network", "ls", "--quiet", "--filter", &format!("name=zirbana.zirbana-trial-{CASE}.local")]).await?);
-        Ok::<_, Box<dyn Error>>((id, planned, held, networks))
-    }
-    .await;
-    let removed = cleared(CASE).await;
-    let (id, planned, held, networks) = run?;
-    removed?;
-    let refused = HeldError { name: name.clone(), id: id.get(..12).unwrap_or(&id).to_owned() };
-    assert_eq!(planned, Err(vec![refused]), "a wanted name held by a container with no project label fails `plan`, naming that container");
-    assert_eq!((held.id, held.config.and_then(|config| config.labels).unwrap_or_default().len()), (Some(id), 0), "the holder stays as it was made, with no label");
-    assert_eq!(networks, "", "a refused plan changes nothing, so no network of the project exists");
-    Ok(())
-}
-
-#[tokio::test]
 async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-unready";
     let (docker, name) = (reached(&socket().await?)?, format!("zirbana.zirbana-trial-{CASE}.local.search"));
     cleared(CASE).await?;
     let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"keep":{{"ready":{{"exec":["false"],"within":"3s"}}}}}}"#))?;
-    let run = async { Ok::<_, Box<dyn Error>>((applied(&docker, plan(&docker, &document).await?, BOUND).await, running(&held(&docker, &name).await?))) }.await;
+    let run = async { Ok::<_, Unapplied>((applied(&docker, plan(&docker, &document).await?, BOUND).await, running(&docker.inspect_container(&name, None).await?))) }.await;
     let removed = cleared(CASE).await;
     let (applied, runs) = run?;
     removed?;
@@ -217,10 +225,19 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 }
 
 #[tokio::test]
-async fn pull_that_gives_another_digest_than_the_plan_s_fails_naming_the_image() -> Result<(), Box<dyn Error>> {
-    let docker = reached(&socket().await?)?;
-    let moved = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-    let pulled = Box::pin(changed(&docker, Change::Pull { image: BASE.to_owned(), digest: moved.to_owned() })).await;
-    assert_matches!(pulled, Err(DriverError::Moved { image, digest }) if image == BASE && digest == moved, "DESIGN [217]: Docker holds {BASE} at no digest {moved}");
+async fn a_failed_step_ends_the_apply_with_each_of_its_failures() -> Result<(), Box<dyn Error>> {
+    const CASE: &str = "apply-moved";
+    let (docker, backend) = (reached(&socket().await?)?, Name::try_new(format!("zirbana-trial-{CASE}"))?);
+    let moved = |digit: &str| format!("sha256:{}", digit.repeat(64));
+    let pull = |digest: String| Change::Pull { image: BASE.to_owned(), digest };
+    let steps = [vec![pull(moved("0")), pull(moved("1"))], vec![Change::CreateNetwork(network(&backend))], vec![]];
+    let failures = Box::pin(applied(&docker, steps, BOUND)).await;
+    let networks = cli(&["network", "ls", "--quiet", "--filter", &format!("label=zirbana.project=zirbana-trial-{CASE}.local")]).await;
+    cleared(CASE).await?;
+    let mut failures = failures.err().ok_or("apply passed two pulls Docker holds at no such digest")?.iter().map(ToString::to_string).collect::<Vec<_>>();
+    failures.sort();
+    let words = |digit: &str| format!("`{BASE}` is no longer at {}, the digest `plan` read for it", moved(digit));
+    assert_eq!(failures, [words("0"), words("1")], "DESIGN [401] and [428]: each pull of the failed step names its image and the digest of the plan");
+    assert_eq!(networks?, "", "a failed step ends the apply, so the next step's network is never created");
     Ok(())
 }

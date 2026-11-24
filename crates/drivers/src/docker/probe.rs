@@ -5,17 +5,16 @@
 
 use core::time::Duration;
 
-use bollard::Docker;
 use bollard::errors::Error;
-use bollard::models::{ContainerState, Health, HealthStatusEnum};
-use bollard::query_parameters::{CreateImageOptions, RemoveContainerOptions};
+use bollard::models::{ContainerWaitResponse, HealthStatusEnum};
+use bollard::query_parameters::RemoveContainerOptions;
+use futures::TryStreamExt as _;
 use futures::future::{self, Either};
-use futures::{StreamExt as _, TryStreamExt as _};
 use tokio::time;
 use tokio::time::error::Elapsed;
 use zirbana_planner::docker::Wanted;
 
-use super::DriverError;
+use super::{Docker, DriverError, gone, pulled};
 
 /// Why a started container is not ready (decision 411).
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,34 +39,37 @@ pub enum Unready {
 /// removed by one call on every path out of its start, a failed start and a probed container that exits first among them.
 pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), DriverError> {
     let unready = |reason| DriverError::Unready { name: wanted.name.clone(), reason };
-    match (wanted.helper.clone(), wanted.body.healthcheck.as_ref().and_then(|check| check.start_period)) {
+    match (wanted.helper.as_ref(), wanted.body.healthcheck.as_ref().and_then(|check| check.start_period)) {
         (Some(helper), _) => {
             let id = match docker.create_container(None, helper.clone()).await {
                 Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {
-                    docker
-                        .create_image(Some(CreateImageOptions { from_image: helper.image.clone(), ..CreateImageOptions::default() }), None, None)
-                        .try_for_each(|_| core::future::ready(Ok(())))
-                        .await?;
-                    docker.create_container(None, helper).await
+                    pulled(docker, helper.image.clone()).await?;
+                    docker.create_container(None, helper.clone()).await
                 }
                 created => created,
             }?
             .id;
+            // A wait answers an exit code above 0 as bollard's error, and its own code otherwise.
             let outcome = async {
                 docker.start_container(&id, None).await?;
-                match future::select(docker.wait_container(&id, None).try_next(), docker.wait_container(&wanted.name, None).next()).await {
-                    Either::Left((Ok(_), _)) => Ok(()),
-                    Either::Left((Err(Error::DockerContainerWaitError { error: _, code }), _)) => Err(unready(Unready::Failed { code })),
-                    Either::Left((Err(error), _)) => Err(error.into()),
-                    Either::Right(_) => Err(unready(Unready::Exited)),
+                let (mut exits, mut probed) = (docker.wait_container(&id, None), docker.wait_container(&wanted.name, None));
+                match future::select(exits.try_next(), probed.try_next()).await {
+                    Either::Left((Ok(Some(ContainerWaitResponse { status_code: 0, .. })), _)) => Ok(()),
+                    Either::Left((Ok(Some(ContainerWaitResponse { status_code: code, .. })) | Err(Error::DockerContainerWaitError { code, .. }), _)) => Err(unready(Unready::Failed { code })),
+                    Either::Right((Ok(Some(_)) | Err(Error::DockerContainerWaitError { .. }), _)) => Err(unready(Unready::Exited)),
+                    Either::Left((Ok(None), _)) => Err(DriverError::Unanswered { subject: id.clone() }),
+                    Either::Right((Ok(None), _)) => Err(DriverError::Unanswered { subject: wanted.name.clone() }),
+                    Either::Left((Err(error), _)) | Either::Right((Err(error), _)) => Err(error.into()),
                 }
             }
             .await;
-            outcome.and(docker.remove_container(&id, Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await.map_err(DriverError::from))
+            let forced = RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() };
+            let removed = gone(docker.remove_container(&id, Some(forced)).await);
+            outcome.and_then(|()| removed.map_err(DriverError::from))
         }
         (None, Some(within)) => {
             let healthy = async {
-                while !matches!(docker.inspect_container(&wanted.name, None).await?.state, Some(ContainerState { health: Some(Health { status: Some(HealthStatusEnum::HEALTHY), .. }), .. })) {
+                while docker.inspect_container(&wanted.name, None).await?.state.and_then(|state| state.health?.status) != Some(HealthStatusEnum::HEALTHY) {
                     time::sleep(Duration::from_secs(1)).await;
                 }
                 Ok::<_, DriverError>(())

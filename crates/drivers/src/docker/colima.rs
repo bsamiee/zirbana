@@ -16,10 +16,11 @@ use std::process::{ExitStatus, Stdio};
 
 use tokio::process::Command;
 use tokio::time;
+use zirbana_planner::access::endpoint;
 use zirbana_planner::colima::{Guest, Invocation, Observed, STATUS, pinned, steps};
 use zirbana_resolver::Os;
 
-use super::{DriverError, endpoint, reached};
+use super::{DriverError, reached};
 use crate::fetch::{Packed, Unfetched, installed};
 
 /// What keeps the engine's guest from its stated state.

@@ -6,7 +6,7 @@ description = "Apply: carries out a plan through drivers, looks up procedures"
 publish = false
 
 [dependencies]
-futures.workspace = true
+futures = { workspace = true, features = ["alloc"] }
 nonempty-collections.workspace = true
 zirbana-drivers.workspace = true
 zirbana-planner.workspace = true

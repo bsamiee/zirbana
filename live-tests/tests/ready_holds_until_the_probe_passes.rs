@@ -21,7 +21,7 @@ use futures::TryStreamExt as _;
 use rstest::rstest;
 use tokio::process::Command;
 use tokio::time;
-use zirbana_document::decoded;
+use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::probe::{Unready, ready};
 use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_planner::docker::{network, wanted};
@@ -53,18 +53,33 @@ enum Stop {
     During,
 }
 
+/// What a case fails at before it asserts.
+#[derive(Debug, thiserror::Error)]
+enum Ungated {
+    #[error(transparent)]
+    Document(#[from] DocumentError),
+    #[error(transparent)]
+    Wanted(#[from] serde_json::Error),
+    #[error(transparent)]
+    Driver(#[from] DriverError),
+    #[error(transparent)]
+    Docker(#[from] bollard::errors::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 /// The socket of the daemon the `docker` program reaches.
-async fn socket() -> Result<PathBuf, Box<dyn Error>> {
+async fn socket() -> io::Result<PathBuf> {
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
-    let host = str::from_utf8(&output.stdout)?.trim_end();
+    let host = str::from_utf8(&output.stdout).map_err(io::Error::other)?.trim_end();
     Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
 /// Makes the container `search` of backend `zirbana-trial-<case>` whose `keep.ready` is `ready`, with the server of the other ports in its
 /// namespace, stops it as `stop` states, waits on its gate, and removes all it made, answering the gate and how many helpers Docker still
 /// held in that namespace once it ended.
-async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<(Gate, usize), Box<dyn Error>> {
+async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<(Gate, usize), Ungated> {
     let backend = format!("zirbana-trial-{case}");
     let document =
         format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{{"id":"container:search","image":"{WHOAMI}","keep":{{"ready":{stated}}}}}]}}}}"#, env!("CARGO_PKG_VERSION"));
@@ -104,7 +119,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         let probes = HashMap::from([("label".to_owned(), vec!["zirbana.project=probe".to_owned()])]);
         let helpers = docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(probes), ..ListContainersOptions::default() })).await?;
         let left = helpers.iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_deref()) == Some(namespace.as_str())).count();
-        Ok::<_, Box<dyn Error>>((gate, left))
+        Ok::<_, Ungated>((gate, left))
     };
     let gate = made.await;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
@@ -119,7 +134,14 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(DriverError::Unready { name: _, reason: Unready::Exited }) => Ok((Gate::Exited, left)),
         Err(DriverError::Unready { name: _, reason: Unready::Unhealthy }) => Ok((Gate::Unhealthy, left)),
         Err(DriverError::Docker(bollard::errors::Error::DockerResponseServerError { status_code, message: _ })) => Ok((Gate::Refused(status_code), left)),
-        Err(error) => Err(error.into()),
+        Err(
+            error @ (DriverError::Outdated { message: _ }
+            | DriverError::Moved { image: _, digest: _ }
+            | DriverError::Unanswered { subject: _ }
+            | DriverError::Record { file: _, source: _ }
+            | DriverError::Renewal(_)
+            | DriverError::Docker(_)),
+        ) => Err(error.into()),
     }
 }
 

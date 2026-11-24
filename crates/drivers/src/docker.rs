@@ -1,6 +1,5 @@
 //! The Docker driver, row 01 of `docs/ARCHITECTURE.md` section 02.2: Docker, through `bollard`'s custom transport with no feature of its own.
 
-use core::future;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,19 +9,19 @@ pub use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{BuildInfo, ContainerInspectResponse, ContainerSummary, ImageInspect, Network, NetworkCreateRequest};
 use bollard::query_parameters::{
-    BuildImageOptions, BuilderVersion, CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, RenameContainerOptions,
+    BuildImageOptions, BuilderVersion, CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions,
 };
 use bollard::{API_DEFAULT_VERSION, BollardRequest, body_full};
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::{TryStreamExt as _, future, stream};
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue};
 use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
+use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, outdated};
 use zirbana_planner::docker::{Change, Wanted, network};
 use zirbana_planner::supervisor::RenewalError;
-use zirbana_resolver::Os;
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
@@ -36,13 +35,16 @@ pub mod probe;
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
     /// Docker is older than the API version the engine names, which a Mac's guest takes as a planned replacement (decision 429) and a Linux
-    /// computer's owner meets with the command that installs the release the engine pins (decision 200).
-    #[error("{message}, and `curl -fsSL https://get.docker.com | sh -s -- --version 29.10.0` installs Docker 29.10.0, the release the engine pins")]
+    /// computer's owner meets with the command that installs the release the engine pins from the script it pins (decisions 200 and 203).
+    #[error(
+        "{message}, and `curl -fsSL {SCRIPT} -o install.sh && echo '{SCRIPT_SHA256}  install.sh' | sha256sum -c && \
+         sudo sh install.sh --version {RELEASE}` installs Docker {RELEASE}, the release the engine pins"
+    )]
     Outdated { message: String },
     /// A pull of an image by its tag gave another digest than the plan's, since the tag moved after `plan` read it (decision 217).
     #[error("`{image}` is no longer at {digest}, the digest `plan` read for it")]
     Moved { image: String, digest: String },
-    /// Docker's answer lacks a value its API requires: an image's digest from its registry, or a container's id.
+    /// Docker's answer lacks a value its API requires: an image's digest from its registry, a container's id, its stats, or a helper's exit.
     #[error("Docker answered of `{subject}` with no value its API requires")]
     Unanswered { subject: String },
     /// A container started and not ready, which `apply` leaves as it is (decision 411).
@@ -57,26 +59,13 @@ pub enum DriverError {
     Docker(Error),
 }
 
-/// Docker refuses a client version newer than its own with status 400 and these words (moby `daemon/server/middleware/version.go`), and the
-/// engine writes no version check of its own: its transport names `bollard`'s one version on every request, which the refusal names.
+/// The engine's transport names `bollard`'s one version on every request, which an older daemon's refusal names.
 impl From<Error> for DriverError {
     fn from(value: Error) -> Self {
         match value {
-            Error::DockerResponseServerError { status_code: 400, message } if message.starts_with("client version ") && message.contains(" is too new") => Self::Outdated { message },
+            Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => Self::Outdated { message },
             source => Self::Docker(source),
         }
-    }
-}
-
-/// The socket of this computer's Docker.
-///
-/// It is the engine's own Colima guest at `colima/zirbana/docker.sock` of the engine's folder on a Mac (decision 396), and the system's
-/// rootful daemon on Linux (`docs/DESIGN.md` section 07.1).
-#[must_use]
-pub fn endpoint(os: Os, folder: &Path) -> PathBuf {
-    match os {
-        Os::Macos => folder.join("colima/zirbana/docker.sock"),
-        Os::Linux => PathBuf::from("/var/run/docker.sock"),
     }
 }
 
@@ -84,7 +73,8 @@ pub fn endpoint(os: Os, folder: &Path) -> PathBuf {
 ///
 /// `bollard` 0.21.1 hands a custom transport the URI it built with its version dropped, so the transport writes each request in origin form
 /// as `/v1.53<path>` from `bollard`'s own version and adds the `Host` Moby's client sends to a local socket, which Docker requires (decision
-/// 202). A request modifier returns no error, and that URI is built fallibly, so both sit in the transport.
+/// 202). A request modifier returns no error, and that URI is built fallibly, so both sit in the transport. Its connection serves an upgrade,
+/// as an attached exec asks.
 pub fn reached(socket: &Path) -> Result<Docker, Error> {
     const HOST_NAME: &str = "api.moby.localhost";
     let socket = Arc::<Path>::from(socket);
@@ -95,8 +85,8 @@ pub fn reached(socket: &Path) -> Result<Docker, Error> {
             head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{}", head.uri.path_and_query().map_or("/", PathAndQuery::as_str)))?;
             head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
             let (mut sender, connection) = http1::handshake(TokioIo::new(UnixStream::connect(&*socket).await?)).await?;
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "The connection ends once its sender and its response's body drop, and the response bollard takes carries no owner"))]
-            tokio::spawn(connection);
+            #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop"))]
+            tokio::spawn(connection.with_upgrades());
             Ok(sender.send_request(Request::from_parts(head, body)).await?)
         }
     };
@@ -107,15 +97,20 @@ pub fn reached(socket: &Path) -> Result<Docker, Error> {
 ///
 /// The first two are found by the labels of the project's network, its project label alone, which each container of the project also holds
 /// (decisions 212 and 216), and the third is listed by name, labelled or not, with no inspect. Docker reads a name filter as a pattern, where `.`
-/// stands for any character, so that listing holds each name of the project, and the planner compares whole names.
+/// stands for any character, so that listing holds each name of the project, and the planner compares whole names. The three listings run at
+/// once.
 pub async fn observed(docker: &Docker, backend: &Name) -> Result<(Vec<ContainerInspectResponse>, Vec<Network>, Vec<ContainerSummary>), DriverError> {
     let NetworkCreateRequest { name, labels, .. } = network(backend);
     let filters = Some(HashMap::from([("label".to_owned(), labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect())]));
     let listed = async |by| docker.list_containers(Some(ListContainersOptions { all: true, filters: by, ..ListContainersOptions::default() })).await;
-    let held = listed(filters.clone()).await?;
-    let containers = stream::iter(held.into_iter().filter_map(|held| held.id)).then(async |id| docker.inspect_container(&id, None).await).try_collect().await?;
-    let named = listed(Some(HashMap::from([("name".to_owned(), vec![format!("^/{name}.")])]))).await?;
-    Ok((containers, docker.list_networks(Some(ListNetworksOptions { filters })).await?, named))
+    let inspected = async {
+        let ids = listed(filters.clone()).await?.into_iter().map(|held| held.id.ok_or_else(|| DriverError::Unanswered { subject: held.names.unwrap_or_default().join(", ") }));
+        stream::iter(ids).and_then(async |id| Ok(docker.inspect_container(&id, None).await?)).try_collect().await
+    };
+    let named = listed(Some(HashMap::from([("name".to_owned(), vec![format!("^/{name}.")])])));
+    let networks = docker.list_networks(Some(ListNetworksOptions { filters: filters.clone() }));
+    let (containers, named, networks) = future::join3(inspected, named, networks).await;
+    Ok((containers?, networks?, named?))
 }
 
 /// The digest an image reference names: its pin's own, or the one the registry resolves its tag to at `plan` (decision 217).
@@ -128,17 +123,47 @@ pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError>
     }
 }
 
+/// A call on a container Docker answers 404, which finds it gone already, as a container with `AutoRemove` is once it stops.
+fn gone(removal: Result<(), Error>) -> Result<(), Error> {
+    match removal {
+        Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
+        removal => removal,
+    }
+}
+
+/// Pulls an image, its progress streamed and read no further.
+async fn pulled(docker: &Docker, image: Option<String>) -> Result<(), Error> {
+    let options = CreateImageOptions { from_image: image, ..CreateImageOptions::default() };
+    docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await
+}
+
 /// Carries out one change of a plan of `local` from the planner's own value, its bodies sent as the planner wrote them (decision 428).
 ///
-/// A recreate follows Compose's order: the new container is created as `<id12>_<name>` beside the old, which is stopped, removed, and replaced
-/// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout.
+/// A pull runs where Docker holds the image at no repository digest of the plan's, and the digest it then holds is checked (decision 401). A
+/// recreate follows Compose's order: the new container is created as `<id12>_<name>` beside the old, which is stopped, removed, and replaced
+/// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout (decision 403). A removal
+/// ends once Docker holds the container no more, an ephemeral one that runs among them (decision 406). A container `apply` starts is gated on
+/// its `ready` before its change ends (decision 411).
 pub async fn changed(docker: &Docker, change: Change) -> Result<(), DriverError> {
+    // Docker removes a running container with `AutoRemove` itself once it stops, and a wait for `removed` ends when it is gone.
     let removed = async |name: &str| {
-        docker.stop_container(name, None).await?;
-        docker.remove_container(name, Some(RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() })).await
+        let held = docker.inspect_container(name, None).await?;
+        let automatic = held.host_config.is_some_and(|host| host.auto_remove == Some(true)) && held.state.is_some_and(|state| state.running == Some(true));
+        gone(docker.stop_container(name, None).await)?;
+        if automatic {
+            let wait = Some(WaitContainerOptions { condition: "removed".to_owned() });
+            gone(docker.wait_container(name, wait).try_for_each(async |_| Ok(())).await.or_else(|error| match error {
+                Error::DockerContainerWaitError { .. } => Ok(()),
+                error => Err(error),
+            }))
+        } else {
+            gone(docker.remove_container(name, Some(RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() })).await)
+        }
     };
-    let created = async |name: String, wanted: &Wanted| docker.create_container(Some(CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() }), wanted.body.clone()).await;
-    // A container `apply` starts is gated on its `ready` before the step that holds it ends.
+    let created = async |name: String, wanted: &Wanted| {
+        let options = CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() };
+        docker.create_container(Some(options), wanted.body.clone()).await
+    };
     let started = async |wanted: &Wanted| {
         if wanted.started {
             docker.start_container(&wanted.name, None).await?;
@@ -147,13 +172,12 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), DriverError>
         Ok(())
     };
     match change {
-        // Pulled where Docker holds it at no repository digest of `digest`, its progress streamed, and the digest it then holds checked (decision 217).
         Change::Pull { image, digest } => {
             let held = |inspected: &ImageInspect| inspected.repo_digests.iter().flatten().any(|held| held.rsplit_once('@').is_some_and(|(_, held)| *held == *digest));
             match docker.inspect_image(&image).await {
                 Ok(inspected) if held(&inspected) => Ok(()),
                 Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {
-                    docker.create_image(Some(CreateImageOptions { from_image: Some(image.clone()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+                    pulled(docker, Some(image.clone())).await?;
                     held(&docker.inspect_image(&image).await?).ok_or(DriverError::Moved { image, digest })
                 }
                 Err(source) => Err(source.into()),
@@ -188,6 +212,6 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), DriverError>
 pub async fn built(docker: &Docker, options: BuildImageOptions, dockerfile: String) -> Result<Option<String>, Error> {
     docker
         .build_image(BuildImageOptions { version: BuilderVersion::BuilderBuildKit, q: true, ..options }, None, Some(body_full(dockerfile.into())))
-        .try_fold(None, |id, BuildInfo { stream, .. }| future::ready(Ok(stream.map(|line| line.trim_end().to_owned()).or(id))))
+        .try_fold(None, async |id, BuildInfo { stream, .. }| Ok(stream.map(|line| line.trim_end().to_owned()).or(id)))
         .await
 }

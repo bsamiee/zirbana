@@ -1,6 +1,5 @@
 //! Apply: carries out a plan through drivers, looks up procedures.
 
-use core::future;
 use core::num::NonZero;
 
 use futures::{StreamExt as _, stream};
@@ -13,7 +12,8 @@ use zirbana_planner::docker::Change;
 /// A step that fails ends the apply with every failure of that step, so no later step runs over what it left undone.
 pub async fn applied(docker: &Docker, steps: [Vec<Change>; 3], bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     for step in steps {
-        let failed = stream::iter(step).map(|change| changed(docker, change)).buffer_unordered(bound.get()).filter_map(|done| future::ready(done.err())).collect().await;
+        let outcomes = stream::iter(step).map(|change| changed(docker, change)).buffer_unordered(bound.get());
+        let failed = outcomes.filter_map(async |outcome| outcome.err()).collect().await;
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
     }
     Ok(())

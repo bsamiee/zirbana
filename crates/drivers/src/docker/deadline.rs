@@ -20,7 +20,7 @@ use super::{Docker, DriverError};
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, deadline: Timestamp, now: Timestamp) -> Result<Option<Record>, DriverError> {
     let failed = |source| DriverError::Record { file: file.to_owned(), source };
     // Docker lists every container with its id and answers a one-shot `stats` with one record.
-    let unanswered = || DriverError::Unanswered { subject: container.names.iter().flatten().map(String::as_str).collect::<Vec<_>>().join(", ") };
+    let unanswered = || DriverError::Unanswered { subject: container.names.as_deref().unwrap_or_default().join(", ") };
     let id = container.id.as_deref().ok_or_else(unanswered)?;
     let stats = docker.stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await?.ok_or_else(unanswered)?;
     // A record's failure names its field, and text after the record is refused.

@@ -1,7 +1,10 @@
 //! The Docker transport of phase 05: the engine reaches a daemon over a Unix stream through `bollard`'s custom transport, names API 1.53 and
-//! `Host: api.moby.localhost` on every request over a connection of its own, and reports an older daemon's refusal with the command that
-//! installs the release it pins (decisions 200, 202, 395, and 396), and waits at most 120 seconds for the head of an answer, so a wait on an
-//! exit, whose head Docker sends at once, outlasts that limit (decision 397).
+//! `Host: api.moby.localhost` on every request over a connection of its own, carries an upgraded call's stream, reports an older daemon's
+//! refusal with the command that installs the release it pins from the script it pins (decisions 200, 202, 203, 395, and 396), and waits at
+//! most 120 seconds for the head of an answer, so a wait on an exit, whose head Docker sends at once, outlasts that limit (decision 397).
+//!
+//! The cases that read a socket of their own answer as a daemon would, and the socket by system and an older daemon's refusal told apart are the
+//! planner's, tested in `tests/src/access.rs`.
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The older daemon is
 //! `docker:28.0.4-dind`, Docker 28.0.4 at API 1.48, the release GitHub's `ubuntu-24.04` runner holds, run on that daemon as the container
@@ -9,29 +12,23 @@
 //! removes that container and its image before it asserts. The wait runs `busybox` for 6 seconds as `zirbana-trial-wait` under a limit of 2,
 //! and removes it before it asserts.
 
-use core::assert_matches;
+use core::pin::pin;
 use core::time::Duration;
-use std::io;
-use std::path::{Path, PathBuf};
+use core::{assert_matches, future};
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 
-use bollard::Docker;
 use bollard::errors::Error;
+use bollard::exec::StartExecResults;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, InspectContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, WaitContainerOptions};
-use futures::TryStreamExt as _;
-use rstest::rstest;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_drivers::docker::{DriverError, endpoint, reached};
-use zirbana_resolver::Os;
-
-const OUTDATED: &str = "docker:28.0.4-dind";
-
-/// An image pinned by digest, for a container that runs a few seconds.
-const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+use zirbana_drivers::docker::{DriverError, digest, reached};
 
 /// The socket of the daemon the `docker` program reaches.
 async fn socket() -> Result<PathBuf, Error> {
@@ -41,33 +38,28 @@ async fn socket() -> Result<PathBuf, Error> {
     Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
-#[rstest]
-#[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/colima/zirbana/docker.sock")]
-#[case::linux(Os::Linux, "/var/run/docker.sock")]
-fn the_endpoint_is_the_engine_s_colima_guest_on_a_mac_and_the_system_daemon_on_linux(#[case] os: Os, #[case] socket: &str) {
-    assert_eq!(endpoint(os, Path::new("/Users/zirbana-trial/.zirbana")), Path::new(socket), "the socket of {os:?} for the engine's folder /Users/zirbana-trial/.zirbana");
-}
-
-/// Accepts one connection, reads the head of its request, answers `{}`, and returns that head with the connection, still open.
-async fn answered(listener: &UnixListener) -> io::Result<(Vec<String>, UnixStream)> {
+/// Accepts one connection, reads the head of its request, writes `answer`, and returns that head with the connection, still open.
+async fn answered(listener: &UnixListener, answer: &[u8]) -> io::Result<(Vec<String>, UnixStream)> {
     let mut lines = BufReader::new(listener.accept().await?.0).lines();
     let mut head = Vec::new();
     while let Some(line) = lines.next_line().await?.filter(|line| !line.is_empty()) {
         head.push(line);
     }
     let mut stream = lines.into_inner().into_inner();
-    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").await?;
+    stream.write_all(answer).await?;
     Ok((head, stream))
 }
 
 #[tokio::test]
 async fn every_request_names_the_version_and_the_host_over_a_connection_of_its_own() -> Result<(), Error> {
+    // An answer of status 200 holding `{}`.
+    const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
     let docker = reached(&folder.path().join("docker.sock"))?;
     let answering = async {
-        let (first, _open) = answered(&listener).await?;
-        let (second, _) = answered(&listener).await?;
+        let (first, _open) = answered(&listener, EMPTY).await?;
+        let (second, _) = answered(&listener, EMPTY).await?;
         io::Result::Ok([first, second])
     };
     let asking = async {
@@ -90,13 +82,37 @@ async fn every_request_names_the_version_and_the_host_over_a_connection_of_its_o
     Ok(())
 }
 
-#[rstest]
-#[case::another_refusal(400, "invalid filter 'zirbana-trial'")]
-#[case::too_old(400, "client version 1.53 is too old. Minimum supported API version is 1.54")]
-#[case::another_status(500, "client version 1.53 is too new. Maximum supported API version is 1.48")]
-fn a_refusal_other_than_the_version_s_stays_docker_s_own(#[case] status_code: u16, #[case] message: &str) {
-    let refusal = DriverError::from(Error::DockerResponseServerError { status_code, message: message.to_owned() });
-    assert_matches!(refusal, DriverError::Docker(Error::DockerResponseServerError { status_code: _, message: _ }), "status {status_code} with {message:?}");
+#[tokio::test]
+async fn a_registry_that_answers_no_digest_fails_naming_the_reference() -> Result<(), Error> {
+    let folder = TempDir::new()?;
+    let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
+    let docker = reached(&folder.path().join("docker.sock"))?;
+    let descriptor = r#"{"Descriptor":{"mediaType":"application/vnd.oci.image.index.v1+json","size":10229},"Platforms":[]}"#;
+    let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{descriptor}", descriptor.len());
+    let (answering, asked) =
+        time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, answer.as_bytes()), digest(&docker, "busybox:1.37.0")) }).await.map_err(io::Error::from)?;
+    answering?;
+    assert_matches!(asked, Err(DriverError::Unanswered { subject }) if subject == "busybox:1.37.0", "decision 217: a tag's digest is the registry's, and an answer with none names the tag");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upgraded_call_carries_its_stream_through_the_transport() -> Result<(), Error> {
+    let folder = TempDir::new()?;
+    let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
+    let docker = reached(&folder.path().join("docker.sock"))?;
+    // Docker's multiplexed form: standard output, three zero bytes, and the length 2 in big-endian order, then the two bytes.
+    let answer = b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n\x01\x00\x00\x00\x00\x00\x00\x02ok";
+    let attaching = async {
+        match docker.start_exec("zirbana-trial-exec", None).await? {
+            StartExecResults::Attached { mut output, input: _ } => Ok::<_, Error>(output.try_next().await?.map(|frame| frame.into_bytes().to_vec())),
+            StartExecResults::Detached => Ok(None),
+        }
+    };
+    let (upgraded, read) = time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, answer), attaching) }).await.map_err(io::Error::from)?;
+    let _open = upgraded?;
+    assert_eq!(read?, Some(b"ok".to_vec()), "decision 202: an attached exec's stream, which Docker sends once it upgrades the connection, reaches the engine");
+    Ok(())
 }
 
 #[tokio::test]
@@ -106,63 +122,61 @@ async fn docker_of_this_computer_answers_the_engine() -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs Docker 28.0.4 as a container of the daemon of this computer, and returns what it answers the engine through a socket relayed to its
-/// published port.
-async fn outdated(docker: &Docker, folder: &Path) -> Result<Result<String, DriverError>, Error> {
-    const NAME: &str = "zirbana-trial-outdated";
-    let port = "2375/tcp".to_owned();
-    let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
-    let host_config = HostConfig { privileged: Some(true), port_bindings: Some([(port.clone(), Some(vec![binding]))].into()), ..HostConfig::default() };
-    let body = ContainerCreateBody { image: Some(OUTDATED.to_owned()), env: Some(vec!["DOCKER_TLS_CERTDIR=".to_owned()]), host_config: Some(host_config), ..ContainerCreateBody::default() };
-    docker.create_container(Some(CreateContainerOptions { name: Some(NAME.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-    docker.start_container(NAME, None).await?;
-    let mut said = docker.logs(NAME, Some(LogsOptions { follow: true, stdout: true, stderr: true, ..LogsOptions::default() }));
-    time::timeout(Duration::from_secs(60), async {
-        while !said.try_next().await?.ok_or_else(|| io::Error::other("Docker 28.0.4 ended before it listened"))?.to_string().contains("API listen on [::]:2375") {}
-        Ok::<_, Error>(())
-    })
-    .await
-    .map_err(io::Error::from)??;
-    let ports = docker.inspect_container(NAME, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
-    let published = ports.get(&port).cloned().flatten().unwrap_or_default().into_iter().find_map(|published| published.host_port).ok_or_else(|| io::Error::other("Docker published no port"))?;
-    let address = format!("127.0.0.1:{published}");
-    let forwarded = time::timeout(Duration::from_secs(30), async {
-        loop {
-            match TcpStream::connect(&address).await {
-                Ok(stream) => break stream,
-                Err(_) => time::sleep(Duration::from_millis(200)).await,
-            }
-        }
-    });
-    let mut tcp = forwarded.await.map_err(io::Error::from)?;
-    let listener = UnixListener::bind(folder.join("outdated.sock"))?;
-    let relaying = async {
-        let (mut unix, _) = listener.accept().await?;
-        tokio::io::copy_bidirectional(&mut unix, &mut tcp).await
-    };
-    let older = reached(&folder.join("outdated.sock"))?;
-    let (relayed, answered) = tokio::join!(relaying, older.version());
-    relayed?;
-    Ok(answered.map(|version| version.version.unwrap_or_default()).map_err(DriverError::from))
-}
-
 #[tokio::test]
 async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_command() -> Result<(), Error> {
+    const OUTDATED: &str = "docker:28.0.4-dind";
     let (docker, folder) = (reached(&socket().await?)?, TempDir::new()?);
     docker.create_image(Some(CreateImageOptions { from_image: Some(OUTDATED.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
-    let answered = outdated(&docker, folder.path()).await;
+    // Docker 28.0.4 runs as a container of the daemon of this computer, and answers the engine through a socket relayed to its published port.
+    let answered = async {
+        const NAME: &str = "zirbana-trial-outdated";
+        const LISTENING: &[u8] = b"API listen on [::]:2375";
+        let port = "2375/tcp".to_owned();
+        let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
+        let host_config = HostConfig { privileged: Some(true), port_bindings: Some([(port.clone(), Some(vec![binding]))].into()), ..HostConfig::default() };
+        let body = ContainerCreateBody { image: Some(OUTDATED.to_owned()), env: Some(vec!["DOCKER_TLS_CERTDIR=".to_owned()]), host_config: Some(host_config), ..ContainerCreateBody::default() };
+        docker.create_container(Some(CreateContainerOptions { name: Some(NAME.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+        docker.start_container(NAME, None).await?;
+        let said = docker.logs(NAME, Some(LogsOptions { follow: true, stdout: true, stderr: true, ..LogsOptions::default() }));
+        let mut listening = said.try_skip_while(|said| future::ready(Ok(!said.as_ref().windows(LISTENING.len()).any(|window| window == LISTENING))));
+        time::timeout(Duration::from_secs(60), listening.try_next()).await.map_err(io::Error::from)??.ok_or_else(|| io::Error::other("Docker 28.0.4 ended before it listened"))?;
+        let ports = docker.inspect_container(NAME, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
+        let published = ports.get(&port).cloned().flatten().unwrap_or_default().into_iter().find_map(|published| published.host_port).ok_or_else(|| io::Error::other("Docker published no port"))?;
+        let address = format!("127.0.0.1:{published}");
+        // Colima forwards the published port a moment after Docker 28.0.4 listens.
+        let tries = stream::repeat(()).then(async |()| {
+            time::sleep(Duration::from_millis(200)).await;
+            TcpStream::connect(&address).await
+        });
+        let refused = |tried: &io::Result<TcpStream>| future::ready(matches!(tried, Err(refusal) if matches!(refusal.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset)));
+        let forwarded = time::timeout(Duration::from_secs(30), pin!(tries.skip_while(refused)).next()).await.map_err(io::Error::from)?;
+        let mut tcp = forwarded.ok_or_else(|| io::Error::other("the published port took no connection"))??;
+        let listener = UnixListener::bind(folder.path().join("outdated.sock"))?;
+        let relaying = async {
+            let (mut unix, _) = listener.accept().await?;
+            tokio::io::copy_bidirectional(&mut unix, &mut tcp).await
+        };
+        let older = reached(&folder.path().join("outdated.sock"))?;
+        let (relayed, answered) = tokio::join!(relaying, older.version());
+        relayed?;
+        Ok::<_, Error>(answered.map(|version| version.version).map_err(DriverError::from))
+    }
+    .await;
     let removed = docker.remove_container("zirbana-trial-outdated", Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await;
     let unpulled = docker.remove_image(OUTDATED, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await;
+    let answered = answered?;
     removed?;
     unpulled?;
-    let refusal = answered?.err().ok_or_else(|| io::Error::other("Docker 28.0.4 answered a request at API 1.53"))?;
+    let refusal = answered.err().ok_or_else(|| io::Error::other("Docker 28.0.4 answered a request at API 1.53"))?;
     assert_eq!(
         refusal.to_string(),
         concat!(
             "client version 1.53 is too new. Maximum supported API version is 1.48, ",
-            "and `curl -fsSL https://get.docker.com | sh -s -- --version 29.10.0` installs Docker 29.10.0, the release the engine pins",
+            "and `curl -fsSL https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh -o install.sh && ",
+            "echo '77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d  install.sh' | sha256sum -c && ",
+            "sudo sh install.sh --version 29.10.0` installs Docker 29.10.0, the release the engine pins",
         ),
-        "Docker 28.0.4 refuses API 1.53 with status 400, and the engine names the command that installs the release it pins"
+        "decisions 200 and 203: Docker 28.0.4 refuses API 1.53 with status 400, and the engine names the pinned script, its hash, and the release it pins"
     );
     assert_matches!(refusal, DriverError::Outdated { message: _ }, "the refusal is the variant a Mac's guest replacement reads");
     Ok(())
@@ -178,6 +192,8 @@ fn the_transport_waits_at_most_120_seconds() -> Result<(), Error> {
 #[tokio::test]
 async fn a_wait_on_an_exit_outlasts_the_limit() -> Result<(), Error> {
     const NAME: &str = "zirbana-trial-wait";
+    // An image pinned by digest, for a container that runs a few seconds.
+    const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     let docker = reached(&socket().await?)?.with_timeout(Duration::from_secs(2));
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     let body = ContainerCreateBody { image: Some(BASE.to_owned()), cmd: Some(vec!["sleep".to_owned(), "6".to_owned()]), ..ContainerCreateBody::default() };
