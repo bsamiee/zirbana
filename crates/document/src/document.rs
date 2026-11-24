@@ -1,11 +1,12 @@
 //! The document a definition prints: its shape, and its decode with each failure named by field.
 //!
 //! The schema of that shape is the interface description, and `x-zirbana` states what a generator reads beside it: on a shape or a form,
-//! `builder` with its name, the module that exports it, and its positional fields in order; on a field, `identity` where it holds the identity of what
-//! its builder makes, or `fill` with the kernel value it takes; on an identity shape, `kind` with the word that opens it.
+//! `builder` with its name, the module that exports it, and its positional fields in order; on a field, `identity` where it holds the identity
+//! of what its builder makes, or `fill` with the kernel value it takes; on an identity shape, `kind` with the word that opens it.
 
 use core::fmt;
 use core::marker::PhantomData;
+use core::str::FromStr;
 use std::collections::BTreeSet;
 
 use nonempty_collections::NEVec;
@@ -14,23 +15,22 @@ use serde::Deserialize;
 use serde::de::DeserializeSeed as _;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
-use serde_with::serde_as;
+use serde_with::{DeserializeFromStr, serde_as};
 use zirbana_types::{Id, Kind, Name, Object, Refusal, Rule, Subject};
 
 use crate::{App, Local, app, local};
 
 /// Mark of a document this release printed: its `schema` equals the engine's version.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug, PartialEq, Eq, DeserializeFromStr)]
 pub struct Schema;
 
-impl TryFrom<String> for Schema {
-    type Error = Refusal;
+impl FromStr for Schema {
+    type Err = Refusal;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         /// Release of the engine, the one schema it reads.
         const ENGINE: &str = env!("CARGO_PKG_VERSION");
-        (value == ENGINE).then_some(Self).ok_or(Refusal::Value { rule: Rule::Schema, found: value })
+        (s == ENGINE).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() })
     }
 }
 

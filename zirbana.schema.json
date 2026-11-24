@@ -209,7 +209,7 @@
       "type": "object",
       "properties": {
         "command": {
-          "description": "Program and arguments it runs in place of its image's own.",
+          "description": "Arguments that replace its image's command, run through its image's entrypoint.",
           "type": [
             "array",
             "null"
@@ -777,14 +777,7 @@
         },
         "docker": {
           "description": "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Docker"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Docker"
         }
       },
       "additionalProperties": false
@@ -961,22 +954,50 @@
           "additionalProperties": false,
           "required": [
             "postgres"
-          ]
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "postgres",
+              "positional": []
+            }
+          }
         },
         {
           "description": "A bucket of object storage.",
           "type": "string",
-          "const": "bucket"
+          "const": "bucket",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "bucket",
+              "positional": []
+            }
+          }
         },
         {
           "description": "A cache.",
           "type": "string",
-          "const": "cache"
+          "const": "cache",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "cache",
+              "positional": []
+            }
+          }
         },
         {
           "description": "A stream.",
           "type": "string",
-          "const": "stream"
+          "const": "stream",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "stream",
+              "positional": []
+            }
+          }
         },
         {
           "description": "A queue private to its app.",
@@ -994,7 +1015,16 @@
           "additionalProperties": false,
           "required": [
             "queue"
-          ]
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "queue",
+              "positional": [
+                "name"
+              ]
+            }
+          }
         }
       ]
     },
@@ -1047,12 +1077,28 @@
           "additionalProperties": false,
           "required": [
             "setting"
-          ]
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "setting",
+              "positional": [
+                "setting"
+              ]
+            }
+          }
         },
         {
           "description": "A value never written in code.",
           "type": "string",
-          "const": "secret"
+          "const": "secret",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "secret",
+              "positional": []
+            }
+          }
         }
       ]
     },
@@ -1088,7 +1134,17 @@
           "additionalProperties": false,
           "required": [
             "files"
-          ]
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "files",
+              "positional": [
+                "folder",
+                "from"
+              ]
+            }
+          }
         },
         {
           "description": "An image built by a consumer's own means.",
@@ -1101,7 +1157,16 @@
           "additionalProperties": false,
           "required": [
             "image"
-          ]
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "image",
+              "positional": [
+                "reference"
+              ]
+            }
+          }
         },
         {
           "description": "A project folder the engine builds on its base.",

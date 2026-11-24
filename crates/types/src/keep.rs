@@ -33,6 +33,7 @@ pub struct Keep {
     #[serde_as(deserialize_as = "Option<Word<Restart>>")]
     pub restart: Option<Restart>,
     /// How many starts its supervisor tries.
+    #[serde_as(deserialize_as = "Word<Attempts>")]
     pub attempts: Attempts,
     /// When a started thing counts as ready, where none makes it ready once started.
     #[serde_as(deserialize_as = "Option<Formed<Ready>>")]

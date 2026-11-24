@@ -3,7 +3,7 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::ToSpan as _;
+use jiff::{SignedDuration, ToSpan as _};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_document::{Binary, Container, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Schema, Scope, decoded};
@@ -24,7 +24,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
         backend: Name::try_new("tools")?,
         apps: Vec::new(),
         local: Some(Local {
-            docker: Some(Docker { cpus: NonZero::new(4), memory: Some(Size(const { NonZero::new(8 * 1024 * 1024 * 1024).unwrap() })), start: Some(DockerStart::Login) }),
+            docker: Docker { cpus: NonZero::new(4), memory: Some(Size(const { NonZero::new(8 * 1024 * 1024 * 1024).unwrap() })), start: Some(DockerStart::Login) },
             containers: vec![Container {
                 id: Id { name: Name::try_new("scratch")? },
                 image: "<image>".to_owned(),
@@ -59,14 +59,18 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
         backend: Name::try_new("tools")?,
         apps: Vec::new(),
         local: Some(Local {
-            docker: None,
+            docker: Docker::default(),
             containers: vec![Container {
                 id: Id { name: Name::try_new("search")? },
                 image: "<image>".to_owned(),
                 command: None,
                 env: BTreeMap::new(),
                 lifetime: Lifetime::Stable,
-                keep: Keep { restart: Some(Restart::Always), ready: Some(Ready::Http(HttpProbe { http: Http { port: None, path: HttpPath::try_new("/health")? }, within: None })), ..Keep::default() },
+                keep: Keep {
+                    restart: Some(Restart::Always),
+                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, within: None })),
+                    ..Keep::default()
+                },
             }],
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("exporter")? },
@@ -117,6 +121,7 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::docker_start_as_a_tagged_word(r#"{"docker":{"start":{"login":null}}}"#, "local.docker.start")]
 #[case::memory_as_a_number(r#"{"docker":{"memory":8192}}"#, "local.docker.memory")]
 #[case::no_processors(r#"{"docker":{"cpus":0}}"#, "local.docker.cpus")]
+#[case::processors_past_the_most(r#"{"docker":{"cpus":65536}}"#, "local.docker.cpus")]
 #[case::fraction_of_a_processor(r#"{"docker":{"cpus":1.5}}"#, "local.docker.cpus")]
 #[case::container_without_image(r#"{"containers":[{"id":"container:search"}]}"#, "local.containers[0]")]
 #[case::container_with_a_daemons_identity(r#"{"containers":[{"id":"daemon:search","image":"<image>"}]}"#, "local.containers[0].id")]
@@ -126,6 +131,9 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::container_with_an_empty_command(r#"{"containers":[{"id":"container:search","image":"<image>","command":[]}]}"#, "local.containers[0].command")]
 #[case::container_on_a_machine(r#"{"containers":[{"id":"container:search","image":"<image>","on":"machine:box"}]}"#, "local.containers[0].on")]
 #[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
+#[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime")]
+#[case::stable_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"stable":null}}]}"#, "local.containers[0].lifetime")]
+#[case::expiring_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":["2d","activity"]}}]}"#, "local.containers[0].lifetime.expiring")]
 #[case::expiring_without_its_time(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"renew":"activity"}}}]}"#, "local.containers[0].lifetime.expiring")]
 #[case::renew_as_a_tagged_word(
     r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":{"activity":null}}}}]}"#,
@@ -146,6 +154,7 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime")]
 #[case::daemon_with_a_containers_identity(r#"{"daemons":[{"id":"container:sync","command":["sync"]}]}"#, "local.daemons[0].id")]
 #[case::binary_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"absent"}]}"#, "local.daemons[0].binary")]
+#[case::binary_in_capitals(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"Present"}]}"#, "local.daemons[0].binary")]
 #[case::scope_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"root"}]}"#, "local.daemons[0].scope")]
 #[case::scope_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":{"system":null}}]}"#, "local.daemons[0].scope")]
 #[case::binary_present_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"present":null}}]}"#, "local.daemons[0].binary.present")]
@@ -153,14 +162,18 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::binary_file_without_its_path(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":null}}]}"#, "local.daemons[0].binary.file")]
 #[case::after_a_container(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["container:sync"]}]}"#, "local.daemons[0].after[0]")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
+#[case::processors_of_a_daemon_past_the_most(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"cpus":65536}}]}"#, "local.daemons[0].limits.cpus")]
 #[case::no_open_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":0}}]}"#, "local.daemons[0].limits.files")]
+#[case::open_files_past_the_most(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":4294967296}}]}"#, "local.daemons[0].limits.files")]
 #[case::logs_of_no_size(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"0 MB"}}]}"#, "local.daemons[0].logs.max")]
+#[case::logs_with_a_field_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"rotate":true}}]}"#, "local.daemons[0].logs.rotate")]
 #[case::docker_as_a_list(r#"{"docker":[4,null,null]}"#, "local.docker")]
 #[case::container_as_a_list(r#"{"containers":[["container:search","<image>",null,{},null,null]]}"#, "local.containers[0]")]
 #[case::keep_of_a_container_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","keep":[null,"always",null,null,null]}]}"#, "local.containers[0].keep")]
 #[case::daemon_as_a_list(r#"{"daemons":[["daemon:sync",["sync"],null,null,{},null,null,null,[],null,null]]}"#, "local.daemons[0]")]
 #[case::limits_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":[null,2,null]}]}"#, "local.daemons[0].limits")]
 #[case::logs_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":[null]}]}"#, "local.daemons[0].logs")]
+#[case::docker_of_null(r#"{"docker":null}"#, "local.docker")]
 #[case::lifetime_of_null(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":null}]}"#, "local.containers[0].lifetime")]
 #[case::binary_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":null}]}"#, "local.daemons[0].binary")]
 #[case::scope_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":null}]}"#, "local.daemons[0].scope")]
@@ -178,12 +191,19 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::signal_as_a_tagged_word(r#"{"stop":{"signal":{"TERM":null}}}"#, "local.daemons[0].keep.stop.signal")]
 #[case::restart_in_snake_case(r#"{"restart":"on_failure"}"#, "local.daemons[0].keep.restart")]
 #[case::no_attempts(r#"{"attempts":0}"#, "local.daemons[0].keep.attempts")]
+#[case::attempts_as_a_tagged_word(r#"{"attempts":{"unlimited":null}}"#, "local.daemons[0].keep.attempts")]
 #[case::attempts_outside_its_words(r#"{"attempts":"infinite"}"#, "local.daemons[0].keep.attempts")]
 #[case::ready_outside_its_words(r#"{"ready":"started"}"#, "local.daemons[0].keep.ready")]
 #[case::ready_with_two_probes(r#"{"ready":{"http":"/health","tcp":9100}}"#, "local.daemons[0].keep.ready")]
+#[case::ready_with_http_and_exec(r#"{"ready":{"http":"/health","exec":["check"]}}"#, "local.daemons[0].keep.ready")]
+#[case::ready_with_tcp_and_exec(r#"{"ready":{"tcp":9100,"exec":["check"]}}"#, "local.daemons[0].keep.ready")]
 #[case::ready_with_no_probe(r#"{"ready":{"within":"30s"}}"#, "local.daemons[0].keep.ready")]
 #[case::ready_with_no_probe_and_no_fields(r#"{"ready":{}}"#, "local.daemons[0].keep.ready")]
+#[case::http_of_null(r#"{"ready":{"http":null}}"#, "local.daemons[0].keep.ready.http")]
+#[case::tcp_of_null_beside_http(r#"{"ready":{"http":"/health","tcp":null}}"#, "local.daemons[0].keep.ready.tcp")]
+#[case::exec_of_null_beside_tcp(r#"{"ready":{"tcp":5432,"exec":null}}"#, "local.daemons[0].keep.ready.exec")]
 #[case::tcp_on_no_port(r#"{"ready":{"tcp":0}}"#, "local.daemons[0].keep.ready.tcp")]
+#[case::tcp_past_the_highest_port(r#"{"ready":{"tcp":65536}}"#, "local.daemons[0].keep.ready.tcp")]
 #[case::exec_of_no_command(r#"{"ready":{"exec":[]}}"#, "local.daemons[0].keep.ready.exec")]
 #[case::probe_with_a_refused_within(r#"{"ready":{"http":"/health","within":"0s"}}"#, "local.daemons[0].keep.ready.within")]
 #[case::probe_with_a_field_it_does_not_hold(r#"{"ready":{"http":"/health","port":9100}}"#, "local.daemons[0].keep.ready.port")]
@@ -192,6 +212,7 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::field_keep_does_not_hold(r#"{"backoff":"10s"}"#, "local.daemons[0].keep.backoff")]
 #[case::keep_as_a_list(r#"[null,"always",null,null,null]"#, "local.daemons[0].keep")]
 #[case::stop_as_a_list(r#"{"stop":["INT","30s"]}"#, "local.daemons[0].keep.stop")]
+#[case::stop_with_a_field_it_does_not_hold(r#"{"stop":{"grace":"10s"}}"#, "local.daemons[0].keep.stop.grace")]
 #[case::attempts_of_null(r#"{"attempts":null}"#, "local.daemons[0].keep.attempts")]
 #[case::stop_of_null(r#"{"stop":null}"#, "local.daemons[0].keep.stop")]
 #[case::stop_time_of_null(r#"{"stop":{"within":null}}"#, "local.daemons[0].keep.stop.within")]
@@ -203,28 +224,28 @@ fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &st
 #[case::unlimited_attempts(r#"{"attempts":"unlimited"}"#, Keep { attempts: Attempts::Unlimited, ..Keep::default() })]
 #[case::count_of_attempts(r#"{"attempts":3}"#, Keep { attempts: Attempts::Count(const { NonZero::new(3).unwrap() }), ..Keep::default() })]
 #[case::ready_on_notice(r#"{"ready":"notify"}"#, Keep { ready: Some(Ready::Notify), ..Keep::default() })]
-#[case::ready_on_a_port(r#"{"ready":{"tcp":5432}}"#, Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(5432).unwrap() }, within: None })), ..Keep::default() })]
+#[case::ready_on_the_highest_port(r#"{"ready":{"tcp":65535}}"#, Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: NonZero::<u16>::MAX, within: None })), ..Keep::default() })]
 #[case::ready_on_a_command(
     r#"{"ready":{"exec":["pg_isready","-q"]}}"#,
     Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "-q".to_owned()], within: None })), ..Keep::default() }
 )]
 #[case::stop_by_signal(r#"{"stop":{"signal":"INT"}}"#, Keep { stop: Stop { signal: Some(Signal::Int), ..Stop::default() }, ..Keep::default() })]
-#[case::every_start_word(r#"{"start":"manual","restart":"never"}"#, Keep { start: Some(Start::Manual), restart: Some(Restart::Never), ..Keep::default() })]
+#[case::manual_start_and_no_restart(r#"{"start":"manual","restart":"never"}"#, Keep { start: Some(Start::Manual), restart: Some(Restart::Never), ..Keep::default() })]
 fn stated_keep_decodes_as_written(#[case] keep: &str, #[case] want: Keep) {
     assert_eq!(kept(keep), Ok(Some(want)), "keep: {keep}");
 }
 
 #[rstest]
-#[case::seconds("30s", 30.seconds())]
-#[case::days("2d", 2.days())]
-#[case::words("2 days", 2.days())]
-#[case::weeks("1w", 1.week())]
-#[case::units_together("1h 30m", 1.hour().minutes(30))]
-#[case::fraction_of_the_smallest_unit("1.5s", 1.second().milliseconds(500))]
-#[case::iso_8601("PT30S", 30.seconds())]
-fn time_reads_as_jiff_reads_it(#[case] text: &str, #[case] want: jiff::Span) -> Result<(), Box<dyn core::error::Error>> {
-    let within = kept(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#))?.map(|keep| keep.stop.within);
-    assert_eq!(within, Some(Duration::try_from(want)?), "within: {text}");
+#[case::seconds("30s", SignedDuration::from_secs(30))]
+#[case::days("2d", SignedDuration::from_hours(48))]
+#[case::words("2 days", SignedDuration::from_hours(48))]
+#[case::weeks("1w", SignedDuration::from_hours(168))]
+#[case::units_together("1h 30m", SignedDuration::from_mins(90))]
+#[case::fraction_of_the_smallest_unit("1.5s", SignedDuration::from_millis(1_500))]
+#[case::iso_8601("PT30S", SignedDuration::from_secs(30))]
+fn time_reads_as_jiff_reads_it(#[case] text: &str, #[case] want: SignedDuration) -> Result<(), String> {
+    let within = kept(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#))?.map(|keep| *keep.stop.within.as_ref());
+    assert_eq!(within, Some(want), "within: {text}, a day counting 24 hours");
     Ok(())
 }
 
@@ -268,8 +289,9 @@ fn time_refused_is_named_as_written(#[case] span: jiff::Span, #[case] written: &
 #[case::largest_count_of_bytes("18446744073709551615", u64::MAX)]
 #[case::largest_count_of_bytes_with_its_unit("18446744073709551615 B", u64::MAX)]
 fn size_reads_as_bytesize_reads_it(#[case] text: &str, #[case] bytes: u64) -> Result<(), Box<dyn core::error::Error>> {
-    let memory = fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#))?.local.and_then(|local| local.docker).and_then(|docker| docker.memory);
-    assert_eq!(memory, Some(Size(NonZero::new(bytes).ok_or("each case holds bytes above zero")?)), "memory: {text}");
+    let docker = fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#))?.local.map(|local| local.docker);
+    let memory = Size(NonZero::new(bytes).ok_or("each case holds bytes above zero")?);
+    assert_eq!(docker, Some(Docker { memory: Some(memory), ..Docker::default() }), "memory: {text}, and no field it leaves out filled");
     Ok(())
 }
 
@@ -301,9 +323,13 @@ fn size_refused_is_named_as_written(#[case] text: &str) {
 #[case::port_and_path(":9100/metrics", Some(9100), "/metrics")]
 #[case::highest_port_and_root(":65535/", Some(65_535), "/")]
 #[case::path_with_a_query("/health?full=1", None, "/health?full=1")]
-fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] port: Option<u16>, #[case] path: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Http { port: port.and_then(NonZero::new), path: HttpPath::try_new(path)? };
-    assert_eq!(kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#))?, Some(Keep { ready: Some(Ready::Http(HttpProbe { http: want, within: None })), ..Keep::default() }), "http: {text}");
+fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] port: Option<u16>, #[case] path: &str) -> Result<(), String> {
+    let ready = kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#))?.and_then(|keep| keep.ready);
+    let read = match &ready {
+        Some(Ready::Http(HttpProbe { http, within: None })) => Some((http.port.map(NonZero::get), http.path.as_ref())),
+        Some(Ready::Notify | Ready::Tcp(_) | Ready::Exec(_) | Ready::Http(HttpProbe { http: _, within: Some(_) })) | None => None,
+    };
+    assert_eq!(read, Some((port, path)), "http: {text}");
     Ok(())
 }
 
@@ -317,6 +343,7 @@ fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] 
 #[case::port_with_a_sign(":+9100/health")]
 #[case::colon_without_port(":/health")]
 #[case::space_in_the_path("/he alth")]
+#[case::control_character_in_the_path("/he\u{7f}alth")]
 fn http_probe_outside_the_grammar_is_refused(#[case] text: &str) {
     assert_eq!(kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#)), Err("local.daemons[0].keep.ready.http".to_owned()), "http: {text}");
     assert_eq!(text.parse::<Http>(), Err(Refusal::Value { rule: Rule::Http, found: text.to_owned() }), "http as written: {text}");
@@ -335,7 +362,7 @@ fn lifetime_word_decodes_as_written(#[case] lifetime: &str, #[case] want: Lifeti
 fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let fields = r#"{"daemons":[
         {"id":"daemon:sync","command":["sync"],"binary":"present","scope":"system","env":{"LOG":"warn"},"cwd":"/srv/sync","user":"sync",
-         "limits":{"memory":"1GiB","cpus":2,"files":4096},"after":["daemon:net"],"logs":{"max":"70 MB"},"keep":{"start":"boot"}},
+         "limits":{"memory":"1GiB","cpus":65535,"files":4294967295},"after":["daemon:net"],"logs":{"max":"70 MB"},"keep":{"start":"boot"}},
         {"id":"daemon:net","command":["net"]}
     ]}"#;
     let want = Daemon {
@@ -346,7 +373,7 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         cwd: Some("/srv/sync".to_owned()),
         user: Some("sync".to_owned()),
-        limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
+        limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: Some(NonZero::<u16>::MAX), files: Some(NonZero::<u32>::MAX) },
         after: vec![Id { name: Name::try_new("net")? }],
         logs: Logs { max: Size(const { NonZero::new(70_000_000).unwrap() }) },
         keep: Keep { start: Some(Start::Boot), ..Keep::default() },
@@ -452,7 +479,7 @@ fn daemon_after_one_undeclared_daemon_twice_is_refused_once() -> Result<(), Box<
 }
 
 #[rstest]
-#[case::after_itself(r#"[{"id":"daemon:sync","command":["sync"],"after":["daemon:sync"]}]"#, &["sync"])]
+#[case::after_itself_beside_one_after_none(r#"[{"id":"daemon:net","command":["net"]},{"id":"daemon:sync","command":["sync"],"after":["daemon:sync"]}]"#, &["sync"])]
 #[case::after_each_other_with_one_after_them(
     r#"[{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]},{"id":"daemon:d","command":["d"],"after":["daemon:a"]}]"#,
     &["a", "b"]
@@ -461,11 +488,27 @@ fn daemon_after_one_undeclared_daemon_twice_is_refused_once() -> Result<(), Box<
     r#"[{"id":"daemon:c","command":["c"],"after":["daemon:a"]},{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]}]"#,
     &["a", "b", "c"]
 )]
+#[case::around_a_ring_of_four(
+    r#"[{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]},
+        {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"],"after":["daemon:a"]}]"#,
+    &["a", "b", "c", "d"]
+)]
+#[case::through_the_second_daemon_it_starts_after(
+    r#"[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:c"]},{"id":"daemon:b","command":["b"]},{"id":"daemon:c","command":["c"],"after":["daemon:a"]}]"#,
+    &["a", "c"]
+)]
+#[case::through_the_second_daemon_one_on_the_way_starts_after(
+    r#"[{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:c","daemon:d"]},
+        {"id":"daemon:c","command":["c"]},{"id":"daemon:d","command":["d"],"after":["daemon:a"]}]"#,
+    &["a", "b", "d"]
+)]
 fn daemon_that_starts_after_itself_through_after_is_refused(#[case] daemons: &str, #[case] cycle: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let fields = format!(r#"{{"daemons":{daemons}}}"#);
-    let want = cycle.iter().map(|name| Name::try_new(*name).map(|name| Refusal::Cycle { daemon: Id { name } })).collect::<Result<Vec<_>, _>>()?;
-    let got = broken(&fields)?.map_or_default(Vec::from);
-    assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each daemon on the cycle, in any order, and none it leads to: got {got:?}, local: {fields}");
+    let mut want = cycle.iter().map(|name| Name::try_new(*name).map(|name| Refusal::Cycle { daemon: Id { name } })).collect::<Result<Vec<_>, _>>()?;
+    let mut got = broken(&fields)?.map_or_default(Vec::from);
+    want.sort_by_cached_key(ToString::to_string);
+    got.sort_by_cached_key(ToString::to_string);
+    assert_eq!(got, want, "each daemon on the cycle, in any order, and none it leads to: local: {fields}");
     Ok(())
 }
 
@@ -481,20 +524,29 @@ fn daemons_after_one_daemon_by_two_paths_are_kept() -> Result<(), Box<dyn core::
     Ok(())
 }
 
+/// Each rule is broken past the first row that could break it: a container restarts after another, two daemons are each stated twice, and each
+/// of them starts after one `local` does not declare, from its first row alone.
 #[test]
 fn every_broken_rule_is_reported_together() -> Result<(), Box<dyn core::error::Error>> {
     let fields = r#"{
-        "containers":[{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"always"}},{"id":"container:scratch","image":"<image>"}],
-        "daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]}]
+        "containers":[{"id":"container:scratch","image":"<image>"},{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"always"}}],
+        "daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},{"id":"daemon:sync","command":["sync"]},
+                   {"id":"daemon:net","command":["net"],"after":["daemon:dns"]},{"id":"daemon:net","command":["net"]}]
     }"#;
-    let (scratch, sync) = (Subject::Thing { kind: Kind::Container, name: Name::try_new("scratch")? }, Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? });
-    let want = [
+    let thing = |kind, name| Name::try_new(name).map(|name| Subject::Thing { kind, name });
+    let (scratch, sync, net) = (thing(Kind::Container, "scratch")?, thing(Kind::Daemon, "sync")?, thing(Kind::Daemon, "net")?);
+    let mut want = vec![
         Refusal::Repeated { subject: scratch.clone(), by: BTreeSet::from([Subject::Local]) },
         Refusal::Unhonored { subject: scratch, field: Field::Restart(Restart::Always), by: By::Ephemeral },
-        Refusal::Unresolved { subject: sync, names: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("vpn")? }, within: Box::new(Subject::Local) },
+        Refusal::Repeated { subject: sync.clone(), by: BTreeSet::from([Subject::Local]) },
+        Refusal::Repeated { subject: net.clone(), by: BTreeSet::from([Subject::Local]) },
+        Refusal::Unresolved { subject: sync, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) },
+        Refusal::Unresolved { subject: net, names: thing(Kind::Daemon, "dns")?, within: Box::new(Subject::Local) },
     ];
-    let got = broken(fields)?.map_or_default(Vec::from);
-    assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each rule broken, in any order: got {got:?}");
+    let mut got = broken(fields)?.map_or_default(Vec::from);
+    want.sort_by_cached_key(ToString::to_string);
+    got.sort_by_cached_key(ToString::to_string);
+    assert_eq!(got, want, "each rule broken, in any order: local: {fields}");
     Ok(())
 }
 
@@ -502,6 +554,6 @@ fn every_broken_rule_is_reported_together() -> Result<(), Box<dyn core::error::E
 fn broken_rules_print_one_line_each() {
     let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]}]}"#;
     let printed = with_local(fields).map(|_| ()).map_err(|error| error.to_string());
-    let want = "`daemon:sync` names `daemon:net`, which `local` does not hold\n`daemon:sync` names `daemon:vpn`, which `local` does not hold";
-    assert_eq!(printed, Err(want.to_owned()), "local: {fields}");
+    let want = BTreeSet::from(["`daemon:sync` names `daemon:net`, which `local` does not hold", "`daemon:sync` names `daemon:vpn`, which `local` does not hold"]);
+    assert_eq!(printed.as_ref().map_err(|text| text.lines().collect::<BTreeSet<_>>()), Err(want), "one refusal a line, in any order: local: {fields}");
 }

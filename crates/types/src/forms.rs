@@ -5,7 +5,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, DeserializeSeed, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
+use serde::de::{self, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::DeserializeAs;
 
@@ -41,9 +41,11 @@ where T: Forms<'de>
         T::word(v)
     }
 
-    fn visit_map<A>(self, map: A) -> Result<T, A::Error>
+    fn visit_map<A>(self, mut map: A) -> Result<T, A::Error>
     where A: MapAccess<'de> {
-        T::entries(map)
+        let value = T::entries(&mut map)?;
+        // A key past those the form read is refused by what the form expects, where serde_json names it a trailing comma.
+        map.next_key::<IgnoredAny>()?.map_or(Ok(value), |IgnoredAny| Err(A::Error::invalid_length(2, &self)))
     }
 }
 
@@ -95,7 +97,8 @@ where T: Deserialize<'de>
     }
 }
 
-/// Reads a fieldless enum from its bare word alone, where a derived enum takes a word as one key holding null too.
+/// Reads an enum of words from its bare word alone, or from a whole number where a variant holds one, where a derived enum takes a word as one key
+/// holding null too.
 ///
 /// It is the field conversion of each field that holds a word.
 #[derive(Debug)]
@@ -112,6 +115,11 @@ where T: Deserialize<'de>
     where E: de::Error {
         T::deserialize(v.into_deserializer())
     }
+
+    fn visit_u64<E>(self, v: u64) -> Result<T, E>
+    where E: de::Error {
+        T::deserialize(v.into_deserializer())
+    }
 }
 
 impl<'de, T> DeserializeAs<'de, T> for Word<T>
@@ -119,6 +127,6 @@ where T: Deserialize<'de>
 {
     fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
     where D: Deserializer<'de> {
-        deserializer.deserialize_str(Self(PhantomData))
+        deserializer.deserialize_any(Self(PhantomData))
     }
 }

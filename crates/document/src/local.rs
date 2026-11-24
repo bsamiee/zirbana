@@ -15,12 +15,13 @@ use crate::document::repeated;
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Local {
     /// Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.
-    #[serde_as(deserialize_as = "Option<Object<Docker>>")]
-    pub docker: Option<Docker>,
+    #[serde_as(deserialize_as = "Object<Docker>")]
+    #[serde(default)]
+    pub docker: Docker,
     /// Containers this computer runs.
     #[serde_as(deserialize_as = "Vec<Object<Container>>")]
     #[serde(default)]
@@ -33,7 +34,7 @@ pub struct Local {
 
 /// Docker of this computer, as a writer departs from the engine's own choices.
 #[serde_as]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Docker {
     /// Processors of the Linux guest of a Mac.
@@ -65,7 +66,7 @@ pub struct Container<K = Keep> {
     pub id: Id<{ Kind::Container }>,
     /// Image it runs.
     pub image: String,
-    /// Program and arguments it runs in place of its image's own.
+    /// Arguments that replace its image's command, run through its image's entrypoint.
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub command: Option<Command>,
     /// Each variable its image reads, with its value.

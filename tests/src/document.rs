@@ -41,18 +41,8 @@ fn name_outside_the_rule_is_refused_as_written(#[case] name: &str) {
 
 #[test]
 fn schema_of_another_release_is_refused_as_written() {
-    assert_eq!(Schema::try_from(ENGINE.to_owned()), Ok(Schema), "the engine's own release");
-    assert_eq!(Schema::try_from("9.9.9".to_owned()), Err(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), "a release no engine of this version printed");
-}
-
-#[test]
-fn refusal_states_what_was_found_and_what_is_accepted() {
-    assert_eq!(
-        Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() }.to_string(),
-        "`Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most",
-        "the rule in words"
-    );
-    assert_eq!(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }.to_string(), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"), "both releases");
+    assert_eq!(ENGINE.parse::<Schema>(), Ok(Schema), "the engine's own release");
+    assert_eq!("9.9.9".parse::<Schema>(), Err(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), "a release no engine of this version printed");
 }
 
 /// `name` of kind `kind`, as a refusal names it.
@@ -65,6 +55,15 @@ fn key(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { a
 fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: name.to_owned() }) }
 
 #[rstest]
+#[case::value_outside_the_name_rule(
+    || Ok(Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() }),
+    "`Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most"
+)]
+#[case::value_outside_an_identity_rule(
+    || Ok(Refusal::Value { rule: Rule::Identity(Kind::App), found: "daemon:sync".to_owned() }),
+    "`daemon:sync` is not an identity written `app:` and a name"
+)]
+#[case::value_of_another_schema(|| Ok(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"))]
 #[case::repeated_in_local(
     || Ok(Refusal::Repeated { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([Subject::Local]) }),
     "`container:search` is stated more than once, by `local`"
@@ -114,16 +113,16 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
     "`uploads` holds a name, past 47 characters, the limit of its member"
 )]
 #[case::cycle(|| Ok(Refusal::Cycle { daemon: Id { name: Name::try_new("sync")? } }), "`daemon:sync` starts after itself, through `after`")]
-fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: &str) -> Result<(), Refusal> {
-    assert_eq!(refusal()?.to_string(), want, "decision [387]: each relation names its subjects");
+fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: String) -> Result<(), Refusal> {
+    assert_eq!(refusal()?.to_string(), want, "decision [387]: each relation names its subjects, and a value what it is not");
     Ok(())
 }
 
 #[test]
 fn refused_name_is_printed_as_its_refusal_alone() {
-    let printed = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"Tools"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
-    let refusal = Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() };
-    assert!(printed.as_ref().is_err_and(|text| text.starts_with(&format!("backend: {refusal} at line 1 column "))), "the path, the refusal, and its place, nothing between: {printed:?}");
+    let printed = decoded(format!(r#"{{"backend":"Tools","schema":"{ENGINE}"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
+    let want = "backend: `Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most at line 1 column 18";
+    assert_eq!(printed, Err(want.to_owned()), "the path, the refusal, and serde_json's place after the name's closing quote, nothing between");
 }
 
 #[rstest]
@@ -152,15 +151,17 @@ fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(),
             "local":{{"containers":[{{"id":"container:proxy","image":"<old>"}},{{"id":"container:proxy","image":"<new>"}}]}},
             "apps":[{{"id":"app:portal","source":{{"files":{{"folder":"public"}}}}}},{{"id":"app:portal","source":{{"files":{{"folder":"manual"}}}}}}]}}"#
     );
-    let want = [
+    let mut want = vec![
         Refusal::Repeated { subject: thing(Kind::Container, "proxy")?, by: BTreeSet::from([Subject::Local]) },
         Refusal::Repeated { subject: thing(Kind::App, "portal")?, by: BTreeSet::from([Subject::Backend]) },
     ];
-    let got = match decoded(document.as_bytes()) {
+    let mut got = match decoded(document.as_bytes()) {
         Err(DocumentError::Rules(refusals)) => Vec::from(refusals),
         Ok(_) => Vec::new(),
         Err(DocumentError::Shape(source)) => return Err(source.into()),
     };
-    assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each subject, in any order: got {got:?}");
+    want.sort_by_cached_key(ToString::to_string);
+    got.sort_by_cached_key(ToString::to_string);
+    assert_eq!(got, want, "each subject, in any order: {document}");
     Ok(())
 }

@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from typing import Literal, NewType, NotRequired, TypedDict
 import zirbana._kernel as _kernel
 
-__all__ = ["App", "AppId", "Attempts", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "ExecProbe", "Files", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backend", "container", "daemon", "ephemeral", "expiring", "file", "stable"]
+__all__ = ["App", "AppId", "Attempts", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "ExecProbe", "Files", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backend", "bucket", "cache", "container", "daemon", "ephemeral", "expiring", "file", "files", "image", "postgres", "queue", "secret", "setting", "stable", "stream"]
 
 AppId = NewType("AppId", str)
 
@@ -64,7 +64,7 @@ class Container(TypedDict):
     """A Docker container for any purpose, with a lifetime."""
 
     command: NotRequired[Sequence[str] | None]
-    """Program and arguments it runs in place of its image's own."""
+    """Arguments that replace its image's command, run through its image's entrypoint."""
     env: NotRequired[Mapping[str, str] | None]
     """Each variable its image reads, with its value."""
     id: ContainerId
@@ -381,7 +381,7 @@ def container(name: str, /, *, command: Sequence[str] | None = None, env: Mappin
 
     Args:
         name: Identity of this container: `container:` and the name its writer chose.
-        command: Program and arguments it runs in place of its image's own.
+        command: Arguments that replace its image's command, run through its image's entrypoint.
         env: Each variable its image reads, with its value.
         image: Image it runs.
         keep: How it is kept running.
@@ -433,3 +433,57 @@ def expiring(time: Duration, /, *, renew: Renew | None = None) -> Lifetime:
 def stable() -> Lifetime:
     """Removed by a stated act of a person alone."""
     return "stable"
+
+def postgres(*, extensions: Sequence[str] | None = None, structure: str | Structure | None = None) -> Request:
+    """A PostgreSQL database.
+
+    Args:
+        extensions: Extensions the database installs.
+        structure: Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
+    """
+    return {"postgres": {"extensions": extensions, "structure": structure}}
+
+def bucket() -> Request:
+    """A bucket of object storage."""
+    return "bucket"
+
+def cache() -> Request:
+    """A cache."""
+    return "cache"
+
+def stream() -> Request:
+    """A stream."""
+    return "stream"
+
+def queue(name: str | None = None, /) -> Request:
+    """A queue the backend owns, shared under its name.
+
+    Args:
+        name: Name of the queue.
+    """
+    return "queue" if name is None else {"queue": {"name": name}}
+
+def setting(setting: str, /) -> Setting:
+    """A plain value, with its default."""
+    return {"setting": setting}
+
+def secret() -> Setting:
+    """A value never written in code."""
+    return "secret"
+
+def files(folder: str, from_: Base | None = None, /) -> Source:
+    """A folder served as it is.
+
+    Args:
+        folder: Folder served, from the repository's root, or inside the output of `from`.
+        from_: Base whose build writes the folder.
+    """
+    return {"files": {"folder": folder, "from": from_}}
+
+def image(reference: str, /) -> Source:
+    """An image built by a consumer's own means.
+
+    Args:
+        reference: The image, named by digest.
+    """
+    return {"image": {"reference": reference}}

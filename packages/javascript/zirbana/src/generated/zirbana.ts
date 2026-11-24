@@ -37,7 +37,7 @@ export type Binary = "present" | {
 
 /** A Docker container for any purpose, with a lifetime. */
 export type Container = {
-    /** Program and arguments it runs in place of its image's own. */
+    /** Arguments that replace its image's command, run through its image's entrypoint. */
     readonly command?: readonly [string, ...ReadonlyArray<string>];
     /** Each variable its image reads, with its value. */
     readonly env?: { readonly [key: string]: string };
@@ -348,7 +348,7 @@ export function file(file: string): Binary {
  * @param name Identity of this container: `container:` and the name its writer chose.
  */
 export function container(name: string, options: {
-    /** Program and arguments it runs in place of its image's own. */
+    /** Arguments that replace its image's command, run through its image's entrypoint. */
     readonly command?: readonly [string, ...ReadonlyArray<string>];
     /** Each variable its image reads, with its value. */
     readonly env?: { readonly [key: string]: string };
@@ -426,4 +426,67 @@ export function expiring(time: Duration, options: {
 /** Removed by a stated act of a person alone. */
 export function stable(): Lifetime {
     return "stable";
+}
+
+/** A PostgreSQL database. */
+export function postgres(options: {
+    /** Extensions the database installs. */
+    readonly extensions?: ReadonlyArray<string>;
+    /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
+    readonly structure?: string | Structure;
+} = {}): Request {
+    return { postgres: { ...options } };
+}
+
+/** A bucket of object storage. */
+export function bucket(): Request {
+    return "bucket";
+}
+
+/** A cache. */
+export function cache(): Request {
+    return "cache";
+}
+
+/** A stream. */
+export function stream(): Request {
+    return "stream";
+}
+
+/**
+ * A queue the backend owns, shared under its name.
+ *
+ * @param name Name of the queue.
+ */
+export function queue(name?: string): Request {
+    return name === undefined ? "queue" : { queue: { name: name } };
+}
+
+/** A plain value, with its default. */
+export function setting(setting: string): Setting {
+    return { setting: setting };
+}
+
+/** A value never written in code. */
+export function secret(): Setting {
+    return "secret";
+}
+
+/**
+ * A folder served as it is.
+ *
+ * @param folder Folder served, from the repository's root, or inside the output of `from`.
+ * @param from Base whose build writes the folder.
+ */
+export function files(folder: string, from?: Base): Source {
+    return { files: { folder: folder, from: from } };
+}
+
+/**
+ * An image built by a consumer's own means.
+ *
+ * @param reference The image, named by digest.
+ */
+export function image(reference: string): Source {
+    return { image: { reference: reference } };
 }
