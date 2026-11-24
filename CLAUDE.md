@@ -46,27 +46,30 @@ Research files by phase:
 
 Three groups work at once, each agent fresh and on one scoped task, and each task is one role of `[WORK_THROUGHPUT]` in the owner's global instructions:
 
-| [INDEX] | [GROUP]  | [SLOTS]                           | [WORK]                                                                      |
-| :-----: | :------- | :-------------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | Phases   | One agent per slice that can run  | Front and ahead tasks of every phase section 06 of `docs/STANDARD.md` opens |
-|  [02]   | Behind   | Five Opus agents, five `agy` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
-|  [03]   | Research | Two or three Opus agents          | Research tasks: newest facts for open and coming phases                     |
+| [INDEX] | [GROUP]  | [SLOTS]                                                               | [WORK]                                                                      |
+| :-----: | :------- | :-------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
+|  [01]   | Phases   | One agent per slice that can run                                      | Front and ahead tasks of every phase section 06 of `docs/STANDARD.md` opens |
+|  [02]   | Behind   | Three to five Opus agents, five `agy` runs, two or three `codex` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
+|  [03]   | Research | Two or three Opus agents                                              | Research tasks: newest facts for open and coming phases                     |
 
-| [INDEX] | [TASK]   | [ROLE]             | [RUN_BY] | [DOES]                                                                             | [BRIEF]                      |
-| :-----: | :------- | :----------------- | :------- | :--------------------------------------------------------------------------------- | :--------------------------- |
-|  [01]   | Front    | Landing            | Opus     | Builds one slice test-first                                                        | `.claude/briefs/front.md`    |
-|  [02]   | Ahead    | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built | `.claude/briefs/ahead.md`    |
-|  [03]   | Rebuild  | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                    | `.claude/briefs/rebuild.md`  |
-|  [04]   | Review   | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`         | `.claude/briefs/review.md`   |
-|  [05]   | Tests    | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break             | `.claude/briefs/tests.md`    |
-|  [06]   | Land     | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                            | `.claude/briefs/land.md`     |
-|  [07]   | Prose    | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing          | `.claude/briefs/prose.md`    |
-|  [08]   | Research | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`        | `.claude/briefs/research.md` |
+| [INDEX] | [TASK]   | [ROLE]             | [RUN_BY] | [DOES]                                                                                   | [BRIEF]                      |
+| :-----: | :------- | :----------------- | :------- | :--------------------------------------------------------------------------------------- | :--------------------------- |
+|  [01]   | Front    | Landing            | Opus     | Builds one slice test-first                                                              | `.claude/briefs/front.md`    |
+|  [02]   | Ahead    | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built       | `.claude/briefs/ahead.md`    |
+|  [03]   | Rebuild  | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                          | `.claude/briefs/rebuild.md`  |
+|  [04]   | Review   | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`               | `.claude/briefs/review.md`   |
+|  [05]   | Tests    | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break                   | `.claude/briefs/tests.md`    |
+|  [06]   | Land     | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                                  | `.claude/briefs/land.md`     |
+|  [07]   | Prose    | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing                | `.claude/briefs/prose.md`    |
+|  [08]   | Research | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`              | `.claude/briefs/research.md` |
+|  [09]   | Attack   | Auditor            | `codex`  | Breaks code in a private copy of one commit and reports each fault its tests let through | `.claude/briefs/attack.md`   |
 
 Dispatch:
 - Briefs go out unchanged with their target appended: files, a report path, or a slice with its decisions
 - Opus agents are told to read their brief file and follow it
 - `agy` runs take a brief as prompt: `agy -p "$(cat .claude/briefs/<brief>.md) <target>" --disable-slash-commands --model gemini-4-neon --effort xhigh --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --print-timeout 60m > <report>.json`
+- `codex` runs take the attack brief, or the review brief for landed code in question, in a copy of `HEAD` with a warm `target`: `timeout 90m codex exec --cd <copy> -m gpt-6.2-sol -c model_reasoning_effort='"xhigh"' -o <report>.md "$(cat .claude/briefs/<brief>.md) <target>" </dev/null`
+- One `codex` run takes the tests of one crate or one large test file, so two or three cover what a phase landed
 - Agents work in this checkout, never in a worktree, and no two running agents own one file
 - Agents run their own crate's checks once, at the end (`cargo fmt -p`, `cargo clippy -p`, `cargo dylint -p`, `cargo nextest run -p`), and never `git add` or `git commit`
 - The directing session alone runs workspace-wide checks, bans, and the gate, once per commit, and sends each finding to its file's agent
