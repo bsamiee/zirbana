@@ -16,15 +16,15 @@ expression: members
     "public": 0
   },
   "zirbana": {
-    "dependencies": 9,
-    "files": 16,
-    "lines": 45,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "dependencies": 16,
+    "files": 17,
+    "lines": 251,
+    "structs": 1,
+    "enums": 4,
+    "variants": 11,
     "traits": 0,
     "aliases": 0,
-    "functions": 1,
+    "functions": 12,
     "public": 0
   },
   "zirbana-catalog": {

@@ -59,7 +59,7 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [08]   | Checked names and identifiers          | `nutype`, `newtype-uuid`                 | `nutype` in use, `newtype-uuid` named, phase 3               |
 |  [09]   | Time, durations, cron, sizes           | `jiff`, `croner`, `bytesize`             | Named, phase 1                                               |
 |  [10]   | Schema of the interface description    | `schemars`                               | Named, phase 2                                               |
-|  [11]   | Arguments and exit status              | `clap`, `sysexits`                       | Named, phase 1                                               |
+|  [11]   | Arguments and exit status              | `clap`, `sysexits`                       | In use                                                       |
 |  [12]   | Variable names from keys               | `heck`                                   | Named, phase 3                                               |
 |  [13]   | Generated cases                        | `proptest`                               | Named, phase 4                                               |
 |  [14]   | Docker Engine API                      | `bollard`                                | Named, phase 5                                               |
@@ -167,3 +167,7 @@ What a session does before it writes, at its start and after its context is comp
 |  [04]   | Each `19rc2` row of `DESIGN.md`, since PostgreSQL 19 was due on 2026-11-19                       | Phase [06]                     |
 |  [05]   | The nightly date, which follows Rasm's bump to the newest nightly                                | When Rasm reports its commit   |
 |  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache | Phase [07], with trial [30]    |
+|  [07]   | A definition with no default export exits 78 with Node's own `TypeError` as its only message      | Deepen, phase [02]             |
+|  [08]   | Node warns of a typeless `package.json` on stderr in a consuming repository that states no `type` | Deepen, phase [02]             |
+|  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                 | Deepen, phase [01]             |
+|  [10]   | No test covers a failed write of the document to stdout                                           | Deepen, phase [02]             |

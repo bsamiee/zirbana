@@ -30,6 +30,11 @@ zirbana-worker    = { path = "crates/worker" }
 # --- [ERRORS]
 
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] } # One error enum per crate, typed sources and subjects
+sysexits  = { version = "0.13.0", default-features = false, features = ["std"] } # Exit status of the engine, each error variant converting into its code
+
+# --- [COMMAND_LINE]
+
+clap = { version = "4.6.9", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] } # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
 
 # --- [DERIVES]
 

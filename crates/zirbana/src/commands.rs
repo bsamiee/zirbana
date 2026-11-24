@@ -2,7 +2,7 @@
 
 mod apply;
 mod connect;
-mod emit;
+pub(crate) mod emit;
 mod exec;
 mod generate;
 mod logs;

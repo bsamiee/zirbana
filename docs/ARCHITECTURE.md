@@ -213,7 +213,7 @@ Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records tha
 |  [03]   | No function and no generic trick that carries meaning                            | A shape only TypeScript can state                 |
 |  [04]   | Python builders, generated and unpublished, printing every golden document in CI | TypeScript habits found only when Python is built |
 
-Golden documents are data under `tests/fixtures`: `insta` checks them in Rust, and each language prints every one through its own test runner. Python and C# declaring follow TypeScript, and Rust declaring comes fourth.
+Golden documents are data under `tests/fixtures`, one folder per case holding a definition and the document it must print as plain JSON, written by hand from these specs. The engine's tests compare what `emit` prints with that file, and each language prints every one through its own test runner. Python and C# declaring follow TypeScript, and Rust declaring comes fourth.
 
 ### [04.2]-[DEFINITION]
 
@@ -227,6 +227,8 @@ How a definition runs, with no host for any language inside the engine:
 |  [04]   | Any        | `zirbana logs <name>`    | The same: a command that starts from a definition emits again                  |
 
 - A definition is a program that prints one document, and the engine reads that document from its output
+- For TypeScript the engine imports `backend.ts` in Node and prints its default export as JSON, so a TypeScript definition calls no `emit`
+- The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, Node not startable 69, a definition that fails 78, a refused document 65
 - `zirbana emit` prints that same document for tests and for CI
 - Declaring needs no live protocol, since a declaration is plain data and passes no handle or callback
 - A call of an act from a declaring package starts the engine with arguments and reads JSON back
@@ -488,7 +490,7 @@ Conventions inside a crate `[R]`:
 - Each crate has one error type with `thiserror`, the binary among them, and no crate uses `anyhow`
 - `build.rs` exists only for napi-build and the C header
 - Generated files carry a header comment, sit apart from hand-written ones, and are marked `linguist-generated` in `.gitattributes`
-- Golden documents are snapshots under `insta`
+- Golden documents are plain JSON a person wrote, never a snapshot a run produced, and `insta` holds the census and output a person approved
 
 ### [06.5]-[MEMBER_INTERFACE]
 
