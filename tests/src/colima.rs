@@ -36,11 +36,11 @@
 //!   `PATH` holding the engine's `bin/` first, and the refusal the driver observes as `Outdated` (decision [206], section 04.4 rows [01], [02],
 //!   [05]): the driver's, in `live-tests/tests/colima_starts_under_its_home.rs`
 
-use core::iter;
 use core::num::NonZero;
+use core::{assert_matches, iter};
 use std::path::{Path, PathBuf};
 
-use proptest::prelude::{any, prop, prop_assert_eq, proptest};
+use proptest::prelude::{any, prop, prop_assert_eq, prop_assume, proptest};
 use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_document::{Docker, DockerStart};
@@ -159,7 +159,7 @@ fn colima_keeps_its_home_and_docker_its_configuration_under_the_engines_folder(#
 #[case::everything_stated(Docker { start: Some(DockerStart::Login), ..docker(Some(4), Some(8 * GIB)) })]
 fn guest_that_does_not_run_is_started(#[case] docker: Docker) {
     // DESIGN [208]: the first command of each boot that needs Docker starts it.
-    assert_eq!(guest(&docker, &Observed::Stopped).map_err(|error| error.to_string()), Ok(Guest::Start), "docker: {docker:?}");
+    assert_matches!(guest(&docker, &Observed::Stopped), Ok(Guest::Start), "docker: {docker:?}");
 }
 
 #[rstest]
@@ -168,7 +168,7 @@ fn guest_that_does_not_run_is_started(#[case] docker: Docker) {
 fn guest_whose_docker_refuses_the_engines_version_is_replaced(#[case] docker: Docker) {
     // DESIGN [429]: a guest keeps the Docker of the Colima release that made it, so one whose Docker is older than the engine names is replaced,
     // whatever its size.
-    assert_eq!(guest(&docker, &Observed::Outdated).map_err(|error| error.to_string()), Ok(Guest::Replace), "docker: {docker:?}");
+    assert_matches!(guest(&docker, &Observed::Outdated), Ok(Guest::Replace), "docker: {docker:?}");
 }
 
 #[rstest]
@@ -200,7 +200,7 @@ fn guest_whose_docker_refuses_the_engines_version_is_replaced(#[case] docker: Do
 #[case::memory_below_a_mebibyte(docker(None, Some(1024)), &status(4, 1_048_576), Guest::Unchanged)]
 fn running_guest_is_restarted_for_each_stated_size_it_lacks(#[case] docker: Docker, #[case] printed: &str, #[case] want: Guest) {
     // DESIGN [210]: a stated `cpus` or `memory` that differs from what `colima status --json` reports is a restart.
-    assert_eq!(guest(&docker, &running(printed)).map_err(|error| error.to_string()), Ok(want), "docker: {docker:?}, status: {printed}");
+    assert_matches!(guest(&docker, &running(printed)), Ok(got) if got == want, "docker: {docker:?}, status: {printed}");
 }
 
 #[rstest]
@@ -217,8 +217,8 @@ fn running_guest_is_restarted_for_each_stated_size_it_lacks(#[case] docker: Dock
 #[case::a_second_object(&format!("{PRINTED}{}", status(8, 8 * GIB)), ".", Category::Syntax)]
 #[case::a_list("[4,6442450944]", ".", Category::Data)]
 fn status_the_planner_cannot_read_fails_at_its_path(#[case] printed: &str, #[case] path: &str, #[case] category: Category) {
-    let refused = guest(&docker(Some(4), Some(6 * GIB)), &running(printed)).map_err(|error| (error.path().to_string(), error.inner().classify()));
-    assert_eq!(refused, Err((path.to_owned(), category)), "status: {printed}");
+    let refused = &guest(&docker(Some(4), Some(6 * GIB)), &running(printed));
+    assert!(matches!(refused, Err(error) if error.path().to_string() == path && error.inner().classify() == category), "status: {printed}, refused: {refused:?}");
 }
 
 // --- [STEPS]
@@ -300,10 +300,7 @@ proptest! {
             .take_while(|rest| *rest != 0)
             .map(|rest| u32::try_from(rest / 1024).ok().and_then(|digit| char::from_digit(digit, 10)))
             .collect::<Option<String>>();
-        let gib = fraction.map(|fraction| match fraction.as_str() {
-            "" => (mebibytes / 1024).to_string(),
-            fraction => format!("{}.{fraction}", mebibytes / 1024),
-        });
+        let gib = fraction.map(|fraction| if fraction.is_empty() { (mebibytes / 1024).to_string() } else { format!("{}.{fraction}", mebibytes / 1024) });
         let want = cpus.map_or(processors, usize::from).to_string();
         let arguments = started(&docker(cpus, memory), processors, mac);
         prop_assert_eq!(arguments.as_deref().and_then(read), gib.as_deref().map(|gib| sized(&want, gib)));
@@ -321,13 +318,13 @@ proptest! {
         prop_assert_eq!(guest(&docker(cpus, memory), &running(&printed))?, Guest::Unchanged, "status: {}", printed);
     }
 
-    /// A running guest that reports another count of processors, or memory a byte or more off what `start` gave it, is restarted (DESIGN [210],
+    /// A running guest that reports any other count of processors, or memory a byte or more off what `start` gave it, is restarted (DESIGN [210],
     /// `phase-05-plan.md` 04.4[04]).
     #[test]
-    fn every_guest_reporting_another_size_is_restarted(cpus in 1_u16.., memory in 1_u64.., cpu in 1_u16.., bytes in 1_u64..) {
-        let stated = docker(Some(cpus), Some(memory));
-        let given = (memory / MIB).max(1) * MIB;
-        prop_assert_eq!(guest(&stated, &running(&status(cpus.wrapping_add(cpu), given)))?, Guest::Restart, "{} processors off", cpu);
-        prop_assert_eq!(guest(&stated, &running(&status(cpus, given.wrapping_add(bytes))))?, Guest::Restart, "{} bytes off", bytes);
+    fn every_guest_reporting_another_size_is_restarted(cpus in 1_u16.., memory in 1_u64.., cpu in any::<u16>(), bytes in any::<u64>()) {
+        let (stated, given) = (docker(Some(cpus), Some(memory)), (memory / MIB).max(1) * MIB);
+        prop_assume!(cpu != cpus && bytes != given);
+        prop_assert_eq!(guest(&stated, &running(&status(cpu, given)))?, Guest::Restart, "{} processors", cpu);
+        prop_assert_eq!(guest(&stated, &running(&status(cpus, bytes)))?, Guest::Restart, "{} bytes", bytes);
     }
 }

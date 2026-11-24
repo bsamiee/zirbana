@@ -2,16 +2,20 @@
 //! `local`, each holding one share per request, or every refusal a request forces.
 
 use core::error::Error;
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use proptest::collection::{btree_map, vec as list};
+use nonempty_collections::{NEVec, nev};
+use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member, image, interface};
-use zirbana_document::{DocumentError, Reference, decoded};
+use zirbana_document::Reference;
 use zirbana_resolver::{Instance, Os, Resources, Share, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
+
+use crate::document::{assert_refusals, checked};
 
 /// A document of backend `studio` whose `apps` holds these apps, with `<version>` where the schema stands.
 fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
@@ -19,28 +23,15 @@ fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","back
 /// One app of this name on a bare node source, stating these `needs`.
 fn app(name: &str, needs: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"needs":{needs}}}"#) }
 
-/// Refusals in one order, by their text, since no line orders them.
-fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
-    let mut refusals = refusals.into_iter().collect::<Vec<_>>();
-    refusals.sort_by_cached_key(ToString::to_string);
-    refusals
+/// What planning a document's text gives on a system: the resources it resolves to, or every refusal of its rules across fields or of its resolving.
+fn planned(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
+    checked(text).map(|checked| checked.and_then(|document| resolved(&document, system)))
 }
 
-/// What planning a document's text gives on a system: the resources it resolves to, or every refusal of its rules across fields or of its resolving,
-/// in one order.
-fn planned(text: &str, system: Os) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
-    match decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) {
-        Ok(document) => Ok(resolved(&document, system).map_err(ordered)),
-        Err(DocumentError::Rules(refusals)) => Ok(Err(ordered(refusals))),
-        Err(shape @ DocumentError::Shape(_)) => Err(shape),
-    }
+/// What planning a document's text gives on a system, its instances in one order, since no line orders instances or shares.
+fn derived(text: &str, system: Os) -> Result<Result<Vec<Instance>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
+    planned(text, system).map(|planned| planned.map(|resources| sorted(resources.instances)))
 }
-
-/// What a test returns: nothing, or the first fault of its own arrangement.
-type Outcome = Result<(), Box<dyn Error>>;
-
-/// Instances of an outcome in one order, since no line orders instances or shares.
-fn instances(outcome: Result<Resources, Vec<Refusal>>) -> Result<Vec<Instance>, Vec<Refusal>> { outcome.map(|resources| sorted(resources.instances)) }
 
 /// Instances in one order, by category and member, each with its shares in one order.
 fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
@@ -48,9 +39,6 @@ fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
     instances.sort_by_key(|instance| (instance.category, instance.member));
     instances
 }
-
-/// What the resolver derives in `local` for a document of these apps, on Linux, where no request's share depends on the system.
-fn derived(apps: &[String]) -> Result<Result<Vec<Instance>, Vec<Refusal>>, DocumentError> { planned(&document(apps), Os::Linux).map(instances) }
 
 /// An instance in `local` of this category and member, holding these shares.
 fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Instance {
@@ -87,7 +75,7 @@ const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
 #[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
 #[case::stream(r#""stream""#, &["STORE", "URL", "NAME"])]
-fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Outcome {
+fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
     /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
     /// yields `ZIRBANA_MAIN_POOL_URL`.
     const PROPERTIES: [(&str, &str); 15] = [
@@ -116,7 +104,7 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
             by: [Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)].into(),
         })
     });
-    assert_eq!(planned(&text, Os::Linux)?.map(|_| ()), Err(ordered(want.collect::<Result<Vec<_>, _>>()?)), "request: {request}");
+    assert_refusals(&text, |text| planned(text, Os::Linux), &want.collect::<Result<Vec<_>, _>>()?, request);
     Ok(())
 }
 
@@ -157,10 +145,9 @@ fn member_runs_the_image_its_pin_file_names_by_digest(#[case] member: Member, #[
 // --- [GOLDEN]
 
 #[rstest]
-fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let want = vec![postgres([database("portfolio", "db", &[])?])];
-    let derived = planned(include_str!("../fixtures/needs-bare/document.json"), system)?;
-    assert_eq!(instances(derived), Ok(want), "the bare golden document on {system:?}");
+    assert_eq!(derived(include_str!("../fixtures/needs-bare/document.json"), system)?, Ok(want), "the bare golden document on {system:?}");
     Ok(())
 }
 
@@ -168,12 +155,7 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os:
 /// on PostgreSQL beside each database and a stream on a Valkey instance apart from the cache's, a key two apps state takes two shares, a named
 /// queue two apps pass under two keys takes one, and each database keeps its own extensions.
 #[rstest]
-fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    let planned = planned(include_str!("../fixtures/needs-full/document.json"), system)?;
-    let resources = planned.map_err(|refusals| format!("refused: {refusals:?}"))?;
-    let containers = resources.containers.iter().map(|container| container.id.name.as_ref().to_owned()).collect::<Vec<_>>();
-    let held = (containers, resources.daemons.len());
-    assert_eq!(held, (vec!["search".to_owned()], 0), "`local` keeps its container beside derived instances on {system:?}");
+fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let buckets = [Share::Bucket { owner: private("portfolio", "files")? }, Share::Bucket { owner: private("resize", "thumbs")? }];
     let prefixes = [Share::Prefix { owner: private("portfolio", "cache")? }, Share::Prefix { owner: private("resize", "cache")? }];
     let want = sorted(vec![
@@ -191,7 +173,9 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
         machine(Category::Cache, Member::Valkey, prefixes),
         machine(Category::Stream, Member::Valkey, [Share::Stream { owner: private("portfolio", "events")? }]),
     ]);
-    assert_eq!(instances(Ok(resources)), Ok(want), "the full golden document on {system:?}");
+    let planned = planned(include_str!("../fixtures/needs-full/document.json"), system)?;
+    let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), sorted(resources.instances)));
+    assert_eq!(held, Ok((vec![Id { name: Name::try_new("search")? }], 0, want)), "`local` keeps its container beside derived instances on {system:?}");
     Ok(())
 }
 
@@ -208,8 +192,8 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
         "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#
 )]
 #[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"<image>"}]}}"#)]
-fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Result<(), DocumentError> {
-    assert_eq!(planned(text, Os::Linux).map(instances)?, Ok(Vec::new()), "document: {text}");
+fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    assert_eq!(derived(text, Os::Linux)?, Ok(Vec::new()), "document: {text}");
     Ok(())
 }
 
@@ -218,8 +202,8 @@ fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Resul
 #[rstest]
 #[case::private(r#"{"jobs":"queue"}"#, || private("portfolio", "jobs"))]
 #[case::named(INBOX, || backend("uploads"))]
-fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &str, #[case] owner: fn() -> Result<Owner, Refusal>) -> Outcome {
-    assert_eq!(derived(&[app("portfolio", needs)])?, Ok(vec![postgres([Share::Queue { owner: owner()? }])]), "needs: {needs}");
+fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &str, #[case] owner: fn() -> Result<Owner, Refusal>) -> Result<(), Box<dyn Error>> {
+    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(vec![postgres([Share::Queue { owner: owner()? }])]), "needs: {needs}");
     Ok(())
 }
 
@@ -248,8 +232,8 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
     || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share::Bucket { owner: private("portfolio", &"f".repeat(53))? }]))
 )]
 #[case::named_queue_request(&"p".repeat(57), INBOX, || Ok(postgres([Share::Queue { owner: backend("uploads")? }])))]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Outcome {
-    assert_eq!(derived(&[app(name, needs)])?, Ok(vec![seen()?]), "app `{name}`, needs: {needs}");
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Result<(), Box<dyn Error>> {
+    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(vec![seen()?]), "app `{name}`, needs: {needs}");
     Ok(())
 }
 
@@ -260,11 +244,11 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case
 #[rstest]
 #[case::beside_one_the_image_holds(r#"["vector","timescaledb"]"#, &["timescaledb"])]
 #[case::each_of_three(r#"["pg_search","timescaledb","pg_cron"]"#, &["pg_cron", "pg_search", "timescaledb"])]
-fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str]) -> Outcome {
-    let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))];
+fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str]) -> Result<(), Refusal> {
+    let text = document(&[app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))]);
     let owner = private("portfolio", "db")?;
     let want = refused.iter().map(|extension| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field: Field::Extension((*extension).to_owned()), by: By::Postgres });
-    assert_eq!(derived(&apps)?, Err(ordered(want)), "extensions: {extensions}");
+    assert_refusals(&text, |text| planned(text, Os::Linux), &want.collect::<Vec<_>>(), extensions);
     Ok(())
 }
 
@@ -275,23 +259,28 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensi
 #[case::private_queue("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(38)), || private("portfolio", &"q".repeat(38)), 47)]
 #[case::named_queue("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(48)), || backend(&"u".repeat(48)), 47)]
 #[case::named_queue_request(&"p".repeat(58), INBOX, || private(&"p".repeat(58), "inbox"), 63)]
-fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(#[case] name: &str, #[case] needs: &str, #[case] owner: fn() -> Result<Owner, Refusal>, #[case] limit: usize) -> Outcome {
-    let want = vec![Refusal::Unhonored { subject: Subject::Owner(owner()?), field: Field::Name, by: By::Limit(limit) }];
-    assert_eq!(derived(&[app(name, needs)])?, Err(want), "app `{name}`, needs: {needs}");
+fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
+    #[case] name: &str,
+    #[case] needs: &str,
+    #[case] owner: fn() -> Result<Owner, Refusal>,
+    #[case] limit: usize,
+) -> Result<(), Box<dyn Error>> {
+    let want = nev![Refusal::Unhonored { subject: Subject::Owner(owner()?), field: Field::Name, by: By::Limit(limit) }];
+    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Err(want), "app `{name}`, needs: {needs}");
     Ok(())
 }
 
 #[test]
-fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Outcome {
+fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Result<(), Box<dyn Error>> {
     let name = "u".repeat(48);
     let needs = format!(r#"{{"inbox":{{"queue":{{"name":"{name}"}}}}}}"#);
-    let apps = [app("portfolio", &needs), app("resize", &needs), app("ingest", &needs)];
-    assert_eq!(derived(&apps)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }]), "one share, one refusal: {apps:?}");
+    let text = document(&[app("portfolio", &needs), app("resize", &needs), app("ingest", &needs)]);
+    assert_eq!(derived(&text, Os::Linux)?, Err(nev![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }]), "one share, one refusal: {text}");
     Ok(())
 }
 
 #[rstest]
-fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Refusal> {
     let (queue, named, database) = ("q".repeat(48), "u".repeat(48), "d".repeat(64));
     let inbox = format!(r#""inbox":{{"queue":{{"name":"{named}"}}}}"#);
     let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{queue}":"queue",{inbox}}}"#);
@@ -304,7 +293,7 @@ fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(
         Refusal::Unhonored { subject: Subject::Owner(backend(&named)?), field: Field::Name, by: By::Limit(47) },
         Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Name, by: By::Limit(57) },
     ];
-    assert_eq!(planned(&text, system)?.map(|_| ()), Err(ordered(want)), "{text} on {system:?}");
+    assert_refusals(&text, |text| planned(text, system), &want, &format!("on {system:?}"));
     Ok(())
 }
 
@@ -363,30 +352,33 @@ proptest! {
     /// an unnamed queue under a key that a named queue's name spells kept apart from it.
     #[test]
     fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
-        apps in list(
+        apps in vec(
             // Keys no two of which yield one variable, two of them the names a named queue takes.
             btree_map(select(&["alpha", "beta", "uploads", "inbox"][..]), need(), 0..=4)
                 // An app passing one named request under two of its keys is a case no line decides.
                 .prop_filter("an app passes each named request once", |needs| {
-                    let names = needs.values().filter_map(|need| if let Need::Shared(name) = need { Some(*name) } else { None }).collect::<Vec<_>>();
+                    let names = needs.values().filter_map(|need| match need {
+                        Need::Shared(name) => Some(*name),
+                        Need::Postgres(_) | Need::Bucket | Need::Cache | Need::Stream | Need::Queue => None,
+                    }).collect::<Vec<_>>();
                     names.iter().collect::<BTreeSet<_>>().len() == names.len()
                 }),
             1..=3,
         ),
     ) {
         const APPS: [&str; 3] = ["portfolio", "resize", "ingest"];
-        let text = document(&APPS.iter().zip(&apps).map(|(name, needs)| {
+        let text = document(&iter::zip(APPS, &apps).map(|(name, needs)| {
             app(name, &format!("{{{}}}", needs.iter().map(|(key, need)| format!(r#""{key}":{}"#, written(need))).collect::<Vec<_>>().join(",")))
         }).collect::<Vec<_>>());
         // A model: one instance per category and member some request lands on, holding each distinct share once.
-        let landed = APPS.iter().zip(&apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key))).collect::<Result<Vec<_>, _>>()?;
+        let landed = iter::zip(APPS, &apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key))).collect::<Result<Vec<_>, _>>()?;
         let by = landed.into_iter().fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
             by.entry(at).or_default().insert(share);
             by
         });
         let want = sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect());
-        let mac = planned(&text, Os::Macos).map(instances)?;
-        prop_assert_eq!(&mac, &planned(&text, Os::Linux).map(instances)?, "a Mac and Linux alike: {}", text);
+        let mac = derived(&text, Os::Macos)?;
+        prop_assert_eq!(&mac, &derived(&text, Os::Linux)?, "a Mac and Linux alike: {}", text);
         prop_assert_eq!(mac, Ok(want), "{}", text);
     }
 
@@ -407,13 +399,13 @@ proptest! {
         };
         let want = match limit {
             Some(limit) if name.len() + 1 + key.len() > limit => {
-                Err(vec![Refusal::Unhonored { subject: Subject::Owner(private(&name, &key)?), field: Field::Name, by: By::Limit(limit) }])
+                Err(nev![Refusal::Unhonored { subject: Subject::Owner(private(&name, &key)?), field: Field::Name, by: By::Limit(limit) }])
             }
             Some(_) | None => {
                 let ((category, member), share) = placed(&need, &name, &key)?;
                 Ok(vec![machine(category, member, [share])])
             }
         };
-        prop_assert_eq!(derived(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need)))])?, want, "app `{}`, key `{}`", name, key);
+        prop_assert_eq!(derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need)))]), Os::Linux)?, want, "app `{}`, key `{}`", name, key);
     }
 }

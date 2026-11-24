@@ -1,18 +1,56 @@
 //! Documents: what `document` decodes into its model, and what it refuses by field.
+//!
+//! Every module of this crate reads a document's text through `golden` and `checked` here, and asserts what a check refuses through
+//! `assert_refusals` and where a decode is refused through `assert_refused_at`.
 
+use core::fmt::Debug;
 use std::collections::BTreeSet;
 
+use nonempty_collections::NEVec;
 use rstest::rstest;
+use serde_path_to_error::Error;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
 use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Restart, Rule, Subject, Supervisor};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// A document's text with `<version>` written as the engine's, decoded.
+pub(crate) fn golden(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", VERSION).as_bytes()) }
+
+/// A document's text decoded as `golden` decodes it, with the rules across fields it breaks held apart from the field its shape is refused at.
+pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
+    match golden(text) {
+        Ok(document) => Ok(Ok(document)),
+        Err(DocumentError::Rules(refusals)) => Ok(Err(refusals)),
+        Err(DocumentError::Shape(source)) => Err(source),
+    }
+}
+
+/// Asserts that a check of a document's text refuses each of `want` and nothing else, in any order, or passes where `want` is empty, `want` holding
+/// no refusal twice.
+#[track_caller]
+pub(crate) fn assert_refusals<T>(text: &str, check: impl FnOnce(&str) -> Result<Result<T, NEVec<Refusal>>, Error<serde_json::Error>>, want: &[Refusal], context: &str)
+where T: Debug {
+    let got = &check(text);
+    let refused = matches!(got, Ok(Err(refusals)) if refusals.len().get() == want.len() && want.iter().all(|refusal| refusals.contains(refusal)));
+    assert!(refused || matches!(got, Ok(Ok(_)) if want.is_empty()), "{context}: {text}\n  got:  {got:?}\n  want: {want:?}");
+}
+
+/// Asserts that a decode of a document's text is refused at the field of this path, as `serde_path_to_error` writes it.
+#[track_caller]
+pub(crate) fn assert_refused_at<T>(text: &str, decode: impl FnOnce(&str) -> Result<T, DocumentError>, path: &str, context: &str)
+where T: Debug {
+    let decoded = &decode(text);
+    assert!(matches!(decoded, Err(DocumentError::Shape(error)) if error.path().to_string() == path), "{context}: {text}\n  got:  {decoded:?}\n  want: refused at {path}");
+}
+
+/// `name` of kind `kind`, as a refusal names it.
+pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
+
 #[test]
 fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box<dyn core::error::Error>> {
-    let document = decoded(format!("{{\"schema\":\"{VERSION}\",\"backend\":\"tools\"}} \n\t").as_bytes())?;
     let want = Document { schema: Schema, backend: Name::try_new("tools")?, account: None, local: None, apps: Vec::new(), environments: Vec::new() };
-    assert_eq!(document, want, "the smallest document, JSON whitespace after it");
+    assert_eq!(golden("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")?, want, "the smallest document, JSON whitespace after it");
     Ok(())
 }
 
@@ -45,9 +83,6 @@ fn schema_of_another_release_is_refused_as_written() {
     assert_eq!(VERSION.parse::<Schema>(), Ok(Schema), "the engine's own release");
     assert_eq!("9.9.9".parse::<Schema>(), Err(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), "a release no engine of this version printed");
 }
-
-/// `name` of kind `kind`, as a refusal names it.
-fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Ok(Subject::Thing { kind, name: Name::try_new(name)? }) }
 
 /// `portfolio`'s key `key`, as a refusal names it.
 fn key(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
@@ -121,48 +156,33 @@ fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Re
 
 #[test]
 fn refused_name_is_printed_as_its_refusal_alone() {
-    let printed = decoded(format!(r#"{{"backend":"Tools","schema":"{VERSION}"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
     let want = "backend: `Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most at line 1 column 18";
-    assert_eq!(printed, Err(want.to_owned()), "the path, the refusal, and serde_json's place after the name's closing quote, nothing between");
+    let printed = &golden(r#"{"backend":"Tools","schema":"<version>"}"#);
+    assert!(matches!(printed, Err(error) if error.to_string() == want), "the path, the refusal, and serde_json's place after the name's closing quote, nothing between: {printed:?}");
 }
 
 #[rstest]
-#[case::unknown_key(r#"{"schema":"VERSION","backend":"tools","extra":1}"#, "extra")]
-#[case::refused_name(r#"{"schema":"VERSION","backend":"Tools"}"#, "backend")]
+#[case::unknown_key(r#"{"schema":"<version>","backend":"tools","extra":1}"#, "extra")]
+#[case::refused_name(r#"{"schema":"<version>","backend":"Tools"}"#, "backend")]
 #[case::refused_schema(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema")]
-#[case::prerelease_of_the_engine(r#"{"schema":"VERSION-rc.1","backend":"tools"}"#, "schema")]
+#[case::prerelease_of_the_engine(r#"{"schema":"<version>-rc.1","backend":"tools"}"#, "schema")]
 #[case::empty_schema(r#"{"schema":"","backend":"tools"}"#, "schema")]
-#[case::missing_backend(r#"{"schema":"VERSION"}"#, ".")]
+#[case::missing_backend(r#"{"schema":"<version>"}"#, ".")]
 #[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
-#[case::input_after_the_document(r#"{"schema":"VERSION","backend":"tools"} 1"#, ".")]
-#[case::document_as_a_list(r#"["VERSION","tools",null,[]]"#, ".")]
-#[case::local_as_a_list(r#"{"schema":"VERSION","backend":"tools","local":[null,[],[]]}"#, "local")]
-fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) {
-    let refused = decoded(document.replace("VERSION", VERSION).as_bytes()).map(|_| ()).map_err(|error| match error {
-        DocumentError::Shape(source) => Some(source.path().to_string()),
-        DocumentError::Rules(_) => None,
-    });
-    assert_eq!(refused, Err(Some(path.to_owned())), "document: {document}");
-}
+#[case::input_after_the_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
+#[case::document_as_a_list(r#"["<version>","tools",null,[]]"#, ".")]
+#[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local")]
+fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) { assert_refused_at(document, golden, path, "document"); }
 
 #[test]
-fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(), Box<dyn core::error::Error>> {
-    let document = format!(
-        r#"{{"schema":"{VERSION}","backend":"tools",
-            "local":{{"containers":[{{"id":"container:proxy","image":"<old>"}},{{"id":"container:proxy","image":"<new>"}}]}},
-            "apps":[{{"id":"app:portal","source":{{"files":{{"folder":"public"}}}}}},{{"id":"app:portal","source":{{"files":{{"folder":"manual"}}}}}}]}}"#
-    );
-    let mut want = vec![
+fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(), Refusal> {
+    let document = r#"{"schema":"<version>","backend":"tools",
+        "local":{"containers":[{"id":"container:proxy","image":"<old>"},{"id":"container:proxy","image":"<new>"}]},
+        "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}}]}"#;
+    let want = [
         Refusal::Duplicate { subject: thing(Kind::Container, "proxy")?, by: BTreeSet::from([Subject::Local]) },
         Refusal::Duplicate { subject: thing(Kind::App, "portal")?, by: BTreeSet::from([Subject::Backend]) },
     ];
-    let mut got = match decoded(document.as_bytes()) {
-        Err(DocumentError::Rules(refusals)) => Vec::from(refusals),
-        Ok(_) => Vec::new(),
-        Err(DocumentError::Shape(source)) => return Err(source.into()),
-    };
-    want.sort_by_cached_key(ToString::to_string);
-    got.sort_by_cached_key(ToString::to_string);
-    assert_eq!(got, want, "each subject, in any order: {document}");
+    assert_refusals(document, checked, &want, "each subject, in any order");
     Ok(())
 }

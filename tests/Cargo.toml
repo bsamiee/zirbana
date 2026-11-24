@@ -7,7 +7,6 @@ publish = false
 
 [dev-dependencies]
 bollard-stubs.workspace = true
-bytesize.workspace = true
 cargo_metadata.workspace = true
 fs-err.workspace = true
 ignore.workspace = true

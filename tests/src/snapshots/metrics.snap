@@ -158,16 +158,16 @@ expression: members
     "public": 17
   },
   "zirbana-tests": {
-    "dependencies": 25,
+    "dependencies": 24,
     "files": 16,
-    "lines": 7748,
-    "wide_lines": 488,
+    "lines": 7601,
+    "wide_lines": 504,
     "structs": 2,
-    "enums": 5,
-    "variants": 26,
+    "enums": 6,
+    "variants": 28,
     "traits": 0,
-    "aliases": 5,
-    "functions": 468,
+    "aliases": 4,
+    "functions": 453,
     "long_functions": 0,
     "public": 0
   },

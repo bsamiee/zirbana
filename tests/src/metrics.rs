@@ -1,6 +1,6 @@
 //! Census: what each crate of the workspace holds, counted from its syntax tree and kept as one snapshot a review reads, and what each pure crate links.
 
-use core::fmt;
+use core::{assert_matches, fmt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -227,8 +227,8 @@ fn counted_file_adds_its_lines_past_150_columns_and_its_functions_past_60_lines(
 
 #[test]
 fn unparsable_file_is_refused_in_place_of_counted() {
-    let refused = counted(Counts::default(), "struct {").map_err(|error| error.span().start().line);
-    assert_eq!(refused, Err(1), "a file syn cannot parse fails the census at its line");
+    let refused = counted(Counts::default(), "struct {");
+    assert_matches!(refused, Err(error) if error.span().start().line == 1, "a file syn cannot parse fails the census at its line");
 }
 
 #[test]
@@ -253,11 +253,8 @@ fn walk_refuses_an_ignore_file_it_cannot_read() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     fs_err::write(root.path().join(".gitignore"), "kept[z-a].rs\n")?;
     fs_err::write(root.path().join("kept.rs"), "pub struct Kept;\n")?;
-    let refused = walked(root.path(), Counts::default()).map_err(|error| match error {
-        MetricsError::Ignore { entry } => Ok(entry.into_path()),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok(root.path().to_owned())), "a reversed range in .gitignore fails the walk at the folder it governs");
+    let refused = walked(root.path(), Counts::default());
+    assert_matches!(refused, Err(MetricsError::Ignore { entry }) if entry.path() == root.path(), "a reversed range in .gitignore fails the walk at the folder it governs");
     Ok(())
 }
 
@@ -266,11 +263,8 @@ fn walk_names_the_file_it_cannot_parse() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let broken = root.path().join("broken.rs");
     fs_err::write(&broken, "struct {\n")?;
-    let refused = walked(root.path(), Counts::default()).map_err(|error| match error {
-        MetricsError::Parse { path, source: _ } => Ok(path),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok(broken)), "the parse failure names broken.rs");
+    let refused = walked(root.path(), Counts::default());
+    assert_matches!(refused, Err(MetricsError::Parse { path, source: _ }) if path == broken, "the parse failure names broken.rs");
     Ok(())
 }
 

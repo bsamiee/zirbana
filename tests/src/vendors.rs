@@ -2,18 +2,18 @@
 //! decodes into the model unchanged, a value outside the forms of its slot is refused at its path, and check refuses a domain stated twice and a vendor value
 //! with no secret store.
 
+use core::iter;
 use std::collections::BTreeSet;
 
-use nonempty_collections::{NEVec, nev};
-use proptest::collection::vec as list;
+use proptest::collection::vec;
 use proptest::strategy::Strategy as _;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Form, Member, Network, Repository, Secrets, Zone, decoded};
+use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Form, Member, Network, Repository, Secrets, Zone};
 use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
-use zirbana_types::{By, Field, Kind, Name, Refusal, Rule, Subject, ZoneId};
+use zirbana_types::{By, Field, Kind, Refusal, Rule, Subject, ZoneId};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::document::{assert_refusals, checked, golden, thing};
 
 /// The secret store of every document here but those check refuses for its absence (decision 162).
 const SECRETS: &str = r#""secrets":{"doppler.project":{"name":"studio"}}"#;
@@ -27,11 +27,8 @@ const ENVIRONMENT: &str = r#"{"id":"environment:production"}"#;
 /// What this slice reads of one environment: the capacity of each machine, its forms, its members, and its backup.
 type Stated = (Vec<Capacity>, Vec<Form>, Vec<Member>, Option<Bucket>);
 
-/// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", VERSION).as_bytes())?) }
-
 /// A document of backend `studio` holding these fields beside its schema and name.
-fn backend(fields: &str) -> String { format!(r#"{{"schema":"{VERSION}","backend":"studio",{fields}}}"#) }
+fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio",{fields}}}"#) }
 
 /// A document whose `account` is this object, with no environment.
 fn with_account(account: &str) -> String { backend(&format!(r#""account":{account}"#)) }
@@ -51,28 +48,15 @@ fn in_environment(field: &str, value: &str) -> String { with_environment(&format
 /// A document whose one environment holds one machine `web` of this capacity.
 fn in_capacity(capacity: &str) -> String { in_environment("machines", &format!(r#"[{{"id":"machine:web","capacity":{capacity}}}]"#)) }
 
-/// The path of the field a document is refused at, one item per segment since a tag holds a `.` of its own, or what it decoded into.
-fn fault(text: &str) -> Result<Document, Vec<String>> {
-    decoded(text.as_bytes()).map_err(|error| match error {
-        DocumentError::Shape(source) => source.path().iter().map(ToString::to_string).collect(),
-        DocumentError::Rules(refusals) => vec![format!("no field, and rules across fields: {refusals:?}")],
-    })
+/// Asserts that a document's text is refused at the path of these segments, compared one at a time since a tag holds a `.` of its own.
+#[track_caller]
+fn assert_refused_at<'path>(text: &str, path: impl IntoIterator<Item = &'path str>, context: &str) {
+    let (refused, path) = (&golden(text), path.into_iter().collect::<Vec<_>>());
+    assert!(
+        matches!(refused, Err(DocumentError::Shape(error)) if error.path().iter().map(ToString::to_string).eq(path.iter().copied())),
+        "{context}: {text}\n  got:  {refused:?}\n  want: refused at {path:?}"
+    );
 }
-
-/// A refusal at the path of these segments.
-fn at(path: &[&str]) -> Result<(), Vec<String>> { Err(path.iter().map(|segment| (*segment).to_owned()).collect()) }
-
-/// Each rule across fields a document breaks, or `None` when it breaks none.
-fn broken(text: &str) -> Result<Option<NEVec<Refusal>>, Box<dyn core::error::Error>> {
-    match decoded(text.as_bytes()) {
-        Ok(_) => Ok(None),
-        Err(DocumentError::Rules(refusals)) => Ok(Some(refusals)),
-        Err(DocumentError::Shape(source)) => Err(source.into()),
-    }
-}
-
-/// `name` of kind `kind`, as a refusal names it.
-fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Ok(Subject::Thing { kind, name: Name::try_new(name)? }) }
 
 /// The account and what this slice reads of each environment of a decoded document.
 fn stated(document: Document) -> (Option<Account>, Vec<Stated>) {
@@ -81,11 +65,11 @@ fn stated(document: Document) -> (Option<Account>, Vec<Stated>) {
     (document.account, environments.collect())
 }
 
-/// The account of a document whose `account` holds this field beside its secret store, its absence named where a path would be.
-fn stated_account(field: &str, value: &str) -> Result<Account, Vec<String>> { fault(&in_account(field, value)).and_then(|document| document.account.ok_or_else(|| vec!["no account".to_owned()])) }
+/// The account of a document whose `account` holds this field beside its secret store.
+fn stated_account(field: &str, value: &str) -> Result<Option<Account>, DocumentError> { golden(&in_account(field, value)).map(|document| document.account) }
 
 /// What this slice reads of each environment of a document's text.
-fn stated_environments(text: &str) -> Result<Vec<Stated>, Vec<String>> { fault(text).map(|document| stated(document).1) }
+fn stated_environments(text: &str) -> Result<Vec<Stated>, DocumentError> { golden(text).map(|document| stated(document).1) }
 
 /// A document whose account holds this store of state beside its secret store, and the path of `store`.
 fn in_store(bucket: &str) -> (String, &'static [&'static str]) { (in_account("store", bucket), &["account", "store"]) }
@@ -138,18 +122,16 @@ fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core
 // --- [ACCEPTED]
 
 #[test]
-fn backend_stating_no_account_decodes_with_none() {
-    assert_eq!(
-        fault(&format!(r#"{{"schema":"{VERSION}","backend":"studio"}}"#)).map(|document| stated(document).0),
-        Ok(None),
-        "`SHAPE.md` section 03.1: a backend with `local` alone needs no account"
-    );
+fn backend_stating_no_account_decodes_with_none() -> Result<(), DocumentError> {
+    assert_eq!(golden(r#"{"schema":"<version>","backend":"studio"}"#)?.account, None, "`SHAPE.md` section 03.1: a backend with `local` alone needs no account");
+    Ok(())
 }
 
 #[test]
-fn account_stating_no_field_decodes_with_none_of_them() {
+fn account_stating_no_field_decodes_with_none_of_them() -> Result<(), DocumentError> {
     let want = Account { repository: None, zones: Vec::new(), network: None, secrets: None, store: None };
-    assert_eq!(fault(&with_account("{}")).map(|document| stated(document).0), Ok(Some(want)), "decision [179]: every field of `account` is optional");
+    assert_eq!(golden(&with_account("{}"))?.account, Some(want), "decision [179]: every field of `account` is optional");
+    Ok(())
 }
 
 #[rstest]
@@ -158,38 +140,40 @@ fn account_stating_no_field_decodes_with_none_of_them() {
 #[case::internal(r#"{"github.repository":{"visibility":"internal"}}"#, github::Repository { visibility: Some(github::Visibility::Internal), merge: None })]
 #[case::merge_commits(r#"{"github.repository":{"merge":"merge"}}"#, github::Repository { visibility: None, merge: Some(github::Merge::Merge) })]
 #[case::squash(r#"{"github.repository":{"merge":"squash"}}"#, github::Repository { visibility: None, merge: Some(github::Merge::Squash) })]
-fn stated_repository_decodes_as_written(#[case] repository: &str, #[case] want: github::Repository) {
+fn stated_repository_decodes_as_written(#[case] repository: &str, #[case] want: github::Repository) -> Result<(), DocumentError> {
     // Decision [189] gives GitHub's words, rule [08] of `SHAPE.md` section 02 a default to each, and `postgres()` the record of no field a builder of optional fields
     // prints; `private` with `rebase` is the full golden's.
-    assert_eq!(stated_account("repository", repository).map(|account| account.repository), Ok(Some(Repository::Github(want))), "repository: {repository}");
+    assert_eq!(stated_account("repository", repository)?.and_then(|account| account.repository), Some(Repository::Github(want)), "repository: {repository}");
+    Ok(())
 }
 
 #[rstest]
 #[case::zones(&in_account("zones", "[]"), &with_account(&format!("{{{SECRETS}}}")))]
 #[case::forms(&in_environment("forms", "[]"), &with_environment(ENVIRONMENT))]
 #[case::members(&in_environment("members", "[]"), &with_environment(ENVIRONMENT))]
-fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str) {
-    let absent = fault(absent);
-    assert!(absent.is_ok(), "the document with the list left out decodes: {absent:?}");
-    assert_eq!(fault(empty), absent, "decision [373]: an empty list equals one left out where both mean none: {empty}");
+fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str) -> Result<(), DocumentError> {
+    assert_eq!(golden(empty)?, golden(absent)?, "decision [373]: an empty list equals one left out where both mean none: {empty}");
+    Ok(())
 }
 
 #[test]
-fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() {
+fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() -> Result<(), DocumentError> {
     assert_eq!(
-        stated_environments(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#)),
-        Ok(vec![(Vec::new(), vec![Form::Backblaze, Form::Cloudflare], Vec::new(), None)]),
+        stated_environments(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#))?,
+        [(Vec::new(), vec![Form::Backblaze, Form::Cloudflare], Vec::new(), None)],
         "decision [164]: the resolver refuses two forms of one category, and decode holds both as written"
     );
+    Ok(())
 }
 
 #[test]
-fn environment_stating_no_form_member_or_backup_decodes_with_none() {
+fn environment_stating_no_form_member_or_backup_decodes_with_none() -> Result<(), DocumentError> {
     assert_eq!(
-        stated_environments(&with_environment(ENVIRONMENT)),
-        Ok(vec![(Vec::new(), Vec::new(), Vec::new(), None)]),
+        stated_environments(&with_environment(ENVIRONMENT))?,
+        [(Vec::new(), Vec::new(), Vec::new(), None)],
         "decision [99] and `DESIGN.md` section 03 row [05]: no form, no member, and no backup, with the catalog's defaults applied by the resolver"
     );
+    Ok(())
 }
 
 #[rstest]
@@ -238,7 +222,7 @@ fn zone_outside_the_domain_rule_is_refused_as_written(#[case] zone: &str) {
 #[case::registry_before_the_cluster_step(&in_account("registry", "null"), &["account", "registry"])]
 fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[&str]) {
     // `null` passes any field typed `Option`, so the key itself is what is refused.
-    assert_eq!(fault(document).map(|_| ()), at(path), "decisions [179] and [180], `SHAPE.md` section 03.1: {document}");
+    assert_refused_at(document, path.iter().copied(), "decisions [179] and [180], `SHAPE.md` section 03.1");
 }
 
 #[rstest]
@@ -267,9 +251,7 @@ fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[
 #[case::name_of_the_repository(r#"{"github.repository":{"name":null}}"#, &["github.repository", "name"])]
 #[case::private_flag(r#"{"github.repository":{"private":null}}"#, &["github.repository", "private"])]
 fn refused_repository_is_named_by_its_path(#[case] repository: &str, #[case(default)] inside: &[&str]) {
-    let document = in_account("repository", repository);
-    let path = ["account", "repository"].iter().chain(inside).copied().collect::<Vec<_>>();
-    assert_eq!(fault(&document).map(|_| ()), at(&path), "decisions [189] and [197], `SHAPE.md` section 03.1: {document}");
+    assert_refused_at(&in_account("repository", repository), iter::chain(["account", "repository"], inside.iter().copied()), "decisions [189] and [197], `SHAPE.md` section 03.1");
 }
 
 #[rstest]
@@ -292,9 +274,7 @@ fn refused_repository_is_named_by_its_path(#[case] repository: &str, #[case(defa
 #[case::second_zone_at_its_index(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example..org"}}]"#, &["[1]", "cloudflare.zone", "id"])]
 fn refused_zone_is_named_by_its_path(#[case] zones: &str, #[case(default)] inside: &[&str]) {
     // Decision [374] holds the identity as `id`, so `domain` is a field the zone does not hold.
-    let document = in_account("zones", zones);
-    let path = ["account", "zones"].iter().chain(inside).copied().collect::<Vec<_>>();
-    assert_eq!(fault(&document).map(|_| ()), at(&path), "decisions [142], [187], [197], and [374]: {document}");
+    assert_refused_at(&in_account("zones", zones), iter::chain(["account", "zones"], inside.iter().copied()), "decisions [142], [187], [197], and [374]");
 }
 
 #[rstest]
@@ -305,10 +285,7 @@ fn refused_zone_is_named_by_its_path(#[case] zones: &str, #[case(default)] insid
 #[case::tag_of_its_vendor_alone(r#""tailscale""#)]
 #[case::tag_capitalized(r#""Tailscale.tailnet""#)]
 #[case::flag("true")]
-fn refused_network_is_named_by_its_slot(#[case] network: &str) {
-    let document = in_account("network", network);
-    assert_eq!(fault(&document).map(|_| ()), at(&["account", "network"]), "decisions [101], [138], [190], and [197]: {document}");
-}
+fn refused_network_is_named_by_its_slot(#[case] network: &str) { assert_refused_at(&in_account("network", network), ["account", "network"], "decisions [101], [138], [190], and [197]"); }
 
 #[rstest]
 #[case::project_without_name(r#"{"doppler.project":{}}"#, &["doppler.project"])]
@@ -323,9 +300,7 @@ fn refused_network_is_named_by_its_slot(#[case] network: &str) {
 #[case::name_as_null(r#"{"doppler.project":{"name":null}}"#, &["doppler.project", "name"])]
 #[case::config_of_the_project(r#"{"doppler.project":{"name":"studio","config":null}}"#, &["doppler.project", "config"])]
 fn refused_secret_store_is_named_by_its_path(#[case] secrets: &str, #[case(default)] inside: &[&str]) {
-    let document = with_account(&format!(r#"{{"secrets":{secrets}}}"#));
-    let path = ["account", "secrets"].iter().chain(inside).copied().collect::<Vec<_>>();
-    assert_eq!(fault(&document).map(|_| ()), at(&path), "decisions [191], [197], and [374]: {document}");
+    assert_refused_at(&with_account(&format!(r#"{{"secrets":{secrets}}}"#)), iter::chain(["account", "secrets"], inside.iter().copied()), "decisions [191], [197], and [374]");
 }
 
 #[rstest]
@@ -346,8 +321,7 @@ fn refused_secret_store_is_named_by_its_path(#[case] secrets: &str, #[case(defau
 #[case::no_form("{}")]
 fn refused_store_and_backup_are_each_named_by_their_path(#[case] bucket: &str, #[case(default)] inside: &[&str], #[values(in_store, in_backup)] slot: fn(&str) -> (String, &'static [&'static str])) {
     let (document, prefix) = slot(bucket);
-    let path = prefix.iter().chain(inside).copied().collect::<Vec<_>>();
-    assert_eq!(fault(&document).map(|_| ()), at(&path), "decisions [188] and [197]: a bucket is required, and one the engine makes holds no other field: {document}");
+    assert_refused_at(&document, iter::chain(prefix, inside).copied(), "decisions [188] and [197]: a bucket is required, and one the engine makes holds no other field");
 }
 
 #[rstest]
@@ -368,9 +342,8 @@ fn refused_store_and_backup_are_each_named_by_their_path(#[case] bucket: &str, #
 #[case::plan_in_hetzners_word(r#"{"hetzner.server":{"server_type":"<plan>"}}"#, &["hetzner.server", "server_type"])]
 #[case::region_in_hetzners_word(r#"{"hetzner.server":{"size":"<plan>","location":"<region>"}}"#, &["hetzner.server", "location"])]
 fn refused_capacity_is_named_by_its_path(#[case] capacity: &str, #[case(default)] inside: &[&str]) {
-    let document = in_capacity(capacity);
-    let path = ["environments", "[0]", "machines", "[0]", "capacity"].iter().chain(inside).copied().collect::<Vec<_>>();
-    assert_eq!(fault(&document).map(|_| ()), at(&path), "decisions [185] and [197]: a required `size`, an optional `region`, and no other field: {document}");
+    let path = iter::chain(["environments", "[0]", "machines", "[0]", "capacity"], inside.iter().copied());
+    assert_refused_at(&in_capacity(capacity), path, "decisions [185] and [197]: a required `size`, an optional `region`, and no other field");
 }
 
 #[rstest]
@@ -391,9 +364,7 @@ fn refused_capacity_is_named_by_its_path(#[case] capacity: &str, #[case(default)
 #[case::members_as_one_member("members", r#""rustfs""#)]
 #[case::members_as_null("members", "null")]
 fn refused_form_or_member_is_named_by_its_path(#[case] field: &str, #[case] value: &str, #[case(default)] inside: &[&str]) {
-    let document = in_environment(field, value);
-    let path = ["environments", "[0]", field].iter().chain(inside).copied().collect::<Vec<_>>();
-    assert_eq!(fault(&document).map(|_| ()), at(&path), "decisions [101], [138], [173], [188], and [197]: {document}");
+    assert_refused_at(&in_environment(field, value), iter::chain(["environments", "[0]", field], inside.iter().copied()), "decisions [101], [138], [173], [188], and [197]");
 }
 
 #[rstest]
@@ -415,7 +386,7 @@ fn refused_form_or_member_is_named_by_its_path(#[case] field: &str, #[case] valu
 #[case::project_as_a_backup(&in_environment("backup", r#"{"doppler.project":{"name":"studio"}}"#), &["environments", "[0]", "backup"])]
 #[case::tailnet_as_a_backup(&in_environment("backup", r#""tailscale.tailnet""#), &["environments", "[0]", "backup"])]
 fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] path: &[&str]) {
-    assert_eq!(fault(document).map(|_| ()), at(path), "decision [126]: each slot is a closed set of its forms: {document}");
+    assert_refused_at(document, path.iter().copied(), "decision [126]: each slot is a closed set of its forms");
 }
 
 // --- [CHECK]
@@ -424,9 +395,9 @@ fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] 
 #[case::twice(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
 #[case::three_times(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
 #[case::twice_around_another(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.org"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
-fn domain_stated_more_than_once_in_zones_is_refused_once_by_the_account(#[case] zones: &str) -> Result<(), Box<dyn core::error::Error>> {
+fn domain_stated_more_than_once_in_zones_is_refused_once_by_the_account(#[case] zones: &str) -> Result<(), Refusal> {
     let want = Refusal::Duplicate { subject: Subject::Zone("zone:example.com".parse()?), by: BTreeSet::from([Subject::Account]) };
-    assert_eq!(broken(&in_account("zones", zones))?, Some(nev![want]), "decision [370]: zones: {zones}");
+    assert_refusals(&in_account("zones", zones), checked, &[want], "decision [370]: zones");
     Ok(())
 }
 
@@ -437,31 +408,30 @@ fn domain_stated_more_than_once_in_zones_is_refused_once_by_the_account(#[case] 
 #[case::store(&with_account(&format!("{{{STORE}}}")), Ok(Subject::Account), Field::Store)]
 #[case::form(&unsecured(r#"{"id":"environment:production","forms":["cloudflare.r2"]}"#), thing(Kind::Environment, "production"), Field::Forms)]
 #[case::backup(&unsecured(r#"{"id":"environment:production","backup":{"backblaze.b2":{"bucket":"studio-backup"}}}"#), thing(Kind::Environment, "production"), Field::Backup)]
-fn vendor_value_with_no_secret_store_is_refused_by_what_holds_it(#[case] document: &str, #[case] subject: Result<Subject, Refusal>, #[case] field: Field) -> Result<(), Box<dyn core::error::Error>> {
+fn vendor_value_with_no_secret_store_is_refused_by_what_holds_it(#[case] document: &str, #[case] subject: Result<Subject, Refusal>, #[case] field: Field) -> Result<(), Refusal> {
     // Whether two zones or two forms with no `secrets` are refused once or once each is left open by decision [162], and no row here holds it.
     let want = Refusal::Unhonored { subject: subject?, field, by: By::NoSecrets };
-    assert_eq!(broken(document)?, Some(nev![want]), "decision [162]: a vendor value with no `secrets`: {document}");
+    assert_refusals(document, checked, &[want], "decision [162]: a vendor value with no `secrets`");
     Ok(())
 }
 
 #[test]
-fn rented_machine_with_no_secret_store_is_refused_beside_its_store() -> Result<(), Box<dyn core::error::Error>> {
+fn rented_machine_with_no_secret_store_is_refused_beside_its_store() -> Result<(), Refusal> {
     // An environment with machines needs `store` (decision [162]), and the store is a vendor value of its own.
     let machine = r#"{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"hetzner.server":{"size":"<plan>"}}}]}"#;
-    let got = broken(&backend(&format!(r#""account":{{{STORE}}},"environments":[{machine}]"#)))?.map_or_default(Vec::from);
     let want = [
         Refusal::Unhonored { subject: thing(Kind::Machine, "web")?, field: Field::Capacity, by: By::NoSecrets },
         Refusal::Unhonored { subject: Subject::Account, field: Field::Store, by: By::NoSecrets },
     ];
-    assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "decision [162]: the machine's capacity and the store, in any order: got {got:?}");
+    let text = backend(&format!(r#""account":{{{STORE}}},"environments":[{machine}]"#));
+    assert_refusals(&text, checked, &want, "decision [162]: the machine's capacity and the store, in any order");
     Ok(())
 }
 
 #[test]
-fn member_with_no_secret_store_is_kept() -> Result<(), Box<dyn core::error::Error>> {
+fn member_with_no_secret_store_is_kept() {
     let document = unsecured(r#"{"id":"environment:production","members":["rustfs"]}"#);
-    assert_eq!(broken(&document)?, None, "decisions [101] and [162]: `rustfs` is a member of the catalog and no vendor value: {document}");
-    Ok(())
+    assert_refusals(&document, checked, &[], "decisions [101] and [162]: `rustfs` is a member of the catalog and no vendor value");
 }
 
 // --- [PROPERTIES]
@@ -471,37 +441,38 @@ proptest! {
     #[test]
     fn every_text_is_held_as_written_for_its_vendor_to_refuse(text in "(?s).*") {
         let written = serde_json::to_string(&text)?;
-        let alone = |server| Ok(vec![(vec![Capacity::Hetzner(server)], Vec::new(), Vec::new(), None)]);
+        let alone = |server| vec![(vec![Capacity::Hetzner(server)], Vec::new(), Vec::new(), None)];
         let size = alone(hetzner::Server { size: text.clone(), region: None });
-        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))), size, "decision [183]: size");
+        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#)))?, size, "decision [183]: size");
         let region = alone(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.clone()) });
-        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))), region, "decision [183]: region");
+        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#)))?, region, "decision [183]: region");
         let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.clone() });
-        prop_assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#)).map(|account| account.store), Ok(Some(b2)), "decision [389]: B2");
+        prop_assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(b2), "decision [389]: B2");
         let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.clone() });
-        prop_assert_eq!(stated_account("store", &format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#)).map(|account| account.store), Ok(Some(r2)), "decision [389]: R2");
+        prop_assert_eq!(stated_account("store", &format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(r2), "decision [389]: R2");
         let project = Secrets::Doppler(doppler::Project { name: text });
-        let secrets = fault(&with_account(&format!(r#"{{"secrets":{{"doppler.project":{{"name":{written}}}}}}}"#))).map(|document| document.account.and_then(|account| account.secrets));
-        prop_assert_eq!(secrets, Ok(Some(project)), "decision [191]: name");
+        let secrets = golden(&with_account(&format!(r#"{{"secrets":{{"doppler.project":{{"name":{written}}}}}}}"#)))?.account.and_then(|account| account.secrets);
+        prop_assert_eq!(secrets, Some(project), "decision [191]: name");
     }
 
     /// Every domain of one to five labels under the rule, 253 characters at most, is a zone kept as written.
     #[test]
     fn every_domain_under_the_rule_is_a_zone_kept_as_written(
-        labels in list("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", 1..=5).prop_filter("253 characters in all", |labels| labels.join(".").len() <= 253),
+        labels in vec("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", 1..=5).prop_filter("253 characters in all", |labels| labels.join(".").len() <= 253),
     ) {
-        let zone = format!("zone:{}", labels.join("."));
-        prop_assert_eq!(zone.parse::<ZoneId>().map(|kept| kept.to_string()), Ok(zone));
+        let domain = labels.join(".");
+        let zone = format!("zone:{domain}").parse::<ZoneId>();
+        prop_assert_eq!(zone.as_ref().map(|kept| kept.domain.as_ref()), Ok(domain.as_str()));
     }
 
     /// Every domain holding a character that is no lowercase letter, digit, hyphen, or dot, a control character among them, is refused as written, in any label.
     #[test]
     fn every_domain_with_a_character_outside_the_rule_is_refused_as_written(
-        before in list("[a-z0-9]{1,8}", 0..=2),
+        before in vec("[a-z0-9]{1,8}", 0..=2),
         head in "[a-z0-9]{0,8}",
         mark in r"[\x00-,/:-@A-Z\[-`{-\x7Füé]",
         tail in "[a-z0-9]{0,8}",
-        after in list("[a-z0-9]{1,8}", 0..=2),
+        after in vec("[a-z0-9]{1,8}", 0..=2),
     ) {
         let zone = format!("zone:{}", [before, vec![format!("{head}{mark}{tail}")], after].concat().join("."));
         prop_assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone }));
@@ -510,9 +481,9 @@ proptest! {
     /// Every label past 63 characters, digits and inner hyphens among them, is refused as written, in any position.
     #[test]
     fn every_label_past_63_characters_is_refused_as_written(
-        before in list("[a-z0-9]{1,8}", 0..=2),
+        before in vec("[a-z0-9]{1,8}", 0..=2),
         label in "[a-z0-9][a-z0-9-]{62,94}[a-z0-9]",
-        after in list("[a-z0-9]{1,8}", 0..=2),
+        after in vec("[a-z0-9]{1,8}", 0..=2),
     ) {
         let zone = format!("zone:{}", [before, vec![label], after].concat().join("."));
         prop_assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone }));
@@ -525,8 +496,7 @@ proptest! {
     ) {
         let written = serde_json::to_string(&text)?;
         for field in ["visibility", "merge"] {
-            let document = in_account("repository", &format!(r#"{{"github.repository":{{"{field}":{written}}}}}"#));
-            prop_assert_eq!(fault(&document).map(|_| ()), at(&["account", "repository", "github.repository", field]));
+            assert_refused_at(&in_account("repository", &format!(r#"{{"github.repository":{{"{field}":{written}}}}}"#)), ["account", "repository", "github.repository", field], field);
         }
     }
 }
