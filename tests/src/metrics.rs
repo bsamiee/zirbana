@@ -69,7 +69,7 @@ impl<'ast> Visit<'ast> for Counts {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum CensusError {
+enum MetricsError {
     #[error(transparent)]
     Workspace(#[from] cargo_metadata::Error),
     #[error(transparent)]
@@ -90,15 +90,15 @@ fn counted(mut counts: Counts, source: &str) -> Result<Counts, syn::Error> {
     Ok(Counts { files: counts.files + 1, lines: counts.lines + source.lines().count(), wide_lines: counts.wide_lines + wide, ..counts })
 }
 
-fn walked(root: impl AsRef<Path>, held: Counts) -> Result<Counts, CensusError> {
+fn walked(root: impl AsRef<Path>, held: Counts) -> Result<Counts, MetricsError> {
     WalkBuilder::new(root).require_git(false).git_global(false).git_exclude(false).types(TypesBuilder::new().add_defaults().select("rust").build()?).build().try_fold(
         held,
         |counts, entry| match entry? {
-            entry if entry.error().is_some() => Err(CensusError::Ignore { entry }),
+            entry if entry.error().is_some() => Err(MetricsError::Ignore { entry }),
             entry if !entry.file_type().is_some_and(|kind| kind.is_file()) => Ok(counts),
             entry => {
                 let path = entry.into_path();
-                counted(counts, &fs_err::read_to_string(&path)?).map_err(|source| CensusError::Parse { path, source })
+                counted(counts, &fs_err::read_to_string(&path)?).map_err(|source| MetricsError::Parse { path, source })
             }
         },
     )
@@ -232,7 +232,7 @@ fn unparsable_file_is_refused_in_place_of_counted() {
 }
 
 #[test]
-fn walk_counts_the_rust_files_its_ignore_files_keep_with_no_git_folder() -> Result<(), CensusError> {
+fn walk_counts_the_rust_files_its_ignore_files_keep_with_no_git_folder() -> Result<(), MetricsError> {
     let root = tempfile::tempdir()?;
     [
         (".gitignore", "ignored.rs\n"),
@@ -254,7 +254,7 @@ fn walk_refuses_an_ignore_file_it_cannot_read() -> io::Result<()> {
     fs_err::write(root.path().join(".gitignore"), "kept[z-a].rs\n")?;
     fs_err::write(root.path().join("kept.rs"), "pub struct Kept;\n")?;
     let refused = walked(root.path(), Counts::default()).map_err(|error| match error {
-        CensusError::Ignore { entry } => Ok(entry.into_path()),
+        MetricsError::Ignore { entry } => Ok(entry.into_path()),
         other => Err(other.to_string()),
     });
     assert_eq!(refused, Err(Ok(root.path().to_owned())), "a reversed range in .gitignore fails the walk at the folder it governs");
@@ -267,7 +267,7 @@ fn walk_names_the_file_it_cannot_parse() -> io::Result<()> {
     let broken = root.path().join("broken.rs");
     fs_err::write(&broken, "struct {\n")?;
     let refused = walked(root.path(), Counts::default()).map_err(|error| match error {
-        CensusError::Parse { path, source: _ } => Ok(path),
+        MetricsError::Parse { path, source: _ } => Ok(path),
         other => Err(other.to_string()),
     });
     assert_eq!(refused, Err(Ok(broken)), "the parse failure names broken.rs");
@@ -275,7 +275,7 @@ fn walk_names_the_file_it_cannot_parse() -> io::Result<()> {
 }
 
 #[test]
-fn census_matches_its_snapshot() -> Result<(), CensusError> {
+fn metrics_match_their_snapshot() -> Result<(), MetricsError> {
     let members = MetadataCommand::new()
         .no_deps()
         .exec()?
@@ -286,6 +286,6 @@ fn census_matches_its_snapshot() -> Result<(), CensusError> {
             walked(package.manifest_path.with_file_name(""), Counts { dependencies, ..Counts::default() }).map(|counts| (package.name.into_inner(), counts))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_json_snapshot!("census", members) });
+    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_json_snapshot!("metrics", members) });
     Ok(())
 }

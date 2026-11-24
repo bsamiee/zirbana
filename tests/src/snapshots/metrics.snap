@@ -1,5 +1,5 @@
 ---
-source: tests/src/census.rs
+source: tests/src/metrics.rs
 expression: members
 ---
 {
@@ -49,7 +49,7 @@ expression: members
     "dependencies": 10,
     "files": 8,
     "lines": 3393,
-    "wide_lines": 239,
+    "wide_lines": 244,
     "structs": 10,
     "enums": 14,
     "variants": 54,
@@ -133,7 +133,7 @@ expression: members
     "dependencies": 4,
     "files": 1,
     "lines": 197,
-    "wide_lines": 1,
+    "wide_lines": 2,
     "structs": 3,
     "enums": 2,
     "variants": 7,
@@ -146,8 +146,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 23,
     "files": 11,
-    "lines": 6041,
-    "wide_lines": 405,
+    "lines": 6045,
+    "wide_lines": 400,
     "structs": 1,
     "enums": 2,
     "variants": 11,

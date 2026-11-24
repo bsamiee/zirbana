@@ -5,7 +5,7 @@
 //! `research/phase-05-plan.md` section 03 row [07] and section 04.7. The Docker plan's `wanted` takes the deadline as an argument its caller
 //! computes (the plan's 04.7 row [01]): the held label on a recreate, and the instant of the create plus the stated time on a create. The interface
 //! these tests call:
-//! - `zirbana_planner::docker::wanted(backend: &Name, container: &Container<Keep>, system: System, digest: &str, deadline: Option<Timestamp>) ->
+//! - `zirbana_planner::docker::wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &str, deadline: Option<Timestamp>) ->
 //!   Result<Wanted, _>`: the landed function with one more argument, the deadline of an expiring container, which its create body carries as the
 //!   label `zirbana.deadline`, an RFC 3339 instant in UTC (decision [226]), beside `zirbana.time`, its stated time in jiff's friendly form, where
 //!   `renew` is stated (decision [212]); `tests/src/docker.rs` passes `None` at each of its calls once this lands
@@ -43,10 +43,10 @@ use rstest::rstest;
 use zirbana_document::{Container, Document, DocumentError, Scope, decoded};
 use zirbana_planner::docker::{Change, Wanted, carried, planned, wanted};
 use zirbana_planner::supervisor::{Own, Record, kept, renewal};
-use zirbana_resolver::{Keep, Resources, System, resolved};
+use zirbana_resolver::{Keep, Resources, Os, resolved};
 use zirbana_types::Name;
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A digest a pull of `<image>` gave, written by hand.
 const DIGEST: &str = "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
@@ -64,17 +64,17 @@ const NOV_26: Timestamp = Timestamp::constant(1_795_687_200, 0);
 const NEW_YEAR: Timestamp = Timestamp::constant(1_798_761_600, 0);
 
 /// A document of backend `tools` whose `local` holds this one container, decoded.
-fn document(container: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{{"containers":[{container}]}}}}"#).as_bytes()) }
+fn document(container: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"containers":[{container}]}}}}"#).as_bytes()) }
 
 /// The one container `resolved` gives a document on Linux: the one place the suite builds a resolved container, and it reads no field of one.
 fn container(container: &str) -> Result<Container<Keep>, Box<dyn Error>> {
     let Resources { containers, daemons: _, instances: _ } =
-        resolved(&document(container)?, System::Linux).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
+        resolved(&document(container)?, Os::Linux).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
     <[Container<Keep>; 1]>::try_from(containers).map(|[container]| container).map_err(|containers| format!("{} containers where the document declares one", containers.len()).into())
 }
 
 /// What the driver wants for a container of backend `tools` on Linux, pulled at `DIGEST`, with a deadline.
-fn wanted_of(stated: &str, deadline: Option<Timestamp>) -> Result<Wanted, Box<dyn Error>> { Ok(wanted(&Name::try_new("tools")?, &container(stated)?, System::Linux, DIGEST, deadline)?) }
+fn wanted_of(stated: &str, deadline: Option<Timestamp>) -> Result<Wanted, Box<dyn Error>> { Ok(wanted(&Name::try_new("tools")?, &container(stated)?, Os::Linux, DIGEST, deadline)?) }
 
 /// The value of one label a body carries, where it carries one.
 fn label<'body>(body: &'body ContainerCreateBody, key: &str) -> Option<&'body str> { body.labels.as_ref()?.get(key).map(String::as_str) }

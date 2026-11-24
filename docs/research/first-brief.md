@@ -242,7 +242,7 @@ Outside:
 
 ## [11]-[OPEN]
 
-| [INDEX] | [QUESTION]                                           | [SETTLED_BY]                                          |
+| [INDEX] | [QUESTION]                                           | [ANSWERED_BY]                                         |
 | :-----: | :--------------------------------------------------- | :---------------------------------------------------- |
 |  [01]   | Every use of this product, as declaration and result | Planning, before any package is built                 |
 |  [02]   | Default member of each category                      | Comparison on a target machine, from `backend-map.md` |

@@ -373,7 +373,7 @@ fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<St
 }
 
 /// Writes each packed file's size beside its registry's limit, holds the claim against every failure and size, and removes the trial's folder.
-fn settled(trial: Trial, failures: &[String]) -> io::Result<()> {
+fn finish(trial: Trial, failures: &[String]) -> io::Result<()> {
     let limited = |limit: Option<u64>| limit.map_or_else(|| "none published".to_owned(), |limit| format!("{limit} bytes"));
     let mut report = io::stdout().lock();
     trial.sizes.iter().try_for_each(|(file, bytes, limit)| writeln!(report, "{file}: {bytes} bytes, limit {}", limited(*limit)))?;
@@ -391,7 +391,7 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
         let _registry = serving(&here)?;
         managed(&here, "macOS arm64", facts(Platform::MacArm64))?
     };
-    settled(trial, &failures)
+    finish(trial, &failures)
 }
 
 /// Builds the clean Linux image, starts one container of it in place of any a stopped run left under its name, copies the packed files in, and
@@ -424,5 +424,5 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
         let _registry = serving(&place)?;
         managed(&place, docker, facts(platform))?
     };
-    settled(trial, &failures)
+    finish(trial, &failures)
 }

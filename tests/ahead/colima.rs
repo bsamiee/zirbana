@@ -40,7 +40,7 @@ use rstest::rstest;
 use zirbana_document::{Docker, Document, DocumentError, decoded};
 use zirbana_planner::colima::{Guest, Invocation, guest, start};
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// One GiB in bytes.
 const GIB: u64 = 1 << 30;
@@ -49,11 +49,11 @@ const GIB: u64 = 1 << 30;
 const HOME: &str = "/Users/dev";
 
 /// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", ENGINE).as_bytes()) }
+fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", VERSION).as_bytes()) }
 
 /// `docker` of `local` of a document of backend `tools`, with these fields, decoded: the one place the suite reads a field of a document.
 fn docker(fields: &str) -> Result<Docker, Box<dyn Error>> {
-    let document = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{{"docker":{{{fields}}}}}}}"#).as_bytes())?;
+    let document = decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"docker":{{{fields}}}}}}}"#).as_bytes())?;
     Ok(document.local.ok_or("no `local`")?.docker)
 }
 

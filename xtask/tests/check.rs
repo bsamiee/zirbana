@@ -18,7 +18,7 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use xtask::{Command, XtaskError};
 
-const WORKSPACE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = "packages/javascript/zirbana/package.json";
 const DESCRIPTION: &str = "zirbana.schema.json";
 const BUILDERS: &str = "packages/javascript/zirbana/src/generated/zirbana.ts";
@@ -39,7 +39,7 @@ fn written(edits: &[(&str, Edit)]) -> Result<(TempDir, PathBuf), XtaskError> {
     let folder = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let root = folder.path().join("repository");
     fs_err::create_dir_all(root.join(MANIFEST).with_file_name(""))?;
-    fs_err::write(root.join(MANIFEST), format!("{{ \"name\": \"zirbana\", \"version\": \"{WORKSPACE}\" }}\n"))?;
+    fs_err::write(root.join(MANIFEST), format!("{{ \"name\": \"zirbana\", \"version\": \"{VERSION}\" }}\n"))?;
     xtask::run(Command::Write, &root)?;
     edits.iter().try_for_each(|(path, edit)| {
         let path = root.join(path);
@@ -149,11 +149,11 @@ fn generated_folder_removed_fails_check_naming_each_file_write_put_there_until_w
 
 #[rstest]
 #[case::package(MANIFEST, "9.9.9")]
-#[case::prerelease(MANIFEST, "WORKSPACE-rc.1")]
-#[case::surrounding_space(MANIFEST, " WORKSPACE ")]
+#[case::prerelease(MANIFEST, "VERSION-rc.1")]
+#[case::surrounding_space(MANIFEST, " VERSION ")]
 #[case::empty(MANIFEST, "")]
 fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[case] manifest: &str, #[case] version: &str) -> Result<(), XtaskError> {
-    let ((_folder, root), version) = (written(&[])?, version.replace("WORKSPACE", WORKSPACE));
+    let ((_folder, root), version) = (written(&[])?, version.replace("VERSION", VERSION));
     fs_err::write(root.join(manifest), format!("{{ \"version\": \"{version}\" }}\n"))?;
     let checked = xtask::run(Command::Check, &root);
     assert_matches!(&checked, Err(error @ XtaskError::Version { path, found }) if path == Path::new(manifest) && *found == version && error.to_string().contains(manifest), "`{manifest}` stating `{version}`, named in the refusal's text");
@@ -163,12 +163,12 @@ fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[ca
 
 #[rstest]
 #[case::empty(MANIFEST, "", ".")]
-#[case::trailing(MANIFEST, "{ \"version\": \"WORKSPACE\" } {}\n", ".")]
+#[case::trailing(MANIFEST, "{ \"version\": \"VERSION\" } {}\n", ".")]
 #[case::no_version(MANIFEST, "{ \"name\": \"zirbana\" }\n", ".")]
 #[case::version_no_text(MANIFEST, "{ \"version\": 1 }\n", "version")]
 fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] manifest: &str, #[case] text: &str, #[case] field: &str) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[])?;
-    fs_err::write(root.join(manifest), text.replace("WORKSPACE", WORKSPACE))?;
+    fs_err::write(root.join(manifest), text.replace("VERSION", VERSION))?;
     let checked = xtask::run(Command::Check, &root);
     assert_matches!(&checked, Err(error @ XtaskError::Manifest { path, source }) if path == Path::new(manifest) && source.path().to_string() == field && error.to_string().contains(manifest), "`{manifest}` holding {text:?}, at `{field}`, named in the refusal's text");
     assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{manifest}`");

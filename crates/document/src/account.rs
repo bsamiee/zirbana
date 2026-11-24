@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde::de::{Error as _, IntoDeserializer as _, MapAccess};
 use serde_with::serde_as;
 use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
-use zirbana_types::{By, Field, Formed, Forms, Object, Refusal, Subject, Word};
+use zirbana_types::{By, ExternallyTagged, Field, Object, Refusal, Subject, Tagged, Word};
 
-use crate::document::repeated;
+use crate::document::duplicates;
 use crate::{Environment, Ssh};
 
 /// What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179).
@@ -21,20 +21,20 @@ use crate::{Environment, Ssh};
 #[serde(deny_unknown_fields)]
 pub struct Account {
     /// The repository the definition sits in, read from its remote.
-    #[serde_as(deserialize_as = "Option<Formed<Repository>>")]
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Repository>>")]
     pub repository: Option<Repository>,
     /// Zones whose host names routes answer.
-    #[serde_as(deserialize_as = "Vec<Formed<Zone>>")]
+    #[serde_as(deserialize_as = "Vec<ExternallyTagged<Zone>>")]
     #[serde(default)]
     pub zones: Vec<Zone>,
     /// The private network machines join, where they are reached at their public address otherwise.
     #[serde_as(deserialize_as = "Option<Word<Network>>")]
     pub network: Option<Network>,
     /// The secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine.
-    #[serde_as(deserialize_as = "Option<Formed<Secrets>>")]
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Secrets>>")]
     pub secrets: Option<Secrets>,
     /// The bucket that holds stored state, which any environment with machines needs.
-    #[serde_as(deserialize_as = "Option<Formed<Bucket>>")]
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Bucket>>")]
     pub store: Option<Bucket>,
 }
 
@@ -170,7 +170,7 @@ where
     map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &expected)).and_then(|tag| T::deserialize(tag.into_deserializer()))
 }
 
-impl<'de> Forms<'de> for Capacity {
+impl<'de> Tagged<'de> for Capacity {
     const EXPECTED: &'static str = "a capacity: one key of `ssh` or `hetzner.server` holding its fields";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
@@ -182,7 +182,7 @@ impl<'de> Forms<'de> for Capacity {
     }
 }
 
-impl<'de> Forms<'de> for Repository {
+impl<'de> Tagged<'de> for Repository {
     const EXPECTED: &'static str = "a repository: one key `github.repository` holding its fields";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
@@ -193,7 +193,7 @@ impl<'de> Forms<'de> for Repository {
     }
 }
 
-impl<'de> Forms<'de> for Zone {
+impl<'de> Tagged<'de> for Zone {
     const EXPECTED: &'static str = "a zone: one key `cloudflare.zone` holding its fields";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
@@ -204,7 +204,7 @@ impl<'de> Forms<'de> for Zone {
     }
 }
 
-impl<'de> Forms<'de> for Secrets {
+impl<'de> Tagged<'de> for Secrets {
     const EXPECTED: &'static str = "a secret store: one key `doppler.project` holding its fields";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
@@ -215,7 +215,7 @@ impl<'de> Forms<'de> for Secrets {
     }
 }
 
-impl<'de> Forms<'de> for Bucket {
+impl<'de> Tagged<'de> for Bucket {
     const EXPECTED: &'static str = "a bucket: one key of `backblaze.b2` or `cloudflare.r2` holding its fields";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
@@ -231,7 +231,7 @@ impl<'de> Forms<'de> for Bucket {
 /// store, each environment with machines, and with no secret store, each slot of the account, each machine, and each slot of an environment that
 /// holds a vendor's value (decision 162), once per slot.
 pub(crate) fn broken<'document>(account: Option<&'document Account>, environments: &'document [Environment]) -> impl Iterator<Item = Refusal> {
-    let repeats = account.into_iter().flat_map(|account| repeated(account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id), Subject::Account));
+    let repeats = account.into_iter().flat_map(|account| duplicates(account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id), Subject::Account));
     let stated = account.into_iter().flat_map(|Account { repository, zones, network, secrets: _, store }| {
         let held = [(Field::Repository, repository.is_some()), (Field::Zones, !zones.is_empty()), (Field::Network, network.is_some()), (Field::Store, store.is_some())];
         held.into_iter().filter_map(|(field, held)| held.then_some((Subject::Account, field)))

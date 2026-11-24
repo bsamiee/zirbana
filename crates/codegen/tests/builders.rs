@@ -975,7 +975,7 @@ fn builder_name_repeated_in_one_module_is_refused_naming_module_and_builder(#[ca
     let description = rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &shapes);
     assert_matches!(
         generate(&description),
-        Err(CodegenError::Repeat { module, builder }) if (module.as_str(), builder.as_str()) == repeated,
+        Err(CodegenError::Duplicate { module, builder }) if (module.as_str(), builder.as_str()) == repeated,
         "the module that declares one builder name twice, and that name"
     );
 }
@@ -1007,7 +1007,7 @@ fn builder_name_repeated_in_one_module_is_refused_naming_module_and_builder(#[ca
 )]
 #[case::positional_listed_twice(
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend", "backend"]), &json!({})),
-    ("backend", "backend", Fault::Repeated),
+    ("backend", "backend", Fault::Duplicate),
 )]
 #[case::required_positional_after_an_optional_one(
     json!({

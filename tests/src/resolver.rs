@@ -13,7 +13,7 @@ use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, pr
 use proptest::sample::select;
 use rstest::rstest;
 use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Logs, Scope, decoded};
-use zirbana_resolver::{Keep, Resources, System, resolved};
+use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{
     Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe,
 };
@@ -41,7 +41,7 @@ fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
 type Outcome = Result<(), Box<dyn Error>>;
 
 /// An outcome in one order, since no line orders resources or refusals: containers and daemons by identity, refusals by their text.
-fn settled(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, Vec<Refusal>> {
+fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, Vec<Refusal>> {
     outcome
         .map(|Resources { mut containers, mut daemons, instances }| {
             containers.sort_by(|one, other| one.id.cmp(&other.id));
@@ -52,9 +52,9 @@ fn settled(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, Vec<
 }
 
 /// What the resolver gives a document of these `local` fields on a system, settled.
-fn resolving(fields: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
+fn resolving(fields: &str, system: Os) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
     let document = with_local(fields)?;
-    Ok(settled(resolved(&document, system)))
+    Ok(sorted(resolved(&document, system)))
 }
 
 /// A daemon as the resolver gives it, its `keep` resolved.
@@ -97,9 +97,9 @@ fn kept_sync() -> Result<Resolved, Refusal> {
 // --- [GOLDEN]
 
 #[rstest]
-fn bare_document_resolves_with_every_default(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn bare_document_resolves_with_every_default(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
-    assert_eq!(settled(resolved(&document, system)), Ok(only(vec![kept_search()?], vec![kept_sync()?])), "the bare golden document on {system:?}");
+    assert_eq!(sorted(resolved(&document, system)), Ok(only(vec![kept_search()?], vec![kept_sync()?])), "the bare golden document on {system:?}");
     Ok(())
 }
 
@@ -139,7 +139,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         on: None,
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: nev!["net".to_owned()], ..kept_sync()? };
-    assert_eq!(settled(resolved(&document, System::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");
+    assert_eq!(sorted(resolved(&document, Os::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");
     Ok(())
 }
 
@@ -149,7 +149,7 @@ fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor(
     let (name, supervisor) = (Name::try_new("sync")?, Supervisor::Launchd);
     let fields = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After];
     let want = fields.map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: name.clone() }, field, by: By::Supervisor(supervisor) });
-    assert_eq!(settled(resolved(&document, System::Mac)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");
+    assert_eq!(sorted(resolved(&document, Os::Macos)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");
     Ok(())
 }
 
@@ -160,8 +160,8 @@ fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor(
 #[case::local_of_no_field(r#"{"schema":"<version>","backend":"tools","local":{}}"#)]
 #[case::empty_lists(r#"{"schema":"<version>","backend":"tools","local":{"containers":[],"daemons":[]}}"#)]
 #[case::docker_alone(r#"{"schema":"<version>","backend":"tools","local":{"docker":{"start":"login"}}}"#)]
-fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
-    assert_eq!(settled(resolved(&golden(document)?, system)), Ok(only(Vec::new(), Vec::new())), "document: {document} on {system:?}");
+fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+    assert_eq!(sorted(resolved(&golden(document)?, system)), Ok(only(Vec::new(), Vec::new())), "document: {document} on {system:?}");
     Ok(())
 }
 
@@ -232,7 +232,7 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
     #[case] fields: &str,
     #[case(default(Ok))] stated: fn(Keep) -> Result<Keep, Refusal>,
-    #[values(System::Mac, System::Linux)] system: System,
+    #[values(Os::Macos, Os::Linux)] system: Os,
 ) -> Outcome {
     let (local, kept) = (search(fields), kept_search()?);
     let want = Container { keep: stated(kept.keep)?, ..kept };
@@ -243,7 +243,7 @@ fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
 #[rstest]
 #[case::renewed_by_activity(r#","renew":"activity""#, Some(Renew::Activity))]
 #[case::renewed_by_nothing("", None)]
-fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &str, #[case] renew: Option<Renew>, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &str, #[case] renew: Option<Renew>, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let local = search(&format!(r#","lifetime":{{"expiring":{{"time":"2d"{renewal}}}}}"#));
     let want = Container { lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew }, ..kept_search()? };
     assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
@@ -255,7 +255,7 @@ fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &s
 #[case::lifetime_alone(r#","lifetime":"ephemeral""#)]
 #[case::never_stated(r#","lifetime":"ephemeral","keep":{"restart":"never"}"#)]
 #[case::manual_stated(r#","lifetime":"ephemeral","keep":{"start":"manual"}"#)]
-fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] fields: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] fields: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let (local, kept) = (search(fields), kept_search()?);
     let want = Container { lifetime: Lifetime::Ephemeral, keep: Keep { start: Start::Manual, restart: Restart::Never, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
@@ -265,7 +265,7 @@ fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] f
 #[rstest]
 fn every_signal_stops_a_container_on_either_system(
     #[values(Signal::Hup, Signal::Int, Signal::Quit, Signal::Kill, Signal::Usr1, Signal::Usr2, Signal::Term, Signal::Winch)] signal: Signal,
-    #[values(System::Mac, System::Linux)] system: System,
+    #[values(Os::Macos, Os::Linux)] system: Os,
 ) -> Outcome {
     let (local, kept) = (search(&format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#)), kept_search()?);
     let want = Container { keep: Keep { stop: Stop { signal: Some(signal), ..kept.keep.stop }, ..kept.keep }, ..kept };
@@ -291,7 +291,7 @@ fn every_signal_stops_a_container_on_either_system(
 #[case::count_of_an_ephemeral_container(r#","lifetime":"ephemeral","keep":{"attempts":2}"#, vec![Field::Attempts])]
 #[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, vec![Field::Ready])]
 #[case::ready_on_a_request_that_names_no_port(r#","keep":{"ready":{"http":"/health"}}"#, vec![Field::Ready])]
-fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields: &str, #[case] faults: Vec<Field>, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields: &str, #[case] faults: Vec<Field>, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let (local, search) = (search(fields), Name::try_new("search")?);
     let refused = |field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) };
     let want = ordered(faults.into_iter().map(refused));
@@ -304,7 +304,7 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields
 #[rstest]
 #[case::one_nanosecond_past(r#"{"exec":["true"],"within":"9007199254740992ns"}"#)]
 #[case::in_days(r#"{"exec":["true"],"within":"105d"}"#)]
-fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#[case] ready: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#[case] ready: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let local = search(&format!(r#","keep":{{"ready":{ready}}}"#));
     let want = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }];
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
@@ -395,7 +395,7 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
 fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[case] fields: &str,
     #[case(default(Ok))] stated: fn(Resolved) -> Result<Resolved, Refusal>,
-    #[values(System::Mac, System::Linux)] system: System,
+    #[values(Os::Macos, Os::Linux)] system: Os,
 ) -> Outcome {
     let local = sync(fields);
     assert_eq!(resolving(&local, system)?, Ok(only(Vec::new(), vec![stated(kept_sync()?)?])), "local: {local} on {system:?}");
@@ -436,8 +436,8 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
 fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(#[case] fields: &str, #[case] field: Field, #[case] stated: fn(Resolved) -> Result<Resolved, Refusal>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
     let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync }, field, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
-    assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![stated(kept_sync()?)?])), "systemd, local: {local}");
+    assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), vec![stated(kept_sync()?)?])), "systemd, local: {local}");
     Ok(())
 }
 
@@ -447,9 +447,9 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
 ) -> Outcome {
     let (local, kept) = (sync(&format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#)), kept_sync()?);
     let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: kept.id.name.clone() }, field: Field::Signal, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
+    assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
     let want = Daemon { keep: Keep { stop: Stop { signal: Some(signal), ..kept.keep.stop }, ..kept.keep }, ..kept };
-    assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![want])), "systemd, local: {local}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), vec![want])), "systemd, local: {local}");
     Ok(())
 }
 
@@ -465,39 +465,39 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
     let local = format!(r#"{{"daemons":[{daemons}]}}"#);
     let sync = Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? };
     let refused = vec![Refusal::Unhonored { subject: sync, field: Field::After, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
+    assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
     let kept = ids.iter().map(|id| Ok(Daemon { id: id.clone(), command: nev![id.name.to_string()], ..kept_sync()? }));
     let want = kept.chain([Ok(Daemon { after: ids.clone(), ..kept_sync()? })]).collect::<Result<Vec<_>, Refusal>>()?;
-    assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
     Ok(())
 }
 
 #[rstest]
-#[case::user_on_a_mac(System::Mac, r#","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
-#[case::user_on_linux(System::Linux, r#","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
-#[case::user_under_stated_user_scope_on_a_mac(System::Mac, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
-#[case::user_under_stated_user_scope_on_linux(System::Linux, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
+#[case::user_on_a_mac(Os::Macos, r#","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
+#[case::user_on_linux(Os::Linux, r#","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
+#[case::user_under_stated_user_scope_on_a_mac(Os::Macos, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
+#[case::user_under_stated_user_scope_on_linux(Os::Linux, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
 #[case::boot_and_user_on_a_mac(
-    System::Mac,
+    Os::Macos,
     r#","user":"backup","keep":{"start":"boot"}"#,
     vec![(Field::Start, Supervisor::Launchd), (Field::User, Supervisor::Launchd)]
 )]
-#[case::boot_and_user_on_linux(System::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::User, Supervisor::Systemd)])]
-#[case::login_under_system_scope_on_a_mac(System::Mac, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Launchd)])]
-#[case::login_under_system_scope_on_linux(System::Linux, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Systemd)])]
-#[case::request_that_names_no_port_on_a_mac(System::Mac, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Launchd)])]
-#[case::request_that_names_no_port_on_linux(System::Linux, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Systemd)])]
+#[case::boot_and_user_on_linux(Os::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::User, Supervisor::Systemd)])]
+#[case::login_under_system_scope_on_a_mac(Os::Macos, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Launchd)])]
+#[case::login_under_system_scope_on_linux(Os::Linux, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Systemd)])]
+#[case::request_that_names_no_port_on_a_mac(Os::Macos, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Launchd)])]
+#[case::request_that_names_no_port_on_linux(Os::Linux, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Systemd)])]
 #[case::memory_and_processors_beside_open_files_on_a_mac(
-    System::Mac,
+    Os::Macos,
     r#","limits":{"memory":"1GiB","cpus":2,"files":4096}"#,
     vec![(Field::Memory, Supervisor::Launchd), (Field::Cpus, Supervisor::Launchd)]
 )]
 #[case::count_notice_and_interrupt_on_a_mac(
-    System::Mac,
+    Os::Macos,
     r#","keep":{"attempts":3,"ready":"notify","stop":{"signal":"INT"}}"#,
     vec![(Field::Attempts, Supervisor::Launchd), (Field::Ready, Supervisor::Launchd), (Field::Signal, Supervisor::Launchd)]
 )]
-fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] system: System, #[case] fields: &str, #[case] faults: Vec<(Field, Supervisor)>) -> Outcome {
+fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] system: Os, #[case] fields: &str, #[case] faults: Vec<(Field, Supervisor)>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
     let refused = |(field, supervisor)| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync.clone() }, field, by: By::Supervisor(supervisor) };
     let want = ordered(faults.into_iter().map(refused));
@@ -508,9 +508,9 @@ fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] sy
 // --- [TOGETHER]
 
 #[rstest]
-#[case::on_a_mac(System::Mac, Supervisor::Launchd, vec![Field::Start, Field::Attempts])]
-#[case::on_linux(System::Linux, Supervisor::Systemd, Vec::new())]
-fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] system: System, #[case] supervisor: Supervisor, #[case] sync_faults: Vec<Field>) -> Outcome {
+#[case::on_a_mac(Os::Macos, Supervisor::Launchd, vec![Field::Start, Field::Attempts])]
+#[case::on_linux(Os::Linux, Supervisor::Systemd, Vec::new())]
+fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] system: Os, #[case] supervisor: Supervisor, #[case] sync_faults: Vec<Field>) -> Outcome {
     let local = r#"{
         "containers":[
             {"id":"container:cache","image":"<image>"},
@@ -529,7 +529,7 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
 }
 
 #[rstest]
-fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let document = golden(
         r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]},
         "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}}}]}"#,
@@ -539,7 +539,7 @@ fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(S
         Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Start, by: By::Supervisor(Supervisor::Docker) },
         Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
     ];
-    assert_eq!(settled(resolved(&document, system)), Err(ordered(want)), "a refused container beside a refused database on {system:?}");
+    assert_eq!(sorted(resolved(&document, system)), Err(ordered(want)), "a refused container beside a refused database on {system:?}");
     Ok(())
 }
 
@@ -598,7 +598,7 @@ proptest! {
             },
             ..kept_sync()?
         };
-        prop_assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![want])), "local: {}", local);
+        prop_assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), vec![want])), "local: {}", local);
     }
 
     /// A document of containers alone resolves alike on a Mac and on Linux, since Docker keeps a container on both.
@@ -626,6 +626,6 @@ proptest! {
     ) {
         let local = search(&format!(r#"{lifetime},"keep":{{{start}{restart}{attempts}{ready}{stop}}}"#));
         let document = with_local(&local)?;
-        prop_assert_eq!(settled(resolved(&document, System::Mac)), settled(resolved(&document, System::Linux)), "local: {}", local);
+        prop_assert_eq!(sorted(resolved(&document, Os::Macos)), sorted(resolved(&document, Os::Linux)), "local: {}", local);
     }
 }

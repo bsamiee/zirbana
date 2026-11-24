@@ -28,10 +28,10 @@ use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use zirbana_document::{Container, Document, DocumentError, decoded};
 use zirbana_planner::probe::helper;
-use zirbana_resolver::{Keep, System, resolved};
+use zirbana_resolver::{Keep, Os, resolved};
 use zirbana_types::Ready;
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// `curlimages/curl:8.23.0` of 2026-10-28 by its digest (`phase-05-plan.md` 04.3[01]), written as `Rule::Reference` writes an image by digest.
 const PIN: &str = "curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
@@ -40,16 +40,16 @@ const PIN: &str = "curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907
 const TCP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";
 
 /// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", ENGINE).as_bytes()) }
+fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", VERSION).as_bytes()) }
 
 /// A document of a backend whose `local` holds this one container, decoded.
 fn document(backend: &str, container: &str) -> Result<Document, DocumentError> {
-    decoded(format!(r#"{{"schema":"{ENGINE}","backend":"{backend}","local":{{"containers":[{container}]}}}}"#).as_bytes())
+    decoded(format!(r#"{{"schema":"{VERSION}","backend":"{backend}","local":{{"containers":[{container}]}}}}"#).as_bytes())
 }
 
 /// The one container the resolver gives a document on Linux: the only place the suite names the resolver's output.
 fn container(document: &Document) -> Result<Container<Keep>, Box<dyn Error>> {
-    let resources = resolved(document, System::Linux).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
+    let resources = resolved(document, Os::Linux).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
     <[Container<Keep>; 1]>::try_from(resources.containers).map(|[container]| container).map_err(|containers| format!("{} containers where one is declared", containers.len()).into())
 }
 

@@ -15,7 +15,7 @@ pub enum Refusal {
     #[error("{subject} is stated more than once, by {}", fmt::from_fn(|formatter| {
         by.iter().enumerate().try_for_each(|(index, one)| write!(formatter, "{}{one}", if index == 0 { "" } else { ", " }))
     }))]
-    Repeated { subject: Subject, by: BTreeSet<Subject> },
+    Duplicate { subject: Subject, by: BTreeSet<Subject> },
     /// A subject that names another its scope does not hold, the scope boxed so that no variant outgrows the error a decode returns.
     #[error("{subject} names {names}, which {within} does not hold")]
     Unresolved { subject: Subject, names: Subject, within: Box<Subject> },

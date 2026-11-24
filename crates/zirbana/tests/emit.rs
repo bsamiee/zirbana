@@ -13,7 +13,7 @@ use serde_json::Value;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools" };"#;
 const REFUSED: &str = r#"export default { schema: "<version>", backend: "Tools" };"#;
 /// A document longer than the buffers of stdout and of a pipe, so its write reaches the reader before any flush and fills the pipe before Node
@@ -26,7 +26,7 @@ const UNPRINTED: &str = "definition `backend.ts` printed no document: it has no 
 /// Fresh directory holding these files, each `<version>` written as the engine's, removed when dropped.
 fn folder(files: &[(&str, &str)]) -> io::Result<TempDir> {
     let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    files.iter().try_for_each(|(file, text)| fs_err::write(root.path().join(file), text.replace("<version>", ENGINE)))?;
+    files.iter().try_for_each(|(file, text)| fs_err::write(root.path().join(file), text.replace("<version>", VERSION)))?;
     Ok(root)
 }
 
@@ -40,7 +40,7 @@ fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> 
         .flatten()
         .map(|case| -> io::Result<_> {
             let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&case).output()?;
-            let golden = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", ENGINE))?;
+            let golden = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", VERSION))?;
             let printed = serde_json::from_slice::<Value>(&output.stdout).map_err(|error| error.to_string());
             Ok(((case.clone(), ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), printed), (case, Ok(ExitCode::Ok), String::new(), Ok(golden))))
         })
@@ -66,7 +66,7 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_logs_and_warnings_
     written.sort_unstable();
     assert_eq!(
         (ExitCode::try_from(output.status), stdout),
-        (Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","local":{{"daemons":[{{"command":["exporter"],"id":"daemon:exporter"}}]}},"backend":"tools"}}"#).into()),
+        (Ok(ExitCode::Ok), format!(r#"{{"schema":"{VERSION}","local":{{"daemons":[{{"command":["exporter"],"id":"daemon:exporter"}}]}},"backend":"tools"}}"#).into()),
         "status, and the default export alone on stdout, in the key order `JSON.stringify` wrote, which neither sorted keys nor the fields of `Document` follow"
     );
     assert!(
@@ -87,10 +87,10 @@ fn definition_changed_between_two_runs_prints_its_new_document() -> io::Result<(
             .map(|output| (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), String::from_utf8_lossy(&output.stdout).into_owned()))
     };
     let first = emitted()?;
-    fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", ENGINE).replace("tools", "shops"))?;
+    fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", VERSION).replace("tools", "shops"))?;
     assert_eq!(
         [first, emitted()?],
-        [(Ok(ExitCode::Ok), String::new(), format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#)), (Ok(ExitCode::Ok), String::new(), format!(r#"{{"schema":"{ENGINE}","backend":"shops"}}"#))],
+        [(Ok(ExitCode::Ok), String::new(), format!(r#"{{"schema":"{VERSION}","backend":"tools"}}"#)), (Ok(ExitCode::Ok), String::new(), format!(r#"{{"schema":"{VERSION}","backend":"shops"}}"#))],
         "status, an empty stderr, and the document of each run, the second after its definition changed"
     );
     Ok(())
@@ -103,7 +103,7 @@ fn typed_definition_importing_another_typescript_file_prints_its_document_when_t
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).env("NODE_OPTIONS", "--no-experimental-strip-types").output()?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout)),
-        (Ok(ExitCode::Ok), "".into(), format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#).into()),
+        (Ok(ExitCode::Ok), "".into(), format!(r#"{{"schema":"{VERSION}","backend":"tools"}}"#).into()),
         "status, an empty stderr, and the document of a definition whose types Node strips"
     );
     Ok(())
@@ -113,7 +113,7 @@ fn typed_definition_importing_another_typescript_file_prints_its_document_when_t
 fn document_past_the_pipe_buffer_prints_whole_after_its_definition_read_stdin() -> io::Result<()> {
     let root = folder(&[("backend.ts", LONG_DOCUMENT)])?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
-    let document = format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{{"daemons":[{{"id":"daemon:exporter","command":["exporter","{}"]}}]}}}}"#, "a".repeat(200_000));
+    let document = format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"daemons":[{{"id":"daemon:exporter","command":["exporter","{}"]}}]}}}}"#, "a".repeat(200_000));
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout)),
         (Ok(ExitCode::Ok), "".into(), document.into()),

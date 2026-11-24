@@ -5,15 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
-use zirbana_catalog::{Category, Member, ROLE, UNINSTALLABLE, interface};
+use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface};
 use zirbana_document::{Container, Daemon, Document, Queue, Request, Scope};
 use zirbana_types::Supervisor::{Docker, Launchd, Systemd};
 use zirbana_types::{Attempts, By, ExecProbe, Field, Kind, Lifetime, Owner, Ready, Refusal, Restart, Signal, Start, Stop, Subject, Supervisor};
 
 /// Operating system of this computer, which decides the supervisor of its daemons.
 #[derive(Debug, Clone, Copy)]
-pub enum System {
-    Mac,
+pub enum Os {
+    Macos,
     Linux,
 }
 
@@ -75,7 +75,7 @@ pub enum Share {
 /// Resolves `local` on this computer, each field left out at its default and each request of an app a share of a derived instance.
 ///
 /// Every refusal is joined: a value a supervisor cannot honor, an extension no instance can install, and a share's name past its member's limit.
-pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<Refusal>> {
+pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
     // Each field of `keep` that a supervisor refuses, and the values it refuses, by DESIGN 08.2: Docker takes a count of attempts under
     // `on-failure` alone (`research/this-computer.md` 04[04]), and counts a health check's time in nanoseconds a create body holds below 2^53
     // (decision [359]), and no container or daemon states the port of a request that names none (decision [224]).
@@ -100,8 +100,8 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
         (Field::User, &[Launchd, Systemd], |daemon| daemon.scope == Scope::User && daemon.user.is_some()),
     ];
     let supervisor = match system {
-        System::Mac => Launchd,
-        System::Linux => Systemd,
+        Os::Macos => Launchd,
+        Os::Linux => Systemd,
     };
     // `keep` as stated, its start and restart left out at the kept thing's own.
     let kept = |stated: zirbana_types::Keep, start, restart| Keep {
@@ -181,11 +181,11 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
     // holds shorter (decisions [273] and [282]).
     let roles = document.apps.iter().flat_map(|app| {
         app.needs.iter().filter_map(move |(key, request)| match request {
-            Request::Shared(_) => Some(Owner::App { app: app.id.clone(), key: key.clone() }).filter(|owner| owner.to_string().len() > ROLE),
+            Request::Shared(_) => Some(Owner::App { app: app.id.clone(), key: key.clone() }).filter(|owner| owner.to_string().len() > MAX_IDENTIFIER_LENGTH),
             Request::Postgres(_) | Request::Bucket | Request::Cache | Request::Stream | Request::Queue => None,
         })
     });
-    let roles = roles.map(|owner| Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Name, by: By::Limit(ROLE) });
+    let roles = roles.map(|owner| Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Name, by: By::Limit(MAX_IDENTIFIER_LENGTH) });
     NEVec::try_from_vec(unhonored.chain(forced).chain(roles).collect()).map_or(Ok(()), Err)?;
     // One instance per category and member the shares land on, each holding its shares.
     let held = placed.into_iter().fold(BTreeMap::<_, Vec<_>>::new(), |mut held, (category, share)| {

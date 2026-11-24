@@ -328,7 +328,7 @@ Code inside an app cannot be a declaration, and it has a library of its own. Its
 
 The binding contract is defined once, as serialized messages, each one JSON value:
 
-| [INDEX] | [MESSAGE]   | [CARRIES]                                                                                    |
+| [INDEX] | [MESSAGE]   | [HOLDS]                                                                                      |
 | :-----: | :---------- | :------------------------------------------------------------------------------------------- |
 |  [01]   | Envelope    | The store's own row (id as text, read count, enqueued time, headers) and its payload as JSON |
 |  [02]   | Poll result | Work, a cancel with its reason (`timeout` or `shutdown`), or a shutdown                      |

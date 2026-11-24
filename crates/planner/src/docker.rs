@@ -12,7 +12,7 @@ use bollard_stubs::models::{
 };
 use sha2::{Digest as _, Sha256};
 use zirbana_document::Container;
-use zirbana_resolver::{Keep, System};
+use zirbana_resolver::{Keep, Os};
 use zirbana_types::{Attempts, ExecProbe, Lifetime, Name, Ready, Restart, Stop};
 
 const PROJECT: &str = "zirbana.project";
@@ -48,7 +48,7 @@ pub enum Change {
 }
 
 /// The name and create body of one resolved container of `local`, pulled at `digest`, under the defaults of `DESIGN.md` sections 07.1 and 08.2.
-pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, digest: &str) -> Result<Wanted, serde_json::Error> {
+pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &str) -> Result<Wanted, serde_json::Error> {
     let Container { id, image, command, env, lifetime, keep: Keep { start: _, restart, attempts, ready, stop: Stop { signal, within: stop } }, port: _, on: _ } = container;
     let (project, network) = (project(backend), network(backend).name);
     let (renew, auto_remove) = match lifetime {
@@ -96,8 +96,8 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, diges
             log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
             network_mode: Some(network),
             extra_hosts: match system {
-                System::Linux => Some(vec!["host.docker.internal:host-gateway".to_owned()]),
-                System::Mac => None,
+                Os::Linux => Some(vec!["host.docker.internal:host-gateway".to_owned()]),
+                Os::Macos => None,
             },
             ..HostConfig::default()
         }),

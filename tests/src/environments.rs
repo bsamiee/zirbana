@@ -42,7 +42,7 @@ use zirbana_types::{
     By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Rule, Size, Stop, Subject, ZoneId,
 };
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Apps an environment of these tests names: `portfolio` states a process `web` with a port, a process `work` without one, a plain setting, and a secret, and `docs` states no process.
 const APPS: &str = r#"[
@@ -82,7 +82,7 @@ fn document(account: Option<&str>, local: Option<&str>, environments: &str) -> S
     let environments = MACHINES.iter().fold(environments.to_owned(), |text, (token, machine)| text.replace(token, machine));
     let account = account.map_or_default(|account| format!(r#""account":{account},"#));
     let local = local.map_or_default(|local| format!(r#""local":{local},"#));
-    format!(r#"{{"schema":"{ENGINE}","backend":"tools",{account}{local}"apps":{APPS},"environments":{environments}}}"#)
+    format!(r#"{{"schema":"{VERSION}","backend":"tools",{account}{local}"apps":{APPS},"environments":{environments}}}"#)
 }
 
 /// One environment `production` holding these fields, or its identity alone where they are empty.
@@ -123,7 +123,7 @@ fn assert_refusals(got: Option<NEVec<Refusal>>, want: &[Refusal], input: &str) {
 
 /// The one environment of a golden document, with `<version>` written as the engine's.
 fn golden(document: &str) -> Result<Environment, Box<dyn core::error::Error>> {
-    <[Environment; 1]>::try_from(decoded(document.replace("<version>", ENGINE).as_bytes())?.environments)
+    <[Environment; 1]>::try_from(decoded(document.replace("<version>", VERSION).as_bytes())?.environments)
         .map(|[environment]| environment)
         .map_err(|environments| format!("one environment, where the document holds {}", environments.len()).into())
 }
@@ -292,7 +292,7 @@ fn fleet_under_a_cluster_decodes_as_written() -> Result<(), Box<dyn core::error:
     assert_eq!(environment.id, environment_named("fleet")?, "decision [141]: `environment:` and its name");
     let machines = vec![owned("one", "10.0.0.1", None)?, owned("two", "two.fleet.example", Some("ops"))?, owned("three", "2001:db8::3", None)?];
     assert_eq!((environment.machines, environment.on, environment.servers), (machines, None, Some(nev![machine("one")?])), "decisions [147] and [373]: `servers` holds identities");
-    assert_eq!((environment.hosting, environment.scheduling), (Some(Hosting::Own), Some(Scheduling::Cluster)), "decision [156]: the shape holds `'cluster'`");
+    assert_eq!((environment.hosting, environment.scheduling), (Some(Hosting::SelfHosted), Some(Scheduling::Cluster)), "decision [156]: the shape holds `'cluster'`");
     let sessions = Instance { part: Part::Cache, id: Id { name: Name::try_new("sessions")? }, on: Some(machine("two")?), major: None, serves: None, keep: Keep::default() };
     assert_eq!(environment.instances, vec![sessions], "decision [173]: a part by its request word");
     let search = Container {
@@ -315,7 +315,7 @@ fn fleet_under_a_cluster_decodes_as_written() -> Result<(), Box<dyn core::error:
 // --- [ACCEPTED]
 
 #[rstest]
-#[case::own(r#""hosting":"self""#, Hosting::Own)]
+#[case::own(r#""hosting":"self""#, Hosting::SelfHosted)]
 #[case::vendor(r#""hosting":"vendor""#, Hosting::Vendor)]
 #[case::unstated("")]
 fn hosting_decodes_as_written(#[case] fields: &str, #[case(opt)] want: Option<Hosting>) -> Result<(), String> {
@@ -701,7 +701,7 @@ fn one_identity_declared_twice_in_its_scope_is_refused_once_by_that_scope(
     #[case(opt)] scope: Option<&str>,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let by = scope.map_or(Ok(Subject::Backend), |scope| thing(Kind::Environment, scope))?;
-    let want = Refusal::Repeated { subject: thing(kind, name)?, by: BTreeSet::from([by]) };
+    let want = Refusal::Duplicate { subject: thing(kind, name)?, by: BTreeSet::from([by]) };
     assert_eq!(broken(environments)?, Some(nev![want]), "decisions [141], [143], [144], and [158]: unique in its environment, or in the backend where none is named: {environments}");
     Ok(())
 }
@@ -991,7 +991,7 @@ fn routes_of_one_zone_host_and_path_are_refused_once_by_their_environment(
     #[case(opt)] path: Option<&str>,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>","port":7700}}],"routes":{routes}"#);
-    let want = Refusal::Repeated { subject: address("example.com", host, path)?, by: BTreeSet::from([in_production()?]) };
+    let want = Refusal::Duplicate { subject: address("example.com", host, path)?, by: BTreeSet::from([in_production()?]) };
     assert_eq!(broken(&production(&fields))?, Some(nev![want]), "decision [161]: production {fields}");
     Ok(())
 }
@@ -1016,7 +1016,7 @@ fn one_zone_and_host_routed_from_two_environments_is_refused_once_by_both() -> R
         {"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"}]},
         {"id":"environment:staging","containers":[{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search","host":"www"}]}
     ]"#;
-    let want = Refusal::Repeated { subject: address("example.com", Some("www"), None)?, by: BTreeSet::from([in_production()?, thing(Kind::Environment, "staging")?]) };
+    let want = Refusal::Duplicate { subject: address("example.com", Some("www"), None)?, by: BTreeSet::from([in_production()?, thing(Kind::Environment, "staging")?]) };
     assert_eq!(broken(environments)?, Some(nev![want]), "decision [161]: one DNS record whatever the paths, the address its zone and host: {environments}");
     Ok(())
 }
@@ -1044,7 +1044,7 @@ fn set_row_naming_a_secret_is_refused_by_that_row() -> Result<(), Box<dyn core::
 #[case::twice(r#"[{"app":"app:portfolio","values":{"logLevel":"warn"}},{"app":"app:portfolio","values":{"logLevel":"error"}}]"#)]
 #[case::three_times(r#"[{"app":"app:portfolio","values":{"logLevel":"warn"}},{"app":"app:portfolio","values":{"logLevel":"error"}},{"app":"app:portfolio","values":{}}]"#)]
 fn second_set_row_of_one_app_is_refused_once_by_its_environment(#[case] settings: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Refusal::Repeated { subject: Subject::from(Row::Set { app: app("portfolio")? }), by: BTreeSet::from([in_production()?]) };
+    let want = Refusal::Duplicate { subject: Subject::from(Row::Set { app: app("portfolio")? }), by: BTreeSet::from([in_production()?]) };
     assert_eq!(broken(&production(&format!(r#""settings":{settings}"#)))?, Some(nev![want]), "decisions [152] and [373]: one row per app, a row of no value counting: {settings}");
     Ok(())
 }
@@ -1168,7 +1168,7 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), B
     ]"#;
     let want = [
         unresolved(in_production()?, thing(Kind::Machine, "far")?, in_production()?),
-        Refusal::Repeated { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([in_production()?]) },
+        Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([in_production()?]) },
         Refusal::Unhonored { subject: address("example.com", None, None)?, field: Field::Target, by: By::Port },
         Refusal::Unhonored { subject: Subject::from(Row::Set { app: app("portfolio")? }), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret },
         unresolved(thing(Kind::Environment, "staging")?, thing(Kind::Machine, "far")?, thing(Kind::Environment, "staging")?),
@@ -1211,11 +1211,11 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), B
     "the set row of `app:portfolio` holds `stripeKey` in `values`, which `settings` holds as a secret, never written in code nor baked into a build"
 )]
 #[case::host_routed_from_two_environments(
-    || Ok(Refusal::Repeated { subject: address("example.com", Some("www"), None)?, by: BTreeSet::from([in_production()?, thing(Kind::Environment, "staging")?]) }),
+    || Ok(Refusal::Duplicate { subject: address("example.com", Some("www"), None)?, by: BTreeSet::from([in_production()?, thing(Kind::Environment, "staging")?]) }),
     "the route to `www.example.com` is stated more than once, by `environment:production`, `environment:staging`"
 )]
 #[case::instance_twice(
-    || Ok(Refusal::Repeated { subject: thing(Kind::Instance, "main")?, by: BTreeSet::from([in_production()?]) }),
+    || Ok(Refusal::Duplicate { subject: thing(Kind::Instance, "main")?, by: BTreeSet::from([in_production()?]) }),
     "`instance:main` is stated more than once, by `environment:production`"
 )]
 #[case::environment_named_local(

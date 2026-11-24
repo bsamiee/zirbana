@@ -12,9 +12,9 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess};
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
-use zirbana_types::{By, Domain, Field, Formed, Forms, Host, HttpPath, Id, Keep, Key, Kind, Lifetime, Name, Object, Owner, ProcessReference, Refusal, Restart, Row, Subject, Word, ZoneId};
+use zirbana_types::{By, Domain, ExternallyTagged, Field, Host, HttpPath, Id, Keep, Key, Kind, Lifetime, Name, Object, Owner, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Word, ZoneId};
 
-use crate::document::repeated;
+use crate::document::duplicates;
 use crate::{App, Bucket, Capacity, Container, Daemon, Document, Form, Member, Process, Queue, Request, Setting, Zone};
 
 /// An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.
@@ -50,7 +50,7 @@ pub struct Environment {
     #[serde(default)]
     pub members: Vec<Member>,
     /// Where every stateful part of this environment backs up.
-    #[serde_as(deserialize_as = "Option<Formed<Bucket>>")]
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Bucket>>")]
     pub backup: Option<Bucket>,
     /// Instances that need their own values or their own machine, where the requests of the apps derive the rest.
     #[serde_as(deserialize_as = "Vec<Object<Instance>>")]
@@ -91,7 +91,7 @@ pub struct Machine {
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Machine }>,
     /// What it runs on.
-    #[serde_as(deserialize_as = "Formed<Capacity>")]
+    #[serde_as(deserialize_as = "ExternallyTagged<Capacity>")]
     pub capacity: Capacity,
 }
 
@@ -112,7 +112,7 @@ pub struct Ssh {
 pub enum Hosting {
     /// Each part runs on this environment's machines.
     #[serde(rename = "self")]
-    Own,
+    SelfHosted,
     /// Each category takes the one vendor of the backend that offers it.
     Vendor,
 }
@@ -177,7 +177,7 @@ pub enum Serve {
     App(Id<{ Kind::App }>),
 }
 
-impl<'de> Forms<'de> for Serve {
+impl<'de> Tagged<'de> for Serve {
     const EXPECTED: &'static str = "an app's identity, or one key `queue` holding its name";
 
     fn word<E>(word: &str) -> Result<Self, E>
@@ -199,7 +199,7 @@ impl<'de> Forms<'de> for Serve {
 impl<'de> Deserialize<'de> for Serve {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
-        Formed::<Self>::deserialize_as(deserializer)
+        ExternallyTagged::<Self>::deserialize_as(deserializer)
     }
 }
 
@@ -225,7 +225,7 @@ pub struct Route {
     /// Zone whose names it answers.
     pub zone: ZoneId,
     /// What it reaches, at that thing's `port`.
-    #[serde_as(deserialize_as = "Formed<Target>")]
+    #[serde_as(deserialize_as = "ExternallyTagged<Target>")]
     pub target: Target,
     /// Labels under the zone it answers: the zone's apex unless stated.
     #[schemars(with = "Option<String>")]
@@ -245,7 +245,7 @@ pub enum Target {
     Container(Id<{ Kind::Container }>),
 }
 
-impl<'de> Forms<'de> for Target {
+impl<'de> Tagged<'de> for Target {
     const EXPECTED: &'static str = "a process, one object of `app` and `process`, or a container's identity";
 
     fn word<E>(word: &str) -> Result<Self, E>
@@ -311,7 +311,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
             ids.iter().filter(|id| !after.contains_key(*id)).map(|id| Refusal::Unresolved { subject: Subject::from(*daemon), names: Subject::from(*id), within: Box::new(within.clone()) })
         });
         let cycles = after.keys().filter(|daemon| reached(**daemon).is_some_and(|reached| reached.contains(**daemon))).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone() });
-        let repeats = repeated(containers.iter().map(|container| &container.id), within.clone()).chain(repeated(daemons.iter().map(|daemon| &daemon.id), within.clone()));
+        let repeats = duplicates(containers.iter().map(|container| &container.id), within.clone()).chain(duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
         repeats.chain(unplaced).chain(restarts).chain(undeclared).chain(cycles).collect()
     };
     // The app a row of an environment names, or its refusal by that row: an app the backend does not declare, or one its `apps` leaves out.
@@ -384,9 +384,9 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
             };
             iter::chain(unzoned, ported.map_or_else(Some, |ported| (!ported).then_some(Refusal::Unhonored { subject: address, field: Field::Target, by: By::Port })))
         });
-        let twice = repeated(environment.instances.iter().map(|instance| &instance.id), within())
-            .chain(repeated(environment.settings.iter().map(|row| Subject::from(Row::Set { app: row.app.clone() })), within()))
-            .chain(repeated(environment.routes.iter().map(Subject::from), within()));
+        let twice = duplicates(environment.instances.iter().map(|instance| &instance.id), within())
+            .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Set { app: row.app.clone() })), within()))
+            .chain(duplicates(environment.routes.iter().map(Subject::from), within()));
         let rules = outside.chain(unclustered).chain(named).chain(serving).chain(placing).chain(set).chain(routes).chain(twice);
         iter::chain(kept(within(), &environment.machines, &environment.containers, &environment.daemons), rules).collect()
     };
@@ -398,9 +398,9 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
         hosts.entry(address).or_default().insert(environment);
         hosts
     });
-    let hosts = hosts.into_iter().filter(|(_, by)| by.len() > 1).map(|(subject, by)| Refusal::Repeated { subject, by });
-    let named = repeated(environments.iter().map(|environment| &environment.id), Subject::Backend);
-    let machines = repeated(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
+    let hosts = hosts.into_iter().filter(|(_, by)| by.len() > 1).map(|(subject, by)| Refusal::Duplicate { subject, by });
+    let named = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);
+    let machines = duplicates(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
     let local = local.iter().flat_map(move |local| kept(Subject::Local, &[], &local.containers, &local.daemons));
     named.chain(machines).chain(hosts).chain(local).chain(environments.iter().flat_map(each))
 }

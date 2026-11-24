@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 use serde_with::DeserializeAs;
 
 /// A value written as a bare word or as one key holding its fields, read with the path of each field kept.
-pub trait Forms<'de>: Sized {
+pub trait Tagged<'de>: Sized {
     /// What is expected, in words.
     const EXPECTED: &'static str;
 
@@ -27,10 +27,10 @@ pub trait Forms<'de>: Sized {
 
 /// Reads a value with forms, as the field conversion of each field that holds one.
 #[derive(Debug)]
-pub struct Formed<T>(PhantomData<T>);
+pub struct ExternallyTagged<T>(PhantomData<T>);
 
-impl<'de, T> Visitor<'de> for Formed<T>
-where T: Forms<'de>
+impl<'de, T> Visitor<'de> for ExternallyTagged<T>
+where T: Tagged<'de>
 {
     type Value = T;
 
@@ -49,8 +49,8 @@ where T: Forms<'de>
     }
 }
 
-impl<'de, T> DeserializeAs<'de, T> for Formed<T>
-where T: Forms<'de>
+impl<'de, T> DeserializeAs<'de, T> for ExternallyTagged<T>
+where T: Tagged<'de>
 {
     fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
     where D: Deserializer<'de> {

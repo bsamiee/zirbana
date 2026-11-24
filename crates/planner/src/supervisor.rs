@@ -44,7 +44,7 @@ pub enum Status {
 /// A reading of `launchctl list` that states no status: an exit other than 0 and 113, or output with neither key (decision 233).
 #[derive(Debug, thiserror::Error)]
 #[error("`launchctl list {label}` exited {exit} with no status of its job: {output}")]
-pub struct Unread {
+pub struct ParseStatusError {
     label: String,
     exit: i32,
     output: String,
@@ -219,7 +219,7 @@ pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, ho
 
 /// The status of a job from what `launchctl list <label>` printed and its exit (decision 233): exit 113 is unloaded, a `PID` is running, and a
 /// `LastExitStatus` is a wait status of an exit code or a signal.
-pub fn status(label: &str, exit: i32, output: &str) -> Result<Status, Unread> {
+pub fn status(label: &str, exit: i32, output: &str) -> Result<Status, ParseStatusError> {
     // A key of the job's own dictionary sits one tab in, and a key of a nested dictionary two or more.
     let value = |key: &str| output.lines().find_map(|line| line.strip_prefix('\t')?.strip_prefix(key)?.strip_prefix(" = ")?.strip_suffix(';'));
     match (exit, value(r#""PID""#).map(str::parse::<NonZero<u32>>), value(r#""LastExitStatus""#).map(str::parse::<u16>)) {
@@ -230,7 +230,7 @@ pub fn status(label: &str, exit: i32, output: &str) -> Result<Status, Unread> {
             Ok(NonZero::new(low & 0x7F).map_or(Status::Exited { code }, |signal| Status::Signalled { signal }))
         }
         (0, Some(Err(ParseIntError { .. })), _) | (0, None, Some(Err(ParseIntError { .. })) | None) | (i32::MIN..=-1 | 1..=112 | 114..=i32::MAX, _, _) =>
-            Err(Unread { label: label.to_owned(), exit, output: output.to_owned() }),
+            Err(ParseStatusError { label: label.to_owned(), exit, output: output.to_owned() }),
     }
 }
 

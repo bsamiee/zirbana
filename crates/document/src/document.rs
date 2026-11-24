@@ -30,8 +30,8 @@ impl FromStr for Schema {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         /// Release of the engine, the one schema it reads.
-        const ENGINE: &str = env!("CARGO_PKG_VERSION");
-        (s == ENGINE).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() })
+        const VERSION: &str = env!("CARGO_PKG_VERSION");
+        (s == VERSION).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() })
     }
 }
 
@@ -95,11 +95,11 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
 }
 
 /// Each identity, or row by the fields that make it, stated more than once in the scope `by`, once.
-pub(crate) fn repeated<T>(ids: impl Iterator<Item = T>, by: Subject) -> impl Iterator<Item = Refusal>
+pub(crate) fn duplicates<T>(ids: impl Iterator<Item = T>, by: Subject) -> impl Iterator<Item = Refusal>
 where
     T: Ord + Clone,
     Subject: From<T>,
 {
     let (mut seen, mut refused, by) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::from([by]));
-    ids.filter(move |id| !seen.insert(id.clone()) && refused.insert(id.clone())).map(move |id| Refusal::Repeated { subject: Subject::from(id), by: by.clone() })
+    ids.filter(move |id| !seen.insert(id.clone()) && refused.insert(id.clone())).map(move |id| Refusal::Duplicate { subject: Subject::from(id), by: by.clone() })
 }

@@ -8,7 +8,7 @@ yanked  = "deny"
 # Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate
 # that may name the row's crate in its manifest, a row naming only its own crate refuses every
 # dependent, and a row with none refuses the crate outright. What the pure crates link through
-# every edge, direct or not, is a test in `tests/src/census.rs`, since `wrappers` reads direct edges alone.
+# every edge, direct or not, is a test in `tests/src/metrics.rs`, since `wrappers` reads direct edges alone.
 
 [bans]
 multiple-versions             = "deny"

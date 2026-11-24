@@ -6,11 +6,11 @@ use rstest::rstest;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
 use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Restart, Rule, Subject, Supervisor};
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[test]
 fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box<dyn core::error::Error>> {
-    let document = decoded(format!("{{\"schema\":\"{ENGINE}\",\"backend\":\"tools\"}} \n\t").as_bytes())?;
+    let document = decoded(format!("{{\"schema\":\"{VERSION}\",\"backend\":\"tools\"}} \n\t").as_bytes())?;
     let want = Document { schema: Schema, backend: Name::try_new("tools")?, account: None, local: None, apps: Vec::new(), environments: Vec::new() };
     assert_eq!(document, want, "the smallest document, JSON whitespace after it");
     Ok(())
@@ -42,7 +42,7 @@ fn name_outside_the_rule_is_refused_as_written(#[case] name: &str) {
 
 #[test]
 fn schema_of_another_release_is_refused_as_written() {
-    assert_eq!(ENGINE.parse::<Schema>(), Ok(Schema), "the engine's own release");
+    assert_eq!(VERSION.parse::<Schema>(), Ok(Schema), "the engine's own release");
     assert_eq!("9.9.9".parse::<Schema>(), Err(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), "a release no engine of this version printed");
 }
 
@@ -64,21 +64,21 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
     || Ok(Refusal::Value { rule: Rule::Identity(Kind::App), found: "daemon:sync".to_owned() }),
     "`daemon:sync` is not an identity written `app:` and a name"
 )]
-#[case::value_of_another_schema(|| Ok(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"))]
+#[case::value_of_another_schema(|| Ok(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), format!("`9.9.9` is not the schema of this engine, `{VERSION}`"))]
 #[case::repeated_in_local(
-    || Ok(Refusal::Repeated { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([Subject::Local]) }),
+    || Ok(Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([Subject::Local]) }),
     "`container:search` is stated more than once, by `local`"
 )]
 #[case::repeated_in_the_backend(
-    || Ok(Refusal::Repeated { subject: thing(Kind::App, "portfolio")?, by: BTreeSet::from([Subject::Backend]) }),
+    || Ok(Refusal::Duplicate { subject: thing(Kind::App, "portfolio")?, by: BTreeSet::from([Subject::Backend]) }),
     "`app:portfolio` is stated more than once, by the backend"
 )]
 #[case::repeated_by_the_keys_that_yield_it(
-    || Ok(Refusal::Repeated { subject: variable("ZIRBANA_DB_URL")?, by: BTreeSet::from([key("dbUrl")?, key("db")?]) }),
+    || Ok(Refusal::Duplicate { subject: variable("ZIRBANA_DB_URL")?, by: BTreeSet::from([key("dbUrl")?, key("db")?]) }),
     "`ZIRBANA_DB_URL` of `app:portfolio` is stated more than once, by `portfolio.db`, `portfolio.dbUrl`"
 )]
 #[case::repeated_key_of_an_app(
-    || Ok(Refusal::Repeated { subject: key("db")?, by: BTreeSet::from([thing(Kind::App, "portfolio")?]) }),
+    || Ok(Refusal::Duplicate { subject: key("db")?, by: BTreeSet::from([thing(Kind::App, "portfolio")?]) }),
     "`portfolio.db` is stated more than once, by `app:portfolio`"
 )]
 #[case::unresolved_in_local(
@@ -121,24 +121,24 @@ fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Re
 
 #[test]
 fn refused_name_is_printed_as_its_refusal_alone() {
-    let printed = decoded(format!(r#"{{"backend":"Tools","schema":"{ENGINE}"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
+    let printed = decoded(format!(r#"{{"backend":"Tools","schema":"{VERSION}"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
     let want = "backend: `Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most at line 1 column 18";
     assert_eq!(printed, Err(want.to_owned()), "the path, the refusal, and serde_json's place after the name's closing quote, nothing between");
 }
 
 #[rstest]
-#[case::unknown_key(r#"{"schema":"ENGINE","backend":"tools","extra":1}"#, "extra")]
-#[case::refused_name(r#"{"schema":"ENGINE","backend":"Tools"}"#, "backend")]
+#[case::unknown_key(r#"{"schema":"VERSION","backend":"tools","extra":1}"#, "extra")]
+#[case::refused_name(r#"{"schema":"VERSION","backend":"Tools"}"#, "backend")]
 #[case::refused_schema(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema")]
-#[case::prerelease_of_the_engine(r#"{"schema":"ENGINE-rc.1","backend":"tools"}"#, "schema")]
+#[case::prerelease_of_the_engine(r#"{"schema":"VERSION-rc.1","backend":"tools"}"#, "schema")]
 #[case::empty_schema(r#"{"schema":"","backend":"tools"}"#, "schema")]
-#[case::missing_backend(r#"{"schema":"ENGINE"}"#, ".")]
+#[case::missing_backend(r#"{"schema":"VERSION"}"#, ".")]
 #[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
-#[case::input_after_the_document(r#"{"schema":"ENGINE","backend":"tools"} 1"#, ".")]
-#[case::document_as_a_list(r#"["ENGINE","tools",null,[]]"#, ".")]
-#[case::local_as_a_list(r#"{"schema":"ENGINE","backend":"tools","local":[null,[],[]]}"#, "local")]
+#[case::input_after_the_document(r#"{"schema":"VERSION","backend":"tools"} 1"#, ".")]
+#[case::document_as_a_list(r#"["VERSION","tools",null,[]]"#, ".")]
+#[case::local_as_a_list(r#"{"schema":"VERSION","backend":"tools","local":[null,[],[]]}"#, "local")]
 fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) {
-    let refused = decoded(document.replace("ENGINE", ENGINE).as_bytes()).map(|_| ()).map_err(|error| match error {
+    let refused = decoded(document.replace("VERSION", VERSION).as_bytes()).map(|_| ()).map_err(|error| match error {
         DocumentError::Shape(source) => Some(source.path().to_string()),
         DocumentError::Rules(_) => None,
     });
@@ -148,13 +148,13 @@ fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] 
 #[test]
 fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(
-        r#"{{"schema":"{ENGINE}","backend":"tools",
+        r#"{{"schema":"{VERSION}","backend":"tools",
             "local":{{"containers":[{{"id":"container:proxy","image":"<old>"}},{{"id":"container:proxy","image":"<new>"}}]}},
             "apps":[{{"id":"app:portal","source":{{"files":{{"folder":"public"}}}}}},{{"id":"app:portal","source":{{"files":{{"folder":"manual"}}}}}}]}}"#
     );
     let mut want = vec![
-        Refusal::Repeated { subject: thing(Kind::Container, "proxy")?, by: BTreeSet::from([Subject::Local]) },
-        Refusal::Repeated { subject: thing(Kind::App, "portal")?, by: BTreeSet::from([Subject::Backend]) },
+        Refusal::Duplicate { subject: thing(Kind::Container, "proxy")?, by: BTreeSet::from([Subject::Local]) },
+        Refusal::Duplicate { subject: thing(Kind::App, "portal")?, by: BTreeSet::from([Subject::Backend]) },
     ];
     let mut got = match decoded(document.as_bytes()) {
         Err(DocumentError::Rules(refusals)) => Vec::from(refusals),

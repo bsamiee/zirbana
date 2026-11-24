@@ -4,11 +4,11 @@
 
 mod apps;
 mod catalog;
-mod census;
 mod docker;
 mod document;
 mod environments;
+mod local;
+mod metrics;
 mod resolver;
-mod shapes;
 mod supervisor;
 mod vendors;

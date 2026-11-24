@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Unexpected};
 use serde_with::{MapPreventDuplicates, serde_as};
-use zirbana_types::{Command, Formed, Forms, Id, Keep, Kind, Lifetime, Object, Size, Word};
+use zirbana_types::{Command, ExternallyTagged, Id, Keep, Kind, Lifetime, Object, Size, Tagged, Word};
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[serde_as]
@@ -98,7 +98,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>> {
     #[schemars(with = "Vec<String>", length(min = 1))]
     pub command: Command,
     /// Where its program comes from.
-    #[serde_as(deserialize_as = "Formed<Binary>")]
+    #[serde_as(deserialize_as = "ExternallyTagged<Binary>")]
     #[serde(default)]
     pub binary: Binary,
     /// Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3).
@@ -151,7 +151,7 @@ struct Upload {
     file: String,
 }
 
-impl<'de> Forms<'de> for Binary {
+impl<'de> Tagged<'de> for Binary {
     const EXPECTED: &'static str = "`present`, or one key `file` holding a path";
 
     fn word<E>(word: &str) -> Result<Self, E>

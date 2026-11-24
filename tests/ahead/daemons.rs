@@ -12,9 +12,9 @@
 //!   (`zirbana_document::Daemon<zirbana_resolver::Keep>`) beside what its supervisor reads and the `Status` the driver read of its job, against
 //!   `held`, each file the driver read with its bytes, of any name, under the folders of both scopes' supervisor and of the engine, and `loaded`,
 //!   each name under the prefix the supervisor lists as loaded (decision [431])
-//! - `unit_status(unit: &str, exit: i32, output: &str) -> Result<Status, Unread>`: the `Status` that `systemctl show` of `MainPID`, `ExecMainCode`,
+//! - `unit_status(unit: &str, exit: i32, output: &str) -> Result<Status, ParseStatusError>`: the `Status` that `systemctl show` of `MainPID`, `ExecMainCode`,
 //!   `ExecMainStatus`, and `NeedDaemonReload` printed for a unit with that exit code (decision [421]), beside `status` of `launchctl list`, and
-//!   `Unread` naming its command, `systemctl show <unit>`
+//!   `ParseStatusError` naming its command, `systemctl show <unit>`
 //! - `Change::{Load { name, files }, Reload { name, files }, Write { name, files }, Unchanged { name }, Remove { name, files }}`, each `name` a
 //!   daemon's `zirbana.<backend>.<environment>.<name>` (section 08.4 row [01]) as a `String`, `files` of the first three a
 //!   `BTreeMap<PathBuf, Vec<u8>>` of every file the daemon's supervisor reads, and `files` of `Remove` a `BTreeSet<PathBuf>`; `Change` derives
@@ -63,10 +63,10 @@ use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope, decoded};
 use zirbana_planner::supervisor::{Change, Own, Rendered, Status, Unit, kept, planned, unit_status};
-use zirbana_resolver::{Keep, Resources, System, resolved};
+use zirbana_resolver::{Keep, Resources, Os, resolved};
 use zirbana_types::Name;
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Home of the user on the Mac of each launchd case.
 const MAC_HOME: &str = "/Users/dev";
@@ -102,19 +102,19 @@ const ENVIRONMENT: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 const RUNNING: Status = Status::Running { pid: NonZero::new(4_242).unwrap() };
 
 /// A document of backend `tools` whose `local` holds these daemons, decoded.
-fn local(daemons: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{{"daemons":[{daemons}]}}}}"#).as_bytes()) }
+fn local(daemons: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"daemons":[{daemons}]}}}}"#).as_bytes()) }
 
 /// The daemon `sync` of command `/opt/sync/sync --watch`, with these fields after its command.
 fn sync(fields: &str) -> String { format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}"#) }
 
 /// Every daemon `resolved` gives a document on a system: the one place the suite builds a resolved daemon, and it reads no field of one.
-fn resolved_daemons(document: &Document, system: System) -> Result<Vec<Daemon<Keep>>, Box<dyn Error>> {
+fn resolved_daemons(document: &Document, system: Os) -> Result<Vec<Daemon<Keep>>, Box<dyn Error>> {
     let Resources { containers: _, daemons, instances: _ } = resolved(document, system).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
     Ok(daemons)
 }
 
 /// The one daemon of a document on a system.
-fn only(document: &Document, system: System) -> Result<Daemon<Keep>, Box<dyn Error>> {
+fn only(document: &Document, system: Os) -> Result<Daemon<Keep>, Box<dyn Error>> {
     <[Daemon<Keep>; 1]>::try_from(resolved_daemons(document, system)?).map(|[daemon]| daemon).map_err(|daemons| format!("{} daemons where the document declares one", daemons.len()).into())
 }
 
@@ -175,7 +175,7 @@ fn launchd_daemon_is_planned_from_its_bytes_on_disk_and_the_status_of_its_job(
     #[case] status: Status,
     #[case] want: Change,
 ) -> Result<(), Box<dyn Error>> {
-    let daemon = only(&local(&sync(fields))?, System::Mac)?;
+    let daemon = only(&local(&sync(fields))?, Os::Macos)?;
     let files = file.map(|bytes| (AGENT, bytes)).into_iter().collect::<Vec<_>>();
     assert_eq!(plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), status)], &files)?, vec![want], "fields: {fields}, held: {file:?}");
     Ok(())
@@ -183,7 +183,7 @@ fn launchd_daemon_is_planned_from_its_bytes_on_disk_and_the_status_of_its_job(
 
 #[test]
 fn launchd_daemon_under_system_scope_is_planned_in_the_system_folder() -> Result<(), Box<dyn Error>> {
-    let daemon = only(&local(&sync(r#","scope":"system""#))?, System::Mac)?;
+    let daemon = only(&local(&sync(r#","scope":"system""#))?, Os::Macos)?;
     let want = Change::Load { name: SYNC.to_owned(), files: held(&[("/Library/LaunchDaemons/zirbana.tools.local.sync.plist", PLIST)]) };
     // DESIGN 08.3[03]: `/Library/LaunchDaemons` under system scope, whatever the home.
     assert_eq!(plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), Status::Unloaded)], &[])?, vec![want], "a system daemon with no file");
@@ -192,8 +192,8 @@ fn launchd_daemon_under_system_scope_is_planned_in_the_system_folder() -> Result
 
 #[test]
 fn plan_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Result<(), Box<dyn Error>> {
-    let document = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"search-tools","local":{{"daemons":[{{"id":"daemon:indexer","command":["/opt/sync/sync"]}}]}}}}"#).as_bytes())?;
-    let daemon = only(&document, System::Mac)?;
+    let document = decoded(format!(r#"{{"schema":"{VERSION}","backend":"search-tools","local":{{"daemons":[{{"id":"daemon:indexer","command":["/opt/sync/sync"]}}]}}}}"#).as_bytes())?;
+    let daemon = only(&document, Os::Macos)?;
     let changes = planned(
         &Name::try_new("search-tools")?,
         &Name::try_new("home")?,
@@ -262,7 +262,7 @@ fn systemd_daemon_is_planned_from_the_bytes_of_its_unit_and_its_environment_file
     #[case] status: Status,
     #[case] want: Change,
 ) -> Result<(), Box<dyn Error>> {
-    let daemon = only(&local(&sync(fields))?, System::Linux)?;
+    let daemon = only(&local(&sync(fields))?, Os::Linux)?;
     let files = [service.map(|text| (USER_UNIT, text.as_bytes())), environment.map(|text| (USER_ENV, text.as_bytes()))].into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(plan(LINUX_HOME, &[(daemon, sync_unit(), status)], &files)?, vec![want], "fields: {fields}, unit: {service:?}, environment file: {environment:?}");
     Ok(())
@@ -270,7 +270,7 @@ fn systemd_daemon_is_planned_from_the_bytes_of_its_unit_and_its_environment_file
 
 #[test]
 fn systemd_daemon_under_system_scope_is_planned_in_the_system_folders() -> Result<(), Box<dyn Error>> {
-    let daemon = only(&local(&sync(r#","scope":"system""#))?, System::Linux)?;
+    let daemon = only(&local(&sync(r#","scope":"system""#))?, Os::Linux)?;
     let files = held(&[("/etc/systemd/system/zirbana.tools.local.sync.service", SERVICE.as_bytes()), ("/var/lib/zirbana/daemons/zirbana.tools.local.sync.env", ENVIRONMENT.as_bytes())]);
     // DESIGN 08.3[03] and [239]: `/etc/systemd/system`, and the environment file in `/var/lib/zirbana` of decision [205].
     assert_eq!(plan(LINUX_HOME, &[(daemon, sync_unit(), Status::Unloaded)], &[])?, vec![Change::Load { name: SYNC.to_owned(), files }], "a system daemon with no file");
@@ -347,7 +347,7 @@ fn loaded_job_whose_file_is_gone_is_removed() -> Result<(), Box<dyn Error>> {
 // A loaded name a row wants is that row's.
 #[case::wanted(&["zirbana.tools.local.sync"])]
 fn loaded_name_outside_the_prefix_or_wanted_is_no_removal(#[case] loaded: &[&str]) -> Result<(), Box<dyn Error>> {
-    let daemon = only(&local(&sync(""))?, System::Mac)?;
+    let daemon = only(&local(&sync(""))?, Os::Macos)?;
     let want = vec![Change::Unchanged { name: SYNC.to_owned() }];
     assert_eq!(loaded_plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), RUNNING)], &[(AGENT, PLIST)], loaded)?, want, "DESIGN [240], [431]: loaded {loaded:?}");
     Ok(())
@@ -355,7 +355,7 @@ fn loaded_name_outside_the_prefix_or_wanted_is_no_removal(#[case] loaded: &[&str
 
 #[test]
 fn daemon_whose_scope_changed_removes_its_old_file_before_its_change() -> Result<(), Box<dyn Error>> {
-    let daemon = only(&local(&sync(""))?, System::Mac)?;
+    let daemon = only(&local(&sync(""))?, Os::Macos)?;
     let old = "/Library/LaunchDaemons/zirbana.tools.local.sync.plist";
     let want = vec![Change::Remove { name: SYNC.to_owned(), files: paths(&[old]) }, Change::Load { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) }];
     // DESIGN [430]: wanted under user scope, its file held under system scope.
@@ -381,7 +381,7 @@ fn every_daemon_and_every_file_of_its_prefix_takes_one_change_in_byte_order_of_n
            {"id":"daemon:cache","command":["/opt/cache/cache"]}"#,
     )?;
     let mut jobs = BTreeMap::from([("sync", ("<sync>", RUNNING)), ("net", ("<net>", RUNNING)), ("watch", ("<watch>", Status::Unloaded)), ("cache", ("<cache>", Status::Unloaded))]);
-    let wanted = resolved_daemons(&document, System::Mac)?
+    let wanted = resolved_daemons(&document, Os::Macos)?
         .into_iter()
         .map(|daemon| {
             let name = daemon.id.name.to_string();
@@ -472,7 +472,7 @@ proptest! {
     ) {
         let failed = |error: Box<dyn Error>| TestCaseError::fail(error.to_string());
         let rows = wanted.iter().map(|name| format!(r#"{{"id":"daemon:{name}","command":["/opt/{name}"]}}"#)).collect::<Vec<_>>().join(",");
-        let daemons = local(&rows).map_err(|error| TestCaseError::fail(error.to_string())).and_then(|document| resolved_daemons(&document, System::Mac).map_err(failed))?;
+        let daemons = local(&rows).map_err(|error| TestCaseError::fail(error.to_string())).and_then(|document| resolved_daemons(&document, Os::Macos).map_err(failed))?;
         let jobs = daemons.into_iter().map(|daemon| (daemon, Rendered::Launchd(b"<wanted>".to_vec()), Status::Unloaded)).collect::<Vec<_>>();
         let agent = |name: &str| format!("/Users/dev/Library/LaunchAgents/zirbana.{name}.plist");
         let files = stray.iter().map(|name| agent(&format!("tools.local.{name}"))).chain(foreign.iter().map(|name| agent(&format!("shop.local.{name}")))).collect::<Vec<_>>();

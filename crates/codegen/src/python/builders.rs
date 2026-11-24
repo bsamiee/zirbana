@@ -10,7 +10,7 @@ use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use serde_json::Value;
 
-use crate::description::{self, Bare, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Shape, Stand, Tag};
+use crate::description::{self, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, ParameterKind, Shape, Stand, Tag, UnitVariant};
 
 /// Whether `word` is a keyword of Python 3.15, as `keyword.kwlist` lists them, which no class field or parameter can be named.
 fn keyword(word: &str) -> bool {
@@ -101,9 +101,9 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
                 iter::once((name.to_owned(), class)).chain(placed.iter().flat_map(|(_, field, held)| classes(read, module, &field.node, held, false))).collect()
             }
             Shape::Union(members) => members.iter().flat_map(|member| classes(read, module, member, &variant(name, member), true)).collect(),
-            Shape::List { item, filled: _ } => classes(read, module, item, &format!("{name}Item"), false),
+            Shape::List { item, non_empty: _ } => classes(read, module, item, &format!("{name}Item"), false),
             Shape::Map(item) => classes(read, module, item, &format!("{name}Value"), false),
-            Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::Named(_) => Vec::new(),
+            Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::Named(_) => Vec::new(),
         }
     }
     let read = description::read(description)?;
@@ -117,7 +117,7 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
             let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).flat_map(|(name, (_, node))| {
                 let alias = match &node.shape {
                     Shape::Record(_) => None,
-                    Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => Some((
+                    Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => Some((
                         (*name).to_owned(),
                         quote! {
                             type $(*name) = $(typed(&read, module, Some(module), node, false, name))
@@ -185,7 +185,7 @@ fn child(name: &str, tagged: bool, key: &str) -> String { if tagged { format!("{
 fn variant(name: &str, member: &Node<'_>) -> String {
     match &member.shape {
         Shape::Record(fields) => format!("{name}{}", fmt::from_fn(|out| fields.keys().try_for_each(|key| write!(out, "{}", AsUpperCamelCase(key))))),
-        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => name.to_owned(),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => name.to_owned(),
     }
 }
 
@@ -212,16 +212,16 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
     let inner = |item, referring, suffix| typed(read, module, owner, item, referring, &format!("{name}{suffix}"));
     match &node.shape {
         Shape::Null => quote!(None),
-        Shape::Text => quote!(str),
-        Shape::Count => quote!(int),
+        Shape::String => quote!(str),
+        Shape::Integer => quote!(int),
         Shape::Word(word) => quote!($(python::import("typing", "Literal"))[$(quoted(*word))]),
-        Shape::List { item, filled: _ } => quote!($(python::import("collections.abc", "Sequence"))[$(inner(item, referred, "Item"))]),
+        Shape::List { item, non_empty: _ } => quote!($(python::import("collections.abc", "Sequence"))[$(inner(item, referred, "Item"))]),
         Shape::Map(item) => quote!($(python::import("collections.abc", "Mapping"))[str, $(inner(description::valued(read, node, item), false, "Value"))]),
         Shape::Record(_) => named(module, owner, name.to_owned()),
         Shape::Union(members) => {
             let spoken = |member: &Node<'description>| match &member.shape {
                 Shape::Word(word) => Some(*word),
-                Shape::Null | Shape::Text | Shape::Count | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
+                Shape::Null | Shape::String | Shape::Integer | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
             };
             // Runs of words join, and every other member stands alone.
             let members = members.chunk_by(|left, right| spoken(left).is_some() && spoken(right).is_some()).map(|chunk| match chunk {
@@ -252,7 +252,7 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
     // tag holds.
     let members = read.shapes.get(shape).map_or(&[][..], |(_, node)| match &node.shape {
         Shape::Union(members) => members.as_slice(),
-        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
+        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
     });
     let (owner, context) = members
         .iter()
@@ -262,14 +262,14 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
                     && let Some(field) = keys.get(tag) =>
                 Some(match &field.node.shape {
                     Shape::Named(target) => (home(read, target), (*target).to_owned()),
-                    Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) =>
+                    Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) =>
                         (home(read, shape), child(&variant(shape, member), true, tag)),
                 }),
             (Made::Record { tag: None, fields: _ }, Shape::Record(keys)) if keys.len() == fields.len() && fields.iter().all(|(field, _, _)| keys.contains_key(field)) =>
                 Some((home(read, shape), variant(shape, member))),
             (
                 Made::Word(_) | Made::Record { tag: _, fields: _ },
-                Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_),
+                Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_),
             ) => None,
         })
         .unwrap_or_else(|| (home(read, shape), (*shape).to_owned()));
@@ -283,13 +283,13 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
     let picked = |field: &str, placed: &Field<'description>, parameter: &str| {
         let (held, count) = description::referred(read, &placed.node.shape)?;
         let each = match &placed.node.shape {
-            Shape::List { item, filled: _ } => item,
-            Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => &placed.node,
+            Shape::List { item, non_empty: _ } => item,
+            Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => &placed.node,
         };
         let identity = accepted(each, false, field);
         let (item, optional) = match count {
             Count::One => (parameter, !placed.required),
-            Count::List | Count::Filled => ("value", false),
+            Count::List | Count::NonEmpty => ("value", false),
         };
         let cast = python::import("typing", "cast");
         let project = |stand: &Stand<'_>| match stand {
@@ -310,8 +310,8 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
         };
         Some(match (count, placed.required) {
             (Count::One, _) => picked,
-            (Count::List | Count::Filled, true) => quote!([$picked for value in $parameter]),
-            (Count::List | Count::Filled, false) => quote!(None if $parameter is None else [$picked for value in $parameter]),
+            (Count::List | Count::NonEmpty, true) => quote!([$picked for value in $parameter]),
+            (Count::List | Count::NonEmpty, false) => quote!(None if $parameter is None else [$picked for value in $parameter]),
         })
     };
     // The identity this builder makes, which each reference it attaches holds.
@@ -328,12 +328,12 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
         let rows = quote!({key: $(python::import("typing", "cast"))($row, $(kernel("Row"))(row, $reference)) for key, row in $(through.unwrap_or_else(|| quote!($parameter))).items()});
         Some(if placed.required { rows } else { quote!(None if $parameter is None else $rows) })
     };
-    let taken = |(field, placed, place): &&(&str, Field<'description>, Place<'description>)| match place {
-        Place::Name(_) => ("name".to_owned(), placed.node.doc, true, quote!(str)),
-        Place::Argument | Place::Option | Place::Kernel(_) => (spelled(field), placed.node.doc, placed.required && !worded, accepted(&placed.node, true, field)),
+    let taken = |(field, placed, place): &&(&str, Field<'description>, ParameterKind<'description>)| match place {
+        ParameterKind::Name(_) => ("name".to_owned(), placed.node.doc, true, quote!(str)),
+        ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => (spelled(field), placed.node.doc, placed.required && !worded, accepted(&placed.node, true, field)),
     };
-    let passed = fields.iter().filter(|(_, _, place)| !matches!(place, Place::Kernel(_)));
-    let (positional, options): (Vec<_>, Vec<_>) = passed.partition(|(_, _, place)| !matches!(place, Place::Option));
+    let passed = fields.iter().filter(|(_, _, place)| !matches!(place, ParameterKind::Kernel(_)));
+    let (positional, options): (Vec<_>, Vec<_>) = passed.partition(|(_, _, place)| !matches!(place, ParameterKind::Option));
     let (positional, options) = (positional.iter().map(taken).collect::<Vec<_>>(), options.iter().map(taken).collect::<Vec<_>>());
     let stated = |(parameter, _, required, ty): &(String, Option<&str>, bool, python::Tokens)| if *required { quote!($parameter: $ty) } else { quote!($parameter: $ty | None = None) };
     let parameters = positional.iter().map(stated).chain(positional.first().map(|_| quote!(/))).chain(options.first().map(|_| quote!(*))).chain(options.iter().map(stated));
@@ -348,12 +348,12 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
         Made::Record { tag, fields: _ } => {
             let entries = fields.iter().map(|(field, placed, place)| {
                 let value = match place {
-                    Place::Name(_) => own.clone().unwrap_or_default(),
-                    Place::Argument | Place::Option => {
+                    ParameterKind::Name(_) => own.clone().unwrap_or_default(),
+                    ParameterKind::Argument | ParameterKind::Option => {
                         let parameter = spelled(field);
                         printed(field, placed, &parameter).unwrap_or_else(|| quote!($parameter))
                     }
-                    Place::Kernel(fill) => quote!($(kernel(&fill.to_string()))),
+                    ParameterKind::Kernel(fill) => quote!($(kernel(&fill.to_string()))),
                 };
                 quote!($(quoted(*field)): $value)
             });
@@ -368,7 +368,7 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
     let returned = named(module, home(read, shape), (*shape).to_owned());
     // A builder whose word sits in another shape takes an overload returning that word with no argument, and one returning its record with its argument.
     let (head, bare) = match made {
-        Made::Record { tag: Some(Tag { key: _, word: Some(Bare::Apart { shape: bare, doc: _ }) }), fields: _ } => {
+        Made::Record { tag: Some(Tag { key: _, word: Some(UnitVariant::Apart { shape: bare, doc: _ }) }), fields: _ } => {
             let bare = named(module, home(read, bare), (*bare).to_owned());
             let overload = python::import("typing", "overload");
             let given = positional.iter().map(|(parameter, _, _, ty)| quote!($parameter: $ty, /));
@@ -382,7 +382,7 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
                 Some(quote!($bare |$[' '])),
             )
         }
-        Made::Word(_) | Made::Record { tag: Some(Tag { key: _, word: None | Some(Bare::Own) }) | None, fields: _ } => (python::Tokens::new(), None),
+        Made::Word(_) | Made::Record { tag: Some(Tag { key: _, word: None | Some(UnitVariant::Own) }) | None, fields: _ } => (python::Tokens::new(), None),
     };
     quote! {
         $head

@@ -11,10 +11,10 @@ use zirbana_types::{
     Attempts, By, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Rule, Signal, Size, Start, Stop, Subject, TcpProbe,
 };
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", ENGINE).as_bytes())?) }
+fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", VERSION).as_bytes())?) }
 
 #[test]
 fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
@@ -100,12 +100,12 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
             }],
         }),
     };
-    assert_eq!(golden(include_str!("../fixtures/kept/document.json"))?, want, "the rows of the second sketch of `SHAPE.md` section 03.4, under `local`");
+    assert_eq!(golden(include_str!("../fixtures/keep/document.json"))?, want, "the rows of the second sketch of `SHAPE.md` section 03.4, under `local`");
     Ok(())
 }
 
 /// A document whose `local` holds these fields, decoded.
-fn with_local(fields: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{fields}}}"#).as_bytes()) }
+fn with_local(fields: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{fields}}}"#).as_bytes()) }
 
 /// The path of the field a document of these `local` fields is refused at, or what it decoded into.
 fn fault(fields: &str) -> Result<Document, String> {
@@ -421,7 +421,7 @@ fn broken(fields: &str) -> Result<Option<NEVec<Refusal>>, Box<dyn core::error::E
 #[case::daemons(r#"{"id":"daemon:search","command":["search"]}"#, Kind::Daemon)]
 fn one_identity_declared_twice_is_refused_by_its_kind_and_name(#[case] row: &str, #[case] kind: Kind) -> Result<(), Box<dyn core::error::Error>> {
     let fields = format!(r#"{{"{kind}s":[{row},{row}]}}"#);
-    let want = Refusal::Repeated { subject: Subject::Thing { kind, name: Name::try_new("search")? }, by: BTreeSet::from([Subject::Local]) };
+    let want = Refusal::Duplicate { subject: Subject::Thing { kind, name: Name::try_new("search")? }, by: BTreeSet::from([Subject::Local]) };
     assert_eq!(broken(&fields)?, Some(nev![want]), "local: {fields}");
     Ok(())
 }
@@ -430,7 +430,7 @@ fn one_identity_declared_twice_is_refused_by_its_kind_and_name(#[case] row: &str
 fn one_identity_declared_three_times_is_refused_once() -> Result<(), Box<dyn core::error::Error>> {
     let row = r#"{"id":"daemon:search","command":["search"]}"#;
     let fields = format!(r#"{{"daemons":[{row},{row},{row}]}}"#);
-    let want = Refusal::Repeated { subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("search")? }, by: BTreeSet::from([Subject::Local]) };
+    let want = Refusal::Duplicate { subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("search")? }, by: BTreeSet::from([Subject::Local]) };
     assert_eq!(broken(&fields)?, Some(nev![want]), "local: {fields}");
     Ok(())
 }
@@ -551,10 +551,10 @@ fn every_broken_rule_is_reported_together() -> Result<(), Box<dyn core::error::E
     let thing = |kind, name| Name::try_new(name).map(|name| Subject::Thing { kind, name });
     let (scratch, sync, net) = (thing(Kind::Container, "scratch")?, thing(Kind::Daemon, "sync")?, thing(Kind::Daemon, "net")?);
     let mut want = vec![
-        Refusal::Repeated { subject: scratch.clone(), by: BTreeSet::from([Subject::Local]) },
+        Refusal::Duplicate { subject: scratch.clone(), by: BTreeSet::from([Subject::Local]) },
         Refusal::Unhonored { subject: scratch, field: Field::Restart(Restart::Always), by: By::Ephemeral },
-        Refusal::Repeated { subject: sync.clone(), by: BTreeSet::from([Subject::Local]) },
-        Refusal::Repeated { subject: net.clone(), by: BTreeSet::from([Subject::Local]) },
+        Refusal::Duplicate { subject: sync.clone(), by: BTreeSet::from([Subject::Local]) },
+        Refusal::Duplicate { subject: net.clone(), by: BTreeSet::from([Subject::Local]) },
         Refusal::Unresolved { subject: sync, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) },
         Refusal::Unresolved { subject: net, names: thing(Kind::Daemon, "dns")?, within: Box::new(Subject::Local) },
     ];

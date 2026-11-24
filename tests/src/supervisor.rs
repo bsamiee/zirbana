@@ -37,10 +37,10 @@ use proptest::prelude::{Strategy as _, any, prop_assert, prop_assert_eq, prop_on
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope, decoded};
 use zirbana_planner::supervisor::{Own, Status, Unit, kept, property_list, renewed, status, unit};
-use zirbana_resolver::{Keep, Resources, System, resolved};
+use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{Duration, Name};
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Home of the user on the Mac every property list is rendered for.
 const MAC_HOME: &str = "/Users/dev";
@@ -61,15 +61,15 @@ const LINUX_BARE_ENVIRONMENT: &str = include_str!("../fixtures/daemon-user-bare/
 const KEEP_ALIVE_ON_FAILURE: &str = "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n";
 
 /// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", ENGINE).as_bytes()) }
+fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", VERSION).as_bytes()) }
 
 /// A document of backend `tools` whose `local` holds the daemon `sync` of command `/opt/sync/sync --watch`, with these fields after its command.
 fn sync(fields: &str) -> Result<Document, DocumentError> {
-    decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}]}}}}"#).as_bytes())
+    decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}]}}}}"#).as_bytes())
 }
 
 /// The daemon of this name in a document, as `resolved` gives it on a system: the one place the suite builds a resolved daemon and reads a field of it.
-fn daemon_of(document: &Document, system: System, name: &str) -> Result<Daemon<Keep, Scope>, Box<dyn Error>> {
+fn daemon_of(document: &Document, system: Os, name: &str) -> Result<Daemon<Keep, Scope>, Box<dyn Error>> {
     let Resources { containers: _, daemons, instances: _ } = resolved(document, system).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
     let name = Name::try_new(name)?;
     daemons.into_iter().find(|daemon| daemon.id.name == name).ok_or_else(|| format!("no daemon `{name}` resolved").into())
@@ -77,11 +77,11 @@ fn daemon_of(document: &Document, system: System, name: &str) -> Result<Daemon<K
 
 /// The property list of the daemon `sync` of a document in `local`, on a Mac whose user's home is `MAC_HOME`, as text.
 fn plist_of(document: &Document) -> Result<String, Box<dyn Error>> {
-    Ok(String::from_utf8(property_list(&document.backend, &Name::try_new("local")?, &daemon_of(document, System::Mac, "sync")?, Path::new(MAC_HOME))?)?)
+    Ok(String::from_utf8(property_list(&document.backend, &Name::try_new("local")?, &daemon_of(document, Os::Macos, "sync")?, Path::new(MAC_HOME))?)?)
 }
 
 /// The unit of the daemon `sync` of a document in `local`, on Linux whose user's home is `LINUX_HOME`.
-fn unit_of(document: &Document) -> Result<Unit, Box<dyn Error>> { Ok(unit(&document.backend, &Name::try_new("local")?, &daemon_of(document, System::Linux, "sync")?, Path::new(LINUX_HOME))) }
+fn unit_of(document: &Document) -> Result<Unit, Box<dyn Error>> { Ok(unit(&document.backend, &Name::try_new("local")?, &daemon_of(document, Os::Linux, "sync")?, Path::new(LINUX_HOME))) }
 
 /// A golden text with each fragment replaced by the text after it, each fragment found exactly once first, so a row cannot pass on a fragment its golden lacks.
 fn edited(golden: &str, edits: &[(&str, &str)]) -> Result<String, String> {
@@ -247,7 +247,7 @@ fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home
             ("<string>/Users/dev/.zirbana</string>", "<string>/Users/ops/.zirbana</string>"),
         ],
     )?;
-    let daemon = daemon_of(&document, System::Mac, "indexer")?;
+    let daemon = daemon_of(&document, Os::Macos, "indexer")?;
     let rendered = String::from_utf8(property_list(&document.backend, &Name::try_new("home")?, &daemon, Path::new("/Users/ops"))?)?;
     assert_eq!(rendered, want, "DESIGN 08.4[01], [236]: search-tools, home, indexer, /Users/ops");
     Ok(())
@@ -357,7 +357,7 @@ fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Res
             ("StandardError=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log", "StandardError=append:/home/ops/.zirbana/logs/zirbana.search-tools.home.exporter.log"),
         ],
     )?;
-    let daemon = daemon_of(&document, System::Linux, "exporter")?;
+    let daemon = daemon_of(&document, Os::Linux, "exporter")?;
     let rendered = unit(&document.backend, &Name::try_new("home")?, &daemon, Path::new("/home/ops"));
     assert_eq!(sections(&rendered.service), sections(&want), "DESIGN 08.4[01], [236], [239]: search-tools, home, exporter, /home/ops");
     assert_eq!(sections(&rendered.environment), sections(LINUX_BARE_ENVIRONMENT), "environment file of search-tools, home, exporter");

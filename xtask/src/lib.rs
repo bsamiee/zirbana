@@ -14,7 +14,7 @@ use zirbana_codegen::{CodegenError, python, typescript};
 use zirbana_document::Document;
 
 /// Release of the workspace, the one version every package states.
-const WORKSPACE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Writes and checks what the Rust types state: `zirbana.schema.json`, the generated builders, and each package's version.
 #[derive(Debug, Clone, Copy, clap::Parser)]
@@ -38,7 +38,7 @@ pub enum XtaskError {
     Walk(#[from] ignore::Error),
     #[error("`{path}` is not a manifest with a version", path = path.display())]
     Manifest { path: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("`{path}` states version `{found}`, where the workspace states `{WORKSPACE}`", path = path.display())]
+    #[error("`{path}` states version `{found}`, where the workspace states `{VERSION}`", path = path.display())]
     Version { path: PathBuf, found: String },
     #[error("stale, run `cargo xtask write`:{}", fmt::from_fn(|out| paths.iter().try_for_each(|path| write!(out, " `{}`", path.display()))))]
     Stale { paths: NEVec<PathBuf> },
@@ -110,7 +110,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
             let Manifest { version } = Manifest::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
                 .and_then(|decoded| json.end().map(|()| decoded))
                 .map_err(|source| XtaskError::Manifest { path: PathBuf::from(manifest), source: serde_path_to_error::Error::new(track.path(), source) })?;
-            (version == WORKSPACE).ok_or_else(|| XtaskError::Version { path: PathBuf::from(manifest), found: version })?;
+            (version == VERSION).ok_or_else(|| XtaskError::Version { path: PathBuf::from(manifest), found: version })?;
             let stale = wanted
                 .into_iter()
                 .filter_map(|(path, text)| match fs_err::read(root.join(&path)) {

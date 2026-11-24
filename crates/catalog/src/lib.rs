@@ -41,7 +41,7 @@ pub struct Interface {
 
 /// What each category states:
 /// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
-/// - PostgreSQL cuts an identifier past `ROLE` bytes, so a database's owner text stops short of it by `_owner`, leaving its migrator
+/// - PostgreSQL cuts an identifier past `MAX_IDENTIFIER_LENGTH` bytes, so a database's owner text stops short of it by `_owner`, leaving its migrator
 ///   `<owner>_owner` whole (decision 327), a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past 47
 /// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
 #[must_use]
@@ -51,7 +51,7 @@ pub const fn interface(category: Category) -> Interface {
     const CACHE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"];
     const QUEUE: &[&str] = &["STORE", "URL", "NAME"];
     let (instance, limit, properties) = match category {
-        Category::RelationalDatabase => ((category, Member::Postgres), Some(ROLE - "_owner".len()), DATABASE),
+        Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache => ((category, Member::Valkey), None, CACHE),
         Category::Queue => ((Category::RelationalDatabase, Member::Postgres), Some(47), QUEUE),
@@ -78,4 +78,4 @@ pub const UNINSTALLABLE: [&str; 3] = ["timescaledb", "pg_search", "pg_cron"];
 
 /// Longest identifier PostgreSQL keeps, in bytes, past which it cuts a name in silence: the longest owner text of a named queue's request, whose
 /// login role takes that text (decisions 273 and 282).
-pub const ROLE: usize = 63;
+pub const MAX_IDENTIFIER_LENGTH: usize = 63;

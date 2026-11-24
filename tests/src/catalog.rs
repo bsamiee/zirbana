@@ -10,7 +10,7 @@ use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member, image, interface};
 use zirbana_document::{DocumentError, Reference, decoded};
-use zirbana_resolver::{Instance, Resources, Share, System, resolved};
+use zirbana_resolver::{Instance, Os, Resources, Share, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
 
 /// A document of backend `studio` whose `apps` holds these apps, with `<version>` where the schema stands.
@@ -28,7 +28,7 @@ fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
 
 /// What planning a document's text gives on a system: the resources it resolves to, or every refusal of its rules across fields or of its resolving,
 /// in one order.
-fn planned(text: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
+fn planned(text: &str, system: Os) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
     match decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) {
         Ok(document) => Ok(resolved(&document, system).map_err(ordered)),
         Err(DocumentError::Rules(refusals)) => Ok(Err(ordered(refusals))),
@@ -50,7 +50,7 @@ fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
 }
 
 /// What the resolver derives in `local` for a document of these apps, on Linux, where no request's share depends on the system.
-fn derived(apps: &[String]) -> Result<Result<Vec<Instance>, Vec<Refusal>>, DocumentError> { planned(&document(apps), System::Linux).map(instances) }
+fn derived(apps: &[String]) -> Result<Result<Vec<Instance>, Vec<Refusal>>, DocumentError> { planned(&document(apps), Os::Linux).map(instances) }
 
 /// An instance in `local` of this category and member, holding these shares.
 fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Instance {
@@ -111,12 +111,12 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
     let fields = format!(r#""needs":{{"main":{request}}},"settings":{{{settings}}}"#);
     let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},{fields}}}"#)]);
     let want = PROPERTIES.iter().filter(|(property, _)| vocabulary.contains(property)).map(|(property, word)| -> Result<Refusal, Refusal> {
-        Ok(Refusal::Repeated {
+        Ok(Refusal::Duplicate {
             subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: format!("ZIRBANA_MAIN_{property}") },
             by: [Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)].into(),
         })
     });
-    assert_eq!(planned(&text, System::Linux)?.map(|_| ()), Err(ordered(want.collect::<Result<Vec<_>, _>>()?)), "request: {request}");
+    assert_eq!(planned(&text, Os::Linux)?.map(|_| ()), Err(ordered(want.collect::<Result<Vec<_>, _>>()?)), "request: {request}");
     Ok(())
 }
 
@@ -127,7 +127,7 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
 #[case::cache(Category::Cache, &["HOST", "PASSWORD", "PORT", "PREFIX", "URL", "USER"])]
 #[case::queue(Category::Queue, &["NAME", "STORE", "URL"])]
 #[case::stream(Category::Stream, &["NAME", "STORE", "URL"])]
-fn category_gives_exactly_its_vocabulary(#[case] category: Category, #[case] vocabulary: &[&str]) {
+fn category_gives_exactly_its_properties(#[case] category: Category, #[case] vocabulary: &[&str]) {
     let mut properties = interface(category).properties.to_vec();
     properties.sort_unstable();
     assert_eq!(properties, vocabulary, "{category:?}");
@@ -157,7 +157,7 @@ fn member_runs_the_image_its_pin_file_names_by_digest(#[case] member: Member, #[
 // --- [GOLDEN]
 
 #[rstest]
-fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let want = vec![postgres([database("portfolio", "db", &[])?])];
     let derived = planned(include_str!("../fixtures/needs-bare/document.json"), system)?;
     assert_eq!(instances(derived), Ok(want), "the bare golden document on {system:?}");
@@ -168,7 +168,7 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Sys
 /// on PostgreSQL beside each database and a stream on a Valkey instance apart from the cache's, a key two apps state takes two shares, a named
 /// queue two apps pass under two keys takes one, and each database keeps its own extensions.
 #[rstest]
-fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let planned = planned(include_str!("../fixtures/needs-full/document.json"), system)?;
     let resources = planned.map_err(|refusals| format!("refused: {refusals:?}"))?;
     let containers = resources.containers.iter().map(|container| container.id.name.as_ref().to_owned()).collect::<Vec<_>>();
@@ -209,7 +209,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 )]
 #[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"<image>"}]}}"#)]
 fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Result<(), DocumentError> {
-    assert_eq!(planned(text, System::Linux).map(instances)?, Ok(Vec::new()), "document: {text}");
+    assert_eq!(planned(text, Os::Linux).map(instances)?, Ok(Vec::new()), "document: {text}");
     Ok(())
 }
 
@@ -291,7 +291,7 @@ fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Out
 }
 
 #[rstest]
-fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let (queue, named, database) = ("q".repeat(48), "u".repeat(48), "d".repeat(64));
     let inbox = format!(r#""inbox":{{"queue":{{"name":"{named}"}}}}"#);
     let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{queue}":"queue",{inbox}}}"#);
@@ -385,8 +385,8 @@ proptest! {
             by
         });
         let want = sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect());
-        let mac = planned(&text, System::Mac).map(instances)?;
-        prop_assert_eq!(&mac, &planned(&text, System::Linux).map(instances)?, "a Mac and Linux alike: {}", text);
+        let mac = planned(&text, Os::Macos).map(instances)?;
+        prop_assert_eq!(&mac, &planned(&text, Os::Linux).map(instances)?, "a Mac and Linux alike: {}", text);
         prop_assert_eq!(mac, Ok(want), "{}", text);
     }
 

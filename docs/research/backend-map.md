@@ -956,7 +956,7 @@ Rows rest on `[supabase-compose]`, `[firebase]`, and `[bought-github]`. Supabase
 
 Environments are copies of an app with their own config and backing services. Twelve-factor asks every copy to use "the same type and version of each of the backing services" `[12f-parity]`.
 
-| [INDEX] | [KIND]            | [LIVES]                              | [PRODUCTS]                                                          |
+| [INDEX] | [KIND]            | [BELONGS_TO]                         | [PRODUCTS]                                                          |
 | :-----: | :---------------- | :----------------------------------- | :------------------------------------------------------------------ |
 |  [01]   | Production        | As long as a product                 | Everything in sections 03 to 12                                     |
 |  [02]   | Staging           | As long as a product                 | Second stack of one description `[pulumi-stacks]`                   |

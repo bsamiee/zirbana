@@ -13,7 +13,7 @@ use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Form,
 use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
 use zirbana_types::{By, Field, Kind, Name, Refusal, Rule, Subject, ZoneId};
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The secret store of every document here but those check refuses for its absence (decision 162).
 const SECRETS: &str = r#""secrets":{"doppler.project":{"name":"studio"}}"#;
@@ -28,10 +28,10 @@ const ENVIRONMENT: &str = r#"{"id":"environment:production"}"#;
 type Stated = (Vec<Capacity>, Vec<Form>, Vec<Member>, Option<Bucket>);
 
 /// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", ENGINE).as_bytes())?) }
+fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", VERSION).as_bytes())?) }
 
 /// A document of backend `studio` holding these fields beside its schema and name.
-fn backend(fields: &str) -> String { format!(r#"{{"schema":"{ENGINE}","backend":"studio",{fields}}}"#) }
+fn backend(fields: &str) -> String { format!(r#"{{"schema":"{VERSION}","backend":"studio",{fields}}}"#) }
 
 /// A document whose `account` is this object, with no environment.
 fn with_account(account: &str) -> String { backend(&format!(r#""account":{account}"#)) }
@@ -139,7 +139,11 @@ fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core
 
 #[test]
 fn backend_stating_no_account_decodes_with_none() {
-    assert_eq!(fault(&format!(r#"{{"schema":"{ENGINE}","backend":"studio"}}"#)).map(|document| stated(document).0), Ok(None), "`SHAPE.md` section 03.1: a backend with `local` alone needs no account");
+    assert_eq!(
+        fault(&format!(r#"{{"schema":"{VERSION}","backend":"studio"}}"#)).map(|document| stated(document).0),
+        Ok(None),
+        "`SHAPE.md` section 03.1: a backend with `local` alone needs no account"
+    );
 }
 
 #[test]
@@ -421,7 +425,7 @@ fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] 
 #[case::three_times(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
 #[case::twice_around_another(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.org"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
 fn domain_stated_more_than_once_in_zones_is_refused_once_by_the_account(#[case] zones: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Refusal::Repeated { subject: Subject::Zone("zone:example.com".parse()?), by: BTreeSet::from([Subject::Account]) };
+    let want = Refusal::Duplicate { subject: Subject::Zone("zone:example.com".parse()?), by: BTreeSet::from([Subject::Account]) };
     assert_eq!(broken(&in_account("zones", zones))?, Some(nev![want]), "decision [370]: zones: {zones}");
     Ok(())
 }

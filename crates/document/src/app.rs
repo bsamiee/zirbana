@@ -13,9 +13,9 @@ use serde::Deserialize;
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
-use zirbana_types::{By, Field, Formed, Forms, Id, Keep, Key, Kind, Name, Object, Owner, Refusal, Rule, Subject};
+use zirbana_types::{By, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Owner, Refusal, Rule, Subject, Tagged};
 
-use crate::document::repeated;
+use crate::document::duplicates;
 
 /// An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
 #[serde_as]
@@ -27,15 +27,15 @@ pub struct App {
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::App }>,
     /// What the engine builds this app's image from.
-    #[serde_as(deserialize_as = "Formed<Source>")]
+    #[serde_as(deserialize_as = "ExternallyTagged<Source>")]
     pub source: Source,
     /// Each share of a part this app requests, under the key its code reads it by.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Formed<Request>>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, ExternallyTagged<Request>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Request>")]
     pub needs: BTreeMap<Key, Request>,
     /// Each setting this app reads, under its key.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Formed<Setting>>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, ExternallyTagged<Setting>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Setting>")]
     pub settings: BTreeMap<Key, Setting>,
@@ -150,7 +150,7 @@ pub struct Process {
 /// Word of each form of a source, the key of its one entry.
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SourceForm {
+enum SourceTag {
     Node,
     Python,
     Dotnet,
@@ -162,7 +162,7 @@ enum SourceForm {
 /// Word of each part a request names, bare or as the key of its one entry.
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Part {
+enum RequestTag {
     Postgres,
     Bucket,
     Cache,
@@ -173,49 +173,49 @@ enum Part {
 /// Word of each form of a setting, bare or as the key of its one entry.
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SettingForm {
+enum SettingTag {
     Setting,
     Secret,
 }
 
-impl<'de> Forms<'de> for Source {
+impl<'de> Tagged<'de> for Source {
     const EXPECTED: &'static str = "a source: one key of `node`, `python`, `dotnet`, `rust`, `files`, or `image`";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         let form = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
-        match SourceForm::deserialize(form.into_deserializer())? {
-            SourceForm::Node => map.next_value_seed(Object(PhantomData)).map(Base::Node).map(Self::Base),
-            SourceForm::Python => map.next_value_seed(Object(PhantomData)).map(Base::Python).map(Self::Base),
-            SourceForm::Dotnet => map.next_value_seed(Object(PhantomData)).map(Base::Dotnet).map(Self::Base),
-            SourceForm::Rust => map.next_value_seed(Object(PhantomData)).map(Base::Rust).map(Self::Base),
-            SourceForm::Files => map.next_value_seed(Object(PhantomData)).map(Self::Files),
-            SourceForm::Image => map.next_value_seed(Object(PhantomData)).map(Self::Image),
+        match SourceTag::deserialize(form.into_deserializer())? {
+            SourceTag::Node => map.next_value_seed(Object(PhantomData)).map(Base::Node).map(Self::Base),
+            SourceTag::Python => map.next_value_seed(Object(PhantomData)).map(Base::Python).map(Self::Base),
+            SourceTag::Dotnet => map.next_value_seed(Object(PhantomData)).map(Base::Dotnet).map(Self::Base),
+            SourceTag::Rust => map.next_value_seed(Object(PhantomData)).map(Base::Rust).map(Self::Base),
+            SourceTag::Files => map.next_value_seed(Object(PhantomData)).map(Self::Files),
+            SourceTag::Image => map.next_value_seed(Object(PhantomData)).map(Self::Image),
         }
     }
 }
 
-impl<'de> Forms<'de> for Request {
+impl<'de> Tagged<'de> for Request {
     const EXPECTED: &'static str = "a request: `bucket`, `cache`, `stream`, or `queue`, or one key of `postgres` or `queue` holding its fields";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
-        match Part::deserialize(word.into_deserializer())? {
-            Part::Bucket => Ok(Self::Bucket),
-            Part::Cache => Ok(Self::Cache),
-            Part::Stream => Ok(Self::Stream),
-            Part::Queue => Ok(Self::Queue),
-            Part::Postgres => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
+        match RequestTag::deserialize(word.into_deserializer())? {
+            RequestTag::Bucket => Ok(Self::Bucket),
+            RequestTag::Cache => Ok(Self::Cache),
+            RequestTag::Stream => Ok(Self::Stream),
+            RequestTag::Queue => Ok(Self::Queue),
+            RequestTag::Postgres => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         let part = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
-        match Part::deserialize(part.into_deserializer())? {
-            Part::Postgres => map.next_value_seed(Object(PhantomData)).map(Self::Postgres),
-            Part::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Shared),
-            Part::Bucket | Part::Cache | Part::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+        match RequestTag::deserialize(part.into_deserializer())? {
+            RequestTag::Postgres => map.next_value_seed(Object(PhantomData)).map(Self::Postgres),
+            RequestTag::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Shared),
+            RequestTag::Bucket | RequestTag::Cache | RequestTag::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
 }
@@ -233,23 +233,23 @@ impl From<&Request> for Category {
     }
 }
 
-impl<'de> Forms<'de> for Setting {
+impl<'de> Tagged<'de> for Setting {
     const EXPECTED: &'static str = "a setting: `secret`, or one key of `setting` holding its default";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
-        match SettingForm::deserialize(word.into_deserializer())? {
-            SettingForm::Secret => Ok(Self::Secret),
-            SettingForm::Setting => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
+        match SettingTag::deserialize(word.into_deserializer())? {
+            SettingTag::Secret => Ok(Self::Secret),
+            SettingTag::Setting => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         let form = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
-        match SettingForm::deserialize(form.into_deserializer())? {
-            SettingForm::Setting => map.next_value().map(Self::Plain),
-            SettingForm::Secret => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+        match SettingTag::deserialize(form.into_deserializer())? {
+            SettingTag::Setting => map.next_value().map(Self::Plain),
+            SettingTag::Secret => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
 }
@@ -272,8 +272,8 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             variables
         });
         let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1);
-        let shared = shared.map(move |(name, keys)| Refusal::Repeated { subject: variable(name), by: keys.into_iter().map(owner).collect() });
-        let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Repeated { subject: owner(key), by: BTreeSet::from([thing()]) });
+        let shared = shared.map(move |(name, keys)| Refusal::Duplicate { subject: variable(name), by: keys.into_iter().map(owner).collect() });
+        let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Duplicate { subject: owner(key), by: BTreeSet::from([thing()]) });
         // Keys equal but for case, whose shares take one spelling in lower case (decisions [271] and [272]), each named by the first of them.
         let cased = app.needs.keys().chain(app.settings.keys()).fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut cased, key| {
             cased.entry(key.as_ref().to_ascii_lowercase()).or_default().insert(key);
@@ -281,7 +281,7 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         });
         let cased = cased.into_values().filter(|keys| keys.len() > 1).filter_map(move |keys| {
             let by = keys.iter().copied().map(owner).collect();
-            keys.first().map(|first| Refusal::Repeated { subject: owner(first), by })
+            keys.first().map(|first| Refusal::Duplicate { subject: owner(first), by })
         });
         let built = match &app.source {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),
@@ -300,5 +300,5 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         });
         shared.chain(both).chain(cased).chain(unbuilt)
     });
-    repeated(apps.iter().map(|app| &app.id), Subject::Backend).chain(refused)
+    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(refused)
 }

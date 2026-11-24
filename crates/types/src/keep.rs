@@ -16,7 +16,7 @@ use serde::de::{self, Error as _, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, DeserializeFromStr, serde_as};
 
-use crate::{Duration, Formed, Forms, Object, Refusal, Rule, Word};
+use crate::{Duration, ExternallyTagged, Object, Refusal, Rule, Tagged, Word};
 
 /// A program and its arguments, as an argument list.
 pub type Command = NEVec<String>;
@@ -36,7 +36,7 @@ pub struct Keep {
     #[serde_as(deserialize_as = "Word<Attempts>")]
     pub attempts: Attempts,
     /// When a started thing counts as ready, where none makes it ready once started.
-    #[serde_as(deserialize_as = "Option<Formed<Ready>>")]
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Ready>>")]
     pub ready: Option<Ready>,
     /// How it is stopped.
     #[serde_as(deserialize_as = "Object<Stop>")]
@@ -107,7 +107,7 @@ struct Probe {
     within: Duration = waited(),
 }
 
-impl<'de> Forms<'de> for Ready {
+impl<'de> Tagged<'de> for Ready {
     const EXPECTED: &'static str = "`notify`, or one probe of `http`, `tcp`, or `exec` beside an optional `within`";
 
     fn word<E>(word: &str) -> Result<Self, E>
@@ -262,7 +262,7 @@ struct Expiring {
     renew: Option<Renew>,
 }
 
-impl<'de> Forms<'de> for Lifetime {
+impl<'de> Tagged<'de> for Lifetime {
     const EXPECTED: &'static str = "`ephemeral`, `stable`, or one key `expiring` holding its fields";
 
     fn word<E>(word: &str) -> Result<Self, E>
@@ -288,7 +288,7 @@ impl<'de> Forms<'de> for Lifetime {
 impl<'de> Deserialize<'de> for Lifetime {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
-        Formed::<Self>::deserialize_as(deserializer)
+        ExternallyTagged::<Self>::deserialize_as(deserializer)
     }
 }
 
