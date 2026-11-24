@@ -1,0 +1,14 @@
+{
+    "schema": "<version>",
+    "backend": "tools",
+    "account": {
+        "secrets": { "doppler.project": { "name": "tools" } },
+        "store": { "backblaze.b2": { "bucket": "tools-state" } }
+    },
+    "environments": [
+        {
+            "id": "environment:home",
+            "machines": [{ "id": "machine:box", "capacity": { "ssh": { "host": "203.0.113.7" } } }]
+        }
+    ]
+}

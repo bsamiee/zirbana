@@ -1,0 +1,5 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "environments": [{ "id": "environment:production" }]
+}

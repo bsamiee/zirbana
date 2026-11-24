@@ -1,0 +1,67 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "account": {
+        "zones": [{ "cloudflare.zone": { "id": "zone:example.com" } }, { "cloudflare.zone": { "id": "zone:example.org" } }],
+        "secrets": { "doppler.project": { "name": "studio" } },
+        "store": { "backblaze.b2": { "bucket": "studio-state" } }
+    },
+    "apps": [
+        {
+            "id": "app:portfolio",
+            "source": { "node": { "folder": "./apps/portfolio" } },
+            "needs": { "uploads": { "queue": { "name": "uploads" } } },
+            "settings": { "logLevel": { "setting": "info" }, "stripeKey": "secret" },
+            "processes": { "web": { "entry": "dist/server.js", "port": 3000 }, "work": { "entry": "dist/work.js", "replicas": 2 } }
+        },
+        {
+            "id": "app:resize",
+            "source": { "node": { "folder": "./apps/resize" } },
+            "needs": { "inbox": { "queue": { "name": "uploads" } } },
+            "processes": { "work": { "entry": "dist/work.js" } }
+        },
+        { "id": "app:docs", "source": { "files": { "folder": "./apps/docs/public" } } }
+    ],
+    "environments": [
+        {
+            "id": "environment:production",
+            "machines": [
+                { "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7", "user": "deploy" } } },
+                { "id": "machine:box", "capacity": { "ssh": { "host": "box.example.com", "user": "ops" } } }
+            ],
+            "on": "machine:web",
+            "hosting": "vendor",
+            "scheduling": "machine",
+            "instances": [
+                { "part": "postgres", "id": "instance:main", "on": "machine:box", "major": 19, "keep": { "stop": { "within": "1m" } } },
+                { "part": "postgres", "id": "instance:jobs", "serves": ["app:resize", { "queue": { "name": "uploads" } }] }
+            ],
+            "apps": ["app:portfolio", "app:resize"],
+            "place": [{ "process": { "app": "app:portfolio", "process": "work" }, "machine": "machine:box" }],
+            "routes": [
+                { "zone": "zone:example.com", "target": { "app": "app:portfolio", "process": "web" } },
+                { "zone": "zone:example.com", "target": "container:search", "host": "search" },
+                { "zone": "zone:example.org", "target": { "app": "app:portfolio", "process": "web" }, "host": "www.app", "path": "/portfolio" }
+            ],
+            "settings": [{ "app": "app:portfolio", "values": { "logLevel": "warn" } }],
+            "containers": [
+                {
+                    "id": "container:search",
+                    "image": "<image>",
+                    "port": 8080,
+                    "on": "machine:box",
+                    "keep": { "restart": "always", "ready": { "http": "/health" } }
+                }
+            ],
+            "daemons": [
+                {
+                    "id": "daemon:exporter",
+                    "command": ["exporter"],
+                    "binary": { "file": "./bin/exporter" },
+                    "on": "machine:box",
+                    "keep": { "restart": "always", "ready": { "http": ":9100/metrics", "within": "30s" } }
+                }
+            ]
+        }
+    ]
+}
