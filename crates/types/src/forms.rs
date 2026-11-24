@@ -1,11 +1,11 @@
-//! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields; and a record of
-//! named fields, read from an object alone.
+//! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields; a record of
+//! named fields, read from an object alone; and a word, read from a bare word alone.
 
 use core::fmt;
 use core::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, DeserializeSeed, MapAccess, Unexpected, Visitor};
+use serde::de::{self, DeserializeSeed, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::DeserializeAs;
 
@@ -92,5 +92,33 @@ where T: Deserialize<'de>
     fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
     where D: Deserializer<'de> {
         deserializer.deserialize_map(Self(PhantomData))
+    }
+}
+
+/// Reads a fieldless enum from its bare word alone, where a derived enum takes a word as one key holding null too.
+///
+/// It is the field conversion of each field that holds a word.
+#[derive(Debug)]
+pub struct Word<T>(PhantomData<T>);
+
+impl<'de, T> Visitor<'de> for Word<T>
+where T: Deserialize<'de>
+{
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a bare word") }
+
+    fn visit_str<E>(self, v: &str) -> Result<T, E>
+    where E: de::Error {
+        T::deserialize(v.into_deserializer())
+    }
+}
+
+impl<'de, T> DeserializeAs<'de, T> for Word<T>
+where T: Deserialize<'de>
+{
+    fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
+    where D: Deserializer<'de> {
+        deserializer.deserialize_str(Self(PhantomData))
     }
 }

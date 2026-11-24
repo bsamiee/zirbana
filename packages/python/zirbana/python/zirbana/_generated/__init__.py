@@ -156,7 +156,7 @@ class Dotnet(TypedDict):
 type Duration = str
 """A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
 
-Held fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.
+A day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.
 """
 
 class ExecProbe(TypedDict):
@@ -195,7 +195,7 @@ class Keep(TypedDict):
     attempts: NotRequired[Attempts | None]
     """How many starts its supervisor tries."""
     ready: NotRequired[Ready | None]
-    """When a started thing counts as ready."""
+    """When a started thing counts as ready, where none makes it ready once started."""
     restart: NotRequired[Restart | None]
     """Whether it starts again after it exits."""
     start: NotRequired[Start | None]
@@ -241,7 +241,7 @@ class Logs(TypedDict):
     """Output of a daemon, written to a file `tend` rotates."""
 
     max: NotRequired[Size | None]
-    """Size at which the file rotates."""
+    """Size at which the file rotates: 50 MB unless stated."""
 
 class Package(TypedDict):
     """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
@@ -340,9 +340,9 @@ class Stop(TypedDict):
     """How a kept thing is stopped."""
 
     signal: NotRequired[Signal | None]
-    """Signal sent first."""
+    """Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated."""
     within: NotRequired[Duration | None]
-    """How long it may take to exit before it is killed."""
+    """How long it may take to exit before it is killed: 10 seconds unless stated."""
 
 class Structure(TypedDict):
     """Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry."""

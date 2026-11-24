@@ -1,10 +1,12 @@
 //! How a continuously running thing is kept, and when a container stops existing: `keep` and `lifetime`, as a writer states them.
 //!
-//! A field the writer left out stays absent: its default depends on what is kept and where, which the resolver knows.
+//! A field left out takes its type's default, and `start` and `restart` stay absent, since their defaults depend on what is kept, which the resolver
+//! knows.
 
 use core::num::NonZero;
 use core::str::FromStr;
 
+use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use nutype::nutype;
 use schemars::JsonSchema;
@@ -13,7 +15,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected};
 use serde_with::{DeserializeFromStr, serde_as};
 
-use crate::{Duration, Formed, Forms, Refusal, Rule};
+use crate::{Duration, Formed, Forms, Object, Refusal, Rule, Word};
 
 /// A program and its arguments, as an argument list.
 pub type Command = NEVec<String>;
@@ -21,20 +23,22 @@ pub type Command = NEVec<String>;
 /// How a daemon, a container, or an app process is kept.
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Keep {
     /// When it starts.
+    #[serde_as(deserialize_as = "Option<Word<Start>>")]
     pub start: Option<Start>,
     /// Whether it starts again after it exits.
+    #[serde_as(deserialize_as = "Option<Word<Restart>>")]
     pub restart: Option<Restart>,
     /// How many starts its supervisor tries.
-    pub attempts: Option<Attempts>,
-    /// When a started thing counts as ready.
+    pub attempts: Attempts,
+    /// When a started thing counts as ready, where none makes it ready once started.
     #[serde_as(deserialize_as = "Option<Formed<Ready>>")]
-    #[serde(default)]
     pub ready: Option<Ready>,
     /// How it is stopped.
-    pub stop: Option<Stop>,
+    #[serde_as(deserialize_as = "Object<Stop>")]
+    pub stop: Stop,
 }
 
 /// When a kept thing starts.
@@ -63,10 +67,11 @@ pub enum Restart {
 }
 
 /// How many starts a supervisor tries: a count, or no limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Attempts {
     /// No limit.
+    #[default]
     Unlimited,
     #[serde(untagged)]
     Count(NonZero<u32>),
@@ -186,18 +191,16 @@ fn routed(path: &str) -> Result<(), Refusal> {
         .ok_or_else(|| Refusal::Value { rule: Rule::Http, found: path.to_owned() })
 }
 
-// `within` as stated, or as the resolver resolves it. A signal left out stays absent, since each supervisor sends `TERM` or the image's own
-// by itself (decision [378]).
 /// How a kept thing is stopped.
+#[serde_as]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "Stop", bound = "W: JsonSchema + Default")]
-pub struct Stop<W = Option<Duration>> {
-    /// Signal sent first.
+#[serde(default, deny_unknown_fields)]
+pub struct Stop {
+    /// Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated.
+    #[serde_as(deserialize_as = "Option<Word<Signal>>")]
     pub signal: Option<Signal>,
-    /// How long it may take to exit before it is killed.
-    #[serde(default)]
-    pub within: W,
+    /// How long it may take to exit before it is killed: 10 seconds unless stated.
+    pub within: Duration = Duration(SignedDuration::from_secs(10)),
 }
 
 /// A signal that asks a program to stop, by its name without `SIG`.
@@ -215,6 +218,7 @@ pub enum Signal {
 }
 
 /// When a container stops existing.
+#[serde_as]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Lifetime {
@@ -227,6 +231,7 @@ pub enum Lifetime {
         /// Time until it is removed.
         time: Duration,
         /// What renews that time.
+        #[serde_as(deserialize_as = "Option<Word<Renew>>")]
         renew: Option<Renew>,
     },
     /// Removed by a stated act of a person alone.

@@ -1,52 +1,91 @@
-//! What a document breaks: a refusal per rule, each naming its subject.
+//! What a document breaks: one variant per relation, each naming its subjects as typed data.
 
 use core::fmt;
 use std::collections::BTreeSet;
 
-use jiff::SpanFieldwise;
-
 use crate::{Id, Key, Kind, Name, Owner, Restart};
 
-/// A rule a document breaks, with the subject it names.
+/// A relation a document breaks, with the subjects it names.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    /// A value written as text that does not follow its rule, as written.
+    /// Text that does not follow its rule, as written, at the path decode names.
     #[error("`{found}` is not {rule}")]
     Value { rule: Rule, found: String },
-    #[error("`{:#}` is not a span of time above zero", found.0)]
-    Duration { found: SpanFieldwise },
-    /// Two things of one kind declared with one identity.
-    #[error("`{kind}:{name}` is declared more than once")]
-    Repeated { kind: Kind, name: Name },
-    /// An ephemeral container that restarts, where removal at its stop and a restart exclude each other.
-    #[error("`{container}` is ephemeral and restarts `{restart}`, where an ephemeral container restarts `never`")]
-    Restarts { container: Id<{ Kind::Container }>, restart: Restart },
-    /// A daemon that starts after one its environment does not declare.
-    #[error("`{daemon}` starts after `{after}`, which `local` does not declare")]
-    Undeclared { daemon: Id<{ Kind::Daemon }>, after: Id<{ Kind::Daemon }> },
+    /// One identity or derived name stated more than once, `by` its scope or by each subject that yields it.
+    #[error("{subject} is stated more than once, by {}", fmt::from_fn(|formatter| {
+        by.iter().enumerate().try_for_each(|(index, one)| write!(formatter, "{}{one}", if index == 0 { "" } else { ", " }))
+    }))]
+    Repeated { subject: Subject, by: BTreeSet<Subject> },
+    /// A subject that names another its scope does not hold, the scope boxed so that no variant outgrows the error a decode returns.
+    #[error("{subject} names {names}, which {within} does not hold")]
+    Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
+    /// A field, as stated or by default, that a supervisor, PostgreSQL, a member's limit, or another statement refuses.
+    #[error("{subject} holds {field}, {by}")]
+    Unhonored { subject: Subject, field: Field, by: By },
     /// A daemon that starts after itself through `after`, an order no supervisor can keep.
     #[error("`{daemon}` starts after itself, through `after`")]
     Cycle { daemon: Id<{ Kind::Daemon }> },
-    /// Keys of one app that yield one variable, each of which a process reads under that one name.
-    #[error("`{app}` yields `{variable}` from each of its keys {}", fmt::from_fn(|formatter| {
-        keys.iter().enumerate().try_for_each(|(index, key)| write!(formatter, "{}`{key}`", if index == 0 { "" } else { ", " }))
-    }))]
-    Variable { app: Id<{ Kind::App }>, variable: String, keys: BTreeSet<Key> },
-    /// A variable of an app's build that names no plain setting of that app.
-    #[error("`{app}` passes `{setting}` to its build as `{variable}`, {reason}")]
-    Env { app: Id<{ Kind::App }>, variable: String, setting: Key, reason: Unbaked },
-    /// A key an app states under both `needs` and `settings`, where one field of its accessor holds one of them.
-    #[error("`{app}` states `{key}` under both `needs` and `settings`, where one field of its accessor holds one")]
-    Both { app: Id<{ Kind::App }>, key: Key },
-    /// A kept thing whose field, as stated or by default, holds a value its supervisor cannot honor.
-    #[error("`{kind}:{name}` holds a `{field}` that {supervisor} cannot honor")]
-    Unhonored { kind: Kind, name: Name, field: Field, supervisor: Supervisor },
-    /// An extension a database requests that its PostgreSQL cannot install.
-    #[error("`{owner}` requests `{extension}`, which PostgreSQL cannot install")]
-    Extension { owner: Owner, extension: String },
-    /// A share whose name runs past the limit of the member that holds it.
-    #[error("`{owner}` names a share past {limit} characters, the limit of its member")]
-    Share { owner: Owner, limit: usize },
+}
+
+/// What a refusal names: the backend, `local`, a thing a document declares, an app's key or the backend's queue, or a variable an app derives.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Subject {
+    #[display("the backend")]
+    Backend,
+    #[display("`local`")]
+    Local,
+    #[display("`{kind}:{name}`")]
+    Thing { kind: Kind, name: Name },
+    #[display("`{_0}`")]
+    Owner(Owner),
+    #[display("`{name}` of `{app}`")]
+    Variable { app: Id<{ Kind::App }>, name: String },
+}
+
+/// A field a refusal names by its path in the document, holding its value where the sentence names one.
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum Field {
+    #[display("a `keep.start`")]
+    Start,
+    #[display("`{_0}` in `keep.restart`")]
+    Restart(Restart),
+    #[display("a `keep.attempts`")]
+    Attempts,
+    #[display("a `keep.ready`")]
+    Ready,
+    #[display("a `keep.ready.within`")]
+    Within,
+    #[display("a `keep.stop.signal`")]
+    Signal,
+    #[display("a `limits.memory`")]
+    Memory,
+    #[display("a `limits.cpus`")]
+    Cpus,
+    #[display("an `after`")]
+    After,
+    #[display("a `user`")]
+    User,
+    #[display("`{_0}` in `env`")]
+    Env(Key),
+    #[display("`{_0}` in `extensions`")]
+    Extension(String),
+    #[display("a name")]
+    Name,
+}
+
+/// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum By {
+    #[display("which {_0} cannot honor")]
+    Supervisor(Supervisor),
+    #[display("which PostgreSQL cannot install")]
+    Postgres,
+    #[display("past {_0} characters, the limit of its member")]
+    Limit(usize),
+    #[display("where an ephemeral container restarts `never`")]
+    Ephemeral,
+    #[display("which `settings` holds as a secret, and what a build bakes in is public")]
+    Secret,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
@@ -62,40 +101,12 @@ pub enum Rule {
     Http,
     #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
     Size,
+    #[display("a span of time above zero, with no month or year")]
+    Duration,
     #[display("a key: a letter, then letters and digits")]
     Key,
     #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
     Reference,
-}
-
-/// Why a build cannot bake a setting into its output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Unbaked {
-    #[display("which its app does not state")]
-    Unset,
-    #[display("which is a secret, and what a build bakes in is public")]
-    Secret,
-}
-
-/// A field of a container or a daemon that a supervisor can refuse, by its path in the document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Field {
-    #[display("keep.start")]
-    Start,
-    #[display("keep.attempts")]
-    Attempts,
-    #[display("keep.ready")]
-    Ready,
-    #[display("keep.stop.signal")]
-    Signal,
-    #[display("limits.memory")]
-    Memory,
-    #[display("limits.cpus")]
-    Cpus,
-    #[display("after")]
-    After,
-    #[display("user")]
-    User,
 }
 
 /// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.

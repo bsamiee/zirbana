@@ -1,8 +1,10 @@
 //! Documents: what `document` decodes into its model, and what it refuses by field.
 
+use std::collections::BTreeSet;
+
 use rstest::rstest;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
-use zirbana_types::{Kind, Name, Refusal, Rule};
+use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Restart, Rule, Subject, Supervisor};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,6 +55,70 @@ fn refusal_states_what_was_found_and_what_is_accepted() {
     assert_eq!(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }.to_string(), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"), "both releases");
 }
 
+/// `name` of kind `kind`, as a refusal names it.
+fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Ok(Subject::Thing { kind, name: Name::try_new(name)? }) }
+
+/// `portfolio`'s key `key`, as a refusal names it.
+fn key(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
+
+/// `portfolio`'s variable `name`, as a refusal names it.
+fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: name.to_owned() }) }
+
+#[rstest]
+#[case::repeated_in_local(
+    || Ok(Refusal::Repeated { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([Subject::Local]) }),
+    "`container:search` is stated more than once, by `local`"
+)]
+#[case::repeated_in_the_backend(
+    || Ok(Refusal::Repeated { subject: thing(Kind::App, "portfolio")?, by: BTreeSet::from([Subject::Backend]) }),
+    "`app:portfolio` is stated more than once, by the backend"
+)]
+#[case::repeated_by_the_keys_that_yield_it(
+    || Ok(Refusal::Repeated { subject: variable("ZIRBANA_DB_URL")?, by: BTreeSet::from([key("dbUrl")?, key("db")?]) }),
+    "`ZIRBANA_DB_URL` of `app:portfolio` is stated more than once, by `portfolio.db`, `portfolio.dbUrl`"
+)]
+#[case::repeated_key_of_an_app(
+    || Ok(Refusal::Repeated { subject: key("db")?, by: BTreeSet::from([thing(Kind::App, "portfolio")?]) }),
+    "`portfolio.db` is stated more than once, by `app:portfolio`"
+)]
+#[case::unresolved_in_local(
+    || Ok(Refusal::Unresolved { subject: thing(Kind::Daemon, "sync")?, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) }),
+    "`daemon:sync` names `daemon:vpn`, which `local` does not hold"
+)]
+#[case::unresolved_in_an_app(
+    || Ok(Refusal::Unresolved { subject: variable("API_URL")?, names: key("apiUrl")?, within: Box::new(thing(Kind::App, "portfolio")?) }),
+    "`API_URL` of `app:portfolio` names `portfolio.apiUrl`, which `app:portfolio` does not hold"
+)]
+#[case::unhonored_by_launchd(
+    || Ok(Refusal::Unhonored { subject: thing(Kind::Daemon, "sync")?, field: Field::Signal, by: By::Supervisor(Supervisor::Launchd) }),
+    "`daemon:sync` holds a `keep.stop.signal`, which launchd cannot honor"
+)]
+#[case::unhonored_by_docker(
+    || Ok(Refusal::Unhonored { subject: thing(Kind::Container, "search")?, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }),
+    "`container:search` holds a `keep.ready.within`, which Docker cannot honor"
+)]
+#[case::unhonored_by_an_ephemeral_lifetime(
+    || Ok(Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart(Restart::OnFailure), by: By::Ephemeral }),
+    "`container:scratch` holds `on-failure` in `keep.restart`, where an ephemeral container restarts `never`"
+)]
+#[case::unhonored_by_a_secret(
+    || Ok(Refusal::Unhonored { subject: variable("STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret }),
+    "`STRIPE_KEY` of `app:portfolio` holds `stripeKey` in `env`, which `settings` holds as a secret, and what a build bakes in is public"
+)]
+#[case::unhonored_by_postgres(
+    || Ok(Refusal::Unhonored { subject: key("db")?, field: Field::Extension("timescaledb".to_owned()), by: By::Postgres }),
+    "`portfolio.db` holds `timescaledb` in `extensions`, which PostgreSQL cannot install"
+)]
+#[case::unhonored_by_a_members_limit(
+    || Ok(Refusal::Unhonored { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), field: Field::Name, by: By::Limit(47) }),
+    "`uploads` holds a name, past 47 characters, the limit of its member"
+)]
+#[case::cycle(|| Ok(Refusal::Cycle { daemon: Id { name: Name::try_new("sync")? } }), "`daemon:sync` starts after itself, through `after`")]
+fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: &str) -> Result<(), Refusal> {
+    assert_eq!(refusal()?.to_string(), want, "decision [387]: each relation names its subjects");
+    Ok(())
+}
+
 #[test]
 fn refused_name_is_printed_as_its_refusal_alone() {
     let printed = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"Tools"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
@@ -86,8 +152,10 @@ fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(),
             "local":{{"containers":[{{"id":"container:proxy","image":"<old>"}},{{"id":"container:proxy","image":"<new>"}}]}},
             "apps":[{{"id":"app:portal","source":{{"files":{{"folder":"public"}}}}}},{{"id":"app:portal","source":{{"files":{{"folder":"manual"}}}}}}]}}"#
     );
-    let (proxy, portal) = (Name::try_new("proxy")?, Name::try_new("portal")?);
-    let want = [Refusal::Repeated { kind: Kind::Container, name: proxy }, Refusal::Repeated { kind: Kind::App, name: portal }];
+    let want = [
+        Refusal::Repeated { subject: thing(Kind::Container, "proxy")?, by: BTreeSet::from([Subject::Local]) },
+        Refusal::Repeated { subject: thing(Kind::App, "portal")?, by: BTreeSet::from([Subject::Backend]) },
+    ];
     let got = match decoded(document.as_bytes()) {
         Err(DocumentError::Rules(refusals)) => Vec::from(refusals),
         Ok(_) => Vec::new(),

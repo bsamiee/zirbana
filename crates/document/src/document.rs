@@ -15,7 +15,7 @@ use serde::de::DeserializeSeed as _;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
 use serde_with::serde_as;
-use zirbana_types::{Id, Kind, Name, Object, Refusal, Rule};
+use zirbana_types::{Id, Kind, Name, Object, Refusal, Rule, Subject};
 
 use crate::{App, Local, app, local};
 
@@ -85,8 +85,9 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
 }
 
-/// Each identity of one kind declared more than once, once.
-pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
-    let (mut seen, mut refused) = (BTreeSet::new(), BTreeSet::new());
-    ids.filter(move |id| !seen.insert(*id) && refused.insert(*id)).map(|id| Refusal::Repeated { kind: KIND, name: id.name.clone() })
+/// Each identity of one kind declared more than once in the scope `by`, once.
+pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>, by: Subject) -> impl Iterator<Item = Refusal> {
+    let (mut seen, mut refused, by) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::from([by]));
+    let repeated = ids.filter(move |id| !seen.insert(*id) && refused.insert(*id));
+    repeated.map(move |id| Refusal::Repeated { subject: Subject::Thing { kind: KIND, name: id.name.clone() }, by: by.clone() })
 }

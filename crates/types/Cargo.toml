@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 bytesize.workspace = true
-derive_more.workspace = true
+derive_more = { workspace = true, features = ["as_ref"] }
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 nutype.workspace = true

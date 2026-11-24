@@ -34,7 +34,7 @@ fn keyed(key: &str) -> Result<(), Refusal> {
 }
 
 /// Kind of a thing a document declares, whose word opens its identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ConstParamTy, derive_more::Display, derive_more::FromStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ConstParamTy, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
 pub enum Kind {
@@ -62,7 +62,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
     }
 }
 
-/// Identity of a request: an unnamed one is its app's alone under `<app>.<key>`, and a named one belongs to the backend under its name.
+/// Identity of a key an app states, under `needs` or `settings`, written `<app>.<key>`, or of a queue the backend owns, under its name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Owner {
     #[display("{}.{key}", app.name)]

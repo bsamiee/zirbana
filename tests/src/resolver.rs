@@ -5,16 +5,15 @@ use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use bytesize::ByteSize;
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nev};
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Scope, decoded};
+use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Logs, Scope, decoded};
 use zirbana_resolver::{Keep, Resources, System, resolved};
-use zirbana_types::{Attempts, Duration, ExecProbe, Field, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Supervisor, TcpProbe};
+use zirbana_types::{Attempts, By, Duration, ExecProbe, Field, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,8 +59,8 @@ fn resolving(fields: &str, system: System) -> Result<Settled, DocumentError> {
     Ok(settled(resolved(&document, system)))
 }
 
-/// A daemon as the resolver gives it: its `keep` resolved, and the size at which its output file rotates.
-type Resolved = Daemon<Keep, Size>;
+/// A daemon as the resolver gives it, its `keep` resolved.
+type Resolved = Daemon<Keep>;
 
 /// Resources of these containers and daemons alone.
 const fn only(containers: Vec<Container<Keep>>, daemons: Vec<Resolved>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
@@ -91,7 +90,7 @@ fn kept_sync() -> Result<Resolved, Refusal> {
         user: None,
         limits: Limits::default(),
         after: Vec::new(),
-        logs: Size::try_from(ByteSize::b(50_000_000))?,
+        logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
     })
 }
@@ -132,9 +131,9 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         cwd: Some("/srv/sync".to_owned()),
         user: Some("sync".to_owned()),
-        limits: Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), cpus: NonZero::new(2), files: NonZero::new(4096) },
+        limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: vec![Id { name: Name::try_new("net")? }],
-        logs: Size::try_from(ByteSize::b(100_000_000))?,
+        logs: Logs { max: Size(const { NonZero::new(100_000_000).unwrap() }) },
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: nev!["net".to_owned()], ..kept_sync()? };
@@ -147,7 +146,7 @@ fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor(
     let document = golden(include_str!("../fixtures/local-full/document.json"))?;
     let (name, supervisor) = (Name::try_new("sync")?, Supervisor::Launchd);
     let fields = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After];
-    let want = fields.map(|field| Refusal::Unhonored { kind: Kind::Daemon, name: name.clone(), field, supervisor });
+    let want = fields.map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: name.clone() }, field, by: By::Supervisor(supervisor) });
     assert_eq!(settled(resolved(&document, System::Mac)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");
     Ok(())
 }
@@ -193,6 +192,21 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
     |kept: Keep| Ok(Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.stop }, ..kept })
 )]
 #[case::stop_of_no_field(r#","keep":{"stop":{}}"#, Ok)]
+#[case::ready_on_a_command_within_the_last_nanosecond_docker_counts(
+    r#","keep":{"ready":{"exec":["true"],"within":"9007199254740991ns"}}"#,
+    |kept: Keep| {
+        let within = Some(Duration::try_from(9_007_199_254_740_991_i64.nanoseconds())?);
+        Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within })), ..kept })
+    }
+)]
+#[case::ready_on_a_command_within_104_days(
+    r#","keep":{"ready":{"exec":["true"],"within":"104d"}}"#,
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: Some(Duration::try_from(104.days())?) })), ..kept })
+)]
+#[case::ready_on_a_port_past_what_docker_counts(
+    r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#,
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Some(Duration::try_from(105.days())?) })), ..kept })
+)]
 fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
     #[case] fields: &str,
     #[case] stated: fn(Keep) -> Result<Keep, Refusal>,
@@ -265,8 +279,21 @@ fn every_signal_stops_a_container_on_either_system(
 #[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, vec![Field::Ready])]
 fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields: &str, #[case] faults: Vec<Field>, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let (local, search) = (search(fields), Name::try_new("search")?);
-    let refused = |field| Refusal::Unhonored { kind: Kind::Container, name: search.clone(), field, supervisor: Supervisor::Docker };
+    let refused = |field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) };
     let want = ordered(faults.into_iter().map(refused));
+    assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
+    Ok(())
+}
+
+/// DESIGN 08.2[04] and decision [359]: Docker counts the time of an `{ exec }` probe, its health check, in nanoseconds a create body holds
+/// below 2^53, a day counting 24 hours, so 104 days pass and 105 do not.
+#[rstest]
+#[case::one_nanosecond_past(r#"{"exec":["true"],"within":"9007199254740992ns"}"#)]
+#[case::in_days(r#"{"exec":["true"],"within":"105d"}"#)]
+#[case::in_weeks(r#"{"exec":["true"],"within":"15w"}"#)]
+fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#[case] ready: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let local = search(&format!(r#","keep":{{"ready":{ready}}}"#));
+    let want = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }];
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
     Ok(())
 }
@@ -307,6 +334,13 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
+#[case::ready_on_a_command_past_what_docker_counts(
+    r#","keep":{"ready":{"exec":["sync","--check"],"within":"105d"}}"#,
+    |kept: Resolved| {
+        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: Some(Duration::try_from(105.days())?) });
+        Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
+    }
+)]
 #[case::term_stated(
     r#","keep":{"stop":{"signal":"TERM"}}"#,
     |kept: Resolved| Ok(Daemon { keep: Keep { stop: Stop { signal: Some(Signal::Term), ..kept.keep.stop }, ..kept.keep }, ..kept })
@@ -332,7 +366,7 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields
 #[case::logs_of_no_field(r#","logs":{}"#, Ok)]
 #[case::logs_at_a_stated_size(
     r#","logs":{"max":"1GiB"}"#,
-    |kept: Resolved| Ok(Daemon { logs: Size::try_from(ByteSize::b(1024 * 1024 * 1024))?, ..kept })
+    |kept: Resolved| Ok(Daemon { logs: Logs { max: Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() }) }, ..kept })
 )]
 fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[case] fields: &str,
@@ -373,7 +407,7 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
 #[case::memory_limit(
     r#","limits":{"memory":"1GiB"}"#,
     Field::Memory,
-    |kept: Resolved| Ok(Daemon { limits: Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), ..kept.limits }, ..kept })
+    |kept: Resolved| Ok(Daemon { limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), ..kept.limits }, ..kept })
 )]
 #[case::processor_limit(
     r#","limits":{"cpus":2}"#,
@@ -382,7 +416,7 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
 )]
 fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(#[case] fields: &str, #[case] field: Field, #[case] stated: fn(Resolved) -> Result<Resolved, Refusal>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
-    let refused = vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field, supervisor: Supervisor::Launchd }];
+    let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync }, field, by: By::Supervisor(Supervisor::Launchd) }];
     assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
     assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![stated(kept_sync()?)?])), "systemd, local: {local}");
     Ok(())
@@ -403,7 +437,7 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
 ) -> Outcome {
     let ((word, stated), kept) = (signal, kept_sync()?);
     let local = sync(&format!(r#","keep":{{"stop":{{"signal":"{word}"}}}}"#));
-    let refused = vec![Refusal::Unhonored { kind: Kind::Daemon, name: kept.id.name.clone(), field: Field::Signal, supervisor: Supervisor::Launchd }];
+    let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: kept.id.name.clone() }, field: Field::Signal, by: By::Supervisor(Supervisor::Launchd) }];
     assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
     let want = Daemon { keep: Keep { stop: Stop { signal: Some(stated), ..kept.keep.stop }, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![want])), "systemd, local: {local}");
@@ -414,7 +448,7 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
 fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Outcome {
     let local = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net"]},{"id":"daemon:net","command":["net"]}]}"#;
     let (sync, net) = (Name::try_new("sync")?, Id { name: Name::try_new("net")? });
-    let refused = vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field: Field::After, supervisor: Supervisor::Launchd }];
+    let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync }, field: Field::After, by: By::Supervisor(Supervisor::Launchd) }];
     assert_eq!(resolving(local, System::Mac)?, Err(refused), "launchd, local: {local}");
     let want = vec![Daemon { id: net.clone(), command: nev!["net".to_owned()], ..kept_sync()? }, Daemon { after: vec![net], ..kept_sync()? }];
     assert_eq!(resolving(local, System::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
@@ -444,7 +478,7 @@ fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Outcome {
 )]
 fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] system: System, #[case] fields: &str, #[case] faults: Vec<(Field, Supervisor)>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
-    let refused = |(field, supervisor)| Refusal::Unhonored { kind: Kind::Daemon, name: sync.clone(), field, supervisor };
+    let refused = |(field, supervisor)| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync.clone() }, field, by: By::Supervisor(supervisor) };
     let want = ordered(faults.into_iter().map(refused));
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
     Ok(())
@@ -465,10 +499,10 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
     }"#;
     let (search, net, sync) = (Name::try_new("search")?, Name::try_new("net")?, Name::try_new("sync")?);
     let want = [Field::Start, Field::Ready]
-        .map(|field| Refusal::Unhonored { kind: Kind::Container, name: search.clone(), field, supervisor: Supervisor::Docker })
+        .map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) })
         .into_iter()
-        .chain([Refusal::Unhonored { kind: Kind::Daemon, name: net, field: Field::User, supervisor }])
-        .chain(sync_faults.into_iter().map(|field| Refusal::Unhonored { kind: Kind::Daemon, name: sync.clone(), field, supervisor }));
+        .chain([Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: net }, field: Field::User, by: By::Supervisor(supervisor) }])
+        .chain(sync_faults.into_iter().map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync.clone() }, field, by: By::Supervisor(supervisor) }));
     assert_eq!(resolving(local, system)?, Err(ordered(want)), "local: {local} on {system:?}");
     Ok(())
 }
@@ -481,8 +515,8 @@ fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(S
     )?;
     let owner = Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new("db")? };
     let want = [
-        Refusal::Unhonored { kind: Kind::Container, name: Name::try_new("search")?, field: Field::Start, supervisor: Supervisor::Docker },
-        Refusal::Extension { owner, extension: "timescaledb".to_owned() },
+        Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Start, by: By::Supervisor(Supervisor::Docker) },
+        Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
     ];
     assert_eq!(settled(resolved(&document, system)), Err(ordered(want)), "a refused container beside a refused database on {system:?}");
     Ok(())

@@ -4,12 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytesize::ByteSize;
-use jiff::ToSpan as _;
 use nonempty_collections::NEVec;
 use zirbana_catalog::{Category, Member, UNINSTALLABLE, interface};
 use zirbana_document::{Container, Daemon, Document, Queue, Request, Scope};
-use zirbana_types::{Attempts, Duration, Field, Kind, Lifetime, Owner, Ready, Refusal, Restart, Signal, Size, Start, Stop, Supervisor};
+use zirbana_types::{Attempts, By, ExecProbe, Field, Kind, Lifetime, Owner, Ready, Refusal, Restart, Signal, Start, Stop, Subject, Supervisor};
 
 /// Operating system of this computer, which decides the supervisor of its daemons.
 #[derive(Debug, Clone, Copy)]
@@ -18,21 +16,18 @@ pub enum System {
     Linux,
 }
 
-/// What `local` runs: each container and daemon as stated with its `keep` resolved and a daemon's log size, and each instance the requests of
-/// the apps derive.
+/// What `local` runs: each container and daemon as stated with its `keep` resolved, and each instance the requests of the apps derive.
 ///
 /// A daemon's `env`, `cwd`, and `user` stay as stated, and the supervisor driver writes a `PATH`, a folder, and a user of the host where they
 /// state none (DESIGN 08.3, rows 04 to 06).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Resources {
     pub containers: Vec<Container<Keep>>,
-    /// Each daemon, with the size at which its output file rotates.
-    pub daemons: Vec<Daemon<Keep, Size>>,
+    pub daemons: Vec<Daemon<Keep>>,
     pub instances: Vec<Instance>,
 }
 
-/// How a container or a daemon is kept: its start and restart by what is kept, and what it states of the rest, at the time a kept thing is
-/// given to stop where it states none.
+/// How a container or a daemon is kept: its start and restart by what is kept, and what it states of the rest.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Keep {
     pub start: Start,
@@ -40,7 +35,7 @@ pub struct Keep {
     pub attempts: Attempts,
     /// Probe or word that makes it ready, where none makes it ready once started.
     pub ready: Option<Ready>,
-    pub stop: Stop<Duration>,
+    pub stop: Stop,
 }
 
 /// A running part the requests of the apps derive, one per category and member, holding each share placed on it.
@@ -81,18 +76,20 @@ pub enum Share {
 /// Every refusal is joined: a value a supervisor cannot honor, an extension no instance can install, and a share's name past its member's limit.
 pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<Refusal>> {
     // Each field of `keep` that a supervisor refuses, and the values it refuses, by DESIGN 08.2: Docker takes a count of attempts under
-    // `on-failure` alone (`research/this-computer.md` 04[04]).
-    const KEEP: [(Field, &[Supervisor], fn(&Keep) -> bool); 6] = [
+    // `on-failure` alone (`research/this-computer.md` 04[04]), and counts a health check's time in nanoseconds a create body holds below 2^53
+    // (decision [359]).
+    const KEEP: [(Field, &[Supervisor], fn(&Keep) -> bool); 7] = [
         (Field::Start, &[Supervisor::Docker], |keep| keep.start == Start::Login),
         (Field::Start, &[Supervisor::Docker], |keep| keep.start == Start::Boot && keep.restart != Restart::Always),
         (Field::Attempts, &[Supervisor::Docker], |keep| matches!(keep.attempts, Attempts::Count(_)) && keep.restart != Restart::OnFailure),
         (Field::Attempts, &[Supervisor::Launchd], |keep| matches!(keep.attempts, Attempts::Count(_))),
         (Field::Ready, &[Supervisor::Docker, Supervisor::Launchd], |keep| matches!(keep.ready, Some(Ready::Notify))),
+        (Field::Within, &[Supervisor::Docker], |keep| matches!(&keep.ready, Some(Ready::Exec(ExecProbe { exec: _, within: Some(within) })) if within.as_ref().as_nanos() >= 1 << 53)),
         (Field::Signal, &[Supervisor::Launchd], |keep| keep.stop.signal.is_some_and(|signal| signal != Signal::Term)),
     ];
     // Each field of a daemon that its supervisor refuses by more than `keep`, by DESIGN 08.2 and 08.3: launchd decides boot by the scope, and
     // a system's supervisor starts nothing at a login.
-    const DAEMON: [(Field, &[Supervisor], fn(&Daemon<Keep, Size>) -> bool); 6] = [
+    const DAEMON: [(Field, &[Supervisor], fn(&Daemon<Keep>) -> bool); 6] = [
         (Field::Start, &[Supervisor::Launchd], |daemon| daemon.keep.start == Start::Boot && daemon.scope == Scope::User),
         (Field::Start, &[Supervisor::Launchd, Supervisor::Systemd], |daemon| daemon.keep.start == Start::Login && daemon.scope == Scope::System),
         (Field::Memory, &[Supervisor::Launchd], |daemon| daemon.limits.memory.is_some()),
@@ -100,25 +97,17 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
         (Field::After, &[Supervisor::Launchd], |daemon| !daemon.after.is_empty()),
         (Field::User, &[Supervisor::Launchd, Supervisor::Systemd], |daemon| daemon.scope == Scope::User && daemon.user.is_some()),
     ];
-    // A kept thing stops within 10 seconds (DESIGN 08.2[05]), and a daemon's output rotates at 50 MB (DESIGN 08.3[09]).
-    let within = Duration::try_from(10.seconds()).map_err(NEVec::new)?;
-    let max = Size::try_from(ByteSize::mb(50)).map_err(NEVec::new)?;
     let supervisor = match system {
         System::Mac => Supervisor::Launchd,
         System::Linux => Supervisor::Systemd,
     };
-    // `keep` as stated, each field left out at its default: the kept thing's start and restart, no limit of attempts, ready once started, and
-    // the time a kept thing is given to stop, a signal left out absent.
-    let kept = |stated: Option<zirbana_types::Keep>, start, restart| {
-        let stated = stated.unwrap_or_default();
-        let stop = stated.stop.unwrap_or_default();
-        Keep {
-            start: stated.start.unwrap_or(start),
-            restart: stated.restart.unwrap_or(restart),
-            attempts: stated.attempts.unwrap_or(Attempts::Unlimited),
-            ready: stated.ready,
-            stop: Stop { within: stop.within.unwrap_or(within), ..stop },
-        }
+    // `keep` as stated, its start and restart left out at the kept thing's own.
+    let kept = |stated: zirbana_types::Keep, start, restart| Keep {
+        start: stated.start.unwrap_or(start),
+        restart: stated.restart.unwrap_or(restart),
+        attempts: stated.attempts,
+        ready: stated.ready,
+        stop: stated.stop,
     };
     let containers = document
         .local
@@ -143,16 +132,16 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
                 Scope::User => Start::Login,
                 Scope::System => Start::Boot,
             };
-            Daemon { keep: kept(stated.keep, start, Restart::OnFailure), logs: stated.logs.and_then(|logs| logs.max).unwrap_or(max), ..stated }
+            Daemon { keep: kept(stated.keep, start, Restart::OnFailure), ..stated }
         })
         .collect::<Vec<_>>();
     let supervised = containers.iter().map(|container| (Kind::Container, &container.id.name, Supervisor::Docker, &container.keep, None));
     let supervised = supervised.chain(daemons.iter().map(|daemon| (Kind::Daemon, &daemon.id.name, supervisor, &daemon.keep, Some(daemon))));
     let unhonored = supervised.flat_map(|(kind, name, keeper, keep, daemon)| {
-        let fields = KEEP.iter().filter(move |(_, refusing, rule)| refusing.contains(&keeper) && rule(keep)).map(|&(field, _, _)| field);
+        let fields = KEEP.iter().filter(move |(_, refusing, rule)| refusing.contains(&keeper) && rule(keep)).map(|(field, _, _)| field);
         let beyond = DAEMON.iter().filter(move |(_, refusing, rule)| refusing.contains(&keeper) && daemon.is_some_and(rule));
-        let fields = fields.chain(beyond.map(|&(field, _, _)| field));
-        fields.map(move |field| Refusal::Unhonored { kind, name: name.clone(), field, supervisor: keeper })
+        let fields = fields.chain(beyond.map(|(field, _, _)| field)).cloned();
+        fields.map(move |field| Refusal::Unhonored { subject: Subject::Thing { kind, name: name.clone() }, field, by: By::Supervisor(keeper) })
     });
     // Each request of an app as the category of its share and that share, a named queue once however many apps pass it.
     let placed = document
@@ -180,9 +169,9 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
             Share::Bucket { owner } | Share::Prefix { owner } | Share::Queue { owner } | Share::Stream { owner } => (owner, None),
         };
         let uninstallable = extensions.into_iter().flatten().filter(|extension| UNINSTALLABLE.contains(&extension.as_str()));
-        let uninstallable = uninstallable.map(|extension| Refusal::Extension { owner: owner.clone(), extension: extension.clone() });
-        let past = interface(*category).limit.filter(|limit| owner.to_string().len() > *limit);
-        uninstallable.chain(past.map(|limit| Refusal::Share { owner: owner.clone(), limit }))
+        let uninstallable = uninstallable.map(|extension| (Field::Extension(extension.clone()), By::Postgres));
+        let past = interface(*category).limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
+        uninstallable.chain(past).map(|(field, by)| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by })
     });
     NEVec::try_from_vec(unhonored.chain(forced).collect()).map_or(Ok(()), Err)?;
     // One instance per category and member the shares land on, each holding its shares.

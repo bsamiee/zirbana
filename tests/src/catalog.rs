@@ -14,7 +14,7 @@ use rstest::rstest;
 use zirbana_catalog::{Category, Member, image};
 use zirbana_document::{DocumentError, Reference, decoded};
 use zirbana_resolver::{Resources, Share, System, resolved};
-use zirbana_types::{Id, Key, Name, Owner, Refusal};
+use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -131,10 +131,9 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
     let fields = format!(r#""needs":{{"main":{request}}},"settings":{{{settings}}}"#);
     let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},{fields}}}"#)]);
     let want = PROPERTIES.iter().filter(|(property, _)| vocabulary.contains(property)).map(|(property, word)| -> Result<Refusal, Refusal> {
-        Ok(Refusal::Variable {
-            app: Id { name: Name::try_new("portfolio")? },
-            variable: format!("ZIRBANA_MAIN_{property}"),
-            keys: [Key::try_new("main")?, Key::try_new(format!("main{word}"))?].into(),
+        Ok(Refusal::Repeated {
+            subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: format!("ZIRBANA_MAIN_{property}") },
+            by: [Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)].into(),
         })
     });
     assert_eq!(planned(&text, System::Linux)?.err().unwrap_or_default(), ordered(want.collect::<Result<Vec<_>, _>>()?), "request: {request}");
@@ -391,7 +390,7 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[cas
 fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str], #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))];
     let owner = private("portfolio", "db")?;
-    let want = refused.iter().map(|extension| Refusal::Extension { owner: owner.clone(), extension: (*extension).to_owned() });
+    let want = refused.iter().map(|extension| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field: Field::Extension((*extension).to_owned()), by: By::Postgres });
     assert_eq!(derived(&apps, system)?, Err(ordered(want)), "extensions: {extensions} on {system:?}");
     Ok(())
 }
@@ -425,7 +424,7 @@ fn share_whose_name_runs_past_its_members_limit_is_refused_by_its_owner(
     #[case] limit: usize,
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Outcome {
-    let want = vec![Refusal::Share { owner: owner()?, limit }];
+    let want = vec![Refusal::Unhonored { subject: Subject::Owner(owner()?), field: Field::Name, by: By::Limit(limit) }];
     assert_eq!(derived(&[app(name, needs)], system)?, Err(want), "app `{name}`, needs: {needs} on {system:?}");
     Ok(())
 }
@@ -435,7 +434,7 @@ fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Out
     let name = "u".repeat(48);
     let needs = format!(r#"{{"inbox":{{"queue":{{"name":"{name}"}}}}}}"#);
     let apps = [app("portfolio", &needs), app("resize", &needs), app("ingest", &needs)];
-    assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Share { owner: backend(&name)?, limit: 47 }]), "one share, one refusal: {apps:?}");
+    assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }]), "one share, one refusal: {apps:?}");
     Ok(())
 }
 
@@ -447,11 +446,11 @@ fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, Syst
     let resize = format!(r#"{{"db":{{"postgres":{{"extensions":["pg_search"]}}}},"{database}":{{"postgres":{{}}}},{inbox}}}"#);
     let apps = [app("portfolio", &portfolio), app("resize", &resize)];
     let want = [
-        Refusal::Extension { owner: private("portfolio", "db")?, extension: "timescaledb".to_owned() },
-        Refusal::Extension { owner: private("resize", "db")?, extension: "pg_search".to_owned() },
-        Refusal::Share { owner: private("portfolio", &queue)?, limit: 47 },
-        Refusal::Share { owner: backend(&named)?, limit: 47 },
-        Refusal::Share { owner: private("resize", &database)?, limit: 63 },
+        Refusal::Unhonored { subject: Subject::Owner(private("portfolio", "db")?), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
+        Refusal::Unhonored { subject: Subject::Owner(private("resize", "db")?), field: Field::Extension("pg_search".to_owned()), by: By::Postgres },
+        Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &queue)?), field: Field::Name, by: By::Limit(47) },
+        Refusal::Unhonored { subject: Subject::Owner(backend(&named)?), field: Field::Name, by: By::Limit(47) },
+        Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Name, by: By::Limit(63) },
     ];
     assert_eq!(derived(&apps, system)?, Err(ordered(want)), "apps: {apps:?} on {system:?}");
     Ok(())
@@ -550,20 +549,20 @@ proptest! {
     #[test]
     fn every_database_key_past_sixty_three_characters_is_refused(key in "[a-z]{64,160}") {
         let apps = [app("portfolio", &format!(r#"{{"{key}":{{"postgres":{{}}}}}}"#))];
-        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Share { owner: private("portfolio", &key)?, limit: 63 }]));
+        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &key)?), field: Field::Name, by: By::Limit(63) }]));
     }
 
     /// Every key past 47 characters makes a queue name pgmq refuses, and is refused by its owner.
     #[test]
     fn every_private_queue_key_past_forty_seven_characters_is_refused(key in "[a-z]{48,160}") {
         let apps = [app("portfolio", &format!(r#"{{"{key}":"queue"}}"#))];
-        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Share { owner: private("portfolio", &key)?, limit: 47 }]));
+        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &key)?), field: Field::Name, by: By::Limit(47) }]));
     }
 
     /// Every shared name of 48 to 63 characters, which a writer may choose, makes a queue name pgmq refuses, and is refused by that name.
     #[test]
     fn every_named_queue_past_forty_seven_characters_is_refused(name in "[a-z]{48,63}") {
         let apps = [app("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{name}"}}}}}}"#))];
-        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Share { owner: backend(&name)?, limit: 47 }]));
+        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }]));
     }
 }

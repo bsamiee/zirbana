@@ -238,14 +238,7 @@
         },
         "keep": {
           "description": "How it is kept running.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Keep"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Keep"
         },
         "lifetime": {
           "description": "When it stops existing.",
@@ -359,14 +352,7 @@
         },
         "keep": {
           "description": "How it is kept running.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Keep"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Keep"
         },
         "limits": {
           "description": "Resources it may hold.",
@@ -374,14 +360,7 @@
         },
         "logs": {
           "description": "Its output.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Logs"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Logs"
         },
         "scope": {
           "description": "Whose supervisor runs it.",
@@ -500,7 +479,7 @@
       ]
     },
     "Duration": {
-      "description": "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nHeld fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.",
+      "description": "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.",
       "type": "string"
     },
     "ExecProbe": {
@@ -627,17 +606,10 @@
       "properties": {
         "attempts": {
           "description": "How many starts its supervisor tries.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Attempts"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Attempts"
         },
         "ready": {
-          "description": "When a started thing counts as ready.",
+          "description": "When a started thing counts as ready, where none makes it ready once started.",
           "anyOf": [
             {
               "$ref": "#/$defs/Ready"
@@ -671,14 +643,7 @@
         },
         "stop": {
           "description": "How it is stopped.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Stop"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Stop"
         }
       },
       "additionalProperties": false
@@ -829,15 +794,8 @@
       "type": "object",
       "properties": {
         "max": {
-          "description": "Size at which the file rotates.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Size"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "Size at which the file rotates: 50 MB unless stated.",
+          "$ref": "#/$defs/Size"
         }
       },
       "additionalProperties": false
@@ -921,14 +879,7 @@
         },
         "keep": {
           "description": "How it is kept running.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Keep"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Keep"
         },
         "port": {
           "description": "Port it listens on, which a route reaches.",
@@ -1183,7 +1134,7 @@
       "type": "object",
       "properties": {
         "signal": {
-          "description": "Signal sent first.",
+          "description": "Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated.",
           "anyOf": [
             {
               "$ref": "#/$defs/Signal"
@@ -1194,15 +1145,8 @@
           ]
         },
         "within": {
-          "description": "How long it may take to exit before it is killed.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Duration"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "How long it may take to exit before it is killed: 10 seconds unless stated.",
+          "$ref": "#/$defs/Duration"
         }
       },
       "additionalProperties": false

@@ -1,5 +1,5 @@
 //! The document type, its slots over catalog and providers, and decode with each failure at its field.
-#![feature(adt_const_params)]
+#![feature(adt_const_params, default_field_values)]
 
 mod app;
 mod document;

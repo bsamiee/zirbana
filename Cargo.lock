@@ -1941,8 +1941,6 @@ dependencies = [
 name = "zirbana-resolver"
 version = "0.0.0"
 dependencies = [
- "bytesize",
- "jiff 1.0.2",
  "nonempty-collections",
  "zirbana-catalog",
  "zirbana-document",

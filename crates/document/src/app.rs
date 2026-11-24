@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
-use zirbana_types::{Formed, Forms, Id, Keep, Key, Kind, Name, Object, Refusal, Rule, Unbaked};
+use zirbana_types::{By, Field, Formed, Forms, Id, Keep, Key, Kind, Name, Object, Owner, Refusal, Rule, Subject};
 
 use crate::document::repeated;
 
@@ -133,8 +133,9 @@ pub struct Process {
     /// How many copies run.
     pub replicas: Option<NonZero<u16>>,
     /// How it is kept running.
-    #[serde_as(deserialize_as = "Option<Object<Keep>>")]
-    pub keep: Option<Keep>,
+    #[serde_as(deserialize_as = "Object<Keep>")]
+    #[serde(default)]
+    pub keep: Keep,
 }
 
 /// Word of each form of a source, the key of its one entry.
@@ -244,10 +245,13 @@ impl<'de> Forms<'de> for Setting {
     }
 }
 
-/// Each rule across the fields of `apps` it breaks: an identity declared twice, keys of one app that yield one variable,
-/// a key under both `needs` and `settings`, and a variable of a build that names no plain setting of its app.
+/// Each rule across the fields of `apps` it breaks: an identity declared twice, keys of one app that yield one variable, a key under both `needs`
+/// and `settings`, and a variable of a build that names no setting of its app or names a secret.
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let refused = apps.iter().flat_map(|app| {
+        let thing = move || Subject::Thing { kind: Kind::App, name: app.id.name.clone() };
+        let owner = move |key: &Key| Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() });
+        let variable = move |name| Subject::Variable { app: app.id.clone(), name };
         let named = |key: &Key| format!("ZIRBANA_{}", AsShoutySnakeCase(key.as_ref()));
         let needs = app.needs.iter().flat_map(|(key, request)| {
             let need = named(key);
@@ -258,11 +262,9 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             variables.entry(name).or_default().insert(key);
             variables
         });
-        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1).map(|(variable, keys)| {
-            let keys = keys.into_iter().cloned().collect();
-            Refusal::Variable { app: app.id.clone(), variable, keys }
-        });
-        let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(|key| Refusal::Both { app: app.id.clone(), key: key.clone() });
+        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1);
+        let shared = shared.map(move |(name, keys)| Refusal::Repeated { subject: variable(name), by: keys.into_iter().map(owner).collect() });
+        let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Repeated { subject: owner(key), by: BTreeSet::from([thing()]) });
         let built = match &app.source {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),
             Source::Files(Files { folder: _, from: None }) | Source::Image(_) => None,
@@ -273,15 +275,12 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             | Base::Dotnet(Dotnet { project: _, build: _, cache: _, env })
             | Base::Rust(Crate { folder: _, bin: _, build: _, cache: _, env }) => env,
         });
-        let unbuilt = env.filter_map(|(variable, setting)| {
-            let reason = match app.settings.get(setting) {
-                None => Some(Unbaked::Unset),
-                Some(Setting::Secret) => Some(Unbaked::Secret),
-                Some(Setting::Plain(_)) => None,
-            };
-            reason.map(|reason| Refusal::Env { app: app.id.clone(), variable: variable.clone(), setting: setting.clone(), reason })
+        let unbuilt = env.filter_map(move |(name, setting)| match app.settings.get(setting) {
+            None => Some(Refusal::Unresolved { subject: variable(name.clone()), names: owner(setting), within: Box::new(thing()) }),
+            Some(Setting::Secret) => Some(Refusal::Unhonored { subject: variable(name.clone()), field: Field::Env(setting.clone()), by: By::Secret }),
+            Some(Setting::Plain(_)) => None,
         });
         shared.chain(both).chain(unbuilt)
     });
-    repeated(apps.iter().map(|app| &app.id)).chain(refused)
+    repeated(apps.iter().map(|app| &app.id), Subject::Backend).chain(refused)
 }

@@ -4,7 +4,7 @@ use core::num::NonZero;
 use core::str::FromStr;
 
 use bytesize::ByteSize;
-use jiff::{Span, SpanFieldwise};
+use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::DeserializeFromStr;
@@ -13,31 +13,27 @@ use crate::{Refusal, Rule};
 
 /// A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
 ///
-/// Held fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+/// A day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::AsRef)]
 #[serde(try_from = "Span")]
 #[schemars(with = "String")]
-pub struct Duration(SpanFieldwise);
+pub struct Duration(pub(crate) SignedDuration);
 
 impl TryFrom<Span> for Duration {
     type Error = Refusal;
 
     fn try_from(value: Span) -> Result<Self, Self::Error> {
-        let found = value.fieldwise();
-        value.is_positive().then_some(Self(found)).ok_or(Refusal::Duration { found })
+        match value.to_duration(SpanRelativeTo::days_are_24_hours()) {
+            Ok(length) if length.is_positive() => Ok(Self(length)),
+            Ok(_) | Err(_) => Err(Refusal::Value { rule: Rule::Duration, found: format!("{value:#}") }),
+        }
     }
 }
 
 /// A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String")]
-pub struct Size(NonZero<u64>);
-
-impl TryFrom<ByteSize> for Size {
-    type Error = Refusal;
-
-    fn try_from(value: ByteSize) -> Result<Self, Self::Error> { NonZero::new(value.as_u64()).map(Self).ok_or_else(|| Refusal::Value { rule: Rule::Size, found: value.to_string() }) }
-}
+pub struct Size(pub NonZero<u64>);
 
 impl FromStr for Size {
     type Err = Refusal;

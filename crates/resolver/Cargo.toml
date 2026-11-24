@@ -6,8 +6,6 @@ description = "Model to resources: defaults, forms, placement, refusals; pure"
 publish = false
 
 [dependencies]
-bytesize.workspace = true
-jiff.workspace = true
 nonempty-collections.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true

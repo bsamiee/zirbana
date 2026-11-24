@@ -131,7 +131,7 @@ export type Dotnet = {
 /**
  * A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
  *
- * Held fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.
+ * A day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.
  */
 export type Duration = string;
 
@@ -172,7 +172,7 @@ export type Image = {
 export type Keep = {
     /** How many starts its supervisor tries. */
     readonly attempts?: Attempts;
-    /** When a started thing counts as ready. */
+    /** When a started thing counts as ready, where none makes it ready once started. */
     readonly ready?: Ready;
     /** Whether it starts again after it exits. */
     readonly restart?: Restart;
@@ -214,7 +214,7 @@ export type Local = {
 
 /** Output of a daemon, written to a file `tend` rotates. */
 export type Logs = {
-    /** Size at which the file rotates. */
+    /** Size at which the file rotates: 50 MB unless stated. */
     readonly max?: Size;
 };
 
@@ -298,9 +298,9 @@ export type Start = "boot" | "login" | "manual";
 
 /** How a kept thing is stopped. */
 export type Stop = {
-    /** Signal sent first. */
+    /** Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated. */
     readonly signal?: Signal;
-    /** How long it may take to exit before it is killed. */
+    /** How long it may take to exit before it is killed: 10 seconds unless stated. */
     readonly within?: Duration;
 };
 
