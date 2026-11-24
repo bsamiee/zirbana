@@ -112,8 +112,8 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, diges
 /// SHA-256 in lowercase hex over the RFC 8785 bytes of a create body, its labels, its restart policy, and each resource Docker changes in place
 /// cleared (decisions 214 and 215).
 pub fn config_hash(body: &ContainerCreateBody) -> Result<String, serde_json::Error> {
-    let cleared = ContainerCreateBody { labels: None, host_config: body.host_config.as_ref().map(fixed), ..body.clone() };
-    serde_jcs::to_vec(&cleared).map(|bytes| hex::encode(Sha256::digest(bytes)))
+    let body = body.clone();
+    serde_jcs::to_vec(&ContainerCreateBody { labels: None, host_config: body.host_config.map(fixed), ..body }).map(|bytes| hex::encode(Sha256::digest(bytes)))
 }
 
 /// The bridge network of a backend's `local`, labelled by its project alone (decisions 213 and 216).
@@ -155,16 +155,13 @@ fn project(backend: &Name) -> String { format!("{backend}.local") }
 macro_rules! resources {
     ($($field:ident),+) => {
         /// A host config with its restart policy and each resource cleared.
-        fn fixed(host: &HostConfig) -> HostConfig { HostConfig { restart_policy: None, $($field: None,)+ ..host.clone() } }
+        fn fixed(host: HostConfig) -> HostConfig { HostConfig { restart_policy: None, $($field: None,)+ ..host } }
 
         /// Whether a host config holds a resource past the zero, empty text, or `false` Docker reports for one a body leaves out.
         fn limited(host: &HostConfig) -> bool {
-            fn zero<T>(value: &T) -> bool
-            where T: Default + PartialEq {
-                *value == T::default()
-            }
-            // A literal of every field, so a resource `bollard-stubs` adds fails the build until it joins the list.
-            ContainerUpdateBody { restart_policy: None, $($field: host.$field.clone().filter(|value| !zero(value))),+ } != ContainerUpdateBody::default()
+            // A pattern of every field, so a resource `bollard-stubs` adds fails the build until it joins the list.
+            let ContainerUpdateBody { restart_policy: _, $($field: _),+ } = ContainerUpdateBody::default();
+            $(host.$field.as_ref().is_some_and(|value| <_ as PartialEq>::ne(value, &Default::default())))||+
         }
     };
 }

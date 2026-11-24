@@ -118,7 +118,7 @@ expression: members
   "zirbana-planner": {
     "dependencies": 11,
     "files": 3,
-    "lines": 455,
+    "lines": 452,
     "wide_lines": 19,
     "structs": 3,
     "enums": 4,
@@ -174,8 +174,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 23,
     "files": 11,
-    "lines": 6037,
-    "wide_lines": 407,
+    "lines": 6041,
+    "wide_lines": 406,
     "structs": 1,
     "enums": 2,
     "variants": 11,

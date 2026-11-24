@@ -463,6 +463,8 @@ fn launchctl_list_decodes_into_the_status_of_its_job(#[case] label: &str, #[case
 #[case::no_output(0, "")]
 #[case::process_id_of_zero(0, "{\n\t\"Label\" = \"zirbana.test.zero\";\n\t\"PID\" = 0;\n};\n")]
 #[case::process_id_of_no_number(0, "{\n\t\"Label\" = \"zirbana.test.bad\";\n\t\"PID\" = abc;\n};\n")]
+// A process id that reads as no number fails the reading even beside a wait status that reads.
+#[case::process_id_of_no_number_beside_a_wait_status(0, "{\n\t\"PID\" = abc;\n\t\"LastExitStatus\" = 768;\n};\n")]
 #[case::negative_wait_status(0, "{\n\t\"Label\" = \"zirbana.test.negative\";\n\t\"LastExitStatus\" = -1;\n};\n")]
 // A wait status holds 16 bits.
 #[case::wait_status_past_sixteen_bits(0, "{\n\t\"Label\" = \"zirbana.test.big\";\n\t\"LastExitStatus\" = 65536;\n};\n")]
@@ -545,9 +547,11 @@ fn renewal_moves_a_deadline_only_by_more_than_five_percent_of_its_time(
 }
 
 #[test]
-fn renewal_past_the_last_instant_fails() -> Result<(), Box<dyn Error>> {
-    let deadline = Timestamp::MAX.checked_sub(SignedDuration::from_secs(1))?;
-    assert_eq!(renewed(deadline, Timestamp::MAX, Duration::try_from(2.seconds())?).ok(), None, "DESIGN [227]: a renewal 2 seconds after the last instant");
+fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(), Box<dyn Error>> {
+    let (deadline, time) = (Timestamp::MAX.checked_sub(SignedDuration::from_secs(10))?, Duration::try_from(2.seconds())?);
+    let last = Timestamp::MAX.checked_sub(SignedDuration::from_secs(2))?;
+    assert_eq!(renewed(deadline, last, time)?, Some(Timestamp::MAX), "DESIGN [227]: 2 seconds after {last}, 10 past the deadline");
+    assert_eq!(renewed(deadline, last.checked_add(SignedDuration::from_nanos(1))?, time).ok(), None, "DESIGN [227]: a nanosecond later");
     Ok(())
 }
 

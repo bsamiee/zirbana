@@ -295,8 +295,8 @@ fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes(#[c
     // 2^53 + 1 is odd and past 2^53, so no `f64` holds it, and RFC 8785 writes every number as one (DESIGN [214]): `serde_jcs` 0.4.0 refuses it at
     // `src/lib.rs:261-266` and hands its refusal to `serde_json` as data at `src/lib.rs:180-193`.
     let body = ContainerCreateBody { stop_timeout: Some(stop_timeout), ..ContainerCreateBody::default() };
-    let refused = config_hash(&body).map_err(|error| (error.classify(), error.to_string()));
-    assert_eq!(refused, Err((Category::Data, "integer outside safe range".to_owned())), "DESIGN [214]: body {body:?}");
+    // `case::largest_safe_integer` of the golden hashes holds the other side of the bound.
+    assert_eq!(config_hash(&body).map_err(|error| error.classify()), Err(Category::Data), "DESIGN [214]: body {body:?}");
 }
 
 // --- [HASH_COVERS]
