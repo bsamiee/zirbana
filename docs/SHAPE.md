@@ -99,13 +99,16 @@ export default backend('<name>', {
 ```
 
 - One file states account, machines, and environments, and imports each app's own declaration
-- `machine` takes a value its vendor's module produces, and a plan or a region completes from known names and accepts any string
+- `machine` takes a value its vendor's module produces, whose plan (`size`) and region (`region`) each complete from known names and accept any string
 - A machine a project already owns takes `ssh({ host, user })` in that place, as section 03.4 draws
 - A second machine is one more `machine(...)` line, and a hundred are a hundred lines of one form
 - A name a writer chooses is a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most, since it becomes a host name, a unit name, and a label
-- `network` of `account` names the private network machines join, and it is optional: with none, machines are reached at their public address
+- `network` of `account` names the private network machines join, the tailnet its credential owns
+- `network` is optional: with none, machines are reached at their public address
 - `secrets` of `account` names the secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine
-- A vendor's credential is held under its provider's own variable name (`HCLOUD_TOKEN`), and no field of `account` repeats it
+- A vendor's credential is held under the variable names its provider reads (`HCLOUD_TOKEN`, or `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`)
+- No field of `account` repeats a vendor's credential
+- `repository` of `account` is the repository the definition sits in, read from its remote, and no field repeats its name
 - `store` of `account` names the bucket that holds stored state, and any environment with machines needs it
 - A backend with `local` alone needs no `account`: its stored state sits in files under the user's home
 - Under `scheduling: 'cluster'` an account states `registry`, the registry that holds app images
@@ -135,7 +138,7 @@ environment('production', {
 |  [06]   | `forms`      | Form values                       | None             | One part category takes that form, against `hosting`                 |
 |  [07]   | `members`    | Member values                     | Catalog defaults | A category is served by that member, with its values                 |
 |  [08]   | `backup`     | Form value of a store             | None, plan warns | Where every stateful part of this environment backs up               |
-|  [09]   | `instances`  | `instance(member, name, {...})`   | Derived          | A tuned, second, or placed instance, named by its writer             |
+|  [09]   | `instances`  | `instance(part, name, {...})`     | Derived          | A tuned, second, or placed instance, named by its writer             |
 |  [10]   | `apps`       | App values                        | Every app        | Narrows which apps of this backend run here                          |
 |  [11]   | `place`      | `place(process, machine)` rows    | None             | One app process runs on a machine other than `on`                    |
 |  [12]   | `routes`     | `route(zone, target, {...})` rows | Derived          | Host names and paths that reach a process or a container             |
@@ -143,9 +146,10 @@ environment('production', {
 |  [14]   | `containers` | Container values                  | None             | Containers of this environment, each placed by `on`                  |
 |  [15]   | `daemons`    | Daemon values                     | None             | Programs a host's supervisor runs here, each placed by `on`          |
 
-- Every app of a backend runs in every environment, and `apps` narrows that
+- Every app of a backend runs in every environment, and `apps` narrows that to a list of at least one
 - Instances are derived: a first request for PostgreSQL in an environment creates one shared server there, and no row states it
-- `instances` exists for an instance that needs its own values or its own machine, and `instance` is one builder for every member
+- `instances` exists for an instance that needs its own values or its own machine, and `instance` is one builder for every part
+- `instance` names its part by a request builder passed uncalled (`postgres`, `cache`), which the declaring package prints as that builder's word
 - An explicit instance replaces the derived one for its member in that environment
 - Only a second instance of one member states `serves: [...]`, which takes apps or named requests as values
 - `major` of an instance is the one place consumer code names a version: it holds or raises the major of a part that stores data
@@ -190,7 +194,7 @@ app('ingest', python('./apps/ingest'), {...});
 app('api', dotnet('./apps/api/Api.csproj'), {...});
 app('tiler', rust('./apps/tiler', { bin: 'tiler' }), {...});
 app('docs', files('./apps/docs/public'), {...});
-app('docs', files('dist', { from: node('./apps/docs') }), {...});
+app('docs', files('dist', node('./apps/docs')), {...});
 app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 ```
 
@@ -207,7 +211,7 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - A secret is refused in a build's `env`, by name: what a bundler bakes in is public
 - No install setting exists: an install comes from the lockfile
 - The product knows bases and nothing else of a project's build, and a stated `build` is a command it runs and never reads
-- `files(folder)` is a folder that needs no build, and `files(folder, { from })` serves the named output folder of a base's build
+- `files(folder)` is a folder that needs no build, and `files(folder, base)` serves the named output folder of that base's build
 - `image(reference)` names an image by digest for anything the bases cannot build, and no Dockerfile field exists
 - `needs` requests a share of a part under a key this app chose, and that key names what app code reads
 - An unnamed request under `needs` is private to its app, and its id is `<app>.<key>` (`portfolio.db`)
@@ -259,7 +263,7 @@ export default backend('tools', {
 });
 ```
 
-- `local` is an environment every backend has, and its one implied machine is this computer
+- `local` is an environment every backend has, its one implied machine is this computer, and no named environment takes the name `local`
 - No machine value stands for this computer: a thing declared in `local` runs here
 - Docker works on a Mac and on Linux with no `local` row at all: the engine prepares it on first use
 - `docker` of `local` sizes the Linux guest of a Mac, and `start: 'login'` states that Docker starts with its user
@@ -269,11 +273,12 @@ export default backend('tools', {
 - Daemons are declared in an environment only, `local` or a named one, and `daemon` is an import of the declaring package
 - `command` is an argument list, and `binary` states where its program comes from: present on the host, or `file(...)` that the engine uploads
 - `keep` states how a continuously running thing is kept: `start`, `restart`, `attempts`, `ready`, `stop`
-- `keep` is one value for a daemon, a container, and an app process, and a self-hosted container form of a part takes it
+- `keep` is one value for a daemon, a container, and an app process, and an instance whose form is a self-hosted container takes it
 - `keep` on a hosted or embedded form of a part is refused
 - Under `scheduling: 'cluster'` a container and an app process are workloads, and a `keep` value a workload controller cannot honor is refused by name
-- Under `scheduling: 'cluster'` a daemon stays a systemd unit on the node its `on` names, with every field honored
+- Under `scheduling: 'cluster'` a daemon stays a systemd unit on the node its `on` names, with every field honored, and one with no `on` is refused
 - `containers` and `daemons` are fields of any environment, and each takes `on` to land on a machine other than its environment's
+- A container states `port` where a route reaches it, and a route to a container with no `port` is refused by name
 - `env` of a container maps each variable name its image reads to a value or to an output of a part
 - A project that needs one daemon and no backend writes that `local` block alone, and its root name is what marks the daemon as its own
 - `lifetime` is `ephemeral()`, `expiring(time, { renew })`, or `stable()`, and it states when a container stops existing
@@ -288,6 +293,7 @@ export default backend('tools', {
 environment('production', {
     machines: [web, box],
     on: web,
+    containers: [search],
     place: [place(portfolio.processes.work, box)],
     instances: [instance(postgres, 'main', { on: box })],
     routes: [route(zone, portfolio.processes.web),
@@ -310,13 +316,16 @@ environment('fleet', {
 - An environment of several machines under `'machine'` with no `on` fails planning, with that environment named
 - `on` is a field of each thing an environment declares: an instance, a container, a daemon
 - An app names no machine, and an app process that runs elsewhere is one `place(process, machine)` row
+- The process of a `place` row prints as its app's identity and its name
 - Replicas of a process run on the machines its `place` rows name, and replicas of a routed process on two machines are refused under `'machine'`
 - Parts and processes on two machines of one environment reach each other over the account's private network, and with no `network` such a placement is refused at planning
 - Under `'cluster'` an environment's `on` is refused, since the scheduler places what no row constrains
 - Under `'cluster'`, `on` of an instance or a container and a `place` row are a required node constraint, never a preference
 - `servers` names the machines of a cluster that run its control plane: one machine implies it, and an even count is refused
+- A cluster of several machines with no `servers` stated is refused
 - A stateful instance whose machine or form changes with no move stated is refused at planning by name
 - `route(zone, target, { host, path })` takes a zone value and a process or container value, never a host name as text alone
+- `host` of a route is a label under its zone, the zone's apex when absent, and `path` starts at `/`
 - A route is derived only when an app has one process with a port and the account has one zone
 - Every other route is declared: a second zone, a second process with a port, or a container
 - A path inside one port is app code, and a path that splits one host name across processes is a declared route
@@ -579,10 +588,10 @@ Document each of them produces, in part:
 {
     "schema": "<version>",
     "backend": "<name>",
-    "machines": [{ "id": "machine:web", "form": { "hetzner": { "size": "<plan>", "region": "<region>" } } }],
     "apps": [{ "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } },
                "needs": { "db": { "postgres": { "extensions": ["vector"] } } } }],
-    "environments": [{ "id": "environment:production", "machines": ["machine:web"] }]
+    "environments": [{ "id": "environment:production",
+                       "machines": [{ "id": "machine:web", "capacity": { "hetzner.server": { "size": "<plan>", "region": "<region>" } } }] }]
 }
 ```
 

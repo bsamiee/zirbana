@@ -91,7 +91,7 @@ What a consumer can declare or use:
 - A machine holds a fixed baseline this product writes and sits in one environment, and everything else on it is a container or a declared daemon
 - Each catalog category has members this product integrates, each a choice a consumer can set, and one of them is the default a bare request takes
 - Anything outside the catalog is a container or a composed part
-- Each member has a self-hosted form and, where vendors sell one, a hosted form behind one interface
+- Each category has self-hosted forms through its members and, where vendors sell one, a hosted form behind the category's interface
 - Self-hosted forms hold every setting this product integrates, and hosted forms hold the options of that vendor's service this product integrates
 - Options a chosen form lacks are refused at planning with that option named, before anything changes
 - Parts default to the newest release that the installed release of this product names, and consumer code names no version beyond a held major
