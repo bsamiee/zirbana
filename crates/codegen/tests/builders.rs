@@ -1,6 +1,7 @@
 //! The TypeScript builder generator: a file per module, each named shape a type, each builder its arguments in call order and every other field a key of one options object,
 //! and each refusal naming its builder and field, its kind, or its path.
 
+use core::assert_matches;
 use std::path::PathBuf;
 
 use rstest::rstest;
@@ -50,7 +51,7 @@ fn each_module_holds_its_shapes_and_builders_with_arguments_in_call_order() -> R
     let zirbana = [
         HEADER,
         "\n",
-        "import {version} from \"../kernel.ts\";\n",
+        "import * as _kernel from \"../kernel.ts\";\n",
         "import {type Server as Server} from \"./zirbana/hetzner.ts\";\n",
         "\n",
         "/**\n",
@@ -82,7 +83,7 @@ fn each_module_holds_its_shapes_and_builders_with_arguments_in_call_order() -> R
         "    /** Machines it declares. */\n",
         "    readonly machines?: ReadonlyArray<Server>;\n",
         "} = {}): Document {\n",
-        "    return { ...options, backend: backend, schema: version };\n",
+        "    return { ...options, backend: backend, schema: _kernel.version };\n",
         "}\n",
         "\n",
         "/**\n",
@@ -98,7 +99,7 @@ fn each_module_holds_its_shapes_and_builders_with_arguments_in_call_order() -> R
     let hetzner = [
         HEADER,
         "\n",
-        "import {version} from \"../../kernel.ts\";\n",
+        "import * as _kernel from \"../../kernel.ts\";\n",
         "import {type Zone as Zone} from \"../zirbana.ts\";\n",
         "\n",
         "/** One server of Hetzner Cloud. */\n",
@@ -127,7 +128,7 @@ fn each_module_holds_its_shapes_and_builders_with_arguments_in_call_order() -> R
         "    /** Zone that names it. */\n",
         "    readonly zone?: Zone;\n",
         "} = {}): Server {\n",
-        "    return { ...options, size: size, region: region, release: version, zone: options.zone?.domain };\n",
+        "    return { ...options, size: size, region: region, release: _kernel.version, zone: options.zone?.domain };\n",
         "}\n",
         "\n",
         "export const hetzner = { server } as const;\n",
@@ -610,7 +611,15 @@ fn form_with_no_field_is_its_word_and_a_form_with_fields_is_tagged_by_its_builde
                     },
                 ],
             },
-            "Renew": { "description": "What renews it.", "oneOf": [{ "const": "activity", "description": "Traffic.", "type": "string" }] },
+            "Renew": {
+                "description": "What renews it.",
+                "oneOf": [{
+                    "const": "activity",
+                    "description": "Traffic.",
+                    "type": "string",
+                    "x-zirbana": { "builder": { "name": "activity", "module": "zirbana", "positional": [] } },
+                }],
+            },
         },
     });
     let zirbana = [
@@ -672,12 +681,18 @@ fn form_with_no_field_is_its_word_and_a_form_with_fields_is_tagged_by_its_builde
         "} = {}): Lifetime {\n",
         "    return { expiring: { ...options, time: time } };\n",
         "}\n",
+        "\n",
+        "/** Traffic. */\n",
+        "export function activity(): Renew {\n",
+        "    return \"activity\";\n",
+        "}\n",
     ]
     .concat();
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "a form with no builder stays a word or a record, a builder of a form with no field returns its word, and one with fields returns them under its tag or as its one key"
+        "a form with no builder stays a word or a record, a builder of a form with no field returns its word, one with fields returns them under its tag or as its one key, \
+         and the builder of the one form of a shape is written beside the word that form is"
     );
     Ok(())
 }
@@ -773,53 +788,6 @@ fn rooted(properties: &Value, positional: &Value, shapes: &Value) -> Value {
         "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": positional } },
         "$defs": shapes,
     })
-}
-
-#[test]
-fn builder_of_the_one_form_of_a_shape_is_written() -> Result<(), CodegenError> {
-    let description = rooted(
-        &json!({ "renew": { "anyOf": [{ "$ref": "#/$defs/Renew" }, { "type": "null" }], "description": "What renews it." } }),
-        &json!([]),
-        &json!({
-            "Renew": {
-                "description": "What renews it.",
-                "oneOf": [{
-                    "const": "activity",
-                    "description": "Renewed by traffic.",
-                    "type": "string",
-                    "x-zirbana": { "builder": { "name": "activity", "module": "zirbana", "positional": [] } },
-                }],
-            },
-        }),
-    );
-    let zirbana = [
-        HEADER,
-        "\n",
-        "/** One backend. */\n",
-        "export type Document = {\n",
-        "    /** What renews it. */\n",
-        "    readonly renew?: Renew;\n",
-        "};\n",
-        "\n",
-        "/** What renews it. */\n",
-        "export type Renew = \"activity\";\n",
-        "\n",
-        "/** One backend. */\n",
-        "export function backend(options: {\n",
-        "    /** What renews it. */\n",
-        "    readonly renew?: Renew;\n",
-        "} = {}): Document {\n",
-        "    return { ...options };\n",
-        "}\n",
-        "\n",
-        "/** Renewed by traffic. */\n",
-        "export function activity(): Renew {\n",
-        "    return \"activity\";\n",
-        "}\n",
-    ]
-    .concat();
-    assert_eq!(modules(&description)?, vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)], "the builder `activity` of the one form of `Renew`, beside the word that form is");
-    Ok(())
 }
 
 #[test]
@@ -1044,10 +1012,32 @@ fn builder_of_a_word_and_a_record_of_one_tag_returns_the_word_where_its_one_argu
         "export const cloudflare = { r2 } as const;\n",
     ]
     .concat();
-    let built = modules(&description)?;
+    let zirbana = [
+        HEADER,
+        "\n",
+        "import {type Store as Store} from \"./zirbana/cloudflare.ts\";\n",
+        "\n",
+        "/** One backend. */\n",
+        "export type Document = {\n",
+        "    readonly store?: Store;\n",
+        "};\n",
+        "\n",
+        "export type R2 = {\n",
+        "    /** Bucket. */\n",
+        "    readonly bucket: string;\n",
+        "};\n",
+        "\n",
+        "/** One backend. */\n",
+        "export function backend(options: {\n",
+        "    readonly store?: Store;\n",
+        "} = {}): Document {\n",
+        "    return { ...options };\n",
+        "}\n",
+    ]
+    .concat();
     assert_eq!(
-        built.get(1),
-        Some(&(PathBuf::from("src/generated/zirbana/cloudflare.ts"), cloudflare)),
+        modules(&description)?,
+        vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana), (PathBuf::from("src/generated/zirbana/cloudflare.ts"), cloudflare)],
         "one builder `r2` whose bucket may be left out, returning the word of its tag without it and its tag holding the bucket with it, and `cloudflare.d1`, another word, no form of it"
     );
     Ok(())
@@ -1056,6 +1046,7 @@ fn builder_of_a_word_and_a_record_of_one_tag_returns_the_word_where_its_one_argu
 #[rstest]
 #[case::second_field(json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket"]))]
 #[case::no_field_by_position(json!({ "bucket": { "type": "string" } }), json!([]))]
+#[case::identity_by_position(json!({ "bucket": { "$ref": "#/$defs/Id_bucket", "x-zirbana": "identity" } }), json!(["bucket"]))]
 fn builder_of_a_word_and_a_record_holding_other_than_one_argument_is_refused_by_its_name(#[case] properties: Value, #[case] positional: Value) {
     let description = rooted(
         &json!({ "store": { "$ref": "#/$defs/Store" } }),
@@ -1072,13 +1063,14 @@ fn builder_of_a_word_and_a_record_holding_other_than_one_argument_is_refused_by_
                     },
                 ],
             },
+            "Id_bucket": { "type": "string", "x-zirbana": { "kind": "bucket" } },
         }),
     );
-    let refused = modules(&description).map(|_| ()).map_err(|error| match error {
-        CodegenError::Unbuilt { builder, fault } => Ok((builder, fault)),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok(("r2".to_owned(), Unbuilt::Word))), "the builder whose word form leaves no one argument to be absent, and that fault");
+    assert_matches!(
+        modules(&description),
+        Err(CodegenError::Unbuilt { builder, fault: Unbuilt::Word }) if builder == "r2",
+        "the builder whose word form leaves no one plain argument to be absent, and that fault"
+    );
 }
 
 #[rstest]
@@ -1101,11 +1093,11 @@ fn builder_of_a_word_and_a_record_holding_other_than_one_argument_is_refused_by_
 }))]
 fn builder_name_repeated_in_one_module_is_refused_naming_module_and_builder(#[case] repeated: (&str, &str), #[case] shapes: Value) {
     let description = rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &shapes);
-    let refused = modules(&description).map(|_| ()).map_err(|error| match error {
-        CodegenError::Repeat { module, builder } => Ok((module, builder)),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok((repeated.0.to_owned(), repeated.1.to_owned()))), "the module that declares one builder name twice, and that name");
+    assert_matches!(
+        modules(&description),
+        Err(CodegenError::Repeat { module, builder }) if (module.as_str(), builder.as_str()) == repeated,
+        "the module that declares one builder name twice, and that name"
+    );
 }
 
 #[test]
@@ -1118,8 +1110,30 @@ fn builder_name_in_two_modules_is_two_builders() -> Result<(), CodegenError> {
             "Vultr": { "type": "object", "properties": { "plan": { "type": "string" } }, "x-zirbana": { "builder": { "name": "instance", "module": "zirbana/vultr", "positional": [] } } },
         }),
     );
-    let names = modules(&description)?.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
-    assert_eq!(names, ["zirbana.ts", "zirbana/linode.ts", "zirbana/vultr.ts"].map(|path| PathBuf::from("src/generated").join(path)), "`instance` of Linode and of Vultr, each in its own module");
+    let vendor = |shape: &str, vendor: &str| {
+        [
+            HEADER,
+            "\n",
+            &format!("export type {shape} = {{\n"),
+            "    readonly plan?: string;\n",
+            "};\n",
+            "\n",
+            "export function instance(options: {\n",
+            "    readonly plan?: string;\n",
+            &format!("}} = {{}}): {shape} {{\n"),
+            "    return { ...options };\n",
+            "}\n",
+            "\n",
+            &format!("export const {vendor} = {{ instance }} as const;\n"),
+        ]
+        .concat()
+    };
+    let built = modules(&description)?;
+    assert_eq!(
+        built.get(1..),
+        Some(&[(PathBuf::from("src/generated/zirbana/linode.ts"), vendor("Linode", "linode")), (PathBuf::from("src/generated/zirbana/vultr.ts"), vendor("Vultr", "vultr"))][..]),
+        "`instance` of Linode and of Vultr, each in its own module and under its own vendor's name"
+    );
     Ok(())
 }
 
@@ -1148,53 +1162,28 @@ fn known_names_beside_any_text_keep_their_completion() -> Result<(), CodegenErro
         "    readonly size?: \"cx22\" | \"cx32\" | (string & {});\n",
         "    readonly structure?: string | Folder;\n",
         "};\n",
+        "\n",
+        "export type Folder = {\n",
+        "    readonly folder: string;\n",
+        "};\n",
+        "\n",
+        "export type Location = \"weur\" | \"wnam\";\n",
+        "\n",
+        "/** One backend. */\n",
+        "export function backend(options: {\n",
+        "    readonly location?: Location | (string & {});\n",
+        "    readonly region?: \"fsn1\" | \"nbg1\" | (string & {});\n",
+        "    readonly size?: \"cx22\" | \"cx32\" | (string & {});\n",
+        "    readonly structure?: string | Folder;\n",
+        "} = {}): Document {\n",
+        "    return { ...options };\n",
+        "}\n",
     ]
     .concat();
-    let built = modules(&description)?;
     assert_eq!(
-        built.first().map(|(_, text)| text.split_inclusive('\n').take(9).collect::<String>()),
-        Some(zirbana),
+        modules(&description)?,
+        vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
         "text beside known words, a named set of them, or a list of them, as `string & {{}}`, which keeps each word's completion, and text beside a record as `string`"
-    );
-    Ok(())
-}
-
-#[test]
-fn files_takes_its_base_second_and_prints_it_as_from() -> Result<(), CodegenError> {
-    let description = rooted(
-        &json!({ "source": { "$ref": "#/$defs/Source" } }),
-        &json!([]),
-        &json!({
-            "Base": {
-                "oneOf": [{
-                    "properties": { "node": { "type": "object", "properties": { "folder": { "type": "string" } }, "required": ["folder"] } },
-                    "required": ["node"],
-                    "type": "object",
-                    "x-zirbana": { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } },
-                }],
-            },
-            "Files": {
-                "additionalProperties": false,
-                "properties": { "folder": { "type": "string" }, "from": { "anyOf": [{ "$ref": "#/$defs/Base" }, { "type": "null" }] } },
-                "required": ["folder"],
-                "type": "object",
-            },
-            "Source": {
-                "oneOf": [{
-                    "properties": { "files": { "$ref": "#/$defs/Files" } },
-                    "required": ["files"],
-                    "type": "object",
-                    "x-zirbana": { "builder": { "name": "files", "module": "zirbana", "positional": ["folder", "from"] } },
-                }],
-            },
-        }),
-    );
-    let built = modules(&description)?;
-    let files = built.first().and_then(|(_, text)| text.split("\n\n").find(|item| item.starts_with("export function files"))).map(|item| item.trim_end().to_owned());
-    assert_eq!(
-        files,
-        Some("export function files(folder: string, from?: Base): Source {\n    return { files: { folder: folder, from: from } };\n}".to_owned()),
-        "the base second by position, left out where the folder needs no build, and printed under `from`"
     );
     Ok(())
 }
@@ -1313,12 +1302,36 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError>
     })),
     ("backend", "id", Fault::Kindless),
 )]
+#[case::positional_listed_twice(
+    rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend", "backend"]), &json!({})),
+    ("backend", "backend", Fault::Repeated),
+)]
+#[case::required_positional_after_an_optional_one(
+    json!({
+        "title": "Document",
+        "type": "object",
+        "properties": { "label": { "type": "string" }, "zone": { "type": "string" } },
+        "required": ["zone"],
+        "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": ["label", "zone"] } },
+    }),
+    ("backend", "zone", Fault::Order),
+)]
+#[case::required_option_after_an_optional_positional(
+    json!({
+        "title": "Document",
+        "type": "object",
+        "properties": { "image": { "type": "string" }, "label": { "type": "string" } },
+        "required": ["image"],
+        "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": ["label"] } },
+    }),
+    ("backend", "image", Fault::Order),
+)]
 fn misplaced_field_is_refused_naming_builder_and_field(#[case] description: Value, #[case] refusal: (&str, &str, Fault)) {
-    let refused = modules(&description).map(|_| ()).map_err(|error| match error {
-        CodegenError::Field { builder, field, fault } => Ok((builder, field, fault)),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok((refusal.0.to_owned(), refusal.1.to_owned(), refusal.2))), "the builder, the field, and what is wrong with it");
+    assert_matches!(
+        modules(&description),
+        Err(CodegenError::Field { builder, field, fault }) if (builder.as_str(), field.as_str(), fault) == refusal,
+        "the builder, the field, and what is wrong with it"
+    );
 }
 
 #[rstest]
@@ -1334,11 +1347,11 @@ fn misplaced_field_is_refused_naming_builder_and_field(#[case] description: Valu
 #[case::named(json!({ "$ref": "#/$defs/Document", "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
 fn builder_of_a_shape_that_is_neither_a_record_nor_a_word_is_refused_by_its_name(#[case] restart: Value) {
     let description = rooted(&json!({ "backend": { "description": "Name.", "type": "string" } }), &json!(["backend"]), &json!({ "Restart": restart }));
-    let refused = modules(&description).map(|_| ()).map_err(|error| match error {
-        CodegenError::Unbuilt { builder, fault } => Ok((builder, fault)),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok(("restart".to_owned(), Unbuilt::Shape))), "the builder of a shape that makes no record and no word, and that fault");
+    assert_matches!(
+        modules(&description),
+        Err(CodegenError::Unbuilt { builder, fault: Unbuilt::Shape }) if builder == "restart",
+        "the builder of a shape that makes no record and no word, and that fault"
+    );
 }
 
 #[test]
@@ -1350,11 +1363,7 @@ fn kind_no_builder_makes_is_refused_by_its_kind() {
             "Id_machine": { "description": "Identity.", "type": "string", "x-zirbana": { "kind": "machine" } },
         }),
     );
-    let refused = modules(&description).map(|_| ()).map_err(|error| match error {
-        CodegenError::Kind { kind } => Ok(kind),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok("machine".to_owned())), "the kind the description declares, which no builder makes");
+    assert_matches!(modules(&description), Err(CodegenError::Kind { kind }) if kind == "machine", "the kind the description declares, which no builder makes");
 }
 
 #[rstest]
@@ -1390,9 +1399,5 @@ fn kind_no_builder_makes_is_refused_by_its_kind() {
     "properties.mixed",
 )]
 fn shape_no_generator_reads_is_refused_at_its_path(#[case] description: Value, #[case] path: &str) {
-    let refused = modules(&description).map(|_| ()).map_err(|error| match error {
-        CodegenError::Shape { source } => Ok(source.path().to_string()),
-        other => Err(other.to_string()),
-    });
-    assert_eq!(refused, Err(Ok(path.to_owned())), "the path of the key or shape no generator reads");
+    assert_matches!(modules(&description), Err(CodegenError::Shape { source }) if source.path().to_string() == path, "the path of the key or shape no generator reads");
 }

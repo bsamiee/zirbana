@@ -1,5 +1,5 @@
 //! Per language: builders of a declaring package.
-#![feature(deref_patterns)]
+#![feature(deref_patterns, iterator_try_collect)]
 
 mod description;
 pub mod python;

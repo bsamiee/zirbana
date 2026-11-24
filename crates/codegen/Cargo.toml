@@ -2,7 +2,7 @@
 name = "zirbana-codegen"
 version.workspace = true
 edition.workspace = true
-description = "Per language: builders of a declaring package, accessor"
+description = "Per language: builders of a declaring package"
 publish = false
 
 [dependencies]
