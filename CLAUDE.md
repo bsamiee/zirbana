@@ -14,16 +14,16 @@ At session start and after each compaction, before any edit, with context kept u
 
 Research files by phase:
 
-| [INDEX] | [PHASE]                   | [FILE]                                           |
-| :-----: | :------------------------ | :----------------------------------------------- |
-|  [01]   | [03] Shapes               | `shapes.md`                                      |
-|  [02]   | [04] Catalog and resolver | `resolver.md`                                    |
-|  [03]   | [05] This computer        | `this-computer.md`                               |
-|  [04]   | [06] Parts                | `parts.md`, `postgres-19.md`                     |
-|  [05]   | [07] One machine          | `build-input.md`                                 |
-|  [06]   | [W1] to [W3] Worker       | `worker-contract.md`, `packaging-and-workers.md` |
-|  [07]   | Crate choice, any phase   | `crates.md`, `versions.md`                       |
-|  [08]   | Repository structure      | `rust-architecture.md`                           |
+| [INDEX] | [PHASE]                   | [FILE]                                                                                      |
+| :-----: | :------------------------ | :------------------------------------------------------------------------------------------ |
+|  [01]   | [03] Shapes               | `shapes.md`, `environment.md`, `declaring-forms.md`, `option-types.md`                      |
+|  [02]   | [04] Catalog and resolver | `resolver.md`                                                                               |
+|  [03]   | [05] This computer        | `this-computer.md`, `docker-access.md`, `ready-probes.md`, `reachability.md`                |
+|  [04]   | [06] Parts                | `parts.md`, `postgres-19.md`, `queue-store.md`, `reachability.md`                           |
+|  [05]   | [07] One machine          | `one-machine.md`, `build-input.md`                                                          |
+|  [06]   | [W1] to [W3] Worker       | `worker-contract.md`, `queue-store.md`, `queue-alternatives.md`, `packaging-and-workers.md` |
+|  [07]   | Crate choice, any phase   | `crates.md`, `versions.md`                                                                  |
+|  [08]   | Repository structure      | `rust-architecture.md`                                                                      |
 
 - Reports and diffs are read when acted on, a report through `jq -r .response <report>.json`
 - Agents read whole files for the directing session wherever a summary serves, and return facts by `path:line`
@@ -76,8 +76,10 @@ Dispatch:
 
 Phases:
 - Slices run in order where one reads another's types, and at once everywhere else, as section 06 of `docs/STANDARD.md` states
-- While one phase is built, its successor is prepared: a research task inventories its specs with gaps and contradictions
-- The directing session then closes each gap as a decision in `docs/DESIGN.md`, and an ahead task writes that phase's tests
+- A phase is prepared in four steps, each started when the one before returns: an inventory two phases ahead, deeper research on each topic that inventory ranks, drafted decisions one phase ahead, and tests while its predecessor is built
+- Each step is handed every earlier finding that bears on its phase, named by file: research, decisions, audits of related code, and trials already run
+- The directing session accepts drafted decisions into `docs/DESIGN.md`, and brings the owner only a choice that changes what a consumer writes or sees, with its research
+- A step starts only when its inputs are settled: no inventory of a phase whose predecessor's shape is still open, and no tests on an undecided gap
 - Front tasks of a prepared phase start the moment its predecessor's types are committed
 
 Behind:
