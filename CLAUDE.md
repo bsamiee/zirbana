@@ -94,6 +94,8 @@ Research:
 - Researchers read existing documents first, then newest sources: PostgreSQL and its extensions, crates, tools, and peers
 - Crates a researcher finds enter the ledger as named rows, and the next review and rebuild of that concern apply them
 - Facts that contradict a governing document are reported, and the directing session corrects that document
+- One research slot is held for open rows: its agent takes every row of `docs/STANDARD.md` section 08 that no owner decision or later trial must settle, and returns each as a fact, a drafted decision, or the trial that settles it
+- When that agent returns, its findings are written where each belongs and its rows leave the table, and a new agent takes the rows added since it left, so no row waits unread
 
 Commits:
 - The directing session reads each returned diff line by line against `docs/STANDARD.md` and commits it at once
