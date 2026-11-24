@@ -5,15 +5,15 @@ use std::io;
 use std::path::PathBuf;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
-use derive_more::Add;
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
 use serde::Serialize;
 use syn::visit::{self, Visit};
-use syn::{ItemEnum, ItemStruct, ItemTrait, ItemType, Signature, Variant, Visibility};
+use syn::{Item, Signature, Visibility};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Add, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 struct Counts {
+    dependencies: usize,
     files: usize,
     lines: usize,
     structs: usize,
@@ -26,34 +26,23 @@ struct Counts {
 }
 
 impl<'ast> Visit<'ast> for Counts {
-    fn visit_item_enum(&mut self, node: &'ast ItemEnum) {
-        self.enums += 1;
-        visit::visit_item_enum(self, node);
-    }
-
-    fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
-        self.structs += 1;
-        visit::visit_item_struct(self, node);
-    }
-
-    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
-        self.traits += 1;
-        visit::visit_item_trait(self, node);
-    }
-
-    fn visit_item_type(&mut self, node: &'ast ItemType) {
-        self.aliases += 1;
-        visit::visit_item_type(self, node);
+    fn visit_item(&mut self, node: &'ast Item) {
+        match node {
+            Item::Enum(item) => {
+                self.enums += 1;
+                self.variants += item.variants.len();
+            }
+            Item::Struct(_) => self.structs += 1,
+            Item::Trait(_) => self.traits += 1,
+            Item::Type(_) => self.aliases += 1,
+            _ => {}
+        }
+        visit::visit_item(self, node);
     }
 
     fn visit_signature(&mut self, node: &'ast Signature) {
         self.functions += 1;
         visit::visit_signature(self, node);
-    }
-
-    fn visit_variant(&mut self, node: &'ast Variant) {
-        self.variants += 1;
-        visit::visit_variant(self, node);
     }
 
     fn visit_visibility(&mut self, node: &'ast Visibility) {
@@ -62,13 +51,6 @@ impl<'ast> Visit<'ast> for Counts {
             Visibility::Restricted(_) | Visibility::Inherited => 0,
         };
     }
-}
-
-#[derive(Debug, Serialize)]
-struct Member {
-    dependencies: usize,
-    #[serde(flatten)]
-    counts: Counts,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,15 +65,12 @@ enum CensusError {
     Parse { path: PathBuf, source: syn::Error },
 }
 
-fn counted(source: &str) -> Result<Counts, syn::Error> {
-    syn::parse_file(source).map(|file| {
-        let mut counts = Counts { files: 1, lines: source.lines().count(), ..Counts::default() };
-        counts.visit_file(&file);
-        counts
-    })
+fn counted(mut counts: Counts, source: &str) -> Result<Counts, syn::Error> {
+    counts.visit_file(&syn::parse_file(source)?);
+    Ok(Counts { files: counts.files + 1, lines: counts.lines + source.lines().count(), ..counts })
 }
 
-fn census() -> Result<BTreeMap<String, Member>, CensusError> {
+fn census() -> Result<BTreeMap<String, Counts>, CensusError> {
     let rust = TypesBuilder::new().add_defaults().select("rust").build()?;
     MetadataCommand::new()
         .no_deps()
@@ -99,26 +78,33 @@ fn census() -> Result<BTreeMap<String, Member>, CensusError> {
         .workspace_packages()
         .into_iter()
         .map(|package| {
-            let dependencies = package.dependencies.iter().filter(|dependency| dependency.kind == DependencyKind::Normal).count();
             WalkBuilder::new(package.manifest_path.with_file_name(""))
                 .types(rust.clone())
                 .build()
                 .filter(|entry| entry.as_ref().map_or(true, |entry| entry.file_type().is_some_and(|kind| kind.is_file())))
-                .try_fold(Counts::default(), |total, entry| {
+                .try_fold(Counts { dependencies: package.dependencies.iter().filter(|dependency| dependency.kind == DependencyKind::Normal).count(), ..Counts::default() }, |counts, entry| {
                     let path = entry?.into_path();
-                    let file = counted(&fs_err::read_to_string(&path)?).map_err(|source| CensusError::Parse { path, source })?;
-                    Ok(total + file)
+                    counted(counts, &fs_err::read_to_string(&path)?).map_err(|source| CensusError::Parse { path, source })
                 })
-                .map(|counts| (package.name.to_string(), Member { dependencies, counts }))
+                .map(|counts| (package.name.to_string(), counts))
         })
         .collect()
 }
 
 #[test]
-fn counted_items_match_a_hand_count() -> Result<(), syn::Error> {
-    let source = "pub struct Held { pub name: u8 }\nenum Kind { One, Two }\ntrait Named { fn name(&self) -> u8; }\ntype Short = u8;\npub fn stated() {}\nimpl Held { fn inner(&self) {} }\n";
-    let expected = Counts { files: 1, lines: 6, structs: 1, enums: 1, variants: 2, traits: 1, aliases: 1, functions: 3, public: 3 };
-    assert_eq!(counted(source)?, expected, "one file of six lines holding one of each item kind, three functions, and three `pub` markers");
+fn counted_file_adds_its_hand_count_to_what_its_crate_holds() -> Result<(), syn::Error> {
+    let held = Counts { dependencies: 4, files: 2, lines: 30, functions: 9, ..Counts::default() };
+    let source = concat!(
+        "pub struct Held { pub name: u8 }\n",
+        "enum Kind { One, Two }\n",
+        "trait Named { fn name(&self) -> u8; }\n",
+        "type Short = u8;\n",
+        "pub fn stated() {}\n",
+        "impl Held { fn inner(&self) {} }\n",
+        "mod nested { pub(crate) struct Deep; fn body() { enum Local { Only } } }\n",
+    );
+    let expected = Counts { dependencies: 4, files: 3, lines: 37, structs: 2, enums: 2, variants: 3, traits: 1, aliases: 1, functions: 13, public: 3 };
+    assert_eq!(counted(held, source)?, expected, "items at the top, in an inline module, and in a function body, and `pub(crate)` is no `pub` marker");
     Ok(())
 }
 

@@ -33,7 +33,7 @@ thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["add", "display"] } # Operator impls of records that add field by field, and the words of a fieldless enum
+derive_more = { version = "2.1.1", default-features = false, features = ["display"] } # The words of a fieldless enum
 
 # --- [SERIALIZATION]
 

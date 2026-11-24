@@ -697,7 +697,6 @@ name = "zirbana-tests"
 version = "0.0.0"
 dependencies = [
  "cargo_metadata",
- "derive_more",
  "fs-err",
  "ignore",
  "insta",

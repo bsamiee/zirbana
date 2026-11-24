@@ -138,13 +138,13 @@ expression: members
   "zirbana-tests": {
     "dependencies": 0,
     "files": 3,
-    "lines": 201,
-    "structs": 2,
+    "lines": 186,
+    "structs": 1,
     "enums": 1,
     "variants": 4,
     "traits": 0,
     "aliases": 0,
-    "functions": 17,
+    "functions": 13,
     "public": 0
   },
   "zirbana-types": {
