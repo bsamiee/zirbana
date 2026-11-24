@@ -10,11 +10,14 @@ use proptest::sample::select;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_types::{
-    App, Attempts, Base, Crate, Document, DocumentError, Duration, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Package, Postgres, Process, Project, Ready, Refusal, Request, Restart, Rule,
-    Schema, Setting, Signal, Source, Start, Stop, Structure, decoded,
+    App, Attempts, Base, Crate, Document, DocumentError, Dotnet, Duration, Files, Http, HttpPath, HttpProbe, Id, Image, Keep, Key, Kind, Name, Package, Postgres, Process, Queue, Ready, Reference,
+    Refusal, Request, Restart, Rule, Schema, Setting, Signal, Source, Start, Stop, Structure, Unbaked, decoded,
 };
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
+
+/// A digest of SHA-256: 64 lowercase hexadecimal digits.
+const DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 /// A golden document with `<version>` written as the engine's, decoded.
 fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", ENGINE).as_bytes())?) }
@@ -84,7 +87,7 @@ fn app_of_identity_and_source_alone_decodes_as_written() -> Result<(), Box<dyn c
             processes: BTreeMap::new(),
         }],
     };
-    assert_eq!(golden(include_str!("../fixtures/app/document.json"))?, want, "rule [08] of `SHAPE.md` section 02: identity and source alone");
+    assert_eq!(golden(include_str!("../ahead/app/fixtures/app/document.json"))?, want, "rule [08] of `SHAPE.md` section 02: identity and source alone");
     Ok(())
 }
 
@@ -110,8 +113,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (Key::try_new("files")?, Request::Bucket),
                 (Key::try_new("cache")?, Request::Cache),
                 (Key::try_new("events")?, Request::Stream),
-                (Key::try_new("jobs")?, Request::Queue { name: None }),
-                (Key::try_new("uploads")?, Request::Queue { name: Some(Name::try_new("uploads")?) }),
+                (Key::try_new("jobs")?, Request::Queue(None)),
+                (Key::try_new("uploads")?, Request::Queue(Some(Queue { name: Name::try_new("uploads")? }))),
             ]),
             settings: BTreeMap::from([
                 (Key::try_new("apiUrl")?, Setting::Plain("<url>".to_owned())),
@@ -138,7 +141,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
             ]),
         }],
     };
-    assert_eq!(golden(include_str!("../fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
+    assert_eq!(golden(include_str!("../ahead/app/fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
     Ok(())
 }
 
@@ -170,7 +173,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
             )?,
             app(
                 "api",
-                Source::Base(Base::Dotnet(Project {
+                Source::Base(Base::Dotnet(Dotnet {
                     project: "./apps/api/Api.csproj".to_owned(),
                     build: Some(nev!["dotnet".to_owned(), "publish".to_owned(), "-c".to_owned(), "Release".to_owned()]),
                     cache: vec!["obj".to_owned()],
@@ -191,7 +194,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
             )?,
             app(
                 "docs",
-                Source::Files {
+                Source::Files(Files {
                     folder: "dist".to_owned(),
                     from: Some(Base::Node(Package {
                         folder: "./apps/docs".to_owned(),
@@ -199,13 +202,13 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
                         cache: vec![".astro".to_owned()],
                         env: BTreeMap::from([("SITE_URL".to_owned(), Key::try_new("siteUrl")?)]),
                     })),
-                },
+                }),
                 Some(("siteUrl", "<url>")),
             )?,
-            app("legacy", Source::Image { reference: "<registry>/legacy@sha256:<digest>".to_owned() }, None)?,
+            app("legacy", Source::Image(Image { reference: Reference::try_new("<registry>/legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")? }), None)?,
         ],
     };
-    assert_eq!(golden(include_str!("../fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
+    assert_eq!(golden(include_str!("../ahead/app/fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
     Ok(())
 }
 
@@ -228,7 +231,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
 #[case::python(r#"{"python":{"folder":"./apps/ingest"}}"#, Source::Base(Base::Python(Package { folder: "./apps/ingest".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })))]
 #[case::dotnet(
     r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#,
-    Source::Base(Base::Dotnet(Project { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }))
+    Source::Base(Base::Dotnet(Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }))
 )]
 #[case::rust_naming_no_binary(
     r#"{"rust":{"folder":"./apps/tiler"}}"#,
@@ -238,29 +241,92 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
     r#"{"rust":{"folder":"./apps/tiler","bin":"tiler"}}"#,
     Source::Base(Base::Rust(Crate { folder: "./apps/tiler".to_owned(), bin: Some("tiler".to_owned()), build: None, cache: Vec::new(), env: BTreeMap::new() }))
 )]
-#[case::files(r#"{"files":{"folder":"./apps/docs/public"}}"#, Source::Files { folder: "./apps/docs/public".to_owned(), from: None })]
+#[case::files(r#"{"files":{"folder":"./apps/docs/public"}}"#, Source::Files(Files { folder: "./apps/docs/public".to_owned(), from: None }))]
 #[case::files_from_node(
     r#"{"files":{"folder":"dist","from":{"node":{"folder":"./apps/docs"}}}}"#,
-    Source::Files { folder: "dist".to_owned(), from: Some(Base::Node(Package { folder: "./apps/docs".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })) }
+    Source::Files(Files { folder: "dist".to_owned(), from: Some(Base::Node(Package { folder: "./apps/docs".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })) })
 )]
 #[case::files_from_python(
     r#"{"files":{"folder":"site","from":{"python":{"folder":"./apps/docs"}}}}"#,
-    Source::Files { folder: "site".to_owned(), from: Some(Base::Python(Package { folder: "./apps/docs".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })) }
+    Source::Files(Files { folder: "site".to_owned(), from: Some(Base::Python(Package { folder: "./apps/docs".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })) })
 )]
 #[case::files_from_dotnet(
     r#"{"files":{"folder":"wwwroot","from":{"dotnet":{"project":"./apps/docs/Docs.csproj"}}}}"#,
-    Source::Files { folder: "wwwroot".to_owned(), from: Some(Base::Dotnet(Project { project: "./apps/docs/Docs.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })) }
+    Source::Files(Files { folder: "wwwroot".to_owned(), from: Some(Base::Dotnet(Dotnet { project: "./apps/docs/Docs.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })) })
 )]
 #[case::files_from_rust(
     r#"{"files":{"folder":"pkg","from":{"rust":{"folder":"./apps/docs","bin":"docs"}}}}"#,
-    Source::Files {
+    Source::Files(Files {
         folder: "pkg".to_owned(),
         from: Some(Base::Rust(Crate { folder: "./apps/docs".to_owned(), bin: Some("docs".to_owned()), build: None, cache: Vec::new(), env: BTreeMap::new() })),
-    }
+    })
 )]
-#[case::image(r#"{"image":{"reference":"<registry>/legacy@sha256:<digest>"}}"#, Source::Image { reference: "<registry>/legacy@sha256:<digest>".to_owned() })]
 fn stated_source_decodes_as_written(#[case] source: &str, #[case] want: Source) {
     assert_eq!(stated_sources(source), Ok(vec![want]), "source: {source}");
+}
+
+#[test]
+fn image_by_digest_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let reference = format!("<registry>/legacy@sha256:{DIGEST}");
+    let want = Source::Image(Image { reference: Reference::try_new(reference.as_str())? });
+    assert_eq!(stated_sources(&format!(r#"{{"image":{{"reference":"{reference}"}}}}"#))?, vec![want], "`SHAPE.md` section 03.3: an image by digest");
+    Ok(())
+}
+
+#[rstest]
+#[case::bare_name("legacy@sha256:")]
+#[case::registry_and_path("registry.example:5000/team/legacy@sha256:")]
+#[case::tag_beside_the_digest("legacy:1.4@sha256:")]
+fn reference_holding_a_digest_is_kept_unchanged(#[case] name: &str) -> Result<(), Refusal> {
+    let reference = format!("{name}{DIGEST}");
+    assert_eq!(Reference::try_new(reference.as_str())?.as_ref(), reference, "decision: a name, then `@sha256:` and 64 lowercase hexadecimal digits");
+    Ok(())
+}
+
+#[rstest]
+#[case::tag_alone("legacy:1.4")]
+#[case::name_alone("legacy")]
+#[case::empty("")]
+#[case::digest_without_name("@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+#[case::digest_one_digit_short("legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0")]
+#[case::digest_one_digit_long("legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a080")]
+#[case::digest_in_capitals("legacy@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08")]
+#[case::digit_outside_hexadecimal("legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0g")]
+#[case::another_algorithm("legacy@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+#[case::placeholder_digest("legacy@sha256:<digest>")]
+fn reference_without_a_digest_is_refused_as_written(#[case] reference: &str) {
+    assert_eq!(Reference::try_new(reference).map(|_| ()), Err(Refusal::Value { rule: Rule::Reference, found: reference.to_owned() }), "reference: {reference:?}");
+}
+
+#[test]
+fn image_without_a_digest_is_refused_at_its_reference() {
+    assert_eq!(stated_sources(r#"{"image":{"reference":"legacy:1.4"}}"#).map(|_| ()), Err("apps[0].source.image.reference".to_owned()), "decision: an image is named by digest");
+}
+
+#[test]
+fn empty_apps_decodes_as_apps_left_out() -> Result<(), DocumentError> {
+    let left_out = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"studio"}}"#).as_bytes())?;
+    assert_eq!(with_apps("[]")?, left_out, "decision: `\"apps\": []` equals `apps` left out");
+    assert_eq!(left_out.apps, Vec::new(), "no app");
+    Ok(())
+}
+
+#[rstest]
+#[case::needs(r#"{"db":"cache","db":"bucket"}"#, "{}", "{}", "apps[0].needs")]
+#[case::settings("{}", r#"{"logLevel":{"setting":"info"},"logLevel":"secret"}"#, "{}", "apps[0].settings")]
+#[case::processes("{}", "{}", r#"{"web":{"port":3000},"web":{}}"#, "apps[0].processes")]
+fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] needs: &str, #[case] settings: &str, #[case] processes: &str, #[case] path: &str) {
+    let apps = portfolio(&format!(r#""needs":{needs},"settings":{settings},"processes":{processes}"#));
+    assert_eq!(fault(&apps).map(|_| ()), Err(path.to_owned()), "decision: a map refuses a repeated key, where serde keeps the last: {apps}");
+}
+
+#[rstest]
+#[case::of_node(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","API_URL":"siteUrl"}}}"#, "apps[0].source.node.env")]
+#[case::of_dotnet(r#"{"dotnet":{"project":"./apps/api/Api.csproj","env":{"API_URL":"apiUrl","API_URL":"siteUrl"}}}"#, "apps[0].source.dotnet.env")]
+#[case::of_rust(r#"{"rust":{"folder":"./apps/tiler","env":{"API_URL":"apiUrl","API_URL":"siteUrl"}}}"#, "apps[0].source.rust.env")]
+#[case::of_the_base_files_builds_from(r#"{"files":{"folder":"dist","from":{"python":{"folder":"./apps/docs","env":{"A":"apiUrl","A":"siteUrl"}}}}}"#, "apps[0].source.files.from.python.env")]
+fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str, #[case] path: &str) {
+    assert_eq!(stated_sources(source).map(|_| ()), Err(path.to_owned()), "decision: `env` refuses a repeated variable: {source}");
 }
 
 #[rstest]
@@ -281,7 +347,7 @@ fn stated_source_decodes_as_written(#[case] source: &str, #[case] want: Source) 
 #[case::bucket(r#""bucket""#, Request::Bucket)]
 #[case::cache(r#""cache""#, Request::Cache)]
 #[case::stream(r#""stream""#, Request::Stream)]
-#[case::private_queue(r#""queue""#, Request::Queue { name: None })]
+#[case::private_queue(r#""queue""#, Request::Queue(None))]
 fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Request) {
     assert_eq!(stated_requests(&format!(r#"{{"db":{request}}}"#)), Ok(vec![want]), "request: {request}");
 }
@@ -290,7 +356,7 @@ fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Reques
 fn shared_queue_decodes_with_its_name() -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(
         stated_requests(r#"{"inbox":{"queue":{"name":"uploads"}}}"#)?,
-        vec![Request::Queue { name: Some(Name::try_new("uploads")?) }],
+        vec![Request::Queue(Some(Queue { name: Name::try_new("uploads")? }))],
         "decision [100]: a request states a name where it is shared"
     );
     Ok(())
@@ -331,6 +397,13 @@ fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn
 #[case::longer_than_a_name_may_be("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl")]
 fn key_of_a_letter_then_letters_and_digits_is_kept_unchanged(#[case] key: &str) -> Result<(), Refusal> {
     assert_eq!(Key::try_new(key)?.as_ref(), key, "decision [104]: a letter, then letters and digits");
+    Ok(())
+}
+
+#[test]
+fn key_of_a_thousand_and_one_characters_is_kept_unchanged() -> Result<(), Refusal> {
+    let key = format!("k{}", "a1".repeat(500));
+    assert_eq!((key.len(), Key::try_new(key.as_str())?.as_ref()), (1001, key.as_str()), "decision: a key has no length limit");
     Ok(())
 }
 
@@ -400,10 +473,10 @@ fn refused_app_is_named_by_its_path(#[case] apps: &str, #[case] path: &str) {
 #[case::variable_holding_a_setting(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":{"setting":"<url>"}}}}"#, "apps[0].source.node.env.API_URL")]
 #[case::build_of_files(r#"{"files":{"folder":"dist","build":["make"]}}"#, "apps[0].source.files.build")]
 #[case::variables_of_files(r#"{"files":{"folder":"dist","env":{}}}"#, "apps[0].source.files.env")]
-#[case::cache_of_image(r#"{"image":{"reference":"<image>","cache":[".cache"]}}"#, "apps[0].source.image.cache")]
-#[case::folder_of_image(r#"{"image":{"reference":"<image>","folder":"./apps/legacy"}}"#, "apps[0].source.image.folder")]
+#[case::cache_of_image(r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","cache":[".cache"]}}"#, "apps[0].source.image.cache")]
+#[case::folder_of_image(r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","folder":"./apps/legacy"}}"#, "apps[0].source.image.folder")]
 #[case::files_from_files(r#"{"files":{"folder":"dist","from":{"files":{"folder":"public"}}}}"#, "apps[0].source.files.from")]
-#[case::files_from_image(r#"{"files":{"folder":"dist","from":{"image":{"reference":"<image>"}}}}"#, "apps[0].source.files.from")]
+#[case::files_from_image(r#"{"files":{"folder":"dist","from":{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}}}"#, "apps[0].source.files.from")]
 #[case::files_from_node_without_folder(r#"{"files":{"folder":"dist","from":{"node":{}}}}"#, "apps[0].source.files.from.node")]
 #[case::variable_of_the_base_it_builds_from_naming_no_key(
     r#"{"files":{"folder":"dist","from":{"node":{"folder":"./apps/docs","env":{"SITE_URL":"site_url"}}}}}"#,
@@ -426,6 +499,11 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::request_with_a_major(r#"{"db":{"postgres":{"major":19}}}"#, "apps[0].needs.db.postgres.major")]
 #[case::request_with_a_port(r#"{"db":{"postgres":{"port":5432}}}"#, "apps[0].needs.db.postgres.port")]
 #[case::shared_queue_with_a_refused_name(r#"{"uploads":{"queue":{"name":"Uploads"}}}"#, "apps[0].needs.uploads.queue.name")]
+#[case::postgres_as_a_bare_word(r#"{"db":"postgres"}"#, "apps[0].needs.db")]
+#[case::bucket_holding_fields(r#"{"files":{"bucket":{}}}"#, "apps[0].needs.files")]
+#[case::queue_holding_no_name(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
+#[case::two_parts_under_one_key(r#"{"db":{"postgres":{},"queue":{"name":"jobs"}}}"#, "apps[0].needs.db")]
+#[case::no_part_under_a_key(r#"{"db":{}}"#, "apps[0].needs.db")]
 fn refused_request_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) {
     assert_eq!(stated_requests(needs).map(|_| ()), Err(path.to_owned()), "needs: {needs}");
 }
@@ -464,8 +542,8 @@ fn refused_process_is_named_by_its_path(#[case] processes: &str, #[case] path: &
 
 #[test]
 fn one_app_identity_declared_twice_is_refused_by_its_kind_and_name() -> Result<(), Box<dyn core::error::Error>> {
-    let apps = r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}}},{"id":"app:portfolio","source":{"image":{"reference":"<image>"}}}]"#;
-    assert_eq!(broken(apps)?, Some(nev![Refusal::Repeated { kind: Kind::App, name: Name::try_new("portfolio")? }]), "apps: {apps}");
+    let apps = format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}}}},{{"id":"app:portfolio","source":{{"image":{{"reference":"legacy@sha256:{DIGEST}"}}}}}}]"#);
+    assert_eq!(broken(&apps)?, Some(nev![Refusal::Repeated { kind: Kind::App, name: Name::try_new("portfolio")? }]), "apps: {apps}");
     Ok(())
 }
 
@@ -509,6 +587,16 @@ fn keys_of_one_app_that_yield_distinct_variables_are_kept(#[case] needs: &str, #
     Ok(())
 }
 
+#[rstest]
+#[case::database_and_setting(r#"{"db":{"postgres":{}}}"#, r#"{"db":{"setting":"main"}}"#, "db")]
+#[case::queue_and_secret(r#"{"jobs":"queue","files":"bucket"}"#, r#"{"jobs":"secret","logLevel":{"setting":"info"}}"#, "jobs")]
+fn key_under_both_needs_and_settings_is_refused_by_app_and_key(#[case] needs: &str, #[case] settings: &str, #[case] key: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let apps = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
+    let want = Refusal::Both { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? };
+    assert_eq!(broken(&apps)?, Some(nev![want]), "decision: one accessor field holds a need or a setting, never both: {apps}");
+    Ok(())
+}
+
 #[test]
 fn keys_of_two_apps_that_yield_one_variable_are_kept() -> Result<(), Box<dyn core::error::Error>> {
     let apps = r#"[
@@ -548,7 +636,7 @@ fn every_key_that_yields_one_variable_is_named_in_its_one_refusal() -> Result<()
 #[case::beside_a_setting_of_another_case(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#, r#"{"ApiUrl":{"setting":"<url>"}}"#)]
 fn variable_naming_a_setting_its_app_does_not_hold_is_refused(#[case] source: &str, #[case] settings: &str) -> Result<(), Box<dyn core::error::Error>> {
     let apps = format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{settings}}}]"#);
-    let want = Refusal::Unset { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")? };
+    let want = Refusal::Env { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Unset };
     assert_eq!(broken(&apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: `env` maps a variable to a setting of that app: {apps}");
     Ok(())
 }
@@ -556,7 +644,7 @@ fn variable_naming_a_setting_its_app_does_not_hold_is_refused(#[case] source: &s
 #[test]
 fn variable_naming_a_key_of_needs_is_refused() -> Result<(), Box<dyn core::error::Error>> {
     let apps = r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"DB":"db"}}},"needs":{"db":{"postgres":{}}}}]"#;
-    let want = Refusal::Unset { app: Id { name: Name::try_new("portfolio")? }, variable: "DB".to_owned(), setting: Key::try_new("db")? };
+    let want = Refusal::Env { app: Id { name: Name::try_new("portfolio")? }, variable: "DB".to_owned(), setting: Key::try_new("db")?, reason: Unbaked::Unset };
     assert_eq!(broken(apps)?, Some(nev![want]), "decision: `env` maps to a key of that app's `settings`, and `needs` is no such key: {apps}");
     Ok(())
 }
@@ -567,7 +655,7 @@ fn variable_naming_a_setting_of_another_app_is_refused() -> Result<(), Box<dyn c
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}},
         {"id":"app:api","source":{"node":{"folder":"./apps/api"}},"settings":{"apiUrl":{"setting":"<url>"}}}
     ]"#;
-    let want = Refusal::Unset { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")? };
+    let want = Refusal::Env { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Unset };
     assert_eq!(broken(apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: a setting value of that app: {apps}");
     Ok(())
 }
@@ -578,7 +666,7 @@ fn variable_naming_a_setting_of_another_app_is_refused() -> Result<(), Box<dyn c
 #[case::of_the_base_files_builds_from(r#"{"files":{"folder":"dist","from":{"rust":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#)]
 fn variable_naming_a_secret_is_refused(#[case] source: &str) -> Result<(), Box<dyn core::error::Error>> {
     let apps = format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{{"apiUrl":"secret"}}}}]"#);
-    let want = Refusal::Secret { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")? };
+    let want = Refusal::Env { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Secret };
     assert_eq!(broken(&apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: a secret is refused in a build's `env`, by name: {apps}");
     Ok(())
 }
@@ -605,8 +693,8 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Box<dyn c
     let want = [
         Refusal::Repeated { kind: Kind::App, name: Name::try_new("docs")? },
         Refusal::Variable { app: app.clone(), variable: "ZIRBANA_DB_URL".to_owned(), keys: BTreeSet::from([Key::try_new("db")?, Key::try_new("dbUrl")?]) },
-        Refusal::Unset { app: app.clone(), variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")? },
-        Refusal::Secret { app, variable: "STRIPE_KEY".to_owned(), setting: Key::try_new("stripeKey")? },
+        Refusal::Env { app: app.clone(), variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Unset },
+        Refusal::Env { app, variable: "STRIPE_KEY".to_owned(), setting: Key::try_new("stripeKey")?, reason: Unbaked::Secret },
     ];
     let got = broken(apps)?.map_or_default(Vec::from);
     assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each rule broken, in any order: got {got:?}");
@@ -619,20 +707,20 @@ proptest! {
     /// Every text of a letter, then letters and digits, is a key, kept as written.
     #[test]
     fn every_letter_then_letters_and_digits_is_a_key(key in "[A-Za-z][A-Za-z0-9]{0,80}") {
-        prop_assert_eq!(Key::try_new(key.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(key.clone()));
+        prop_assert_eq!(Key::try_new(key.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(key));
     }
 
     /// Every text holding one ASCII character that is neither a letter nor a digit is refused as written, wherever it sits.
     #[test]
     fn every_text_with_a_mark_or_a_space_is_refused_as_a_key(head in "[A-Za-z]?[A-Za-z0-9]{0,8}", mark in r"[ -/:-@\[-`{-~]", tail in "[A-Za-z0-9]{0,8}") {
         let key = format!("{head}{mark}{tail}");
-        prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key.clone() }));
+        prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key }));
     }
 
     /// Every text that opens with a digit is refused as a key.
     #[test]
     fn every_text_opening_with_a_digit_is_refused_as_a_key(key in "[0-9][A-Za-z0-9]{0,8}") {
-        prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key.clone() }));
+        prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key }));
     }
 
     /// Every port from 1 to 65535 is kept as written.

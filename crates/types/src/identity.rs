@@ -1,6 +1,7 @@
 //! Names a writer chooses, and the identity a document gives each thing it declares.
 
 use core::marker::ConstParamTy;
+use std::collections::BTreeMap;
 
 use nutype::nutype;
 use schemars::JsonSchema;
@@ -9,7 +10,7 @@ use serde::Deserialize;
 use crate::{Refusal, Rule};
 
 /// A name a writer chose for one thing of a backend, which becomes a host name of a route, a unit name, and a label.
-#[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, Deserialize))]
+#[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr, Deserialize))]
 pub struct Name(String);
 
 fn named(name: &str) -> Result<(), Refusal> {
@@ -19,11 +20,23 @@ fn named(name: &str) -> Result<(), Refusal> {
     }
 }
 
+/// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor.
+#[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr))]
+pub struct Key(String);
+
+fn keyed(key: &str) -> Result<(), Refusal> {
+    match key.as_bytes() {
+        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) => Ok(()),
+        [] | [_, ..] => Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }),
+    }
+}
+
 /// Kind of a thing a document declares, whose word opens its identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ConstParamTy, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
 pub enum Kind {
+    App,
     Container,
     Daemon,
 }
@@ -46,4 +59,15 @@ impl<const KIND: Kind> TryFrom<String> for Id<KIND> {
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: value }),
         }
     }
+}
+
+/// Each identity of one kind declared more than once, once.
+pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
+    ids.fold(BTreeMap::<_, usize>::new(), |mut counts, id| {
+        *counts.entry(id).or_default() += 1;
+        counts
+    })
+    .into_iter()
+    .filter(|(_, count)| *count > 1)
+    .map(|(id, _)| Refusal::Repeated { kind: KIND, name: id.name.clone() })
 }

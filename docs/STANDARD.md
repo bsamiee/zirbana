@@ -63,7 +63,7 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [09]   | Time, durations, cron, sizes                             | `jiff`, `croner`, `bytesize`                           | In use                                                                                   |
 |  [10]   | Schema of the interface description                      | `schemars`                                             | In use                                                                                   |
 |  [11]   | Arguments and exit status                                | `clap`, `sysexits`                                     | In use                                                                                   |
-|  [12]   | Variable names from keys                                 | `heck`                                                 | Named, phase 3                                                                           |
+|  [12]   | Variable names from keys                                 | `heck`                                                 | In use                                                                                   |
 |  [13]   | Generated cases                                          | `proptest`                                             | In use                                                                                   |
 |  [14]   | Docker Engine API                                        | `bollard`                                              | Named, phase 5: 0.21.1 sends no API version, fixed on its unreleased main branch         |
 |  [15]   | Hashed bytes of a Docker object                          | `serde_jcs`                                            | Named, phase 5, with trial [02]: `serde_json_canonicalizer` casts every integer to `f64` |
@@ -83,7 +83,7 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [29]   | Terraform JSON                                           | None found: `serde` records of what `providers` writes | Named, phase 7                                                                           |
 |  [30]   | Source text of each generated language                   | `genco`                                                | In use                                                                                   |
 |  [31]   | Lists of at least one item, and joined refusals          | `nonempty-collections`, `validated`                    | In use                                                                                   |
-|  [32]   | Field conversions, and maps that refuse a repeated key   | `serde_with`                                           | Named: `env` maps keep the last of a repeated key today                                  |
+|  [32]   | Field conversions, and maps that refuse a repeated key   | `serde_with`                                           | In use                                                                                   |
 |  [33]   | Temporary folders, and running the built binary in tests | `tempfile`, `assert_cmd`                               | Named                                                                                    |
 |  [34]   | Digest of hashed bytes                                   | `sha2`                                                 | Named, phase 5                                                                           |
 
@@ -139,23 +139,23 @@ flowchart LR
 
 The ledger of work. A cell names the lane's standing for that phase: open, landed, or blank, and `git log` holds each lane's commit under its phase and lane.
 
-| [INDEX] | [PHASE]              | [BUILDS]                                                                                                                  | [FRONT]              | [REBUILD]      | [DEEPEN] |
-| :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :------------------- | :------------- | :------- |
-|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed               | Landed         |          |
-|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed               | Landed         |          |
-|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open                 | Landed         |          |
-|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors | Open, slice 1 landed |                |          |
-|  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  |                      |                |          |
-|  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |                      |                |          |
-|  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                                                  |                      |                |          |
-|  [07]   | One machine          | Step [04] of `ARCHITECTURE.md` section 08                                                                                 |                      |                |          |
-|  [08]   | Delivery             | Step [05]                                                                                                                 |                      |                |          |
-|  [09]   | Acts and MCP         | Step [06]                                                                                                                 |                      |                |          |
-|  [10]   | Breadth              | Step [07]                                                                                                                 |                      |                |          |
-|  [11]   | Cluster              | Step [08]                                                                                                                 |                      |                |          |
-|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            | Open, slice 1 landed | Slice 1 landed |          |
-|  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                                     |                      |                |          |
-|  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                                    |                      |                |          |
+| [INDEX] | [PHASE]              | [BUILDS]                                                                                                                  | [FRONT]                                 | [REBUILD]                   | [DEEPEN] |
+| :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :-------------------------------------- | :-------------------------- | :------- |
+|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed                                  | Landed                      |          |
+|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed                                  | Landed                      |          |
+|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open                                    | Landed                      |          |
+|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors | Open: slice 1 landed, app shapes landed | Generator of slice 1 landed |          |
+|  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  | Open: resolver over `local` landed      |                             |          |
+|  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |                                         |                             |          |
+|  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                                                  |                                         |                             |          |
+|  [07]   | One machine          | Step [04] of `ARCHITECTURE.md` section 08                                                                                 |                                         |                             |          |
+|  [08]   | Delivery             | Step [05]                                                                                                                 |                                         |                             |          |
+|  [09]   | Acts and MCP         | Step [06]                                                                                                                 |                                         |                             |          |
+|  [10]   | Breadth              | Step [07]                                                                                                                 |                                         |                             |          |
+|  [11]   | Cluster              | Step [08]                                                                                                                 |                                         |                             |          |
+|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            | Open, slice 1 landed                    | Slice 1 landed              |          |
+|  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                                     |                                         |                             |          |
+|  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                                    |                                         |                             |          |
 
 - Phases [01] to [04] are step [01] of `ARCHITECTURE.md` section 08, cut narrow because every later phase stands on them
 - Phases run in order where one reads another's types, and beside each other everywhere else:

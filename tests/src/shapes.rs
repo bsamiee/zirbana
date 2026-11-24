@@ -22,6 +22,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
     let want = Document {
         schema: Schema,
         backend: Name::try_new("tools")?,
+        apps: Vec::new(),
         local: Some(Local {
             docker: Some(Docker { cpus: NonZero::new(4), memory: Some(Size::try_from(ByteSize::b(8 * 1024 * 1024 * 1024))?), start: Some(Start::Login) }),
             containers: vec![Container {
@@ -56,6 +57,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
     let want = Document {
         schema: Schema,
         backend: Name::try_new("tools")?,
+        apps: Vec::new(),
         local: Some(Local {
             docker: None,
             containers: vec![Container {
@@ -137,6 +139,8 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
     r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","after":"1d"}}}]}"#,
     "local.containers[0].lifetime.expiring.after"
 )]
+#[case::container_with_a_repeated_variable(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE":"a","MODE":"b"}}]}"#, "local.containers[0].env")]
+#[case::daemon_with_a_repeated_variable(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"MODE":"a","MODE":"b"}}]}"#, "local.daemons[0].env")]
 #[case::daemon_without_command(r#"{"daemons":[{"id":"daemon:sync"}]}"#, "local.daemons[0]")]
 #[case::daemon_with_an_empty_command(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command")]
 #[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime")]

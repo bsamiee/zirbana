@@ -20,6 +20,7 @@ zirbana-catalog   = { path = "crates/catalog" }
 zirbana-codegen   = { path = "crates/codegen" }
 zirbana-planner   = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
+zirbana-resolver  = { path = "crates/resolver" }
 zirbana-store    = { path = "crates/store" }
 zirbana-types     = { path = "crates/types" }
 zirbana-worker    = { path = "crates/worker" }
@@ -36,6 +37,7 @@ clap = { version = "4.6.9", default-features = false, features = ["derive", "err
 # --- [DERIVES]
 
 derive_more = { version = "2.1.1", default-features = false, features = ["display", "from_str"] } # The words of a fieldless enum, printed and read
+heck        = { version = "0.5.0", default-features = false }                                    # Variable names from keys: upper case with an underscore at each word boundary
 
 # --- [SERIALIZATION]
 
@@ -43,6 +45,7 @@ serde               = { version = "1.0.229", default-features = false, features 
 serde_json          = { version = "1.0.154", default-features = false, features = ["std"] }           # JSON, the one form a document takes
 serde_path_to_error = { version = "0.1.20", default-features = false }                                # The field path of each decode failure
 schemars            = { version = "1.2.3", default-features = false, features = ["derive"] }          # JSON Schema of the document shapes, with the `extend` annotations a generator reads
+serde_with          = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] } # Field conversions: each map of a document refuses a repeated key, where serde keeps the last
 
 # --- [SOURCE_TEXT]
 

@@ -11,7 +11,7 @@ use serde_path_to_error::{Error, Track};
 use validated::Validated;
 
 use crate::refusal::ENGINE;
-use crate::{DocumentError, Local, Name, Refusal, Rule, local};
+use crate::{App, DocumentError, Local, Name, Refusal, Rule, app, local};
 
 /// Mark of a document this release printed: its `schema` equals the engine's version.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -37,6 +37,9 @@ pub struct Document {
     pub backend: Name,
     /// This computer, an environment every backend has whether or not it is stated.
     pub local: Option<Local>,
+    /// Apps of the backend, each of which every environment runs unless it narrows its apps.
+    #[serde(default)]
+    pub apps: Vec<App>,
 }
 
 /// Decodes one document, or names the field that refused.
@@ -48,5 +51,5 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let (mut json, mut track) = (Deserializer::from_slice(text), Track::new());
     let document =
         Document::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|decoded| json.end().map(|()| decoded)).map_err(|source| Error::new(track.path(), source))?;
-    document.local.iter().flat_map(local::broken).map(Err).collect::<Validated<(), Refusal>>().ok().map(|()| document).map_err(DocumentError::Rules)
+    document.local.iter().flat_map(local::broken).chain(app::broken(&document.apps)).map(Err).collect::<Validated<(), Refusal>>().ok().map(|()| document).map_err(DocumentError::Rules)
 }

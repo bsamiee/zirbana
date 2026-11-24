@@ -1,5 +1,56 @@
 {
   "$defs": {
+    "App": {
+      "additionalProperties": false,
+      "description": "An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id_app",
+          "description": "Identity of this app: `app:` and the name its writer chose.",
+          "x-zirbana": "identity"
+        },
+        "needs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Request"
+          },
+          "description": "Each share of a part this app requests, under the key its code reads it by.",
+          "type": "object"
+        },
+        "processes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Process"
+          },
+          "description": "Each process this app runs, by its name.",
+          "type": "object"
+        },
+        "settings": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Setting"
+          },
+          "description": "Each setting this app reads, under its key.",
+          "type": "object"
+        },
+        "source": {
+          "$ref": "#/$defs/Source",
+          "description": "What the engine builds this app's image from."
+        }
+      },
+      "required": [
+        "id",
+        "source"
+      ],
+      "type": "object",
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "app",
+          "positional": [
+            "id",
+            "source"
+          ]
+        }
+      }
+    },
     "Attempts": {
       "anyOf": [
         {
@@ -14,6 +65,63 @@
         }
       ],
       "description": "How many starts a supervisor tries: a count, or no limit."
+    },
+    "Base": {
+      "description": "A project folder on a named base, which the engine builds by its package manager's own recipe.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A package folder of a pnpm workspace.",
+          "properties": {
+            "node": {
+              "$ref": "#/$defs/Package"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A project folder of a uv workspace.",
+          "properties": {
+            "python": {
+              "$ref": "#/$defs/Package"
+            }
+          },
+          "required": [
+            "python"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A .NET project file.",
+          "properties": {
+            "dotnet": {
+              "$ref": "#/$defs/Dotnet"
+            }
+          },
+          "required": [
+            "dotnet"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A crate folder of a Cargo workspace.",
+          "properties": {
+            "rust": {
+              "$ref": "#/$defs/Crate"
+            }
+          },
+          "required": [
+            "rust"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Binary": {
       "description": "Where a daemon's program comes from.",
@@ -116,6 +224,53 @@
           ]
         }
       }
+    },
+    "Crate": {
+      "additionalProperties": false,
+      "description": "A crate folder and the binary its image runs, and how its build departs from building that binary.",
+      "properties": {
+        "bin": {
+          "description": "Binary the image runs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build": {
+          "description": "Argument list run after the fetch, in place of building the binary.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "cache": {
+          "default": [],
+          "description": "Folders kept between builds.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Each variable the build reads, with the key of the setting whose value it holds.",
+          "type": "object"
+        },
+        "folder": {
+          "description": "Crate folder, from the repository's root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder"
+      ],
+      "type": "object"
     },
     "Daemon": {
       "additionalProperties": false,
@@ -273,6 +428,46 @@
       },
       "type": "object"
     },
+    "Dotnet": {
+      "additionalProperties": false,
+      "description": "A .NET project file, and how its build departs from `dotnet publish`.",
+      "properties": {
+        "build": {
+          "description": "Argument list run after the restore, in place of `dotnet publish`.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "cache": {
+          "default": [],
+          "description": "Folders kept between builds.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Each variable the build reads, with the key of the setting whose value it holds.",
+          "type": "object"
+        },
+        "project": {
+          "description": "Project file, from the repository's root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "type": "object"
+    },
     "Duration": {
       "description": "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nHeld fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.",
       "type": "string"
@@ -306,6 +501,31 @@
       ],
       "type": "object"
     },
+    "Files": {
+      "additionalProperties": false,
+      "description": "A folder of files a file server serves: one that needs no build, or the output folder of a base's build.",
+      "properties": {
+        "folder": {
+          "description": "Folder served, from the repository's root, or inside the output of `from`.",
+          "type": "string"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Base"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Base whose build writes the folder."
+        }
+      },
+      "required": [
+        "folder"
+      ],
+      "type": "object"
+    },
     "Http": {
       "description": "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.",
       "type": "string"
@@ -335,6 +555,13 @@
       ],
       "type": "object"
     },
+    "Id_app": {
+      "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "app"
+      }
+    },
     "Id_container": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
@@ -348,6 +575,20 @@
       "x-zirbana": {
         "kind": "daemon"
       }
+    },
+    "Image": {
+      "additionalProperties": false,
+      "description": "An image a consumer builds by its own means, the one escape from the bases.",
+      "properties": {
+        "reference": {
+          "description": "The image, named by digest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reference"
+      ],
+      "type": "object"
     },
     "Keep": {
       "additionalProperties": false,
@@ -570,6 +811,131 @@
       },
       "type": "object"
     },
+    "Package": {
+      "additionalProperties": false,
+      "description": "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.",
+      "properties": {
+        "build": {
+          "description": "Argument list run after the install at the workspace root, in place of the base's own build.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "cache": {
+          "default": [],
+          "description": "Folders kept between builds.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Each variable the build reads, with the key of the setting whose value it holds.",
+          "type": "object"
+        },
+        "folder": {
+          "description": "Folder, from the repository's root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder"
+      ],
+      "type": "object"
+    },
+    "Postgres": {
+      "additionalProperties": false,
+      "description": "A request of a PostgreSQL database.",
+      "properties": {
+        "extensions": {
+          "default": [],
+          "description": "Extensions the database installs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "structure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Structure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Wanted structure of the database, written as its folder alone or with the hazards a change may carry."
+        }
+      },
+      "type": "object"
+    },
+    "Process": {
+      "additionalProperties": false,
+      "description": "A process of an app, as its writer departs from one copy with no port.",
+      "properties": {
+        "entry": {
+          "description": "File of app code inside the built app that it runs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "keep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Keep"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it is kept running."
+        },
+        "port": {
+          "description": "Port it listens on, which a route reaches.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "replicas": {
+          "description": "How many copies run.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Queue": {
+      "additionalProperties": false,
+      "description": "A queue the backend owns, which every app that passes it shares.",
+      "properties": {
+        "name": {
+          "description": "Name of the queue.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "Ready": {
       "anyOf": [
         {
@@ -596,6 +962,59 @@
           "const": "activity",
           "description": "An act through the engine, or traffic of the container.",
           "type": "string"
+        }
+      ]
+    },
+    "Request": {
+      "description": "A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A PostgreSQL database.",
+          "properties": {
+            "postgres": {
+              "$ref": "#/$defs/Postgres"
+            }
+          },
+          "required": [
+            "postgres"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "bucket",
+          "description": "A bucket of object storage.",
+          "type": "string"
+        },
+        {
+          "const": "cache",
+          "description": "A cache.",
+          "type": "string"
+        },
+        {
+          "const": "stream",
+          "description": "A stream.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A queue, private to its app, or shared under its name.",
+          "properties": {
+            "queue": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Queue"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "queue"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -634,6 +1053,29 @@
         }
       ]
     },
+    "Setting": {
+      "description": "A setting an app reads: a plain value with its default, or a secret the secret store holds.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A plain value, with its default.",
+          "properties": {
+            "setting": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "setting"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "secret",
+          "description": "A value never written in code.",
+          "type": "string"
+        }
+      ]
+    },
     "Signal": {
       "description": "A signal that asks a program to stop, by its name without `SIG`.",
       "enum": [
@@ -651,6 +1093,41 @@
     "Size": {
       "description": "A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).",
       "type": "string"
+    },
+    "Source": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "description": "A folder served as it is.",
+          "properties": {
+            "files": {
+              "$ref": "#/$defs/Files"
+            }
+          },
+          "required": [
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An image built by a consumer's own means.",
+          "properties": {
+            "image": {
+              "$ref": "#/$defs/Image"
+            }
+          },
+          "required": [
+            "image"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Base",
+          "description": "A project folder the engine builds on its base."
+        }
+      ],
+      "description": "What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest."
     },
     "Start": {
       "description": "When a kept thing starts.",
@@ -701,6 +1178,28 @@
       },
       "type": "object"
     },
+    "Structure": {
+      "additionalProperties": false,
+      "description": "Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.",
+      "properties": {
+        "allow": {
+          "default": [],
+          "description": "Hazard kinds a change that loses data may carry, in the diff tool's own words.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "folder": {
+          "description": "Folder of SQL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder"
+      ],
+      "type": "object"
+    },
     "TcpProbe": {
       "additionalProperties": false,
       "description": "Ready once a port accepts a connection.",
@@ -734,6 +1233,13 @@
   "additionalProperties": false,
   "description": "One backend as its definition printed it, holding what its writer stated and nothing else.",
   "properties": {
+    "apps": {
+      "description": "Apps of the backend, each of which every environment runs unless it narrows its apps.",
+      "items": {
+        "$ref": "#/$defs/App"
+      },
+      "type": "array"
+    },
     "backend": {
       "description": "Name of the backend, which marks everything made for it.",
       "type": "string"

@@ -2,8 +2,33 @@
 
 import {version} from "../kernel.ts";
 
+/** An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs. */
+export type App = {
+    /** Identity of this app: `app:` and the name its writer chose. */
+    readonly id: `app:${string}`;
+    /** Each share of a part this app requests, under the key its code reads it by. */
+    readonly needs?: { readonly [key: string]: Request };
+    /** Each process this app runs, by its name. */
+    readonly processes?: { readonly [key: string]: Process };
+    /** Each setting this app reads, under its key. */
+    readonly settings?: { readonly [key: string]: Setting };
+    /** What the engine builds this app's image from. */
+    readonly source: Source;
+};
+
 /** How many starts a supervisor tries: a count, or no limit. */
 export type Attempts = "unlimited" | number;
+
+/** A project folder on a named base, which the engine builds by its package manager's own recipe. */
+export type Base = {
+    readonly node: Package;
+} | {
+    readonly python: Package;
+} | {
+    readonly dotnet: Dotnet;
+} | {
+    readonly rust: Crate;
+};
 
 /** Where a daemon's program comes from. */
 export type Binary = "present" | {
@@ -24,6 +49,20 @@ export type Container = {
     readonly keep?: Keep;
     /** When it stops existing. */
     readonly lifetime?: Lifetime;
+};
+
+/** A crate folder and the binary its image runs, and how its build departs from building that binary. */
+export type Crate = {
+    /** Binary the image runs. */
+    readonly bin?: string;
+    /** Argument list run after the fetch, in place of building the binary. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>];
+    /** Folders kept between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Each variable the build reads, with the key of the setting whose value it holds. */
+    readonly env?: { readonly [key: string]: string };
+    /** Crate folder, from the repository's root. */
+    readonly folder: string;
 };
 
 /** A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux. */
@@ -64,12 +103,26 @@ export type Docker = {
 
 /** One backend as its definition printed it, holding what its writer stated and nothing else. */
 export type Document = {
+    /** Apps of the backend, each of which every environment runs unless it narrows its apps. */
+    readonly apps?: ReadonlyArray<App>;
     /** Name of the backend, which marks everything made for it. */
     readonly backend: string;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
     /** Release that printed this document. */
     readonly schema: string;
+};
+
+/** A .NET project file, and how its build departs from `dotnet publish`. */
+export type Dotnet = {
+    /** Argument list run after the restore, in place of `dotnet publish`. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>];
+    /** Folders kept between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Each variable the build reads, with the key of the setting whose value it holds. */
+    readonly env?: { readonly [key: string]: string };
+    /** Project file, from the repository's root. */
+    readonly project: string;
 };
 
 /**
@@ -87,6 +140,14 @@ export type ExecProbe = {
     readonly within?: Duration;
 };
 
+/** A folder of files a file server serves: one that needs no build, or the output folder of a base's build. */
+export type Files = {
+    /** Folder served, from the repository's root, or inside the output of `from`. */
+    readonly folder: string;
+    /** Base whose build writes the folder. */
+    readonly from?: Base;
+};
+
 /** Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`. */
 export type Http = string;
 
@@ -96,6 +157,12 @@ export type HttpProbe = {
     readonly http: Http;
     /** How long a start may take to answer. */
     readonly within?: Duration;
+};
+
+/** An image a consumer builds by its own means, the one escape from the bases. */
+export type Image = {
+    /** The image, named by digest. */
+    readonly reference: string;
 };
 
 /** How a daemon, a container, or an app process is kept. */
@@ -148,11 +215,56 @@ export type Logs = {
     readonly max?: Size;
 };
 
+/** A package or project folder of a Node or Python workspace, and how its build departs from its base's own. */
+export type Package = {
+    /** Argument list run after the install at the workspace root, in place of the base's own build. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>];
+    /** Folders kept between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Each variable the build reads, with the key of the setting whose value it holds. */
+    readonly env?: { readonly [key: string]: string };
+    /** Folder, from the repository's root. */
+    readonly folder: string;
+};
+
+/** A request of a PostgreSQL database. */
+export type Postgres = {
+    /** Extensions the database installs. */
+    readonly extensions?: ReadonlyArray<string>;
+    /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
+    readonly structure?: Structure;
+};
+
+/** A process of an app, as its writer departs from one copy with no port. */
+export type Process = {
+    /** File of app code inside the built app that it runs. */
+    readonly entry?: string;
+    /** How it is kept running. */
+    readonly keep?: Keep;
+    /** Port it listens on, which a route reaches. */
+    readonly port?: number;
+    /** How many copies run. */
+    readonly replicas?: number;
+};
+
+/** A queue the backend owns, which every app that passes it shares. */
+export type Queue = {
+    /** Name of the queue. */
+    readonly name: string;
+};
+
 /** When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
 export type Ready = "notify" | HttpProbe | TcpProbe | ExecProbe;
 
 /** What renews an expiring container's time. */
 export type Renew = "activity";
+
+/** A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend. */
+export type Request = {
+    readonly postgres: Postgres;
+} | "bucket" | "cache" | "stream" | {
+    readonly queue: Queue;
+};
 
 /** Whether a kept thing starts again after it exits. */
 export type Restart = "never" | "on-failure" | "always";
@@ -160,11 +272,23 @@ export type Restart = "never" | "on-failure" | "always";
 /** Whose supervisor runs a daemon. */
 export type Scope = "user" | "system";
 
+/** A setting an app reads: a plain value with its default, or a secret the secret store holds. */
+export type Setting = {
+    readonly setting: string;
+} | "secret";
+
 /** A signal that asks a program to stop, by its name without `SIG`. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
 
 /** A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`). */
 export type Size = string;
+
+/** What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest. */
+export type Source = {
+    readonly files: Files;
+} | {
+    readonly image: Image;
+} | Base;
 
 /** When a kept thing starts. */
 export type Start = "boot" | "login" | "manual";
@@ -177,6 +301,14 @@ export type Stop = {
     readonly within?: Duration;
 };
 
+/** Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry. */
+export type Structure = {
+    /** Hazard kinds a change that loses data may carry, in the diff tool's own words. */
+    readonly allow?: ReadonlyArray<string>;
+    /** Folder of SQL. */
+    readonly folder: string;
+};
+
 /** Ready once a port accepts a connection. */
 export type TcpProbe = {
     /** Port that accepts. */
@@ -184,6 +316,23 @@ export type TcpProbe = {
     /** How long a start may take to accept. */
     readonly within?: Duration;
 };
+
+/**
+ * An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
+ *
+ * @param name Identity of this app: `app:` and the name its writer chose.
+ * @param source What the engine builds this app's image from.
+ */
+export function app(name: string, source: Source, options: {
+    /** Each share of a part this app requests, under the key its code reads it by. */
+    readonly needs?: { readonly [key: string]: Request };
+    /** Each process this app runs, by its name. */
+    readonly processes?: { readonly [key: string]: Process };
+    /** Each setting this app reads, under its key. */
+    readonly settings?: { readonly [key: string]: Setting };
+} = {}): App {
+    return { ...options, id: `app:${name}`, source: source };
+}
 
 /** A file the engine uploads, by its path. */
 export function file(file: string): Binary {
@@ -246,6 +395,8 @@ export function daemon(name: string, options: {
  * @param backend Name of the backend, which marks everything made for it.
  */
 export function backend(backend: string, options: {
+    /** Apps of the backend, each of which every environment runs unless it narrows its apps. */
+    readonly apps?: ReadonlyArray<App>;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
 } = {}): Document {

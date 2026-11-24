@@ -1,13 +1,6 @@
 //! The resolver over `local`: each declared container and daemon with every default applied for the operating system of this computer, or every refusal a supervisor forces.
 //!
-//! The interface these tests state, which no crate holds yet:
-//! - `zirbana_resolver::resolved(&Document, System) -> Result<Resources, NEVec<zirbana_types::Refusal>>`, reading no clock, file, socket, or variable
-//! - `zirbana_resolver::System`, the operating system of this computer, `Mac` or `Linux` (DESIGN [108])
-//! - `zirbana_resolver::Resources { containers, daemons }`, each a `zirbana_types::Container` or `Daemon` whose defaulted fields are present
-//! - `zirbana_types::Refusal::Container { container, field, supervisor }` and `Refusal::Daemon { daemon, field, supervisor }`,
-//!   since STANDARD 02[04] keeps one refusal enum and no second error per stage
-//! - `zirbana_types::Field`, the field at fault: `Start`, `Attempts`, `Ready`, `Signal`, `Memory`, `Cpus`, `After`, `User`
-//! - `zirbana_types::Supervisor`, which cannot honor it: `Docker`, `Launchd`, `Systemd`
+//! Golden documents of this slice sit under `tests/ahead/resolver-local/fixtures`, since they have no definition and every folder of `tests/fixtures` holds one.
 
 use core::convert::identity;
 use core::num::NonZero;
@@ -82,12 +75,13 @@ fn kept_search() -> Result<Container, Refusal> {
     Ok(Container { id: Id { name: Name::try_new("search")? }, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Some(Lifetime::Stable), keep: Some(container_keep()) })
 }
 
-/// The daemon `sync` stating its command alone, resolved: user scope on `local` (DESIGN 08.3[03]), logs rotated at 50 MB (DESIGN 08.3[09]), and kept as `daemon_keep` states.
+/// The daemon `sync` stating its command alone, resolved: its program present on the host (DESIGN 08.3[02]), user scope on `local` (DESIGN 08.3[03]),
+/// logs rotated at 50 MB (DESIGN 08.3[09]), and kept as `daemon_keep` states.
 fn kept_sync() -> Result<Daemon, Refusal> {
     Ok(Daemon {
         id: Id { name: Name::try_new("sync")? },
         command: nev!["sync".to_owned()],
-        binary: None,
+        binary: Some(Binary::Present),
         scope: Some(Scope::User),
         env: BTreeMap::new(),
         cwd: None,
@@ -103,14 +97,14 @@ fn kept_sync() -> Result<Daemon, Refusal> {
 
 #[rstest]
 fn bare_document_resolves_with_every_default(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let document = golden(include_str!("fixtures/local-bare/document.json"))?;
+    let document = golden(include_str!("../ahead/resolver-local/fixtures/local-bare/document.json"))?;
     assert_eq!(settled(resolved(&document, system)), Ok(Resources { containers: vec![kept_search()?], daemons: vec![kept_sync()?] }), "the bare golden document on {system:?}");
     Ok(())
 }
 
 #[test]
 fn full_document_resolves_on_linux_as_it_states() -> Result<(), Box<dyn core::error::Error>> {
-    let document = golden(include_str!("fixtures/local-full/document.json"))?;
+    let document = golden(include_str!("../ahead/resolver-local/fixtures/local-full/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
         image: "<image>".to_owned(),
@@ -151,7 +145,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Result<(), Box<dyn core::er
 
 #[test]
 fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor() -> Result<(), Box<dyn core::error::Error>> {
-    let document = golden(include_str!("fixtures/local-full/document.json"))?;
+    let document = golden(include_str!("../ahead/resolver-local/fixtures/local-full/document.json"))?;
     let sync = Id { name: Name::try_new("sync")? };
     let want = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After].map(|field| Refusal::Daemon { daemon: sync.clone(), field, supervisor: Supervisor::Launchd });
     assert_eq!(settled(resolved(&document, System::Mac)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");
@@ -177,6 +171,7 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 #[case::keep_of_no_field(r#","keep":{}"#, container_keep())]
 #[case::stable_stated(r#","lifetime":"stable""#, container_keep())]
 #[case::boot_and_always_stated(r#","keep":{"start":"boot","restart":"always"}"#, container_keep())]
+#[case::manual_start_stated(r#","keep":{"start":"manual"}"#, Keep { start: Some(Start::Manual), ..container_keep() })]
 #[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#, container_keep())]
 #[case::ready_on_a_port(r#","keep":{"ready":{"tcp":7700}}"#, Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: None })), ..container_keep() })]
 #[case::ready_on_a_command_within_a_time(
@@ -200,6 +195,18 @@ fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
 fn expiring_container_keeps_its_lifetime_and_restarts_always(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
     let local = search(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#);
     let want = Container { lifetime: Some(Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) }), ..kept_search()? };
+    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new() }), "local: {local} on {system:?}");
+    Ok(())
+}
+
+/// An ephemeral container takes the sandbox's row of DESIGN 08.2: it starts by a stated act alone and never restarts (DESIGN [112]).
+#[rstest]
+#[case::lifetime_alone(r#","lifetime":"ephemeral""#)]
+#[case::never_stated(r#","lifetime":"ephemeral","keep":{"restart":"never"}"#)]
+#[case::manual_stated(r#","lifetime":"ephemeral","keep":{"start":"manual"}"#)]
+fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] fields: &str, #[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
+    let local = search(fields);
+    let want = Container { lifetime: Some(Lifetime::Ephemeral), keep: Some(Keep { start: Some(Start::Manual), restart: Some(Restart::Never), ..container_keep() }), ..kept_search()? };
     assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new() }), "local: {local} on {system:?}");
     Ok(())
 }
@@ -232,7 +239,8 @@ fn every_signal_stops_a_container_on_either_system(
 #[case::never_with_start_left_out(r#","keep":{"restart":"never"}"#, vec![Field::Start])]
 #[case::on_failure_with_start_left_out(r#","keep":{"restart":"on-failure"}"#, vec![Field::Start])]
 #[case::on_failure_with_boot_stated(r#","keep":{"start":"boot","restart":"on-failure"}"#, vec![Field::Start])]
-#[case::ephemeral_with_restart_left_out(r#","lifetime":"ephemeral""#, vec![Field::Start])]
+#[case::ephemeral_with_login_stated(r#","lifetime":"ephemeral","keep":{"start":"login"}"#, vec![Field::Start])]
+#[case::ephemeral_with_boot_stated(r#","lifetime":"ephemeral","keep":{"start":"boot"}"#, vec![Field::Start])]
 #[case::ephemeral_with_boot_and_never_stated(r#","lifetime":"ephemeral","keep":{"start":"boot","restart":"never"}"#, vec![Field::Start])]
 #[case::count_with_restart_left_out(r#","keep":{"attempts":3}"#, vec![Field::Attempts])]
 #[case::count_of_one_with_always_stated(r#","keep":{"restart":"always","attempts":1}"#, vec![Field::Attempts])]
@@ -476,7 +484,7 @@ proptest! {
             ),
             (Just(r#","lifetime":"ephemeral""#), select(vec!["", r#""restart":"never","#])),
         ],
-        start in select(vec!["", r#""start":"boot","#, r#""start":"login","#]),
+        start in select(vec!["", r#""start":"boot","#, r#""start":"login","#, r#""start":"manual","#]),
         attempts in select(vec!["", r#""attempts":"unlimited","#, r#""attempts":1,"#, r#""attempts":3,"#]),
         ready in select(vec!["", r#""ready":"notify","#, r#""ready":{"tcp":7700},"#, r#""ready":{"exec":["true"]},"#]),
         signal in select(vec!["HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WINCH"]),

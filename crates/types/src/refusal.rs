@@ -33,6 +33,23 @@ pub enum Refusal {
     /// A daemon that starts after one its environment does not declare.
     #[error("`{daemon}` starts after `{after}`, which `local` does not declare")]
     Undeclared { daemon: Id<{ Kind::Daemon }>, after: Id<{ Kind::Daemon }> },
+    /// Keys of one app that yield one variable, each of which a process reads under that one name.
+    #[error("`{app}` yields `{variable}` from each of its keys {}", fmt::from_fn(|formatter| {
+        keys.iter().enumerate().try_for_each(|(index, key)| write!(formatter, "{}`{key}`", if index == 0 { "" } else { ", " }))
+    }))]
+    Variable { app: Id<{ Kind::App }>, variable: String, keys: std::collections::BTreeSet<crate::Key> },
+    /// A variable of an app's build that names no plain setting of that app.
+    #[error("`{app}` passes `{setting}` to its build as `{variable}`, {reason}")]
+    Env { app: Id<{ Kind::App }>, variable: String, setting: crate::Key, reason: Unbaked },
+    /// A key an app states under both `needs` and `settings`, where one field of its accessor holds one of them.
+    #[error("`{app}` states `{key}` under both `needs` and `settings`, where one field of its accessor holds one")]
+    Both { app: Id<{ Kind::App }>, key: crate::Key },
+    /// A container whose field, as stated or by default, holds a value its supervisor cannot honor.
+    #[error("`{container}` holds a `{field}` that {supervisor} cannot honor")]
+    Container { container: Id<{ Kind::Container }>, field: Field, supervisor: Supervisor },
+    /// A daemon whose field, as stated or by default, holds a value its supervisor cannot honor.
+    #[error("`{daemon}` holds a `{field}` that {supervisor} cannot honor")]
+    Daemon { daemon: Id<{ Kind::Daemon }>, field: Field, supervisor: Supervisor },
 }
 
 /// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.
@@ -61,4 +78,48 @@ pub enum Rule {
     Identity(Kind),
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
+    #[display("a key: a letter, then letters and digits")]
+    Key,
+    #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
+    Reference,
+}
+
+/// Why a build cannot bake a setting into its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Unbaked {
+    #[display("which its app does not state")]
+    Unset,
+    #[display("which is a secret, and what a build bakes in is public")]
+    Secret,
+}
+
+/// A field of a container or a daemon that a supervisor can refuse, by its path in the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Field {
+    #[display("keep.start")]
+    Start,
+    #[display("keep.attempts")]
+    Attempts,
+    #[display("keep.ready")]
+    Ready,
+    #[display("keep.stop.signal")]
+    Signal,
+    #[display("limits.memory")]
+    Memory,
+    #[display("limits.cpus")]
+    Cpus,
+    #[display("after")]
+    After,
+    #[display("user")]
+    User,
+}
+
+/// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Supervisor {
+    Docker,
+    #[display("launchd")]
+    Launchd,
+    #[display("systemd")]
+    Systemd,
 }

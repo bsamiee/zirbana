@@ -112,16 +112,16 @@ expression: members
     "public": 0
   },
   "zirbana-resolver": {
-    "dependencies": 3,
+    "dependencies": 6,
     "files": 1,
-    "lines": 5,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "lines": 92,
+    "structs": 1,
+    "enums": 1,
+    "variants": 2,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
-    "public": 0
+    "functions": 1,
+    "public": 5
   },
   "zirbana-store": {
     "dependencies": 1,
@@ -136,28 +136,28 @@ expression: members
     "public": 0
   },
   "zirbana-tests": {
-    "dependencies": 14,
-    "files": 4,
-    "lines": 628,
+    "dependencies": 16,
+    "files": 6,
+    "lines": 1889,
     "structs": 1,
     "enums": 1,
     "variants": 4,
     "traits": 0,
     "aliases": 0,
-    "functions": 42,
+    "functions": 117,
     "public": 0
   },
   "zirbana-types": {
-    "dependencies": 11,
-    "files": 7,
-    "lines": 589,
-    "structs": 19,
-    "enums": 13,
-    "variants": 43,
-    "traits": 0,
+    "dependencies": 13,
+    "files": 8,
+    "lines": 1086,
+    "structs": 32,
+    "enums": 22,
+    "variants": 89,
+    "traits": 1,
     "aliases": 1,
-    "functions": 12,
-    "public": 86
+    "functions": 26,
+    "public": 137
   },
   "zirbana-worker": {
     "dependencies": 5,

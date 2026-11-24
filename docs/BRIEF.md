@@ -314,9 +314,10 @@ Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.m
 |  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs         | Reference, 2026-11-24       |
 |  [18]   | `research/crates.md`                | Which crate owns each concern at its newest release, and what it replaces | Reference, 2026-11-24       |
 |  [19]   | `research/this-computer.md`         | What phase 05 must build, read from the specs and each program's source   | Reference, 2026-11-24       |
-|  [20]   | `research/iac-tools.md`             | Tools the engine could stand on                                           | Reference, verdict replaced |
-|  [21]   | `research/rasm-audit.md`            | One real project with the problems of section 03                          | Record                      |
-|  [22]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                   | Record, replaced by this    |
-|  [23]   | `research/ORIGIN.md`                | Owner's words that started this work                                      | Record, binds nothing       |
+|  [20]   | `research/parts.md`                 | What phase 06 must build, read from the specs and each product's source   | Reference, 2026-11-24       |
+|  [21]   | `research/iac-tools.md`             | Tools the engine could stand on                                           | Reference, verdict replaced |
+|  [22]   | `research/rasm-audit.md`            | One real project with the problems of section 03                          | Record                      |
+|  [23]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                   | Record, replaced by this    |
+|  [24]   | `research/ORIGIN.md`                | Owner's words that started this work                                      | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

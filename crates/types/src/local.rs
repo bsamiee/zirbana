@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_with::{MapPreventDuplicates, serde_as};
 
+use crate::identity::repeated;
 use crate::{Command, Id, Keep, Kind, Lifetime, Refusal, Restart, Size, Start};
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
@@ -35,6 +37,7 @@ pub struct Docker {
 }
 
 /// A Docker container for any purpose, with a lifetime.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } }))]
@@ -48,6 +51,7 @@ pub struct Container {
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub command: Option<Command>,
     /// Each variable its image reads, with its value.
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// When it stops existing.
@@ -57,6 +61,7 @@ pub struct Container {
 }
 
 /// A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "daemon", "module": "zirbana", "positional": ["id"] } }))]
@@ -72,6 +77,7 @@ pub struct Daemon {
     /// Whose supervisor runs it.
     pub scope: Option<Scope>,
     /// Each variable it reads, with its value.
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Folder it runs in.
@@ -133,15 +139,6 @@ pub struct Logs {
 /// Each rule across the fields of `local` it breaks: an identity declared twice, an ephemeral container that restarts,
 /// a user under a stated user scope, and a daemon after one `local` does not declare.
 pub(crate) fn broken(local: &Local) -> impl Iterator<Item = Refusal> {
-    fn repeated<'local, const KIND: Kind>(ids: impl Iterator<Item = &'local Id<KIND>>) -> impl Iterator<Item = Refusal> {
-        ids.fold(BTreeMap::<_, usize>::new(), |mut counts, id| {
-            *counts.entry(id).or_default() += 1;
-            counts
-        })
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(id, _)| Refusal::Repeated { kind: KIND, name: id.name.clone() })
-    }
     let declared = local.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
     let restarts = local.containers.iter().filter_map(|container| match (&container.lifetime, container.keep.as_ref().and_then(|keep| keep.restart)) {
         (Some(Lifetime::Ephemeral), Some(restart @ (Restart::OnFailure | Restart::Always))) => Some(Refusal::Restarts { container: container.id.clone(), restart }),
