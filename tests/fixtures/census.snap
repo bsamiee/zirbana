@@ -18,7 +18,7 @@ expression: members
   "zirbana": {
     "dependencies": 8,
     "files": 17,
-    "lines": 284,
+    "lines": 287,
     "structs": 0,
     "enums": 3,
     "variants": 8,
