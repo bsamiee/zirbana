@@ -178,7 +178,7 @@ Rust is the engine's language, and some things exist only as programs in another
 
 ### [04.1]-[SCHEMA]
 
-Every shape a consumer can state is one Rust type. Core shapes sit in `types`, and each member, base, and vendor owns its option types in `catalog` and `providers`. Everything a language sees is generated from them:
+Every shape a consumer can state is one Rust type. Core shapes sit in `types`, each member, base, and vendor owns its option types in `catalog` and `providers`, and `document` holds the document type that names them, each slot a plain enum of its forms. Everything a language sees is generated from them:
 
 ```mermaid
 flowchart LR
@@ -366,6 +366,7 @@ zirbana
 │   ├── drivers         # docker, machine, supervisor, vendor, network, ssh, git: a folder each, and fetch
 │   ├── catalog         # one folder per category, one file per member until its second form; bases
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
+│   ├── document        # the document type, its slots over catalog and providers, and decode
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
 │   ├── codegen         # per language: builders of a declaring package, accessor
 │   ├── zirbana         # the binary: src/commands, then check, session, mcp, and lifetimes as each gains code
@@ -387,20 +388,21 @@ zirbana
 
 What each crate holds, and whose name and boundary it follows `[R]`:
 
-| [INDEX] | [CRATE]     | [HOLDS]                                                                                                           | [PRECEDENT]                                                                 |
-| :-----: | :---------- | :---------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | `types`     | Document shapes with the interface description, and the traits that lower crates implement and higher crates call | `uv-types`, `restate-types`, Omicron `nexus-types`                          |
-|  [02]   | `resolver`  | Model to resources, pure                                                                                          | `uv-resolver`, `biome_resolver`, `rolldown_resolver`                        |
-|  [03]   | `planner`   | Units, ordering, wanted against live                                                                              | Omicron `nexus-reconfigurator-planning`, `polars-plan`                      |
-|  [04]   | `executor`  | Apply through drivers                                                                                             | Omicron `nexus-reconfigurator-execution`, `polars-mem-engine`               |
-|  [05]   | `drivers`   | A folder per driver, the program a driver stands on inside that folder, and `fetch`                               | Vector `sinks`, `restate-metadata-providers`, diesel                        |
-|  [06]   | `catalog`   | Category folder, a member as one file until its second form, and `bases` with one module per base                 | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs` |
-|  [07]   | `providers` | One file per vendor, with that provider's version and lock hashes                                                 | `restate-metadata-providers`, nixpacks `providers`, OpenTofu's own term     |
-|  [08]   | `store`     | Everything stored                                                                                                 | `restate-metadata-store`, `uv-state`, Omicron `ledger`                      |
-|  [09]   | `codegen`   | Builder generator and accessor writers, per language                                                              | `uniffi_bindgen`, `typeshare-core`                                          |
-|  [10]   | `zirbana`   | The binary, with one file per command under `src/commands`                                                        | `crates/uv`, `crates/ruff`, `crates/zed`                                    |
-|  [11]   | `worker`    | What every binding uses, and the Rust API over it                                                                 | `temporalio-sdk`, `apalis`                                                  |
-|  [12]   | `worker-c`  | The C interface                                                                                                   | `temporalio-sdk-core-c-bridge`, `bitwarden-c`                               |
+| [INDEX] | [CRATE]     | [HOLDS]                                                                                                                                | [PRECEDENT]                                                                   |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+|  [01]   | `types`     | Document shapes with the interface description, and the traits that lower crates implement and higher crates call                      | `uv-types`, `restate-types`, Omicron `nexus-types`                            |
+|  [02]   | `resolver`  | Model to resources, pure                                                                                                               | `uv-resolver`, `biome_resolver`, `rolldown_resolver`                          |
+|  [03]   | `planner`   | Units, ordering, wanted against live                                                                                                   | Omicron `nexus-reconfigurator-planning`, `polars-plan`                        |
+|  [04]   | `executor`  | Apply through drivers                                                                                                                  | Omicron `nexus-reconfigurator-execution`, `polars-mem-engine`                 |
+|  [05]   | `drivers`   | A folder per driver, the program a driver stands on inside that folder, and `fetch`                                                    | Vector `sinks`, `restate-metadata-providers`, diesel                          |
+|  [06]   | `catalog`   | Category folder, a member as one file until its second form, and `bases` with one module per base                                      | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs`   |
+|  [07]   | `providers` | One file per vendor, with that provider's version and lock hashes                                                                      | `restate-metadata-providers`, nixpacks `providers`, OpenTofu's own term       |
+|  [08]   | `store`     | Everything stored                                                                                                                      | `restate-metadata-store`, `uv-state`, Omicron `ledger`                        |
+|  [09]   | `codegen`   | Builder generator and accessor writers, per language                                                                                   | `uniffi_bindgen`, `typeshare-core`                                            |
+|  [10]   | `zirbana`   | The binary, with one file per command under `src/commands`                                                                             | `crates/uv`, `crates/ruff`, `crates/zed`                                      |
+|  [11]   | `worker`    | What every binding uses, and the Rust API over it                                                                                      | `temporalio-sdk`, `apalis`                                                    |
+|  [12]   | `worker-c`  | The C interface                                                                                                                        | `temporalio-sdk-core-c-bridge`, `bitwarden-c`                                 |
+|  [13]   | `document`  | The document type, a plain enum per slot over the option types of `catalog` and `providers`, and decode with each failure at its field | Biome `biome_configuration`, `rspack_binding_api`, Rolldown's binding options |
 
 - A crate's folder drops the product's prefix and its package keeps it (`crates/types` is `zirbana-types`), as Restate and Temporal name theirs, and the binary is `zirbana`
 - A consumer's kind stays Vendor, and the crate is `providers`: in Rust "vendor" means vendored source
@@ -442,6 +444,10 @@ flowchart BT
     providers["providers"] --> types
     resolver --> catalog
     resolver --> providers
+    document["document"] --> types
+    document --> catalog
+    document --> providers
+    resolver --> document
     planner["planner"] --> types
     executor["executor"] --> types
     executor --> planner
@@ -460,9 +466,9 @@ flowchart BT
 
 - `zirbana` uses every engine crate, and the diagram draws its direct edges to the top of each chain
 - The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
-- `types`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` reach no crate that does I/O, directly or through another, which a test of the `tests` package checks over the resolved graph
+- `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` reach no crate that does I/O, directly or through another, which a test of the `tests` package checks over the resolved graph
 - A plan names a procedure as data, and `executor` looks it up
-- `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen`, `types`, and each crate that owns option types
+- `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen` and `document`, which names each crate that owns option types
 - No worker crate uses an engine crate and the reverse, and the `tests` package alone may use both
 
 ### [06.4]-[RULES]

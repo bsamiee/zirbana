@@ -260,7 +260,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [52]   | Identity and telemetry are categories outside the first build                                                                                                                    | Builder review, 2026-11-14       |
 |  [53]   | The PostgreSQL member uses no outside tool where the server does the job, and one tool each for queue, structure, backup, and pooling                                            | Owner, 2026-11-14                |
 |  [54]   | No name or structure of the repository is coined: each crate, folder, and file has an ordinary name that named projects use                                                      | Owner, 2026-11-14                |
-|  [55]   | Crates are `types`, `resolver`, `planner`, `executor`, `drivers`, `catalog`, `providers`, `store`, `codegen`, the binary `zirbana`, `worker`, and `worker-c`                     | Architecture review, 2026-11-14  |
+|  [55]   | Crates are `types`, `document`, `resolver`, `planner`, `executor`, `drivers`, `catalog`, `providers`, `store`, `codegen`, the binary `zirbana`, `worker`, and `worker-c`         | Architecture review, 2026-11-14  |
 |  [56]   | Language packages sit under `packages`, golden documents under `tests/fixtures`, live tests in `live-tests`, and the interface description is `zirbana.schema.json`              | Architecture review, 2026-11-14  |
 |  [57]   | Planning and execution are separate crates, and the traits of procedures sit in `types`                                                                                          | Architecture review, 2026-11-14  |
 |  [58]   | A build's input is the working tree as Git would commit it, written as one Git tree object whose id names it, and nothing is refused for being uncommitted or for its size       | Build-input research, 2026-11-14 |
@@ -272,6 +272,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [64]   | The worker library is one crate, `worker`, and no `-core` crate exists                                                                                                           | Owner, 2026-11-24                |
 |  [65]   | A trial runs before the step that needs it, as a live test that stays                                                                                                            | Owner, 2026-11-24                |
 |  [66]   | A catalog member is one file until it has a second form                                                                                                                          | Owner, 2026-11-24                |
+|  [67]   | Each vendor and member owns its option types in its own file, and crate `document`, above `catalog` and `providers`, holds the document type that names them                     | Owner, 2026-11-24                |
 
 Decision [08] places `scheduling` in the model and the schema from step [01] of `ARCHITECTURE.md` section 08, and builds the cluster driver and each member's cluster form at its last step. Until then a plan refuses `'cluster'` by name. Its reason is the owner's: adding a cluster to a model shaped without one is a refactor, and building its driver late is not.
 
@@ -293,38 +294,39 @@ Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.m
 
 ## [11]-[DOCUMENTS]
 
-| [INDEX] | [FILE]                              | [HOLDS]                                                                                            | [STANDING]                  |
-| :-----: | :---------------------------------- | :------------------------------------------------------------------------------------------------- | :-------------------------- |
-|  [01]   | `BRIEF.md`                          | This brief                                                                                         | Governs every other file    |
-|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                                                         | Specification               |
-|  [03]   | `DESIGN.md`                         | Model: levels, catalog, images, lifetimes, daemons, reconciliation                                 | Specification               |
-|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product, and its trials                                             | Specification               |
-|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the lanes of work                                   | Specification               |
-|  [06]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                                              | Reference                   |
-|  [07]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                                              | Reference, 2026-11-13       |
-|  [08]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages                                   | Reference, 2026-11-14       |
-|  [09]   | `research/builder-review.md`        | How peers implement what this product builds, read from their source                               | Reference, 2026-11-14       |
-|  [10]   | `research/postgres-19.md`           | What PostgreSQL 19 provides, and which tools run on it                                             | Reference, 2026-11-14       |
-|  [11]   | `research/rust-architecture.md`     | How 31 Rust repositories lay out workspaces, crates, tests, and packages                           | Reference, 2026-11-14       |
-|  [12]   | `research/names.md`                 | How projects are named, and checks of candidate names                                              | Reference, 2026-11-14       |
-|  [13]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on                             | Reference, 2026-11-24       |
-|  [14]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust                                 | Reference, 2026-11-14       |
-|  [15]   | `research/shapes.md`                | Every shape a consumer can state, read from the specs, with their gaps                             | Reference, 2026-11-24       |
-|  [16]   | `research/worker-contract.md`       | Each promise of the worker library, and what each named crate provides                             | Reference, 2026-11-24       |
-|  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs                                  | Reference, 2026-11-24       |
-|  [18]   | `research/crates.md`                | Which crate owns each concern at its newest release, and what it replaces                          | Reference, 2026-11-24       |
-|  [19]   | `research/this-computer.md`         | What phase 05 must build, read from the specs and each program's source                            | Reference, 2026-11-24       |
-|  [20]   | `research/parts.md`                 | What phase 06 must build, read from the specs and each product's source                            | Reference, 2026-11-24       |
-|  [21]   | `research/environment.md`           | What the environment and vendors slices of phase 03 must state, with their gaps                    | Reference, 2026-11-24       |
-|  [22]   | `research/queue-store.md`           | How far pgmq holds each queue promise on PostgreSQL 19, and what closes the rest                   | Reference, 2026-11-24       |
-|  [23]   | `research/ready-probes.md`          | Every way the engine can learn that a container serves, with trials on Colima                      | Reference, 2026-11-24       |
-|  [24]   | `research/reachability.md`          | What each consumer must reach, from where, in seven worked cases                                   | Reference, 2026-11-24       |
-|  [25]   | `research/declaring-forms.md`       | What a consumer writes for each vendor and member value, and what the generator must emit          | Reference, 2026-11-24       |
-|  [26]   | `research/docker-access.md`         | How the engine comes to hold a Docker it can reach on Linux, with trials on fresh guests           | Reference, 2026-11-24       |
-|  [27]   | `research/queue-alternatives.md`    | Every store but pgmq that could hold the queue on PostgreSQL 19, with what each asks of a consumer | Reference, 2026-11-24       |
-|  [28]   | `research/iac-tools.md`             | Tools the engine could stand on                                                                    | Reference, verdict replaced |
-|  [29]   | `research/rasm-audit.md`            | One real project with the problems of section 03                                                   | Record                      |
-|  [30]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                                            | Record, replaced by this    |
-|  [31]   | `research/ORIGIN.md`                | Owner's words that started this work                                                               | Record, binds nothing       |
+| [INDEX] | [FILE]                              | [HOLDS]                                                                                                 | [STANDING]                  |
+| :-----: | :---------------------------------- | :------------------------------------------------------------------------------------------------------ | :-------------------------- |
+|  [01]   | `BRIEF.md`                          | This brief                                                                                              | Governs every other file    |
+|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                                                              | Specification               |
+|  [03]   | `DESIGN.md`                         | Model: levels, catalog, images, lifetimes, daemons, reconciliation                                      | Specification               |
+|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product, and its trials                                                  | Specification               |
+|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the lanes of work                                        | Specification               |
+|  [06]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                                                   | Reference                   |
+|  [07]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                                                   | Reference, 2026-11-13       |
+|  [08]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages                                        | Reference, 2026-11-14       |
+|  [09]   | `research/builder-review.md`        | How peers implement what this product builds, read from their source                                    | Reference, 2026-11-14       |
+|  [10]   | `research/postgres-19.md`           | What PostgreSQL 19 provides, and which tools run on it                                                  | Reference, 2026-11-14       |
+|  [11]   | `research/rust-architecture.md`     | How 31 Rust repositories lay out workspaces, crates, tests, and packages                                | Reference, 2026-11-14       |
+|  [12]   | `research/names.md`                 | How projects are named, and checks of candidate names                                                   | Reference, 2026-11-14       |
+|  [13]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on                                  | Reference, 2026-11-24       |
+|  [14]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust                                      | Reference, 2026-11-14       |
+|  [15]   | `research/shapes.md`                | Every shape a consumer can state, read from the specs, with their gaps                                  | Reference, 2026-11-24       |
+|  [16]   | `research/worker-contract.md`       | Each promise of the worker library, and what each named crate provides                                  | Reference, 2026-11-24       |
+|  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs                                       | Reference, 2026-11-24       |
+|  [18]   | `research/crates.md`                | Which crate owns each concern at its newest release, and what it replaces                               | Reference, 2026-11-24       |
+|  [19]   | `research/this-computer.md`         | What phase 05 must build, read from the specs and each program's source                                 | Reference, 2026-11-24       |
+|  [20]   | `research/parts.md`                 | What phase 06 must build, read from the specs and each product's source                                 | Reference, 2026-11-24       |
+|  [21]   | `research/environment.md`           | What the environment and vendors slices of phase 03 must state, with their gaps                         | Reference, 2026-11-24       |
+|  [22]   | `research/queue-store.md`           | How far pgmq holds each queue promise on PostgreSQL 19, and what closes the rest                        | Reference, 2026-11-24       |
+|  [23]   | `research/ready-probes.md`          | Every way the engine can learn that a container serves, with trials on Colima                           | Reference, 2026-11-24       |
+|  [24]   | `research/reachability.md`          | What each consumer must reach, from where, in seven worked cases                                        | Reference, 2026-11-24       |
+|  [25]   | `research/declaring-forms.md`       | What a consumer writes for each vendor and member value, and what the generator must emit               | Reference, 2026-11-24       |
+|  [26]   | `research/docker-access.md`         | How the engine comes to hold a Docker it can reach on Linux, with trials on fresh guests                | Reference, 2026-11-24       |
+|  [27]   | `research/queue-alternatives.md`    | Every store but pgmq that could hold the queue on PostgreSQL 19, with what each asks of a consumer      | Reference, 2026-11-24       |
+|  [28]   | `research/option-types.md`          | Where 13 Rust projects keep option types owned by many members, and nine layouts held against the rules | Reference, 2026-11-24       |
+|  [29]   | `research/iac-tools.md`             | Tools the engine could stand on                                                                         | Reference, verdict replaced |
+|  [30]   | `research/rasm-audit.md`            | One real project with the problems of section 03                                                        | Record                      |
+|  [31]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                                                 | Record, replaced by this    |
+|  [32]   | `research/ORIGIN.md`                | Owner's words that started this work                                                                    | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

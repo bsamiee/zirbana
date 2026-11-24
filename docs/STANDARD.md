@@ -32,20 +32,20 @@ One command runs every check, and a change lands only when it passes: `mise run 
 
 Rules particular to this repository. Each follows from `BRIEF.md` or `ARCHITECTURE.md`, and the skills hold everything else.
 
-| [INDEX] | [RULE]                                                                                                               | [KEEPS_OUT]                                            |
-| :-----: | :------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------- |
-|  [01]   | A type enters with the consumer that reads it, in the commit that adds that consumer                                 | Types written ahead of use                             |
-|  [02]   | A shape a consumer states is one type in `types`, `catalog`, or `providers`, and no second type restates it          | A wire type beside a domain type beside a builder type |
-|  [03]   | A function that only forwards to a member of an external crate is removed, and its callers call that member          | Wrappers                                               |
-|  [04]   | A refusal is one variant naming its subject (part, option, form, field, supervisor), built where the rule is tested  | Refusals as text, and a second error per stage         |
-|  [05]   | Values that follow a rule are computed, and a table holds only what no rule derives                                  | Branches per member, per supervisor, per language      |
-|  [06]   | What differs per member, per form, per supervisor, or per language is data one function reads                        | One function per case                                  |
-|  [07]   | `types`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable       | Rules that need a machine to test                      |
-|  [08]   | The planner takes observed state as a value, and a driver is the one thing that observes                             | A planner with a driver inside                         |
-|  [09]   | A byte stream is passed as a stream: an archive, a log, a layer, a query result                                      | Whole content held in memory                           |
-|  [10]   | Every concurrent call takes its bound from its caller as `NonZero`                                                   | Unbounded fan-out against a machine or a vendor        |
-|  [11]   | Hashed bytes come from the RFC 8785 canonicalizer, and order that reaches a plan or a hash comes from an ordered map | A hash that differs between two builds of the engine   |
-|  [12]   | A catalog member is one file until its second form, and a file is split by what it holds past about 400 lines        | Folders of one-line files                              |
+| [INDEX] | [RULE]                                                                                                                     | [KEEPS_OUT]                                            |
+| :-----: | :------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------- |
+|  [01]   | A type enters with the consumer that reads it, in the commit that adds that consumer                                       | Types written ahead of use                             |
+|  [02]   | A shape a consumer states is one type in `types`, `catalog`, `providers`, or `document`, and no second type restates it    | A wire type beside a domain type beside a builder type |
+|  [03]   | A function that only forwards to a member of an external crate is removed, and its callers call that member                | Wrappers                                               |
+|  [04]   | A refusal is one variant naming its subject (part, option, form, field, supervisor), built where the rule is tested        | Refusals as text, and a second error per stage         |
+|  [05]   | Values that follow a rule are computed, and a table holds only what no rule derives                                        | Branches per member, per supervisor, per language      |
+|  [06]   | What differs per member, per form, per supervisor, or per language is data one function reads                              | One function per case                                  |
+|  [07]   | `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable | Rules that need a machine to test                      |
+|  [08]   | The planner takes observed state as a value, and a driver is the one thing that observes                                   | A planner with a driver inside                         |
+|  [09]   | A byte stream is passed as a stream: an archive, a log, a layer, a query result                                            | Whole content held in memory                           |
+|  [10]   | Every concurrent call takes its bound from its caller as `NonZero`                                                         | Unbounded fan-out against a machine or a vendor        |
+|  [11]   | Hashed bytes come from the RFC 8785 canonicalizer, and order that reaches a plan or a hash comes from an ordered map       | A hash that differs between two builds of the engine   |
+|  [12]   | A catalog member is one file until its second form, and a file is split by what it holds past about 400 lines              | Folders of one-line files                              |
 
 ## [03]-[LEDGER]
 
@@ -194,3 +194,4 @@ A cell names the lane's standing for that phase: open, landed, or blank, and `gi
 |  [31]   | Image pins sit in one match of `catalog`, where `DESIGN.md` section 06.2 states one pin file per member: the lint library refuses a constant with one reader | Rebuild 1, after phase [04]              |
 |  [32]   | PGDG holds pg_partman 5.5.0, whose background worker fails on 19.0, so the PostgreSQL image builds 5.5.1 from source until PGDG holds it                     | Phase [06], with trial [12]              |
 |  [33]   | Python's builders pass a positional reference through unchanged and type an optional positional as required, where TypeScript's now do neither               | Next rebuild of `codegen`                |
+|  [34]   | Crate `document` does not exist yet: the document type, `decoded`, and the app shapes sit in `types`, and move once the passes that hold `types` land        | Phase [03], before its environment slice |
