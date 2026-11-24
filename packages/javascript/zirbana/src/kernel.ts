@@ -9,14 +9,14 @@ export const { version } = manifest;
 export const reference: unique symbol = Symbol('reference');
 
 /**
- * Each row of `rows` copied with the reference `of` makes of its key attached under `reference`, so one row passed to two builders carries each one's.
- * It is absent where `rows` is, as the document leaves it out, so a row read off a builder given none fails where it is read.
+ * Each row of `rows` copied with the reference `of` makes of its key attached under `reference`, so one row passed to two builders carries each one's,
+ * under the keys `rows` holds. It is absent where `rows` is, as the document leaves it out, so a row read off a builder given none fails where it is read.
  */
-export function attach<Row extends object, Reference>(
-    rows: { readonly [key: string]: Row } | undefined,
+export function attach<Rows extends { readonly [key: string]: object }, Reference>(
+    rows: Rows | undefined,
     of: (key: string) => Reference,
-): { readonly [key: string]: Row & { readonly [reference]: Reference } } {
-    return (rows && Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, { ...row, [reference]: of(key) }]))) as { readonly [key: string]: Row & { readonly [reference]: Reference } };
+): { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } } {
+    return (rows && Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, { ...row, [reference]: of(key) }]))) as { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } };
 }
 
 /**

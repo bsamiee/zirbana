@@ -7,9 +7,10 @@ use genco::fmt::{Config, FmtWriter};
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
+use heck::AsUpperCamelCase;
 use serde_json::Value;
 
-use crate::description::{self, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Reference, Shape, Stand, Tag};
+use crate::description::{self, Bare, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Reference, Shape, Stand, Tag};
 
 /// Writes each module of the TypeScript declaring package that exports a builder the description declares, with its path from the package root.
 ///
@@ -84,7 +85,7 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
             (item, true) => quote!(readonly [$(&item), ...ReadonlyArray<$item>]),
         },
         Shape::Map(item) => quote!({ readonly [key: string]: $(typed(read, module, description::valued(read, node, item), false)) }),
-        Shape::Record(fields) => record(read, module, fields.iter().map(|(name, field)| (*name, field)), false),
+        Shape::Record(fields) => record(fields.iter().map(|(name, field)| (*name, field, typed(read, module, &field.node, false)))),
         Shape::Union(members) => {
             let open = members.iter().any(|member| known(read, member));
             let members = members.iter().map(|member| match member.shape {
@@ -95,7 +96,7 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }
         Shape::Named(name) => match (read.attached.get(name), read.identities.get(name)) {
-            (Some(row), _) if referred => attached(read, module, row, name),
+            (Some(row), _) if referred => quote!($(named(read, module, row)) & { readonly [$(kernel(module)).reference]: $(named(read, module, name)) }),
             (_, Some(kind)) if referred => named(read, module, kind.shape),
             (_, Some(kind)) => quote!($[str]($[const](kind.word):$(string))),
             (_, None) => named(read, module, name),
@@ -121,18 +122,13 @@ fn named(read: &Description<'_>, module: &str, name: &str) -> js::Tokens {
 /// The kernel of the package, as `module` imports it.
 fn kernel(module: &str) -> js::Import { js::import(format!("{}kernel.ts", "../".repeat(module.split('/').count())), "_kernel").into_wildcard() }
 
-/// A value of the named shape `row` a builder returned with a reference of the named shape `reference` attached under the kernel's symbol, as a writer passes it.
-fn attached(read: &Description<'_>, module: &str, row: &str, reference: &str) -> js::Tokens {
-    quote!($(named(read, module, row)) & { readonly [$(kernel(module)).reference]: $(named(read, module, reference)) })
-}
-
-/// An object type of these fields, each with its doc comment and typed as `typed` reads it under `referred`.
-fn record<'field>(read: &Description<'_>, module: &str, fields: impl IntoIterator<Item = (&'field str, &'field Field<'field>)>, referred: bool) -> js::Tokens {
+/// An object type of these fields, each with its doc comment and its type.
+fn record<'field>(fields: impl IntoIterator<Item = (&'field str, &'field Field<'field>, js::Tokens)>) -> js::Tokens {
     quote! {
         {
-            $(for (name, field) in fields =>
+            $(for (name, field, ty) in fields =>
                 $(comment(field.node.doc.into_iter().flat_map(str::lines)))
-                readonly $(key(name))$(if !field.required { ? }): $(typed(read, module, &field.node, referred));$['\r']
+                readonly $(key(name))$(if !field.required { ? }): $ty;$['\r']
             )
         }
     }
@@ -143,7 +139,8 @@ fn record<'field>(read: &Description<'_>, module: &str, fields: impl IntoIterato
 ///
 /// A field that refers to things takes the thing, alone, as the item of a list, or beside values of a union it writes whole, and the builder writes the identity
 /// field of each, or the reference attached to each row. A field above a map whose values the builder prints as keys passes through the kernel's `keyed` along each
-/// path to that map, and a map the builder attaches references to through its `attach`, which the builder's return type states.
+/// path to that map, and a map the builder attaches references to through its `attach`, typed by a parameter that keeps the keys its writer passed, which the
+/// builder's return type states.
 fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, made, keyed, attached: attaching }: &Builder<'_>) -> js::Tokens {
     let fields = match made {
         Made::Word(_) => &[][..],
@@ -155,8 +152,10 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
     let picked = |placed: &Field<'_>, value: &js::Tokens| {
         let Reference { held, count } = description::referred(read, &placed.node.shape)?;
         let project = |stand: &Stand<'_>, item: &js::Tokens, optional: bool| match (stand, optional) {
-            (Stand::Thing(Kind { word: _, shape: _, field }), false) => quote!($item.$(*field)),
-            (Stand::Thing(Kind { word: _, shape: _, field }), true) => quote!($item?.$(*field)),
+            (Stand::Thing(Kind { word: _, shape: _, field, tagged: false }), false) => quote!($item.$(*field)),
+            (Stand::Thing(Kind { word: _, shape: _, field, tagged: false }), true) => quote!($item?.$(*field)),
+            (Stand::Thing(Kind { word: _, shape: _, field, tagged: true }), false) => quote!(Object.values($item)[0].$(*field)),
+            (Stand::Thing(Kind { word: _, shape: _, field, tagged: true }), true) => quote!($item && Object.values($item)[0].$(*field)),
             (Stand::Row(_), false) => quote!($item[$(&kernel).reference]),
             (Stand::Row(_), true) => quote!($item?.[$(&kernel).reference]),
         };
@@ -164,7 +163,7 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
             Held::Alone(stand) => project(stand, item, optional),
             Held::Among(stands) => stands.iter().rfold(item.clone(), |rest, stand| {
                 let test = match stand {
-                    Stand::Thing(Kind { word: _, shape: _, field }) => quote!($(quoted(*field))),
+                    Stand::Thing(Kind { word: _, shape: _, field, tagged: _ }) => quote!($(quoted(*field))),
                     Stand::Row(_) => quote!($(&kernel).reference),
                 };
                 quote!(typeof $item === "object" && $test in $item ? $(project(stand, item, false)) : $rest)
@@ -200,12 +199,16 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
         let reference = quote!({ $(key(attach.identity)): $(own.clone()), $(key(attach.name)): key });
         Some(quote!($(&kernel).attach($(through.unwrap_or(value)), (key): $(named(read, module, attach.shape)) => ($reference))))
     };
-    let worded = matches!(made, Made::Record { tag: Some(Tag { key: _, word: true }), fields: _ });
+    // The type parameter that keeps the keys of the rows of each map this builder attaches references to.
+    let kept = |field: &str| attaching.iter().any(|(attached, _)| *attached == field).then(|| AsUpperCamelCase(field).to_string());
+    // The type a writer passes for a field of this builder's record.
+    let accepted = |field: &str, placed: &Field<'_>| kept(field).map_or_else(|| typed(read, module, &placed.node, true), |kept| quote!($kept));
+    let worded = matches!(made, Made::Record { tag: Some(Tag { key: _, word: Some(_) }), fields: _ });
     let arguments = fields
         .iter()
         .filter_map(|(field, placed, place)| match place {
             Place::Name(_) => Some(("name", placed.node.doc, true, quote!(string))),
-            Place::Argument => Some((*field, placed.node.doc, placed.required && !worded, typed(read, module, &placed.node, true))),
+            Place::Argument => Some((*field, placed.node.doc, placed.required && !worded, accepted(field, placed))),
             Place::Option | Place::Kernel(_) => None,
         })
         .collect::<Vec<_>>();
@@ -222,7 +225,7 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
             });
             let record = quote!({ $(for entry in iter::chain(options.first().map(|_| quote!(...options)), entries) join (, ) => $entry) });
             match (tag, arguments.first()) {
-                (Some(Tag { key: tag, word: true }), Some((argument, _, _, _))) => quote!($(*argument) === undefined ? $(quoted(*tag)) : { $(key(tag)): $record }),
+                (Some(Tag { key: tag, word: Some(_) }), Some((argument, _, _, _))) => quote!($(*argument) === undefined ? $(quoted(*tag)) : { $(key(tag)): $record }),
                 (Some(Tag { key: tag, word: _ }), _) => quote!({ $(key(tag)): $record }),
                 (None, _) => record,
             }
@@ -230,13 +233,31 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
     };
     let options = options.first().map(|_| {
         let optional = options.iter().all(|(_, placed, _)| !placed.required);
-        quote!(options: $(record(read, module, options.iter().map(|(field, placed, _)| (*field, placed)), true))$(if optional { $[' ']= {} }))
+        quote!(options: $(record(options.iter().map(|(field, placed, _)| (*field, placed, accepted(field, placed)))))$(if optional { $[' ']= {} }))
     });
+    let documented = comment(doc.iter().flat_map(|text| text.lines()).chain(doc.and(parameters.first()).map(|_| "")).chain(parameters.iter().flat_map(|parameter| parameter.lines())));
+    // A builder whose word sits in another shape takes an overload returning that word with no argument, and one returning its record with its argument.
+    let (head, bare) = match made {
+        Made::Record { tag: Some(Tag { key: _, word: Some(Bare::Apart { shape: bare, doc: said }) }), fields: _ } => (
+            quote! {
+                $(comment(said.iter().flat_map(|text| text.lines())))
+                export function $(*name)(): $(named(read, module, bare));
+                $documented
+                export function $(*name)($(for (argument, _, _, ty) in &arguments join (, ) => $(*argument): $ty)): $(named(read, module, shape));
+            },
+            Some(quote!($(named(read, module, bare)) |$[' '])),
+        ),
+        Made::Word(_) | Made::Record { tag: Some(Tag { key: _, word: None | Some(Bare::Own) }) | None, fields: _ } => (documented, None),
+    };
     let signature = arguments.into_iter().map(|(argument, _, required, ty)| quote!($argument$(if !required { ? }): $ty)).chain(options);
     quote! {
-        $(comment(doc.iter().flat_map(|text| text.lines()).chain(doc.and(parameters.first()).map(|_| "")).chain(parameters.iter().flat_map(|parameter| parameter.lines()))))
-        export function $(*name)($(for parameter in signature join (, ) => $parameter)): $(named(read, module, shape))$(for (field, attach) in attaching =>
-            $[' ']& { readonly $(key(field)): { readonly [key: string]: $(attached(read, module, attach.row, attach.shape)) } }) {
+        $head
+        export function $(*name)$(if !attaching.is_empty() {
+            <$(for (field, attach) in attaching join (, ) => $(kept(field)) extends { readonly [key: string]: $(named(read, module, attach.row)) } = {})>
+        })($(for parameter in signature join (, ) => $parameter)): $bare$(if attaching.is_empty() { $(named(read, module, shape)) } else {
+            Omit<$(named(read, module, shape)), $(for (field, _) in attaching join ($[' ']|$[' ']) => $(quoted(*field)))>
+        })$(for (field, attach) in attaching =>
+            $[' ']& { readonly $(key(field)): { readonly [Key in keyof $(kept(field))]: $(kept(field))[Key] & { readonly [$(&kernel).reference]: $(named(read, module, attach.shape)) } } }) {
             return $value;
         }
     }

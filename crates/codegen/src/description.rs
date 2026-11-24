@@ -211,6 +211,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             (None, None, None, Some(variants), ..) => match <[_; 1]>::try_from(variants.into_iter().filter(|variant| !matches!(variant.shape, Shape::Null)).collect::<Vec<_>>()) {
                 Ok([Self { doc: _, role: None, shape }]) => shape,
                 Ok(variants) => Shape::Union(variants.into()),
+                Err(variants) if variants.is_empty() => return Err(Untyped),
                 Err(variants) => Shape::Union(variants),
             },
             (None, None, None, None, [], ..) if typed => Shape::Null,
@@ -252,8 +253,17 @@ pub(crate) enum Made<'description> {
 #[derive(Debug)]
 pub(crate) struct Tag<'description> {
     pub(crate) key: &'description str,
-    /// Whether its union holds that key as a form with no field too, which the builder returns where its one argument is absent.
-    pub(crate) word: bool,
+    /// The form with no field that holds that key as its word, which the builder returns where its one argument is absent, where one does.
+    pub(crate) word: Option<Bare<'description>>,
+}
+
+/// Where the word a builder returns where its one argument is absent sits.
+#[derive(Debug)]
+pub(crate) enum Bare<'description> {
+    /// In the union of the form it tags.
+    Own,
+    /// In another shape, whose builder of that word shares its name and module, with that builder's doc.
+    Apart { shape: &'description str, doc: Option<&'description str> },
 }
 
 /// One builder, its text borrowed from the description.
@@ -292,6 +302,8 @@ pub(crate) struct Kind<'description> {
     pub(crate) shape: &'description str,
     /// Field of that shape that holds its identity.
     pub(crate) field: &'description str,
+    /// Whether the builder of those things tags each by its vendor, so that the field sits under that tag.
+    pub(crate) tagged: bool,
 }
 
 /// How many things a field that refers to things holds.
@@ -484,7 +496,7 @@ pub(crate) fn read(description: &Value) -> Result<Description<'_>, CodegenError>
             return Ok((Builder { name, doc: node.doc, shape, made: Made::Word(word), keyed: Vec::new(), attached: Vec::new() }, Vec::new()));
         }
         let (tag, record) = placed(shapes, node, !union.is_empty()).ok_or_else(|| CodegenError::Unbuilt { builder: name.to_owned(), fault: Unbuilt::Shape })?;
-        let tag = tag.map(|key| Tag { key, word: union.iter().any(|member| matches!(member.shape, Shape::Word(word) if word == key)) });
+        let tag = tag.map(|key| Tag { key, word: union.iter().any(|member| matches!(member.shape, Shape::Word(word) if word == key)).then_some(Bare::Own) });
         let arguments = positional.iter().enumerate().map(|(index, wanted)| match record.get_key_value(wanted) {
             Some(_) if positional.iter().take(index).any(|before| before == wanted) => Err(refused(wanted, Fault::Repeated)),
             Some(entry) => Ok((true, entry)),
@@ -508,7 +520,7 @@ pub(crate) fn read(description: &Value) -> Result<Description<'_>, CodegenError>
                 place.map(|place| (*field, placed.clone(), place))
             })
             .try_collect::<Vec<_>>()?;
-        if let Some(Tag { key: _, word: true }) = tag
+        if let Some(Tag { key: _, word: Some(_) }) = tag
             && !matches!(&fields, [(_, _, Place::Argument)])
         {
             return Err(CodegenError::Unbuilt { builder: name.to_owned(), fault: Unbuilt::Word });
@@ -600,29 +612,47 @@ pub(crate) fn read(description: &Value) -> Result<Description<'_>, CodegenError>
     let makers = builders
         .iter()
         .flat_map(|(_, Builder { name: _, doc: _, shape, made, keyed: _, attached: _ })| {
-            match made {
-                Made::Word(_) => &[][..],
-                Made::Record { tag: _, fields } => fields.as_slice(),
-            }
-            .iter()
-            .filter_map(move |(field, _, place)| match place {
-                Place::Name(word) => Some((*word, (*shape, *field))),
+            let (tagged, fields) = match made {
+                Made::Word(_) => (false, &[][..]),
+                Made::Record { tag, fields } => (tag.is_some(), fields.as_slice()),
+            };
+            fields.iter().filter_map(move |(field, _, place)| match place {
+                Place::Name(word) => Some((*word, (*shape, *field, tagged))),
                 Place::Argument | Place::Option | Place::Kernel(_) => None,
             })
         })
         .collect::<BTreeMap<_, _>>();
     let identities = kinds
         .iter()
-        .map(|(name, word)| makers.get(word).map(|(shape, field)| (*name, Kind { word, shape, field })).ok_or_else(|| CodegenError::Kind { kind: (*word).to_owned() }))
+        .map(|(name, word)| makers.get(word).map(|(shape, field, tagged)| (*name, Kind { word, shape, field, tagged: *tagged })).ok_or_else(|| CodegenError::Kind { kind: (*word).to_owned() }))
         .try_collect::<BTreeMap<_, _>>()?;
     let homes = builders.iter().rev().map(|(module, builder)| (builder.shape, *module)).collect::<BTreeMap<_, _>>();
     let first = builders.iter().map(|(module, _)| *module).min();
+    // Two builders of one name in one module are one where one returns a word of its shape and the other, of another shape, a form tagged by that word with one
+    // plain argument: that builder returns the word where its argument is absent. Any other two are refused.
     let modules = builders.into_iter().try_fold(BTreeMap::<_, Vec<Builder<'_>>>::new(), |mut modules, (module, builder)| {
         let held = modules.entry(module).or_default();
-        if held.iter().any(|other| other.name == builder.name) {
-            return Err(CodegenError::Repeat { module: module.to_owned(), builder: builder.name.to_owned() });
-        }
-        held.push(builder);
+        let found = held.iter().position(|other| other.name == builder.name);
+        let Some((index, other)) = found.and_then(|index| held.try_remove(index).map(|other| (index, other))) else {
+            held.push(builder);
+            return Ok(modules);
+        };
+        let joined = match (other, builder) {
+            (
+                Builder { name: _, doc, shape: bare, made: Made::Word(word), keyed: _, attached: _ },
+                Builder { name, doc: own, shape, made: Made::Record { tag: Some(Tag { key, word: None }), fields }, keyed, attached: attaching },
+            )
+            | (
+                Builder { name, doc: own, shape, made: Made::Record { tag: Some(Tag { key, word: None }), fields }, keyed, attached: attaching },
+                Builder { name: _, doc, shape: bare, made: Made::Word(word), keyed: _, attached: _ },
+            ) if key == word && matches!(&fields, [(_, _, Place::Argument)]) =>
+                Builder { name, doc: own, shape, made: Made::Record { tag: Some(Tag { key, word: Some(Bare::Apart { shape: bare, doc }) }), fields }, keyed, attached: attaching },
+            (
+                Builder { name: _, doc: _, shape: _, made: Made::Word(_) | Made::Record { tag: _, fields: _ }, keyed: _, attached: _ },
+                Builder { name, doc: _, shape: _, made: Made::Word(_) | Made::Record { tag: _, fields: _ }, keyed: _, attached: _ },
+            ) => return Err(CodegenError::Repeat { module: module.to_owned(), builder: name.to_owned() }),
+        };
+        held.insert(index, joined);
         Ok(modules)
     })?;
     let shapes = shapes.into_iter().filter(|(name, _)| !identities.contains_key(name)).filter_map(|(name, node)| homes.get(name).copied().or(first).map(|module| (name, (module, node)))).collect();

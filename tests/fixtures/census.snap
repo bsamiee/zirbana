@@ -46,17 +46,17 @@ expression: members
     "public": 39
   },
   "zirbana-codegen": {
-    "dependencies": 9,
+    "dependencies": 10,
     "files": 8,
-    "lines": 4759,
-    "wide_lines": 193,
+    "lines": 3455,
+    "wide_lines": 242,
     "structs": 13,
-    "enums": 13,
-    "variants": 52,
+    "enums": 14,
+    "variants": 54,
     "traits": 0,
-    "aliases": 0,
-    "functions": 81,
-    "long_functions": 30,
+    "aliases": 1,
+    "functions": 84,
+    "long_functions": 7,
     "public": 10
   },
   "zirbana-document": {

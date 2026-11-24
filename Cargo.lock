@@ -1953,6 +1953,7 @@ dependencies = [
  "derive_more",
  "genco",
  "heck",
+ "proptest",
  "rstest",
  "serde",
  "serde_json",
