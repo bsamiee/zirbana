@@ -3,7 +3,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
-use crate::{Id, Key, Kind, Name, Owner, Restart};
+use crate::{Id, Key, Kind, Name, Owner, Restart, ZoneId};
 
 /// A relation a document breaks, with the subjects it names.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,19 +27,32 @@ pub enum Refusal {
     Cycle { daemon: Id<{ Kind::Daemon }> },
 }
 
-/// What a refusal names: the backend, `local`, a thing a document declares, an app's key or the backend's queue, or a variable an app derives.
+/// What a refusal names: the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, or a
+/// variable an app derives.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Subject {
     #[display("the backend")]
     Backend,
     #[display("`local`")]
     Local,
+    #[display("`account`")]
+    Account,
     #[display("`{kind}:{name}`")]
     Thing { kind: Kind, name: Name },
+    #[display("`{_0}`")]
+    Zone(ZoneId),
     #[display("`{_0}`")]
     Owner(Owner),
     #[display("`{name}` of `{app}`")]
     Variable { app: Id<{ Kind::App }>, name: String },
+}
+
+impl<const KIND: Kind> From<&Id<KIND>> for Subject {
+    fn from(value: &Id<KIND>) -> Self { Self::Thing { kind: KIND, name: value.name.clone() } }
+}
+
+impl From<&ZoneId> for Subject {
+    fn from(value: &ZoneId) -> Self { Self::Zone(value.clone()) }
 }
 
 /// A field a refusal names by its path in the document, holding its value where the sentence names one.
@@ -71,6 +84,20 @@ pub enum Field {
     Extension(String),
     #[display("a name")]
     Name,
+    #[display("a `repository`")]
+    Repository,
+    #[display("`zones`")]
+    Zones,
+    #[display("a `network`")]
+    Network,
+    #[display("a `store`")]
+    Store,
+    #[display("a `capacity`")]
+    Capacity,
+    #[display("`forms`")]
+    Forms,
+    #[display("a `backup`")]
+    Backup,
 }
 
 /// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
@@ -86,6 +113,8 @@ pub enum By {
     Ephemeral,
     #[display("which `settings` holds as a secret, and what a build bakes in is public")]
     Secret,
+    #[display("with no `secrets` in the account to hold its credential")]
+    NoSecrets,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
@@ -107,6 +136,8 @@ pub enum Rule {
     Key,
     #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
     Reference,
+    #[display("a zone: `zone:` and labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
+    Zone,
 }
 
 /// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.

@@ -2,29 +2,30 @@
 //! decodes into the model unchanged, a value outside the forms of its slot is refused at its path, and check refuses a domain stated twice and a vendor value
 //! with no secret store.
 //!
-//! The interface these tests state, which no crate holds yet:
-//! - `zirbana_document::Document` gains `account: Option<Account>`, and the environment slice gives it `environments`, whose items these tests read through
-//!   `machines` (each machine's `capacity`), `forms`, `members`, and `backup` alone; a machine is `{ "id": "machine:<name>", "capacity": ... }` (decision [148])
+//! The interface these tests read:
+//! - `zirbana_document::Document` holds `account: Option<Account>` and `environments`, whose items these tests read through `machines` (each machine's
+//!   `capacity`), `forms`, `members`, and `backup` alone, the fields the environment slice adds beside them; a machine is
+//!   `{ "id": "machine:<name>", "capacity": ... }` (decision [148])
 //! - `zirbana_document::Account { repository: Option<Repository>, zones: Vec<Zone>, network: Option<Network>, secrets: Option<Secrets>, store: Option<Bucket> }`,
 //!   with no builder and every field optional (decision [179]), refusing every other key, `registry` among them (decision [180])
-//! - Each slot is a plain enum of its forms in `document` (decision [126]), read through `zirbana_types::Formed` (decision [138]), one variant per form, named for
-//!   the vendor module that makes it: `Capacity::Hetzner(hetzner::Server)` beside the `ssh` form the environment slice adds, `Repository::Github(github::Repository)`,
-//!   `Zone::Cloudflare(cloudflare::Zone)`, `Network::Tailscale`, `Secrets::Doppler(doppler::Project)`, `Bucket::Backblaze(backblaze::B2)` and
-//!   `Bucket::Cloudflare(cloudflare::R2)` for both `store` and `backup`, `Form::Backblaze` and `Form::Cloudflare` for an item of `forms`, which holds a tag alone
-//!   (decisions [168], [188]), and `Member::Rustfs` for an item of `members`; a form of no field is read from its bare word alone, never from an object or from
-//!   `{"<tag>": null}`, which a derived enum takes
+//! - Each slot is a plain enum of its forms in `document` (decision [126]), read through `zirbana_types::Formed`, or `Word` where every form is a bare word
+//!   (decision [138]), one variant per form, named for the vendor module that makes it: `Capacity::Hetzner(hetzner::Server)` beside the `ssh` form the
+//!   environment slice adds, `Repository::Github(github::Repository)`, `Zone::Cloudflare(cloudflare::Zone)`, `Network::Tailscale`,
+//!   `Secrets::Doppler(doppler::Project)`, `Bucket::Backblaze(backblaze::B2)` and `Bucket::Cloudflare(cloudflare::R2)` for both `store` and `backup`,
+//!   `Form::Backblaze` and `Form::Cloudflare` for an item of `forms`, which holds a tag alone (decisions [168], [188]), and `Member::Rustfs` for an item of
+//!   `members`; a form of no field is read from its bare word alone, never from an object or from `{"<tag>": null}`, which a derived enum takes
 //! - Option types sit in `zirbana_providers::<vendor>` (decision [140]): `hetzner::Server { size: String, region: Option<String> }`, each known name held as written
 //!   (decisions [183], [185]); `github::Repository { visibility: Option<github::Visibility>, merge: Option<github::Merge> }`, `Visibility` of `Public`, `Private`,
 //!   `Internal` and `Merge` of `Merge`, `Squash`, `Rebase`, GitHub's own words (decision [189]); `cloudflare::Zone { id: ZoneId }`; `cloudflare::R2 { bucket: String }`;
 //!   `backblaze::B2 { bucket: String }`; `doppler::Project { name: String }` (decisions [191], [374]); each text held as written for its vendor to refuse at
 //!   planning (decisions [183], [191], [389])
-//! - `zirbana_types::ZoneId { domain: Domain }`, the identity of a zone, `zone:<domain>` (decisions [142], [374]): `FromStr` refuses any other text as
+//! - `zirbana_types::ZoneId`, the identity of a zone, `zone:<domain>` (decisions [142], [374]): `FromStr` refuses any other text as
 //!   `Refusal::Value { rule: Rule::Zone, found }` with the whole text, and `Display` writes it back as read; a domain of one label is a zone (decision [369])
 //! - Check refuses a domain stated twice in `account.zones` as `Refusal::Repeated { subject: Subject::Zone(zone), by: {Subject::Account} }`, once (decision [370]),
 //!   and a vendor value with no `secrets` as `Refusal::Unhonored { subject, field, by: By::NoSecrets }`, its subject the account, the machine, or the environment
 //!   that holds it and its field the slot (decision [162])
 //! - `refusal.rs` gains `Subject::Account`, `Subject::Zone(ZoneId)`, `Field::Repository`, `Field::Zones`, `Field::Network`, `Field::Store`, `Field::Capacity`,
-//!   `Field::Forms`, `Field::Backup`, `By::NoSecrets`, `Rule::Zone`, and `Rule::Domain` for `Domain`, and `Kind` gains `Machine` and `Environment` (decision [141])
+//!   `Field::Forms`, `Field::Backup`, `By::NoSecrets`, and `Rule::Zone`, and `Kind` gains `Machine` and `Environment` (decision [141])
 //! - Every type above derives `Debug` and `PartialEq`, and `ZoneId` derives `Ord`, since `Subject` does
 //!
 //! Text forms these tests hold to:
@@ -36,7 +37,7 @@
 //! Left open by the specs, each a case these tests do not hold:
 //! - Whether a vendor value with no `secrets` is refused once per slot or once per value, for two zones or two forms
 //!
-//! The package `zirbana-tests` takes `zirbana-providers` as a development dependency. Golden documents of this slice hold no definition, since no vendor builder exists.
+//! The package `zirbana-tests` takes `zirbana-providers` as a development dependency.
 
 use std::collections::BTreeSet;
 
@@ -353,10 +354,12 @@ fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[
 #[case::visibility_outside_githubs_words(r#"{"github.repository":{"visibility":"secret"}}"#, &["github.repository", "visibility"])]
 #[case::visibility_of_empty_text(r#"{"github.repository":{"visibility":""}}"#, &["github.repository", "visibility"])]
 #[case::visibility_as_a_flag(r#"{"github.repository":{"visibility":true}}"#, &["github.repository", "visibility"])]
+#[case::visibility_as_one_key_holding_null(r#"{"github.repository":{"visibility":{"public":null}}}"#, &["github.repository", "visibility"])]
 #[case::merge_capitalized(r#"{"github.repository":{"merge":"Squash"}}"#, &["github.repository", "merge"])]
 #[case::merge_with_a_trailing_newline(r#"{"github.repository":{"merge":"rebase\n"}}"#, &["github.repository", "merge"])]
 #[case::merge_outside_githubs_words(r#"{"github.repository":{"merge":"fast-forward"}}"#, &["github.repository", "merge"])]
 #[case::merge_of_empty_text(r#"{"github.repository":{"merge":""}}"#, &["github.repository", "merge"])]
+#[case::merge_as_one_key_holding_null(r#"{"github.repository":{"merge":{"squash":null}}}"#, &["github.repository", "merge"])]
 #[case::merge_of_two_methods(r#"{"github.repository":{"merge":["squash","rebase"]}}"#, &["github.repository", "merge"])]
 #[case::name_of_the_repository(r#"{"github.repository":{"name":null}}"#, &["github.repository", "name"])]
 #[case::private_flag(r#"{"github.repository":{"private":null}}"#, &["github.repository", "private"])]
@@ -456,6 +459,7 @@ fn refused_store_and_backup_are_each_named_by_their_path(#[case] bucket: &str, #
 #[case::no_form("{}")]
 #[case::plan_as_a_number(r#"{"hetzner.server":{"size":32}}"#, &["hetzner.server", "size"])]
 #[case::plan_as_null(r#"{"hetzner.server":{"size":null}}"#, &["hetzner.server", "size"])]
+#[case::fields_as_a_list(r#"{"hetzner.server":["<plan>","<region>"]}"#, &["hetzner.server"])]
 #[case::region_as_a_number(r#"{"hetzner.server":{"size":"<plan>","region":1}}"#, &["hetzner.server", "region"])]
 #[case::name_of_its_own(r#"{"hetzner.server":{"size":"<plan>","name":null}}"#, &["hetzner.server", "name"])]
 #[case::plan_in_hetzners_word(r#"{"hetzner.server":{"server_type":"<plan>"}}"#, &["hetzner.server", "server_type"])]

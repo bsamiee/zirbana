@@ -10,3 +10,4 @@ mod document;
 mod resolver;
 mod shapes;
 mod supervisor;
+mod vendors;

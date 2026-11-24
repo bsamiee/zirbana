@@ -22,6 +22,8 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
     let want = Document {
         schema: Schema,
         backend: Name::try_new("tools")?,
+        account: None,
+        environments: Vec::new(),
         apps: Vec::new(),
         local: Some(Local {
             docker: Docker { cpus: NonZero::new(4), memory: Some(Size(const { NonZero::new(8 * 1024 * 1024 * 1024).unwrap() })), start: Some(DockerStart::Login) },
@@ -57,6 +59,8 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
     let want = Document {
         schema: Schema,
         backend: Name::try_new("tools")?,
+        account: None,
+        environments: Vec::new(),
         apps: Vec::new(),
         local: Some(Local {
             docker: Docker::default(),

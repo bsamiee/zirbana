@@ -2,15 +2,39 @@
 
 from collections.abc import Mapping, Sequence
 from typing import Literal, NewType, NotRequired, TypedDict
+import zirbana._generated.backblaze as backblaze
+import zirbana._generated.cloudflare as cloudflare
+import zirbana._generated.doppler as doppler
+import zirbana._generated.github as github
+import zirbana._generated.hetzner as hetzner
+import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["App", "AppId", "Attempts", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "ExecProbe", "Files", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backend", "bucket", "cache", "container", "daemon", "ephemeral", "expiring", "file", "files", "image", "postgres", "queue", "secret", "setting", "stable", "stream"]
+__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "HetznerServer", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "doppler", "environment", "ephemeral", "expiring", "file", "files", "github", "hetzner", "image", "machine", "postgres", "queue", "rustfs", "secret", "setting", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
 ContainerId = NewType("ContainerId", str)
 
 DaemonId = NewType("DaemonId", str)
+
+EnvironmentId = NewType("EnvironmentId", str)
+
+MachineId = NewType("MachineId", str)
+
+class Account(TypedDict):
+    """What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179)."""
+
+    network: NotRequired[tailscale.Network | None]
+    """The private network machines join, where they are reached at their public address otherwise."""
+    repository: NotRequired[github.Repository | None]
+    """The repository the definition sits in, read from its remote."""
+    secrets: NotRequired[doppler.Secrets | None]
+    """The secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine."""
+    store: NotRequired[backblaze.Bucket | None]
+    """The bucket that holds stored state, which any environment with machines needs."""
+    zones: NotRequired[Sequence[cloudflare.Zone] | None]
+    """Zones whose host names routes answer."""
 
 class App(TypedDict):
     """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs."""
@@ -28,6 +52,12 @@ class App(TypedDict):
 
 type Attempts = Literal["unlimited"] | int
 """How many starts a supervisor tries: a count, or no limit."""
+
+class BackblazeB2(TypedDict):
+    """A bucket of B2 a person named, held as written for Backblaze to refuse (decision 389)."""
+
+    bucket: str
+    """Name of the bucket."""
 
 type Base = BaseNode | BasePython | BaseDotnet | BaseRust
 """A project folder on a named base, which the engine builds by its package manager's own recipe."""
@@ -59,6 +89,18 @@ class BinaryFile(TypedDict):
     """A file the engine uploads, by its path."""
 
     file: str
+
+class CloudflareR2(TypedDict):
+    """A bucket of R2 a person named, held as written for Cloudflare to refuse (decision 389)."""
+
+    bucket: str
+    """Name of the bucket."""
+
+class CloudflareZone(TypedDict):
+    """A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369)."""
+
+    id: cloudflare.ZoneId
+    """Identity of this zone: `zone:` and its domain."""
 
 class Container(TypedDict):
     """A Docker container for any purpose, with a lifetime."""
@@ -132,14 +174,24 @@ type DockerStart = Literal["login"]
 class Document(TypedDict):
     """One backend as its definition printed it, holding what its writer stated and nothing else."""
 
+    account: NotRequired[Account | None]
+    """What the backend holds at its vendors."""
     apps: NotRequired[Sequence[App] | None]
     """Apps of the backend, each of which every environment runs unless it narrows its apps."""
     backend: str
     """Name of the backend, which marks everything made for it."""
+    environments: NotRequired[Sequence[Environment] | None]
+    """Environments of the backend beside `local`."""
     local: NotRequired[Local | None]
     """This computer, an environment every backend has whether or not it is stated."""
     schema: str
     """Release that printed this document."""
+
+class DopplerProject(TypedDict):
+    """A project of Doppler a person made before a first apply, which the engine reads and never creates (decision 191)."""
+
+    name: str
+    """Slug Doppler gives the project, held as written for Doppler to refuse."""
 
 class Dotnet(TypedDict):
     """A .NET project file, and how its build departs from `dotnet publish`."""
@@ -159,6 +211,20 @@ type Duration = str
 A day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.
 """
 
+class Environment(TypedDict):
+    """An environment of the backend: the machines it places things on, and the forms, members, and backup its parts take."""
+
+    backup: NotRequired[backblaze.Bucket | None]
+    """Where every stateful part of this environment backs up."""
+    forms: NotRequired[Sequence[Form] | None]
+    """Each category that takes a vendor's form, against `hosting`."""
+    id: EnvironmentId
+    """Identity of this environment: `environment:` and the name its writer chose."""
+    machines: NotRequired[Sequence[Machine] | None]
+    """Machines this environment can place things on, each of which sits in this environment alone."""
+    members: NotRequired[Sequence[Member] | None]
+    """Each category served by a member other than its default."""
+
 class ExecProbe(TypedDict):
     """Ready once a command exits with success."""
 
@@ -171,6 +237,33 @@ type _FilesFolder = str
 type _FilesFrom = Base
 Files = TypedDict("Files", {"folder": _FilesFolder, "from": NotRequired[_FilesFrom | None]})
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
+
+type Form = Literal["backblaze.b2", "cloudflare.r2"]
+"""A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188)."""
+
+type GithubMerge = Literal["merge", "squash", "rebase"]
+"""How a pull request merges, in GitHub's words."""
+
+class GithubRepository(TypedDict):
+    """The repository the definition sits in, named by its remote, which the engine imports and never creates, each setting left out leaving
+    GitHub's live value (decision 189).
+    """
+
+    merge: NotRequired[GithubMerge | None]
+    """The one method a pull request merges by."""
+    visibility: NotRequired[GithubVisibility | None]
+    """Who can see it."""
+
+type GithubVisibility = Literal["public", "private", "internal"]
+"""Who can see a repository, in GitHub's words."""
+
+class HetznerServer(TypedDict):
+    """A server Hetzner rents, by its plan and its region, each held as written for Hetzner to refuse at planning (decisions 183 and 185)."""
+
+    region: NotRequired[str | None]
+    """Region of the server, Hetzner's location, which Hetzner computes where it is left out."""
+    size: str
+    """Plan of the server, Hetzner's server type."""
 
 type Http = str
 """Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`."""
@@ -242,6 +335,17 @@ class Logs(TypedDict):
 
     max: NotRequired[Size | None]
     """Size at which the file rotates: 50 MB unless stated."""
+
+class Machine(TypedDict):
+    """A machine of an environment, and what it runs on."""
+
+    capacity: hetzner.Capacity
+    """What it runs on."""
+    id: MachineId
+    """Identity of this machine: `machine:` and the name its writer chose."""
+
+type Member = Literal["rustfs"]
+"""A member of the catalog that serves its category in place of the category's default."""
 
 class Package(TypedDict):
     """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
@@ -407,15 +511,29 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
     """
     return {"id": DaemonId(f"daemon:{name}"), "after": None if after is None else [value["id"] for value in after], "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "scope": scope, "user": user}
 
-def backend(backend: str, /, *, apps: Sequence[App] | None = None, local: Local | None = None) -> Document:
+def backend(backend: str, /, *, account: Account | None = None, apps: Sequence[App] | None = None, environments: Sequence[Environment] | None = None, local: Local | None = None) -> Document:
     """One backend as its definition printed it, holding what its writer stated and nothing else.
 
     Args:
         backend: Name of the backend, which marks everything made for it.
+        account: What the backend holds at its vendors.
         apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
+        environments: Environments of the backend beside `local`.
         local: This computer, an environment every backend has whether or not it is stated.
     """
-    return {"backend": backend, "apps": apps, "local": local, "schema": _kernel.version}
+    return {"backend": backend, "account": account, "apps": apps, "environments": environments, "local": local, "schema": _kernel.version}
+
+def environment(name: str, /, *, backup: backblaze.Bucket | None = None, forms: Sequence[Form] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None) -> Environment:
+    """An environment of the backend: the machines it places things on, and the forms, members, and backup its parts take.
+
+    Args:
+        name: Identity of this environment: `environment:` and the name its writer chose.
+        backup: Where every stateful part of this environment backs up.
+        forms: Each category that takes a vendor's form, against `hosting`.
+        machines: Machines this environment can place things on, each of which sits in this environment alone.
+        members: Each category served by a member other than its default.
+    """
+    return {"id": EnvironmentId(f"environment:{name}"), "backup": backup, "forms": forms, "machines": machines, "members": members}
 
 def ephemeral() -> Lifetime:
     """Removed when it stops, or when its session's last connection closes."""
@@ -433,6 +551,19 @@ def expiring(time: Duration, /, *, renew: Renew | None = None) -> Lifetime:
 def stable() -> Lifetime:
     """Removed by a stated act of a person alone."""
     return "stable"
+
+def machine(name: str, capacity: hetzner.Capacity, /) -> Machine:
+    """A machine of an environment, and what it runs on.
+
+    Args:
+        name: Identity of this machine: `machine:` and the name its writer chose.
+        capacity: What it runs on.
+    """
+    return {"id": MachineId(f"machine:{name}"), "capacity": capacity}
+
+def rustfs() -> Member:
+    """The member `rustfs`, for object storage."""
+    return "rustfs"
 
 def postgres(*, extensions: Sequence[str] | None = None, structure: str | Structure | None = None) -> Request:
     """A PostgreSQL database.

@@ -2,7 +2,9 @@
 name = "consumer"
 version = "0.0.0"
 requires-python = ">=3.15"
-dependencies = ["zirbana=={version}"]
+
+[dependency-groups]
+dev = ["zirbana=={version}"]
 
 [tool.uv]
 find-links = ["../../wheels"]

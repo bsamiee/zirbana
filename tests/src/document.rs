@@ -11,7 +11,7 @@ const ENGINE: &str = env!("CARGO_PKG_VERSION");
 #[test]
 fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box<dyn core::error::Error>> {
     let document = decoded(format!("{{\"schema\":\"{ENGINE}\",\"backend\":\"tools\"}} \n\t").as_bytes())?;
-    let want = Document { schema: Schema, backend: Name::try_new("tools")?, local: None, apps: Vec::new() };
+    let want = Document { schema: Schema, backend: Name::try_new("tools")?, account: None, local: None, apps: Vec::new(), environments: Vec::new() };
     assert_eq!(document, want, "the smallest document, JSON whitespace after it");
     Ok(())
 }

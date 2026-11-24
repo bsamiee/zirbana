@@ -4,6 +4,17 @@
   "description": "One backend as its definition printed it, holding what its writer stated and nothing else.",
   "type": "object",
   "properties": {
+    "account": {
+      "description": "What the backend holds at its vendors.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Account"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "apps": {
       "description": "Apps of the backend, each of which every environment runs unless it narrows its apps.",
       "type": "array",
@@ -14,6 +25,13 @@
     "backend": {
       "description": "Name of the backend, which marks everything made for it.",
       "type": "string"
+    },
+    "environments": {
+      "description": "Environments of the backend beside `local`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Environment"
+      }
     },
     "local": {
       "description": "This computer, an environment every backend has whether or not it is stated.",
@@ -49,6 +67,64 @@
     }
   },
   "$defs": {
+    "Account": {
+      "description": "What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179).",
+      "type": "object",
+      "properties": {
+        "network": {
+          "description": "The private network machines join, where they are reached at their public address otherwise.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Network"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "repository": {
+          "description": "The repository the definition sits in, read from its remote.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Repository"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "secrets": {
+          "description": "The secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secrets"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "store": {
+          "description": "The bucket that holds stored state, which any environment with machines needs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bucket"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "zones": {
+          "description": "Zones whose host names routes answer.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Zone"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "App": {
       "description": "An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.",
       "type": "object",
@@ -113,6 +189,20 @@
           "format": "uint32",
           "minimum": 1
         }
+      ]
+    },
+    "BackblazeB2": {
+      "description": "A bucket of B2 a person named, held as written for Backblaze to refuse (decision 389).",
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "description": "Name of the bucket.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bucket"
       ]
     },
     "Base": {
@@ -202,6 +292,109 @@
             }
           }
         }
+      ]
+    },
+    "Bucket": {
+      "description": "A bucket a person named at a vendor, as `store` and `backup` hold it.",
+      "oneOf": [
+        {
+          "description": "A bucket of Backblaze B2.",
+          "type": "object",
+          "properties": {
+            "backblaze.b2": {
+              "$ref": "#/$defs/BackblazeB2"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "backblaze.b2"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/backblaze",
+              "name": "b2",
+              "positional": [
+                "bucket"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A bucket of Cloudflare R2.",
+          "type": "object",
+          "properties": {
+            "cloudflare.r2": {
+              "$ref": "#/$defs/CloudflareR2"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "cloudflare.r2"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/cloudflare",
+              "name": "r2",
+              "positional": [
+                "bucket"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Capacity": {
+      "description": "What a machine runs on: a server a vendor rents.",
+      "oneOf": [
+        {
+          "description": "A server Hetzner rents.",
+          "type": "object",
+          "properties": {
+            "hetzner.server": {
+              "$ref": "#/$defs/HetznerServer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "hetzner.server"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/hetzner",
+              "name": "server",
+              "positional": []
+            }
+          }
+        }
+      ]
+    },
+    "CloudflareR2": {
+      "description": "A bucket of R2 a person named, held as written for Cloudflare to refuse (decision 389).",
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "description": "Name of the bucket.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bucket"
+      ]
+    },
+    "CloudflareZone": {
+      "description": "A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Identity of this zone: `zone:` and its domain.",
+          "$ref": "#/$defs/ZoneId",
+          "x-zirbana": "identity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
       ]
     },
     "Container": {
@@ -438,6 +631,20 @@
         }
       ]
     },
+    "DopplerProject": {
+      "description": "A project of Doppler a person made before a first apply, which the engine reads and never creates (decision 191).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Slug Doppler gives the project, held as written for Doppler to refuse.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
     "Dotnet": {
       "description": "A .NET project file, and how its build departs from `dotnet publish`.",
       "type": "object",
@@ -481,6 +688,62 @@
     "Duration": {
       "description": "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.",
       "type": "string"
+    },
+    "Environment": {
+      "description": "An environment of the backend: the machines it places things on, and the forms, members, and backup its parts take.",
+      "type": "object",
+      "properties": {
+        "backup": {
+          "description": "Where every stateful part of this environment backs up.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bucket"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "forms": {
+          "description": "Each category that takes a vendor's form, against `hosting`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Form"
+          }
+        },
+        "id": {
+          "description": "Identity of this environment: `environment:` and the name its writer chose.",
+          "$ref": "#/$defs/Id_environment",
+          "x-zirbana": "identity"
+        },
+        "machines": {
+          "description": "Machines this environment can place things on, each of which sits in this environment alone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Machine"
+          }
+        },
+        "members": {
+          "description": "Each category served by a member other than its default.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Member"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "environment",
+          "positional": [
+            "id"
+          ]
+        }
+      }
     },
     "ExecProbe": {
       "description": "Ready once a command exits with success.",
@@ -529,6 +792,89 @@
         "folder"
       ]
     },
+    "Form": {
+      "description": "A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188).",
+      "oneOf": [
+        {
+          "description": "Backblaze B2, for object storage.",
+          "type": "string",
+          "const": "backblaze.b2"
+        },
+        {
+          "description": "Cloudflare R2, for object storage.",
+          "type": "string",
+          "const": "cloudflare.r2"
+        }
+      ]
+    },
+    "GithubMerge": {
+      "description": "How a pull request merges, in GitHub's words.",
+      "type": "string",
+      "enum": [
+        "merge",
+        "squash",
+        "rebase"
+      ]
+    },
+    "GithubRepository": {
+      "description": "The repository the definition sits in, named by its remote, which the engine imports and never creates, each setting left out leaving\nGitHub's live value (decision 189).",
+      "type": "object",
+      "properties": {
+        "merge": {
+          "description": "The one method a pull request merges by.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubMerge"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visibility": {
+          "description": "Who can see it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "GithubVisibility": {
+      "description": "Who can see a repository, in GitHub's words.",
+      "type": "string",
+      "enum": [
+        "public",
+        "private",
+        "internal"
+      ]
+    },
+    "HetznerServer": {
+      "description": "A server Hetzner rents, by its plan and its region, each held as written for Hetzner to refuse at planning (decisions 183 and 185).",
+      "type": "object",
+      "properties": {
+        "region": {
+          "description": "Region of the server, Hetzner's location, which Hetzner computes where it is left out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Plan of the server, Hetzner's server type.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "size"
+      ]
+    },
     "Http": {
       "description": "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.",
       "type": "string"
@@ -570,6 +916,20 @@
       "type": "string",
       "x-zirbana": {
         "kind": "daemon"
+      }
+    },
+    "Id_environment": {
+      "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "environment"
+      }
+    },
+    "Id_machine": {
+      "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "machine"
       }
     },
     "Image": {
@@ -779,6 +1139,70 @@
       },
       "additionalProperties": false
     },
+    "Machine": {
+      "description": "A machine of an environment, and what it runs on.",
+      "type": "object",
+      "properties": {
+        "capacity": {
+          "description": "What it runs on.",
+          "$ref": "#/$defs/Capacity"
+        },
+        "id": {
+          "description": "Identity of this machine: `machine:` and the name its writer chose.",
+          "$ref": "#/$defs/Id_machine",
+          "x-zirbana": "identity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "capacity"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "machine",
+          "positional": [
+            "id",
+            "capacity"
+          ]
+        }
+      }
+    },
+    "Member": {
+      "description": "A member of the catalog that serves its category in place of the category's default.",
+      "oneOf": [
+        {
+          "description": "The member `rustfs`, for object storage.",
+          "type": "string",
+          "const": "rustfs",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "rustfs",
+              "positional": []
+            }
+          }
+        }
+      ]
+    },
+    "Network": {
+      "description": "The private network machines join.",
+      "oneOf": [
+        {
+          "description": "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.",
+          "type": "string",
+          "const": "tailscale.tailnet",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/tailscale",
+              "name": "tailnet",
+              "positional": []
+            }
+          }
+        }
+      ]
+    },
     "Package": {
       "description": "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.",
       "type": "object",
@@ -926,6 +1350,31 @@
         }
       ]
     },
+    "Repository": {
+      "description": "The repository a definition sits in, at its host.",
+      "oneOf": [
+        {
+          "description": "A repository of GitHub.",
+          "type": "object",
+          "properties": {
+            "github.repository": {
+              "$ref": "#/$defs/GithubRepository"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "github.repository"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/github",
+              "name": "repository",
+              "positional": []
+            }
+          }
+        }
+      ]
+    },
     "Request": {
       "description": "A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend.",
       "oneOf": [
@@ -1046,6 +1495,33 @@
           "description": "The system's.",
           "type": "string",
           "const": "system"
+        }
+      ]
+    },
+    "Secrets": {
+      "description": "The secret store of the account.",
+      "oneOf": [
+        {
+          "description": "A project of Doppler.",
+          "type": "object",
+          "properties": {
+            "doppler.project": {
+              "$ref": "#/$defs/DopplerProject"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "doppler.project"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/doppler",
+              "name": "project",
+              "positional": [
+                "name"
+              ]
+            }
+          }
         }
       ]
     },
@@ -1244,6 +1720,40 @@
       "required": [
         "tcp"
       ]
+    },
+    "Zone": {
+      "description": "A zone of the account, at the vendor that serves its names.",
+      "oneOf": [
+        {
+          "description": "A zone of Cloudflare.",
+          "type": "object",
+          "properties": {
+            "cloudflare.zone": {
+              "$ref": "#/$defs/CloudflareZone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "cloudflare.zone"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/cloudflare",
+              "name": "zone",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ZoneId": {
+      "description": "Identity of a zone, written `zone:<domain>`.\n\nA domain is labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most,\nand 253 in all, where a name opens with a letter and holds no `.` (decision 142).",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "zone"
+      }
     }
   }
 }

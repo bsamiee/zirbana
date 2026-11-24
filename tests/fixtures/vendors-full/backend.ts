@@ -1,0 +1,24 @@
+import { backend, environment, machine, rustfs } from 'zirbana';
+import { cloudflare } from 'zirbana/cloudflare';
+import { doppler } from 'zirbana/doppler';
+import { github } from 'zirbana/github';
+import { hetzner } from 'zirbana/hetzner';
+import { tailscale } from 'zirbana/tailscale';
+
+export default backend('studio', {
+    account: {
+        repository: github.repository({ visibility: 'private', merge: 'rebase' }),
+        zones: [cloudflare.zone('example.com'), cloudflare.zone('docs.example.org')],
+        network: tailscale.tailnet(),
+        secrets: doppler.project('studio'),
+        store: cloudflare.r2('studio-state'),
+    },
+    environments: [
+        environment('production', {
+            machines: [machine('web', hetzner.server({ size: '<plan>', region: '<region>' }))],
+            forms: ['backblaze.b2'],
+            members: [rustfs()],
+            backup: cloudflare.r2('studio-backup'),
+        }),
+    ],
+});

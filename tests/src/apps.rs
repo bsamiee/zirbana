@@ -79,6 +79,8 @@ fn app_of_identity_and_source_alone_decodes_as_written() -> Result<(), Box<dyn c
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
+        account: None,
+        environments: Vec::new(),
         local: None,
         apps: vec![App {
             id: Id { name: Name::try_new("portfolio")? },
@@ -97,6 +99,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
+        account: None,
+        environments: Vec::new(),
         local: None,
         apps: vec![App {
             id: Id { name: Name::try_new("portfolio")? },
@@ -160,6 +164,8 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
+        account: None,
+        environments: Vec::new(),
         local: None,
         apps: vec![
             app(

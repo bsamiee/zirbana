@@ -1,17 +1,18 @@
 //! `write` and `check` over a tree with no Git folder, and the built binary: `write` writes the description schemars derives from the document and
 //! each package's root builder, and keeps each file an ignore file of the tree names, a fresh tree passes `check` beside hand-written files and
-//! each such file, where one an ignore file above the tree names is an orphan, every stale or orphaned file of the description, TypeScript, or
+//! each such file, a file an ignore file above the tree names is an orphan, every stale or orphaned file of the description, TypeScript, or
 //! Python fails naming itself once until `write` runs again, and `check` leaves each as it found it, a manifest apart from the workspace's
 //! version, or no manifest with a version, fails naming that manifest, an ignore file it cannot read or a folder it cannot list fails naming
 //! where the walk stopped, and a file it cannot read fails by its I/O error. The binary answers help on stdout and a word it does not know on
 //! stderr, each through a reader that closed its end.
 
-use std::collections::BinaryHeap;
+use core::assert_matches;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::{io, process};
 
+use ignore::WalkBuilder;
 use rstest::rstest;
 use sysexits::ExitCode;
 use tempfile::TempDir;
@@ -24,13 +25,11 @@ const DESCRIPTION: &str = "zirbana.schema.json";
 const BUILDERS: &str = "packages/javascript/zirbana/src/generated/zirbana.ts";
 const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
 
-/// A change to one file of a tree: these bytes, its removal, its removal with the folder holding it, a link to no file in its place, or the
-/// folder holding it made empty and unreadable.
+/// A change to one file of a tree: these bytes, its removal, a link to no file in its place, or the folder holding it made empty and unreadable.
 #[derive(Debug, Clone, Copy)]
 enum Edit {
     Bytes(&'static [u8]),
     Removed,
-    FolderRemoved,
     Dangling,
     Locked,
 }
@@ -50,24 +49,12 @@ fn written(edits: &[(&str, Edit)]) -> Result<(TempDir, PathBuf), XtaskError> {
         match edit {
             Edit::Bytes(bytes) => fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::write(path, bytes)),
             Edit::Removed => fs_err::remove_file(path),
-            Edit::FolderRemoved => fs_err::remove_dir_all(path.with_file_name("")),
             Edit::Dangling => fs_err::os::unix::fs::symlink("nowhere", path),
             Edit::Locked => fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::set_permissions(path.with_file_name(""), Permissions::from_mode(0o000))),
         }
     })?;
     Ok((folder, root))
 }
-
-/// What `check` refuses: the exit status, and what `subject` reads of the refusal, or the text of one it reads nothing of.
-fn refused<T>(root: &Path, subject: impl FnOnce(&XtaskError) -> Option<T>) -> Result<(), (ExitCode, Result<T, String>)> {
-    xtask::run(Command::Check, root).map_err(|error| {
-        let detail = subject(&error).ok_or_else(|| error.to_string());
-        (ExitCode::from(error), detail)
-    })
-}
-
-/// The stale files a refusal names, sorted, each as often as it names it.
-fn stale(error: &XtaskError) -> Option<Vec<PathBuf>> { if let XtaskError::Stale { paths } = error { Some(paths.iter().cloned().collect::<BinaryHeap<_>>().into_sorted_vec()) } else { None } }
 
 #[test]
 fn write_writes_the_description_schemars_derives_from_the_document_and_the_root_builder_of_each_package() -> Result<(), Box<dyn core::error::Error>> {
@@ -80,24 +67,24 @@ fn write_writes_the_description_schemars_derives_from_the_document_and_the_root_
 }
 
 #[rstest]
-#[case::fresh(&[], Ok(()))]
-#[case::beside_hand_written_files(
-    &[
-        ("packages/javascript/zirbana/src/kernel.ts", Edit::Bytes(b"export const kernel = 1;\n")),
-        ("packages/python/zirbana/python/zirbana/_kernel.py", Edit::Bytes(b"kernel = 1\n")),
-    ],
-    Ok(())
-)]
-#[case::orphan_an_ignore_file_above_the_tree_names(
-    &[("../.gitignore", Edit::Bytes(b"gone.ts\n")), ("packages/javascript/zirbana/src/generated/gone.ts", Edit::Bytes(b"export const gone = {};\n"))],
-    Err((ExitCode::DataErr, Ok(vec![PathBuf::from("packages/javascript/zirbana/src/generated/gone.ts")])))
-)]
-fn tree_write_produced_passes_check_beside_hand_written_files_and_not_beside_an_orphan_an_ignore_file_above_it_names(
-    #[case] edits: &[(&str, Edit)],
-    #[case] verdict: Result<(), (ExitCode, Result<Vec<PathBuf>, String>)>,
-) -> Result<(), XtaskError> {
+#[case::fresh(&[])]
+#[case::beside_hand_written_files(&[
+    ("packages/javascript/zirbana/src/kernel.ts", Edit::Bytes(b"export const kernel = 1;\n")),
+    ("packages/python/zirbana/python/zirbana/_kernel.py", Edit::Bytes(b"kernel = 1\n")),
+])]
+fn tree_write_produced_passes_check_beside_hand_written_files(#[case] edits: &[(&str, Edit)]) -> Result<(), XtaskError> {
     let (_folder, root) = written(edits)?;
-    assert_eq!(refused(&root, stale), verdict, "every file as `write` left it and the workspace's version, beside: {edits:?}");
+    assert_matches!(xtask::run(Command::Check, &root), Ok(()), "every file as `write` left it and the workspace's version, beside: {edits:?}");
+    Ok(())
+}
+
+#[test]
+fn orphan_an_ignore_file_above_the_tree_names_fails_check_until_write_removes_it() -> Result<(), XtaskError> {
+    const GONE: &str = "packages/javascript/zirbana/src/generated/gone.ts";
+    let (_folder, root) = written(&[("../.gitignore", Edit::Bytes(b"gone.ts\n")), (GONE, Edit::Bytes(b"export const gone = {};\n"))])?;
+    assert_matches!(xtask::run(Command::Check, &root), Err(XtaskError::Stale { paths }) if paths.iter().eq([Path::new(GONE)]), "the orphan alone, whatever the ignore file above the tree says");
+    xtask::run(Command::Write, &root)?;
+    assert_matches!(xtask::run(Command::Check, &root), Ok(()), "`write` removes the orphan");
     Ok(())
 }
 
@@ -108,7 +95,7 @@ fn file_an_ignore_file_of_the_tree_names_stays_through_write_and_passes_check(#[
     const CACHE: &str = "packages/python/zirbana/python/zirbana/_generated/__pycache__/__init__.cpython-315.pyc";
     let (_folder, root) = written(&[(ignore, Edit::Bytes(b"__pycache__/\n")), (CACHE, Edit::Bytes(b"cached"))])?;
     xtask::run(Command::Write, &root)?;
-    assert_eq!((fs_err::read(root.join(CACHE))?, refused(&root, stale)), (b"cached".to_vec(), Ok(())), "the cache `{ignore}` names, as it was, after `write` and through `check`");
+    assert_matches!((fs_err::read(root.join(CACHE))?.as_slice(), xtask::run(Command::Check, &root)), (b"cached", Ok(())), "the cache `{ignore}` names, as it was, after `write` and through `check`");
     Ok(())
 }
 
@@ -121,7 +108,6 @@ fn file_an_ignore_file_of_the_tree_names_stays_through_write_and_passes_check(#[
 #[case::both_edited(&[(DESCRIPTION, Edit::Bytes(b"{}\n")), (BUILDERS, Edit::Bytes(b"export function backend() {}\n"))])]
 #[case::python_builders_edited(&[(PYTHON, Edit::Bytes(b"def backend(): ...\n"))])]
 #[case::python_builders_missing(&[(PYTHON, Edit::Removed)])]
-#[case::python_generated_folder_missing(&[(PYTHON, Edit::FolderRemoved)])]
 #[case::orphans(&[
     ("packages/javascript/zirbana/src/generated/zirbana/gone.ts", Edit::Bytes(b"export const gone = {};\n")),
     ("packages/python/zirbana/python/zirbana/_generated/gone.py", Edit::Bytes(b"gone = 1\n")),
@@ -131,11 +117,36 @@ fn file_an_ignore_file_of_the_tree_names_stays_through_write_and_passes_check(#[
 fn stale_files_fail_check_naming_each_until_write_runs_again(#[case] edits: &[(&str, Edit)]) -> Result<(), XtaskError> {
     let (_folder, root) = written(edits)?;
     let held = || edits.iter().map(|(path, _)| (fs_err::read(root.join(path)).map_err(|error| error.kind()), fs_err::read_link(root.join(path)).map_err(|error| error.kind()))).collect::<Vec<_>>();
-    let (before, want) = (held(), edits.iter().map(|(path, _)| PathBuf::from(path)).collect::<BinaryHeap<_>>().into_sorted_vec());
-    assert_eq!(refused(&root, stale), Err((ExitCode::DataErr, Ok(want))), "each file changed after `write`, once each and no other: {edits:?}");
+    let (before, mut want) = (held(), edits.iter().map(|(path, _)| Path::new(path)).collect::<Vec<_>>());
+    want.sort_unstable();
+    assert_matches!(
+        xtask::run(Command::Check, &root),
+        Err(XtaskError::Stale { paths }) if { let mut named = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(); named.sort_unstable(); named == want },
+        "each file changed after `write`, once each and no other: {edits:?}"
+    );
     assert_eq!(held(), before, "`check` leaves each changed file as it found it: {edits:?}");
     xtask::run(Command::Write, &root)?;
-    assert_eq!(refused(&root, stale), Ok(()), "`write` again rewrites each changed file and removes each orphan: {edits:?}");
+    assert_matches!(xtask::run(Command::Check, &root), Ok(()), "`write` again rewrites each changed file and removes each orphan: {edits:?}");
+    Ok(())
+}
+
+#[test]
+fn generated_folder_removed_fails_check_naming_each_file_write_put_there_until_write_runs_again() -> Result<(), XtaskError> {
+    let (_folder, root) = written(&[])?;
+    let folder = root.join(PYTHON).with_file_name("");
+    let walked = WalkBuilder::new(&folder).standard_filters(false).build().collect::<Result<Vec<_>, _>>()?;
+    let mut want = walked.iter().filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file())).filter_map(|entry| entry.path().strip_prefix(&root).ok()).collect::<Vec<_>>();
+    want.sort_unstable();
+    assert!(!want.is_empty(), "setup: `write` put a file under {}", folder.display());
+    fs_err::remove_dir_all(&folder)?;
+    assert_matches!(
+        xtask::run(Command::Check, &root),
+        Err(XtaskError::Stale { paths }) if { let mut named = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(); named.sort_unstable(); named == want },
+        "each file `write` put under the removed folder, once each and no other"
+    );
+    assert!(!fs_err::exists(&folder)?, "`check` leaves the removed folder absent");
+    xtask::run(Command::Write, &root)?;
+    assert_matches!(xtask::run(Command::Check, &root), Ok(()), "`write` again writes the folder whole");
     Ok(())
 }
 
@@ -148,8 +159,9 @@ fn stale_files_fail_check_naming_each_until_write_runs_again(#[case] edits: &[(&
 fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[case] manifest: &str, #[case] version: &str) -> Result<(), XtaskError> {
     let ((_folder, root), version) = (written(&[])?, version.replace("WORKSPACE", WORKSPACE));
     fs_err::write(root.join(manifest), format!("{{ \"version\": \"{version}\" }}\n"))?;
-    let found = refused(&root, |error| if let XtaskError::Version { path, found } = error { Some((path.clone(), found.clone(), error.to_string().contains(manifest))) } else { None });
-    assert_eq!(found, Err((ExitCode::DataErr, Ok((PathBuf::from(manifest), version.clone(), true)))), "`{manifest}` stating `{version}`, named in the refusal's text");
+    let checked = xtask::run(Command::Check, &root);
+    assert_matches!(&checked, Err(error @ XtaskError::Version { path, found }) if path == Path::new(manifest) && *found == version && error.to_string().contains(manifest), "`{manifest}` stating `{version}`, named in the refusal's text");
+    assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{manifest}`");
     Ok(())
 }
 
@@ -162,8 +174,9 @@ fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[ca
 fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] manifest: &str, #[case] text: &str, #[case] field: &str) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[])?;
     fs_err::write(root.join(manifest), text.replace("WORKSPACE", WORKSPACE))?;
-    let found = refused(&root, |error| if let XtaskError::Manifest { path, source } = error { Some((path.clone(), source.path().to_string(), error.to_string().contains(manifest))) } else { None });
-    assert_eq!(found, Err((ExitCode::DataErr, Ok((PathBuf::from(manifest), field.to_owned(), true)))), "`{manifest}` holding {text:?}, named in the refusal's text");
+    let checked = xtask::run(Command::Check, &root);
+    assert_matches!(&checked, Err(error @ XtaskError::Manifest { path, source }) if path == Path::new(manifest) && source.path().to_string() == field && error.to_string().contains(manifest), "`{manifest}` holding {text:?}, at `{field}`, named in the refusal's text");
+    assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{manifest}`");
     Ok(())
 }
 
@@ -178,12 +191,10 @@ fn walk_check_cannot_finish_fails_naming_where_it_stopped(
     #[case] named: &[&str],
 ) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[(path, edit)])?;
-    let found = refused(&root, |error| if let XtaskError::Walk(source) = error { Some((source.io_error().map(io::Error::kind), source.to_string())) } else { None });
+    let checked = xtask::run(Command::Check, &root);
     fs_err::set_permissions(root.join(path).with_file_name(""), Permissions::from_mode(0o755))?;
-    assert!(
-        matches!(&found, Err((code, Ok((cause, text)))) if (*code, *cause) == (status, kind) && named.iter().all(|name| text.contains(name))),
-        "status, the I/O error under the walk's, and each of {named:?} in its text: {found:?}"
-    );
+    assert_matches!(&checked, Err(XtaskError::Walk(source)) if source.io_error().map(io::Error::kind) == kind && named.iter().all(|name| source.to_string().contains(name)), "the I/O error under the walk's, and each of {named:?} in its text");
+    assert_eq!(checked.map_err(ExitCode::from), Err(status), "status of the walk that stopped");
     Ok(())
 }
 
@@ -192,8 +203,9 @@ fn walk_check_cannot_finish_fails_naming_where_it_stopped(
 #[case::folder_in_place_of_the_description(&[(DESCRIPTION, Edit::Removed), ("zirbana.schema.json/inside", Edit::Bytes(b""))], ExitCode::IoErr, io::ErrorKind::IsADirectory)]
 fn file_check_cannot_read_fails_it_by_its_io_error(#[case] edits: &[(&str, Edit)], #[case] status: ExitCode, #[case] kind: io::ErrorKind) -> Result<(), XtaskError> {
     let (_folder, root) = written(edits)?;
-    let found = refused(&root, |error| if let XtaskError::Io(source) = error { Some(source.kind()) } else { None });
-    assert_eq!(found, Err((status, Ok(kind))), "status and kind of the read that failed, beside: {edits:?}");
+    let checked = xtask::run(Command::Check, &root);
+    assert_matches!(&checked, Err(XtaskError::Io(source)) if source.kind() == kind, "kind of the read that failed, beside: {edits:?}");
+    assert_eq!(checked.map_err(ExitCode::from), Err(status), "status of the read that failed, beside: {edits:?}");
     Ok(())
 }
 
@@ -202,7 +214,11 @@ fn binary_answers_help_on_stdout_naming_each_command() -> io::Result<()> {
     let output = process::Command::new(env!("CARGO_BIN_EXE_xtask")).arg("--help").output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!((ExitCode::try_from(output.status), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"".as_slice()), "status, and an empty stderr");
-    assert!(["write", "check"].iter().all(|command| stdout.contains(command)), "stdout names each command: {stdout}");
+    assert_eq!(
+        ["write", "check"].into_iter().filter(|command| stdout.lines().any(|line| line.trim_start().starts_with(command))).collect::<Vec<_>>(),
+        ["write", "check"],
+        "a line of stdout opens with each command: {stdout}"
+    );
     Ok(())
 }
 

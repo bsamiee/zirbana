@@ -17,10 +17,13 @@ pub struct Name(String);
 
 fn named(name: &str) -> Result<(), Refusal> {
     match name.as_bytes() {
-        [b'a'..=b'z', rest @ ..] if rest.len() < 63 && rest.last() != Some(&b'-') && rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) => Ok(()),
+        [b'a'..=b'z', rest @ ..] if labelled(rest) => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Name, found: name.to_owned() }),
     }
 }
+
+/// Whether the characters of a label after its first are lowercase letters, digits, and inner hyphens, 63 characters at most with the first.
+fn labelled(rest: &[u8]) -> bool { rest.len() < 63 && rest.last() != Some(&b'-') && rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) }
 
 /// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor.
 #[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
@@ -41,6 +44,8 @@ pub enum Kind {
     App,
     Container,
     Daemon,
+    Machine,
+    Environment,
 }
 
 /// Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.
@@ -58,6 +63,29 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
             Some((Ok(kind), name)) if kind == KIND => Name::try_new(name).map(|name| Self { name }),
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
+        }
+    }
+}
+
+/// Identity of a zone, written `zone:<domain>`.
+///
+/// A domain is labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most,
+/// and 253 in all, where a name opens with a letter and holds no `.` (decision 142).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
+#[schemars(with = "String", extend("x-zirbana" = { "kind": "zone" }))]
+#[display("zone:{domain}")]
+pub struct ZoneId {
+    domain: String,
+}
+
+impl FromStr for ZoneId {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.strip_prefix("zone:") {
+            Some(domain) if domain.len() <= 253 && domain.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) =>
+                Ok(Self { domain: domain.to_owned() }),
+            Some(_) | None => Err(Refusal::Value { rule: Rule::Zone, found: s.to_owned() }),
         }
     }
 }

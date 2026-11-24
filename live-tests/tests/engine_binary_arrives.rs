@@ -10,7 +10,6 @@ use core::iter;
 use core::time::Duration;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead as _, BufReader, Write as _};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -31,6 +30,9 @@ enum Platform {
     LinuxX64,
 }
 
+/// Every platform the engine is built for, each packed into every case.
+const PLATFORMS: [Platform; 3] = [Platform::MacArm64, Platform::LinuxArm64, Platform::LinuxX64];
+
 /// What one platform's engine is called by Rust, npm, and `NuGet`, the linker that builds it here, and the arguments maturin tags its wheel by.
 #[derive(Debug, Clone, Copy)]
 struct Facts {
@@ -40,6 +42,17 @@ struct Facts {
     cpu: &'static str,
     rid: &'static str,
     wheel: &'static [&'static str],
+}
+
+/// One static musl binary serves glibc and musl alike, so its wheel takes the tag of each, and Rust's own `lld` links it on a Mac.
+const fn facts(platform: Platform) -> Facts {
+    const STATIC: &[&str] = &["--compatibility", "manylinux2014", "musllinux_1_2"];
+    const LLD: Option<&str> = Some("rust-lld");
+    match platform {
+        Platform::MacArm64 => Facts { target: "aarch64-apple-darwin", linker: None, os: "darwin", cpu: "arm64", rid: "osx-arm64", wheel: &[] },
+        Platform::LinuxArm64 => Facts { target: "aarch64-unknown-linux-musl", linker: LLD, os: "linux", cpu: "arm64", rid: "linux-arm64", wheel: STATIC },
+        Platform::LinuxX64 => Facts { target: "x86_64-unknown-linux-musl", linker: LLD, os: "linux", cpu: "x64", rid: "linux-x64", wheel: STATIC },
+    }
 }
 
 /// How a project shows that the engine started: the document of its definition, or the engine's version line.
@@ -112,7 +125,6 @@ struct Message {
 struct Trial {
     folder: TempDir,
     path: OsString,
-    port: u16,
     sizes: Vec<(String, u64, Option<u64>)>,
 }
 
@@ -188,19 +200,6 @@ fn material(file: &str) -> io::Result<String> {
 /// reuses it in place of compiling again. A local registry's document of each per-platform npm package names its tarball by path alone.
 fn packed(case: Platform) -> io::Result<Trial> {
     const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    const PLATFORMS: [Platform; 3] = [Platform::MacArm64, Platform::LinuxArm64, Platform::LinuxX64];
-
-    /// One static musl binary serves glibc and musl alike, so its wheel takes the tag of each, and Rust's own `lld` links it on a Mac.
-    const fn facts(platform: Platform) -> Facts {
-        const STATIC: &[&str] = &["--compatibility", "manylinux2014", "musllinux_1_2"];
-        const LLD: Option<&str> = Some("rust-lld");
-        match platform {
-            Platform::MacArm64 => Facts { target: "aarch64-apple-darwin", linker: None, os: "darwin", cpu: "arm64", rid: "osx-arm64", wheel: &[] },
-            Platform::LinuxArm64 => Facts { target: "aarch64-unknown-linux-musl", linker: LLD, os: "linux", cpu: "arm64", rid: "linux-arm64", wheel: STATIC },
-            Platform::LinuxX64 => Facts { target: "x86_64-unknown-linux-musl", linker: LLD, os: "linux", cpu: "x64", rid: "linux-x64", wheel: STATIC },
-        }
-    }
-
     const PYPI_LIMIT: u64 = 100_000_000; // "By default, PyPI limits the size of individual files to 100.0 MB", docs.pypi.org storage limits
     const NUGET_LIMIT: u64 = 250_000_000; // "Nuget.org has a package size limit of about 250 MB", learn.microsoft.com on publishing a package
     fn decoded<T>(printed: &str) -> io::Result<T>
@@ -209,10 +208,13 @@ fn packed(case: Platform) -> io::Result<Trial> {
     }
     #[expect(clippy::disallowed_methods, reason = "Package managers run on the PATH the trial runs on, which no argument of a test carries")]
     let path = std::env::var_os("PATH").ok_or(io::ErrorKind::NotFound)?;
+    let elsewhere = std::env::split_paths(&path).map(|folder| folder.join("zirbana"));
+    let elsewhere = elsewhere.filter_map(|engine| fs_err::exists(&engine).map(|held| held.then_some(engine)).transpose()).collect::<io::Result<Vec<_>>>()?;
+    assert!(elsewhere.is_empty(), "no `zirbana` on the PATH the managers run on, so each start reaches the engine it installed: {elsewhere:?}");
     let folder = tempfile::Builder::new().prefix("zirbana-trial-").tempdir_in("/tmp")?;
     let root = folder.path();
     ["home", "tmp", "packed", "wheels", "feed"].into_iter().try_for_each(|name| fs_err::create_dir_all(root.join(name)))?;
-    let (here, port) = (Place::Here { root, path: &path }, TcpListener::bind("127.0.0.1:0")?.local_addr()?.port());
+    let here = Place::Here { root, path: &path };
     let written = |file: &Path, text: &str| file.parent().map_or(Ok(()), fs_err::create_dir_all).and_then(|()| fs_err::write(file, text));
     let linked = |command: &mut Command, platform: Facts| {
         if let Some(linker) = platform.linker {
@@ -228,8 +230,8 @@ fn packed(case: Platform) -> io::Result<Trial> {
     let built = prepared(cargo)?.lines().map(|line| decoded(line).map(|Message { executable }| executable)).collect::<io::Result<Vec<_>>>()?;
     PLATFORMS.into_iter().map(facts).try_for_each(|platform| {
         let found = built.iter().flatten().find(|executable| executable.components().any(|part| part.as_os_str() == platform.target));
-        assert!(found.is_some(), "cargo named the engine it built for {}", platform.target);
-        fs_err::create_dir_all(root.join("engines").join(platform.target)).and_then(|()| found.map_or(Ok(()), |found| fs_err::copy(found, engine(platform)).map(drop)))
+        let found = found.ok_or_else(|| io::Error::other(format!("cargo named no engine it built for {}", platform.target)))?;
+        fs_err::create_dir_all(root.join("engines").join(platform.target)).and_then(|()| fs_err::copy(found, engine(platform)).map(drop))
     })?;
 
     let pack = |package: &str| -> io::Result<Packed> {
@@ -269,7 +271,8 @@ fn packed(case: Platform) -> io::Result<Trial> {
     maturin.args(facts(case).wheel).current_dir(Path::new(WORKSPACE).join("packages/python/zirbana")).env("UV_CACHE_DIR", root.join("uv"));
     linked(&mut maturin, facts(case));
     prepared(maturin)?;
-    let wheel = fs_err::read_dir(root.join("wheels"))?.next().transpose()?.ok_or(io::ErrorKind::NotFound)?;
+    let wheels = fs_err::read_dir(root.join("wheels"))?.collect::<io::Result<Vec<_>>>()?;
+    let [wheel] = <[_; 1]>::try_from(wheels).map_err(|wheels| io::Error::other(format!("maturin wrote {} files, where one wheel belongs", wheels.len())))?;
     let wheel = (wheel.file_name().to_str().map(str::to_owned).ok_or(io::ErrorKind::InvalidFilename)?, wheel.metadata()?.len(), Some(PYPI_LIMIT));
 
     let project = root.join("nuget/Zirbana");
@@ -285,15 +288,12 @@ fn packed(case: Platform) -> io::Result<Trial> {
     let nuget = (nupkg.clone(), fs_err::metadata(root.join("feed").join(nupkg))?.len(), Some(NUGET_LIMIT));
 
     let definition = format!("export default {{ schema: \"{VERSION}\", backend: \"tools\" }};\n");
-    let dependent = json!({ "private": true, "dependencies": { "zirbana": format!("file:../../packed/{}", launcher.filename) } }).to_string();
-    let registry = format!("@zirbana:registry=http://127.0.0.1:{port}/\n");
+    let dependent = json!({ "private": true, "devDependencies": { "zirbana": format!("file:../../packed/{}", launcher.filename) } }).to_string();
     let files = [
         ("npm/backend.ts", definition.clone()),
         ("npm/package.json", dependent.clone()),
-        ("npm/.npmrc", registry.clone()),
         ("pnpm/backend.ts", definition.clone()),
         ("pnpm/package.json", dependent),
-        ("pnpm/.npmrc", registry),
         ("uv/backend.ts", definition.clone()),
         ("uv/pyproject.toml", material("uv/pyproject.toml")?),
         ("dotnet/backend.ts", definition),
@@ -307,41 +307,49 @@ fn packed(case: Platform) -> io::Result<Trial> {
     written(&root.join("registry.mjs"), &material("npm/registry.mjs")?)?;
     files.into_iter().try_for_each(|(file, text)| written(&root.join("projects").join(file), &text))?;
     let sizes = iter::chain(npm, [launcher]).map(|Packed { filename, size, integrity: _ }| (filename, size, None)).chain([wheel, nuget]).collect();
-    Ok(Trial { folder, path, port, sizes })
+    Ok(Trial { folder, path, sizes })
 }
 
-/// Starts the trial's registry where the managers run, and returns once it listens.
-fn serving(place: &Place<'_>, port: u16) -> io::Result<Serving> {
-    let mut child = command(place, "", ("node", &["registry.mjs", "registry", &port.to_string()])).stdout(Stdio::piped()).spawn()?;
+/// Starts the trial's registry where the managers run, and returns once it listens and named its port to npm and pnpm.
+fn serving(place: &Place<'_>) -> io::Result<Serving> {
+    let mut child = command(place, "", ("node", &["registry.mjs", "registry", "projects/npm", "projects/pnpm"])).stdout(Stdio::piped()).spawn()?;
     let mut line = String::new();
     child.stdout.take().map_or(Ok(0), |stdout| BufReader::new(stdout).read_line(&mut line))?;
     let serving = Serving(child);
-    assert_eq!(line.trim(), "listening", "the trial's registry on port {port}");
+    assert_eq!(line.trim(), "listening", "the trial's registry");
     Ok(serving)
 }
 
-/// Installs and starts the engine through every manager, writes each step's time and output to stdout, and returns each failure.
+/// Installs and starts the engine through every manager, writes each step's time and output to stdout, and returns each failure, among them
+/// an npm or pnpm project whose `zirbana` resolves a per-platform package beside the one of `platform`, as its launcher resolves its own.
 ///
 /// A file-based C# program keeps a folder under the user's own data folder, named for the program and found in the line `dotnet build` prints
 /// for its output, and a run here removes it by that name.
-fn managed(place: &Place<'_>, label: &str) -> io::Result<Vec<String>> {
+fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<String>> {
     const MANAGERS: [Manager; 5] = [
-        Manager { project: "npm", install: ("npm", &["install", "--ignore-scripts", "--no-audit", "--no-fund"]), run: ("npx", &["zirbana", "emit"]), prints: Prints::Document },
+        Manager { project: "npm", install: ("npm", &["install", "--ignore-scripts", "--no-audit", "--no-fund"]), run: ("npx", &["--no", "--", "zirbana", "emit"]), prints: Prints::Document },
         Manager { project: "pnpm", install: ("pnpm", &["install"]), run: ("pnpm", &["exec", "zirbana", "emit"]), prints: Prints::Document },
-        Manager { project: "uv", install: ("uv", &["sync"]), run: ("uv", &["run", "zirbana", "emit"]), prints: Prints::Document },
+        Manager { project: "uv", install: ("uv", &["sync", "--no-build"]), run: ("uv", &["run", "zirbana", "emit"]), prints: Prints::Document },
         Manager { project: "dotnet", install: ("dotnet", &["build", "zirbana-trial-backend.cs"]), run: ("dotnet", &["zirbana-trial-backend.cs", "emit"]), prints: Prints::Document },
         Manager { project: "dotnet-test", install: ("dotnet", &["build"]), run: ("dotnet", &["test", "--no-build"]), prints: Prints::Version },
     ];
+    const REACHED: &str = concat!(
+        r#"const zirbana = require("node:module").createRequire(require.resolve("zirbana/package.json")); "#,
+        r#"console.log(process.argv.slice(1).filter((name) => { try { return zirbana.resolve(`${name}/package.json`); } catch { return false; } }).join(" "));"#,
+    );
     let (document, version) = (format!("{{\"schema\":\"{VERSION}\",\"backend\":\"tools\"}}"), format!("zirbana {VERSION}\n"));
+    let (own, names) = (format!("@zirbana/cli-{}-{}\n", platform.os, platform.cpu), PLATFORMS.map(|each| format!("@zirbana/cli-{}-{}", facts(each).os, facts(each).cpu)));
+    let reach = [&["-e", REACHED][..], &names.each_ref().map(String::as_str)].concat();
     let kept = |folder: &&Path| folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("zirbana-trial-backend-"));
     let runfile = |built: &str| built.lines().find_map(|line| line.split_once(" -> ")).and_then(|(_, output)| Path::new(output.trim()).ancestors().find(kept).map(Path::to_path_buf));
     let mut report = io::stdout().lock();
-    MANAGERS.iter().try_fold(Vec::new(), |mut failures, Manager { project, install, run, prints }| {
+    let mut failures = MANAGERS.iter().try_fold(Vec::new(), |mut failures, Manager { project, install, run, prints }| {
         let folder = format!("projects/{project}");
-        let (installed, started) = (ran(command(place, &folder, *install))?, ran(command(place, &folder, *run))?);
+        let (installed, started) = (ran(command(place, &folder, *install))?, ran(command(place, &folder, *run)));
         if let (Place::Here { .. }, Some(runfile)) = (place, runfile(&installed.stdout)) {
             fs_err::remove_dir_all(runfile)?;
         }
+        let started = started?;
         writeln!(report, "[{label} {project}] install {:.1} s, start {:.1} s", installed.took.as_secs_f64(), started.took.as_secs_f64())?;
         writeln!(report, "[{label} {project}] install wrote:\n{}{}", installed.stdout, installed.stderr)?;
         writeln!(report, "[{label} {project}] start wrote:\n{}{}", started.stdout, started.stderr)?;
@@ -350,22 +358,58 @@ fn managed(place: &Place<'_>, label: &str) -> io::Result<Vec<String>> {
             Prints::Version => started.stdout.contains(&version),
         };
         if !(installed.status.success() && started.status.success() && printed) {
-            failures.push(format!("{label} {project}: install {}, start {}, printed {:?}\n{}", installed.status, started.status, started.stdout, started.stderr));
+            failures.push(format!("{label} {project}: install {}, start {}, printed {:?}\n{}{}", installed.status, started.status, started.stdout, installed.stderr, started.stderr));
         }
-        Ok(failures)
-    })
+        io::Result::Ok(failures)
+    })?;
+    ["npm", "pnpm"].into_iter().try_for_each(|project| {
+        let reached = ran(command(place, &format!("projects/{project}"), ("node", &reach)))?;
+        if reached.stdout != own {
+            failures.push(format!("{label} {project}: zirbana resolves {:?}, where {own:?} alone belongs\n{}", reached.stdout, reached.stderr));
+        }
+        io::Result::Ok(())
+    })?;
+    Ok(failures)
 }
 
-/// Builds the clean Linux image, starts one container of it, copies the packed files in, and installs through every manager there.
-fn contained(trial: &Trial, docker: &str) -> io::Result<Vec<String>> {
-    let tag = format!("zirbana-trial-linux-{}", docker.trim_start_matches("linux/"));
+/// Writes each packed file's size beside its registry's limit, holds the claim against every failure and size, and removes the trial's folder.
+fn settled(trial: Trial, failures: &[String]) -> io::Result<()> {
+    let limited = |limit: Option<u64>| limit.map_or_else(|| "none published".to_owned(), |limit| format!("{limit} bytes"));
+    let mut report = io::stdout().lock();
+    trial.sizes.iter().try_for_each(|(file, bytes, limit)| writeln!(report, "{file}: {bytes} bytes, limit {}", limited(*limit)))?;
+    let over = trial.sizes.iter().filter(|(_, bytes, limit)| limit.is_some_and(|limit| *bytes > limit)).collect::<Vec<_>>();
+    assert!(failures.is_empty(), "each manager installs the engine with no install script and starts it:\n{}", failures.join("\n"));
+    assert!(over.is_empty(), "each packed file under its registry's limit: {over:?}");
+    trial.folder.close()
+}
+
+#[test]
+fn through_each_package_manager_with_no_install_script_under_each_registry_size_limit_on_this_mac() -> io::Result<()> {
+    let trial = packed(Platform::MacArm64)?;
+    let here = Place::Here { root: trial.folder.path(), path: &trial.path };
+    let failures = {
+        let _registry = serving(&here)?;
+        managed(&here, "macOS arm64", facts(Platform::MacArm64))?
+    };
+    settled(trial, &failures)
+}
+
+/// Builds the clean Linux image, starts one container of it in place of any a stopped run left under its name, copies the packed files in, and
+/// installs through every manager there.
+#[rstest]
+#[case::arm64(Platform::LinuxArm64, "linux/arm64")]
+#[ignore = "x64 needs Colima's Rosetta, since .NET fails under QEMU"]
+#[case::x64(Platform::LinuxX64, "linux/amd64")]
+fn through_each_package_manager_with_no_install_script_under_each_registry_size_limit_on_linux(#[case] platform: Platform, #[case] docker: &str) -> io::Result<()> {
+    let (trial, tag) = (packed(platform)?, format!("zirbana-trial-linux-{}", docker.trim_start_matches("linux/")));
     let mut image = Command::new("docker");
-    image.args(["build", "--quiet", "--platform", docker, "--tag", &tag, "-"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    image.args(["build", "--quiet", "--platform", docker, "--tag", &tag, "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut building = image.spawn()?;
     building.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(material("linux.Dockerfile")?.as_bytes()))?;
     let output = building.wait_with_output()?;
     let _image = Made { kind: "image", name: &tag };
-    assert!(output.status.success(), "docker build of {tag} ended with {}", output.status);
+    assert!(output.status.success(), "docker build of {tag} ended with {}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+    drop(Made { kind: "container", name: &tag });
     let mut start = Command::new("docker");
     start.args(["run", "--detach", "--name", &tag, "--platform", docker, "--workdir", "/trial", &tag, "sleep", "infinity"]);
     prepared(start)?;
@@ -376,38 +420,9 @@ fn contained(trial: &Trial, docker: &str) -> io::Result<Vec<String>> {
         prepared(copy).map(drop)
     })?;
     let place = Place::Container(&tag);
-    let _registry = serving(&place, trial.port)?;
-    managed(&place, docker)
-}
-
-/// Writes each packed file's size beside its registry's limit, holds the claim against every failure and size, and removes the trial's folder.
-fn settled(trial: Trial, failures: &[String]) -> io::Result<()> {
-    let limited = |limit: Option<u64>| limit.map_or_else(|| "none published".to_owned(), |limit| format!("{limit} bytes"));
-    let mut report = io::stdout().lock();
-    trial.sizes.iter().try_for_each(|(file, bytes, limit)| writeln!(report, "{file}: {bytes} bytes, limit {}", limited(*limit)))?;
-    let over = trial.sizes.iter().filter(|(_, bytes, limit)| limit.is_some_and(|limit| *bytes > limit)).collect::<Vec<_>>();
-    assert_eq!(failures, <&[String]>::default(), "each manager installs the engine with no install script and starts it");
-    assert_eq!(over, Vec::<&(String, u64, Option<u64>)>::new(), "each packed file under its registry's limit");
-    trial.folder.close()
-}
-
-#[test]
-fn through_each_package_manager_with_no_install_script_under_each_registry_size_limit_on_this_mac() -> io::Result<()> {
-    let trial = packed(Platform::MacArm64)?;
-    let here = Place::Here { root: trial.folder.path(), path: &trial.path };
     let failures = {
-        let _registry = serving(&here, trial.port)?;
-        managed(&here, "macOS arm64")?
+        let _registry = serving(&place)?;
+        managed(&place, docker, facts(platform))?
     };
-    settled(trial, &failures)
-}
-
-#[rstest]
-#[case::arm64(Platform::LinuxArm64, "linux/arm64")]
-#[case::x64(Platform::LinuxX64, "linux/amd64")]
-#[ignore = "pulls the .NET SDK 11.0.100, Node 26.13.1, and uv 0.13.9 images and fetches pnpm and Python 3.15.2, and x64 needs Colima's Rosetta, since .NET fails under QEMU"]
-fn through_each_package_manager_with_no_install_script_under_each_registry_size_limit_on_linux(#[case] platform: Platform, #[case] docker: &str) -> io::Result<()> {
-    let trial = packed(platform)?;
-    let failures = contained(&trial, docker)?;
     settled(trial, &failures)
 }

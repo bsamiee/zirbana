@@ -6,6 +6,9 @@ description = "One file per vendor: typed vendor values to provider resources"
 publish = false
 
 [dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_with.workspace = true
 zirbana-types.workspace = true
 
 [lints]

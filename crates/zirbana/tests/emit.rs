@@ -129,6 +129,7 @@ fn document_past_the_pipe_buffer_prints_whole_after_its_definition_read_stdin() 
 #[case::empty_under_a_typeless_package(&[("package.json", "{}"), ("backend.ts", "")], ExitCode::Config, &[UNPRINTED])]
 #[case::logged_without_default_export(&[("backend.ts", r#"console.log('{"schema":"<version>","backend":"tools"}'); export const part = 1;"#)], ExitCode::Config, &[r#""backend":"tools"}"#, UNPRINTED])]
 #[case::default_export_json_cannot_hold(&[("backend.ts", "export default () => {};")], ExitCode::Config, &[UNPRINTED])]
+#[case::default_export_json_throws_on(&[("backend.ts", r#"export default { schema: "<version>", backend: "tools", size: 1n };"#)], ExitCode::Config, &["BigInt"])]
 #[case::exports_of_a_typeless_package_not_a_number(&[("package.json", "{}"), ("backend.ts", "module.exports = NaN;")], ExitCode::Config, &[UNPRINTED])]
 #[case::default_export_null(&[("backend.ts", "export default null;")], ExitCode::DataErr, &["this engine refuses: "])]
 #[case::refused_document(&[("backend.ts", REFUSED)], ExitCode::DataErr, &["this engine refuses: ", "backend: `Tools`"])]

@@ -4,6 +4,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Zirbana" Version="{version}" />
+    <PackageReference Include="Zirbana" Version="{version}" PrivateAssets="all" />
   </ItemGroup>
 </Project>
