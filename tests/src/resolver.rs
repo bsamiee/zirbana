@@ -12,9 +12,9 @@ use proptest::option;
 use proptest::prelude::{Just, Strategy as _, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana_document::{Binary, Document, DocumentError, Limits, Scope, decoded};
-use zirbana_resolver::{Container, Daemon, Keep, Resources, Stop, System, resolved};
-use zirbana_types::{Attempts, Duration, ExecProbe, Field, Id, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Signal, Size, Start, Supervisor, TcpProbe};
+use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Scope, decoded};
+use zirbana_resolver::{Keep, Resources, System, resolved};
+use zirbana_types::{Attempts, Duration, ExecProbe, Field, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Supervisor, TcpProbe};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,24 +60,27 @@ fn resolving(fields: &str, system: System) -> Result<Settled, DocumentError> {
     Ok(settled(resolved(&document, system)))
 }
 
-/// Resources of these containers and daemons alone.
-const fn only(containers: Vec<Container>, daemons: Vec<Daemon>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
+/// A daemon as the resolver gives it: its `keep` resolved, and the size at which its output file rotates.
+type Resolved = Daemon<Keep, Size>;
 
-/// A stop by this signal, within this many seconds.
-fn stop(signal: Signal, seconds: i64) -> Result<Stop, Refusal> { Ok(Stop { signal, within: Duration::try_from(seconds.seconds())? }) }
+/// Resources of these containers and daemons alone.
+const fn only(containers: Vec<Container<Keep>>, daemons: Vec<Resolved>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
 
 /// The container `search` stating its image alone, resolved: stable (DESIGN [112]), and kept at boot, always, unlimited, ready once started,
-/// and stopped by `TERM` within 10 seconds (DESIGN 08.2[01]-[05], 08.2 kept thing [04]).
-fn kept_search() -> Result<Container, Refusal> {
-    let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop: stop(Signal::Term, 10)? };
+/// and stopped by its image's own signal within 10 seconds (DESIGN 08.2[01]-[05], 08.2 kept thing [04], decision [378]).
+fn kept_search() -> Result<Container<Keep>, Refusal> {
+    let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
+    let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id { name: Name::try_new("search")? };
     Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep })
 }
 
 /// The daemon `sync` stating its command alone, resolved: its program present on the host (DESIGN 08.3[02]), user scope on `local`
 /// (DESIGN 08.3[03]), no limit (DESIGN 08.3[07]), logs rotated at 50 MB (DESIGN 08.3[09]), and kept at login, on failure, unlimited,
-/// ready once started, and stopped by `TERM` within 10 seconds (DESIGN 08.2[01]-[05], 08.2 kept thing [01]).
-fn kept_sync() -> Result<Daemon, Refusal> {
+/// ready once started, and stopped by the signal its supervisor sends by itself within 10 seconds (DESIGN 08.2[01]-[05], 08.2 kept thing [01],
+/// decision [378]).
+fn kept_sync() -> Result<Resolved, Refusal> {
+    let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
     Ok(Daemon {
         id: Id { name: Name::try_new("sync")? },
         command: nev!["sync".to_owned()],
@@ -86,10 +89,10 @@ fn kept_sync() -> Result<Daemon, Refusal> {
         env: BTreeMap::new(),
         cwd: None,
         user: None,
-        limits: Limits { memory: None, cpus: None, files: None },
+        limits: Limits::default(),
         after: Vec::new(),
         logs: Size::try_from(ByteSize::b(50_000_000))?,
-        keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop: stop(Signal::Term, 10)? },
+        keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
     })
 }
 
@@ -116,10 +119,11 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
             restart: Restart::Always,
             attempts: Attempts::Unlimited,
             ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Some(Duration::try_from(30.seconds())?) })),
-            stop: Stop { signal: Signal::Int, within: Duration::try_from(1.minute())? },
+            stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(1.minute())? },
         },
     };
     let five = Attempts::Count(const { NonZero::new(5).unwrap() });
+    let stop = Stop { signal: Some(Signal::Hup), within: Duration::try_from(30.seconds())? };
     let sync = Daemon {
         id: Id { name: Name::try_new("sync")? },
         command: nev!["/opt/sync/sync".to_owned(), "--watch".to_owned()],
@@ -131,7 +135,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         limits: Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: vec![Id { name: Name::try_new("net")? }],
         logs: Size::try_from(ByteSize::b(100_000_000))?,
-        keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop: stop(Signal::Hup, 30)? },
+        keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: nev!["net".to_owned()], ..kept_sync()? };
     assert_eq!(settled(resolved(&document, System::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");
@@ -184,8 +188,10 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
         Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within })), ..kept })
     }
 )]
-#[case::stop_signal_alone(r#","keep":{"stop":{"signal":"INT"}}"#, |kept: Keep| Ok(Keep { stop: Stop { signal: Signal::Int, ..kept.stop }, ..kept }))]
-#[case::stop_time_alone(r#","keep":{"stop":{"within":"30s"}}"#, |kept: Keep| Ok(Keep { stop: stop(Signal::Term, 30)?, ..kept }))]
+#[case::stop_time_alone(
+    r#","keep":{"stop":{"within":"30s"}}"#,
+    |kept: Keep| Ok(Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.stop }, ..kept })
+)]
 #[case::stop_of_no_field(r#","keep":{"stop":{}}"#, Ok)]
 fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
     #[case] fields: &str,
@@ -235,7 +241,7 @@ fn every_signal_stops_a_container_on_either_system(
 ) -> Outcome {
     let ((word, stated), kept) = (signal, kept_search()?);
     let local = search(&format!(r#","keep":{{"stop":{{"signal":"{word}"}}}}"#));
-    let want = Container { keep: Keep { stop: Stop { signal: stated, ..kept.keep.stop }, ..kept.keep }, ..kept };
+    let want = Container { keep: Keep { stop: Stop { signal: Some(stated), ..kept.keep.stop }, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
     Ok(())
 }
@@ -271,60 +277,66 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields
 #[case::keep_left_out("", Ok)]
 #[case::keep_of_no_field(r#","keep":{}"#, Ok)]
 #[case::user_scope_stated(r#","scope":"user""#, Ok)]
-#[case::system_scope_stated(r#","scope":"system""#, |kept: Daemon| Ok(Daemon { scope: Scope::System, ..kept }))]
+#[case::system_scope_stated(
+    r#","scope":"system""#,
+    |kept: Resolved| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
+)]
 #[case::login_stated(r#","keep":{"start":"login"}"#, Ok)]
-#[case::manual_start(r#","keep":{"start":"manual"}"#, |kept: Daemon| Ok(Daemon { keep: Keep { start: Start::Manual, ..kept.keep }, ..kept }))]
+#[case::manual_start(r#","keep":{"start":"manual"}"#, |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Manual, ..kept.keep }, ..kept }))]
 #[case::boot_under_system_scope(
     r#","scope":"system","keep":{"start":"boot"}"#,
-    |kept: Daemon| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
-#[case::never_restarts(r#","keep":{"restart":"never"}"#, |kept: Daemon| Ok(Daemon { keep: Keep { restart: Restart::Never, ..kept.keep }, ..kept }))]
+#[case::never_restarts(r#","keep":{"restart":"never"}"#, |kept: Resolved| Ok(Daemon { keep: Keep { restart: Restart::Never, ..kept.keep }, ..kept }))]
 #[case::always_restarts(
     r#","keep":{"restart":"always"}"#,
-    |kept: Daemon| Ok(Daemon { keep: Keep { restart: Restart::Always, ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { restart: Restart::Always, ..kept.keep }, ..kept })
 )]
 #[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#, Ok)]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":9100}}"#,
-    |kept: Daemon| {
+    |kept: Resolved| {
         let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: None });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["sync","--check"]}}"#,
-    |kept: Daemon| {
+    |kept: Resolved| {
         let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: None });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
-#[case::term_stated(r#","keep":{"stop":{"signal":"TERM"}}"#, Ok)]
+#[case::term_stated(
+    r#","keep":{"stop":{"signal":"TERM"}}"#,
+    |kept: Resolved| Ok(Daemon { keep: Keep { stop: Stop { signal: Some(Signal::Term), ..kept.keep.stop }, ..kept.keep }, ..kept })
+)]
 #[case::stop_time_alone(
     r#","keep":{"stop":{"within":"30s"}}"#,
-    |kept: Daemon| Ok(Daemon { keep: Keep { stop: stop(Signal::Term, 30)?, ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.keep.stop }, ..kept.keep }, ..kept })
 )]
 #[case::open_files_limit_alone(
     r#","limits":{"files":4096}"#,
-    |kept: Daemon| Ok(Daemon { limits: Limits { files: NonZero::new(4096), ..kept.limits }, ..kept })
+    |kept: Resolved| Ok(Daemon { limits: Limits { files: NonZero::new(4096), ..kept.limits }, ..kept })
 )]
 #[case::limits_of_no_field(r#","limits":{}"#, Ok)]
 #[case::user_under_system_scope(
     r#","scope":"system","user":"backup""#,
-    |kept: Daemon| Ok(Daemon { scope: Scope::System, user: Some("backup".to_owned()), ..kept })
+    |kept: Resolved| Ok(Daemon { scope: Scope::System, user: Some("backup".to_owned()), keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
-#[case::binary_uploaded(r#","binary":{"file":"./bin/sync"}"#, |kept: Daemon| Ok(Daemon { binary: Binary::File("./bin/sync".to_owned()), ..kept }))]
+#[case::binary_uploaded(r#","binary":{"file":"./bin/sync"}"#, |kept: Resolved| Ok(Daemon { binary: Binary::File("./bin/sync".to_owned()), ..kept }))]
 #[case::variables_and_folder(
     r#","env":{"LOG":"warn"},"cwd":"/srv/sync""#,
-    |kept: Daemon| Ok(Daemon { env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]), cwd: Some("/srv/sync".to_owned()), ..kept })
+    |kept: Resolved| Ok(Daemon { env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]), cwd: Some("/srv/sync".to_owned()), ..kept })
 )]
 #[case::logs_of_no_field(r#","logs":{}"#, Ok)]
 #[case::logs_at_a_stated_size(
     r#","logs":{"max":"1GiB"}"#,
-    |kept: Daemon| Ok(Daemon { logs: Size::try_from(ByteSize::b(1024 * 1024 * 1024))?, ..kept })
+    |kept: Resolved| Ok(Daemon { logs: Size::try_from(ByteSize::b(1024 * 1024 * 1024))?, ..kept })
 )]
 fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[case] fields: &str,
-    #[case] stated: fn(Daemon) -> Result<Daemon, Refusal>,
+    #[case] stated: fn(Resolved) -> Result<Resolved, Refusal>,
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Outcome {
     let local = sync(fields);
@@ -336,39 +348,39 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
 #[case::boot_under_user_scope_left_out(
     r#","keep":{"start":"boot"}"#,
     Field::Start,
-    |kept: Daemon| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
 #[case::boot_under_user_scope_stated(
     r#","scope":"user","keep":{"start":"boot"}"#,
     Field::Start,
-    |kept: Daemon| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
 #[case::count_of_attempts(
     r#","keep":{"attempts":3}"#,
     Field::Attempts,
-    |kept: Daemon| Ok(Daemon { keep: Keep { attempts: Attempts::Count(const { NonZero::new(3).unwrap() }), ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { attempts: Attempts::Count(const { NonZero::new(3).unwrap() }), ..kept.keep }, ..kept })
 )]
 #[case::count_of_one_attempt(
     r#","keep":{"attempts":1}"#,
     Field::Attempts,
-    |kept: Daemon| Ok(Daemon { keep: Keep { attempts: Attempts::Count(NonZero::<u32>::MIN), ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { attempts: Attempts::Count(NonZero::<u32>::MIN), ..kept.keep }, ..kept })
 )]
 #[case::ready_on_notice(
     r#","keep":{"ready":"notify"}"#,
     Field::Ready,
-    |kept: Daemon| Ok(Daemon { keep: Keep { ready: Some(Ready::Notify), ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { ready: Some(Ready::Notify), ..kept.keep }, ..kept })
 )]
 #[case::memory_limit(
     r#","limits":{"memory":"1GiB"}"#,
     Field::Memory,
-    |kept: Daemon| Ok(Daemon { limits: Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), ..kept.limits }, ..kept })
+    |kept: Resolved| Ok(Daemon { limits: Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), ..kept.limits }, ..kept })
 )]
 #[case::processor_limit(
     r#","limits":{"cpus":2}"#,
     Field::Cpus,
-    |kept: Daemon| Ok(Daemon { limits: Limits { cpus: NonZero::new(2), ..kept.limits }, ..kept })
+    |kept: Resolved| Ok(Daemon { limits: Limits { cpus: NonZero::new(2), ..kept.limits }, ..kept })
 )]
-fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(#[case] fields: &str, #[case] field: Field, #[case] stated: fn(Daemon) -> Result<Daemon, Refusal>) -> Outcome {
+fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(#[case] fields: &str, #[case] field: Field, #[case] stated: fn(Resolved) -> Result<Resolved, Refusal>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
     let refused = vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field, supervisor: Supervisor::Launchd }];
     assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
@@ -393,7 +405,7 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
     let local = sync(&format!(r#","keep":{{"stop":{{"signal":"{word}"}}}}"#));
     let refused = vec![Refusal::Unhonored { kind: Kind::Daemon, name: kept.id.name.clone(), field: Field::Signal, supervisor: Supervisor::Launchd }];
     assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
-    let want = Daemon { keep: Keep { stop: Stop { signal: stated, ..kept.keep.stop }, ..kept.keep }, ..kept };
+    let want = Daemon { keep: Keep { stop: Stop { signal: Some(stated), ..kept.keep.stop }, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![want])), "systemd, local: {local}");
     Ok(())
 }
@@ -418,6 +430,8 @@ fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Outcome {
     vec![(Field::Start, Supervisor::Launchd), (Field::User, Supervisor::Launchd)]
 )]
 #[case::boot_and_user_on_linux(System::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::User, Supervisor::Systemd)])]
+#[case::login_under_system_scope_on_a_mac(System::Mac, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Launchd)])]
+#[case::login_under_system_scope_on_linux(System::Linux, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Systemd)])]
 #[case::memory_and_processors_beside_open_files_on_a_mac(
     System::Mac,
     r#","limits":{"memory":"1GiB","cpus":2,"files":4096}"#,
@@ -459,15 +473,35 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
     Ok(())
 }
 
+#[rstest]
+fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let document = golden(
+        r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]},
+        "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}}}]}"#,
+    )?;
+    let owner = Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new("db")? };
+    let want = [
+        Refusal::Unhonored { kind: Kind::Container, name: Name::try_new("search")?, field: Field::Start, supervisor: Supervisor::Docker },
+        Refusal::Extension { owner, extension: "timescaledb".to_owned() },
+    ];
+    assert_eq!(settled(resolved(&document, system)), Err(ordered(want)), "a refused container beside a refused database on {system:?}");
+    Ok(())
+}
+
 // --- [PROPERTIES]
 
 proptest! {
-    /// On Linux every daemon that names no user resolves, with its scope and each `keep` field it states as stated, and each one it leaves
-    /// out at its default.
+    /// On Linux every daemon that names no user and starts at no login under system scope resolves, with its scope and each `keep` field it
+    /// states as stated, and each one it leaves out at its default: a start at login under user scope and at boot under system scope.
     #[test]
     fn every_daemon_naming_no_user_resolves_on_linux_as_it_states(
-        scope in option::of(select(vec![("user", Scope::User), ("system", Scope::System)])),
-        start in option::of(select(vec![("boot", Start::Boot), ("login", Start::Login), ("manual", Start::Manual)])),
+        ((scope, unstated), start) in prop_oneof![
+            (
+                select(vec![(None, Start::Login), (Some(("user", Scope::User)), Start::Login)]),
+                option::of(select(vec![("boot", Start::Boot), ("login", Start::Login), ("manual", Start::Manual)])),
+            ),
+            (Just((Some(("system", Scope::System)), Start::Boot)), option::of(select(vec![("boot", Start::Boot), ("manual", Start::Manual)]))),
+        ],
         restart in option::of(select(vec![("never", Restart::Never), ("on-failure", Restart::OnFailure), ("always", Restart::Always)])),
         attempts in option::of(prop_oneof![
             Just(Attempts::Unlimited),
@@ -504,11 +538,11 @@ proptest! {
         let want = Daemon {
             scope: scope.map_or(Scope::User, |(_, scope)| scope),
             keep: Keep {
-                start: start.map_or(Start::Login, |(_, start)| start),
+                start: start.map_or(unstated, |(_, start)| start),
                 restart: restart.map_or(Restart::OnFailure, |(_, restart)| restart),
                 attempts: attempts.unwrap_or(Attempts::Unlimited),
                 ready: ready.map(|(_, ready)| ready),
-                stop: stop(signal.map_or(Signal::Term, |(_, signal)| signal), seconds.unwrap_or(10))?,
+                stop: Stop { signal: signal.map(|(_, signal)| signal), within: Duration::try_from(seconds.unwrap_or(10).seconds())? },
             },
             ..kept_sync()?
         };

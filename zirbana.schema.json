@@ -249,14 +249,7 @@
         },
         "lifetime": {
           "description": "When it stops existing.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Lifetime"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Lifetime"
         }
       },
       "additionalProperties": false,
@@ -334,14 +327,7 @@
         },
         "binary": {
           "description": "Where its program comes from.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Binary"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Binary"
         },
         "command": {
           "description": "Program and its arguments.",
@@ -384,14 +370,7 @@
         },
         "limits": {
           "description": "Resources it may hold.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Limits"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Limits"
         },
         "logs": {
           "description": "Its output.",
@@ -406,14 +385,7 @@
         },
         "scope": {
           "description": "Whose supervisor runs it.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Scope"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Scope"
         },
         "user": {
           "description": "User it runs as, under system scope.",

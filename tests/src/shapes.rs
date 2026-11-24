@@ -31,18 +31,18 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
                 image: "<image>".to_owned(),
                 command: None,
                 env: BTreeMap::new(),
-                lifetime: Some(Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) }),
+                lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) },
                 keep: None,
             }],
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("sync")? },
                 command: nev!["/opt/sync/sync".to_owned(), "--watch".to_owned()],
-                binary: None,
-                scope: None,
+                binary: Binary::Present,
+                scope: Scope::User,
                 env: BTreeMap::new(),
                 cwd: None,
                 user: None,
-                limits: None,
+                limits: Limits::default(),
                 after: Vec::new(),
                 logs: None,
                 keep: Some(Keep { start: Some(Start::Login), restart: Some(Restart::OnFailure), attempts: None, ready: None, stop: None }),
@@ -66,7 +66,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                 image: "<image>".to_owned(),
                 command: None,
                 env: BTreeMap::new(),
-                lifetime: None,
+                lifetime: Lifetime::Stable,
                 keep: Some(Keep {
                     start: None,
                     restart: Some(Restart::Always),
@@ -78,12 +78,12 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("exporter")? },
                 command: nev!["exporter".to_owned()],
-                binary: Some(Binary::File("./bin/exporter".to_owned())),
-                scope: None,
+                binary: Binary::File("./bin/exporter".to_owned()),
+                scope: Scope::User,
                 env: BTreeMap::new(),
                 cwd: None,
                 user: None,
-                limits: None,
+                limits: Limits::default(),
                 after: Vec::new(),
                 logs: None,
                 keep: Some(Keep {
@@ -161,6 +161,10 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::daemon_as_a_list(r#"{"daemons":[["daemon:sync",["sync"],null,null,{},null,null,null,[],null,null]]}"#, "local.daemons[0]")]
 #[case::limits_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":[null,2,null]}]}"#, "local.daemons[0].limits")]
 #[case::logs_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":[null]}]}"#, "local.daemons[0].logs")]
+#[case::lifetime_of_null(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":null}]}"#, "local.containers[0].lifetime")]
+#[case::binary_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":null}]}"#, "local.daemons[0].binary")]
+#[case::scope_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":null}]}"#, "local.daemons[0].scope")]
+#[case::limits_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":null}]}"#, "local.daemons[0].limits")]
 fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
     assert_eq!(fault(fields).map(|_| ()), Err(path.to_owned()), "local: {fields}");
 }
@@ -302,7 +306,7 @@ fn http_probe_outside_the_grammar_is_refused(#[case] text: &str) {
 #[case::stable(r#""stable""#, Lifetime::Stable)]
 fn lifetime_word_decodes_as_written(#[case] lifetime: &str, #[case] want: Lifetime) -> Result<(), String> {
     let decoded = fault(&format!(r#"{{"containers":[{{"id":"container:search","image":"<image>","lifetime":{lifetime}}}]}}"#))?;
-    assert_eq!(decoded.local.and_then(|local| local.containers.into_iter().next()).and_then(|container| container.lifetime), Some(want), "lifetime: {lifetime}");
+    assert_eq!(decoded.local.and_then(|local| local.containers.into_iter().next()).map(|container| container.lifetime), Some(want), "lifetime: {lifetime}");
     Ok(())
 }
 
@@ -316,12 +320,12 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
     let want = Daemon {
         id: Id { name: Name::try_new("sync")? },
         command: nev!["sync".to_owned()],
-        binary: Some(Binary::Present),
-        scope: Some(Scope::System),
+        binary: Binary::Present,
+        scope: Scope::System,
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         cwd: Some("/srv/sync".to_owned()),
         user: Some("sync".to_owned()),
-        limits: Some(Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), cpus: NonZero::new(2), files: NonZero::new(4096) }),
+        limits: Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: vec![Id { name: Name::try_new("net")? }],
         logs: Some(Logs { max: Some(Size::try_from(ByteSize::b(50_000_000))?) }),
         keep: Some(Keep { start: Some(Start::Boot), ..Keep::default() }),

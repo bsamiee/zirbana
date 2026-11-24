@@ -1,0 +1,9 @@
+[project]
+name = "consumer"
+version = "0.0.0"
+requires-python = ">=3.15"
+dependencies = ["zirbana=={version}"]
+
+[tool.uv]
+find-links = ["../../wheels"]
+no-index = true

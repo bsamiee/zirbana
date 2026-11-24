@@ -41,7 +41,8 @@ pub struct Interface {
 
 /// What each category states:
 /// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
-/// - PostgreSQL cuts an identifier past 63 bytes, and pgmq refuses a queue name past 47 characters
+/// - PostgreSQL cuts an identifier past 63 bytes, a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past
+///   47 characters
 /// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
@@ -51,7 +52,7 @@ pub const fn interface(category: Category) -> Interface {
     const QUEUE: &[&str] = &["STORE", "URL", "NAME"];
     match category {
         Category::RelationalDatabase => Interface { instance: (category, Member::Postgres), limit: Some(63), properties: DATABASE },
-        Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: None, properties: BUCKET },
+        Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), properties: BUCKET },
         Category::Cache => Interface { instance: (category, Member::Valkey), limit: None, properties: CACHE },
         Category::Queue => Interface { instance: (Category::RelationalDatabase, Member::Postgres), limit: Some(47), properties: QUEUE },
         Category::Stream => Interface { instance: (category, Member::Valkey), limit: None, properties: QUEUE },

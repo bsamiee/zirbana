@@ -186,14 +186,18 @@ fn routed(path: &str) -> Result<(), Refusal> {
         .ok_or_else(|| Refusal::Value { rule: Rule::Http, found: path.to_owned() })
 }
 
+// `within` as stated, or as the resolver resolves it. A signal left out stays absent, since each supervisor sends `TERM` or the image's own
+// by itself (decision [378]).
 /// How a kept thing is stopped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Stop {
+#[schemars(rename = "Stop", bound = "W: JsonSchema + Default")]
+pub struct Stop<W = Option<Duration>> {
     /// Signal sent first.
     pub signal: Option<Signal>,
     /// How long it may take to exit before it is killed.
-    pub within: Option<Duration>,
+    #[serde(default)]
+    pub within: W,
 }
 
 /// A signal that asks a program to stop, by its name without `SIG`.
@@ -211,7 +215,7 @@ pub enum Signal {
 }
 
 /// When a container stops existing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Lifetime {
     /// Removed when it stops, or when its session's last connection closes.
@@ -227,6 +231,7 @@ pub enum Lifetime {
     },
     /// Removed by a stated act of a person alone.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "stable", "module": "zirbana", "positional": [] } }))]
+    #[default]
     Stable,
 }
 

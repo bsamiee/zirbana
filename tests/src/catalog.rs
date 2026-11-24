@@ -186,11 +186,12 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 }
 
 /// DESIGN 06.2[04]: each member pins its image by digest, PostgreSQL's official image at tag `19` (DESIGN 06.6[02]), and Valkey's and SeaweedFS's own
-/// images at the releases research read, each digest as `research/postgres-19.md` section [08] and `research/parts.md` record it.
+/// images at the releases research read, each digest as `research/postgres-19.md` section [08], `research/parts.md`, and `research/resolver.md`
+/// record it.
 #[rstest]
 #[case::postgres(Member::Postgres, "postgres:19@sha256:e99b3320", "1f4ca0")]
 #[case::valkey(Member::Valkey, "valkey/valkey:9.2.0@sha256:1c2b25b0", "84056")]
-#[case::seaweedfs(Member::Seaweedfs, "chrislusf/seaweedfs:4.55@sha256:", "")]
+#[case::seaweedfs(Member::Seaweedfs, "chrislusf/seaweedfs:4.55@sha256:7ca46aea", "3342b9")]
 fn member_runs_its_image_pinned_by_digest(#[case] member: Member, #[case] named: &str, #[case] digest_end: &str) -> Result<(), Refusal> {
     let pin = image(member);
     assert!(pin.starts_with(named) && pin.ends_with(digest_end), "{member:?} pins `{pin}`, where its image is `{named}…{digest_end}`");
@@ -355,15 +356,27 @@ fn named_queue_of_an_app_of_the_longest_name_is_kept() -> Outcome {
     Ok(())
 }
 
-/// DESIGN [111]: pgmq accepts a queue name of 47 characters and PostgreSQL keeps an identifier of 63, so a name at its member's limit is kept.
+/// DESIGN [111] and [273]: pgmq accepts a queue name of 47 characters, PostgreSQL keeps an identifier of 63, and a bucket's owner text runs to 63
+/// characters, so a name at its member's limit is kept, `portfolio` and its `.` counted.
 #[rstest]
 #[case::named_queue_at_the_limit(
     &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)),
-    || Ok(Share::Queue { owner: backend(&"u".repeat(47))? })
+    || Ok(postgres([Share::Queue { owner: backend(&"u".repeat(47))? }]))
 )]
-#[case::database_at_the_limit(&format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(53)), || database("portfolio", &"d".repeat(53), &[]))]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[case] share: fn() -> Result<Share, Refusal>) -> Outcome {
-    assert_eq!(derived(&[app("portfolio", needs)], System::Linux)?, Ok(vec![postgres([share()?])]), "needs: {needs}");
+#[case::private_queue_at_the_limit(
+    &format!(r#"{{"{}":"queue"}}"#, "q".repeat(37)),
+    || Ok(postgres([Share::Queue { owner: private("portfolio", &"q".repeat(37))? }]))
+)]
+#[case::database_at_the_limit(
+    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(53)),
+    || Ok(postgres([database("portfolio", &"d".repeat(53), &[])?]))
+)]
+#[case::bucket_at_the_limit(
+    &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(53)),
+    || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share::Bucket { owner: private("portfolio", &"f".repeat(53))? }]))
+)]
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[case] instance: fn() -> Result<Seen, Refusal>) -> Outcome {
+    assert_eq!(derived(&[app("portfolio", needs)], System::Linux)?, Ok(vec![instance()?]), "needs: {needs}");
     Ok(())
 }
 
@@ -383,22 +396,20 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensi
     Ok(())
 }
 
-/// DESIGN [111]: PostgreSQL cuts an identifier at 63 bytes, pgmq refuses a queue name over 47 characters, and a name past its member's limit is
-/// refused by name. A derived name holds its key or its shared name whole, so each row sits past the limit whatever joins the app's name and the key.
+/// DESIGN [111] and [273]: PostgreSQL cuts an identifier at 63 bytes, pgmq refuses a queue name over 47 characters, a bucket's owner text holds 63
+/// characters at most, and a name past its member's limit is refused by name. Each `one_past` row is one character past, `portfolio` and its `.`
+/// counted.
 #[rstest]
-#[case::database_of_a_key_past_the_limit(
+#[case::database_one_past_the_limit(
     "portfolio",
-    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(64)),
-    || private("portfolio", &"d".repeat(64)),
+    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(54)),
+    || private("portfolio", &"d".repeat(54)),
     63
 )]
 #[case::database_of_an_app_of_the_longest_name(&longest(), r#"{"db":{"postgres":{}}}"#, || private(&longest(), "db"), 63)]
-#[case::private_queue_of_a_key_past_the_limit(
-    "portfolio",
-    &format!(r#"{{"{}":"queue"}}"#, "q".repeat(48)),
-    || private("portfolio", &"q".repeat(48)),
-    47
-)]
+#[case::bucket_one_past_the_limit("portfolio", &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
+#[case::bucket_of_an_app_of_the_longest_name(&longest(), r#"{"files":"bucket"}"#, || private(&longest(), "files"), 63)]
+#[case::private_queue_one_past_the_limit("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(38)), || private("portfolio", &"q".repeat(38)), 47)]
 #[case::private_queue_of_an_app_of_the_longest_name(&longest(), r#"{"jobs":"queue"}"#, || private(&longest(), "jobs"), 47)]
 #[case::named_queue_one_past_the_limit(
     "portfolio",

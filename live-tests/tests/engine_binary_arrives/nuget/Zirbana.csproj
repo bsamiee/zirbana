@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Description>Declaring, test fixtures, CLI, engine</Description>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="runtimes/**/zirbana" Pack="true" PackagePath="runtimes" />
+    <None Include="build/Zirbana.props" Pack="true" PackagePath="build/" />
+  </ItemGroup>
+</Project>
