@@ -18,7 +18,6 @@ pub struct Postgres {
     pub extensions: Vec<String>,
     /// Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
     #[serde_as(deserialize_as = "Option<Formed<Structure>>")]
-    #[serde(default)]
     #[schemars(schema_with = "folder_or_structure")]
     pub structure: Option<Structure>,
 }
