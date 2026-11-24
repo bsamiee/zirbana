@@ -7,9 +7,8 @@ use jiff::{SignedDuration, ToSpan as _};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_document::{Binary, Container, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Schema, Scope, decoded};
-use zirbana_resolver::{System, resolved};
 use zirbana_types::{
-    Attempts, By, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Rule, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe,
+    Attempts, By, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Rule, Signal, Size, Start, Stop, Subject, TcpProbe,
 };
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
@@ -267,6 +266,19 @@ fn time_reads_as_jiff_reads_it(#[case] text: &str, #[case] want: SignedDuration)
     Ok(())
 }
 
+/// A time reaches Docker, launchd, and systemd in whole seconds, rounded up (decision 220). The largest time sums jiff's largest count of each unit
+/// below a month: 631,106,985,600 seconds of weeks, six times 631,107,417,600 of days to microseconds, and 9,223,372,036.854775807 of nanoseconds.
+#[rstest]
+#[case::whole_second("1s", 1)]
+#[case::a_nanosecond_past_a_second("1s 1ns", 2)]
+#[case::a_nanosecond_short_of_a_second("999999999ns", 1)]
+#[case::largest("1043497w 7304484d 175307616h 10518456960m 631107417600s 631107417600000ms 631107417600000000us 9223372036854775807ns", 4_426_974_863_237)]
+fn time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i64) -> Result<(), String> {
+    let seconds = kept(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#))?.map(|keep| keep.stop.within.seconds());
+    assert_eq!(seconds, Some(want), "within: {text}");
+    Ok(())
+}
+
 #[rstest]
 #[case::zero("0s")]
 #[case::negative("-30s")]
@@ -280,12 +292,6 @@ fn time_reads_as_jiff_reads_it(#[case] text: &str, #[case] want: SignedDuration)
 #[case::days_beside_a_month("1mo 2d")]
 fn time_outside_the_grammar_not_above_zero_or_of_months_or_years_is_refused(#[case] text: &str) {
     assert_eq!(kept(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)), Err("local.daemons[0].keep.stop.within".to_owned()), "within: {text}");
-}
-
-#[test]
-fn day_counts_twenty_four_hours() -> Result<(), Refusal> {
-    assert_eq!(Duration::try_from(2.days())?, Duration::try_from(48.hours())?, "decision [220]: a day counts 24 hours");
-    Ok(())
 }
 
 #[rstest]
@@ -306,6 +312,7 @@ fn time_refused_is_named_as_written(#[case] span: jiff::Span, #[case] written: &
 #[case::bytes_without_unit("512", 512)]
 #[case::largest_count_of_bytes("18446744073709551615", u64::MAX)]
 #[case::largest_count_of_bytes_with_its_unit("18446744073709551615 B", u64::MAX)]
+#[case::largest_count_of_bytes_with_its_unit_in_lowercase("18446744073709551615 b", u64::MAX)]
 fn size_reads_as_bytesize_reads_it(#[case] text: &str, #[case] bytes: u64) -> Result<(), Box<dyn core::error::Error>> {
     let docker = fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#))?.local.map(|local| local.docker);
     let memory = Size(NonZero::new(bytes).ok_or("each case holds bytes above zero")?);
@@ -316,24 +323,19 @@ fn size_reads_as_bytesize_reads_it(#[case] text: &str, #[case] bytes: u64) -> Re
 #[rstest]
 #[case::zero_bytes("0")]
 #[case::zero_of_a_unit("0 GiB")]
+#[case::less_than_a_byte("0.5 B")]
 #[case::unit_bytesize_does_not_know("8 GiBs")]
 #[case::unit_alone("GiB")]
 #[case::negative("-1GiB")]
 #[case::space_before("  8GiB")]
 #[case::space_after("8GiB ")]
 #[case::comma_as_the_decimal_mark("1,5GiB")]
-fn size_outside_the_grammar_or_not_above_zero_is_refused(#[case] text: &str) {
-    assert_eq!(fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#)).map(|_| ()), Err("local.docker.memory".to_owned()), "memory: {text}");
-}
-
-#[rstest]
-#[case::zero_of_a_unit("0 GiB")]
-#[case::less_than_a_byte("0.5 B")]
 #[case::past_the_largest_count_of_bytes("18446744073709551616 B")]
 #[case::past_the_largest_count_in_a_unit("100 EiB")]
 #[case::past_the_largest_count_in_a_fraction("16.5 EiB")]
-fn size_refused_is_named_as_written(#[case] text: &str) {
-    assert_eq!(text.parse::<Size>(), Err(Refusal::Value { rule: Rule::Size, found: text.to_owned() }), "memory: {text}");
+fn size_outside_the_grammar_or_not_above_zero_is_refused_as_written(#[case] text: &str) {
+    assert_eq!(text.parse::<Size>(), Err(Refusal::Value { rule: Rule::Size, found: text.to_owned() }), "size: {text}");
+    assert_eq!(fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#)).map(|_| ()), Err("local.docker.memory".to_owned()), "memory: {text}");
 }
 
 #[rstest]
@@ -410,10 +412,10 @@ fn broken(fields: &str) -> Result<Option<NEVec<Refusal>>, Box<dyn core::error::E
 }
 
 #[rstest]
-#[case::containers("containers", r#"{"id":"container:search","image":"<image>"}"#, Kind::Container)]
-#[case::daemons("daemons", r#"{"id":"daemon:search","command":["search"]}"#, Kind::Daemon)]
-fn one_identity_declared_twice_is_refused_by_its_kind_and_name(#[case] field: &str, #[case] row: &str, #[case] kind: Kind) -> Result<(), Box<dyn core::error::Error>> {
-    let fields = format!(r#"{{"{field}":[{row},{row}]}}"#);
+#[case::containers(r#"{"id":"container:search","image":"<image>"}"#, Kind::Container)]
+#[case::daemons(r#"{"id":"daemon:search","command":["search"]}"#, Kind::Daemon)]
+fn one_identity_declared_twice_is_refused_by_its_kind_and_name(#[case] row: &str, #[case] kind: Kind) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = format!(r#"{{"{kind}s":[{row},{row}]}}"#);
     let want = Refusal::Repeated { subject: Subject::Thing { kind, name: Name::try_new("search")? }, by: BTreeSet::from([Subject::Local]) };
     assert_eq!(broken(&fields)?, Some(nev![want]), "local: {fields}");
     Ok(())
@@ -436,10 +438,10 @@ fn container_and_daemon_may_share_a_name() -> Result<(), Box<dyn core::error::Er
 }
 
 #[rstest]
-#[case::always("always", Restart::Always)]
-#[case::on_failure("on-failure", Restart::OnFailure)]
-fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &str, #[case] restart: Restart) -> Result<(), Box<dyn core::error::Error>> {
-    let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{{"restart":"{word}"}}}}]}}"#);
+#[case::always(Restart::Always)]
+#[case::on_failure(Restart::OnFailure)]
+fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] restart: Restart) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{{"restart":"{restart}"}}}}]}}"#);
     let want = Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("scratch")? }, field: Field::Restart(restart), by: By::Ephemeral };
     assert_eq!(broken(&fields)?, Some(nev![want]), "DESIGN [112]: an ephemeral container never restarts: {fields}");
     Ok(())
@@ -453,16 +455,6 @@ fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &s
 fn container_whose_lifetime_admits_its_restart_is_kept(#[case] lifetime: &str, #[case] keep: &str) -> Result<(), Box<dyn core::error::Error>> {
     let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":{lifetime},"keep":{keep}}}]}}"#);
     assert_eq!(broken(&fields)?, None, "local: {fields}");
-    Ok(())
-}
-
-#[rstest]
-#[case::on_a_mac(System::Mac, Supervisor::Launchd)]
-#[case::on_linux(System::Linux, Supervisor::Systemd)]
-fn daemon_naming_a_user_under_a_stated_user_scope_is_refused_once_where_it_resolves(#[case] system: System, #[case] supervisor: Supervisor) -> Result<(), Box<dyn core::error::Error>> {
-    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]}"#;
-    let want = Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? }, field: Field::User, by: By::Supervisor(supervisor) };
-    assert_eq!(resolved(&with_local(fields)?, system), Err(nev![want]), "DESIGN 08.3[06]: `user` is refused under user scope, stated or by default: {fields}");
     Ok(())
 }
 

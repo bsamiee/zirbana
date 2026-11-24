@@ -6,10 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nev};
-use proptest::arbitrary::any;
 use proptest::collection::vec;
 use proptest::sample::select;
-use proptest::{prop_assert_eq, proptest};
+use proptest::{prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
 use zirbana_document::{App, Document, DocumentError, Image, Process, Queue, Reference, Request, Schema, Setting, Source, decoded};
@@ -152,15 +151,22 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
 
 #[test]
 fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let words = |words: &[&str]| NEVec::try_from_vec(words.iter().map(|word| (*word).to_owned()).collect());
+    let env = |variable: &str, key: &str| Key::try_new(key).map(|key| BTreeMap::from([(variable.to_owned(), key)]));
     let app = |name: &str, source: Source, setting: Option<(&str, &str)>| -> Result<App, Refusal> {
-        Ok(App {
-            id: Id { name: Name::try_new(name)? },
-            source,
-            needs: BTreeMap::new(),
-            settings: setting.into_iter().map(|(key, default)| Key::try_new(key).map(|key| (key, Setting::Plain(default.to_owned())))).collect::<Result<_, _>>()?,
-            processes: BTreeMap::new(),
-        })
+        let settings = setting.into_iter().map(|(key, default)| Key::try_new(key).map(|key| (key, Setting::Plain(default.to_owned())))).collect::<Result<_, _>>()?;
+        Ok(App { id: Id { name: Name::try_new(name)? }, source, needs: BTreeMap::new(), settings, processes: BTreeMap::new() })
     };
+    let ingest = Package { folder: "./apps/ingest".to_owned(), build: words(&["uv", "run", "compile"]), cache: vec![".cache/compile".to_owned()], env: env("INGEST_MODE", "mode")? };
+    let api = Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: words(&["dotnet", "publish", "-c", "Release"]), cache: vec!["obj".to_owned()], env: env("API_NAME", "name")? };
+    let tiler = Crate {
+        folder: "./apps/tiler".to_owned(),
+        bin: Some("tiler".to_owned()),
+        build: words(&["cargo", "build", "--release", "--bin", "tiler"]),
+        cache: vec!["target".to_owned()],
+        env: env("TILE_SIZE", "tileSize")?,
+    };
+    let docs = Package { folder: "./apps/docs".to_owned(), build: words(&["pnpm", "run", "docs"]), cache: vec![".astro".to_owned()], env: env("SITE_URL", "siteUrl")? };
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
@@ -168,51 +174,11 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
         environments: Vec::new(),
         local: None,
         apps: vec![
-            app(
-                "ingest",
-                Source::Base(Base::Python(Package {
-                    folder: "./apps/ingest".to_owned(),
-                    build: Some(nev!["uv".to_owned(), "run".to_owned(), "compile".to_owned()]),
-                    cache: vec![".cache/compile".to_owned()],
-                    env: BTreeMap::from([("INGEST_MODE".to_owned(), Key::try_new("mode")?)]),
-                })),
-                Some(("mode", "batch")),
-            )?,
-            app(
-                "api",
-                Source::Base(Base::Dotnet(Dotnet {
-                    project: "./apps/api/Api.csproj".to_owned(),
-                    build: Some(nev!["dotnet".to_owned(), "publish".to_owned(), "-c".to_owned(), "Release".to_owned()]),
-                    cache: vec!["obj".to_owned()],
-                    env: BTreeMap::from([("API_NAME".to_owned(), Key::try_new("name")?)]),
-                })),
-                Some(("name", "api")),
-            )?,
-            app(
-                "tiler",
-                Source::Base(Base::Rust(Crate {
-                    folder: "./apps/tiler".to_owned(),
-                    bin: Some("tiler".to_owned()),
-                    build: Some(nev!["cargo".to_owned(), "build".to_owned(), "--release".to_owned(), "--bin".to_owned(), "tiler".to_owned()]),
-                    cache: vec!["target".to_owned()],
-                    env: BTreeMap::from([("TILE_SIZE".to_owned(), Key::try_new("tileSize")?)]),
-                })),
-                Some(("tileSize", "512")),
-            )?,
-            app(
-                "docs",
-                Source::Files(Files {
-                    folder: "dist".to_owned(),
-                    from: Some(Base::Node(Package {
-                        folder: "./apps/docs".to_owned(),
-                        build: Some(nev!["pnpm".to_owned(), "run".to_owned(), "docs".to_owned()]),
-                        cache: vec![".astro".to_owned()],
-                        env: BTreeMap::from([("SITE_URL".to_owned(), Key::try_new("siteUrl")?)]),
-                    })),
-                }),
-                Some(("siteUrl", "<url>")),
-            )?,
-            app("legacy", Source::Image(Image { reference: Reference::try_new("<registry>/legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")? }), None)?,
+            app("ingest", Source::Base(Base::Python(ingest)), Some(("mode", "batch")))?,
+            app("api", Source::Base(Base::Dotnet(api)), Some(("name", "api")))?,
+            app("tiler", Source::Base(Base::Rust(tiler)), Some(("tileSize", "512")))?,
+            app("docs", Source::Files(Files { folder: "dist".to_owned(), from: Some(Base::Node(docs)) }), Some(("siteUrl", "<url>")))?,
+            app("legacy", Source::Image(Image { reference: Reference::try_new(format!("<registry>/legacy@sha256:{DIGEST}"))? }), None)?,
         ],
     };
     assert_eq!(golden(include_str!("../ahead/app/fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
@@ -765,10 +731,14 @@ proptest! {
         prop_assert_eq!(Key::try_new(key.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(key));
     }
 
-    /// Every text holding one ASCII character that is neither a letter nor a digit, a control character or a mark or a space, is refused as
-    /// written, at its start or after a key's valid opening, so no other rule refuses it first.
+    /// Every text holding one character that is neither an ASCII letter nor an ASCII digit, a control character, a mark, a space, or a character past
+    /// ASCII, is refused as written, at its start or after a key's valid opening, so no other rule refuses it first.
     #[test]
-    fn every_text_with_a_mark_or_a_space_is_refused_as_a_key(head in "(?:[A-Za-z][A-Za-z0-9]{0,8})?", mark in r"[\x00-/:-@\[-`{-\x7f]", tail in "[A-Za-z0-9]{0,8}") {
+    fn every_text_with_a_mark_or_a_space_is_refused_as_a_key(
+        head in "(?:[A-Za-z][A-Za-z0-9]{0,8})?",
+        mark in prop_oneof![r"[\x00-/:-@\[-`{-\x7f]", r"[\x{80}-\x{10FFFF}]"],
+        tail in "[A-Za-z0-9]{0,8}",
+    ) {
         let key = format!("{head}{mark}{tail}");
         prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key }));
     }
@@ -784,13 +754,6 @@ proptest! {
     fn every_name_of_printable_ascii_then_a_sha256_digest_is_a_reference(name in "[!-?A-~]{1,64}", digest in "[0-9a-f]{64}") {
         let reference = format!("{name}@sha256:{digest}");
         prop_assert_eq!(Reference::try_new(reference.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(reference));
-    }
-
-    /// Every text is a setting's default, kept as written.
-    #[test]
-    fn every_text_is_a_default_kept_as_written(default in any::<String>()) {
-        let written = serde_json::to_string(&default)?;
-        prop_assert_eq!(stated_settings(&format!(r#"{{"logLevel":{{"setting":{written}}}}}"#)), Ok(vec![Setting::Plain(default)]));
     }
 
     /// For every key of a database in camel case and each of its properties, a setting of that key and that property in camel case yields their

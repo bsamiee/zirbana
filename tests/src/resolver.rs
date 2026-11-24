@@ -18,10 +18,8 @@ use zirbana_types::{
     Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe,
 };
 
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
-
 /// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", ENGINE).as_bytes()) }
+fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 
 /// A document of backend `tools` whose `local` holds these fields, decoded.
 fn with_local(fields: &str) -> Result<Document, DocumentError> { golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#)) }
@@ -42,11 +40,8 @@ fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
 /// What a test returns: nothing, or the first fault of its own arrangement.
 type Outcome = Result<(), Box<dyn Error>>;
 
-/// An outcome of the resolver in one order: the resources it gives, or every refusal.
-type Settled = Result<Resources, Vec<Refusal>>;
-
 /// An outcome in one order, since no line orders resources or refusals: containers and daemons by identity, refusals by their text.
-fn settled(outcome: Result<Resources, NEVec<Refusal>>) -> Settled {
+fn settled(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, Vec<Refusal>> {
     outcome
         .map(|Resources { mut containers, mut daemons, instances }| {
             containers.sort_by(|one, other| one.id.cmp(&other.id));
@@ -57,7 +52,7 @@ fn settled(outcome: Result<Resources, NEVec<Refusal>>) -> Settled {
 }
 
 /// What the resolver gives a document of these `local` fields on a system, settled.
-fn resolving(fields: &str, system: System) -> Result<Settled, DocumentError> {
+fn resolving(fields: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
     let document = with_local(fields)?;
     Ok(settled(resolved(&document, system)))
 }
@@ -169,16 +164,16 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 // --- [CONTAINERS]
 
 #[rstest]
-#[case::keep_left_out("", Ok)]
-#[case::keep_of_no_field(r#","keep":{}"#, Ok)]
-#[case::stable_stated(r#","lifetime":"stable""#, Ok)]
-#[case::boot_and_always_stated(r#","keep":{"start":"boot","restart":"always"}"#, Ok)]
+#[case::keep_left_out("")]
+#[case::keep_of_no_field(r#","keep":{}"#)]
+#[case::stable_stated(r#","lifetime":"stable""#)]
+#[case::boot_and_always_stated(r#","keep":{"start":"boot","restart":"always"}"#)]
 #[case::manual_start_stated(r#","keep":{"start":"manual"}"#, |kept: Keep| Ok(Keep { start: Start::Manual, ..kept }))]
 #[case::manual_and_never(
     r#","keep":{"start":"manual","restart":"never"}"#,
     |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::Never, ..kept })
 )]
-#[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#, Ok)]
+#[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#)]
 #[case::unlimited_under_on_failure(
     r#","keep":{"start":"manual","restart":"on-failure"}"#,
     |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::OnFailure, ..kept })
@@ -214,7 +209,7 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
     r#","keep":{"stop":{"within":"30s"}}"#,
     |kept: Keep| Ok(Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.stop }, ..kept })
 )]
-#[case::stop_of_no_field(r#","keep":{"stop":{}}"#, Ok)]
+#[case::stop_of_no_field(r#","keep":{"stop":{}}"#)]
 #[case::ready_on_a_command_within_the_last_nanosecond_docker_counts(
     r#","keep":{"ready":{"exec":["true"],"within":"9007199254740991ns"}}"#,
     |kept: Keep| {
@@ -232,7 +227,7 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 )]
 fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
     #[case] fields: &str,
-    #[case] stated: fn(Keep) -> Result<Keep, Refusal>,
+    #[case(default(Ok))] stated: fn(Keep) -> Result<Keep, Refusal>,
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Outcome {
     let (local, kept) = (search(fields), kept_search()?);
@@ -265,22 +260,11 @@ fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] f
 
 #[rstest]
 fn every_signal_stops_a_container_on_either_system(
-    #[values(
-        ("HUP", Signal::Hup),
-        ("INT", Signal::Int),
-        ("QUIT", Signal::Quit),
-        ("KILL", Signal::Kill),
-        ("USR1", Signal::Usr1),
-        ("USR2", Signal::Usr2),
-        ("TERM", Signal::Term),
-        ("WINCH", Signal::Winch)
-    )]
-    signal: (&str, Signal),
+    #[values(Signal::Hup, Signal::Int, Signal::Quit, Signal::Kill, Signal::Usr1, Signal::Usr2, Signal::Term, Signal::Winch)] signal: Signal,
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Outcome {
-    let ((word, stated), kept) = (signal, kept_search()?);
-    let local = search(&format!(r#","keep":{{"stop":{{"signal":"{word}"}}}}"#));
-    let want = Container { keep: Keep { stop: Stop { signal: Some(stated), ..kept.keep.stop }, ..kept.keep }, ..kept };
+    let (local, kept) = (search(&format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#)), kept_search()?);
+    let want = Container { keep: Keep { stop: Stop { signal: Some(signal), ..kept.keep.stop }, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
     Ok(())
 }
@@ -326,14 +310,14 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
 // --- [DAEMONS]
 
 #[rstest]
-#[case::keep_left_out("", Ok)]
-#[case::keep_of_no_field(r#","keep":{}"#, Ok)]
-#[case::user_scope_stated(r#","scope":"user""#, Ok)]
+#[case::keep_left_out("")]
+#[case::keep_of_no_field(r#","keep":{}"#)]
+#[case::user_scope_stated(r#","scope":"user""#)]
 #[case::system_scope_stated(
     r#","scope":"system""#,
     |kept: Resolved| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
-#[case::login_stated(r#","keep":{"start":"login"}"#, Ok)]
+#[case::login_stated(r#","keep":{"start":"login"}"#)]
 #[case::manual_start(r#","keep":{"start":"manual"}"#, |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Manual, ..kept.keep }, ..kept }))]
 #[case::manual_under_system_scope(
     r#","scope":"system","keep":{"start":"manual"}"#,
@@ -348,7 +332,7 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
     r#","keep":{"restart":"always"}"#,
     |kept: Resolved| Ok(Daemon { keep: Keep { restart: Restart::Always, ..kept.keep }, ..kept })
 )]
-#[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#, Ok)]
+#[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#)]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":9100}}"#,
     |kept: Resolved| {
@@ -389,7 +373,7 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
     r#","limits":{"files":4096}"#,
     |kept: Resolved| Ok(Daemon { limits: Limits { files: NonZero::new(4096), ..kept.limits }, ..kept })
 )]
-#[case::limits_of_no_field(r#","limits":{}"#, Ok)]
+#[case::limits_of_no_field(r#","limits":{}"#)]
 #[case::user_under_system_scope(
     r#","scope":"system","user":"backup""#,
     |kept: Resolved| Ok(Daemon { scope: Scope::System, user: Some("backup".to_owned()), keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
@@ -399,14 +383,14 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
     r#","env":{"LOG":"warn"},"cwd":"/srv/sync""#,
     |kept: Resolved| Ok(Daemon { env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]), cwd: Some("/srv/sync".to_owned()), ..kept })
 )]
-#[case::logs_of_no_field(r#","logs":{}"#, Ok)]
+#[case::logs_of_no_field(r#","logs":{}"#)]
 #[case::logs_at_a_stated_size(
     r#","logs":{"max":"1GiB"}"#,
     |kept: Resolved| Ok(Daemon { logs: Logs { max: Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() }) }, ..kept })
 )]
 fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[case] fields: &str,
-    #[case] stated: fn(Resolved) -> Result<Resolved, Refusal>,
+    #[case(default(Ok))] stated: fn(Resolved) -> Result<Resolved, Refusal>,
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Outcome {
     let local = sync(fields);
@@ -455,22 +439,12 @@ fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(#[cas
 
 #[rstest]
 fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
-    #[values(
-        ("HUP", Signal::Hup),
-        ("INT", Signal::Int),
-        ("QUIT", Signal::Quit),
-        ("KILL", Signal::Kill),
-        ("USR1", Signal::Usr1),
-        ("USR2", Signal::Usr2),
-        ("WINCH", Signal::Winch)
-    )]
-    signal: (&str, Signal),
+    #[values(Signal::Hup, Signal::Int, Signal::Quit, Signal::Kill, Signal::Usr1, Signal::Usr2, Signal::Winch)] signal: Signal,
 ) -> Outcome {
-    let ((word, stated), kept) = (signal, kept_sync()?);
-    let local = sync(&format!(r#","keep":{{"stop":{{"signal":"{word}"}}}}"#));
+    let (local, kept) = (sync(&format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#)), kept_sync()?);
     let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: kept.id.name.clone() }, field: Field::Signal, by: By::Supervisor(Supervisor::Launchd) }];
     assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
-    let want = Daemon { keep: Keep { stop: Stop { signal: Some(stated), ..kept.keep.stop }, ..kept.keep }, ..kept };
+    let want = Daemon { keep: Keep { stop: Stop { signal: Some(signal), ..kept.keep.stop }, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), vec![want])), "systemd, local: {local}");
     Ok(())
 }
@@ -497,6 +471,8 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
 #[rstest]
 #[case::user_on_a_mac(System::Mac, r#","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
 #[case::user_on_linux(System::Linux, r#","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
+#[case::user_under_stated_user_scope_on_a_mac(System::Mac, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
+#[case::user_under_stated_user_scope_on_linux(System::Linux, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
 #[case::boot_and_user_on_a_mac(
     System::Mac,
     r#","user":"backup","keep":{"start":"boot"}"#,

@@ -19,6 +19,7 @@ fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box
 #[rstest]
 #[case::one_letter("a")]
 #[case::digits_and_hyphen_inside("to-ols1")]
+#[case::hyphens_in_a_row_inside("a--b")]
 #[case::sixty_three_characters("a23456789012345678901234567890123456789012345678901234567890123")]
 fn name_within_the_rule_is_kept_unchanged(#[case] name: &str) -> Result<(), Refusal> {
     assert_eq!(Name::try_new(name)?.as_ref(), name, "a letter, then lowercase letters, digits, and inner hyphens, 63 characters at most");

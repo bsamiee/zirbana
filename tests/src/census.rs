@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand};
+use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand, Package};
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
 use rstest::rstest;
@@ -104,22 +104,6 @@ fn walked(root: impl AsRef<Path>, held: Counts) -> Result<Counts, CensusError> {
     )
 }
 
-fn census() -> Result<BTreeMap<String, Counts>, CensusError> {
-    MetadataCommand::new()
-        .no_deps()
-        .exec()?
-        .packages
-        .into_iter()
-        .map(|package| {
-            walked(
-                package.manifest_path.with_file_name(""),
-                Counts { dependencies: package.dependencies.iter().map(|dependency| &dependency.name).collect::<BTreeSet<_>>().len(), ..Counts::default() },
-            )
-            .map(|counts| (package.name.into_inner(), counts))
-        })
-        .collect()
-}
-
 fn reached<Id>(linked: &BTreeMap<Id, Vec<Id>>, root: Id) -> BTreeSet<Id>
 where Id: Ord + Copy {
     let (mut seen, mut pending) = (BTreeSet::new(), vec![root]);
@@ -134,8 +118,30 @@ where Id: Ord + Copy {
 #[test]
 fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error> {
     const PURE: [&str; 7] = ["zirbana-types", "zirbana-document", "zirbana-resolver", "zirbana-planner", "zirbana-catalog", "zirbana-providers", "zirbana-codegen"];
-    const EFFECTS: [&str; 17] =
-        ["assert_cmd", "bollard", "cargo_metadata", "clap", "fs-err", "gix", "ignore", "kube", "object_store", "redis", "rmcp", "russh", "russh-sftp", "sqlx", "tempfile", "tokio", "tokio-util"];
+    // Each crate of the ledger whose work is I/O, beside every workspace crate the specs leave out of the pure ones.
+    const EFFECTS: [&str; 21] = [
+        "assert_cmd",
+        "bollard",
+        "cargo_metadata",
+        "clap",
+        "fs-err",
+        "gix",
+        "hyper",
+        "hyper-util",
+        "ignore",
+        "kube",
+        "object_store",
+        "redis",
+        "rmcp",
+        "russh",
+        "russh-sftp",
+        "rustix",
+        "sqlx",
+        "sysinfo",
+        "tempfile",
+        "tokio",
+        "tokio-util",
+    ];
     let metadata = MetadataCommand::new().features(CargoOpt::AllFeatures).exec()?;
     let linked = metadata
         .resolve
@@ -143,7 +149,8 @@ fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error
         .flat_map(|resolve| &resolve.nodes)
         .map(|node| (&node.id, node.deps.iter().filter(|dep| dep.dep_kinds.iter().any(|info| info.kind != DependencyKind::Development)).map(|dep| &dep.pkg).collect::<Vec<_>>()))
         .collect::<BTreeMap<_, _>>();
-    let effects = metadata.packages.iter().filter(|package| EFFECTS.contains(&package.name.as_str())).map(|package| (&package.id, package.name.as_str())).collect::<BTreeMap<_, _>>();
+    let effecting = |package: &&Package| EFFECTS.contains(&package.name.as_str()) || (metadata.workspace_members.contains(&package.id) && !PURE.contains(&package.name.as_str()));
+    let effects = metadata.packages.iter().filter(effecting).map(|package| (&package.id, package.name.as_str())).collect::<BTreeMap<_, _>>();
     let pure = metadata.workspace_packages().into_iter().filter(|package| PURE.contains(&package.name.as_str())).collect::<Vec<_>>();
     assert_eq!(pure.iter().map(|package| package.name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(PURE), "each pure crate the specs name is a workspace member");
     let leaks = pure.iter().flat_map(|package| reached(&linked, &package.id).into_iter().filter_map(|id| effects.get(id)).map(|effect| (package.name.as_str(), *effect))).collect::<Vec<_>>();
@@ -220,7 +227,8 @@ fn counted_file_adds_its_lines_past_150_columns_and_its_functions_past_60_lines(
 
 #[test]
 fn unparsable_file_is_refused_in_place_of_counted() {
-    assert_eq!(counted(Counts::default(), "struct {").ok(), None, "a file syn cannot parse fails the census");
+    let refused = counted(Counts::default(), "struct {").map_err(|error| error.span().start().line);
+    assert_eq!(refused, Err(1), "a file syn cannot parse fails the census at its line");
 }
 
 #[test]
@@ -245,7 +253,11 @@ fn walk_refuses_an_ignore_file_it_cannot_read() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     fs_err::write(root.path().join(".gitignore"), "kept[z-a].rs\n")?;
     fs_err::write(root.path().join("kept.rs"), "pub struct Kept;\n")?;
-    assert!(matches!(walked(root.path(), Counts::default()), Err(CensusError::Ignore { entry: _ })), "a reversed range in .gitignore fails the walk");
+    let refused = walked(root.path(), Counts::default()).map_err(|error| match error {
+        CensusError::Ignore { entry } => Ok(entry.into_path()),
+        other => Err(other.to_string()),
+    });
+    assert_eq!(refused, Err(Ok(root.path().to_owned())), "a reversed range in .gitignore fails the walk at the folder it governs");
     Ok(())
 }
 
@@ -254,13 +266,26 @@ fn walk_names_the_file_it_cannot_parse() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let broken = root.path().join("broken.rs");
     fs_err::write(&broken, "struct {\n")?;
-    assert!(matches!(walked(root.path(), Counts::default()), Err(CensusError::Parse { path, source: _ }) if path == broken), "the parse failure names broken.rs");
+    let refused = walked(root.path(), Counts::default()).map_err(|error| match error {
+        CensusError::Parse { path, source: _ } => Ok(path),
+        other => Err(other.to_string()),
+    });
+    assert_eq!(refused, Err(Ok(broken)), "the parse failure names broken.rs");
     Ok(())
 }
 
 #[test]
 fn census_matches_its_snapshot() -> Result<(), CensusError> {
-    let members = census()?;
+    let members = MetadataCommand::new()
+        .no_deps()
+        .exec()?
+        .packages
+        .into_iter()
+        .map(|package| {
+            let dependencies = package.dependencies.iter().map(|dependency| &dependency.name).collect::<BTreeSet<_>>().len();
+            walked(package.manifest_path.with_file_name(""), Counts { dependencies, ..Counts::default() }).map(|counts| (package.name.into_inner(), counts))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
     insta::with_settings!({ snapshot_path => "../fixtures", prepend_module_to_snapshot => false }, { insta::assert_json_snapshot!("census", members) });
     Ok(())
 }

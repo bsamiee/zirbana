@@ -13,10 +13,8 @@ use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member, image, interface};
 use zirbana_document::{DocumentError, Reference, decoded};
-use zirbana_resolver::{Resources, Share, System, resolved};
+use zirbana_resolver::{Instance, Resources, Share, System, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
-
-const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
 /// A document of backend `studio` whose `apps` holds these apps, with `<version>` where the schema stands.
 fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
@@ -34,7 +32,7 @@ fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
 /// What planning a document's text gives on a system: the resources it resolves to, or every refusal of its rules across fields or of its resolving,
 /// in one order.
 fn planned(text: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
-    match decoded(text.replace("<version>", ENGINE).as_bytes()) {
+    match decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) {
         Ok(document) => Ok(resolved(&document, system).map_err(ordered)),
         Err(DocumentError::Rules(refusals)) => Ok(Err(ordered(refusals))),
         Err(shape @ DocumentError::Shape(_)) => Err(shape),
@@ -44,42 +42,31 @@ fn planned(text: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>
 /// What a test returns: nothing, or the first fault of its own arrangement.
 type Outcome = Result<(), Box<dyn Error>>;
 
-/// One derived instance as these tests read it: its category, member, and shares.
-type Seen = (Category, Member, Vec<Share>);
+/// Instances of an outcome in one order, since no line orders instances or shares.
+fn instances(outcome: Result<Resources, Vec<Refusal>>) -> Result<Vec<Instance>, Vec<Refusal>> { outcome.map(|resources| sorted(resources.instances)) }
 
-/// Instances of an outcome in one order, each with its shares in one order, since no line orders instances or shares.
-fn instances(outcome: Result<Resources, Vec<Refusal>>) -> Result<Vec<Seen>, Vec<Refusal>> {
-    outcome.map(|resources| sorted(resources.instances.into_iter().map(|instance| (instance.category, instance.member, instance.shares)).collect()))
-}
-
-/// Instances in one order, each with its shares in one order.
-fn sorted(seen: Vec<Seen>) -> Vec<Seen> {
-    let mut seen = seen
-        .into_iter()
-        .map(|(category, member, mut shares)| {
-            shares.sort();
-            (category, member, shares)
-        })
-        .collect::<Vec<_>>();
-    seen.sort();
-    seen
+/// Instances in one order, by category and member, each with its shares in one order.
+fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
+    let mut instances = instances.into_iter().map(|Instance { category, member, shares }| machine(category, member, shares)).collect::<Vec<_>>();
+    instances.sort_by_key(|instance| (instance.category, instance.member));
+    instances
 }
 
 /// What the resolver derives in `local` for a document of these apps, on a system.
-fn derived(apps: &[String], system: System) -> Result<Result<Vec<Seen>, Vec<Refusal>>, DocumentError> {
+fn derived(apps: &[String], system: System) -> Result<Result<Vec<Instance>, Vec<Refusal>>, DocumentError> {
     let derived = planned(&document(apps), system)?;
     Ok(instances(derived))
 }
 
 /// An instance in `local` of this category and member, holding these shares.
-fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Seen {
+fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Instance {
     let mut shares = shares.into_iter().collect::<Vec<_>>();
     shares.sort();
-    (category, member, shares)
+    Instance { category, member, shares }
 }
 
 /// The instance of PostgreSQL in `local`, holding these shares: every database and queue sits on it (DESIGN [109]).
-fn postgres(shares: impl IntoIterator<Item = Share>) -> Seen { machine(Category::RelationalDatabase, Member::Postgres, shares) }
+fn postgres(shares: impl IntoIterator<Item = Share>) -> Instance { machine(Category::RelationalDatabase, Member::Postgres, shares) }
 
 /// Identity of an unnamed request: its app and its key (SHAPE 03.3).
 fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? }) }
@@ -100,26 +87,6 @@ const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
 
 // --- [CATALOG]
 
-/// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
-/// yields `ZIRBANA_MAIN_POOL_URL`.
-const PROPERTIES: [(&str, &str); 15] = [
-    ("HOST", "Host"),
-    ("PORT", "Port"),
-    ("USER", "User"),
-    ("PASSWORD", "Password"),
-    ("DATABASE", "Database"),
-    ("URL", "Url"),
-    ("POOL_URL", "PoolUrl"),
-    ("STORE", "Store"),
-    ("NAME", "Name"),
-    ("ENDPOINT", "Endpoint"),
-    ("REGION", "Region"),
-    ("BUCKET", "Bucket"),
-    ("ACCESS_KEY_ID", "AccessKeyId"),
-    ("SECRET_ACCESS_KEY", "SecretAccessKey"),
-    ("PREFIX", "Prefix"),
-];
-
 /// DESIGN 05 and decision [333]: each category has one fixed property vocabulary, so a request under `main` yields `ZIRBANA_MAIN_<PROPERTY>`
 /// for each property of its category's and for no other, and a setting beside it that yields one of those variables is refused by both keys.
 #[rstest]
@@ -130,6 +97,25 @@ const PROPERTIES: [(&str, &str); 15] = [
 #[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
 #[case::stream(r#""stream""#, &["STORE", "URL", "NAME"])]
 fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Outcome {
+    /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
+    /// yields `ZIRBANA_MAIN_POOL_URL`.
+    const PROPERTIES: [(&str, &str); 15] = [
+        ("HOST", "Host"),
+        ("PORT", "Port"),
+        ("USER", "User"),
+        ("PASSWORD", "Password"),
+        ("DATABASE", "Database"),
+        ("URL", "Url"),
+        ("POOL_URL", "PoolUrl"),
+        ("STORE", "Store"),
+        ("NAME", "Name"),
+        ("ENDPOINT", "Endpoint"),
+        ("REGION", "Region"),
+        ("BUCKET", "Bucket"),
+        ("ACCESS_KEY_ID", "AccessKeyId"),
+        ("SECRET_ACCESS_KEY", "SecretAccessKey"),
+        ("PREFIX", "Prefix"),
+    ];
     let settings = PROPERTIES.iter().map(|(_, word)| format!(r#""main{word}":{{"setting":"<value>"}}"#)).collect::<Vec<_>>().join(",");
     let fields = format!(r#""needs":{{"main":{request}}},"settings":{{{settings}}}"#);
     let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},{fields}}}"#)]);
@@ -386,7 +372,7 @@ fn extension_confirmed_for_postgres_nineteen_is_kept_by_its_database(#[values("v
     || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share::Bucket { owner: private("portfolio", &"f".repeat(53))? }]))
 )]
 #[case::named_queue_request_at_the_limit(&"p".repeat(57), INBOX, || Ok(postgres([Share::Queue { owner: backend("uploads")? }])))]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Seen, Refusal>) -> Outcome {
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Outcome {
     assert_eq!(derived(&[app(name, needs)], System::Linux)?, Ok(vec![seen()?]), "app `{name}`, needs: {needs}");
     Ok(())
 }
@@ -472,12 +458,6 @@ fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, Syst
 
 // --- [PROPERTIES]
 
-/// Keys a generated app states, no two of which yield one variable.
-const KEYS: &[&str] = &["alpha", "beta", "gamma", "delta"];
-
-/// Apps of a generated document, in order.
-const APPS: &[&str] = &["portfolio", "resize", "ingest"];
-
 /// A request a generated app states.
 #[derive(Debug, Clone)]
 enum Need {
@@ -525,24 +505,14 @@ fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Shar
     })
 }
 
-/// The instances a model derives for these apps: one per category and member that some request lands on, holding each distinct share once.
-fn modelled(apps: &[BTreeMap<&'static str, Need>]) -> Result<Vec<Seen>, Refusal> {
-    let landed = APPS.iter().zip(apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key)));
-    let landed = landed.collect::<Result<Vec<_>, _>>()?;
-    let by = landed.into_iter().fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
-        by.entry(at).or_default().insert(share);
-        by
-    });
-    Ok(sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect()))
-}
-
 proptest! {
     /// Every document of apps whose requests the resolver accepts derives, on a Mac and on Linux alike, one instance per category and member its
     /// requests land on, holding one share per unnamed request and one per named request however many apps pass it.
     #[test]
     fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
         apps in list(
-            btree_map(select(KEYS), need(), 0..=4)
+            // Keys no two of which yield one variable.
+            btree_map(select(&["alpha", "beta", "gamma", "delta"][..]), need(), 0..=4)
                 // An app passing one named request under two of its keys is a case no line decides.
                 .prop_filter("an app passes each named request once", |needs| {
                     let names = needs.values().filter_map(|need| if let Need::Shared(name) = need { Some(*name) } else { None }).collect::<Vec<_>>();
@@ -551,12 +521,20 @@ proptest! {
             1..=3,
         ),
     ) {
+        const APPS: [&str; 3] = ["portfolio", "resize", "ingest"];
         let text = document(&APPS.iter().zip(&apps).map(|(name, needs)| {
             app(name, &format!("{{{}}}", needs.iter().map(|(key, need)| format!(r#""{key}":{}"#, written(need))).collect::<Vec<_>>().join(",")))
         }).collect::<Vec<_>>());
-        let want = modelled(&apps)?;
-        prop_assert_eq!(planned(&text, System::Mac).map(instances)?, Ok(want.clone()), "on a Mac: {}", text);
-        prop_assert_eq!(planned(&text, System::Linux).map(instances)?, Ok(want), "on Linux: {}", text);
+        // A model: one instance per category and member some request lands on, holding each distinct share once.
+        let landed = APPS.iter().zip(&apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key))).collect::<Result<Vec<_>, _>>()?;
+        let by = landed.into_iter().fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
+            by.entry(at).or_default().insert(share);
+            by
+        });
+        let want = sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect());
+        let mac = planned(&text, System::Mac).map(instances)?;
+        prop_assert_eq!(&mac, &planned(&text, System::Linux).map(instances)?, "a Mac and Linux alike: {}", text);
+        prop_assert_eq!(mac, Ok(want), "{}", text);
     }
 
     /// Every request of an app of any name under a key of any length is kept while its owner's text is within its limit, and refused by its owner

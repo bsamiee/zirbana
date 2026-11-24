@@ -29,17 +29,17 @@ use bollard_stubs::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig,
     PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum,
 };
-use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, hash_map, vec};
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, prop_assert, prop_assert_eq, prop_assert_ne, prop_oneof, proptest};
 use proptest::sample::select;
 use proptest::test_runner::TestCaseError;
 use rstest::rstest;
+use serde_json::error::Category;
 use zirbana_document::{Container, Document, DocumentError, decoded};
 use zirbana_planner::docker::{Change, Wanted, config_hash, network, planned, wanted};
 use zirbana_resolver::{Keep, System, resolved};
-use zirbana_types::{Name, Refusal};
+use zirbana_types::Name;
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,15 +53,6 @@ const MOVED: &str = "sha256:0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1
 /// `printf '%s' '{"Env":["LOG=warn"],"HostConfig":{"LogConfig":{"Type":"local"}},"Image":"redis:8","StopTimeout":10}' | shasum -a 256`.
 const SMALL_HASH: &str = "823630984c60f1669a0d7674bb8047ebc91401ebd60dec1537efdd30322b129d";
 
-/// Why a document gave no single resolved container.
-#[derive(Debug, thiserror::Error)]
-enum Unresolved {
-    #[error("refused at resolve: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
-    Refused(NEVec<Refusal>),
-    #[error("{0} containers where the document declares one")]
-    Count(usize),
-}
-
 /// A golden document with `<version>` written as the engine's, decoded.
 fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", ENGINE).as_bytes()) }
 
@@ -70,14 +61,13 @@ fn document(backend: &str, container: &str) -> Result<Document, DocumentError> {
     decoded(format!(r#"{{"schema":"{ENGINE}","backend":"{backend}","local":{{"containers":[{container}]}}}}"#).as_bytes())
 }
 
-/// The one container the resolver gives a document on a system: the only place the suite names the resolver's output, and it reads no field of it.
-fn container(document: &Document, system: System) -> Result<Container<Keep>, Unresolved> {
-    let resources = resolved(document, system).map_err(Unresolved::Refused)?;
-    <[Container<Keep>; 1]>::try_from(resources.containers).map(|[container]| container).map_err(|containers| Unresolved::Count(containers.len()))
+/// What the driver wants for the one container the resolver gives a document, under the document's backend, on a system, pulled at a digest: the
+/// only place the suite names the resolver's output, and it reads no field of it.
+fn wanted_of(document: &Document, system: System, digest: &str) -> Result<Wanted, Box<dyn Error>> {
+    let resources = resolved(document, system).map_err(|refusals| format!("refused at resolve: {refusals:?}"))?;
+    let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| format!("{} containers where the document declares one", containers.len()))?;
+    Ok(wanted(&document.backend, &container, system, digest)?)
 }
-
-/// What the driver wants for the one container of a document, under the document's backend, on a system, pulled at a digest.
-fn wanted_of(document: &Document, system: System, digest: &str) -> Result<Wanted, Box<dyn Error>> { Ok(wanted(&document.backend, &container(document, system)?, system, digest)?) }
 
 /// What the driver wants for the container `search` of image `<image>` of backend `tools`, with these fields after its image, on a system, pulled at `DIGEST`.
 fn search(fields: &str, system: System) -> Result<Wanted, Box<dyn Error>> { wanted_of(&document("tools", &format!(r#"{{"id":"container:search","image":"<image>"{fields}}}"#))?, system, DIGEST) }
@@ -165,17 +155,12 @@ fn stranger(project: Option<&str>, name: &str) -> ContainerInspectResponse {
     }
 }
 
-/// The name a change acts on.
-fn acted_on(change: &Change) -> &str {
-    match change {
-        Change::Create(wanted) | Change::Recreate(wanted) => &wanted.name,
-        Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name,
-    }
-}
-
 /// Changes in one order, by the name each acts on, since no line orders a plan.
 fn settled(mut changes: Vec<Change>) -> Vec<Change> {
-    changes.sort_by(|one, other| acted_on(one).cmp(acted_on(other)));
+    changes.sort_by_cached_key(|change| match change {
+        Change::Create(wanted) | Change::Recreate(wanted) => wanted.name.clone(),
+        Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
+    });
     changes
 }
 
@@ -199,41 +184,6 @@ fn small() -> ContainerCreateBody {
             restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
             log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
             memory: Some(1_073_741_824),
-            ..HostConfig::default()
-        }),
-        ..ContainerCreateBody::default()
-    }
-}
-
-/// The create body of the byte half of trial 02 (`ARCHITECTURE.md` section 09), as `closures/row-21/src/main.rs` filled it: an image by digest, text past
-/// ASCII, exposed ports, a health check in nanoseconds, port bindings with an empty port and a null one, and a volume mount, beside labels, a restart policy,
-/// and three resources the hash clears.
-fn trial() -> ContainerCreateBody {
-    let bound = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
-    let mount = Mount { target: Some("/var/lib/postgresql".to_owned()), source: Some("zirbana.b.local.main".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
-    ContainerCreateBody {
-        image: Some("postgres@sha256:0123".to_owned()),
-        env: Some(vec!["POSTGRES_PASSWORD=x".to_owned(), "TZ=UTC \u{e9}\u{1f600}".to_owned()]),
-        cmd: Some(vec!["postgres".to_owned(), "-c".to_owned(), "shared_buffers=128MB".to_owned()]),
-        exposed_ports: Some(vec!["5432/tcp".to_owned(), "8080/tcp".to_owned()]),
-        stop_timeout: Some(10),
-        stop_signal: Some("SIGTERM".to_owned()),
-        labels: Some(labels([("zirbana.project", "v"), ("zirbana.name", "v"), ("zirbana.config-hash", "v"), ("zirbana.image", "v")])),
-        healthcheck: Some(HealthConfig {
-            test: Some(vec!["CMD".to_owned(), "pg_isready".to_owned()]),
-            interval: Some(30_000_000_000),
-            timeout: Some(5_000_000_000),
-            retries: Some(3),
-            start_period: Some(60_000_000_000),
-            start_interval: Some(1_000_000_000),
-        }),
-        host_config: Some(HostConfig {
-            memory: Some(68_719_476_736),
-            nano_cpus: Some(4_000_000_000),
-            memory_swap: Some(-1),
-            port_bindings: Some(HashMap::from([("5432/tcp".to_owned(), Some(vec![bound])), ("8080/tcp".to_owned(), None)])),
-            restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
-            mounts: Some(vec![mount]),
             ..HostConfig::default()
         }),
         ..ContainerCreateBody::default()
@@ -289,13 +239,48 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
     },
     "3a838d02e625e7d0a2163400bc108b7cb79cb938bdb36c05236afef19d505330"
 )]
-// The trial printed `393ad1b8…` over this body whole, on macOS and Linux, in a debug and a `dist` build (open row [21]); the same bytes with `Labels`,
-// `RestartPolicy`, `Memory`, `MemorySwap`, and `NanoCpus` taken out by hand:
+// The create body of the byte half of trial 02 (`ARCHITECTURE.md` section 09), as `closures/row-21/src/main.rs` filled it: an image by digest,
+// text past ASCII, exposed ports, a health check in nanoseconds, port bindings with an empty port and a null one, and a volume mount, beside labels,
+// a restart policy, and three resources the hash clears. The trial printed `393ad1b8…` over this body whole, on macOS and Linux, in a debug and a
+// `dist` build (open row [21]); the same bytes with `Labels`, `RestartPolicy`, `Memory`, `MemorySwap`, and `NanoCpus` taken out by hand:
 // printf '%s' '{"Cmd":["postgres","-c","shared_buffers=128MB"],"Env":["POSTGRES_PASSWORD=x","TZ=UTC é😀"],"ExposedPorts":{"5432/tcp":{},"8080/tcp":{}},' \
 //   '"Healthcheck":{"Interval":30000000000,"Retries":3,"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","pg_isready"],"Timeout":5000000000},' \
 //   '"HostConfig":{"Mounts":[{"Source":"zirbana.b.local.main","Target":"/var/lib/postgresql","Type":"volume"}],' \
 //   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":""}],"8080/tcp":null}},"Image":"postgres@sha256:0123","StopSignal":"SIGTERM","StopTimeout":10}' | shasum -a 256
-#[case::trial_of_the_byte_half(trial(), "b5e1b1b8393d7cd3c882577ee88840e410b9265e29f758ba95ce4d3ffc2fd402")]
+#[case::trial_of_the_byte_half(
+    {
+        let bound = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
+        let mount = Mount { target: Some("/var/lib/postgresql".to_owned()), source: Some("zirbana.b.local.main".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
+        ContainerCreateBody {
+            image: Some("postgres@sha256:0123".to_owned()),
+            env: Some(vec!["POSTGRES_PASSWORD=x".to_owned(), "TZ=UTC \u{e9}\u{1f600}".to_owned()]),
+            cmd: Some(vec!["postgres".to_owned(), "-c".to_owned(), "shared_buffers=128MB".to_owned()]),
+            exposed_ports: Some(vec!["5432/tcp".to_owned(), "8080/tcp".to_owned()]),
+            stop_timeout: Some(10),
+            stop_signal: Some("SIGTERM".to_owned()),
+            labels: Some(labels([("zirbana.project", "v"), ("zirbana.name", "v"), ("zirbana.config-hash", "v"), ("zirbana.image", "v")])),
+            healthcheck: Some(HealthConfig {
+                test: Some(vec!["CMD".to_owned(), "pg_isready".to_owned()]),
+                interval: Some(30_000_000_000),
+                timeout: Some(5_000_000_000),
+                retries: Some(3),
+                start_period: Some(60_000_000_000),
+                start_interval: Some(1_000_000_000),
+            }),
+            host_config: Some(HostConfig {
+                memory: Some(68_719_476_736),
+                nano_cpus: Some(4_000_000_000),
+                memory_swap: Some(-1),
+                port_bindings: Some(HashMap::from([("5432/tcp".to_owned(), Some(vec![bound])), ("8080/tcp".to_owned(), None)])),
+                restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
+                mounts: Some(vec![mount]),
+                ..HostConfig::default()
+            }),
+            ..ContainerCreateBody::default()
+        }
+    },
+    "b5e1b1b8393d7cd3c882577ee88840e410b9265e29f758ba95ce4d3ffc2fd402"
+)]
 // printf '%s' '{"StopTimeout":9007199254740991}' | shasum -a 256
 #[case::largest_safe_integer(ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_991), ..ContainerCreateBody::default() }, "d8edf5f6a4d3d968993e492f2cfe0433784f8bd27859c2b2d508a2a9abe16392")]
 fn create_body_hashes_to_the_digest_of_its_rfc8785_bytes(#[case] body: ContainerCreateBody, #[case] digest: &str) -> Result<(), Box<dyn Error>> {
@@ -303,11 +288,15 @@ fn create_body_hashes_to_the_digest_of_its_rfc8785_bytes(#[case] body: Container
     Ok(())
 }
 
-#[test]
-fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes() {
-    // 2^53 + 1 is odd and past 2^53, so no `f64` holds it, and RFC 8785 writes every number as one (DESIGN [214], `serde_jcs` 0.4.0 `src/lib.rs:261-266`).
-    let body = ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_993), ..ContainerCreateBody::default() };
-    assert!(config_hash(&body).is_err(), "DESIGN [214]: body {body:?}");
+#[rstest]
+#[case::above(9_007_199_254_740_993)]
+#[case::below(-9_007_199_254_740_993)]
+fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes(#[case] stop_timeout: i64) {
+    // 2^53 + 1 is odd and past 2^53, so no `f64` holds it, and RFC 8785 writes every number as one (DESIGN [214]): `serde_jcs` 0.4.0 refuses it at
+    // `src/lib.rs:261-266` and hands its refusal to `serde_json` as data at `src/lib.rs:180-193`.
+    let body = ContainerCreateBody { stop_timeout: Some(stop_timeout), ..ContainerCreateBody::default() };
+    let refused = config_hash(&body).map_err(|error| (error.classify(), error.to_string()));
+    assert_eq!(refused, Err((Category::Data, "integer outside safe range".to_owned())), "DESIGN [214]: body {body:?}");
 }
 
 // --- [HASH_COVERS]
@@ -334,9 +323,16 @@ fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[v
     let (body, host) = (&wanted.body, host(&wanted.body));
     assert_eq!(wanted.name, "zirbana.tools.local.search", "DESIGN [213] on {system:?}");
     assert_eq!(body.image.as_deref(), Some("<image>"), "DESIGN [214]: the image as its row writes it, on {system:?}");
-    let hash = config_hash(body)?;
-    let want = labels([("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash.as_str()), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")]);
-    assert_eq!(body.labels, Some(want), "DESIGN [212], [217], and [380], and no other label, on {system:?}");
+    // The body's RFC 8785 bytes with its labels and restart policy cleared, by hand, `"ExtraHosts":["host.docker.internal:host-gateway"],` first in
+    // `HostConfig` on Linux:
+    // printf '%s' '{"HostConfig":{"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local"},"Image":"<image>",' \
+    //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopTimeout":10}' | shasum -a 256
+    let hash = match system {
+        System::Mac => "479ce70a20b23890c70d4f861bfe1f62a820534c0cd07a339f0ff505f442184c",
+        System::Linux => "feca0cf89b3245e27489745d408b576d80a2c2bba245f3d13790a60e7656a161",
+    };
+    let want = labels([("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")]);
+    assert_eq!(body.labels, Some(want), "DESIGN [212], [214], [217], and [380], and no other label, on {system:?}");
     assert_eq!(reads(host.restart_policy), (Some(RestartPolicyNameEnum::UNLESS_STOPPED), 0), "DESIGN 08.2[02]: `'always'` is `unless-stopped`, on {system:?}");
     assert_eq!(host.auto_remove, None, "DESIGN [379]: a stable container is kept after it stops, on {system:?}");
     assert_eq!(host.log_config.and_then(|log| log.typ).as_deref(), Some("local"), "DESIGN [211] and 08.2: Docker's `local` driver, on {system:?}");
@@ -371,9 +367,14 @@ fn full_container_reaches_docker_as_it_states() -> Result<(), Box<dyn Error>> {
     assert_eq!(reads(host.restart_policy), (Some(RestartPolicyNameEnum::ON_FAILURE), 3), "DESIGN 08.2[02] and [03]: `on-failure:3`");
     assert_eq!(host.log_config.and_then(|log| log.typ).as_deref(), Some("local"), "DESIGN [211]");
     assert_eq!(host.extra_hosts, Some(vec!["host.docker.internal:host-gateway".to_owned()]), "DESIGN [256]: the one alias the engine adds on Linux");
-    let hash = config_hash(body)?;
-    let want = labels([("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash.as_str()), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")]);
-    assert_eq!(body.labels, Some(want), "DESIGN [212] and [214]: the hash label holds the hash of its own body");
+    // printf '%s' '{"Cmd":["search","--serve"],"Env":["CACHE=off","LOG=warn"],"Healthcheck":{"Interval":30000000000,"Retries":3,' \
+    //   '"StartInterval":1000000000,"StartPeriod":30000000000,"Test":["CMD","search","--check"],"Timeout":5000000000},' \
+    //   '"HostConfig":{"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local"},' \
+    //   '"Image":"<image>","NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopSignal":"SIGINT","StopTimeout":2}' \
+    //   | shasum -a 256
+    let hash = "709af92076f59a77c6e97916c5eddfb66528e552d9f7a63127d88700d0bd5c1e";
+    let want = labels([("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")]);
+    assert_eq!(body.labels, Some(want), "DESIGN [212] and [214]: the hash label holds the digest of its body's RFC 8785 bytes");
     Ok(())
 }
 
@@ -444,12 +445,12 @@ fn restart_attempts_and_an_expiring_lifetime_leave_the_config_hash(#[case] field
 }
 
 #[rstest]
-#[case::stable_by_default("", "stable", None)]
-#[case::stable_stated(r#","lifetime":"stable""#, "stable", None)]
-#[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, "expiring", None)]
-#[case::expiring_renewed_by_activity(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#, "expiring", Some("activity"))]
-#[case::ephemeral(r#","lifetime":"ephemeral""#, "ephemeral", None)]
-fn every_container_carries_its_lifetime_and_a_stated_renewal_as_labels(#[case] fields: &str, #[case] lifetime: &str, #[case] renew: Option<&str>) -> Result<(), Box<dyn Error>> {
+#[case::stable_by_default("", "stable")]
+#[case::stable_stated(r#","lifetime":"stable""#, "stable")]
+#[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, "expiring")]
+#[case::expiring_renewed_by_activity(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#, "expiring", "activity")]
+#[case::ephemeral(r#","lifetime":"ephemeral""#, "ephemeral")]
+fn every_container_carries_its_lifetime_and_a_stated_renewal_as_labels(#[case] fields: &str, #[case] lifetime: &str, #[case(opt)] renew: Option<&str>) -> Result<(), Box<dyn Error>> {
     let wanted = search(fields, System::Linux)?;
     assert_eq!(label(&wanted.body, "zirbana.lifetime")?, lifetime, "DESIGN [380]: the lifetime's word, fields: {fields}");
     assert_eq!(wanted.body.labels.as_ref().and_then(|labels| labels.get("zirbana.renew")).map(String::as_str), renew, "DESIGN [212] and [380]: fields: {fields}");
@@ -479,12 +480,11 @@ fn stop_time_reaches_docker_rounded_up_to_whole_seconds(#[case] fields: &str, #[
 
 #[rstest]
 fn stated_stop_signal_reaches_docker_as_sig_and_its_name(
-    #[values(("HUP", "SIGHUP"), ("INT", "SIGINT"), ("QUIT", "SIGQUIT"), ("KILL", "SIGKILL"), ("USR1", "SIGUSR1"), ("USR2", "SIGUSR2"), ("TERM", "SIGTERM"), ("WINCH", "SIGWINCH"))] signal: (
+    #[values(("HUP", "SIGHUP"), ("INT", "SIGINT"), ("QUIT", "SIGQUIT"), ("KILL", "SIGKILL"), ("USR1", "SIGUSR1"), ("USR2", "SIGUSR2"), ("TERM", "SIGTERM"), ("WINCH", "SIGWINCH"))] (stated, docker): (
         &str,
         &str,
     ),
 ) -> Result<(), Box<dyn Error>> {
-    let (stated, docker) = signal;
     let wanted = search(&format!(r#","keep":{{"stop":{{"signal":"{stated}"}}}}"#), System::Linux)?;
     // DESIGN [378]: written only where `keep` states one, so a stated `TERM` is written where none states nothing.
     assert_eq!(wanted.body.stop_signal.as_deref(), Some(docker), "stated signal {stated}");
@@ -716,7 +716,7 @@ proptest! {
     ) {
         let body = ContainerCreateBody { image: Some(image.clone()), env: Some(env.clone()), ..small() };
         let hash = config_hash(&body)?;
-        prop_assert!(hash.len() == 64 && hash.bytes().all(|digit| digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit)), "hash {} of {:?}", hash, body);
+        prop_assert!(hash.len() == 64 && hash.bytes().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')), "hash {} of {:?}", hash, body);
         let moved = config_hash(&ContainerCreateBody { image: Some(format!("{image}{suffix}")), ..body.clone() })?;
         prop_assert_ne!(&hash, &moved);
         let added = config_hash(&ContainerCreateBody { env: Some(env.into_iter().chain(["EXTRA=1".to_owned()]).collect()), ..body })?;
@@ -732,9 +732,10 @@ proptest! {
         prop_assert_eq!(wanted.body.env, Some(env.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>()));
     }
 
-    /// Every stop time reaches Docker as the least whole count of seconds that holds it (decision 220).
+    /// Every stop time reaches Docker as the least whole count of seconds that holds it (decision 220), a whole count of seconds drawn as often as
+    /// any time, since a uniform draw of nanoseconds meets one once in a billion.
     #[test]
-    fn every_stop_time_reaches_docker_rounded_up(nanoseconds in 1_u64..=86_400_000_000_000) {
+    fn every_stop_time_reaches_docker_rounded_up(nanoseconds in prop_oneof![(1_u64..=86_400).prop_map(|seconds| seconds * 1_000_000_000), 1_u64..=86_400_000_000_000]) {
         let wanted = search(&format!(r#","keep":{{"stop":{{"within":"{nanoseconds}ns"}}}}"#), System::Linux).map_err(|error| TestCaseError::fail(error.to_string()))?;
         let seconds = u128::try_from(wanted.body.stop_timeout.ok_or_else(|| TestCaseError::fail("no stop timeout"))?)?;
         // A whole count `s` holds the time when `s` seconds reach it, and is least when `s - 1` seconds fall short of it.
