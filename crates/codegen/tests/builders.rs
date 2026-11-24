@@ -480,25 +480,35 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word
             "properties": {
                 "id": { "$ref": "#/$defs/Id_instance", "x-zirbana": "identity" },
                 "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } },
+                "spare": { "anyOf": [{ "$ref": "#/$defs/Part" }, { "type": "null" }], "x-zirbana": { "uncalled": "Request" } },
             },
             "required": ["id", "part"],
             "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["part", "id"] } },
+        },
+        "Rack": {
+            "type": "object",
+            "properties": { "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } },
+            "required": ["part"],
+            "x-zirbana": { "builder": { "name": "rack", "module": "zirbana/hetzner", "positional": ["part"] } },
         },
         "Id_instance": { "type": "string", "x-zirbana": { "kind": "instance" } },
         "Part": { "enum": ["postgres", "bucket", "cache"], "type": "string" },
     }));
     let calls = r#"
 import { bucket, cache, instance, postgres } from "./generated/zirbana.ts";
-console.log(JSON.stringify([instance(postgres, "main"), instance(cache, "sessions"), instance(bucket, "files")]));
+import { hetzner } from "./generated/zirbana/hetzner.ts";
+console.log(JSON.stringify([instance(postgres, "main"), instance(cache, "sessions", { spare: postgres }), instance(bucket, "files"), hetzner.rack(cache)]));
 "#;
     assert_eq!(
         ran(&description, calls)?,
         Ok(json!([
             { "part": "postgres", "id": "instance:main" },
-            { "part": "cache", "id": "instance:sessions" },
+            { "part": "cache", "id": "instance:sessions", "spare": "postgres" },
             { "part": "bucket", "id": "instance:files" },
+            { "part": "cache" },
         ])),
-        "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by"
+        "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by, an optional one left out where absent, and a vendor's \
+         builder taking the root's builders"
     );
     let wrong = r#"
 import { instance, postgres, queue } from "./generated/zirbana.ts";
@@ -1391,6 +1401,12 @@ fn builder_name_repeated_in_one_module_is_refused_naming_module_and_builder(#[ca
 #[case::uncalled_word_no_builder_makes(
     rooted(&json!({ "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } }), &json!([]), &json!({
         "Part": { "enum": ["cache", "valkey"], "type": "string" },
+        "Request": { "oneOf": [{ "const": "cache", "type": "string", "x-zirbana": { "builder": { "name": "cache", "module": "zirbana", "positional": [] } } }] },
+    })),
+    ("backend", "part", Fault::Uncalled),
+)]
+#[case::uncalled_of_text(
+    rooted(&json!({ "part": { "type": "string", "x-zirbana": { "uncalled": "Request" } } }), &json!([]), &json!({
         "Request": { "oneOf": [{ "const": "cache", "type": "string", "x-zirbana": { "builder": { "name": "cache", "module": "zirbana", "positional": [] } } }] },
     })),
     ("backend", "part", Fault::Uncalled),

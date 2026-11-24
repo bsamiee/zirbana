@@ -82,7 +82,7 @@ def test_app_on_files_and_each_lifetime_word_print_what_a_writer_states(capsys: 
         pytest.param('from zirbana import container\nc = container("a", "img")\n', "too-many-positional-arguments", id="keyword_by_position"),
         pytest.param('from zirbana import backend\nb = backend(backend="tools")\n', "positional-only-parameter-as-kwarg", id="positional_by_keyword"),
         pytest.param('from zirbana import container\nc = container("a", image="img", keep={"backoff": "10s"})\n', "unknown-typed-dict-constructor-key", id="key_of_no_field"),
-        pytest.param('from zirbana import app\na = app("web")\n', "missing-argument", id="required_positional_left_out"),
+        pytest.param('from zirbana import daemon\nd = daemon(command=("x",))\n', "missing-argument", id="required_positional_left_out"),
         pytest.param('from zirbana import container\nc = container("a")\n', "missing-argument", id="required_keyword_left_out"),
         pytest.param('from zirbana import container\nc = container("a", image="img", bogus=1)\n', "unknown-argument", id="keyword_of_no_field"),
         pytest.param('from zirbana import app\na = app("docs", {"files": {}})\n', "invalid-argument-type", id="required_key_of_a_record_left_out"),

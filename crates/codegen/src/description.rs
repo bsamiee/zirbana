@@ -2,7 +2,7 @@
 //! and each identity with the shape of the things of its kind.
 
 use core::{iter, ptr};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -363,6 +363,9 @@ pub(crate) fn valued<'read, 'description>(read: &'read Description<'description>
     }
 }
 
+/// Whether the builder whose record holds the map `node` attaches a reference to each of its values, as an attach role marks it.
+pub(crate) const fn attaching(node: &Node<'_>) -> bool { matches!(node.role, Some(Role::Attach(_))) }
+
 /// Each word `node` admits, through unions and named shapes.
 fn words<'description>(read: &Description<'description>, node: &Node<'description>) -> Vec<&'description str> {
     match &node.shape {
@@ -447,7 +450,7 @@ pub(crate) struct Description<'description> {
 }
 
 /// Reads every shape and builder the description declares, at its root and under `$defs`, each builder of a union among its variants.
-pub(crate) fn read(description: &Value) -> Result<Description<'_>, CodegenError> {
+pub(crate) fn read<'description>(description: &'description Value) -> Result<Description<'description>, CodegenError> {
     /// Places each field of the shape `node` holds as builder `name` declares it, with each map below its record a key role marks: each its record
     /// prints the keys of, with the map and the values it prints, and each no other builder stands above, with its key. The fields it takes by
     /// position come first, then each key of its options and each kernel value.
@@ -632,47 +635,37 @@ pub(crate) fn read(description: &Value) -> Result<Description<'_>, CodegenError>
         .map(|(name, word)| makers.get(word).map(|(shape, field, tagged)| (*name, Kind { word, shape, field, tagged: *tagged })).ok_or_else(|| CodegenError::Kind { kind: (*word).to_owned() }))
         .try_collect::<BTreeMap<_, _>>()?;
     // A shape built in one module sits in it, and one built in several, which no vendor's module owns, sits in the first.
-    let homes = builders.iter().fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut homes, (module, builder)| {
-        homes.entry(builder.shape).or_default().insert(*module);
-        homes
-    });
     let first = builders.iter().map(|(module, _)| *module).min();
+    let home = |name: &str| {
+        let mut homes = builders.iter().filter(|(_, builder)| builder.shape == name).map(|(module, _)| *module);
+        homes.next().filter(|module| homes.all(|other| other == *module)).or(first)
+    };
+    let shapes = shapes.into_iter().filter(|(name, _)| !identities.contains_key(name)).filter_map(|(name, node)| home(name).map(|module| (name, (module, node)))).collect();
     // Two builders of one name in one module are one where one returns a word of its shape and the other, of another shape, a form tagged by that word with one
     // plain argument and options after it: that builder returns the word where its argument and options are absent. Any other two are refused.
-    let modules = builders.into_iter().try_fold(BTreeMap::<_, Vec<Builder<'_>>>::new(), |mut modules, (module, builder)| {
+    let joined = |said: &Builder<'description>, record: &mut Builder<'description>| match (&said.made, &mut record.made) {
+        (Made::Word(word), Made::Record { tag: Some(Tag { key, word: held @ None }), fields }) if key == word && worded(fields) => {
+            *held = Some(Node { doc: said.doc, role: None, shape: Shape::Word(word) });
+            true
+        }
+        (Made::Word(_) | Made::Record { tag: _, fields: _ }, Made::Word(_) | Made::Record { tag: _, fields: _ }) => false,
+    };
+    let modules = builders.into_iter().try_fold(BTreeMap::<_, Vec<Builder<'_>>>::new(), |mut modules, (module, mut builder)| {
         let held = modules.entry(module).or_default();
         let found = held.iter().position(|other| other.name == builder.name);
-        let Some((index, other)) = found.and_then(|index| held.try_remove(index).map(|other| (index, other))) else {
+        let Some((index, mut other)) = found.and_then(|index| held.try_remove(index).map(|other| (index, other))) else {
             held.push(builder);
             return Ok(modules);
         };
-        let joined = match (other, builder) {
-            (
-                Builder { name: _, doc, shape: _, form: _, made: Made::Word(word), keyed: _, attached: _ },
-                Builder { name, doc: own, shape, form, made: Made::Record { tag: Some(Tag { key, word: None }), fields }, keyed, attached: attaching },
-            )
-            | (
-                Builder { name, doc: own, shape, form, made: Made::Record { tag: Some(Tag { key, word: None }), fields }, keyed, attached: attaching },
-                Builder { name: _, doc, shape: _, form: _, made: Made::Word(word), keyed: _, attached: _ },
-            ) if key == word && worded(&fields) => Builder {
-                name,
-                doc: own,
-                shape,
-                form,
-                made: Made::Record { tag: Some(Tag { key, word: Some(Node { doc, role: None, shape: Shape::Word(word) }) }), fields },
-                keyed,
-                attached: attaching,
-            },
-            (
-                Builder { name: _, doc: _, shape: _, form: _, made: Made::Word(_) | Made::Record { tag: _, fields: _ }, keyed: _, attached: _ },
-                Builder { name, doc: _, shape: _, form: _, made: Made::Word(_) | Made::Record { tag: _, fields: _ }, keyed: _, attached: _ },
-            ) => return Err(CodegenError::Duplicate { module: module.to_owned(), builder: name.to_owned() }),
-        };
-        held.insert(index, joined);
+        if joined(&other, &mut builder) {
+            held.insert(index, builder);
+        } else if joined(&builder, &mut other) {
+            held.insert(index, other);
+        } else {
+            return Err(CodegenError::Duplicate { module: module.to_owned(), builder: builder.name.to_owned() });
+        }
         Ok(modules)
     })?;
-    let home = |name: &str| homes.get(name).filter(|held| held.len() == 1).and_then(BTreeSet::first).copied().or(first);
-    let shapes = shapes.into_iter().filter(|(name, _)| !identities.contains_key(name)).filter_map(|(name, node)| home(name).map(|module| (name, (module, node)))).collect();
     let read = Description { shapes, modules, identities, attached, keys };
     // A field that takes builders uncalled is refused where a word it holds no builder of that role's shape makes.
     let mut fields = read.modules.values().flatten().flat_map(|builder| placing(&builder.made).iter().map(move |(field, placed, _)| (builder.name, *field, &placed.node)));

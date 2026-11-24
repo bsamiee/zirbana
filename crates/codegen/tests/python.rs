@@ -816,18 +816,14 @@ fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prin
     );
     let check = r#"
 import json
-from collections.abc import Mapping
-def rows(app: g.App) -> Mapping[str, g.Process]:
-    held = app["processes"]
-    assert held is not None
-    return held
 portfolio = g.app("portfolio", processes={"web": {"port": 3000}, "work": {"entry": "w.js"}})
+apps: list[g.App] = [portfolio, g.app("bare")]
 assert json.loads(json.dumps(portfolio)) == {"id": "app:portfolio", "processes": {"web": {"port": 3000}, "work": {"entry": "w.js"}}}, portfolio
-assert g.place(rows(portfolio)["work"], "box") == {"process": {"app": "app:portfolio", "process": "work"}, "machine": "box"}
+assert g.place(portfolio["processes"]["work"], "box") == {"process": {"app": "app:portfolio", "process": "work"}, "machine": "box"}
 row: g.Process = {"port": 1}
 both = [g.app("first", processes={"web": row}), g.app("second", processes={"web": row})]
-assert [g.place(rows(app)["web"], "one")["process"] for app in both] == [{"app": "app:first", "process": "web"}, {"app": "app:second", "process": "web"}]
-assert [g.route(rows(portfolio)["web"]), g.route(g.container("search"))] == [{"target": {"app": "app:portfolio", "process": "web"}}, {"target": "container:search"}]
+assert [g.place(app["processes"]["web"], "one")["process"] for app in both] == [{"app": "app:first", "process": "web"}, {"app": "app:second", "process": "web"}]
+assert [g.route(portfolio["processes"]["web"]), g.route(g.container("search"))] == [{"target": {"app": "app:portfolio", "process": "web"}}, {"target": "container:search"}]
 try:
     g.place({"port": 1}, "box")
 except AttributeError:
@@ -838,9 +834,11 @@ else:
     assert_eq!(
         imported(&description, check)?,
         Ok(()),
-        "the app printed by `json` with no reference, each place and route printing the reference of its row, one row passed to two apps carrying each app's, \
-         and a row no app returned refused as it is read"
+        "the app printed by `json` with no reference, each place and route printing the reference of its row named off the app that states it, as SHAPE.md \
+         section 03.5 draws `place(portfolio.processes.work, box)`, one row passed to two apps carrying each app's, and a row no app returned refused as it is read"
     );
+    let wrong = "\ng.place(g.app(\"bare\")[\"processes\"][\"web\"], \"box\")\n";
+    assert_eq!(imported(&description, wrong)?, Err(BTreeSet::from([2])), "a process of an app stating none, refused");
     Ok(())
 }
 
@@ -974,18 +972,35 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word
             "properties": {
                 "id": { "$ref": "#/$defs/Id_instance", "x-zirbana": "identity" },
                 "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } },
+                "spare": { "anyOf": [{ "$ref": "#/$defs/Part" }, { "type": "null" }], "x-zirbana": { "uncalled": "Request" } },
             },
             "required": ["id", "part"],
             "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["part", "id"] } },
+        },
+        "Rack": {
+            "type": "object",
+            "properties": { "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } },
+            "required": ["part"],
+            "x-zirbana": { "builder": { "name": "rack", "module": "zirbana/hetzner", "positional": ["part"] } },
         },
         "Id_instance": { "type": "string", "x-zirbana": { "kind": "instance" } },
         "Part": { "enum": ["postgres", "bucket", "cache"], "type": "string" },
     }));
     let check = r#"
-built = [g.instance(g.postgres, "main"), g.instance(g.cache, "sessions"), g.instance(g.bucket, "files")]
-assert built == [{"part": "postgres", "id": "instance:main"}, {"part": "cache", "id": "instance:sessions"}, {"part": "bucket", "id": "instance:files"}], built
+built = [g.instance(g.postgres, "main"), g.instance(g.cache, "sessions", spare=g.postgres), g.instance(g.bucket, "files"), g.hetzner.rack(g.cache)]
+assert built == [
+    {"part": "postgres", "id": "instance:main", "spare": None},
+    {"part": "cache", "id": "instance:sessions", "spare": "postgres"},
+    {"part": "bucket", "id": "instance:files", "spare": None},
+    {"part": "cache"},
+], built
 "#;
-    assert_eq!(imported(&description, check)?, Ok(()), "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by");
+    assert_eq!(
+        imported(&description, check)?,
+        Ok(()),
+        "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by, an optional one `None` where absent, and a vendor's builder \
+         taking the root's builders"
+    );
     let wrong = "\ng.instance(g.queue, \"jobs\")\ng.instance(\"postgres\", \"main\")\ng.instance(g.postgres(), \"main\")\n";
     assert_eq!(imported(&description, wrong)?, Err(BTreeSet::from([2, 3, 4])), "a builder of a word the field does not hold, the word as text, and the builder called, each refused");
     Ok(())

@@ -48,14 +48,14 @@ expression: members
   "zirbana-codegen": {
     "dependencies": 10,
     "files": 8,
-    "lines": 3980,
-    "wide_lines": 277,
+    "lines": 4025,
+    "wide_lines": 284,
     "structs": 10,
     "enums": 13,
     "variants": 54,
     "traits": 0,
     "aliases": 2,
-    "functions": 104,
+    "functions": 106,
     "long_functions": 6,
     "public": 10
   },

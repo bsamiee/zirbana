@@ -113,14 +113,16 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
 /// requires and which leaves no binding at run time.
 fn named(read: &Description<'_>, module: &str, name: &str) -> js::Tokens {
     match read.shapes.get(name) {
-        Some((home, _)) if home != &module => {
-            let up = match module.matches('/').count() {
-                0 => "./".to_owned(),
-                depth => "../".repeat(depth),
-            };
-            quote!($(js::import(format!("{up}{home}.ts"), format!("type {name}")).with_alias(name)))
-        }
+        Some((home, _)) if home != &module => quote!($(js::import(path(module, home), format!("type {name}")).with_alias(name))),
         Some(_) | None => quote!($name),
+    }
+}
+
+/// The path by which `module` imports `home`, another module of the package.
+fn path(module: &str, home: &str) -> String {
+    match module.matches('/').count() {
+        0 => format!("./{home}.ts"),
+        depth => format!("{}{home}.ts", "../".repeat(depth)),
     }
 }
 
@@ -154,17 +156,7 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
     let fields = description::placing(made);
     let kernel = kernel(module);
     // A builder as a value this module reads, imported from the module that exports it where that is another.
-    let builder = |home: &str, exported: &str| {
-        if home == module {
-            quote!($exported)
-        } else {
-            let up = match module.matches('/').count() {
-                0 => "./".to_owned(),
-                depth => "../".repeat(depth),
-            };
-            quote!($(js::import(format!("{up}{home}.ts"), exported)))
-        }
-    };
+    let builder = |home: &str, exported: &str| if home == module { quote!($exported) } else { quote!($(js::import(path(module, home), exported))) };
     // What the builder prints for the field `placed`, which the writer passes as `value`, where it refers to things or takes builders: the identity field of each
     // thing, the reference attached to each row, or the word of the builder passed, none where it prints that value as passed.
     let picked = |placed: &Field<'_>, value: &js::Tokens| {

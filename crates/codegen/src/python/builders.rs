@@ -71,7 +71,12 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
             Shape::Record(fields) => {
                 let child_of = |key, field: &Field<'_>| child(name, form && fields.len() == 1 && matches!(field.node.shape, Shape::Record(_)), key);
                 let placed = fields.iter().map(|(key, field)| (*key, field, child_of(key, field))).collect::<Vec<_>>();
-                let stated = |required, ty| if required { ty } else { quote!($(python::import("typing", "NotRequired"))[$ty | None]) };
+                // A map a builder attaches references to is read-only, so the class of the record that builder returns narrows it.
+                let stated = |field: &Field<'_>, ty| match (field.required, description::attaching(&field.node)) {
+                    (true, _) => ty,
+                    (false, false) => quote!($(python::import("typing", "NotRequired"))[$ty | None]),
+                    (false, true) => quote!($(python::import("typing", "NotRequired"))[$(python::import("typing", "ReadOnly"))[$ty | None]]),
+                };
                 let documented = node.doc.is_some_and(|doc| !doc.is_empty());
                 let spoken = |key: &str| {
                     !key.is_empty()
@@ -85,13 +90,13 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
                             $(docstring(node.doc.into_iter().flat_map(str::lines)))
                             $(if documented && !fields.is_empty() { $['\n'] })
                             $(for (key, field, held) in &placed join ($['\r']) =>
-                                $(*key): $(stated(field.required, typed(read, module, Some(module), &field.node, false, held)))
+                                $(*key): $(stated(field, typed(read, module, Some(module), &field.node, false, held)))
                                 $(docstring(field.node.doc.into_iter().flat_map(str::lines)))
                             )
                             $(if !documented && fields.is_empty() { pass })
                     }
                 } else {
-                    let entries = placed.iter().map(|(key, field, held)| quote!($(quoted(*key)): $(stated(field.required, quote!(_$held)))));
+                    let entries = placed.iter().map(|(key, field, held)| quote!($(quoted(*key)): $(stated(field, quote!(_$held)))));
                     quote! {
                         $(for (_, field, held) in &placed join ($['\r']) => type _$held = $(typed(read, module, Some(module), &field.node, false, held)))
                         $name = $(python::import("typing", "TypedDict"))($(quoted(name)), {$(for entry in entries join (, ) => $entry)})
@@ -406,8 +411,9 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
     };
     let returns = returned(built);
     // A builder that returns a word where its argument and options are absent takes an overload for each way it is called, each with its doc.
-    let (head, bare) = match (unit, positional.first()) {
-        (Some((key, said)), Some((parameter, _, _, ty))) => {
+    let narrowing = attaching.iter().filter_map(|(field, _)| fields.iter().find(|(placed, held, _)| placed == field && !held.required)).collect::<Vec<_>>();
+    let (head, bare) = match (unit, positional.first(), made, narrowing.as_slice()) {
+        (Some((key, said)), Some((parameter, _, _, ty)), Made::Word(_) | Made::Record { tag: _, fields: _ }, _) => {
             let overload = python::import("typing", "overload");
             let literal = quote!($(python::import("typing", "Literal"))[$(quoted(key))]);
             let body = |lines: Vec<&str>| if lines.is_empty() { quote!(...) } else { docstring(lines) };
@@ -431,7 +437,30 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
                 Some(quote!($literal |$[' '])),
             )
         }
-        (Some(_) | None, _) => (python::Tokens::new(), None),
+        // A builder that attaches references to maps its writer may leave out takes an overload for a call that passes each, returning a class of the record it
+        // returns that holds each, beside one for every other call, so a writer names a row of a map it passed with no test for its absence.
+        (None, _, Made::Record { tag: None, fields: _ }, [_, ..]) => {
+            let overload = python::import("typing", "overload");
+            let narrowed = format!("{context}{}", fmt::from_fn(|out| narrowing.iter().try_for_each(|(field, _, _)| write!(out, "{}", AsUpperCamelCase(field)))));
+            let present = |parameter: &str| narrowing.iter().any(|(field, _, _)| spelled(field) == parameter);
+            let passing = options.iter().map(|(parameter, meaning, required, ty)| stated(&(parameter.clone(), *meaning, *required || present(parameter), ty.clone())));
+            let every = positional.iter().map(stated).chain(positional.first().map(|_| quote!(/))).chain(options.first().map(|_| quote!(*))).chain(passing);
+            let head = quote! {
+                class $(&narrowed)($(named(module, owner, context.clone()))):
+                    $(for (field, placed, _) in &narrowing join ($['\r']) =>
+                        $(*field): $(python::import("typing", "ReadOnly"))[$(typed(read, module, owner, &placed.node, false, &child(&context, false, field)))]
+                    )
+                $['\n']
+                @$(&overload)
+                def $(spelled(name))($(for parameter in every join (, ) => $parameter)) -> $(&narrowed):
+                    ...
+                @$(&overload)
+                def $(spelled(name))($(for parameter in parameters.clone() join (, ) => $parameter)) -> $(&returns):
+                    ...
+            };
+            (head, None)
+        }
+        (Some(_) | None, _, Made::Word(_) | Made::Record { tag: _, fields: _ }, _) => (python::Tokens::new(), None),
     };
     quote! {
         $head
