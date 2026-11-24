@@ -160,16 +160,16 @@ expression: members
     "public": 11
   },
   "zirbana-worker": {
-    "dependencies": 0,
-    "files": 5,
-    "lines": 12,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "dependencies": 3,
+    "files": 6,
+    "lines": 258,
+    "structs": 2,
+    "enums": 4,
+    "variants": 8,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
-    "public": 0
+    "functions": 14,
+    "public": 15
   },
   "zirbana-worker-c": {
     "dependencies": 1,

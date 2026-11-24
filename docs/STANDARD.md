@@ -59,11 +59,11 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [06]   | File calls, and walks under ignore files | `fs-err`, `ignore`                                     | In use, in tests                                                                   |
 |  [07]   | Words of a fieldless enum                | `derive_more`                                          | In use                                                                             |
 |  [08]   | Checked names and identifiers            | `nutype`, `newtype-uuid`                               | `nutype` in use, `newtype-uuid` named, phase 3                                     |
-|  [09]   | Time, durations, cron, sizes             | `jiff`, `croner`, `bytesize`                           | Named, phase 1                                                                     |
+|  [09]   | Time, durations, cron, sizes             | `jiff`, `croner`, `bytesize`                           | In use                                                                             |
 |  [10]   | Schema of the interface description      | `schemars`                                             | In use                                                                             |
 |  [11]   | Arguments and exit status                | `clap`, `sysexits`                                     | In use                                                                             |
 |  [12]   | Variable names from keys                 | `heck`                                                 | Named, phase 3                                                                     |
-|  [13]   | Generated cases                          | `proptest`                                             | Named, phase 4                                                                     |
+|  [13]   | Generated cases                          | `proptest`                                             | In use                                                                             |
 |  [14]   | Docker Engine API                        | `bollard`                                              | Named, phase 5                                                                     |
 |  [15]   | Hashed bytes of a Docker object          | `serde_json_canonicalizer`                             | Named, phase 5, with trial [02]                                                    |
 |  [16]   | Property lists of launchd                | `plist`, through `serde`                               | Named, phase 5                                                                     |
@@ -71,7 +71,7 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [18]   | Async runtime, tasks, streams            | `tokio`, `tokio-util`, `futures`                       | Named, phase 5                                                                     |
 |  [19]   | PostgreSQL queue store                   | pgmq's SQL functions through `sqlx`                    | Named, worker track: the `pgmq` crate needs `chrono` and a license the bans refuse |
 |  [20]   | Valkey stream store                      | `redis` at its release candidate                       | Named, worker track: `fred` was last released 2025-02-27 and types no `IFEQ`       |
-|  [21]   | Retry schedules                          | `backon`                                               | Named, worker track                                                                |
+|  [21]   | Retry schedules                          | None: a closed form in `worker`                        | In use: `backon` steps an iterator through an `f32` factor                         |
 |  [22]   | Node, Python, and C# bindings            | `napi`, `pyo3`, `csbindgen`                            | Named, worker track                                                                |
 |  [23]   | SSH and SFTP                             | `russh`, `russh-sftp`                                  | Named, phase 7                                                                     |
 |  [24]   | Bucket, and the lock of a unit           | `object_store`, `PutMode::Create`                      | Named, phase 7, with trial [04]                                                    |
@@ -148,7 +148,7 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [09]   | Acts and MCP         | Step [06]                                                                                                                 |         |           |          |
 |  [10]   | Breadth              | Step [07]                                                                                                                 |         |           |          |
 |  [11]   | Cluster              | Step [08]                                                                                                                 |         |           |          |
-|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            |         |           |          |
+|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            | Open    |           |          |
 |  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                                     |         |           |          |
 |  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                                    |         |           |          |
 
