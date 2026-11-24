@@ -117,7 +117,8 @@ flowchart LR
 - A phase is front work once, rebuild work once, and deepen work as often as a weakness is named
 - A lane owns a file while it works: rebuild opens no file the front lane has open, and waits for the phase to land
 - The rebuild is done by a reader that did not write the phase, given the code and the two skills and never the author's reasons
-- Up to five Opus agents and five `agy` runs work at a time in one checkout, each owning named files, and the session that directs them runs the gate and commits each lane
+- Agents work in three groups in one checkout, each owning named files: one per slice that can run, five Opus agents and five `agy` runs behind them, and two or three researchers
+- The session that directs them runs the gate and commits each lane
 - Each kind of task has one brief under `.claude/briefs`, sent unchanged with its target appended, as `CLAUDE.md` section 03 lists
 - Tests of a slice are written ahead of its code, from the specs and unwired, while the slice before it is built
 - After its rebuild a file takes review and landing passes for as long as work continues: a second model reads and reports, and one agent lands the report
@@ -162,13 +163,7 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 
 ## [07]-[RESUME]
 
-What a session does before it writes, at its start and after its context is compacted:
-
-1. Read this file, then `BRIEF.md`, `SHAPE.md`, and the sections of `DESIGN.md` and `ARCHITECTURE.md` the open phase names
-2. Load the `rust:coding` skill and read each reference of it the phase touches, then load `code:refactor` and `code:test`
-3. Run `mise run gate`, and read `git status` and `git log` for what the last session left
-4. Find the open cell of section 06, and continue that lane of that phase
-5. At each landed lane, compare what landed with this file and the specs, and correct a file only where the two differ
+`CLAUDE.md` section 01 states what a session reads and runs at its start and after its context is compacted, and section 03 states the team. At each landed lane the session compares what landed with this file and the specs, and corrects a file only where the two differ.
 
 ## [08]-[OPEN]
 
