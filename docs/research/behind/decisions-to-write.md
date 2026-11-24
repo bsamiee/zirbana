@@ -6,3 +6,12 @@ Each section was written on 2026-11-24: images as decisions [506] to [510] with 
 
 Left for the shapes' rebuild:
 - Vendor instances that state `keep` values equal to the defaults pass, since `Instance.keep` cannot tell stated from left out
+
+## [05]-[PINS]
+
+From the measurement of Docker Hub's pull limit on 2026-11-24, with its facts in `~/Developer/mazan-group/suppliers/docker-hub.md` section 07, numbered after the rows the Lima trial writes:
+
+- A catalog pin names a registry other than Docker Hub where the member's own project publishes the same index digest (GHCR, then Quay, then ECR Public), and Docker Hub only where none does; a bump reads the digest from both and refuses a pin where they differ. Reason: a consumer's machine pulls with no login, and Docker Hub allows an address 100 an hour while GHCR and Quay publish no limit; on 2026-11-24 the rustfs, seaweedfs, valkey, and curl pins sat at those digests on `ghcr.io/rustfs/rustfs`, `ghcr.io/chrislusf/seaweedfs`, `ghcr.io/valkey-io/valkey`, and `quay.io/curl/curl` (`regctl image digest`, run), and `postgres:19` exists elsewhere only on `public.ecr.aws` and `mirror.gcr.io`
+- The engine's own pulls carry no credentials: a pull through the Engine API counts against the daemon's address, 100 an hour, where a full run of the live cases pulls about 6 with every image held and about 16 with none, and a pull by digest of a held image counts nothing
+- Docker Hub's window, measured: an exhausted anonymous address read 0 until 21 minutes after the 429 and 100 again at 31, so the window is about an hour, which settles the unverified row of `research/image-distribution.md` section 08
+- A quiet `/build` with no session fails with `no active sessions` where its base image is not held, so the base is pulled first: for slice S1 of the plan
