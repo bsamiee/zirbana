@@ -40,5 +40,12 @@ success-output = "immediate"                               # The case writes eac
 filter     = "binary_id(zirbana-live-tests::tend_sweeps_this_computer) | binary_id(zirbana-live-tests::session_outlives_its_caller)"
 test-group = "sweep"
 
+[[profile.default.overrides]]
+filter         = "binary_id(zirbana-live-tests::lima_alone_runs_docker)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # Each case starts a Lima guest that installs Docker on its first boot, which took 40 to 189 s with its image cached, and twenty minutes leave room for a cold image and the launchd cases' boots
+success-output = "immediate"                               # The case writes the time each step of the guest took
+test-group     = "lima"
+
 [test-groups]
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, and both cases of trial [03] hold their runner's one label, so none of them overlaps another
+lima  = { max-threads = 1 } # The cases of the trial of Lima alone each run a guest of 2 GiB and time it, so none of them overlaps another
