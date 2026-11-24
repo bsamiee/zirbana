@@ -125,14 +125,12 @@ impl TryFrom<String> for Http {
     type Error = Refusal;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let (digits, path) = value.strip_prefix(':').map_or((None, value.as_str()), |rest| {
-            let (digits, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            (Some(digits), path)
-        });
-        let port = match digits.map(|digits| (digits.bytes().all(|byte| byte.is_ascii_digit()), digits.parse::<NonZero<u16>>())) {
-            None => None,
-            Some((true, Ok(port))) => Some(port),
-            Some((false, Ok(_)) | (true | false, Err(_))) => return Err(Refusal::Value { rule: Rule::Http, found: value }),
+        let (port, path) = match value.strip_prefix(':').map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len()))) {
+            None => (None, value.as_str()),
+            Some((digits, path)) => match (digits.bytes().all(|byte| byte.is_ascii_digit()), digits.parse::<NonZero<u16>>()) {
+                (true, Ok(port)) => (Some(port), path),
+                (false, Ok(_)) | (true | false, Err(_)) => return Err(Refusal::Value { rule: Rule::Http, found: value }),
+            },
         };
         HttpPath::try_new(path).map(|path| Self { port, path })
     }

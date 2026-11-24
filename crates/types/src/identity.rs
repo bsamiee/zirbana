@@ -1,7 +1,7 @@
 //! Names a writer chooses, and the identity a document gives each thing it declares.
 
 use core::marker::ConstParamTy;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use nutype::nutype;
 use schemars::JsonSchema;
@@ -32,7 +32,7 @@ fn keyed(key: &str) -> Result<(), Refusal> {
 }
 
 /// Kind of a thing a document declares, whose word opens its identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ConstParamTy, derive_more::Display, derive_more::FromStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ConstParamTy, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
 pub enum Kind {
@@ -63,11 +63,6 @@ impl<const KIND: Kind> TryFrom<String> for Id<KIND> {
 
 /// Each identity of one kind declared more than once, once.
 pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
-    ids.fold(BTreeMap::<_, usize>::new(), |mut counts, id| {
-        *counts.entry(id).or_default() += 1;
-        counts
-    })
-    .into_iter()
-    .filter(|(_, count)| *count > 1)
-    .map(|(id, _)| Refusal::Repeated { kind: KIND, name: id.name.clone() })
+    let mut seen = BTreeSet::new();
+    ids.filter(|id| !seen.insert(*id)).collect::<BTreeSet<_>>().into_iter().map(|id| Refusal::Repeated { kind: KIND, name: id.name.clone() })
 }

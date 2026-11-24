@@ -24,10 +24,6 @@ impl TryFrom<Span> for Duration {
     }
 }
 
-impl From<Duration> for Span {
-    fn from(Duration(span): Duration) -> Self { span.0 }
-}
-
 /// A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(try_from = "ByteSize")]
@@ -38,8 +34,4 @@ impl TryFrom<ByteSize> for Size {
     type Error = Refusal;
 
     fn try_from(value: ByteSize) -> Result<Self, Self::Error> { (value.as_u64() > 0).then_some(Self(value)).ok_or(Refusal::Size { found: value }) }
-}
-
-impl From<Size> for ByteSize {
-    fn from(Size(size): Size) -> Self { size }
 }

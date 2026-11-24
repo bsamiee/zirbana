@@ -232,7 +232,7 @@ export type Postgres = {
     /** Extensions the database installs. */
     readonly extensions?: ReadonlyArray<string>;
     /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
-    readonly structure?: Structure;
+    readonly structure?: string | Structure;
 };
 
 /** A process of an app, as its writer departs from one copy with no port. */
@@ -262,7 +262,7 @@ export type Renew = "activity";
 /** A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend. */
 export type Request = {
     readonly postgres: Postgres;
-} | "bucket" | "cache" | "stream" | {
+} | "bucket" | "cache" | "stream" | "queue" | {
     readonly queue: Queue;
 };
 

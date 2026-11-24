@@ -136,8 +136,8 @@ pub struct Logs {
     pub max: Option<Size>,
 }
 
-/// Each rule across the fields of `local` it breaks: an identity declared twice, an ephemeral container that restarts,
-/// a user under a stated user scope, and a daemon after one `local` does not declare.
+/// Each rule across the fields of `local` it breaks: an identity declared twice, an ephemeral container that restarts, and a daemon after one `local`
+/// does not declare. A user under user scope is the resolver's to refuse, since only it knows the scope a daemon left out.
 pub(crate) fn broken(local: &Local) -> impl Iterator<Item = Refusal> {
     let declared = local.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
     let restarts = local.containers.iter().filter_map(|container| match (&container.lifetime, container.keep.as_ref().and_then(|keep| keep.restart)) {
@@ -145,15 +145,11 @@ pub(crate) fn broken(local: &Local) -> impl Iterator<Item = Refusal> {
         (Some(Lifetime::Ephemeral), Some(Restart::Never) | None)
         | (Some(Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable) | None, Some(Restart::Never | Restart::OnFailure | Restart::Always) | None) => None,
     });
-    let users = local.daemons.iter().filter_map(|daemon| match (daemon.scope, &daemon.user) {
-        (Some(Scope::User), Some(user)) => Some(Refusal::User { daemon: daemon.id.clone(), user: user.clone() }),
-        (Some(Scope::User), None) | (Some(Scope::System) | None, Some(_) | None) => None,
-    });
     let undeclared = local
         .daemons
         .iter()
         .flat_map(|daemon| daemon.after.iter().map(move |after| (daemon, after)))
         .filter(move |(_, after)| !declared.contains(after))
         .map(|(daemon, after)| Refusal::Undeclared { daemon: daemon.id.clone(), after: after.clone() });
-    repeated(local.containers.iter().map(|container| &container.id)).chain(repeated(local.daemons.iter().map(|daemon| &daemon.id))).chain(restarts).chain(users).chain(undeclared)
+    repeated(local.containers.iter().map(|container| &container.id)).chain(repeated(local.daemons.iter().map(|daemon| &daemon.id))).chain(restarts).chain(undeclared)
 }

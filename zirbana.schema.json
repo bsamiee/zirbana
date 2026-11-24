@@ -866,10 +866,10 @@
         "structure": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Structure"
+              "type": "string"
             },
             {
-              "type": "null"
+              "$ref": "#/$defs/Structure"
             }
           ],
           "description": "Wanted structure of the database, written as its folder alone or with the hazards a change may carry."
@@ -997,18 +997,16 @@
           "type": "string"
         },
         {
+          "const": "queue",
+          "description": "A queue private to its app.",
+          "type": "string"
+        },
+        {
           "additionalProperties": false,
-          "description": "A queue, private to its app, or shared under its name.",
+          "description": "A queue the backend owns, shared under its name.",
           "properties": {
             "queue": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Queue"
-                },
-                {
-                  "type": "null"
-                }
-              ]
+              "$ref": "#/$defs/Queue"
             }
           },
           "required": [

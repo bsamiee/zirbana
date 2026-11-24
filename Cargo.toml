@@ -11,7 +11,7 @@ edition = "2024"
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 # One row per crate the workspace uses, `docs/STANDARD.md` section 03 naming the concern each owns.
-# Rows state `default-features = false` and each feature a member reads.
+# Rows state `default-features = false` and each feature every member reads, and a member adds on its own row a feature it alone reads.
 
 [workspace.dependencies]
 # --- [MEMBERS]
@@ -58,13 +58,12 @@ nutype = { version = "0.8.0", default-features = false, features = ["serde"] } #
 # --- [COLLECTIONS]
 
 nonempty-collections = { version = "1.4.0", default-features = false, features = ["serde"] } # Lists that hold at least one item: an argument list, and the refusals of one document
-validated            = { version = "1.0.0", default-features = false }                       # Independent checks that join every refusal in place of stopping at the first
 
 # --- [TIME_AND_SIZE]
 
 bytesize = { version = "2.7.0", default-features = false, features = ["serde", "std"] } # Sizes a document writes as text with a unit, SI and IEC
 croner   = { version = "5.0.0", default-features = false, features = ["jiff"] }         # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
-jiff     = { version = "1.0.2", default-features = false, features = ["serde", "std"] } # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
+jiff     = { version = "1.0.2", default-features = false, features = ["std"] }          # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 
 # --- [FILES]
 

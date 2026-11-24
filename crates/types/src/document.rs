@@ -4,11 +4,11 @@
 //! `builder` with its name, the module that exports it, and its positional fields in order; on a field, `identity` where it holds the identity of what
 //! its builder makes, or `fill` with the kernel value it takes; on an identity shape, `kind` with the word that opens it.
 
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
-use validated::Validated;
 
 use crate::refusal::ENGINE;
 use crate::{App, DocumentError, Local, Name, Refusal, Rule, app, local};
@@ -51,5 +51,6 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let (mut json, mut track) = (Deserializer::from_slice(text), Track::new());
     let document =
         Document::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|decoded| json.end().map(|()| decoded)).map_err(|source| Error::new(track.path(), source))?;
-    document.local.iter().flat_map(local::broken).chain(app::broken(&document.apps)).map(Err).collect::<Validated<(), Refusal>>().ok().map(|()| document).map_err(DocumentError::Rules)
+    let rules = document.local.iter().flat_map(local::broken).chain(app::broken(&document.apps)).collect();
+    NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
 }

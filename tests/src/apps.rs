@@ -113,8 +113,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (Key::try_new("files")?, Request::Bucket),
                 (Key::try_new("cache")?, Request::Cache),
                 (Key::try_new("events")?, Request::Stream),
-                (Key::try_new("jobs")?, Request::Queue(None)),
-                (Key::try_new("uploads")?, Request::Queue(Some(Queue { name: Name::try_new("uploads")? }))),
+                (Key::try_new("jobs")?, Request::Queue),
+                (Key::try_new("uploads")?, Request::Shared(Queue { name: Name::try_new("uploads")? })),
             ]),
             settings: BTreeMap::from([
                 (Key::try_new("apiUrl")?, Setting::Plain("<url>".to_owned())),
@@ -347,7 +347,7 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
 #[case::bucket(r#""bucket""#, Request::Bucket)]
 #[case::cache(r#""cache""#, Request::Cache)]
 #[case::stream(r#""stream""#, Request::Stream)]
-#[case::private_queue(r#""queue""#, Request::Queue(None))]
+#[case::private_queue(r#""queue""#, Request::Queue)]
 fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Request) {
     assert_eq!(stated_requests(&format!(r#"{{"db":{request}}}"#)), Ok(vec![want]), "request: {request}");
 }
@@ -356,7 +356,7 @@ fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Reques
 fn shared_queue_decodes_with_its_name() -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(
         stated_requests(r#"{"inbox":{"queue":{"name":"uploads"}}}"#)?,
-        vec![Request::Queue(Some(Queue { name: Name::try_new("uploads")? }))],
+        vec![Request::Shared(Queue { name: Name::try_new("uploads")? })],
         "decision [100]: a request states a name where it is shared"
     );
     Ok(())

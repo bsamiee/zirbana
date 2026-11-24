@@ -1,12 +1,13 @@
 //! What a document breaks: a refusal per rule, each naming its subject, and the one error of decoding a document.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
 use bytesize::ByteSize;
 use jiff::SpanFieldwise;
 use nonempty_collections::NEVec;
 
-use crate::{Id, Kind, Name, Restart};
+use crate::{Id, Key, Kind, Name, Restart};
 
 /// Release of the engine, the one schema it reads.
 pub(crate) const ENGINE: &str = env!("CARGO_PKG_VERSION");
@@ -27,9 +28,6 @@ pub enum Refusal {
     /// An ephemeral container that restarts, where removal at its stop and a restart exclude each other.
     #[error("`{container}` is ephemeral and restarts `{restart}`, where an ephemeral container restarts `never`")]
     Restarts { container: Id<{ Kind::Container }>, restart: Restart },
-    /// A daemon that runs as another user under user scope, which runs it as its own.
-    #[error("`{daemon}` runs as `{user}` under user scope, which runs it as its own user")]
-    User { daemon: Id<{ Kind::Daemon }>, user: String },
     /// A daemon that starts after one its environment does not declare.
     #[error("`{daemon}` starts after `{after}`, which `local` does not declare")]
     Undeclared { daemon: Id<{ Kind::Daemon }>, after: Id<{ Kind::Daemon }> },
@@ -37,13 +35,13 @@ pub enum Refusal {
     #[error("`{app}` yields `{variable}` from each of its keys {}", fmt::from_fn(|formatter| {
         keys.iter().enumerate().try_for_each(|(index, key)| write!(formatter, "{}`{key}`", if index == 0 { "" } else { ", " }))
     }))]
-    Variable { app: Id<{ Kind::App }>, variable: String, keys: std::collections::BTreeSet<crate::Key> },
+    Variable { app: Id<{ Kind::App }>, variable: String, keys: BTreeSet<Key> },
     /// A variable of an app's build that names no plain setting of that app.
     #[error("`{app}` passes `{setting}` to its build as `{variable}`, {reason}")]
-    Env { app: Id<{ Kind::App }>, variable: String, setting: crate::Key, reason: Unbaked },
+    Env { app: Id<{ Kind::App }>, variable: String, setting: Key, reason: Unbaked },
     /// A key an app states under both `needs` and `settings`, where one field of its accessor holds one of them.
     #[error("`{app}` states `{key}` under both `needs` and `settings`, where one field of its accessor holds one")]
-    Both { app: Id<{ Kind::App }>, key: crate::Key },
+    Both { app: Id<{ Kind::App }>, key: Key },
     /// A container whose field, as stated or by default, holds a value its supervisor cannot honor.
     #[error("`{container}` holds a `{field}` that {supervisor} cannot honor")]
     Container { container: Id<{ Kind::Container }>, field: Field, supervisor: Supervisor },

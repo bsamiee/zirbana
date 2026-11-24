@@ -138,25 +138,25 @@ expression: members
   "zirbana-tests": {
     "dependencies": 16,
     "files": 6,
-    "lines": 1889,
+    "lines": 1881,
     "structs": 1,
     "enums": 1,
     "variants": 4,
     "traits": 0,
     "aliases": 0,
-    "functions": 117,
+    "functions": 116,
     "public": 0
   },
   "zirbana-types": {
-    "dependencies": 13,
+    "dependencies": 12,
     "files": 8,
-    "lines": 1086,
+    "lines": 1074,
     "structs": 32,
     "enums": 22,
     "variants": 89,
     "traits": 1,
     "aliases": 1,
-    "functions": 26,
+    "functions": 25,
     "public": 137
   },
   "zirbana-worker": {

@@ -7,9 +7,10 @@ use bytesize::ByteSize;
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
+use zirbana_resolver::{System, resolved};
 use zirbana_types::{
-    Attempts, Binary, Container, Daemon, Docker, Document, DocumentError, Duration, ExecProbe, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Limits, Local, Logs, Name, Ready, Refusal, Renew,
-    Restart, Schema, Scope, Signal, Size, Start, Stop, TcpProbe, decoded,
+    Attempts, Binary, Container, Daemon, Docker, Document, DocumentError, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Limits, Local, Logs, Name, Ready, Refusal,
+    Renew, Restart, Schema, Scope, Signal, Size, Start, Stop, Supervisor, TcpProbe, decoded,
 };
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
@@ -343,20 +344,13 @@ fn container_whose_lifetime_admits_its_restart_is_kept(#[case] lifetime: &str, #
     Ok(())
 }
 
-#[test]
-fn daemon_naming_a_user_under_user_scope_is_refused_by_its_identity() -> Result<(), Box<dyn core::error::Error>> {
-    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]}"#;
-    assert_eq!(broken(fields)?, Some(nev![Refusal::User { daemon: Id { name: Name::try_new("sync")? }, user: "backup".to_owned() }]), "local: {fields}");
-    Ok(())
-}
-
 #[rstest]
-#[case::under_system_scope(r#","scope":"system","user":"backup""#)]
-#[case::with_scope_unstated(r#","user":"backup""#)]
-#[case::under_user_scope_with_no_user(r#","scope":"user""#)]
-fn daemon_whose_scope_admits_its_user_is_kept(#[case] stated: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let fields = format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"]{stated}}}]}}"#);
-    assert_eq!(broken(&fields)?, None, "local: {fields}");
+#[case::on_a_mac(System::Mac, Supervisor::Launchd)]
+#[case::on_linux(System::Linux, Supervisor::Systemd)]
+fn daemon_naming_a_user_under_a_stated_user_scope_is_refused_once_where_it_resolves(#[case] system: System, #[case] supervisor: Supervisor) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]}"#;
+    let want = Refusal::Daemon { daemon: Id { name: Name::try_new("sync")? }, field: Field::User, supervisor };
+    assert_eq!(resolved(&with_local(fields)?, system), Err(nev![want]), "DESIGN 08.3[06]: `user` is refused under user scope, stated or by default: {fields}");
     Ok(())
 }
 
@@ -371,14 +365,12 @@ fn daemon_after_a_daemon_local_does_not_declare_is_refused_by_both() -> Result<(
 fn every_broken_rule_is_reported_together() -> Result<(), Box<dyn core::error::Error>> {
     let fields = r#"{
         "containers":[{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"always"}},{"id":"container:scratch","image":"<image>"}],
-        "daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup","after":["daemon:vpn"]}]
+        "daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]}]
     }"#;
-    let (scratch, sync) = (Id { name: Name::try_new("scratch")? }, Id { name: Name::try_new("sync")? });
     let want = [
         Refusal::Repeated { kind: Kind::Container, name: Name::try_new("scratch")? },
-        Refusal::Restarts { container: scratch, restart: Restart::Always },
-        Refusal::User { daemon: sync.clone(), user: "backup".to_owned() },
-        Refusal::Undeclared { daemon: sync, after: Id { name: Name::try_new("vpn")? } },
+        Refusal::Restarts { container: Id { name: Name::try_new("scratch")? }, restart: Restart::Always },
+        Refusal::Undeclared { daemon: Id { name: Name::try_new("sync")? }, after: Id { name: Name::try_new("vpn")? } },
     ];
     let got = broken(fields)?.map_or_default(Vec::from);
     assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each rule broken, in any order: got {got:?}");

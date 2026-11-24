@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use heck::ToShoutySnakeCase as _;
 use nutype::nutype;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -178,8 +178,11 @@ pub enum Request {
     Cache,
     /// A stream.
     Stream,
-    /// A queue, private to its app, or shared under its name.
-    Queue(Option<Queue>),
+    /// A queue private to its app.
+    Queue,
+    /// A queue the backend owns, shared under its name.
+    #[schemars(rename = "queue")]
+    Shared(Queue),
 }
 
 /// A request of a PostgreSQL database.
@@ -193,6 +196,7 @@ pub struct Postgres {
     /// Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
     #[serde_as(deserialize_as = "Option<Formed<Structure>>")]
     #[serde(default)]
+    #[schemars(schema_with = "folder_or_structure")]
     pub structure: Option<Structure>,
 }
 
@@ -206,6 +210,9 @@ pub struct Structure {
     #[serde(default)]
     pub allow: Vec<String>,
 }
+
+/// The two forms a writer states a structure in, as the description shows them: its folder alone, or its fields.
+fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema { json_schema!({ "anyOf": [{ "type": "string" }, generator.subschema_for::<Structure>()] }) }
 
 /// A queue the backend owns, which every app that passes it shares.
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -287,10 +294,10 @@ impl<'de> Forms<'de> for Source {
     where A: MapAccess<'de> {
         let form = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
         match SourceForm::deserialize(form.into_deserializer())? {
-            SourceForm::Node => map.next_value().map(|package| Self::Base(Base::Node(package))),
-            SourceForm::Python => map.next_value().map(|package| Self::Base(Base::Python(package))),
-            SourceForm::Dotnet => map.next_value().map(|dotnet| Self::Base(Base::Dotnet(dotnet))),
-            SourceForm::Rust => map.next_value().map(|krate| Self::Base(Base::Rust(krate))),
+            SourceForm::Node => map.next_value().map(Base::Node).map(Self::Base),
+            SourceForm::Python => map.next_value().map(Base::Python).map(Self::Base),
+            SourceForm::Dotnet => map.next_value().map(Base::Dotnet).map(Self::Base),
+            SourceForm::Rust => map.next_value().map(Base::Rust).map(Self::Base),
             SourceForm::Files => map.next_value().map(Self::Files),
             SourceForm::Image => map.next_value().map(Self::Image),
         }
@@ -306,7 +313,7 @@ impl<'de> Forms<'de> for Request {
             Part::Bucket => Ok(Self::Bucket),
             Part::Cache => Ok(Self::Cache),
             Part::Stream => Ok(Self::Stream),
-            Part::Queue => Ok(Self::Queue(None)),
+            Part::Queue => Ok(Self::Queue),
             Part::Postgres => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
@@ -316,7 +323,7 @@ impl<'de> Forms<'de> for Request {
         let part = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
         match Part::deserialize(part.into_deserializer())? {
             Part::Postgres => map.next_value().map(Self::Postgres),
-            Part::Queue => map.next_value().map(|queue| Self::Queue(Some(queue))),
+            Part::Queue => map.next_value().map(Self::Shared),
             Part::Bucket | Part::Cache | Part::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
@@ -374,17 +381,18 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         let needs = app.needs.iter().flat_map(|(key, request)| {
             let properties: &[&str] = match request {
                 Request::Postgres(_) => &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"],
-                Request::Queue(_) | Request::Stream => &["STORE", "URL", "NAME"],
+                Request::Queue | Request::Shared(_) | Request::Stream => &["STORE", "URL", "NAME"],
                 Request::Bucket => &["BUCKET"],
                 Request::Cache => &[],
             };
-            properties.iter().map(move |property| (format!("{}_{property}", named(key)), key))
+            let need = named(key);
+            properties.iter().map(move |property| (format!("{need}_{property}"), key))
         });
         let variables = needs.chain(app.settings.keys().map(|key| (named(key), key))).fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut variables, (name, key)| {
-            variables.entry(name).or_default().insert(key.clone());
+            variables.entry(name).or_default().insert(key);
             variables
         });
-        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1).map(|(variable, keys)| Refusal::Variable { app: app.id.clone(), variable, keys });
+        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1).map(|(variable, keys)| Refusal::Variable { app: app.id.clone(), variable, keys: keys.into_iter().cloned().collect() });
         let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(|key| Refusal::Both { app: app.id.clone(), key: key.clone() });
         let built = match &app.source {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),
