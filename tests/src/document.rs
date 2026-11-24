@@ -56,6 +56,8 @@ fn refusal_states_what_was_found_and_what_is_accepted() {
 #[case::unknown_key(r#"{"schema":"ENGINE","backend":"tools","extra":1}"#, "extra")]
 #[case::refused_name(r#"{"schema":"ENGINE","backend":"Tools"}"#, "backend")]
 #[case::refused_schema(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema")]
+#[case::prerelease_of_the_engine(r#"{"schema":"ENGINE-rc.1","backend":"tools"}"#, "schema")]
+#[case::empty_schema(r#"{"schema":"","backend":"tools"}"#, "schema")]
 #[case::missing_backend(r#"{"schema":"ENGINE"}"#, ".")]
 #[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
 #[case::input_after_the_document(r#"{"schema":"ENGINE","backend":"tools"} 1"#, ".")]
