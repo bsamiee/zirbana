@@ -49,38 +49,41 @@ Rules particular to this repository. Each follows from `BRIEF.md` or `ARCHITECTU
 
 One external crate owns each concern. A row is in use once a manifest names it, and a named row is read at its pinned release, its source included, before the phase that first uses it writes code.
 
-| [INDEX] | [CONCERN]                                | [OWNER]                                                | [STANDING]                                                                         |
-| :-----: | :--------------------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------------------- |
-|  [01]   | Errors                                   | `thiserror`                                            | In use                                                                             |
-|  [02]   | Wire encode and decode, with field paths | `serde`, `serde_json`, `serde_path_to_error`           | In use                                                                             |
-|  [03]   | Snapshots, and cases as rows             | `insta`, `rstest`                                      | In use                                                                             |
-|  [04]   | Rust source as a syntax tree             | `syn`                                                  | In use, in tests                                                                   |
-|  [05]   | Workspace members as Cargo resolves      | `cargo_metadata`                                       | In use, in tests                                                                   |
-|  [06]   | File calls, and walks under ignore files | `fs-err`, `ignore`                                     | In use, in tests                                                                   |
-|  [07]   | Words of a fieldless enum                | `derive_more`                                          | In use                                                                             |
-|  [08]   | Checked names and identifiers            | `nutype`, `newtype-uuid`                               | `nutype` in use, `newtype-uuid` named, phase 3                                     |
-|  [09]   | Time, durations, cron, sizes             | `jiff`, `croner`, `bytesize`                           | In use                                                                             |
-|  [10]   | Schema of the interface description      | `schemars`                                             | In use                                                                             |
-|  [11]   | Arguments and exit status                | `clap`, `sysexits`                                     | In use                                                                             |
-|  [12]   | Variable names from keys                 | `heck`                                                 | Named, phase 3                                                                     |
-|  [13]   | Generated cases                          | `proptest`                                             | In use                                                                             |
-|  [14]   | Docker Engine API                        | `bollard`                                              | Named, phase 5                                                                     |
-|  [15]   | Hashed bytes of a Docker object          | `serde_json_canonicalizer`                             | Named, phase 5, with trial [02]                                                    |
-|  [16]   | Property lists of launchd                | `plist`, through `serde`                               | Named, phase 5                                                                     |
-|  [17]   | Session process on a Unix socket         | `jsonrpsee`                                            | Named, phase 5, not yet read                                                       |
-|  [18]   | Async runtime, tasks, streams            | `tokio`, `tokio-util`, `futures`                       | Named, phase 5                                                                     |
-|  [19]   | PostgreSQL queue store                   | pgmq's SQL functions through `sqlx`                    | Named, worker track: the `pgmq` crate needs `chrono` and a license the bans refuse |
-|  [20]   | Valkey stream store                      | `redis` at its release candidate                       | Named, worker track: `fred` was last released 2025-02-27 and types no `IFEQ`       |
-|  [21]   | Retry schedules                          | None: a closed form in `worker`                        | In use: `backon` steps an iterator through an `f32` factor                         |
-|  [22]   | Node, Python, and C# bindings            | `napi`, `pyo3`, `csbindgen`                            | Named, worker track                                                                |
-|  [23]   | SSH and SFTP                             | `russh`, `russh-sftp`                                  | Named, phase 7                                                                     |
-|  [24]   | Bucket, and the lock of a unit           | `object_store`, `PutMode::Create`                      | Named, phase 7, with trial [04]                                                    |
-|  [25]   | Stored state under the root key          | `age`                                                  | Named, phase 7, not yet read                                                       |
-|  [26]   | Git snapshot                             | `gix`, with the `git` program behind it                | Named, phase 7: research lists "tree from index" as not done                       |
-|  [27]   | MCP                                      | `rmcp`                                                 | Named, phase 9, the stateless revision not yet confirmed                           |
-|  [28]   | Kubernetes                               | `kube`                                                 | Named, phase 11                                                                    |
-|  [29]   | Terraform JSON                           | None found: `serde` records of what `providers` writes | Named, phase 7                                                                     |
-|  [30]   | Source text of each generated language   | `genco`                                                | In use                                                                             |
+| [INDEX] | [CONCERN]                                                | [OWNER]                                                | [STANDING]                                                                               |
+| :-----: | :------------------------------------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | Errors                                                   | `thiserror`                                            | In use                                                                                   |
+|  [02]   | Wire encode and decode, with field paths                 | `serde`, `serde_json`, `serde_path_to_error`           | In use                                                                                   |
+|  [03]   | Snapshots, and cases as rows                             | `insta`, `rstest`                                      | In use                                                                                   |
+|  [04]   | Rust source as a syntax tree                             | `syn`                                                  | In use, in tests                                                                         |
+|  [05]   | Workspace members as Cargo resolves                      | `cargo_metadata`                                       | In use, in tests                                                                         |
+|  [06]   | File calls, and walks under ignore files                 | `fs-err`, `ignore`                                     | In use, in tests                                                                         |
+|  [07]   | Words of a fieldless enum                                | `derive_more`                                          | In use                                                                                   |
+|  [08]   | Checked names and identifiers                            | `nutype`                                               | In use, and an identity is `Id<KIND>` of `types`: `newtype-uuid` wraps a UUID alone      |
+|  [09]   | Time, durations, cron, sizes                             | `jiff`, `croner`, `bytesize`                           | In use                                                                                   |
+|  [10]   | Schema of the interface description                      | `schemars`                                             | In use                                                                                   |
+|  [11]   | Arguments and exit status                                | `clap`, `sysexits`                                     | In use                                                                                   |
+|  [12]   | Variable names from keys                                 | `heck`                                                 | Named, phase 3                                                                           |
+|  [13]   | Generated cases                                          | `proptest`                                             | In use                                                                                   |
+|  [14]   | Docker Engine API                                        | `bollard`                                              | Named, phase 5                                                                           |
+|  [15]   | Hashed bytes of a Docker object                          | `serde_jcs`                                            | Named, phase 5, with trial [02]: `serde_json_canonicalizer` casts every integer to `f64` |
+|  [16]   | Property lists of launchd                                | `plist`, through `serde`                               | Named, phase 5: it requires `time`, which the bans refuse                                |
+|  [17]   | Session process on a Unix socket                         | `jsonrpsee-types` over a `tokio-util` codec            | Named, phase 5: `jsonrpsee` has no Unix socket transport                                 |
+|  [18]   | Async runtime, tasks, streams                            | `tokio`, `tokio-util`, `futures`                       | Named, phase 5                                                                           |
+|  [19]   | PostgreSQL queue store                                   | pgmq's SQL functions through `sqlx`                    | Named, worker track: the `pgmq` crate needs `chrono` and a license the bans refuse       |
+|  [20]   | Valkey stream store                                      | `redis` at its release candidate                       | Named, worker track: `fred` was last released 2025-02-27 and types no `IFEQ`             |
+|  [21]   | Retry schedules                                          | None: a closed form in `worker`                        | In use: `backon` steps an iterator through an `f32` factor                               |
+|  [22]   | Node, Python, and C# bindings                            | `napi`, `pyo3`, `csbindgen`                            | Named, worker track                                                                      |
+|  [23]   | SSH and SFTP                                             | `russh`, `russh-sftp`                                  | Named, phase 7                                                                           |
+|  [24]   | Bucket, and the lock of a unit                           | `object_store`, `PutMode::Create`                      | Named, phase 7, with trial [04]                                                          |
+|  [25]   | Stored state under the root key                          | `age`                                                  | Named, phase 7, not yet read                                                             |
+|  [26]   | Git snapshot                                             | `gix`, with the `git` program behind it                | Named, phase 7: research lists "tree from index" as not done                             |
+|  [27]   | MCP                                                      | `rmcp`                                                 | Named, phase 9, the stateless revision not yet confirmed                                 |
+|  [28]   | Kubernetes                                               | `kube`                                                 | Named, phase 11                                                                          |
+|  [29]   | Terraform JSON                                           | None found: `serde` records of what `providers` writes | Named, phase 7                                                                           |
+|  [30]   | Source text of each generated language                   | `genco`                                                | In use                                                                                   |
+|  [31]   | Lists of at least one item, and joined refusals          | `nonempty-collections`, `validated`                    | In use                                                                                   |
+|  [32]   | Field conversions, and maps that refuse a repeated key   | `serde_with`                                           | Named: `env` maps keep the last of a repeated key today                                  |
+|  [33]   | Temporary folders, and running the built binary in tests | `tempfile`, `assert_cmd`                               | Named                                                                                    |
 
 - Every row of `[workspace.dependencies]` states `default-features = false` and each feature a member reads
 - One crate per concern: a second HTTP client, TLS stack, time crate, or JSON crate is refused in `deny.toml` when its first owner enters
@@ -175,7 +178,6 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [04]   | Each `19rc2` row of `DESIGN.md`, since PostgreSQL 19 was due on 2026-11-19                                                             | Phase [06]                               |
 |  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache                                      | Phase [07], with trial [30]              |
 |  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                                                      | Deepen, phase [01]                       |
-|  [11]   | One `Name` serves every kind, so a machine name passes where an app name is wanted: ids branded by kind                                | Phase [03], with the first reference     |
 |  [12]   | `deny_unknown_fields` refuses `flatten`, so a tagged shape is one record per variant                                                   | Phase [03], with the first tagged shape  |
 |  [13]   | Rules across fields need a pass after decode and an error enum of `types`, where `decoded` returns one foreign error                   | Phase [03], with the first such rule     |
 |  [14]   | `Refusal` holds what it found as text, where a typed subject per rule would let a caller match it                                      | Phase [04], with the resolver's refusals |
@@ -183,3 +185,5 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [16]   | pgmq's `set_vt`, `delete`, and `archive` match a message id alone, so a handler whose lease lapsed can remove a later reader's message | Phase [W1]                               |
 |  [17]   | pgmq keeps finished and dead work by age only for a partitioned queue, which needs `pg_partman`                                        | Phase [W1]                               |
 |  [18]   | `napi` and `pyo3-async-runtimes` each start a tokio runtime of their own unless handed the core's                                      | Phase [W3]                               |
+|  [19]   | The `tokio` row of `deny.toml` refuses each third-party crate that names tokio, `bollard` and `hyper` among them                       | Phase [05]                               |
+|  [20]   | `plist` requires `time` and a second `base64`, and `jsonrpsee`'s macro emits `async_trait`, which `clippy.toml` refuses                | Phase [05]                               |
