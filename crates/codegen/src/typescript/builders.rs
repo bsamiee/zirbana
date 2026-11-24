@@ -8,7 +8,7 @@ use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use serde_json::Value;
 
-use crate::description::{self, Builder, CodegenError, Description, Fill, Made, Node, Place, Shape};
+use crate::description::{self, Builder, CodegenError, Description, Field, Made, Node, Place, Shape};
 
 /// Writes each module of the TypeScript declaring package that exports a builder the description declares, with its path from the package root.
 ///
@@ -33,14 +33,14 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
         .collect()
 }
 
-/// A doc comment of these lines: none for no line, one line for one, else a block.
+/// A doc comment of these lines, each `*/` escaped so no text ends it: none for no line, one line for one, else a block.
 fn comment<'line>(lines: impl IntoIterator<Item = &'line str>) -> js::Tokens {
-    match &lines.into_iter().collect::<Vec<_>>() {
+    match &lines.into_iter().map(|line| line.replace("*/", "*\\/")).collect::<Vec<_>>() {
         [] => js::Tokens::new(),
-        [line] => quote!($(static_literal("/**")) $(*line) $(static_literal("*/"))),
+        [line] => quote!($(static_literal("/**")) $line $(static_literal("*/"))),
         lines => quote! {
             $(static_literal("/**"))
-            $(for line in lines join ($['\r']) => $[' ']*$(if !line.is_empty() { $[' ']$(*line) }))
+            $(for line in lines join ($['\r']) => $[' ']*$(if !line.is_empty() { $[' ']$line }))
             $[' ']$(static_literal("*/"))
         },
     }
@@ -54,10 +54,12 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
         Shape::Text => quote!(string),
         Shape::Count => quote!(number),
         Shape::Word(word) => quote!($(quoted(*word))),
-        Shape::List { item, filled: false } => quote!(ReadonlyArray<$(typed(read, module, item, referred))>),
-        Shape::List { item, filled: true } => quote!(readonly [$(typed(read, module, item, referred)), ...ReadonlyArray<$(typed(read, module, item, referred))>]),
+        Shape::List { item, filled } => match (typed(read, module, item, referred), filled) {
+            (item, false) => quote!(ReadonlyArray<$item>),
+            (item, true) => quote!(readonly [$(&item), ...ReadonlyArray<$item>]),
+        },
         Shape::Map(item) => quote!({ readonly [key: string]: $(typed(read, module, item, false)) }),
-        Shape::Record(fields) => record(fields.iter().map(|(name, field)| (*name, field.node.doc, field.required, typed(read, module, &field.node, false)))),
+        Shape::Record(fields) => record(read, module, fields.iter().map(|(name, field)| (*name, field)), false),
         Shape::Union(members) => quote!($(for member in members join ($[' ']|$[' ']) => $(typed(read, module, member, false)))),
         Shape::Named(name) => match read.identities.get(name) {
             Some(kind) if referred => named(read, module, kind.shape),
@@ -75,19 +77,19 @@ fn named(read: &Description<'_>, module: &str, name: &str) -> js::Tokens {
                 0 => "./".to_owned(),
                 depth => "../".repeat(depth),
             };
-            quote!($(js::import(format!("{up}{home}.ts"), name.to_owned())))
+            quote!($(js::import(format!("{up}{home}.ts"), name)))
         }
-        Some(_) | None => quote!($(name.to_owned())),
+        Some(_) | None => quote!($name),
     }
 }
 
-/// An object type of these fields, each with its doc comment, name, whether it is required, and type.
-fn record<'field>(fields: impl Iterator<Item = (&'field str, Option<&'field str>, bool, js::Tokens)>) -> js::Tokens {
+/// An object type of these fields, each with its doc comment and typed as `typed` reads it under `referred`.
+fn record<'field>(read: &Description<'_>, module: &str, fields: impl IntoIterator<Item = (&'field str, &'field Field<'field>)>, referred: bool) -> js::Tokens {
     quote! {
         {
-            $(for (name, doc, required, ty) in fields =>
-                $(comment(doc.into_iter().flat_map(str::lines)))
-                readonly $name$(if !required { ? }): $ty;$['\r']
+            $(for (name, field) in fields =>
+                $(comment(field.node.doc.into_iter().flat_map(str::lines)))
+                readonly $name$(if !field.required { ? }): $(typed(read, module, &field.node, referred));$['\r']
             )
         }
     }
@@ -109,8 +111,6 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
         .collect::<Vec<_>>();
     let options = fields.iter().filter(|(_, _, place)| matches!(place, Place::Option)).collect::<Vec<_>>();
     let parameters = arguments.iter().filter_map(|(argument, meaning, _)| meaning.map(|text| format!("@param {argument} {text}"))).collect::<Vec<_>>();
-    let lines = doc.iter().flat_map(|text| text.lines()).map(str::to_owned).chain(parameters.first().map(|_| String::new())).chain(parameters).collect::<Vec<_>>();
-    let kernel = format!("{}kernel.ts", "../".repeat(module.split('/').count()));
     let value = match made {
         Made::Word(word) => quote!($(quoted(*word))),
         Made::Record { tag, fields: _ } => {
@@ -127,7 +127,7 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
                     }
                     .map(|value| quote!($(*field): $value))
                 }
-                Place::Kernel(Fill::Version) => Some(quote!($(*field): $(js::import(kernel.as_str(), "version")))),
+                Place::Kernel(fill) => Some(quote!($(*field): $(js::import(format!("{}kernel.ts", "../".repeat(module.split('/').count())), fill.to_string())))),
             });
             let record = quote!({ $(for entry in iter::chain(options.first().map(|_| quote!(...options)), entries) join (, ) => $entry) });
             match tag {
@@ -138,10 +138,10 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
     };
     let options = options.first().map(|_| {
         let optional = options.iter().all(|(_, placed, _)| !placed.required);
-        quote!(options: $(record(options.iter().map(|(field, placed, _)| (*field, placed.node.doc, placed.required, typed(read, module, &placed.node, true)))))$(if optional { $[' ']= {} }))
+        quote!(options: $(record(read, module, options.iter().map(|(field, placed, _)| (*field, placed)), true))$(if optional { $[' ']= {} }))
     });
     quote! {
-        $(comment(lines.iter().map(String::as_str)))
+        $(comment(doc.iter().flat_map(|text| text.lines()).chain(parameters.first().map(|_| "")).chain(parameters.iter().flat_map(|parameter| parameter.lines()))))
         export function $(*name)($(for parameter in arguments.into_iter().map(|(argument, _, ty)| quote!($argument: $ty)).chain(options) join (, ) => $parameter)): $(named(read, module, shape)) {
             return $value;
         }

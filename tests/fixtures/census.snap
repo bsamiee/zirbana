@@ -42,13 +42,13 @@ expression: members
   "zirbana-codegen": {
     "dependencies": 7,
     "files": 13,
-    "lines": 1050,
+    "lines": 1128,
     "structs": 8,
     "enums": 10,
     "variants": 38,
     "traits": 0,
     "aliases": 0,
-    "functions": 17,
+    "functions": 19,
     "public": 6
   },
   "zirbana-drivers": {

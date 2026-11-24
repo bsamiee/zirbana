@@ -434,6 +434,87 @@ fn rooted(properties: &Value, positional: &Value, shapes: &Value) -> Value {
     })
 }
 
+#[test]
+fn builder_of_the_one_form_of_a_shape_is_written() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({ "renew": { "anyOf": [{ "$ref": "#/$defs/Renew" }, { "type": "null" }], "description": "What renews it." } }),
+        &json!([]),
+        &json!({
+            "Renew": {
+                "description": "What renews it.",
+                "oneOf": [{
+                    "const": "activity",
+                    "description": "Renewed by traffic.",
+                    "type": "string",
+                    "x-zirbana": { "builder": { "name": "activity", "module": "zirbana", "positional": [] } },
+                }],
+            },
+        }),
+    );
+    let zirbana = [
+        HEADER,
+        "\n",
+        "/** One backend. */\n",
+        "export type Document = {\n",
+        "    /** What renews it. */\n",
+        "    readonly renew?: Renew;\n",
+        "};\n",
+        "\n",
+        "/** What renews it. */\n",
+        "export type Renew = \"activity\";\n",
+        "\n",
+        "/** One backend. */\n",
+        "export function backend(options: {\n",
+        "    /** What renews it. */\n",
+        "    readonly renew?: Renew;\n",
+        "} = {}): Document {\n",
+        "    return { ...options };\n",
+        "}\n",
+        "\n",
+        "/** Renewed by traffic. */\n",
+        "export function activity(): Renew {\n",
+        "    return \"activity\";\n",
+        "}\n",
+    ]
+    .concat();
+    assert_eq!(modules(&description)?, vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)], "the builder `activity` of the one form of `Renew`, beside the word that form is");
+    Ok(())
+}
+
+#[test]
+fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError> {
+    let description = rooted(&json!({ "backend": { "description": "Name, unlike `src/**/*.ts`.\nUnique per account.", "type": "string" } }), &json!(["backend"]), &json!({}));
+    let zirbana = [
+        HEADER,
+        "\n",
+        "/** One backend. */\n",
+        "export type Document = {\n",
+        "    /**\n",
+        "     * Name, unlike `src/**\\/*.ts`.\n",
+        "     * Unique per account.\n",
+        "     */\n",
+        "    readonly backend?: string;\n",
+        "};\n",
+        "\n",
+        "/**\n",
+        " * One backend.\n",
+        " *\n",
+        " * @param backend Name, unlike `src/**\\/*.ts`.\n",
+        " * Unique per account.\n",
+        " */\n",
+        "export function backend(backend: string): Document {\n",
+        "    return { backend: backend };\n",
+        "}\n",
+    ]
+    .concat();
+    assert_eq!(
+        modules(&description)?,
+        vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
+        "`*/` of a doc escaped so it ends no comment, and each line of a parameter's doc a line of the function's comment"
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::positional_field_the_shape_lacks(
     rooted(&json!({ "schema": { "description": "Release.", "type": "string", "x-zirbana": { "fill": "version" } } }), &json!(["backend"]), &json!({})),

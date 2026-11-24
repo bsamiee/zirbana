@@ -127,9 +127,10 @@ enum Role<'description> {
     Kind(&'description str),
 }
 
-/// A value the kernel of each language holds.
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// A value the kernel of each language holds, exported under its word.
+#[derive(Debug, Clone, Copy, Deserialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub(crate) enum Fill {
     /// Release of the declaring package, which a document states as its schema.
     Version,
@@ -187,7 +188,8 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             (None, Some(word), ..) => Shape::Word(word),
             (None, None, Some(words), ..) => Shape::Union(words.into_iter().map(Shape::Word).map(|shape| Self { doc: None, role: None, shape }).collect()),
             (None, None, None, Some(variants), ..) => match <[_; 1]>::try_from(variants.into_iter().filter(|variant| !matches!(variant.shape, Shape::Null)).collect::<Vec<_>>()) {
-                Ok([variant]) => variant.shape,
+                Ok([Self { doc: _, role: None, shape }]) => shape,
+                Ok(variants) => Shape::Union(variants.into()),
                 Err(variants) => Shape::Union(variants),
             },
             (None, None, None, None, [], ..) if !types.is_empty() => Shape::Null,
@@ -268,45 +270,41 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
             Some(Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity) | None => None,
         })
         .collect::<BTreeMap<_, _>>();
-    let kinds = &kinds;
     // Places each field of the shape `node` holds as builder `name` declares it: the fields it takes by position first, then each key of its options and each kernel value.
     let built = &|shape: &'description str, node: &Node<'description>, name: &'description str, positional: &[&'description str]| -> Result<Builder<'description>, CodegenError> {
         let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
         let (tag, mut rest) = match &node.shape {
             Shape::Word(word) => return Ok(Builder { name, doc: node.doc, shape, made: Made::Word(word) }),
-            Shape::Record(fields) => match fields.first_key_value().map(|(tag, field)| (*tag, &field.node.shape)) {
-                Some((tag, Shape::Record(inner))) if fields.len() == 1 && tag == name => (Some(tag), inner.clone()),
-                Some((_, Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_)))
-                | None => (None, fields.clone()),
+            Shape::Record(fields) => match fields.first_key_value() {
+                Some((tag, field))
+                    if fields.len() == 1
+                        && *tag == name
+                        && let Shape::Record(inner) = &field.node.shape =>
+                    (Some(*tag), inner.clone()),
+                Some(_) | None => (None, fields.clone()),
             },
             Shape::Null | Shape::Text | Shape::Count | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) =>
                 return Err(CodegenError::Unbuilt { builder: name.to_owned() }),
         };
-        let arguments = positional
-            .iter()
-            .map(|wanted| {
-                let (field, placed) = rest.remove_entry(wanted).ok_or_else(|| refused(wanted, Fault::Absent))?;
-                let place = match &placed.node.role {
-                    Some(Role::Fill(_)) => Err(refused(field, Fault::Filled)),
-                    Some(Role::Identity) => match &placed.node.shape {
-                        Shape::Named(identity) => kinds.get(identity).map(|word| Place::Name(word)).ok_or_else(|| refused(field, Fault::Kindless)),
-                        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) =>
-                            Err(refused(field, Fault::Kindless)),
-                    },
-                    Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_)) | None => Ok(Place::Argument),
-                }?;
-                Ok::<_, CodegenError>((field, placed, place))
+        let arguments = positional.iter().map(|wanted| rest.remove_entry(wanted).map(|entry| (true, entry)).ok_or_else(|| refused(wanted, Fault::Absent))).collect::<Result<Vec<_>, _>>()?;
+        let fields = iter::chain(arguments, rest.into_iter().map(|entry| (false, entry)))
+            .map(|(argument, (field, placed))| {
+                let place = match (argument, &placed.node.role) {
+                    (true, Some(Role::Identity))
+                        if let Shape::Named(identity) = &placed.node.shape
+                            && let Some(word) = kinds.get(identity) =>
+                        Ok(Place::Name(word)),
+                    (true, Some(Role::Identity)) => Err(refused(field, Fault::Kindless)),
+                    (false, Some(Role::Identity)) => Err(refused(field, Fault::Unnamed)),
+                    (true, Some(Role::Fill(_))) => Err(refused(field, Fault::Filled)),
+                    (false, Some(Role::Fill(fill))) => Ok(Place::Kernel(*fill)),
+                    (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_)) | None) => Ok(Place::Argument),
+                    (false, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_)) | None) => Ok(Place::Option),
+                };
+                place.map(|place| (field, placed, place))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let others = rest
-            .into_iter()
-            .map(|(field, placed)| match placed.node.role {
-                Some(Role::Fill(fill)) => Ok((field, placed, Place::Kernel(fill))),
-                Some(Role::Identity) => Err(refused(field, Fault::Unnamed)),
-                Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_)) | None => Ok((field, placed, Place::Option)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Builder { name, doc: node.doc, shape, made: Made::Record { tag, fields: iter::chain(arguments, others).collect() } })
+        Ok(Builder { name, doc: node.doc, shape, made: Made::Record { tag, fields } })
     };
     let builders = shapes
         .iter()
@@ -316,11 +314,10 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
                 Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
             };
             iter::once(node).chain(variants).filter_map(move |node| match &node.role {
-                Some(Role::Builder { name, module, positional }) => Some((*module, built(shape, node, name, positional))),
+                Some(Role::Builder { name, module, positional }) => Some(built(shape, node, name, positional).map(|builder| (*module, builder))),
                 Some(Role::Fill(_) | Role::Identity | Role::Kind(_)) | None => None,
             })
         })
-        .map(|(module, builder)| builder.map(|builder| (module, builder)))
         .collect::<Result<Vec<_>, _>>()?;
     let makers = builders
         .iter()
