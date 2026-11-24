@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 mod apps;
+mod catalog;
 mod census;
 mod document;
 mod resolver;

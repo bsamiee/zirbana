@@ -61,6 +61,15 @@ impl<const KIND: Kind> TryFrom<String> for Id<KIND> {
     }
 }
 
+/// Identity of a request: an unnamed one is its app's alone under `<app>.<key>`, and a named one belongs to the backend under its name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Owner {
+    #[display("{}.{key}", app.name)]
+    App { app: Id<{ Kind::App }>, key: Key },
+    #[display("{name}")]
+    Backend { name: Name },
+}
+
 /// Each identity of one kind declared more than once, once.
 pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
     let mut seen = BTreeSet::new();

@@ -2,10 +2,11 @@
 name = "zirbana-catalog"
 version.workspace = true
 edition.workspace = true
-description = "One folder per category, one folder per member, one file per form; bases"
+description = "One folder per category, one file per member until its second form; bases"
 publish = false
 
 [dependencies]
+derive_more.workspace = true
 zirbana-types.workspace = true
 
 [lints]

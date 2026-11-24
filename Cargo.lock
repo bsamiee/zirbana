@@ -1138,6 +1138,7 @@ dependencies = [
 name = "zirbana-catalog"
 version = "0.0.0"
 dependencies = [
+ "derive_more",
  "zirbana-types",
 ]
 
@@ -1196,6 +1197,7 @@ dependencies = [
  "bytesize",
  "jiff 1.0.2",
  "nonempty-collections",
+ "zirbana-catalog",
  "zirbana-types",
 ]
 
@@ -1224,6 +1226,7 @@ dependencies = [
  "serde_path_to_error",
  "syn 3.0.10",
  "thiserror",
+ "zirbana-catalog",
  "zirbana-resolver",
  "zirbana-types",
 ]

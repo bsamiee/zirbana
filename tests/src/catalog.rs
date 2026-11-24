@@ -1,27 +1,7 @@
 //! The catalog's first members as data, and the resolver over the `needs` of each app: one derived instance per category and member in `local`, each holding one share per request,
 //! or every refusal a request forces.
 //!
-//! The interface these tests state, which no crate holds yet:
-//! - `zirbana_catalog::Category`: `RelationalDatabase`, `ObjectStorage`, `Cache`, `Queue`, `Stream`, the rows of DESIGN 06.1 an app asks for that have a first member
-//! - `zirbana_catalog::Member`: `Postgres`, `Valkey`, `Seaweedfs`, a product that fills one category or two (ARCHITECTURE 06.1, DESIGN [109]),
-//!   whose `Display` is the member's word a queue's or a stream's `store` holds (DESIGN 06.5, SHAPE 05.2)
-//! - `zirbana_catalog::Form`: `Machine`, a value that selects a form (DESIGN 06.2[05]), and no cluster form exists before step [08] (ARCHITECTURE 06.5)
-//! - `zirbana_catalog::properties(Category) -> &'static [&'static str]`, the property vocabulary a category states (DESIGN 06.2[02], [107])
-//! - `Category`, `Member`, and `Form` derive `Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord`
-//! - `zirbana_types::Owner`, the identity of a request (DESIGN [100]): `App { app: Id<{ Kind::App }>, key: Key }` for an unnamed request, whose `Display` is `<app>.<key>`
-//!   (SHAPE 03.3), and `Backend { name: Name }` for a named one, deriving `Debug, Clone, PartialEq, Eq, PartialOrd, Ord`
-//! - `zirbana_resolver::Resources { containers, daemons, instances }`, where `instances` is a `Vec<Instance>` of `local`
-//! - `zirbana_resolver::Instance`, whose fields these tests read: `category: Category`, `member: Member`, `form: Form`, `image`, its member's image pin of any type with
-//!   `PartialEq + Debug` (DESIGN 06.2[04]), and `shares: Vec<Share>`; its readiness and any other field is read by no test here
-//! - `zirbana_resolver::Share`, one variant per share kind of DESIGN 06.1: `Database { owner: Owner, extensions: BTreeSet<String> }`, `Bucket { owner: Owner }`,
-//!   `Prefix { owner: Owner }`, `Queue { owner: Owner }`, `Stream { owner: Owner }`, deriving `Debug, Clone, PartialEq, Eq, PartialOrd, Ord`
-//! - `zirbana_types::Refusal::Extension { app: Id<{ Kind::App }>, key: Key, extension: String }`: an extension PostgreSQL 19 cannot install, refused by name (DESIGN 06.6)
-//! - `zirbana_types::Refusal::Share { owner: Owner, limit: usize }`: one per share whose name, derived from its app and key or from its shared name, runs past its member's
-//!   limit, 63 for a PostgreSQL identifier and 47 for a pgmq queue (DESIGN [111])
-//! - Both refusals are raised by `zirbana_resolver::resolved`, which joins them with every other refusal of a document
-//!
-//! The package `zirbana-tests` takes `zirbana-catalog` as a development dependency. Golden documents of this slice sit under `fixtures`, with no definition, since no builder of a
-//! request exists.
+//! Golden documents of this slice sit under `tests/ahead/catalog/fixtures`, since they have no definition and every folder of `tests/fixtures` holds one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -135,13 +115,13 @@ fn unnamed_request_is_identified_by_its_app_and_key() -> Result<(), Refusal> {
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
     let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [database("portfolio", "db", &[])?])];
-    assert_eq!(planned(include_str!("fixtures/needs-bare/document.json"), system).map(instances)?, Ok(want), "the bare golden document on {system:?}");
+    assert_eq!(planned(include_str!("../ahead/catalog/fixtures/needs-bare/document.json"), system).map(instances)?, Ok(want), "the bare golden document on {system:?}");
     Ok(())
 }
 
 #[rstest]
 fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let resources = planned(include_str!("fixtures/needs-full/document.json"), system)?.map_err(|refusals| format!("refused: {refusals:?}"))?;
+    let resources = planned(include_str!("../ahead/catalog/fixtures/needs-full/document.json"), system)?.map_err(|refusals| format!("refused: {refusals:?}"))?;
     let containers = resources.containers.iter().map(|container| container.id.name.as_ref().to_owned()).collect::<Vec<_>>();
     assert_eq!((containers, resources.daemons.len()), (vec!["search".to_owned()], 0), "`local` keeps its container beside derived instances on {system:?}");
     let want = sorted(vec![
@@ -166,7 +146,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 /// DESIGN [109]: Valkey serves a cache and a stream as two instances from one pin, and DESIGN 06.2[04] gives each member its own pin.
 #[test]
 fn cache_and_stream_instances_run_one_image_pin_apart_from_every_other_member() -> Result<(), Box<dyn core::error::Error>> {
-    let resources = planned(include_str!("fixtures/needs-full/document.json"), System::Linux)?.map_err(|refusals| format!("refused: {refusals:?}"))?;
+    let resources = planned(include_str!("../ahead/catalog/fixtures/needs-full/document.json"), System::Linux)?.map_err(|refusals| format!("refused: {refusals:?}"))?;
     let image = |category: Category| resources.instances.iter().find(|instance| instance.category == category).map(|instance| &instance.image);
     let (database, bucket, cache, stream) = (image(Category::RelationalDatabase), image(Category::ObjectStorage), image(Category::Cache), image(Category::Stream));
     assert!([database, bucket, cache, stream].iter().all(Option::is_some), "an instance of each category: {:?}", resources.instances.len());
@@ -316,6 +296,15 @@ fn extension_confirmed_for_postgres_nineteen_is_kept_by_its_database(
 fn named_queue_of_an_app_of_the_longest_name_is_kept() -> Result<(), Box<dyn core::error::Error>> {
     let apps = [app(&longest(), r#"{"inbox":{"queue":{"name":"uploads"}}}"#)];
     assert_eq!(derived(&apps, System::Linux)?, Ok(vec![machine(Category::RelationalDatabase, Member::Postgres, [Share::Queue { owner: backend("uploads")? }])]), "apps: {apps:?}");
+    Ok(())
+}
+
+/// DESIGN [111]: pgmq accepts a queue name of 47 characters and PostgreSQL keeps an identifier of 63, so a name at its member's limit is kept.
+#[rstest]
+#[case::named_queue_at_the_limit(&format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)), || Ok(Share::Queue { owner: backend(&"u".repeat(47))? }))]
+#[case::database_at_the_limit(&format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(53)), || database("portfolio", &"d".repeat(53), &[]))]
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[case] share: fn() -> Result<Share, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(derived(&[app("portfolio", needs)], System::Linux)?, Ok(vec![machine(Category::RelationalDatabase, Member::Postgres, [share()?])]), "needs: {needs}");
     Ok(())
 }
 

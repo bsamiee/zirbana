@@ -7,7 +7,7 @@ use bytesize::ByteSize;
 use jiff::SpanFieldwise;
 use nonempty_collections::NEVec;
 
-use crate::{Id, Key, Kind, Name, Restart};
+use crate::{Id, Key, Kind, Name, Owner, Restart};
 
 /// Release of the engine, the one schema it reads.
 pub(crate) const ENGINE: &str = env!("CARGO_PKG_VERSION");
@@ -45,6 +45,12 @@ pub enum Refusal {
     /// A kept thing whose field, as stated or by default, holds a value its supervisor cannot honor.
     #[error("`{kind}:{name}` holds a `{field}` that {supervisor} cannot honor")]
     Unhonored { kind: Kind, name: Name, field: Field, supervisor: Supervisor },
+    /// An extension a database requests that its PostgreSQL cannot install.
+    #[error("`{app}` requests `{extension}` for `{key}`, which PostgreSQL cannot install")]
+    Extension { app: Id<{ Kind::App }>, key: Key, extension: String },
+    /// A share whose name runs past the limit of the member that holds it.
+    #[error("`{owner}` names a share past {limit} characters, the limit of its member")]
+    Share { owner: Owner, limit: usize },
 }
 
 /// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.

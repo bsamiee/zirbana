@@ -20,6 +20,7 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 syn.workspace = true
 thiserror.workspace = true
+zirbana-catalog.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 

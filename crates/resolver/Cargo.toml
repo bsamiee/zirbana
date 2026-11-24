@@ -9,6 +9,7 @@ publish = false
 bytesize.workspace = true
 jiff.workspace = true
 nonempty-collections.workspace = true
+zirbana-catalog.workspace = true
 zirbana-types.workspace = true
 
 [lints]

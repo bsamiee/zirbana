@@ -45,11 +45,11 @@ fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
 /// A daemon's `env` and `cwd` are left out on both sides of every comparison, since no decision states the `PATH` or the folder the resolver gives a daemon.
 fn settled(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, Vec<Refusal>> {
     outcome
-        .map(|Resources { mut containers, daemons }| {
+        .map(|Resources { mut containers, daemons, instances }| {
             let mut daemons = daemons.into_iter().map(|daemon| Daemon { env: BTreeMap::new(), cwd: None, ..daemon }).collect::<Vec<_>>();
             containers.sort_by(|one, other| one.id.cmp(&other.id));
             daemons.sort_by(|one, other| one.id.cmp(&other.id));
-            Resources { containers, daemons }
+            Resources { containers, daemons, instances }
         })
         .map_err(ordered)
 }
@@ -98,7 +98,7 @@ fn kept_sync() -> Result<Daemon, Refusal> {
 #[rstest]
 fn bare_document_resolves_with_every_default(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
     let document = golden(include_str!("../ahead/resolver-local/fixtures/local-bare/document.json"))?;
-    assert_eq!(settled(resolved(&document, system)), Ok(Resources { containers: vec![kept_search()?], daemons: vec![kept_sync()?] }), "the bare golden document on {system:?}");
+    assert_eq!(settled(resolved(&document, system)), Ok(Resources { containers: vec![kept_search()?], daemons: vec![kept_sync()?], instances: Vec::new() }), "the bare golden document on {system:?}");
     Ok(())
 }
 
@@ -139,7 +139,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Result<(), Box<dyn core::er
         }),
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: nev!["net".to_owned()], ..kept_sync()? };
-    assert_eq!(settled(resolved(&document, System::Linux)), Ok(Resources { containers: vec![search], daemons: vec![net, sync] }), "the full golden document under systemd");
+    assert_eq!(settled(resolved(&document, System::Linux)), Ok(Resources { containers: vec![search], daemons: vec![net, sync], instances: Vec::new() }), "the full golden document under systemd");
     Ok(())
 }
 
@@ -160,7 +160,7 @@ fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor(
 #[case::empty_lists(r#"{"schema":"<version>","backend":"tools","local":{"containers":[],"daemons":[]}}"#)]
 #[case::docker_alone(r#"{"schema":"<version>","backend":"tools","local":{"docker":{"start":"login"}}}"#)]
 fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: &str, #[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(settled(resolved(&golden(document)?, system)), Ok(Resources { containers: Vec::new(), daemons: Vec::new() }), "document: {document} on {system:?}");
+    assert_eq!(settled(resolved(&golden(document)?, system)), Ok(Resources { containers: Vec::new(), daemons: Vec::new(), instances: Vec::new() }), "document: {document} on {system:?}");
     Ok(())
 }
 
@@ -187,7 +187,11 @@ fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let local = search(fields);
-    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![Container { keep: Some(keep), ..kept_search()? }], daemons: Vec::new() }), "local: {local} on {system:?}");
+    assert_eq!(
+        resolving(&local, system)?,
+        Ok(Resources { containers: vec![Container { keep: Some(keep), ..kept_search()? }], daemons: Vec::new(), instances: Vec::new() }),
+        "local: {local} on {system:?}"
+    );
     Ok(())
 }
 
@@ -195,7 +199,7 @@ fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
 fn expiring_container_keeps_its_lifetime_and_restarts_always(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
     let local = search(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#);
     let want = Container { lifetime: Some(Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) }), ..kept_search()? };
-    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new() }), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new(), instances: Vec::new() }), "local: {local} on {system:?}");
     Ok(())
 }
 
@@ -207,7 +211,7 @@ fn expiring_container_keeps_its_lifetime_and_restarts_always(#[values(System::Ma
 fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] fields: &str, #[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
     let local = search(fields);
     let want = Container { lifetime: Some(Lifetime::Ephemeral), keep: Some(Keep { start: Some(Start::Manual), restart: Some(Restart::Never), ..container_keep() }), ..kept_search()? };
-    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new() }), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new(), instances: Vec::new() }), "local: {local} on {system:?}");
     Ok(())
 }
 
@@ -229,7 +233,7 @@ fn every_signal_stops_a_container_on_either_system(
     let (word, stated) = signal;
     let local = search(&format!(r#","keep":{{"stop":{{"signal":"{word}"}}}}"#));
     let want = Container { keep: Some(Keep { stop: Some(Stop { signal: Some(stated), within: ten_seconds() }), ..container_keep() }), ..kept_search()? };
-    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new() }), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: vec![want], daemons: Vec::new(), instances: Vec::new() }), "local: {local} on {system:?}");
     Ok(())
 }
 
@@ -295,7 +299,7 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let local = sync(fields);
-    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: Vec::new(), daemons: vec![stated(kept_sync()?)] }), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, system)?, Ok(Resources { containers: Vec::new(), daemons: vec![stated(kept_sync()?)], instances: Vec::new() }), "local: {local} on {system:?}");
     Ok(())
 }
 
@@ -362,7 +366,7 @@ fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(
     let local = sync(fields);
     let sync = Name::try_new("sync")?;
     assert_eq!(resolving(&local, System::Mac)?, Err(vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field, supervisor: Supervisor::Launchd }]), "launchd, local: {local}");
-    assert_eq!(resolving(&local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: vec![stated(kept_sync()?)] }), "systemd, local: {local}");
+    assert_eq!(resolving(&local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: vec![stated(kept_sync()?)], instances: Vec::new() }), "systemd, local: {local}");
     Ok(())
 }
 
@@ -372,7 +376,7 @@ fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Result<(), Bo
     let (sync, net) = (Name::try_new("sync")?, Id { name: Name::try_new("net")? });
     assert_eq!(resolving(local, System::Mac)?, Err(vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field: Field::After, supervisor: Supervisor::Launchd }]), "launchd, local: {local}");
     let want = vec![Daemon { id: net.clone(), command: nev!["net".to_owned()], ..kept_sync()? }, Daemon { after: vec![net], ..kept_sync()? }];
-    assert_eq!(resolving(local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: want }), "systemd, local: {local}");
+    assert_eq!(resolving(local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: want, instances: Vec::new() }), "systemd, local: {local}");
     Ok(())
 }
 
@@ -471,7 +475,7 @@ proptest! {
             }),
             ..kept_sync()?
         };
-        prop_assert_eq!(resolving(&local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: vec![want] }), "local: {}", local);
+        prop_assert_eq!(resolving(&local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: vec![want], instances: Vec::new() }), "local: {}", local);
     }
 
     /// A document of containers alone resolves alike on a Mac and on Linux, since Docker keeps a container on both.

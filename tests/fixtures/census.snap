@@ -28,16 +28,16 @@ expression: members
     "public": 0
   },
   "zirbana-catalog": {
-    "dependencies": 1,
+    "dependencies": 2,
     "files": 19,
-    "lines": 59,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "lines": 136,
+    "structs": 1,
+    "enums": 3,
+    "variants": 9,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
-    "public": 0
+    "functions": 3,
+    "public": 12
   },
   "zirbana-codegen": {
     "dependencies": 8,
@@ -112,16 +112,16 @@ expression: members
     "public": 0
   },
   "zirbana-resolver": {
-    "dependencies": 4,
+    "dependencies": 5,
     "files": 1,
-    "lines": 93,
-    "structs": 1,
-    "enums": 1,
-    "variants": 2,
+    "lines": 178,
+    "structs": 2,
+    "enums": 2,
+    "variants": 7,
     "traits": 0,
     "aliases": 0,
     "functions": 1,
-    "public": 5
+    "public": 13
   },
   "zirbana-store": {
     "dependencies": 1,
@@ -136,28 +136,28 @@ expression: members
     "public": 0
   },
   "zirbana-tests": {
-    "dependencies": 16,
-    "files": 6,
-    "lines": 1881,
+    "dependencies": 17,
+    "files": 7,
+    "lines": 2372,
     "structs": 1,
-    "enums": 1,
-    "variants": 4,
+    "enums": 2,
+    "variants": 10,
     "traits": 0,
-    "aliases": 0,
-    "functions": 116,
+    "aliases": 1,
+    "functions": 155,
     "public": 0
   },
   "zirbana-types": {
     "dependencies": 12,
     "files": 8,
-    "lines": 1071,
+    "lines": 1086,
     "structs": 32,
-    "enums": 22,
-    "variants": 88,
+    "enums": 23,
+    "variants": 92,
     "traits": 1,
     "aliases": 1,
     "functions": 25,
-    "public": 137
+    "public": 138
   },
   "zirbana-worker": {
     "dependencies": 8,
