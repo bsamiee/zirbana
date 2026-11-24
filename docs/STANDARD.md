@@ -128,7 +128,7 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 | [INDEX] | [PHASE]              | [BUILDS]                                                                                              | [FRONT] | [REBUILD] | [DEEPEN] |
 | :-----: | :------------------- | :---------------------------------------------------------------------------------------------------- | :------ | :-------- | :------- |
 |  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                   | Landed  | Landed    |          |
-|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                  | Landed  |           |          |
+|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                  | Landed  | Landed    |          |
 |  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens| Open    |           |          |
 |  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors|         |           |          |
 |  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                              |         |           |          |
@@ -171,3 +171,7 @@ What a session does before it writes, at its start and after its context is comp
 |  [08]   | Node warns of a typeless `package.json` on stderr in a consuming repository that states no `type` | Deepen, phase [02]             |
 |  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                 | Deepen, phase [01]             |
 |  [10]   | No test covers a failed write of the document to stdout                                           | Deepen, phase [02]             |
+|  [11]   | One `Name` serves every kind, so a machine name passes where an app name is wanted: ids branded by kind| Phase [03], with the first reference|
+|  [12]   | `deny_unknown_fields` refuses `flatten`, so a tagged shape is one record per variant              | Phase [03], with the first tagged shape|
+|  [13]   | Rules across fields need a pass after decode and an error enum of `types`, where `decoded` returns one foreign error| Phase [03], with the first such rule|
+|  [14]   | `Refusal` holds what it found as text, where a typed subject per rule would let a caller match it | Phase [04], with the resolver's refusals|
