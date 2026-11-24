@@ -23,8 +23,8 @@ use nonempty_collections::NEVec;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
+use zirbana_planner::deadline::RenewalError;
 use zirbana_planner::docker::{Change, Wanted, network};
-use zirbana_planner::supervisor::RenewalError;
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};

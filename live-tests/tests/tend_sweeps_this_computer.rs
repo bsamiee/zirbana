@@ -32,8 +32,9 @@ use tokio::time::{self, Instant};
 use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
 use zirbana_planner::access::endpoint;
+use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::SESSION;
-use zirbana_planner::supervisor::{Own, ParseStatusError, Record, Status, kept, status, timer};
+use zirbana_planner::supervisor::{Own, ParseStatusError, Status, kept, status, timer};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::Os;
 
@@ -175,7 +176,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
         // minute.
         let ended = loop {
             let listing = Command::new("launchctl").args(["list", LABEL]).output().await?;
-            let read = status(LABEL, listing.status.code().unwrap_or(-1), &String::from_utf8_lossy(&listing.stdout));
+            let read = status(Os::Macos, LABEL, listing.status.code().unwrap_or(-1), &String::from_utf8_lossy(&listing.stdout));
             let gone = !held(&names[0]).await?;
             match read {
                 Ok(read @ (Status::Exited { .. } | Status::Signalled { .. })) if gone || read != (Status::Exited { code: 0 }) => break Some(read),

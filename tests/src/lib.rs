@@ -6,6 +6,7 @@ mod access;
 mod apps;
 mod catalog;
 mod colima;
+mod deadline;
 mod docker;
 mod document;
 mod environments;

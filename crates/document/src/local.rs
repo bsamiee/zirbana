@@ -232,7 +232,7 @@ impl<'de> Tagged<'de> for Binary {
 }
 
 /// Whose supervisor runs a daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     /// Its user's, as that user.

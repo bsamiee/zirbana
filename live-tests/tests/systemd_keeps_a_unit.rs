@@ -1,8 +1,8 @@
 //! Open row [160] of `docs/STANDARD.md` section 08: the supervisor driver's systemd half carries out the journey `supervisor_carries_out_a_plan.rs`
 //! runs under launchd, for a user's unit under a lingering user's manager and for a system unit. The files and jobs
 //! `zirbana_drivers::supervisor::observed` reads, the plan `zirbana_planner::supervisor::planned` gives against them, and each change
-//! `zirbana_drivers::supervisor::changed` carries out, until a plan of the same document changes nothing (`docs/DESIGN.md` section 08.4,
-//! decisions 235, 239, 240, 405, 421, 430, and 431).
+//! `zirbana_drivers::supervisor::changed` carries out, until a plan of the same document changes nothing (`docs/DESIGN.md` sections 08.2 and
+//! 08.4, decisions 235, 239, 240, 384, 405, 421, 430, and 431).
 //!
 //! The driver runs `systemctl`, `sh`, `cat`, `mkdir`, and `rm` on the computer that runs it, through `sudo -n` for a path outside the home, and
 //! this computer is a Mac. So the outer case builds this file for static musl Linux on this Mac's architecture, with zig as the C compiler
@@ -27,11 +27,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::supervisor::{changed, observed, observed_status};
-use zirbana_planner::supervisor::{Change, Rendered, Status, Unit, planned, unit};
+use zirbana_planner::supervisor::{Act, Change, Status, files, planned};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
-/// Home of the user `zirbana-trial` in every image, under which the driver reads a path as the user's (decision 418).
+/// Home of the user `zirbana-trial` in every image, under which the planner reads a path as the user's.
 const HOME: &str = "/home/zirbana-trial";
 
 /// Where the build of this file sits in each container.
@@ -59,34 +59,26 @@ fn daemons(backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep, Scope>>> 
 
 /// Observes this host, plans the daemons of these rows of a backend against it, and carries out each change, returning the plan.
 async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
-    let home = Path::new(HOME);
-    let (named, environment) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?);
-    let (held, loaded) = observed(Os::Linux, home, &named, &environment).await.map_err(io::Error::other)?;
-    let mut jobs = Vec::new();
-    for daemon in daemons(backend, rows)? {
-        let name = format!("zirbana.{backend}.local.{}", daemon.id.name);
-        let status = observed_status(Os::Linux, daemon.scope, &name).await.map_err(io::Error::other)?;
-        let rendered = Rendered::Systemd(unit(&named, &environment, &daemon, home));
-        jobs.push((daemon, rendered, status));
-    }
-    let plan = planned(&named, &environment, home, &jobs, &held, &loaded);
+    let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(backend, rows)?);
+    let (held, loaded) = observed(Os::Linux, Path::new(HOME), &named, &environment, &wanted).await.map_err(io::Error::other)?;
+    let plan = planned(Os::Linux, &named, &environment, Path::new(HOME), &wanted, &held, &loaded)?;
     for change in &plan {
-        changed(Os::Linux, home, change).await.map_err(io::Error::other)?;
+        changed(Os::Linux, Path::new(HOME), change).await.map_err(io::Error::other)?;
     }
     Ok(plan)
 }
 
-/// The first status of a unit that `holds` accepts, read once a second for at most ten seconds, or the last one where none does.
+/// The first status of a unit that `holds` accepts, read once a second for at most ten seconds, or a failure naming the last one read.
 async fn awaited(scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
     let mut last = observed_status(Os::Linux, scope, name).await.map_err(io::Error::other)?;
     for _ in 0..10 {
         if holds(&last) {
-            break;
+            return Ok(last);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         last = observed_status(Os::Linux, scope, name).await.map_err(io::Error::other)?;
     }
-    Ok(last)
+    if holds(&last) { Ok(last) } else { Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }
 
 /// What a program printed and how it ended, run as root through `sudo -n` where `root` holds, with no input.
@@ -107,63 +99,83 @@ async fn state(scope: Scope, verb: &str, unit: &str) -> io::Result<String> { tex
 /// Runs a shell script over a path as its owner would edit it by hand: the case's user under user scope, and root under system scope.
 async fn by_hand(scope: Scope, script: &str, path: &Path) -> io::Result<()> { succeeded(ran(scope == Scope::System, &["sh", "-c", script, "sh", &path.display().to_string()]).await?).map(drop) }
 
-/// A daemon's unit and environment file at the folders of its scope as section 08.3 rows 03 and 04 name them, with the bytes `unit` gives.
-fn files(backend: &str, daemon: &Daemon<Keep, Scope>, units: &str, variables: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    let name = format!("zirbana.{backend}.local.{}", daemon.id.name);
-    let Unit { service, environment } = unit(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, daemon, Path::new(HOME));
-    Ok(BTreeMap::from([(PathBuf::from(format!("{units}/{name}.service")), service.into_bytes()), (PathBuf::from(format!("{variables}/{name}.env")), environment.into_bytes())]))
+/// The one daemon these rows of a backend resolve to, and the files `files` renders of it under the case's home: its unit, then its environment
+/// file, as section 08.3 rows 03 and 04 place them.
+fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap<PathBuf, Vec<u8>>)> {
+    let [daemon] = <[_; 1]>::try_from(daemons(backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
+    let rendered = files(Os::Linux, &Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, Path::new(HOME))?;
+    Ok((daemon, rendered))
 }
 
-/// The one daemon these rows of a backend resolve to.
-fn one(backend: &str, rows: &Value) -> io::Result<Daemon<Keep, Scope>> {
-    <[_; 1]>::try_from(daemons(backend, rows)?).map(|[daemon]| daemon).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))
+/// A change of a daemon's name under a scope.
+fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act } }
+
+/// A removal of a unit with these files and the link `enable` made of it.
+fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -> Change {
+    // `enable` links a unit under `default.target` of a user's manager and `multi-user.target` of the system's.
+    let link = match scope {
+        Scope::User => PathBuf::from(format!("{HOME}/.config/systemd/user/default.target.wants/{name}.service")),
+        Scope::System => PathBuf::from(format!("/etc/systemd/system/multi-user.target.wants/{name}.service")),
+    };
+    change(name, scope, Act::Remove(files.into_iter().chain([link]).collect()))
+}
+
+/// The variables a running unit's process holds, as `/proc/<pid>/environ` lists them, read as root.
+async fn environ(pid: u32) -> io::Result<BTreeSet<Vec<u8>>> {
+    Ok(succeeded(ran(true, &["cat", &format!("/proc/{pid}/environ")]).await?)?.stdout.split(|byte| *byte == 0).filter(|variable| !variable.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
 #[rstest]
-#[case::user("user", "/home/zirbana-trial/.config/systemd/user", "/home/zirbana-trial/.zirbana/daemons")]
-#[case::system("system", "/etc/systemd/system", "/var/lib/zirbana/daemons")]
+#[case::user("user")]
+#[case::system("system")]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 #[tokio::test]
-async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row(#[case] stated: &str, #[case] units: &str, #[case] variables: &str) -> io::Result<()> {
-    // Three edits a person makes: a line added to the unit, the unit written back to its own bytes, which systemd reads by the file's stat
-    // (decision 235), and a variable added to the environment file, which no `NeedDaemonReload` covers.
-    const EDITS: [(&str, &str, bool); 3] = [
+async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row(#[case] stated: &str) -> io::Result<()> {
+    // Four edits a person makes: a line added to the unit, the unit written back to its own bytes, which systemd reads by the file's stat
+    // (decision 235), a variable added to the environment file, which no `NeedDaemonReload` covers, and a drop-in `systemctl edit` writes, which
+    // leaves the unit's bytes and its `NeedDaemonReload` as they were.
+    const EDITS: [(&str, &str, bool); 4] = [
         ("a line added to the unit", r#"printf '# edited by hand\n' >> "$1""#, true),
         ("the unit written back to its own bytes", r#"held=$(cat "$1"; printf x) && printf '%s' "${held%x}" > "$1""#, true),
         ("a variable added to the environment file", r#"printf 'ADDED=by-hand\n' >> "$1""#, false),
+        (
+            "a drop-in of `systemctl edit`",
+            r#"mkdir -p "$1.d" && printf '[Service]\nEnvironment=ADDED=by-hand\n' > "$1.d/override.conf" && { systemctl --user daemon-reload 2>/dev/null || systemctl daemon-reload; }"#,
+            true,
+        ),
     ];
     let backend = format!("zirbana-trial-{stated}");
     let name = format!("zirbana.{backend}.local.sleeper");
-    let rows = json!([{ "id": "daemon:sleeper", "command": ["/usr/bin/sleep", "600"], "scope": stated }]);
-    let daemon = one(&backend, &rows)?;
+    // One start of a count of one: each reload after the first load is refused at `start-limit-hit` unless the driver resets the count (DESIGN
+    // 08.2[03]), and a variable whose value holds a line break, a carriage return, quotes, `$`, and `%`, which reaches the program as written.
+    let rows = json!([{ "id": "daemon:sleeper", "command": ["/usr/bin/sleep", "600"], "scope": stated, "env": { "TEXT": "x\ny\rz \"q\" \\ $HOME 100%" }, "keep": { "attempts": 1 } }]);
+    let (daemon, files) = one(&backend, &rows)?;
     let (scope, service) = (daemon.scope, format!("{name}.service"));
-    let files = files(&backend, &daemon, units, variables)?;
-    let (file, environment) = (PathBuf::from(format!("{units}/{service}")), PathBuf::from(format!("{variables}/{name}.env")));
+    let [file, environment] = <[PathBuf; 2]>::try_from(files.keys().cloned().collect::<Vec<_>>()).map_err(|paths| io::Error::other(format!("{paths:?}")))?;
 
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Load { name: name.clone(), files: files.clone() }], "a first plan loads the unit");
-    let running = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?;
-    assert_matches!(running, Status::Running { pid: _ }, "the loaded unit runs its program");
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Load(files.clone()))], "a first plan loads the unit");
+    let Status::Running { pid } = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await? else { return Err(io::Error::other("no process")) };
+    assert!(environ(pid.get()).await?.contains(b"TEXT=x\ny\rz \"q\" \\ $HOME 100%".as_slice()), "decision 384: a variable reaches the program as written");
     let states = [state(scope, "is-enabled", &service).await?, state(scope, "is-active", &service).await?];
     assert_eq!(states, ["enabled", "active"], "section 08.2 row 01: a unit that starts at login or boot is enabled under `WantedBy=` and started");
     let mut modes = Vec::new();
     for path in [&file, &environment] {
         modes.push(fs_err::tokio::metadata(path).await?.permissions().mode() & 0o777);
     }
-    assert_eq!(modes, [0o600, 0o600], "decision 239: the unit and its environment file are written at mode 0600");
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Unchanged { name: name.clone() }], "a second plan of the same document changes nothing");
+    assert_eq!(modes, [0o644, 0o600], "decision 239: the environment file at mode 0600, and the unit, which holds no variable, at 0644");
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a second plan of the same document changes nothing");
 
     for (edit, script, of_unit) in EDITS {
         let before = observed_status(Os::Linux, scope, &name).await.map_err(io::Error::other)?;
         by_hand(scope, script, if of_unit { &file } else { &environment }).await?;
-        assert_eq!(applied(&backend, &rows).await?, vec![Change::Reload { name: name.clone(), files: files.clone() }], "decision 235: {edit} is seen and reloaded");
+        assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Reload(files.clone()))], "decision 235: {edit} is seen and reloaded");
         let after = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != before).await?;
-        assert_matches!(after, Status::Running { pid: _ }, "after {edit} the reloaded unit runs");
-        assert_ne!(after, before, "after {edit} the reloaded unit runs as a process of its own");
-        assert_eq!(applied(&backend, &rows).await?, vec![Change::Unchanged { name: name.clone() }], "after {edit} the reloaded unit is as wanted");
+        assert_ne!(after, before, "after {edit} the reloaded unit runs as a process of its own, its count of starts reset");
+        assert!(!fs_err::tokio::try_exists(file.with_extension("service.d")).await?, "after {edit} no drop-in of a person's stays");
+        assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "after {edit} the reloaded unit is as wanted");
     }
 
-    let removal = Change::Remove { name: name.clone(), files: files.keys().cloned().collect() };
-    assert_eq!(applied(&backend, &json!([])).await?, vec![removal], "decision 240: a unit no row wants is removed with its files");
+    assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, files.keys().cloned())], "decision 240: a unit no row wants is removed with its files");
     assert_eq!(awaited(scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
     assert_eq!(state(scope, "is-active", &service).await?, "inactive", "the removed unit runs nothing");
     assert_eq!((fs_err::tokio::try_exists(&file).await?, fs_err::tokio::try_exists(&environment).await?), (false, false), "the removed unit's files are gone");
@@ -171,93 +183,100 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
     Ok(())
 }
 
-/// A manual daemon is written and left unloaded, a person's start of it is reloaded under new bytes with no `enable`, and its row's removal
-/// removes its files (decision 405 and section 08.2 row 01).
+/// A manual daemon is written unloaded and linked under no target, a person's start of it is reloaded under new bytes and linked under none, and
+/// its row's removal removes its files (decision 405 and section 08.2 row 01).
 #[rstest]
-#[case::user("user", "/home/zirbana-trial/.config/systemd/user", "/home/zirbana-trial/.zirbana/daemons")]
-#[case::system("system", "/etc/systemd/system", "/var/lib/zirbana/daemons")]
+#[case::user("user")]
+#[case::system("system")]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 #[tokio::test]
-async fn inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row(#[case] stated: &str, #[case] units: &str, #[case] variables: &str) -> io::Result<()> {
+async fn inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row(#[case] stated: &str) -> io::Result<()> {
     let backend = format!("zirbana-trial-manual-{stated}");
     let name = format!("zirbana.{backend}.local.idler");
     let rows = json!([{ "id": "daemon:idler", "command": ["/usr/bin/sleep", "600"], "scope": stated, "keep": { "start": "manual" } }]);
-    let daemon = one(&backend, &rows)?;
+    let (daemon, files) = one(&backend, &rows)?;
     let (scope, service) = (daemon.scope, format!("{name}.service"));
-    let files = files(&backend, &daemon, units, variables)?;
-    let environment = PathBuf::from(format!("{variables}/{name}.env"));
+    let environment = files.keys().find(|path| path.extension().is_some_and(|extension| extension == "env")).cloned().ok_or(io::ErrorKind::NotFound)?;
 
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Write { name: name.clone(), files: files.clone() }], "a manual daemon is written");
-    assert_eq!(awaited(scope, &name, |_| true).await?, Status::Unloaded, "and its unit is not loaded");
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Write(files.clone()))], "a manual daemon is written");
+    assert_eq!(observed_status(Os::Linux, scope, &name).await.map_err(io::Error::other)?, Status::Unloaded, "and its unit is not loaded");
     let states = [state(scope, "is-enabled", &service).await?, state(scope, "is-active", &service).await?];
-    assert_eq!(states, ["disabled", "inactive"], "section 08.2 row 01: a manual unit takes `daemon-reload` and no `enable`");
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Unchanged { name: name.clone() }], "a second plan changes nothing");
+    assert_eq!(states, ["static", "inactive"], "section 08.2 row 01: a manual unit holds no `[Install]` section, so no `enable` links it");
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a second plan changes nothing");
 
     succeeded(ran(scope == Scope::System, &systemctl(scope, &["start", &service])).await?)?;
     let started = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?;
-    assert_matches!(started, Status::Running { pid: _ }, "a person's start runs the manual unit");
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Unchanged { name: name.clone() }], "a started manual unit on its wanted bytes is unchanged");
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a started manual unit on its wanted bytes is unchanged");
     by_hand(scope, r#"printf 'ADDED=by-hand\n' >> "$1""#, &environment).await?;
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Reload { name: name.clone(), files: files.clone() }], "decision 405: a started manual unit is reloaded");
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Reload(files.clone()))], "decision 405: a started manual unit is reloaded");
     let reloaded = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != started).await?;
     assert_ne!(reloaded, started, "the reloaded manual unit runs as a process of its own");
-    assert_eq!(state(scope, "is-enabled", &service).await?, "disabled", "decision 405: the reload enables nothing");
+    assert_eq!(state(scope, "is-enabled", &service).await?, "static", "decision 405: the reload links nothing");
 
-    let removal = Change::Remove { name: name.clone(), files: files.keys().cloned().collect() };
-    assert_eq!(applied(&backend, &json!([])).await?, vec![removal], "its row's removal removes its files");
+    assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, files.keys().cloned())], "its row's removal removes its files");
     assert_eq!(awaited(scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual unit is unloaded");
-    let file = PathBuf::from(format!("{units}/{service}"));
-    assert_eq!((fs_err::tokio::try_exists(&file).await?, fs_err::tokio::try_exists(&environment).await?), (false, false), "the removed manual unit's files are gone");
+    let exist = [fs_err::tokio::try_exists(files.keys().next().ok_or(io::ErrorKind::NotFound)?).await?, fs_err::tokio::try_exists(&environment).await?];
+    assert_eq!(exist, [false, false], "the removed manual unit's files are gone");
+    assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
 }
 
-/// A unit a person left running with its files deleted and the manager reloaded is listed by its manager, and a plan whose rows want none
-/// stops it (decision 431).
+/// A unit a person left running with its files deleted and the manager reloaded is listed by its manager, a user's kept loaded by the link of
+/// its `enable` that now dangles, and a plan whose rows want none stops it in its own scope, removes that link, and leaves nothing listed
+/// (decision 431, open row 160).
 #[rstest]
-#[case::user("user", "/home/zirbana-trial/.config/systemd/user", "/home/zirbana-trial/.zirbana/daemons")]
-#[case::system("system", "/etc/systemd/system", "/var/lib/zirbana/daemons")]
+#[case::user("user")]
+#[case::system("system")]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 #[tokio::test]
-async fn inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none(#[case] stated: &str, #[case] units: &str, #[case] variables: &str) -> io::Result<()> {
+async fn inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none(#[case] stated: &str) -> io::Result<()> {
     let backend = format!("zirbana-trial-orphan-{stated}");
     let name = format!("zirbana.{backend}.local.stray");
     let rows = json!([{ "id": "daemon:stray", "command": ["/usr/bin/sleep", "600"], "scope": stated }]);
-    let daemon = one(&backend, &rows)?;
-    let (scope, files) = (daemon.scope, files(&backend, &daemon, units, variables)?);
-    assert_eq!(applied(&backend, &rows).await?, vec![Change::Load { name: name.clone(), files: files.clone() }], "a first plan loads the unit");
+    let (daemon, files) = one(&backend, &rows)?;
+    let scope = daemon.scope;
+    assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Load(files.clone()))], "a first plan loads the unit");
     assert_matches!(awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded unit runs");
 
     let paths = files.keys().map(|path| path.display().to_string()).collect::<Vec<_>>();
     succeeded(ran(scope == Scope::System, &[["rm", "-f"].as_slice(), &paths.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await?)?;
     succeeded(ran(scope == Scope::System, &systemctl(scope, &["daemon-reload"])).await?)?;
-    assert_matches!(awaited(scope, &name, |_| true).await?, Status::Running { pid: _ }, "a unit whose files are gone runs on");
-    assert_eq!(applied(&backend, &json!([])).await?, vec![Change::Remove { name: name.clone(), files: BTreeSet::new() }], "decision 431: a listed unit no file holds is removed");
+    assert_matches!(observed_status(Os::Linux, scope, &name).await.map_err(io::Error::other)?, Status::Running { pid: _ }, "a unit whose files are gone runs on");
+    assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, [])], "decision 431: a listed unit no file holds is removed in its scope");
     assert_eq!(awaited(scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal unloads its job");
     assert_eq!(state(scope, "is-active", &format!("{name}.service")).await?, "inactive", "the removed unit runs nothing");
-    assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove");
+    assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove, its dangling link gone");
     Ok(())
 }
 
-/// A daemon whose row moves from user to system scope leaves the user's manager with its files and loads under the system's (decision 430).
+/// A daemon whose row moves between scopes leaves the old scope's manager with its files and loads under the new one, and moving back after a
+/// person deleted the new scope's files still stops the job the old plan loaded there (decisions 430 and 431).
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
-fn inside_a_unit_whose_scope_changes_leaves_its_user_manager_and_loads_under_the_system_one() -> io::Result<()> {
+fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one() -> io::Result<()> {
     const BACKEND: &str = "zirbana-trial-moved";
     const NAME: &str = "zirbana.zirbana-trial-moved.local.mover";
     let rows = |scope: &str| json!([{ "id": "daemon:mover", "command": ["/usr/bin/sleep", "600"], "scope": scope }]);
-    let user = files(BACKEND, &one(BACKEND, &rows("user"))?, "/home/zirbana-trial/.config/systemd/user", "/home/zirbana-trial/.zirbana/daemons")?;
-    let system = files(BACKEND, &one(BACKEND, &rows("system"))?, "/etc/systemd/system", "/var/lib/zirbana/daemons")?;
+    let (user, system) = (one(BACKEND, &rows("user"))?.1, one(BACKEND, &rows("system"))?.1);
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        assert_eq!(applied(BACKEND, &rows("user")).await?, vec![Change::Load { name: NAME.to_owned(), files: user.clone() }], "a first plan loads the user's unit");
+        assert_eq!(applied(BACKEND, &rows("user")).await?, vec![change(NAME, Scope::User, Act::Load(user.clone()))], "a first plan loads the user's unit");
         assert_matches!(awaited(Scope::User, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the user's unit runs");
-        let moved = vec![Change::Remove { name: NAME.to_owned(), files: user.keys().cloned().collect() }, Change::Load { name: NAME.to_owned(), files: system.clone() }];
+        let moved = vec![removal(NAME, Scope::User, user.keys().cloned()), change(NAME, Scope::System, Act::Load(system.clone()))];
         assert_eq!(applied(BACKEND, &rows("system")).await?, moved, "decision 430: the user's files are removed before the system's unit loads");
         assert_eq!(awaited(Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the user's manager no longer runs the unit");
         assert_matches!(awaited(Scope::System, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the system's manager runs it");
-        assert_eq!(applied(BACKEND, &rows("system")).await?, vec![Change::Unchanged { name: NAME.to_owned() }], "the moved unit is as wanted");
-        let removal = Change::Remove { name: NAME.to_owned(), files: system.keys().cloned().collect() };
-        assert_eq!(applied(BACKEND, &json!([])).await?, vec![removal], "its row's removal removes the system's unit");
-        assert_eq!(awaited(Scope::System, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
+        assert_eq!(applied(BACKEND, &rows("system")).await?, vec![change(NAME, Scope::System, Act::Unchanged)], "the moved unit is as wanted");
+
+        // A person deletes the system's files and reloads its manager, which runs the unit on, and the row moves back to the user.
+        let paths = system.keys().map(|path| path.display().to_string()).collect::<Vec<_>>();
+        succeeded(ran(true, &[["rm", "-f"].as_slice(), &paths.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await?)?;
+        succeeded(ran(true, &["systemctl", "daemon-reload"]).await?)?;
+        let back = vec![removal(NAME, Scope::System, []), change(NAME, Scope::User, Act::Load(user.clone()))];
+        assert_eq!(applied(BACKEND, &rows("user")).await?, back, "decision 431: the system's job, whose files are gone, is stopped before the user's loads");
+        assert_eq!(awaited(Scope::System, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the system's manager no longer runs the unit");
+        assert_eq!(applied(BACKEND, &json!([])).await?, vec![removal(NAME, Scope::User, user.keys().cloned())], "its row's removal removes the user's unit");
+        assert_eq!(awaited(Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
+        assert_eq!(applied(BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
         Ok(())
     })
 }
@@ -364,7 +383,7 @@ fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] contai
         "inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_2_system",
         "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_1_user",
         "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_2_system",
-        "inside_a_unit_whose_scope_changes_leaves_its_user_manager_and_loads_under_the_system_one",
+        "inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one",
     ];
     let executable = built()?;
     let (host, uid) = started(container, base, dockerfile)?;

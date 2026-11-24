@@ -9,7 +9,7 @@ use bollard::query_parameters::StatsOptions;
 use futures::TryStreamExt as _;
 use jiff::Timestamp;
 use tempfile::NamedTempFile;
-use zirbana_planner::supervisor::{Record, renewal};
+use zirbana_planner::deadline::{Record, renewal};
 
 use super::{Docker, DriverError};
 

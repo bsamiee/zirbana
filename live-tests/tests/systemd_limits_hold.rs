@@ -1,4 +1,4 @@
-//! Trial [20] of `docs/ARCHITECTURE.md` section 09: `MemoryMax=` and `CPUQuota=` of the unit `zirbana_planner::supervisor::unit` writes hold
+//! Trial [20] of `docs/ARCHITECTURE.md` section 09: `MemoryMax=` and `CPUQuota=` of the unit `zirbana_planner::supervisor::files` writes hold
 //! under a lingering user's manager on each distribution a machine may run (decision 237, `docs/DESIGN.md` section 08.3), read back from the
 //! unit's own `memory.max` and `cpu.max`. Beside it, open row [143] of `docs/STANDARD.md` section 08: each argument of a command reaches its
 //! program as written, and a program at a path holding a space, `$`, and `%` runs, from the `ExecStart=` that unit writes. An argument is written
@@ -21,7 +21,7 @@ use std::thread;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::{Daemon, Scope, decoded};
-use zirbana_planner::supervisor::{Own, Unit, kept, unit};
+use zirbana_planner::supervisor::{Own, files, kept};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -100,7 +100,7 @@ fn user(host: &Host, uid: &str, arguments: &[&str]) -> io::Result<Output> {
 
 /// The daemon `name` of the backend `zirbana-trial-systemd` in `local` under user scope, with this command and these limits, as `resolved` gives it
 /// on Linux, and its unit.
-fn written(name: &str, command: &[&str], limits: &Value) -> io::Result<(Daemon<Keep, Scope>, Unit)> {
+fn written(name: &str, command: &[&str], limits: &Value) -> io::Result<(Daemon<Keep, Scope>, [String; 2])> {
     let document = json!({
         "schema": env!("CARGO_PKG_VERSION"),
         "backend": BACKEND,
@@ -109,7 +109,10 @@ fn written(name: &str, command: &[&str], limits: &Value) -> io::Result<(Daemon<K
     let resources = resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let Resources { containers: _, daemons, instances: _ } = resources;
     let [daemon] = <[_; 1]>::try_from(daemons).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
-    let unit = unit(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, Path::new(HOME));
+    // Its unit, then its environment file, in byte order of their paths.
+    let rendered = files(Os::Linux, &Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, Path::new(HOME))?;
+    let texts = rendered.into_values().map(String::from_utf8).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    let unit = <[_; 2]>::try_from(texts).map_err(|texts| io::Error::other(format!("two files rendered, where {} were", texts.len())))?;
     Ok((daemon, unit))
 }
 
@@ -153,7 +156,7 @@ fn awaited(host: &Host, uid: &str, name: &str, property: &str, holds: impl Fn(&s
 fn memory_and_processors_of_a_user_unit_hold_under_a_lingering_manager(#[case] container: &str, #[case] base: &'static str, #[case] dockerfile: &str) -> io::Result<()> {
     let (host, uid) = started(container, base, dockerfile)?;
     // 300 MiB is 300 × 1024 × 1024 = 314572800 bytes, and two processors are a quota of 200000 µs in each period of systemd's 100000 µs.
-    let (daemon, Unit { service, environment }) = written("limits", &["/usr/bin/sleep", "infinity"], &json!({ "memory": "300MiB", "cpus": 2 }))?;
+    let (daemon, [service, environment]) = written("limits", &["/usr/bin/sleep", "infinity"], &json!({ "memory": "300MiB", "cpus": 2 }))?;
     let name = installed(&host, &daemon, &service, &environment)?;
     succeeded(user(&host, &uid, &["daemon-reload"])?)?;
     succeeded(user(&host, &uid, &["enable", "--now", &name])?)?;
@@ -178,15 +181,15 @@ fn each_argument_reaches_its_program_as_written_from_a_path_holding_a_space_a_do
     const PROGRAM: &str = "/opt/zirbana trial/print $x %n";
     let (host, uid) = started("zirbana-trial-systemd-escapes", "debian:13", "apt.Dockerfile")?;
     succeeded(docker(&["exec", &host.name, "sh", "-c", r#"mkdir -p "${1%/*}" && cp /usr/bin/printf "$1""#, "sh", PROGRAM])?)?;
-    let command = [PROGRAM, "[%s]"].into_iter().chain(ARGUMENTS).collect::<Vec<_>>();
-    let (daemon, Unit { service, environment }) = written("escapes", &command, &json!({}))?;
+    let command = [[PROGRAM, "[%s]"].as_slice(), &ARGUMENTS].concat();
+    let (daemon, [service, environment]) = written("escapes", &command, &json!({}))?;
     let name = installed(&host, &daemon, &service, &environment)?;
     succeeded(user(&host, &uid, &["daemon-reload"])?)?;
     let started = user(&host, &uid, &["start", &name])?;
     let ended = awaited(&host, &uid, &name, "ExecMainCode", |code| code != "0")?;
     let output = docker(&["exec", &host.name, "cat", &kept(Scope::User, Path::new(HOME), Own::Log { name: &name }).display().to_string()])?;
     let read = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    let line = service.lines().find(|line| line.starts_with("ExecStart=")).unwrap_or_default();
+    let line = service.lines().find(|line| line.starts_with("ExecStart=")).ok_or(io::ErrorKind::NotFound)?;
     writeln!(io::stdout(), "[{name}] start exited {}: {}| main code {ended}\n{line}\nlog: \"{}\"", started.status, String::from_utf8_lossy(&started.stderr), read.escape_debug())?;
     let want = ARGUMENTS.map(|argument| ["[", argument, "]"].concat()).concat();
     assert_eq!(read, want, "what `printf [%s]` at {PROGRAM:?} printed of each argument, from {line}");

@@ -42,3 +42,23 @@ From the rebuild of the Docker plan, driver, and executor, with its tests in `te
 - Section 07.1: a create's warnings are printed to the engine's stderr and fail nothing
 - A resource a row states and Docker holds otherwise is an update in place beside the wanted restart policy, with `MemorySwap` beside any `Memory`, and a held resource the row leaves unset stays a recreate: amend decision [218]
 - A reference with neither tag nor digest pulls `latest` alone
+
+## [04]-[DAEMONS]
+
+From the rebuild of the daemon plan and the supervisor driver, with its tests in `tests/src/supervisor.rs` and its live cases under launchd and under systemd 255 to 262:
+
+- Section 08.2 row [01], launchd: domain and folder for boot against login, with `RunAtLoad` always; `'manual'`: its property list sits in the engine's `daemons` folder, which no domain loads at login or boot, and a start is `bootstrap` of that path, with no `enable` or `disable`
+- Section 08.2 row [01], systemd: `reenable` under `WantedBy=`, and no `[Install]` section for `'manual'`, so `reenable` leaves it unlinked; decision [480] already removes lingering
+- Section 08.2 row [04], systemd: `Type=notify` with `TimeoutStartSec=60` for `'notify'`, else probed by the engine
+- Section 08.2, the `KeepAlive` note: launchd's `KeepAlive` implies `RunAtLoad`, so `start: 'manual'` on a Mac keeps its list outside the folders launchd loads, and a start is `bootstrap` of that list
+- Section 08.2, the start-limit note: a count includes manual starts, and the driver runs `reset-failed` before it restarts a loaded unit
+- Section 08.4 row [05], which line 752 contradicts today: on launchd `bootout`, a wait of at most the job's `ExitTimeOut`, then `enable` and `bootstrap` for a list in the supervisor's folder, or `bootstrap` alone for one in the engine's; on systemd `revert`, `daemon-reload`, `reenable`, `reset-failed` where the unit is loaded, then `restart`
+- Amend decision [234]: an update runs `bootout` again while it exits 0 or 36, for at most the `ExitTimeOut` its list on disk states and a second more, takes 3 and 113 as gone, then runs `bootstrap`, after `enable` for a list in the supervisor's folder
+- Amend decision [235]: a unit that a drop-in under the engine's folder changes, as `systemctl edit` writes, is read as holding other bytes, and its reload runs `systemctl revert` first
+- Amend decision [239]: the environment file and a property list at mode 0600, and a unit, which holds no variable, at 0644
+- Amend decision [384]: a program's line break and carriage return are written as `\n` and `\r` as an argument's are, an environment value keeps them raw inside double quotes, as systemd 255 and 262 keep them, and a path or user directive doubles `%` and refuses a line break
+- Amend decision [405]: from the engine's `daemons` folder on a Mac, with no `enable`
+- Amend decision [430]: each change carries its scope, and a removal of the wanted daemon's own scope comes before its change, which then plans from an unloaded job
+- Amend decision [431]: a `Remove` in the scope whose supervisor lists it, with no held file, and on systemd with the link `enable` made, which a dangling link would otherwise keep loaded, since `disable` of a unit whose file is gone exits 1 on systemd 255 and leaves the link
+- Amend decision [228]: a container with no `zirbana.time` label, or whose sample lacks a network's received bytes, records nothing
+- The `tend` timer runs at low priority: `LowPriorityIO` and `Nice` 1 on a Mac, `Nice=1` and `IOSchedulingClass=idle` on Linux

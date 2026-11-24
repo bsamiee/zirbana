@@ -91,13 +91,13 @@ impl Plan {
             });
             rows.collect()
         });
-        let daemons = self.daemons.iter().map(|change| {
-            let (name, change) = match change {
-                supervisor::Change::Load { name, files: _ } => (name, Act::Load),
-                supervisor::Change::Reload { name, files: _ } => (name, Act::Reload),
-                supervisor::Change::Write { name, files: _ } => (name, Act::Write),
-                supervisor::Change::Unchanged { name } => (name, Act::Unchanged),
-                supervisor::Change::Remove { name, files: _ } => (name, Act::Remove),
+        let daemons = self.daemons.iter().map(|supervisor::Change { name, scope: _, act }| {
+            let change = match act {
+                supervisor::Act::Load(_) => Act::Load,
+                supervisor::Act::Reload(_) => Act::Reload,
+                supervisor::Act::Write(_) => Act::Write,
+                supervisor::Act::Unchanged => Act::Unchanged,
+                supervisor::Act::Remove(_) => Act::Remove,
             };
             Row { thing: Thing::Daemon, name, change }
         });

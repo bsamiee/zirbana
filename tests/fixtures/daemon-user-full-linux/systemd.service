@@ -6,6 +6,7 @@ StartLimitIntervalSec=infinity
 
 [Service]
 Type=notify
+TimeoutStartSec=60
 ExecStart=/opt/sync/sync --watch
 EnvironmentFile=/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env
 WorkingDirectory=/srv/sync

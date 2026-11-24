@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod colima;
+pub mod deadline;
 pub mod docker;
 pub mod plan;
 pub mod session;

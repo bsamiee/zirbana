@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
-use zirbana_planner::supervisor::Record;
+use zirbana_planner::deadline::Record;
 use zirbana_planner::tend::{Observed, Sweep, renewing, swept};
 
 /// 2026-11-24T12:00:00Z, the instant of every sweep, as seconds since the epoch.

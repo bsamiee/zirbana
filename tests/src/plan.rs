@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCreateRequest};
 use rstest::rstest;
 use serde_json::json;
+use zirbana_document::Scope;
 use zirbana_planner::colima::Guest;
 use zirbana_planner::docker::{self, Steps, Wanted};
 use zirbana_planner::plan::Plan;
@@ -25,12 +26,15 @@ use zirbana_planner::supervisor;
 /// A wanted container of this name, whose body no line prints.
 fn wanted(name: &str) -> Wanted { Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, helper: None } }
 
+/// A change of a daemon of this name in a scope, which no line prints.
+fn change(name: &str, scope: Scope, act: supervisor::Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope, act } }
+
 /// The files of a daemon's change, which no line prints.
 fn files() -> BTreeMap<PathBuf, Vec<u8>> { BTreeMap::from([(PathBuf::from("/home/ada/Library/LaunchAgents/zirbana.tools.local.sync.plist"), b"<plist/>".to_vec())]) }
 
 #[test]
 fn a_first_plan_on_a_mac_starts_the_guest_and_plans_its_containers_once_it_runs() -> serde_json::Result<()> {
-    let plan = Plan { guest: Some(Guest::Start), containers: None, daemons: vec![supervisor::Change::Load { name: "zirbana.tools.local.sync".to_owned(), files: files() }] };
+    let plan = Plan { guest: Some(Guest::Start), containers: None, daemons: vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))] };
     assert_eq!(
         plan.to_string(),
         "guest: start\ncontainers: planned once the guest runs\ndaemon zirbana.tools.local.sync: load\n",
@@ -62,11 +66,11 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         cleared: vec![docker::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned() }],
     };
     let daemons = vec![
-        supervisor::Change::Remove { name: "zirbana.tools.local.sync".to_owned(), files: BTreeSet::from([PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")]) },
-        supervisor::Change::Load { name: "zirbana.tools.local.sync".to_owned(), files: files() },
-        supervisor::Change::Reload { name: "zirbana.tools.local.relay".to_owned(), files: files() },
-        supervisor::Change::Write { name: "zirbana.tools.local.backfill".to_owned(), files: files() },
-        supervisor::Change::Unchanged { name: "zirbana.tools.local.exporter".to_owned() },
+        change("zirbana.tools.local.sync", Scope::System, supervisor::Act::Remove(BTreeSet::from([PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")]))),
+        change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files())),
+        change("zirbana.tools.local.relay", Scope::User, supervisor::Act::Reload(files())),
+        change("zirbana.tools.local.backfill", Scope::User, supervisor::Act::Write(files())),
+        change("zirbana.tools.local.exporter", Scope::User, supervisor::Act::Unchanged),
     ];
     let plan = Plan { guest: None, containers: Some(containers), daemons };
     let text = concat!(

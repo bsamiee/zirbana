@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 
+use crate::deadline::Record;
 use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};
-use crate::supervisor::Record;
 
 /// Minutes between two sweeps, at which the timer of each host runs `tend` (decision 250).
 pub(crate) const MINUTES: u8 = 15;

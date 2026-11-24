@@ -1,6 +1,6 @@
 //! Trial [18] of `docs/ARCHITECTURE.md` section 09: Colima runs as the launchd agent of decision 209, `colima` with the arguments of the engine's
 //! own start (decision 207) and `--foreground`, `RunAtLoad`, `KeepAlive` of `{ SuccessfulExit: false }`, and `COLIMA_HOME`, `DOCKER_CONFIG`, and
-//! `PATH` of the engine's folder, in `gui/<uid>`, from the property list `zirbana_planner::supervisor::property_list` writes for a daemon of
+//! `PATH` of the engine's folder, in `gui/<uid>`, from the property list `zirbana_planner::supervisor::files` writes for a daemon of
 //! that command and those variables. A `launchctl kill SIGKILL` of the agent leaves the guest running, since Lima's host agent holds a process
 //! group of its own, and the run launchd starts in its place exits 0 with `already running, ignoring`. Before the kill, a reload of the agent
 //! with another size (decision 440) stops the guest through launchd's `SIGTERM` and starts it at that size.
@@ -44,7 +44,7 @@ use tokio::time::Instant;
 use zirbana_document::{Daemon, Docker, Scope, decoded};
 use zirbana_drivers::docker::colima::{observed, prepared};
 use zirbana_planner::colima::{Guest, Invocation, Observed, guest, start};
-use zirbana_planner::supervisor::{Own, Status, kept, property_list, status};
+use zirbana_planner::supervisor::{Own, Status, files, kept, status};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{Name, Size};
 
@@ -147,7 +147,8 @@ fn a_killed_agent_leaves_its_guest_running_and_its_relaunch_ignores_it() -> io::
     };
     // The agent's property list for `docker` at mode 0600, bootstrapped into `gui/<uid>`.
     let bootstrapped = |docker: &Docker| {
-        fs_err::write(&file, property_list(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &agent(docker)?, home.0.path())?)?;
+        let rendered = files(Os::Macos, &Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &agent(docker)?, home.0.path())?;
+        fs_err::write(&file, rendered.into_values().next().ok_or(io::ErrorKind::NotFound)?)?;
         fs_err::set_permissions(&file, Permissions::from_mode(0o600))?;
         ran(Command::new("launchctl").args([OsStr::new("bootstrap"), format!("gui/{uid}").as_ref(), file.as_os_str()])).map(drop)
     };
@@ -163,7 +164,7 @@ fn a_killed_agent_leaves_its_guest_running_and_its_relaunch_ignores_it() -> io::
     let listed = || {
         let printed = Command::new("launchctl").args(["list", &label]).stdin(Stdio::null()).output()?;
         let exit = printed.status.code().ok_or_else(|| io::Error::other(format!("`launchctl list {label}` ended by a signal")))?;
-        status(&label, exit, str::from_utf8(&printed.stdout).map_err(io::Error::other)?).map_err(io::Error::other)
+        status(Os::Macos, &label, exit, str::from_utf8(&printed.stdout).map_err(io::Error::other)?).map_err(io::Error::other)
     };
     // What the driver sees of the guest for `docker`, reaching its Docker at the engine's socket, and what the planner makes of that.
     let seen = |docker: &Docker| runtime.block_on(observed(&invocation(docker), &folder, OsStr::new(PATH))).map_err(io::Error::other);

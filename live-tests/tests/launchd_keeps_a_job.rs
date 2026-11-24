@@ -1,5 +1,5 @@
 //! Trial [19] of `docs/ARCHITECTURE.md` section 09: launchd keeps a daemon as `docs/DESIGN.md` section 08 states, from the property list
-//! `zirbana_planner::supervisor::property_list` writes, at mode 0600, in each domain of decision 231, and restarts its job after an exit by
+//! `zirbana_planner::supervisor::files` writes, at mode 0600, in each domain of decision 231, and restarts its job after an exit by
 //! signal under `KeepAlive` of `{ SuccessfulExit: false }`, the `restart` a daemon takes by default. Each status is what `launchctl list`
 //! printed, read by `zirbana_planner::supervisor::status` (decision 233).
 //!
@@ -30,7 +30,7 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
-use zirbana_planner::supervisor::{Own, Status, kept, property_list, status};
+use zirbana_planner::supervisor::{Own, Status, files, kept, status};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -115,7 +115,8 @@ fn daemon(name: &str, scope: &str, command: &[&str]) -> io::Result<Daemon<Keep, 
 /// Returns the job's guard, its label, and what `launchctl bootstrap` ended with.
 fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Result<(Loaded, String, Output)> {
     let label = format!("zirbana.{BACKEND}.local.{}", daemon.id.name);
-    let bytes = property_list(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, daemon, here.own.path())?;
+    let rendered = files(Os::Macos, &Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, daemon, here.own.path())?;
+    let bytes = rendered.into_values().next().ok_or(io::ErrorKind::NotFound)?;
     let folder = kept(daemon.scope, here.own.path(), Own::Folder);
     let (root, target, file) = match domain {
         Domain::Gui => (false, format!("gui/{}", here.uid), here.home.join("Library/LaunchAgents")),
@@ -141,7 +142,7 @@ fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Resu
 fn listed(root: bool, label: &str) -> io::Result<Status> {
     let output = run(root, "launchctl", ["list", label])?;
     let exit = output.status.code().ok_or_else(|| io::Error::other(format!("`launchctl list {label}` ended by a signal")))?;
-    status(label, exit, str::from_utf8(&output.stdout).map_err(io::Error::other)?).map_err(io::Error::other)
+    status(Os::Macos, label, exit, str::from_utf8(&output.stdout).map_err(io::Error::other)?).map_err(io::Error::other)
 }
 
 /// The first reading that `holds` accepts, read once a second for at most `seconds`, or the last reading where none does.

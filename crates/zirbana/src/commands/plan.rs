@@ -7,7 +7,7 @@
 use core::num::NonZero;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
@@ -18,12 +18,12 @@ use tokio::runtime::{Builder, Runtime};
 use zirbana_document::{Container, Daemon, Document, DocumentError, Scope};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, colima, digest, observed, reached};
-use zirbana_drivers::supervisor::{self, observed_status};
+use zirbana_drivers::supervisor;
 use zirbana_planner::access::endpoint;
 use zirbana_planner::colima::{Guest, Invocation, guest, start};
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::plan::Plan;
-use zirbana_planner::supervisor::{Change, Own, Rendered, kept, prefixed, property_list, unit};
+use zirbana_planner::supervisor::{Change, Own, kept};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -133,18 +133,6 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
 /// (decision 235).
 pub(crate) async fn changes(host: &Host, backend: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
     let local = Name::try_new("local").map_err(|refusal| EngineError::Refused(DocumentError::Rules(NEVec::new(refusal))))?;
-    let home: &Path = &host.home;
-    let (held, loaded) = supervisor::observed(SYSTEM, home, backend, &local).await?;
-    let wanted = stream::iter(daemons)
-        .then(async |daemon| {
-            let status = observed_status(SYSTEM, daemon.scope, &format!("{}{}", prefixed(backend, &local), daemon.id.name)).await?;
-            let rendered = match SYSTEM {
-                Os::Macos => Rendered::Launchd(property_list(backend, &local, &daemon, home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?),
-                Os::Linux => Rendered::Systemd(unit(backend, &local, &daemon, home)),
-            };
-            Ok::<_, EngineError>((daemon, rendered, status))
-        })
-        .try_collect::<Vec<_>>()
-        .await?;
-    Ok(zirbana_planner::supervisor::planned(backend, &local, home, &wanted, &held, &loaded))
+    let (held, loaded) = supervisor::observed(SYSTEM, &host.home, backend, &local, &daemons).await?;
+    zirbana_planner::supervisor::planned(SYSTEM, backend, &local, &host.home, &daemons, &held, &loaded).map_err(|source| EngineError::Io { operation: Operation::Render, source })
 }

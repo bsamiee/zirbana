@@ -21,8 +21,9 @@ use zirbana_document::{Document, DocumentError, Scope, decoded};
 use zirbana_drivers::docker::deadline::renewed;
 use zirbana_drivers::docker::{DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
+use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{HeldError, carried, planned, wanted};
-use zirbana_planner::supervisor::{Own, Record, kept};
+use zirbana_planner::supervisor::{Own, kept};
 use zirbana_resolver::{Os, resolved};
 use zirbana_types::Refusal;
 
