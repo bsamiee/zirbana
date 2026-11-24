@@ -311,9 +311,10 @@ Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.m
 |  [14]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust       | Reference, 2026-11-14       |
 |  [15]   | `research/shapes.md`                | Every shape a consumer can state, read from the specs, with their gaps   | Reference, 2026-11-24       |
 |  [16]   | `research/worker-contract.md`       | Each promise of the worker library, and what each named crate provides   | Reference, 2026-11-24       |
-|  [17]   | `research/iac-tools.md`             | Tools the engine could stand on                                          | Reference, verdict replaced |
-|  [18]   | `research/rasm-audit.md`            | One real project with the problems of section 03                         | Record                      |
-|  [19]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                  | Record, replaced by this    |
-|  [20]   | `research/ORIGIN.md`                | Owner's words that started this work                                     | Record, binds nothing       |
+|  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs        | Reference, 2026-11-24       |
+|  [18]   | `research/iac-tools.md`             | Tools the engine could stand on                                          | Reference, verdict replaced |
+|  [19]   | `research/rasm-audit.md`            | One real project with the problems of section 03                         | Record                      |
+|  [20]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                  | Record, replaced by this    |
+|  [21]   | `research/ORIGIN.md`                | Owner's words that started this work                                     | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.
