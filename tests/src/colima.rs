@@ -1,18 +1,24 @@
-//! The pure half of Colima on a Mac: the arguments and the folders of the `colima start` that runs the engine's guest, and whether a guest that runs
-//! is left, restarted for a stated size, or started, with no program fetched, no command run, and no variable read.
+//! The pure half of Colima on a Mac: the arguments and the folders of the `colima start` that runs the engine's guest, whether a guest is left,
+//! restarted for a stated size, replaced, or started, the commands that carry each out, and the row of a pin that names a program's file for an
+//! architecture, with no program fetched, no command run, and no variable read.
 //!
-//! Written from `DESIGN.md` section 07.1, decisions [125], [205] to [208], [210], [426], and [427] of its section 16, the `docker` field of `local`
-//! in `SHAPE.md` section 03.4, `research/this-computer.md` section 05, and the picks of `research/phase-05-plan.md` sections 03 and 04.4, with the
-//! probe of its section 05.2 row [08]. The interface these tests call, in `zirbana_planner::colima`:
+//! Written from `DESIGN.md` section 07.1, decisions [125], [205] to [208], [210], [413], [426], [427], [429], and [440] of its section 16, the
+//! `docker` field of `local` in `SHAPE.md` section 03.4, `research/this-computer.md` section 05, and the picks of `research/phase-05-plan.md`
+//! sections 03 and 04.4, with the probe of its section 05.2 row [08]. The interface these tests call, in `zirbana_planner::colima`:
 //! - `start(docker: &zirbana_document::Docker, processors: NonZero<usize>, memory: NonZero<u64>, home: &Path) -> Invocation`: the `colima start`
 //!   of the guest `docker` of `local` sizes, on a Mac of `processors` processors and `memory` bytes whose user's home is `home`, as
 //!   `thread::available_parallelism` and `sysinfo`'s `total_memory` give them to the driver
 //! - `Invocation { arguments: Vec<String>, environment: [(&'static str, PathBuf); 2] }`, deriving `Debug`: the arguments after the program, `start`
 //!   first, and the two variables the engine's folder gives the command
-//! - `guest(docker: &zirbana_document::Docker, status: Option<&str>) -> Result<Guest, serde_path_to_error::Error<serde_json::Error>>`: what the
-//!   guest needs, from the text `colima status --json --profile zirbana` printed, or `None` where it reported no running guest, decoding `cpu`
-//!   and `memory` of the one object it prints
-//! - `Guest::{Start, Unchanged, Restart}`, fieldless, deriving `Debug`, `PartialEq`, and `Eq`
+//! - `Observed::{Stopped, Running(Vec<u8>), Outdated}`: what the driver saw of the guest, no running guest, the bytes `colima status --json
+//!   --profile zirbana` printed of a running one, or a running one whose Docker refused the engine's API version as too new
+//! - `guest(docker: &zirbana_document::Docker, observed: &Observed) -> Result<Guest, serde_path_to_error::Error<serde_json::Error>>`: what the
+//!   guest needs, decoding `cpu` and `memory` of the one object a running guest's status prints
+//! - `Guest::{Start, Unchanged, Restart, Replace}`, fieldless, deriving `Debug`, `PartialEq`, and `Eq`
+//! - `steps(guest: Guest, start: Vec<String>) -> Vec<Vec<String>>`: the commands of `colima` that carry out what the guest needs, in order, each
+//!   the arguments after the program, `start` being the arguments `start` gave
+//! - `pinned(pin: &str, arch: &str) -> Option<(&str, &str)>`: the URL and the SHA-256 of the file a pin names for an architecture, a pin being one
+//!   row per architecture of the architecture as Rust's `std::env::consts::ARCH` names it, the URL, and the SHA-256 in hex
 //!
 //! Arguments are compared whole as Colima reads them: `start`, then each flag with the value after it in one order, since no line orders a command's
 //! flags, and `--activate=false` one argument since a boolean flag reads no value after it. A memory reaches `--memory` as its bytes rounded down to
@@ -21,16 +27,14 @@
 //!
 //! The driver reads a guest that is not running from the status command itself: on this Mac under Colima 0.10.3, `colima status --json` of a
 //! profile with no running guest exited 1 and wrote `level=fatal msg="colima [profile=<profile>] is not running"` to standard error, which the driver
-//! passes as `None`.
+//! passes as `Observed::Stopped`.
 //!
 //! Owed elsewhere, and tested nowhere here:
 //! - The agent `zirbana.colima` of `start: 'login'` (decision [209]), a property list of `planner::supervisor` whose `ProgramArguments` are
-//!   `<home>/.zirbana/bin/colima`, the `arguments` of `start`, and `--foreground`
-//! - A planned restart's `colima stop --profile zirbana` before the engine's `start` (decision [440]), which the running half runs
-//! - A guest whose Docker refuses the engine's API version, planned as a replacement (decision [429]), which the transport's refusal decides
-//! - The fetch of `colima`, `lima`, and `docker` at their pins, the folders created before the first call, the lock of `colima/start.lock`, and the
-//!   `PATH` holding the engine's `bin/` first (decision [206], section 04.4 rows [01], [02], [05]): the driver's, since the rest of that `PATH` is
-//!   the caller's variable
+//!   `<home>/.zirbana/bin/colima`, the `arguments` of `start`, and `--foreground`, and its reload in place of a planned restart (decision [440])
+//! - The fetch of `colima`, `lima`, and `docker` at their pins, the folders created before the first call, the lock of `colima/start.lock`, the
+//!   `PATH` holding the engine's `bin/` first, and the refusal the driver observes as `Outdated` (decision [206], section 04.4 rows [01], [02],
+//!   [05]): the driver's, in `live-tests/tests/colima_starts_under_its_home.rs`
 
 use core::iter;
 use core::num::NonZero;
@@ -40,7 +44,7 @@ use proptest::prelude::{any, prop, prop_assert_eq, proptest};
 use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_document::{Docker, DockerStart};
-use zirbana_planner::colima::{Guest, guest, start};
+use zirbana_planner::colima::{Guest, Observed, guest, pinned, start, steps};
 use zirbana_types::Size;
 
 /// One MiB in bytes.
@@ -105,6 +109,9 @@ fn status(cpu: u16, memory: u64) -> String {
     )
 }
 
+/// A running guest whose status printed this text.
+fn running(printed: &str) -> Observed { Observed::Running(printed.as_bytes().to_vec()) }
+
 // --- [START]
 
 #[rstest]
@@ -152,7 +159,16 @@ fn colima_keeps_its_home_and_docker_its_configuration_under_the_engines_folder(#
 #[case::everything_stated(Docker { start: Some(DockerStart::Login), ..docker(Some(4), Some(8 * GIB)) })]
 fn guest_that_does_not_run_is_started(#[case] docker: Docker) {
     // DESIGN [208]: the first command of each boot that needs Docker starts it.
-    assert_eq!(guest(&docker, None).map_err(|error| error.to_string()), Ok(Guest::Start), "docker: {docker:?}");
+    assert_eq!(guest(&docker, &Observed::Stopped).map_err(|error| error.to_string()), Ok(Guest::Start), "docker: {docker:?}");
+}
+
+#[rstest]
+#[case::nothing_stated(Docker::default())]
+#[case::everything_stated(Docker { start: Some(DockerStart::Login), ..docker(Some(4), Some(8 * GIB)) })]
+fn guest_whose_docker_refuses_the_engines_version_is_replaced(#[case] docker: Docker) {
+    // DESIGN [429]: a guest keeps the Docker of the Colima release that made it, so one whose Docker is older than the engine names is replaced,
+    // whatever its size.
+    assert_eq!(guest(&docker, &Observed::Outdated).map_err(|error| error.to_string()), Ok(Guest::Replace), "docker: {docker:?}");
 }
 
 #[rstest]
@@ -184,7 +200,7 @@ fn guest_that_does_not_run_is_started(#[case] docker: Docker) {
 #[case::memory_below_a_mebibyte(docker(None, Some(1024)), &status(4, 1_048_576), Guest::Unchanged)]
 fn running_guest_is_restarted_for_each_stated_size_it_lacks(#[case] docker: Docker, #[case] printed: &str, #[case] want: Guest) {
     // DESIGN [210]: a stated `cpus` or `memory` that differs from what `colima status --json` reports is a restart.
-    assert_eq!(guest(&docker, Some(printed)).map_err(|error| error.to_string()), Ok(want), "docker: {docker:?}, status: {printed}");
+    assert_eq!(guest(&docker, &running(printed)).map_err(|error| error.to_string()), Ok(want), "docker: {docker:?}, status: {printed}");
 }
 
 #[rstest]
@@ -201,8 +217,70 @@ fn running_guest_is_restarted_for_each_stated_size_it_lacks(#[case] docker: Dock
 #[case::a_second_object(&format!("{PRINTED}{}", status(8, 8 * GIB)), ".", Category::Syntax)]
 #[case::a_list("[4,6442450944]", ".", Category::Data)]
 fn status_the_planner_cannot_read_fails_at_its_path(#[case] printed: &str, #[case] path: &str, #[case] category: Category) {
-    let refused = guest(&docker(Some(4), Some(6 * GIB)), Some(printed)).map_err(|error| (error.path().to_string(), error.inner().classify()));
+    let refused = guest(&docker(Some(4), Some(6 * GIB)), &running(printed)).map_err(|error| (error.path().to_string(), error.inner().classify()));
     assert_eq!(refused, Err((path.to_owned(), category)), "status: {printed}");
+}
+
+// --- [STEPS]
+
+#[rstest]
+// DESIGN [208]: a guest that does not run takes the engine's start alone.
+#[case::started(Guest::Start, vec![])]
+// DESIGN [440]: Colima ignores a size given to a running guest and a restart starts from its saved settings, so the guest is stopped and takes the
+// engine's start with the stated size.
+#[case::restarted(Guest::Restart, vec![("stop", vec![("--profile", Some("zirbana"))])])]
+// DESIGN [429]: `colima delete` without `--data` keeps the disk that holds `/var/lib/docker`, and `--force` asks nothing, where Colima prompts on its
+// standard input otherwise (`colima cmd/delete.go:29`, `app/app.go:230-243` at v0.10.3).
+#[case::replaced(Guest::Replace, vec![("delete", vec![("--force", None), ("--profile", Some("zirbana"))])])]
+fn each_guest_is_carried_out_by_its_steps_then_the_engines_start(#[case] guest: Guest, #[case] before: Vec<(&str, Vec<(&str, Option<&str>)>)>) {
+    let start = started(&docker(Some(3), Some(5 * GIB)), 14, 36 * GIB).unwrap_or_default();
+    let carried = steps(guest, start.clone());
+    let want = before.into_iter().map(|(first, mut flags)| {
+        flags.sort_unstable();
+        (first, flags)
+    });
+    assert_eq!(carried.iter().map(|step| read(step)).collect::<Vec<_>>(), want.map(Some).chain([read(&start)]).collect::<Vec<_>>(), "steps of {start:?}");
+}
+
+#[test]
+fn guest_that_runs_at_its_size_takes_no_step() {
+    // DESIGN [210]: a running guest at its stated size is left as it runs.
+    let start = started(&docker(Some(3), Some(5 * GIB)), 14, 36 * GIB).unwrap_or_default();
+    assert_eq!(steps(Guest::Unchanged, start), Vec::<Vec<String>>::new());
+}
+
+// --- [PINS]
+
+/// A pin of two rows, the second architecture's file named first, each hash distinct.
+const PIN: &str = concat!(
+    "x86_64 https://example.com/v1.2.3/tool-x86_64 1111111111111111111111111111111111111111111111111111111111111111\n",
+    "aarch64 https://example.com/v1.2.3/tool-arm64 2222222222222222222222222222222222222222222222222222222222222222\n",
+);
+
+#[rstest]
+#[case::first_row("x86_64", Some(("https://example.com/v1.2.3/tool-x86_64", "1111111111111111111111111111111111111111111111111111111111111111")))]
+#[case::second_row("aarch64", Some(("https://example.com/v1.2.3/tool-arm64", "2222222222222222222222222222222222222222222222222222222222222222")))]
+#[case::unlisted("riscv64", None)]
+#[case::prefix_of_a_listed_one("x86", None)]
+fn pin_names_the_file_of_each_architecture_it_lists(#[case] arch: &str, #[case] want: Option<(&str, &str)>) {
+    // `phase-05-plan.md` 04.4[01]: one pin per program, holding its file for each Mac architecture.
+    assert_eq!(pinned(PIN, arch), want, "{arch}");
+}
+
+#[rstest]
+// DESIGN [413]: `colima` 0.10.3 from its GitHub release, whose assets name the Mac's architecture `arm64` or `x86_64`.
+#[case::colima_on_apple_silicon(include_str!("../../crates/drivers/src/docker/colima.pin"), "aarch64", "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-arm64")]
+#[case::colima_on_intel(include_str!("../../crates/drivers/src/docker/colima.pin"), "x86_64", "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64")]
+// DESIGN [413]: `lima` 2.3.0 from its GitHub release.
+#[case::lima_on_apple_silicon(include_str!("../../crates/drivers/src/docker/lima.pin"), "aarch64", "https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz")]
+#[case::lima_on_intel(include_str!("../../crates/drivers/src/docker/lima.pin"), "x86_64", "https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz")]
+// DESIGN [413]: the `docker` client 29.10.0 from Docker's static builds, which name the architecture `aarch64` or `x86_64`.
+#[case::docker_on_apple_silicon(include_str!("../../crates/drivers/src/docker/docker.pin"), "aarch64", "https://download.docker.com/mac/static/stable/aarch64/docker-29.10.0.tgz")]
+#[case::docker_on_intel(include_str!("../../crates/drivers/src/docker/docker.pin"), "x86_64", "https://download.docker.com/mac/static/stable/x86_64/docker-29.10.0.tgz")]
+fn each_program_is_pinned_at_its_release_for_each_mac(#[case] pin: &str, #[case] arch: &str, #[case] file: &str) {
+    let found = pinned(pin, arch);
+    let hashed = found.is_some_and(|(_, sha256)| sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert_eq!((found.map(|(url, _)| url), hashed), (Some(file), true), "{arch} of {pin}: the release's file and a SHA-256 in lowercase hex");
 }
 
 // --- [PROPERTIES]
@@ -240,7 +318,7 @@ proptest! {
         reported in any::<u64>(),
     ) {
         let printed = status(cpus.unwrap_or(cpu), memory.map_or(reported, |bytes| (bytes / MIB).max(1) * MIB));
-        prop_assert_eq!(guest(&docker(cpus, memory), Some(&printed))?, Guest::Unchanged, "status: {}", printed);
+        prop_assert_eq!(guest(&docker(cpus, memory), &running(&printed))?, Guest::Unchanged, "status: {}", printed);
     }
 
     /// A running guest that reports another count of processors, or memory a byte or more off what `start` gave it, is restarted (DESIGN [210],
@@ -249,7 +327,7 @@ proptest! {
     fn every_guest_reporting_another_size_is_restarted(cpus in 1_u16.., memory in 1_u64.., cpu in 1_u16.., bytes in 1_u64..) {
         let stated = docker(Some(cpus), Some(memory));
         let given = (memory / MIB).max(1) * MIB;
-        prop_assert_eq!(guest(&stated, Some(&status(cpus.wrapping_add(cpu), given)))?, Guest::Restart, "{} processors off", cpu);
-        prop_assert_eq!(guest(&stated, Some(&status(cpus, given.wrapping_add(bytes))))?, Guest::Restart, "{} bytes off", bytes);
+        prop_assert_eq!(guest(&stated, &running(&status(cpus.wrapping_add(cpu), given)))?, Guest::Restart, "{} processors off", cpu);
+        prop_assert_eq!(guest(&stated, &running(&status(cpus, given.wrapping_add(bytes))))?, Guest::Restart, "{} bytes off", bytes);
     }
 }

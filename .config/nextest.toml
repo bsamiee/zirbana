@@ -15,3 +15,8 @@ success-output = "immediate" # The trial writes each manager's install and start
 [[profile.default.overrides]]
 filter       = "binary_id(zirbana-live-tests::docker_installs_on_linux)"
 slow-timeout = { period = "120s", terminate-after = 10 } # The guest case took 59 to 91 s with its Ubuntu image already fetched, and twenty minutes leave room to fetch it
+
+[[profile.default.overrides]]
+filter         = "binary_id(zirbana-live-tests::colima_starts_under_its_home)"
+slow-timeout   = { period = "120s", terminate-after = 5 } # The guest case took 70 to 73 s with Colima's image already cached, and ten minutes leave room to fetch it
+success-output = "immediate"                               # The case writes the time each step of the guest took

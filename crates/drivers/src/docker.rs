@@ -27,6 +27,7 @@ use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
 
+pub mod colima;
 pub mod deadline;
 pub mod install;
 pub mod probe;
