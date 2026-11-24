@@ -1,0 +1,29 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:ingest",
+            "source": { "python": { "folder": "./apps/ingest", "build": ["uv", "run", "compile"], "cache": [".cache/compile"], "env": { "INGEST_MODE": "mode" } } },
+            "settings": { "mode": { "setting": "batch" } }
+        },
+        {
+            "id": "app:api",
+            "source": { "dotnet": { "project": "./apps/api/Api.csproj", "build": ["dotnet", "publish", "-c", "Release"], "cache": ["obj"], "env": { "API_NAME": "name" } } },
+            "settings": { "name": { "setting": "api" } }
+        },
+        {
+            "id": "app:tiler",
+            "source": { "rust": { "folder": "./apps/tiler", "bin": "tiler", "build": ["cargo", "build", "--release", "--bin", "tiler"], "cache": ["target"], "env": { "TILE_SIZE": "tileSize" } } },
+            "settings": { "tileSize": { "setting": "512" } }
+        },
+        {
+            "id": "app:docs",
+            "source": {
+                "files": { "folder": "dist", "from": { "node": { "folder": "./apps/docs", "build": ["pnpm", "run", "docs"], "cache": [".astro"], "env": { "SITE_URL": "siteUrl" } } } }
+            },
+            "settings": { "siteUrl": { "setting": "<url>" } }
+        },
+        { "id": "app:legacy", "source": { "image": { "reference": "<registry>/legacy@sha256:<digest>" } } }
+    ]
+}
