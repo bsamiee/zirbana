@@ -458,7 +458,7 @@ flowchart BT
 
 - `zirbana` uses every engine crate, and the diagram draws its direct edges to the top of each chain
 - The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
-- `catalog` and `providers` link no crate that does I/O, which `deny.toml` checks
+- `types`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` reach no crate that does I/O, directly or through another, which a test of the `tests` package checks over the resolved graph
 - A plan names a procedure as data, and `executor` looks it up
 - `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen`, `types`, and each crate that owns option types
 - No worker crate uses an engine crate and the reverse, and the `tests` package alone may use both

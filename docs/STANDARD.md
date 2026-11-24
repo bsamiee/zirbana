@@ -185,5 +185,4 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [16]   | pgmq's `set_vt`, `delete`, and `archive` match a message id alone, so a handler whose lease lapsed can remove a later reader's message | Phase [W1]                               |
 |  [17]   | pgmq keeps finished and dead work by age only for a partitioned queue, which needs `pg_partman`                                        | Phase [W1]                               |
 |  [18]   | `napi` and `pyo3-async-runtimes` each start a tokio runtime of their own unless handed the core's                                      | Phase [W3]                               |
-|  [19]   | The `tokio` row of `deny.toml` refuses each third-party crate that names tokio, `bollard` and `hyper` among them                       | Phase [05]                               |
 |  [20]   | `plist` requires `time` and a second `base64`, and `jsonrpsee`'s macro emits `async_trait`, which `clippy.toml` refuses                | Phase [05]                               |

@@ -5,12 +5,14 @@ unmaintained = "workspace"
 
 # --- [BANS] -----------------------------------------------------------------------------
 # Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate
-# that may name the row's crate in its manifest, and a row with none refuses the crate outright.
+# that may name the row's crate in its manifest, a row naming only its own crate refuses every
+# dependent, and a row with none refuses the crate outright. What the pure crates link through
+# every edge, direct or not, is a test in `tests/src/census.rs`, since `wrappers` reads direct edges alone.
 
 [bans]
 multiple-versions      = "deny"
 skip                   = [ # One row per older release a dependency's macros still pin, each leaving when its owner moves
-    { crate = "syn@2", reason = "Derive macros of serde, thiserror, and nutype parse with it, beside the syn 3 the census reads" },
+    { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and the census" },
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
 ]
 wildcards              = "deny"
@@ -28,14 +30,13 @@ deny                   = [
     { crate = "zirbana-drivers", wrappers = ["zirbana", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana", "zirbana-tests", "xtask"] },
     { crate = "zirbana-worker", wrappers = ["zirbana-worker-c", "zirbana-worker-napi", "zirbana-worker-py", "zirbana-tests"] },
-    # --- [EFFECTS]
-    { crate = "tokio", wrappers = ["zirbana", "zirbana-drivers", "zirbana-executor", "zirbana-store", "zirbana-worker", "zirbana-live-tests"], reason = "Pure crates hold no async runtime" },
+    { crate = "xtask", wrappers = ["xtask"], reason = "Its library reaches engine crates, which no worker crate may" },
+    { crate = "zirbana-live-tests", wrappers = ["zirbana-live-tests"], reason = "It may reach drivers and store, which no worker crate may" },
     # --- [REFUSED]
     { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "chrono", reason = "jiff holds time" },
     { crate = "time", reason = "jiff holds time" },
     { crate = "git2", reason = "It runs no external filter, so a large-file-storage path stores wrongly" },
-    { crate = "openssl", reason = "rustls is the one TLS stack" },
     { crate = "openssl-sys", reason = "rustls is the one TLS stack" },
 ]
 

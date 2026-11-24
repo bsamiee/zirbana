@@ -4,7 +4,7 @@ expression: members
 ---
 {
   "xtask": {
-    "dependencies": 11,
+    "dependencies": 12,
     "files": 3,
     "lines": 160,
     "structs": 1,
@@ -16,7 +16,7 @@ expression: members
     "public": 3
   },
   "zirbana": {
-    "dependencies": 8,
+    "dependencies": 9,
     "files": 17,
     "lines": 235,
     "structs": 0,
@@ -40,7 +40,7 @@ expression: members
     "public": 0
   },
   "zirbana-codegen": {
-    "dependencies": 6,
+    "dependencies": 7,
     "files": 13,
     "lines": 387,
     "structs": 6,
@@ -136,15 +136,15 @@ expression: members
     "public": 0
   },
   "zirbana-tests": {
-    "dependencies": 0,
+    "dependencies": 11,
     "files": 3,
-    "lines": 188,
+    "lines": 232,
     "structs": 1,
     "enums": 1,
     "variants": 4,
     "traits": 0,
     "aliases": 0,
-    "functions": 13,
+    "functions": 15,
     "public": 0
   },
   "zirbana-types": {
@@ -160,7 +160,7 @@ expression: members
     "public": 11
   },
   "zirbana-worker": {
-    "dependencies": 3,
+    "dependencies": 5,
     "files": 6,
     "lines": 276,
     "structs": 2,
