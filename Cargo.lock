@@ -1115,7 +1115,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zirbana-codegen",
- "zirbana-types",
+ "zirbana-document",
 ]
 
 [[package]]
@@ -1130,12 +1130,18 @@ dependencies = [
  "sysexits",
  "tempfile",
  "thiserror",
- "zirbana-types",
+ "zirbana-document",
 ]
 
 [[package]]
 name = "zirbana-catalog"
 version = "0.0.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_with",
+ "zirbana-types",
+]
 
 [[package]]
 name = "zirbana-codegen"
@@ -1150,6 +1156,23 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "thiserror",
+]
+
+[[package]]
+name = "zirbana-document"
+version = "0.0.0"
+dependencies = [
+ "heck",
+ "nonempty-collections",
+ "nutype",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "thiserror",
+ "zirbana-catalog",
+ "zirbana-types",
 ]
 
 [[package]]
@@ -1194,6 +1217,7 @@ dependencies = [
  "jiff 1.0.2",
  "nonempty-collections",
  "zirbana-catalog",
+ "zirbana-document",
  "zirbana-types",
 ]
 
@@ -1224,6 +1248,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zirbana-catalog",
+ "zirbana-document",
  "zirbana-resolver",
  "zirbana-types",
 ]
@@ -1234,14 +1259,11 @@ version = "0.0.0"
 dependencies = [
  "bytesize",
  "derive_more",
- "heck",
  "jiff 1.0.2",
  "nonempty-collections",
  "nutype",
  "schemars",
  "serde",
- "serde_json",
- "serde_path_to_error",
  "serde_with",
  "thiserror",
 ]

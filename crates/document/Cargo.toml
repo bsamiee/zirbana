@@ -1,0 +1,22 @@
+[package]
+name = "zirbana-document"
+version.workspace = true
+edition.workspace = true
+description = "The document type, its slots over catalog and providers, and decode"
+publish = false
+
+[dependencies]
+heck.workspace = true
+nonempty-collections.workspace = true
+nutype.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+serde_with.workspace = true
+thiserror.workspace = true
+zirbana-catalog.workspace = true
+zirbana-types.workspace = true
+
+[lints]
+workspace = true

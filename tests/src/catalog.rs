@@ -10,8 +10,9 @@ use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member, image};
+use zirbana_document::{DocumentError, Reference, decoded};
 use zirbana_resolver::{Resources, Share, System, resolved};
-use zirbana_types::{DocumentError, Id, Key, Name, Owner, Reference, Refusal, decoded};
+use zirbana_types::{Id, Key, Name, Owner, Refusal};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 

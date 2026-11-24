@@ -24,9 +24,10 @@ workspace-dependencies        = { unused = "allow" } # Cargo's own `unused_works
 std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
-    { crate = "zirbana-types", wrappers = ["zirbana", "zirbana-catalog", "zirbana-codegen", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-resolver", "zirbana-tests", "xtask"] },
-    { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-types", wrappers = ["zirbana", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-document", wrappers = ["zirbana", "zirbana-resolver", "zirbana-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana", "zirbana-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana", "zirbana-executor", "zirbana-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana", "zirbana-tests"] },

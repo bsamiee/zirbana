@@ -11,11 +11,9 @@ use proptest::option;
 use proptest::prelude::{Just, Strategy as _, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
+use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Logs, Scope, decoded};
 use zirbana_resolver::{Resources, System, resolved};
-use zirbana_types::{
-    Attempts, Binary, Container, Daemon, Document, DocumentError, Duration, ExecProbe, Field, Id, Keep, Kind, Lifetime, Limits, Logs, Name, Ready, Refusal, Renew, Restart, Scope, Signal, Size, Start,
-    Stop, Supervisor, TcpProbe, decoded,
-};
+use zirbana_types::{Attempts, Duration, ExecProbe, Field, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Supervisor, TcpProbe};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 

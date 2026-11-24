@@ -5,10 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytesize::ByteSize;
 use jiff::ToSpan as _;
 use nonempty_collections::NEVec;
-use zirbana_catalog::{Category, Interface, Member, UNINSTALLABLE, interface};
-use zirbana_types::{
-    Attempts, Binary, Container, Daemon, Document, Duration, Field, Keep, Kind, Lifetime, Logs, Owner, Postgres, Queue, Ready, Refusal, Request, Restart, Scope, Signal, Size, Start, Stop, Supervisor,
-};
+use zirbana_catalog::{Category, Interface, Member, Postgres, UNINSTALLABLE, interface};
+use zirbana_document::{Binary, Container, Daemon, Document, Logs, Queue, Request, Scope};
+use zirbana_types::{Attempts, Duration, Field, Keep, Kind, Lifetime, Owner, Ready, Refusal, Restart, Signal, Size, Start, Stop, Supervisor};
 
 /// Operating system of this computer, which decides the supervisor of its daemons.
 #[derive(Debug, Clone, Copy)]
@@ -138,7 +137,7 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
         .collect::<BTreeSet<_>>();
     // Each share on the instance its category states, beside each refusal it forces: an extension no instance can install, and a name past its member's limit.
     let (held, forced) = placed.into_iter().fold((BTreeMap::<_, Vec<_>>::new(), Vec::new()), |(mut held, mut forced), (category, share)| {
-        let Interface { instance, limit } = interface(category);
+        let Interface { instance, limit, properties: _ } = interface(category);
         let (owner, extensions) = match &share {
             Share::Database { owner, extensions } => (owner, Some(extensions)),
             Share::Bucket { owner } | Share::Prefix { owner } | Share::Queue { owner } | Share::Stream { owner } => (owner, None),

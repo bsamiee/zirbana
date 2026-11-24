@@ -1,15 +1,11 @@
-//! What a document breaks: a refusal per rule, each naming its subject, and the one error of decoding a document.
+//! What a document breaks: a refusal per rule, each naming its subject.
 
 use core::fmt;
 use std::collections::BTreeSet;
 
 use jiff::SpanFieldwise;
-use nonempty_collections::NEVec;
 
 use crate::{Id, Key, Kind, Name, Owner, Restart};
-
-/// Release of the engine, the one schema it reads.
-pub(crate) const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
 /// A rule a document breaks, with the subject it names.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -53,27 +49,12 @@ pub enum Refusal {
     Share { owner: Owner, limit: usize },
 }
 
-/// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.
-#[derive(Debug, thiserror::Error)]
-pub enum DocumentError {
-    /// The first field the shape refuses, by its path, or the root for a missing key and for input after the document.
-    #[error(transparent)]
-    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    /// Every rule across fields the decoded document breaks.
-    #[error("{}", fmt::from_fn(|formatter| {
-        let (first, rest) = _0.split_first();
-        write!(formatter, "{first}")?;
-        rest.iter().try_for_each(|refusal| write!(formatter, "\n{refusal}"))
-    }))]
-    Rules(NEVec<Refusal>),
-}
-
 /// What a value written as text must be, in the words its refusal prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Rule {
     #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most")]
     Name,
-    #[display("the schema of this engine, `{ENGINE}`")]
+    #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
     Schema,
     #[display("the identity of a {_0}: `{_0}:` and a name")]
     Identity(Kind),

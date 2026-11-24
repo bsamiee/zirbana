@@ -13,8 +13,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected};
 use serde_with::{DeserializeFromStr, serde_as};
 
-use crate::app::{Formed, Forms};
-use crate::{Duration, Refusal, Rule};
+use crate::{Duration, Formed, Forms, Refusal, Rule};
 
 /// A program and its arguments, as an argument list.
 pub type Command = NEVec<String>;

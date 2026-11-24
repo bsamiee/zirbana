@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use zirbana_codegen::CodegenError;
-use zirbana_types::Document;
+use zirbana_document::Document;
 
 /// Release of the workspace, the one version every package states.
 const WORKSPACE: &str = env!("CARGO_PKG_VERSION");

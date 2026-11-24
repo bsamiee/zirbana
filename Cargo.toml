@@ -18,6 +18,7 @@ edition = "2024"
 
 zirbana-catalog   = { path = "crates/catalog" }
 zirbana-codegen   = { path = "crates/codegen" }
+zirbana-document  = { path = "crates/document" }
 zirbana-planner   = { path = "crates/planner" }
 zirbana-resolver  = { path = "crates/resolver" }
 zirbana-store    = { path = "crates/store" }

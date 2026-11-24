@@ -117,7 +117,7 @@ where Id: Ord + Copy {
 
 #[test]
 fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error> {
-    const PURE: [&str; 6] = ["zirbana-types", "zirbana-resolver", "zirbana-planner", "zirbana-catalog", "zirbana-providers", "zirbana-codegen"];
+    const PURE: [&str; 7] = ["zirbana-types", "zirbana-document", "zirbana-resolver", "zirbana-planner", "zirbana-catalog", "zirbana-providers", "zirbana-codegen"];
     const EFFECTS: [&str; 17] =
         ["assert_cmd", "bollard", "cargo_metadata", "clap", "fs-err", "gix", "ignore", "kube", "object_store", "redis", "rmcp", "russh", "russh-sftp", "sqlx", "tempfile", "tokio", "tokio-util"];
     let metadata = MetadataCommand::new().features(CargoOpt::AllFeatures).exec()?;

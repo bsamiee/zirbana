@@ -164,7 +164,7 @@ disallowed-methods          = [
     { path = "std::ffi::OsStr::to_string_lossy", reason = "Replaces non-UTF-8 bytes silently, use `OsStr::to_str`" },
     { path = "serde_json::from_str", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "serde_json::from_slice", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "serde_json::from_reader", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
+    { path = "serde_json::from_reader", allow-invalid = true, replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "serde_json::from_value", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "serde_json::Deserializer::into_iter", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "plist::from_bytes", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },

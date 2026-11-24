@@ -2,20 +2,17 @@
 name = "zirbana-types"
 version.workspace = true
 edition.workspace = true
-description = "Document shapes, the interface description derived from them, and the traits of procedures"
+description = "Names, identities, keep, lifetimes, measures, refusals, and the traits of procedures"
 publish = false
 
 [dependencies]
 bytesize.workspace = true
 derive_more.workspace = true
-heck.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 nutype.workspace = true
 schemars.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
 serde_with.workspace = true
 thiserror.workspace = true
 

@@ -7,10 +7,10 @@ use bytesize::ByteSize;
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
+use zirbana_document::{Binary, Container, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Schema, Scope, decoded};
 use zirbana_resolver::{System, resolved};
 use zirbana_types::{
-    Attempts, Binary, Container, Daemon, Docker, DockerStart, Document, DocumentError, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Limits, Local, Logs, Name,
-    Ready, Refusal, Renew, Restart, Rule, Schema, Scope, Signal, Size, Start, Stop, Supervisor, TcpProbe, decoded,
+    Attempts, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Rule, Signal, Size, Start, Stop, Supervisor, TcpProbe,
 };
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");

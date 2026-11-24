@@ -4,14 +4,17 @@
 //! `builder` with its name, the module that exports it, and its positional fields in order; on a field, `identity` where it holds the identity of what
 //! its builder makes, or `fill` with the kernel value it takes; on an identity shape, `kind` with the word that opens it.
 
+use core::fmt;
+use std::collections::BTreeSet;
+
 use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
+use zirbana_types::{Id, Kind, Name, Refusal, Rule};
 
-use crate::refusal::ENGINE;
-use crate::{App, DocumentError, Local, Name, Refusal, Rule, app, local};
+use crate::{App, Local, app, local};
 
 /// Mark of a document this release printed: its `schema` equals the engine's version.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -21,7 +24,11 @@ pub struct Schema;
 impl TryFrom<String> for Schema {
     type Error = Refusal;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> { (value == ENGINE).then_some(Self).ok_or(Refusal::Value { rule: Rule::Schema, found: value }) }
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        /// Release of the engine, the one schema it reads.
+        const ENGINE: &str = env!("CARGO_PKG_VERSION");
+        (value == ENGINE).then_some(Self).ok_or(Refusal::Value { rule: Rule::Schema, found: value })
+    }
 }
 
 /// One backend as its definition printed it, holding what its writer stated and nothing else.
@@ -42,6 +49,21 @@ pub struct Document {
     pub apps: Vec<App>,
 }
 
+/// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.
+#[derive(Debug, thiserror::Error)]
+pub enum DocumentError {
+    /// The first field the shape refuses, by its path, or the root for a missing key and for input after the document.
+    #[error(transparent)]
+    Shape(#[from] Error<serde_json::Error>),
+    /// Every rule across fields the decoded document breaks.
+    #[error("{}", fmt::from_fn(|formatter| {
+        let (first, rest) = _0.split_first();
+        write!(formatter, "{first}")?;
+        rest.iter().try_for_each(|refusal| write!(formatter, "\n{refusal}"))
+    }))]
+    Rules(NEVec<Refusal>),
+}
+
 /// Decodes one document, or names the field that refused.
 ///
 /// # Errors
@@ -53,4 +75,10 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
         Document::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|decoded| json.end().map(|()| decoded)).map_err(|source| Error::new(track.path(), source))?;
     let rules = document.local.iter().flat_map(local::broken).chain(app::broken(&document.apps)).collect();
     NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
+}
+
+/// Each identity of one kind declared more than once, once.
+pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
+    let (mut seen, mut refused) = (BTreeSet::new(), BTreeSet::new());
+    ids.filter(move |id| !seen.insert(*id) && refused.insert(*id)).map(|id| Refusal::Repeated { kind: KIND, name: id.name.clone() })
 }

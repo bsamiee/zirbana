@@ -9,10 +9,9 @@ use proptest::arbitrary::any;
 use proptest::sample::select;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_types::{
-    App, Attempts, Base, Crate, Document, DocumentError, Dotnet, Duration, Files, Http, HttpPath, HttpProbe, Id, Image, Keep, Key, Kind, Name, Package, Postgres, Process, Queue, Ready, Reference,
-    Refusal, Request, Restart, Rule, Schema, Setting, Signal, Source, Start, Stop, Structure, Unbaked, decoded,
-};
+use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
+use zirbana_document::{App, Document, DocumentError, Image, Process, Queue, Reference, Request, Schema, Setting, Source, decoded};
+use zirbana_types::{Attempts, Duration, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Unbaked};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 

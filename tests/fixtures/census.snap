@@ -28,16 +28,16 @@ expression: members
     "public": 0
   },
   "zirbana-catalog": {
-    "dependencies": 0,
-    "files": 1,
-    "lines": 59,
-    "structs": 1,
-    "enums": 2,
-    "variants": 8,
+    "dependencies": 4,
+    "files": 4,
+    "lines": 220,
+    "structs": 7,
+    "enums": 3,
+    "variants": 12,
     "traits": 0,
     "aliases": 0,
-    "functions": 2,
-    "public": 8
+    "functions": 5,
+    "public": 38
   },
   "zirbana-codegen": {
     "dependencies": 9,
@@ -50,6 +50,18 @@ expression: members
     "aliases": 0,
     "functions": 50,
     "public": 9
+  },
+  "zirbana-document": {
+    "dependencies": 11,
+    "files": 4,
+    "lines": 509,
+    "structs": 13,
+    "enums": 9,
+    "variants": 29,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 9,
+    "public": 66
   },
   "zirbana-drivers": {
     "dependencies": 2,
@@ -112,9 +124,9 @@ expression: members
     "public": 0
   },
   "zirbana-resolver": {
-    "dependencies": 5,
+    "dependencies": 6,
     "files": 1,
-    "lines": 169,
+    "lines": 168,
     "structs": 2,
     "enums": 2,
     "variants": 7,
@@ -136,9 +148,9 @@ expression: members
     "public": 0
   },
   "zirbana-tests": {
-    "dependencies": 18,
+    "dependencies": 19,
     "files": 7,
-    "lines": 2525,
+    "lines": 2524,
     "structs": 1,
     "enums": 2,
     "variants": 11,
@@ -148,16 +160,16 @@ expression: members
     "public": 0
   },
   "zirbana-types": {
-    "dependencies": 12,
-    "files": 8,
-    "lines": 1167,
-    "structs": 33,
-    "enums": 24,
-    "variants": 94,
+    "dependencies": 9,
+    "files": 6,
+    "lines": 543,
+    "structs": 14,
+    "enums": 14,
+    "variants": 61,
     "traits": 1,
     "aliases": 1,
-    "functions": 28,
-    "public": 139
+    "functions": 16,
+    "public": 50
   },
   "zirbana-worker": {
     "dependencies": 8,

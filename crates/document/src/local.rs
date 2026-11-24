@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::{MapPreventDuplicates, serde_as};
+use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Restart, Size};
 
-use crate::identity::repeated;
-use crate::{Command, Id, Keep, Kind, Lifetime, Refusal, Restart, Size};
+use crate::document::repeated;
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]

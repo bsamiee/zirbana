@@ -22,6 +22,7 @@ syn.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 zirbana-catalog.workspace = true
+zirbana-document.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 

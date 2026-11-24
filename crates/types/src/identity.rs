@@ -2,7 +2,6 @@
 
 use core::marker::ConstParamTy;
 use core::str::FromStr;
-use std::collections::BTreeSet;
 
 use nutype::nutype;
 use schemars::JsonSchema;
@@ -70,10 +69,4 @@ pub enum Owner {
     App { app: Id<{ Kind::App }>, key: Key },
     #[display("{name}")]
     Backend { name: Name },
-}
-
-/// Each identity of one kind declared more than once, once.
-pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
-    let (mut seen, mut refused) = (BTreeSet::new(), BTreeSet::new());
-    ids.filter(move |id| !seen.insert(*id) && refused.insert(*id)).map(|id| Refusal::Repeated { kind: KIND, name: id.name.clone() })
 }

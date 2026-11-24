@@ -6,7 +6,7 @@ description = "Codegen and checks that need the Rust types"
 publish = false
 
 [dependencies]
-zirbana-types.workspace = true
+zirbana-document.workspace = true
 zirbana-codegen.workspace = true
 clap.workspace = true
 fs-err.workspace = true

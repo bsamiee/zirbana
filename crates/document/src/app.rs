@@ -2,21 +2,19 @@
 //!
 //! A value with forms is tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields.
 
-use core::fmt;
-use core::marker::PhantomData;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::ToShoutySnakeCase as _;
 use nutype::nutype;
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
-use serde::{Deserialize, Deserializer};
-use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, serde_as};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
+use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
+use zirbana_types::{Formed, Forms, Id, Keep, Key, Kind, Name, Refusal, Rule, Unbaked};
 
-use crate::identity::repeated;
-use crate::{Command, Id, Keep, Key, Kind, Name, Refusal, Rule, Unbaked};
+use crate::document::repeated;
 
 /// An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
 #[serde_as]
@@ -60,92 +58,6 @@ pub enum Source {
     Base(Base),
 }
 
-/// A project folder on a named base, which the engine builds by its package manager's own recipe.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Base {
-    /// A package folder of a pnpm workspace.
-    Node(Package),
-    /// A project folder of a uv workspace.
-    Python(Package),
-    /// A .NET project file.
-    Dotnet(Dotnet),
-    /// A crate folder of a Cargo workspace.
-    Rust(Crate),
-}
-
-/// A package or project folder of a Node or Python workspace, and how its build departs from its base's own.
-#[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Package {
-    /// Folder, from the repository's root.
-    pub folder: String,
-    /// Argument list run after the install at the workspace root, in place of the base's own build.
-    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
-    pub build: Option<Command>,
-    /// Folders kept between builds.
-    #[serde(default)]
-    pub cache: Vec<String>,
-    /// Each variable the build reads, with the key of the setting whose value it holds.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, DisplayFromStr>")]
-    #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>")]
-    pub env: BTreeMap<String, Key>,
-}
-
-/// A .NET project file, and how its build departs from `dotnet publish`.
-#[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Dotnet {
-    /// Project file, from the repository's root.
-    pub project: String,
-    /// Argument list run after the restore, in place of `dotnet publish`.
-    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
-    pub build: Option<Command>,
-    /// Folders kept between builds.
-    #[serde(default)]
-    pub cache: Vec<String>,
-    /// Each variable the build reads, with the key of the setting whose value it holds.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, DisplayFromStr>")]
-    #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>")]
-    pub env: BTreeMap<String, Key>,
-}
-
-/// A crate folder and the binary its image runs, and how its build departs from building that binary.
-#[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Crate {
-    /// Crate folder, from the repository's root.
-    pub folder: String,
-    /// Binary the image runs.
-    pub bin: Option<String>,
-    /// Argument list run after the fetch, in place of building the binary.
-    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
-    pub build: Option<Command>,
-    /// Folders kept between builds.
-    #[serde(default)]
-    pub cache: Vec<String>,
-    /// Each variable the build reads, with the key of the setting whose value it holds.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, DisplayFromStr>")]
-    #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>")]
-    pub env: BTreeMap<String, Key>,
-}
-
-/// A folder of files a file server serves: one that needs no build, or the output folder of a base's build.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Files {
-    /// Folder served, from the repository's root, or inside the output of `from`.
-    pub folder: String,
-    /// Base whose build writes the folder.
-    pub from: Option<Base>,
-}
-
 /// An image a consumer builds by its own means, the one escape from the bases.
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -184,35 +96,6 @@ pub enum Request {
     #[schemars(rename = "queue")]
     Shared(Queue),
 }
-
-/// A request of a PostgreSQL database.
-#[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Postgres {
-    /// Extensions the database installs.
-    #[serde(default)]
-    pub extensions: Vec<String>,
-    /// Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
-    #[serde_as(deserialize_as = "Option<Formed<Structure>>")]
-    #[serde(default)]
-    #[schemars(schema_with = "folder_or_structure")]
-    pub structure: Option<Structure>,
-}
-
-/// Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Structure {
-    /// Folder of SQL.
-    pub folder: String,
-    /// Hazard kinds a change that loses data may carry, in the diff tool's own words.
-    #[serde(default)]
-    pub allow: Vec<String>,
-}
-
-/// The two forms a writer states a structure in, as the description shows them: its folder alone, or its fields.
-fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema { json_schema!({ "anyOf": [{ "type": "string" }, generator.subschema_for::<Structure>()] }) }
 
 /// A queue the backend owns, which every app that passes it shares.
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -271,22 +154,6 @@ enum Part {
     Queue,
 }
 
-/// A value written as a bare word or as one key holding its fields, read with the path of each field kept.
-pub(crate) trait Forms<'de>: Sized {
-    /// What is expected, in words.
-    const EXPECTED: &'static str;
-
-    /// The value a bare word states, or the refusal of that word.
-    fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
-        Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED))
-    }
-
-    /// The value the entries of `map` state.
-    fn entries<A>(map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de>;
-}
-
 impl<'de> Forms<'de> for Source {
     const EXPECTED: &'static str = "a source: one key of `node`, `python`, `dotnet`, `rust`, `files`, or `image`";
 
@@ -329,65 +196,21 @@ impl<'de> Forms<'de> for Request {
     }
 }
 
-impl<'de> Forms<'de> for Structure {
-    const EXPECTED: &'static str = "a folder of SQL, or `{ folder, allow }`";
-
-    fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
-        Ok(Self { folder: word.to_owned(), allow: Vec::new() })
-    }
-
-    fn entries<A>(map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de> {
-        Self::deserialize(MapAccessDeserializer::new(map))
-    }
-}
-
-/// Reads a value with forms, as the field conversion of each field that holds one.
-pub(crate) struct Formed<T>(PhantomData<T>);
-
-impl<'de, T> Visitor<'de> for Formed<T>
-where T: Forms<'de>
-{
-    type Value = T;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str(T::EXPECTED) }
-
-    fn visit_str<E>(self, v: &str) -> Result<T, E>
-    where E: de::Error {
-        T::word(v)
-    }
-
-    fn visit_map<A>(self, map: A) -> Result<T, A::Error>
-    where A: MapAccess<'de> {
-        T::entries(map)
-    }
-}
-
-impl<'de, T> DeserializeAs<'de, T> for Formed<T>
-where T: Forms<'de>
-{
-    fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
-    where D: Deserializer<'de> {
-        deserializer.deserialize_any(Self(PhantomData))
-    }
-}
-
 /// Each rule across the fields of `apps` it breaks: an identity declared twice, keys of one app that yield one variable,
 /// a key under both `needs` and `settings`, and a variable of a build that names no plain setting of its app.
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let refused = apps.iter().flat_map(|app| {
         let named = |key: &Key| format!("ZIRBANA_{}", key.as_ref().to_shouty_snake_case());
         let needs = app.needs.iter().flat_map(|(key, request)| {
-            // The property vocabulary of each category (DESIGN 05), stated here alone: this rule is its one reader, and `types` reads no `catalog`.
-            let properties: &[&str] = match request {
-                Request::Postgres(_) => &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"],
-                Request::Queue | Request::Shared(_) | Request::Stream => &["STORE", "URL", "NAME"],
-                Request::Bucket => &["BUCKET"],
-                Request::Cache => &[],
+            let category = match request {
+                Request::Postgres(_) => Category::RelationalDatabase,
+                Request::Bucket => Category::ObjectStorage,
+                Request::Cache => Category::Cache,
+                Request::Stream => Category::Stream,
+                Request::Queue | Request::Shared(_) => Category::Queue,
             };
             let need = named(key);
-            properties.iter().map(move |property| (format!("{need}_{property}"), key))
+            interface(category).properties.iter().map(move |property| (format!("{need}_{property}"), key))
         });
         let variables = needs.chain(app.settings.keys().map(|key| (named(key), key))).fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut variables, (name, key)| {
             variables.entry(name).or_default().insert(key);

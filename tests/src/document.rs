@@ -1,7 +1,8 @@
 //! Documents: what `types` decodes into its model, and what it refuses by field.
 
 use rstest::rstest;
-use zirbana_types::{DocumentError, Name, Refusal, Rule, Schema, decoded};
+use zirbana_document::{DocumentError, Schema, decoded};
+use zirbana_types::{Name, Refusal, Rule};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 

@@ -32,7 +32,7 @@ pub(crate) fn run() -> Result<(), EngineError> {
     let mut document = Vec::new();
     printed.read_to_end(&mut document).and_then(|_| node.wait()).map_err(failed(Operation::Read))?.exit_ok()?;
     (!document.is_empty()).ok_or(EngineError::Unprinted)?;
-    zirbana_types::decoded(&document)?;
+    zirbana_document::decoded(&document)?;
     let mut stdout = io::stdout().lock();
     crate::unread(try {
         stdout.write_all(&document)?;

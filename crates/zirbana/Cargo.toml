@@ -6,7 +6,7 @@ description = "The engine: one program holding every piece of logic, with a comm
 publish = false
 
 [dependencies]
-zirbana-types.workspace = true
+zirbana-document.workspace = true
 clap = { workspace = true, features = ["suggestions"] }
 derive_more.workspace = true
 fs-err.workspace = true

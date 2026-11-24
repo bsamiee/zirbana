@@ -43,7 +43,7 @@ enum EngineError {
     #[error("definition `{DEFINITION}` printed no document: it has no default export, or one JSON cannot hold")]
     Unprinted,
     #[error("the definition printed a document this engine refuses")]
-    Refused(#[from] zirbana_types::DocumentError),
+    Refused(#[from] zirbana_document::DocumentError),
 }
 
 impl From<EngineError> for ExitCode {
