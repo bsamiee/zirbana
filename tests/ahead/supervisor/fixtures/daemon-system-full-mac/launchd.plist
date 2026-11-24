@@ -39,7 +39,7 @@
 	<key>StandardOutPath</key>
 	<string>/var/lib/zirbana/logs/zirbana.tools.local.sync.log</string>
 	<key>UserName</key>
-	<string>sync</string>
+	<string>backup</string>
 	<key>WorkingDirectory</key>
 	<string>/srv/sync</string>
 </dict>

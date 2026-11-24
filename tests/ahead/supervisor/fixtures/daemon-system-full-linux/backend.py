@@ -13,7 +13,7 @@ emit(
                     scope="system",
                     env={"LOG": "warn"},
                     cwd="/srv/sync",
-                    user="sync",
+                    user="backup",
                     limits={"memory": "1GiB", "cpus": 2, "files": 4096},
                     after=[net],
                     logs={"max": "100 MB"},

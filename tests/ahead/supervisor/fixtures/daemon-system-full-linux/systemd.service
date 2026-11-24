@@ -7,16 +7,18 @@ StartLimitIntervalSec=infinity
 [Service]
 Type=notify
 ExecStart=/opt/sync/sync --watch
-EnvironmentFile=<unspecified>
+EnvironmentFile=/var/lib/zirbana/daemons/zirbana.tools.local.sync.env
 WorkingDirectory=/srv/sync
-User=sync
+User=backup
 MemoryMax=1073741824
 CPUQuota=200%
 LimitNOFILE=4096
 StandardOutput=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
 StandardError=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
 Restart=always
-RestartSec=<unspecified>
+RestartSec=100ms
+RestartSteps=10
+RestartMaxDelaySec=1min
 KillSignal=SIGHUP
 TimeoutStopSec=45
 

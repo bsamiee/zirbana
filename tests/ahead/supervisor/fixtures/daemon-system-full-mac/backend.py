@@ -11,7 +11,7 @@ emit(
                     scope="system",
                     env={"LOG": "warn", "QUERY": "a&b<c"},
                     cwd="/srv/sync",
-                    user="sync",
+                    user="backup",
                     limits={"files": 4096},
                     logs={"max": "100 MB"},
                     keep={"start": "boot", "restart": "always", "attempts": "unlimited", "ready": {"tcp": 9100, "within": "30s"}, "stop": {"signal": "TERM", "within": "45s"}},

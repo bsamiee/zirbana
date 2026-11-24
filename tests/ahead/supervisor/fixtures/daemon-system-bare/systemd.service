@@ -4,13 +4,14 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 ExecStart=/opt/sync/sync --watch
-EnvironmentFile=<unspecified>
+EnvironmentFile=/var/lib/zirbana/daemons/zirbana.tools.local.sync.env
 WorkingDirectory=/var/lib/zirbana
 StandardOutput=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
 StandardError=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
 Restart=on-failure
-RestartSec=<unspecified>
-KillSignal=SIGTERM
+RestartSec=100ms
+RestartSteps=10
+RestartMaxDelaySec=1min
 TimeoutStopSec=10
 
 [Install]
