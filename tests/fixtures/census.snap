@@ -162,13 +162,13 @@ expression: members
   "zirbana-worker": {
     "dependencies": 5,
     "files": 3,
-    "lines": 320,
+    "lines": 306,
     "structs": 2,
     "enums": 3,
     "variants": 10,
     "traits": 0,
     "aliases": 0,
-    "functions": 16,
+    "functions": 15,
     "public": 14
   },
   "zirbana-worker-c": {
