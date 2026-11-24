@@ -1,0 +1,19 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "account": {
+        "zones": [{ "cloudflare.zone": { "id": "zone:example.com" } }],
+        "network": "tailscale.tailnet",
+        "secrets": { "doppler.project": { "name": "studio" } },
+        "store": { "backblaze.b2": { "bucket": "studio-state" } }
+    },
+    "environments": [
+        {
+            "id": "environment:production",
+            "machines": [{ "id": "machine:web", "capacity": { "hetzner.server": { "size": "<plan>" } } }],
+            "forms": ["cloudflare.r2"],
+            "members": ["rustfs"],
+            "backup": { "backblaze.b2": { "bucket": "studio-backup" } }
+        }
+    ]
+}
