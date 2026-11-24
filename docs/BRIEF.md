@@ -194,7 +194,7 @@ A rule of the product, set by its owner so that nothing old is carried from its 
 - Nothing is written for an older version: no split, no fallback, no compatibility branch
 - The product writes no check of its own for an older version, and a manifest states the runtime its package is built for, which that ecosystem's installer reads
 - Newest of a part is the version the installed catalog names, so a part rises when a project raises this product, and resolving makes no network call
-- The catalog names a prerelease of a part that stores data where one is the newest: PostgreSQL's default major is 19 at its release candidate
+- The catalog names a prerelease of a part that stores data where one is the newest: PostgreSQL's default major was 19 from its release candidate on, and 19.0 was released on 2026-11-19
 - One exception serves upgrades: the catalog keeps an image of each major of a stateful part it can upgrade from, since a conversion needs the old major's programs
 - A standard replaces its predecessors outright: Gateway API and no Ingress, OTLP and no second telemetry protocol, ACME and no manual certificate
 - Nothing is deprecated slowly before a first stable release: a wrong shape is removed in the release that finds it
@@ -244,7 +244,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [36]   | The repository is `github.com/bsamiee/zirbana`, private, and it holds no license file                                                                                            | Owner, 2026-11-14                |
 |  [37]   | Every category names its default member, a bare request is always valid, and no default waits on a measurement                                                                   | Owner, 2026-11-14                |
 |  [38]   | Defaults are PostgreSQL, SQLite, DuckDB, ClickHouse, Valkey, SeaweedFS for object storage, pgmq on PostgreSQL for a queue, and Valkey streams for a stream                       | Builder review, 2026-11-14       |
-|  [39]   | The catalog can name a prerelease of a part that stores data, and PostgreSQL's default major is 19 at its release candidate                                                      | Owner, 2026-11-14                |
+|  [39]   | The catalog can name a prerelease of a part that stores data, and PostgreSQL's default major is 19, released on 2026-11-19                                                      | Owner, 2026-11-14                |
 |  [40]   | `Zirbana` on NuGet is one library package that carries the engine, and no .NET tool package exists                                                                               | Owner, 2026-11-14                |
 |  [41]   | A declaring package is a hand-written kernel and builders generated from annotated Rust types, committed and checked in CI, with no general client generator                     | Owner, 2026-11-14                |
 |  [42]   | `rust` is an app base in the first build                                                                                                                                         | Owner, 2026-11-14                |

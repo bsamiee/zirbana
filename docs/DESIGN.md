@@ -367,8 +367,8 @@ Everything the PostgreSQL member fixes, as the example of a part set once. This 
 
 | [INDEX] | [CONCERN]                   | [PRESET]                                                                                                     | [DONE_BY]               | [SOURCE]  |
 | :-----: | :-------------------------- | :----------------------------------------------------------------------------------------------------------- | :---------------------- | :-------- |
-|  [01]   | Version                     | Major 19 at its release candidate, held per instance until a writer states `major`                           | Catalog                 | [97]      |
-|  [02]   | Image                       | The official `postgres` image at tag `19rc2`, with PGDG packages added                                       | This repository's build | [30] [98] |
+|  [01]   | Version                     | Major 19, released 2026-11-19, held per instance     until a writer states `major`                           | Catalog                 | [97]      |
+|  [02]   | Image                       | The official `postgres` image at tag `19`, with PGDG packages added                                          | This repository's build | [30] [98] |
 |  [03]   | Extensions                  | Three levels: installed in the image of an instance, preloaded per instance, created per database            | PGDG packages           | [74] [98] |
 |  [04]   | Transport                   | TCP with SCRAM on a Docker network, the private network address across machines, vendor TLS when hosted      | The server              | [68] [96] |
 |  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it for session features                                      | PgBouncer               | [100]     |
@@ -384,8 +384,8 @@ Everything the PostgreSQL member fixes, as the example of a part set once. This 
 What the server does itself takes no outside tool. PostgreSQL 19 has no connection pooler, no job scheduler, no queue, and no DDL export functions, so those jobs keep the four tools of rows [05], [08], [09], and [10] [96].
 
 Image:
-- No `19` tag exists until general availability, planned for 2026-11-19, so the pin is `19rc2` [30] [97]
-- In PGDG the server package sits in component `19` and extension packages in `main` [98]
+- The pin is the `19` tag, which exists since general availability on 2026-11-19 [30] [97]
+- In PGDG the server package and extension packages sit in component `main` [98]
 - pgBackRest and PgBouncer are PGDG packages, pgschema is a release binary, and pgmq is SQL [99] [100] [71] [88]
 
 Extensions:
@@ -411,11 +411,11 @@ Connections:
 Queue:
 - pgmq gives `read` with a visibility timeout, `set_vt` to renew, `read_ct` as attempts, `archive`, and `headers` [88]
 - Sending is one SQL function, `pgmq.send`, public by this product's documentation, so a process sends without the worker library and inside its own transaction
-- pgmq states PostgreSQL 14 to 18 [88]
+- pgmq v1.13.2 states PostgreSQL 15 to 18, and its SQL installs and runs on 19.0 [88]
 
 Structure:
 - An app's request names a folder of SQL (`postgres({ structure: './sql' })`), and a value built in code would be a second schema language
-- pgschema 1.14.1 is Apache-2.0, publishes release binaries, and tests PostgreSQL 14 to 18 [71]
+- pgschema 1.15.0 is Apache-2.0, publishes release binaries, supports PostgreSQL 14 to 18, and refuses a 19 server at its version check [71]
 - `pg-schema-diff` is no candidate: it stops at PostgreSQL 17 and publishes no binary [70]
 - The tool is built into the instance's image and run as a one-off container from it, on the instance's network
 - A change that loses data is applied only when the structure value allows its hazard kind, in the diff tool's own words, as a committed value, so delivery stays one merge
@@ -424,7 +424,7 @@ Structure:
 Backup:
 - WAL archiving is continuous, and it is standing configuration of the instance: an `archive_command` and the tool inside its image
 - Base backups run from a timer the supervisor driver writes per stateful instance, and the backup tool's own verify runs after each
-- pgBackRest states support through 19beta4 [99]
+- pgBackRest 2.60.1 supports 19 through beta 4, and its support of 19.0 is unreleased on its main branch [99]
 - `backup` of an environment states the target, and with none a plan warns
 
 Upgrade:

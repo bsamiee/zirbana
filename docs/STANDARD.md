@@ -175,14 +175,14 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [01]   | A license, since crates.io refuses `zirbana-worker` without one, and decision [36] holds none                                          | Before a first release                   |
 |  [02]   | The format of the binding contract's serialized messages                                                                               | Phase [W1]                               |
 |  [03]   | Whether `gix` writes the snapshot, or the `git` program does                                                                           | Trial [26], before phase [07]            |
-|  [04]   | Each `19rc2` row of `DESIGN.md`, since PostgreSQL 19 was due on 2026-11-19                                                             | Phase [06]                               |
+|  [04]   | pgschema refuses a PostgreSQL 19 server at its version check, and no released pgBackRest supports 19.0                                 | Trials [10] and [11], phase [06]         |
 |  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache                                      | Phase [07], with trial [30]              |
 |  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                                                      | Deepen, phase [01]                       |
 |  [12]   | `deny_unknown_fields` refuses `flatten`, so a tagged shape is one record per variant                                                   | Phase [03], with the first tagged shape  |
 |  [13]   | Rules across fields need a pass after decode and an error enum of `types`, where `decoded` returns one foreign error                   | Phase [03], with the first such rule     |
 |  [14]   | `Refusal` holds what it found as text, where a typed subject per rule would let a caller match it                                      | Phase [04], with the resolver's refusals |
-|  [15]   | pgmq dedups nothing, so `send`'s `key` and one enqueue per schedule slot need a table and SQL of the worker's own                      | Phase [W1]                               |
-|  [16]   | pgmq's `set_vt`, `delete`, and `archive` match a message id alone, so a handler whose lease lapsed can remove a later reader's message | Phase [W1]                               |
+|  [15]   | pgmq dedups nothing, so `send`'s `key` and one enqueue per schedule slot need a table and SQL of the worker's own                      | Owner decision, before phase [W2]        |
+|  [16]   | pgmq's `set_vt`, `delete`, and `archive` match a message id alone, so a handler whose lease lapsed can remove a later reader's message | Owner decision, before phase [W2]        |
 |  [17]   | pgmq keeps finished and dead work by age only for a partitioned queue, which needs `pg_partman`                                        | Phase [W1]                               |
 |  [18]   | `napi` and `pyo3-async-runtimes` each start a tokio runtime of their own unless handed the core's                                      | Phase [W3]                               |
 |  [20]   | `plist` requires `time` and a second `base64`, and `jsonrpsee`'s macro emits `async_trait`, which `clippy.toml` refuses                | Phase [05]                               |
