@@ -1,0 +1,30 @@
+# [DECISIONS_TO_WRITE]
+
+Text that returned agents drafted for `DESIGN.md` section 16 on 2026-11-24 while another agent held that file. The directing session numbers each row after the last decision and removes it from this file.
+
+## [01]-[IMAGES]
+
+From the investigation of ownership and signing, with its facts in `research/image-distribution.md` sections 04 and 05:
+
+- The member's image is signed at each release by keyless cosign, `cosign sign --recursive` on the index digest in the GitHub Container Registry, and `regctl image copy --referrers` carries the signature to Docker Hub, with no key, notation signature, or GitHub artifact attestation, amending decision [483]. Reason: Fulcio writes one certificate form for private and public repositories, and its fields add only the workflow file, ids, and visibility to what the image's name and provenance publish; a key without a log verified only under `--insecure-ignore-tlog`, notation needs a trust policy per verifier, GitHub's attestations need Enterprise Cloud, and `imagetools create` copied no signature from a registry without the referrers API
+- The release workflow sets `provenance: mode=max` and `sbom: true` explicitly. Reason: `build-push-action` gives a private repository `mode=min,inline-only=true`; `mode=max` adds build arguments, the Dockerfile, and its steps, which the engine already distributes (decision [482]), and `mode=min` already names the repository, commit, and run
+- The engine checks no signature or attestation and pulls and creates by the pinned platform manifest digest alone. Reason: containerd refuses bytes whose hash differs from the descriptor, the pin is part of the engine's release, and a check would add a Sigstore crate, a registry read beside Docker, and a trust root to prove what the pin proves
+- The pin names `ghcr.io/bsamiee/zirbana-postgres` and `docker.io/bsamiee/zirbana-postgres`, in `postgres.pin` alone, until the owner names an organization before phase [08]. Reason: personal namespaces hold a public image of a private repository, a Docker Hub organization costs at least $30 a month, and a copy keeps every digest, so an owner change edits the pin's repository lines alone
+- No application to Docker-Sponsored Open Source is made. Reason: it requires publicly accessible source, and decision [482]'s order reaches Docker Hub only when the GitHub Container Registry fails
+
+Lines of other documents:
+- `STANDARD.md` open row [174] becomes: trial [38] owes package versions pinned across two days, amd64, a create by `sha256:` on Docker's older image store, and Docker Hub's enforced window, read from the watcher's record; answered at phase [08], and the case of trial [38] before S1
+- Plan gap [04.1][14] takes the first three rows above, marked `fact`; plan gap [04.1][15]'s reason "needs an OSI license the repository lacks" is false, since the license is MIT and the program wants public source; ledger concern [10] of plan section 02.2 closes as not needed
+- Docker Hub's limit, measured on 2026-11-24: an anonymous address read `100;w=3600`, one pull counted per two `GET`s of a manifest, the 429 held no `retry-after`, and the account read `200;w=3600`
+
+## [02]-[RESOLVER]
+
+From the rebuild of the resolver and catalog, with its tests in `tests/src/placement.rs`:
+
+- Amend decision [172]: an instance takes `keep`, and a hosted or embedded form refuses its `keep`, `on`, and `major`
+- New: a second instance of one member that states no `serves` is refused at planning, naming the instance and `serves`; a share two instances' `serves` take alike is refused as `Duplicate` of that share by both; and an instance naming a shared queue takes it before one naming an app that passes it
+- Amend decision [176]: a stated route at a derived route's zone, apex, and every path replaces it, and two derived routes at one address, or a derived one whose zone and subdomain another environment routes, are refused as decision [161] refuses stated ones
+- Two processes of `local` that state one port are refused as `Duplicate` of that port, under decision [255], which needs no new row
+- The RustFS member sets `RUSTFS_CHECK_UPDATE=false` in its container, entering with slice S3's member records
+- `postgres.pin` names the stock image at the tag's digest of 2026-11-24 until slice S1 builds this repository's image, under decision [201]
+- A vendor instance that states `keep` values equal to the defaults passes, since `Instance.keep` cannot tell stated from left out: for the shapes' rebuild
