@@ -1,29 +1,36 @@
 //! `zirbana emit`: prints the document a definition produces.
 
 use std::io::{self, Read as _, Write as _};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::{DEFINITION, EngineError, Operation};
 
 /// Runs the definition in this directory, checks the document it printed, and prints that document unchanged.
+///
+/// Node's stdout is the engine's stderr, so whatever the definition and its own processes write there reaches stderr, and its default export
+/// alone reaches the engine, through the pipe Node holds as stdin.
 pub(crate) fn run() -> Result<(), EngineError> {
     const NODE: &str = "node";
     const PRINT: &str = concat!(
-        "const write = process.stdout.write.bind(process.stdout); ",
-        "process.stdout.write = process.stderr.write.bind(process.stderr); ",
+        r#"import { writeSync } from "node:fs"; "#,
         "const definition = await import(`./${process.argv[1]}`); ",
-        r#"if (!("module.exports" in definition)) write(JSON.stringify(definition.default) ?? "");"#,
+        r#"if (definition["module.exports"] !== definition.default) writeSync(0, JSON.stringify(definition.default) ?? "");"#,
     );
     let failed = |operation| move |source| EngineError::Io { operation, source };
     fs_err::File::open(DEFINITION).and_then(|mut file| file.read(&mut [0])).map_err(failed(Operation::Read))?;
-    let document = Command::new(NODE)
-        .env_remove("NODE_OPTIONS")
-        .args(["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--input-type=module", "--eval", PRINT, DEFINITION])
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(failed(Operation::Start(NODE)))?
-        .exit_ok()?
-        .stdout;
+    let (mut printed, mut node) = io::pipe()
+        .and_then(|(printed, written)| {
+            Command::new(NODE)
+                .env_remove("NODE_OPTIONS")
+                .args(["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--input-type=module", "--eval", PRINT, DEFINITION])
+                .stdin(written)
+                .stdout(io::stderr())
+                .spawn()
+                .map(|node| (printed, node))
+        })
+        .map_err(failed(Operation::Start(NODE)))?;
+    let mut document = Vec::new();
+    printed.read_to_end(&mut document).and_then(|_| node.wait()).map_err(failed(Operation::Read))?.exit_ok()?;
     (!document.is_empty()).ok_or(EngineError::Unprinted)?;
     zirbana_types::decoded(&document)?;
     let mut stdout = io::stdout().lock();

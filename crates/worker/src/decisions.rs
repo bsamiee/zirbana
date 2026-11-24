@@ -6,6 +6,7 @@ use core::iter;
 use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
+use std::collections::BTreeMap;
 
 use croner::{CronError, Direction, YEAR_UPPER_LIMIT};
 use jiff::civil::DateTime;
@@ -13,6 +14,7 @@ use jiff::tz::Offset;
 use jiff::{Span, SpanRelativeTo, Timestamp};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 /// What a worker states as `retry`, each field at the value a worker that states none takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,6 +41,34 @@ pub enum Outcome {
     Failed,
 }
 
+/// A payload a binding sends into a queue.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    /// The work, as JSON the core never reads.
+    pub payload: Box<RawValue>,
+    /// The dedup key: a send of a key some waiting or running message holds returns that message.
+    pub key: Option<String>,
+    /// How long the message stays hidden after its send.
+    #[serde(default, deserialize_with = "duration")]
+    pub delay: Option<Duration>,
+}
+
+/// One piece of work a poll hands out: the store's own row and its payload.
+#[derive(Debug, Serialize)]
+pub struct Envelope {
+    /// The id the store issued, as text.
+    pub id: String,
+    /// The store's read count of the work, this delivery included.
+    pub attempt: NonZero<u32>,
+    /// The instant the work was sent.
+    pub enqueued: Timestamp,
+    /// Text by name the work carries beside its payload.
+    pub headers: BTreeMap<String, String>,
+    /// The work, as JSON the core never reads.
+    pub payload: Box<RawValue>,
+}
+
 /// What follows an outcome for the work it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
@@ -50,10 +80,12 @@ pub enum Next {
     Dead,
 }
 
-/// What a poll returns to a binding beside the work it hands out.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+/// What a poll returns to a binding.
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Poll<Id> {
+    /// One piece of work for a handler.
+    Work(Envelope),
     /// The running work of one id is cancelled, for its reason.
     Cancel { id: Id, reason: Reason },
     /// The worker hands out nothing more, the last result a poll returns.
@@ -135,6 +167,11 @@ pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Result<Timestam
     }
     .map_err(|source| WorkerError::Slot { expression: String::from(&*cron.expression), at, source })?;
     found.with().year(found.year() + shift).build().and_then(|slot| Offset::UTC.to_timestamp(slot)).map_err(range)
+}
+
+impl PartialEq for Envelope {
+    /// Equal where every field is, a payload by its text.
+    fn eq(&self, other: &Self) -> bool { (&self.id, self.attempt, self.enqueued, &self.headers, self.payload.get()) == (&other.id, other.attempt, other.enqueued, &other.headers, other.payload.get()) }
 }
 
 impl FromStr for Cron {

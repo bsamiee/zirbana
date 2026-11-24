@@ -1,2 +1,0 @@
-# Tests written ahead of their code: Cargo compiles no file under a subfolder of `tests`, and no walk counts them
-*.rs

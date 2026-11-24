@@ -57,14 +57,15 @@ impl From<EngineError> for ExitCode {
     }
 }
 
-/// A write whose reader closed its end before the write, as a write no one needed.
+/// A write to stdout whose reader closed its end before the write, as a write no one needed.
 fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
 fn main() -> ExitCode {
-    let reported = |written, status| unread(written).map_or_else(ExitCode::from, |()| status);
     match Command::try_parse().map(|Command::Emit| commands::emit::run()) {
-        Err(error) => reported(error.print(), if error.use_stderr() { ExitCode::Usage } else { ExitCode::Ok }),
-        Ok(Ok(())) => ExitCode::Ok,
-        Ok(Err(error)) => reported(writeln!(io::stderr(), "error: {}", Report::new(&error)), error.into()),
+        Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),
+        Err(error) => unread(error.print()).map(|()| ExitCode::Ok),
+        Ok(Ok(())) => Ok(ExitCode::Ok),
+        Ok(Err(error)) => writeln!(io::stderr(), "error: {}", Report::new(&error)).map(|()| error.into()),
     }
+    .unwrap_or_else(ExitCode::from)
 }

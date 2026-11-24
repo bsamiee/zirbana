@@ -1,7 +1,8 @@
 # --- [ADVISORIES] -----------------------------------------------------------------------
 
 [advisories]
-unmaintained = "workspace"
+unsound = "all"
+yanked  = "deny"
 
 # --- [BANS] -----------------------------------------------------------------------------
 # Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate
@@ -10,19 +11,22 @@ unmaintained = "workspace"
 # every edge, direct or not, is a test in `tests/src/census.rs`, since `wrappers` reads direct edges alone.
 
 [bans]
-multiple-versions      = "deny"
-skip                   = [ # One row per older release a dependency's macros still pin, each leaving when its owner moves
+multiple-versions             = "deny"
+multiple-versions-include-dev = true
+skip                          = [ # One row per older release a dependency's macros still pin, each leaving when its owner moves
     { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and the census" },
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
+    { crate = "relative-path@1.9", reason = "rstest's macros pin it, beside the 2.0 genco reads" },
 ]
-wildcards              = "deny"
-allow-wildcard-paths   = true
-workspace-dependencies = { unused = "allow" }
-deny                   = [
+wildcards                     = "deny"
+allow-wildcard-paths          = true
+workspace-dependencies        = { unused = "allow" } # Cargo's own `unused_workspace_dependencies` lint, denied in `Cargo.toml`, fails an unused row
+std-replacements              = {}
+deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-types", wrappers = ["zirbana", "zirbana-catalog", "zirbana-codegen", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-codegen", "zirbana-resolver", "zirbana-tests", "xtask"] },
-    { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-codegen", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-resolver", "zirbana-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana", "zirbana-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana", "zirbana-executor", "zirbana-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana", "zirbana-tests"] },
@@ -34,8 +38,18 @@ deny                   = [
     { crate = "zirbana-live-tests", wrappers = ["zirbana-live-tests"], reason = "It may reach drivers and store, which no worker crate may" },
     # --- [REFUSED]
     { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },
+    { crate = "eyre", reason = "Each crate returns its own error enum, the binary included" },
+    { crate = "color-eyre", reason = "Each crate returns its own error enum, the binary included" },
+    { crate = "miette", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "chrono", reason = "jiff holds time" },
     { crate = "time", reason = "jiff holds time" },
+    { crate = "simd-json", reason = "serde_json holds JSON" },
+    { crate = "sonic-rs", reason = "serde_json holds JSON" },
+    { crate = "serde_json_canonicalizer", reason = "It casts every integer to f64, and serde_jcs holds RFC 8785" },
+    { crate = "newtype-uuid", reason = "An identity is `Id<KIND>` of zirbana-types, and newtype-uuid wraps a UUID alone" },
+    { crate = "backon", reason = "A retry schedule is a closed form in zirbana-worker, and backon steps through an f32 factor" },
+    { crate = "fred", reason = "redis holds Valkey, and fred types no IFEQ" },
+    { crate = "service-manager", reason = "It runs on the local host alone, loads through the legacy `launchctl load`, and reads no drift" },
     { crate = "git2", reason = "It runs no external filter, so a large-file-storage path stores wrongly" },
     { crate = "openssl-sys", reason = "rustls is the one TLS stack" },
 ]

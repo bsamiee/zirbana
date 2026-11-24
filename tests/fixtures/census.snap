@@ -18,13 +18,13 @@ expression: members
   "zirbana": {
     "dependencies": 9,
     "files": 4,
-    "lines": 304,
+    "lines": 339,
     "structs": 0,
     "enums": 3,
     "variants": 8,
     "traits": 0,
     "aliases": 0,
-    "functions": 17,
+    "functions": 18,
     "public": 0
   },
   "zirbana-catalog": {
@@ -136,15 +136,15 @@ expression: members
     "public": 0
   },
   "zirbana-tests": {
-    "dependencies": 17,
+    "dependencies": 18,
     "files": 7,
-    "lines": 2460,
+    "lines": 2525,
     "structs": 1,
     "enums": 2,
-    "variants": 10,
+    "variants": 11,
     "traits": 0,
     "aliases": 1,
-    "functions": 160,
+    "functions": 166,
     "public": 0
   },
   "zirbana-types": {
@@ -161,15 +161,15 @@ expression: members
   },
   "zirbana-worker": {
     "dependencies": 8,
-    "files": 4,
-    "lines": 444,
-    "structs": 2,
-    "enums": 5,
-    "variants": 14,
+    "files": 6,
+    "lines": 1121,
+    "structs": 6,
+    "enums": 7,
+    "variants": 20,
     "traits": 0,
     "aliases": 0,
-    "functions": 21,
-    "public": 17
+    "functions": 66,
+    "public": 35
   },
   "zirbana-worker-c": {
     "dependencies": 1,

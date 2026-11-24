@@ -14,6 +14,7 @@ use rstest::rstest;
 use serde::Deserialize;
 use serde_json::error::Category;
 use serde_json::{Deserializer, Value, json};
+use serde_path_to_error::Track;
 use zirbana_worker::{Envelope, Memory, Message, Outcome, Poll, Reason, Retry, Timestamp};
 
 /// 2026-11-24T03:00:00Z in seconds of the Unix epoch, the instant each test starts from.
@@ -22,10 +23,11 @@ const START: i64 = 1_795_489_200;
 /// The instant `second` seconds and `nanosecond` nanoseconds after `START`.
 const fn at(second: i64, nanosecond: i32) -> Timestamp { Timestamp::constant(START + second, nanosecond) }
 
-/// `message` decoded as `T`, a refusal naming the path of the field it refuses.
+/// `message` decoded as `T`, a refusal naming the path of the field it refuses, or the root for input after the message.
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'message> {
-    serde_path_to_error::deserialize(&mut Deserializer::from_str(message))
+    let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
+    T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }
 
 /// What a binding reads of one poll result: work by its id, attempt, and payload, a cancel by its id and reason, or the shutdown, with `None` while nothing is due.
@@ -207,6 +209,19 @@ fn key_is_free_again_once_its_message_completes() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+#[test]
+fn key_is_free_again_once_its_message_dies() -> Result<(), Box<dyn Error>> {
+    let mut queue = Memory::new(Retry::default(), None);
+    let died = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>"}"#)?, at(0, 0));
+    assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: died.clone(), attempt: 1, payload: json!({ "n": 1 }) }), "setup: the keyed message is held");
+    queue.complete(&died, NonZero::<u32>::MIN, Outcome::Failed, at(1, 0));
+    assert_eq!(dead(&queue)?, [(died.clone(), 1, json!({ "n": 1 }))], "setup: the keyed message is dead");
+    let fresh = queue.send(decoded(r#"{"payload":{"n":2},"key":"<id>"}"#)?, at(2, 0));
+    assert_ne!(fresh, died, "a key whose message died");
+    assert_eq!(seen(queue.poll(at(2, 0)))?, Some(Seen::Work { id: fresh, attempt: 1, payload: json!({ "n": 2 }) }));
+    Ok(())
+}
+
 /// Sends as an optional key each, drawn from three keys so that most repeat.
 fn keys() -> impl Strategy<Value = Vec<Option<char>>> { prop::collection::vec(prop::option::of(prop::sample::select(&['a', 'b', 'c'][..])), 0..10) }
 
@@ -337,7 +352,7 @@ fn lapsed_handler_with_no_second_reader_still_completes() -> Result<(), Box<dyn 
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Cancel { id: id.clone(), reason: Reason::Timeout }), "setup: its handler is cancelled");
-    // `DESIGN.md` section 06.6: completing matches a message's id and read count, which no second read has raised
+    // Decision [130] of `DESIGN.md`: completing matches a message's id and read count, which no second read has raised
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(31, 0));
     assert_eq!(dead(&queue)?, [(id, 1, json!({}))]);
     assert_eq!(seen(queue.poll(at(32, 0)))?, None);

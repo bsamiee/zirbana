@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools" };"#;
+const REFUSED: &str = r#"export default { schema: "<version>", backend: "Tools" };"#;
 /// A document longer than the buffer of stdout, so its write reaches the reader before any flush.
 const LONG_DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools", local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(2048)] }] } };"#;
 const FAILED: &str = "definition `backend.ts` failed: ";
@@ -51,22 +52,45 @@ fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> 
 
 #[test]
 fn definition_prints_its_document_alone_on_stdout_and_its_own_logs_and_warnings_on_stderr() -> io::Result<()> {
-    let definition = r#"console.log("loading parts"); process.emitWarning("unpinned parts"); export default { schema: "<version>", local: {}, backend: "tools" };"#;
+    let definition = concat!(
+        r#"import { writeSync } from "node:fs"; console.log("logging parts"); process.stdout.write("streaming parts\n"); writeSync(1, "writing parts\n"); process.emitWarning("unpinned parts"); "#,
+        r#"const marker = 7; export { marker as "module.exports" }; "#,
+        r#"export default { schema: "<version>", local: { daemons: [{ command: ["exporter"], id: "daemon:exporter" }] }, backend: "tools" };"#,
+    );
     let root = folder(&[("package.json", "{}"), ("backend.ts", definition)])?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    let written = stderr.lines().filter(|line| !line.starts_with("(Use `node --trace-warnings ")).collect::<Vec<_>>();
+    let mut written = stderr.lines().filter(|line| !line.starts_with("(Use `node --trace-warnings ")).collect::<Vec<_>>();
+    written.sort_unstable();
     assert_eq!(
         (ExitCode::try_from(output.status), stdout),
-        (Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","local":{{}},"backend":"tools"}}"#).into()),
-        "status, and stdout in the key order `JSON.stringify` wrote, which neither sorted keys nor the fields of `Document` follow"
+        (Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","local":{{"daemons":[{{"command":["exporter"],"id":"daemon:exporter"}}]}},"backend":"tools"}}"#).into()),
+        "status, and the default export alone on stdout, in the key order `JSON.stringify` wrote, which neither sorted keys nor the fields of `Document` follow"
     );
-    assert!(matches!(written.as_slice(), ["loading parts", warning] if warning.ends_with(") Warning: unpinned parts")), "the definition's own log and warning, and no other line: {stderr}");
+    assert!(
+        matches!(written.as_slice(), [warning, "logging parts", "streaming parts", "writing parts"] if warning.ends_with(") Warning: unpinned parts")),
+        "the definition's own writes to stdout through `console`, its stream, and its descriptor, its warning, and no other line: {stderr}"
+    );
     Ok(())
 }
 
 #[test]
-fn typed_definition_importing_another_typescript_file_prints_its_document_whatever_node_options_the_caller_set() -> io::Result<()> {
+fn definition_changed_between_two_runs_prints_its_new_document() -> io::Result<()> {
+    let root = folder(&[("backend.ts", DOCUMENT)])?;
+    let emitted =
+        || Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output().map(|output| (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stdout).into_owned()));
+    let first = emitted()?;
+    fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", ENGINE).replace("tools", "shops"))?;
+    assert_eq!(
+        [first, emitted()?],
+        [(Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#)), (Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","backend":"shops"}}"#))],
+        "status and document of each run, the second after its definition changed"
+    );
+    Ok(())
+}
+
+#[test]
+fn typed_definition_importing_another_typescript_file_prints_its_document_when_the_caller_turned_type_stripping_off() -> io::Result<()> {
     let definition = r#"import { name } from "./part.ts"; type Doc = { schema: string; backend: string }; const doc: Doc = { schema: "<version>", backend: name }; export default doc;"#;
     let root = folder(&[("part.ts", r#"export const name: string = "tools";"#), ("backend.ts", definition)])?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).env("NODE_OPTIONS", "--no-experimental-strip-types").output()?;
@@ -80,13 +104,13 @@ fn typed_definition_importing_another_typescript_file_prints_its_document_whatev
 
 #[rstest]
 #[case::failing_definition(&[("backend.ts", r#"throw new Error("definition broke: no machines");"#)], ExitCode::Config, &["definition broke: no machines", FAILED])]
-#[case::failing_after_its_document(&[("backend.ts", r#"export default { schema: "<version>", backend: "tools" }; process.exitCode = 3;"#)], ExitCode::Config, &[FAILED, "exit status: 3"])]
+#[case::failing_after_a_document_it_refuses(&[("backend.ts", r#"export default { schema: "<version>", backend: "Tools" }; process.exitCode = 3;"#)], ExitCode::Config, &[FAILED, "exit status: 3"])]
 #[case::killed_by_a_signal(&[("backend.ts", r#"process.kill(process.pid, "SIGKILL");"#)], ExitCode::Config, &[FAILED, "signal"])]
-#[case::without_default_export(&[("backend.ts", r#"export const backend = { schema: "<version>", backend: "tools" };"#)], ExitCode::Config, &[UNPRINTED])]
 #[case::empty_under_a_typeless_package(&[("package.json", "{}"), ("backend.ts", "")], ExitCode::Config, &[UNPRINTED])]
-#[case::logged_without_default_export(&[("backend.ts", r#"console.log('{"schema":"<version>","backend":"tools"}'); export const backend = 1;"#)], ExitCode::Config, &[UNPRINTED])]
+#[case::logged_without_default_export(&[("backend.ts", r#"console.log('{"schema":"<version>","backend":"tools"}'); export const part = 1;"#)], ExitCode::Config, &[r#""backend":"tools"}"#, UNPRINTED])]
 #[case::default_export_json_cannot_hold(&[("backend.ts", "export default () => {};")], ExitCode::Config, &[UNPRINTED])]
-#[case::refused_document(&[("backend.ts", r#"export default { schema: "<version>", backend: "Tools" };"#)], ExitCode::DataErr, &["this engine refuses: ", "backend: `Tools`"])]
+#[case::default_export_null(&[("backend.ts", "export default null;")], ExitCode::DataErr, &["this engine refuses: "])]
+#[case::refused_document(&[("backend.ts", REFUSED)], ExitCode::DataErr, &["this engine refuses: ", "backend: `Tools`"])]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
@@ -106,7 +130,7 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout: {stderr}");
-    assert!(stderr.contains("could not read the definition: ") && stderr.contains("`backend.ts`"), "stderr names the read that failed, its cause, and `backend.ts`: {stderr}");
+    assert!(stderr.contains("could not read the definition: ") && stderr.contains("`backend.ts`"), "stderr names the read that failed and `backend.ts`: {stderr}");
     Ok(())
 }
 
@@ -118,7 +142,7 @@ fn node_that_cannot_start_exits_unavailable(#[case] programs: &[(&str, &str)]) -
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).env("PATH", ".").output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Unavailable), b"".as_slice()), "status, and an empty stdout");
-    assert!(stderr.contains("could not start node: "), "stderr names the program that did not start and its cause: {stderr}");
+    assert!(stderr.contains("could not start node: "), "stderr names the program that did not start: {stderr}");
     Ok(())
 }
 
@@ -136,20 +160,22 @@ fn reader_that_closed_stdout_ends_output_as_success(#[case] arguments: &[&str], 
 }
 
 #[rstest]
-#[case::usage(&["frobnicate"], ExitCode::Usage)]
-#[case::definition(&["emit"], ExitCode::NoInput)]
-fn reader_that_closed_stderr_leaves_the_failure_its_status(#[case] arguments: &[&str], #[case] status: ExitCode) -> io::Result<()> {
+#[case::usage(&["frobnicate"])]
+#[case::definition(&["emit"])]
+fn reader_that_closed_stderr_exits_by_its_io_error(#[case] arguments: &[&str]) -> io::Result<()> {
     let (reader, writer) = io::pipe()?;
     drop(reader);
     let root = folder(&[])?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).current_dir(&root).stderr(writer).output()?;
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout: {arguments:?}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::TempFail), b"".as_slice()), "status of a broken pipe, and an empty stdout: {arguments:?}");
     Ok(())
 }
 
-#[test]
-fn stdout_file_past_its_size_limit_exits_io_err() -> io::Result<()> {
-    let root = folder(&[("backend.ts", DOCUMENT)])?;
+#[rstest]
+#[case::document(DOCUMENT)]
+#[case::document_past_the_stdout_buffer(LONG_DOCUMENT)]
+fn stdout_file_past_its_size_limit_exits_io_err(#[case] definition: &str) -> io::Result<()> {
+    let root = folder(&[("backend.ts", definition)])?;
     let output = Command::new("sh").args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" emit > document.json"#, env!("CARGO_BIN_EXE_zirbana")]).current_dir(&root).output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::IoErr), "status: {stderr}");
@@ -158,11 +184,11 @@ fn stdout_file_past_its_size_limit_exits_io_err() -> io::Result<()> {
 }
 
 #[rstest]
-#[case::help(r#"exec "$0" --help > out"#)]
-#[case::usage(r#"exec "$0" frobnicate 2> out"#)]
-#[case::refusal(r#"exec "$0" emit 2> out"#)]
-fn report_into_a_file_past_its_size_limit_exits_io_err(#[case] command: &str) -> io::Result<()> {
-    let root = folder(&[])?;
+#[case::help(r#"exec "$0" --help > out"#, &[])]
+#[case::usage(r#"exec "$0" frobnicate 2> out"#, &[])]
+#[case::refusal(r#"exec "$0" emit 2> out"#, &[("backend.ts", REFUSED)])]
+fn report_into_a_file_past_its_size_limit_exits_io_err(#[case] command: &str, #[case] files: &[(&str, &str)]) -> io::Result<()> {
+    let root = folder(files)?;
     let output = Command::new("sh").args(["-c", &format!(r#"trap "" XFSZ; ulimit -f 0; {command}"#), env!("CARGO_BIN_EXE_zirbana")]).current_dir(&root).output()?;
     assert_eq!(
         (ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()),
@@ -176,6 +202,7 @@ fn report_into_a_file_past_its_size_limit_exits_io_err(#[case] command: &str) ->
 #[case::no_command(&[], &["Usage: zirbana"])]
 #[case::unknown_command(&["frobnicate"], &["frobnicate", "Usage: zirbana"])]
 #[case::mistyped_command(&["emti"], &["emti", "emit"])]
+#[case::argument_past_the_command(&["emit", "unexpected"], &["unexpected", "Usage: zirbana emit"])]
 fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] arguments: &[&str], #[case] named: &[&str]) -> io::Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -185,12 +212,12 @@ fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] argumen
 }
 
 #[rstest]
-#[case::help("--help", "emit")]
-#[case::version("--version", concat!("zirbana ", env!("CARGO_PKG_VERSION"), "\n"))]
-fn help_and_version_print_on_stdout_and_exit_ok(#[case] flag: &str, #[case] named: &str) -> io::Result<()> {
+#[case::help("--help", &["Usage: zirbana", "emit "])]
+#[case::version("--version", &[concat!("zirbana ", env!("CARGO_PKG_VERSION"))])]
+fn help_and_version_print_on_stdout_and_exit_ok(#[case] flag: &str, #[case] opened: &[&str]) -> io::Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg(flag).output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr)), (Ok(ExitCode::Ok), "".into()), "status, and an empty stderr");
-    assert!(stdout.contains(named), "stdout names {named}: {stdout}");
+    assert_eq!(opened.iter().copied().filter(|part| stdout.lines().any(|line| line.trim_start().starts_with(part))).collect::<Vec<_>>(), opened, "the parts lines of stdout open with: {stdout}");
     Ok(())
 }
