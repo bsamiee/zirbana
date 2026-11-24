@@ -1,4 +1,5 @@
 import { backend, environment, machine, rustfs } from 'zirbana';
+import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
 import { doppler } from 'zirbana/doppler';
 import { github } from 'zirbana/github';
@@ -16,7 +17,7 @@ export default backend('studio', {
     environments: [
         environment('production', {
             machines: [machine('web', hetzner.server({ size: '<plan>', region: '<region>' }))],
-            forms: ['backblaze.b2'],
+            forms: [backblaze.b2()],
             members: [rustfs()],
             backup: cloudflare.r2('studio-backup'),
         }),

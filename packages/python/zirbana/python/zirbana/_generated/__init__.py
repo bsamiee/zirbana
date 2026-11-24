@@ -10,7 +10,7 @@ import zirbana._generated.hetzner as hetzner
 import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "HetznerServer", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "doppler", "environment", "ephemeral", "expiring", "file", "files", "github", "hetzner", "image", "machine", "postgres", "queue", "rustfs", "secret", "setting", "stable", "stream", "tailscale"]
+__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "GithubMerge", "GithubRepository", "GithubVisibility", "HetznerServer", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "hetzner", "image", "machine", "node", "postgres", "python", "queue", "rust", "rustfs", "secret", "setting", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -127,8 +127,8 @@ class Crate(TypedDict):
     """Argument list run after the fetch, in place of building the binary."""
     cache: NotRequired[Sequence[str] | None]
     """Folders kept between builds."""
-    env: NotRequired[Mapping[str, str] | None]
-    """Each variable the build reads, with the key of the setting whose value it holds."""
+    env: NotRequired[Mapping[str, Setting] | None]
+    """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
     folder: str
     """Crate folder, from the repository's root."""
 
@@ -200,8 +200,8 @@ class Dotnet(TypedDict):
     """Argument list run after the restore, in place of `dotnet publish`."""
     cache: NotRequired[Sequence[str] | None]
     """Folders kept between builds."""
-    env: NotRequired[Mapping[str, str] | None]
-    """Each variable the build reads, with the key of the setting whose value it holds."""
+    env: NotRequired[Mapping[str, Setting] | None]
+    """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
     project: str
     """Project file, from the repository's root."""
 
@@ -216,7 +216,7 @@ class Environment(TypedDict):
 
     backup: NotRequired[backblaze.Bucket | None]
     """Where every stateful part of this environment backs up."""
-    forms: NotRequired[Sequence[Form] | None]
+    forms: NotRequired[Sequence[backblaze.Form] | None]
     """Each category that takes a vendor's form, against `hosting`."""
     id: EnvironmentId
     """Identity of this environment: `environment:` and the name its writer chose."""
@@ -237,9 +237,6 @@ type _FilesFolder = str
 type _FilesFrom = Base
 Files = TypedDict("Files", {"folder": _FilesFolder, "from": NotRequired[_FilesFrom | None]})
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
-
-type Form = Literal["backblaze.b2", "cloudflare.r2"]
-"""A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188)."""
 
 type GithubMerge = Literal["merge", "squash", "rebase"]
 """How a pull request merges, in GitHub's words."""
@@ -354,8 +351,8 @@ class Package(TypedDict):
     """Argument list run after the install at the workspace root, in place of the base's own build."""
     cache: NotRequired[Sequence[str] | None]
     """Folders kept between builds."""
-    env: NotRequired[Mapping[str, str] | None]
-    """Each variable the build reads, with the key of the setting whose value it holds."""
+    env: NotRequired[Mapping[str, Setting] | None]
+    """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
     folder: str
     """Folder, from the repository's root."""
 
@@ -474,7 +471,52 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = N
         processes: Each process this app runs, by its name.
         settings: Each setting this app reads, under its key.
     """
-    return {"id": AppId(f"app:{name}"), "source": source, "needs": needs, "processes": processes, "settings": settings}
+    return {"id": AppId(f"app:{name}"), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), "needs": needs, "processes": processes, "settings": settings}
+
+def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> Base:
+    """A package folder of a pnpm workspace.
+
+    Args:
+        folder: Folder, from the repository's root.
+        build: Argument list run after the install at the workspace root, in place of the base's own build.
+        cache: Folders kept between builds.
+        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    """
+    return {"node": {"folder": folder, "build": build, "cache": cache, "env": env}}
+
+def python(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> Base:
+    """A project folder of a uv workspace.
+
+    Args:
+        folder: Folder, from the repository's root.
+        build: Argument list run after the install at the workspace root, in place of the base's own build.
+        cache: Folders kept between builds.
+        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    """
+    return {"python": {"folder": folder, "build": build, "cache": cache, "env": env}}
+
+def dotnet(project: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> Base:
+    """A .NET project file.
+
+    Args:
+        project: Project file, from the repository's root.
+        build: Argument list run after the restore, in place of `dotnet publish`.
+        cache: Folders kept between builds.
+        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    """
+    return {"dotnet": {"project": project, "build": build, "cache": cache, "env": env}}
+
+def rust(folder: str, /, *, bin: str | None = None, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> Base:
+    """A crate folder of a Cargo workspace.
+
+    Args:
+        folder: Crate folder, from the repository's root.
+        bin: Binary the image runs.
+        build: Argument list run after the fetch, in place of building the binary.
+        cache: Folders kept between builds.
+        env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    """
+    return {"rust": {"folder": folder, "bin": bin, "build": build, "cache": cache, "env": env}}
 
 def file(file: str, /) -> Binary:
     """A file the engine uploads, by its path."""
@@ -523,7 +565,7 @@ def backend(backend: str, /, *, account: Account | None = None, apps: Sequence[A
     """
     return {"backend": backend, "account": account, "apps": apps, "environments": environments, "local": local, "schema": _kernel.version}
 
-def environment(name: str, /, *, backup: backblaze.Bucket | None = None, forms: Sequence[Form] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None) -> Environment:
+def environment(name: str, /, *, backup: backblaze.Bucket | None = None, forms: Sequence[backblaze.Form] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None) -> Environment:
     """An environment of the backend: the machines it places things on, and the forms, members, and backup its parts take.
 
     Args:

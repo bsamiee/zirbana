@@ -13,12 +13,16 @@ use zirbana_types::{Command, Key, Object};
 #[serde(rename_all = "lowercase")]
 pub enum Base {
     /// A package folder of a pnpm workspace.
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } }))]
     Node(#[serde_as(deserialize_as = "Object<Package>")] Package),
     /// A project folder of a uv workspace.
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "python", "module": "zirbana", "positional": ["folder"] } }))]
     Python(#[serde_as(deserialize_as = "Object<Package>")] Package),
     /// A .NET project file.
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "dotnet", "module": "zirbana", "positional": ["project"] } }))]
     Dotnet(#[serde_as(deserialize_as = "Object<Dotnet>")] Dotnet),
     /// A crate folder of a Cargo workspace.
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "rust", "module": "zirbana", "positional": ["folder"] } }))]
     Rust(#[serde_as(deserialize_as = "Object<Crate>")] Crate),
 }
 
@@ -35,10 +39,10 @@ pub struct Package {
     /// Folders kept between builds.
     #[serde(default)]
     pub cache: Vec<String>,
-    /// Each variable the build reads, with the key of the setting whose value it holds.
+    /// Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>")]
+    #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
     pub env: BTreeMap<String, Key>,
 }
 
@@ -55,10 +59,10 @@ pub struct Dotnet {
     /// Folders kept between builds.
     #[serde(default)]
     pub cache: Vec<String>,
-    /// Each variable the build reads, with the key of the setting whose value it holds.
+    /// Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>")]
+    #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
     pub env: BTreeMap<String, Key>,
 }
 
@@ -77,10 +81,10 @@ pub struct Crate {
     /// Folders kept between builds.
     #[serde(default)]
     pub cache: Vec<String>,
-    /// Each variable the build reads, with the key of the setting whose value it holds.
+    /// Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>")]
+    #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
     pub env: BTreeMap<String, Key>,
 }
 

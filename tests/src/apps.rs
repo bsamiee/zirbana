@@ -89,7 +89,7 @@ fn app_of_identity_and_source_alone_decodes_as_written() -> Result<(), Box<dyn c
             processes: BTreeMap::new(),
         }],
     };
-    assert_eq!(golden(include_str!("../ahead/app/fixtures/app/document.json"))?, want, "rule [08] of `SHAPE.md` section 02: identity and source alone");
+    assert_eq!(golden(include_str!("../fixtures/app/document.json"))?, want, "rule [08] of `SHAPE.md` section 02: identity and source alone");
     Ok(())
 }
 
@@ -145,7 +145,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
             ]),
         }],
     };
-    assert_eq!(golden(include_str!("../ahead/app/fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
+    assert_eq!(golden(include_str!("../fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
     Ok(())
 }
 
@@ -181,7 +181,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
             app("legacy", Source::Image(Image { reference: Reference::try_new(format!("<registry>/legacy@sha256:{DIGEST}"))? }), None)?,
         ],
     };
-    assert_eq!(golden(include_str!("../ahead/app/fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
+    assert_eq!(golden(include_str!("../fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
     Ok(())
 }
 

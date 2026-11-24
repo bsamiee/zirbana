@@ -1,4 +1,4 @@
-from zirbana import backend, cloudflare, doppler, emit, environment, github, hetzner, machine, rustfs, tailscale
+from zirbana import backblaze, backend, cloudflare, doppler, emit, environment, github, hetzner, machine, rustfs, tailscale
 
 emit(
     backend(
@@ -14,7 +14,7 @@ emit(
             environment(
                 "production",
                 machines=[machine("web", hetzner.server(size="<plan>", region="<region>"))],
-                forms=["backblaze.b2"],
+                forms=[backblaze.b2()],
                 members=[rustfs()],
                 backup=cloudflare.r2("studio-backup"),
             )

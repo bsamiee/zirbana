@@ -1,8 +1,5 @@
 //! The catalog's first members as data, and the resolver over the `needs` of each app: one derived instance per category and member in
 //! `local`, each holding one share per request, or every refusal a request forces.
-//!
-//! Golden documents of this slice sit under `tests/ahead/catalog/fixtures`, since they have no definition and every folder of
-//! `tests/fixtures` holds one.
 
 use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,14 +140,14 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let want = vec![postgres([database("portfolio", "db", &[])?])];
-    let derived = planned(include_str!("../ahead/catalog/fixtures/needs-bare/document.json"), system)?;
+    let derived = planned(include_str!("../fixtures/needs-bare/document.json"), system)?;
     assert_eq!(instances(derived), Ok(want), "the bare golden document on {system:?}");
     Ok(())
 }
 
 #[rstest]
 fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
-    let planned = planned(include_str!("../ahead/catalog/fixtures/needs-full/document.json"), system)?;
+    let planned = planned(include_str!("../fixtures/needs-full/document.json"), system)?;
     let resources = planned.map_err(|refusals| format!("refused: {refusals:?}"))?;
     let containers = resources.containers.iter().map(|container| container.id.name.as_ref().to_owned()).collect::<Vec<_>>();
     let held = (containers, resources.daemons.len());

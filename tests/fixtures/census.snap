@@ -34,7 +34,7 @@ expression: members
   "zirbana-catalog": {
     "dependencies": 4,
     "files": 4,
-    "lines": 232,
+    "lines": 236,
     "wide_lines": 1,
     "structs": 7,
     "enums": 3,
@@ -62,7 +62,7 @@ expression: members
   "zirbana-document": {
     "dependencies": 12,
     "files": 5,
-    "lines": 923,
+    "lines": 925,
     "wide_lines": 5,
     "structs": 17,
     "enums": 23,
@@ -174,8 +174,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 23,
     "files": 10,
-    "lines": 5017,
-    "wide_lines": 307,
+    "lines": 5014,
+    "wide_lines": 305,
     "structs": 1,
     "enums": 2,
     "variants": 11,

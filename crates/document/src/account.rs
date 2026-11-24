@@ -101,9 +101,11 @@ pub enum Bucket {
 pub enum Form {
     /// Backblaze B2, for object storage.
     #[serde(rename = "backblaze.b2")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": [] } }))]
     Backblaze,
     /// Cloudflare R2, for object storage.
     #[serde(rename = "cloudflare.r2")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
     Cloudflare,
 }
 

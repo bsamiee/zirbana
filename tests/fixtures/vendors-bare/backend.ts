@@ -15,7 +15,7 @@ export default backend('studio', {
     environments: [
         environment('production', {
             machines: [machine('web', hetzner.server({ size: '<plan>' }))],
-            forms: ['cloudflare.r2'],
+            forms: [cloudflare.r2()],
             members: [rustfs()],
             backup: backblaze.b2('studio-backup'),
         }),

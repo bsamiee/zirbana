@@ -9,13 +9,19 @@ export type Bucket = {
     readonly "cloudflare.r2": CloudflareR2;
 };
 
+/** A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188). */
+export type Form = "backblaze.b2" | "cloudflare.r2";
+
+/** Backblaze B2, for object storage. */
+export function b2(): Form;
 /**
  * A bucket of Backblaze B2.
  *
  * @param bucket Name of the bucket.
  */
-export function b2(bucket: string): Bucket {
-    return { "backblaze.b2": { bucket: bucket } };
+export function b2(bucket: string): Bucket;
+export function b2(bucket?: string): Form | Bucket {
+    return bucket === undefined ? "backblaze.b2" : { "backblaze.b2": { bucket: bucket } };
 }
 
 export const backblaze = { b2 } as const;
