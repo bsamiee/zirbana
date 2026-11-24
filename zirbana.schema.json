@@ -1893,15 +1893,15 @@
       "description": "A host name and path under a zone of the account that reach a process or a container.",
       "type": "object",
       "properties": {
-        "host": {
-          "description": "Labels under the zone it answers: the zone's apex unless stated.",
+        "path": {
+          "description": "Path from `/` it answers under: every path unless stated.",
           "type": [
             "string",
             "null"
           ]
         },
-        "path": {
-          "description": "Path from `/` it answers under: every path unless stated.",
+        "subdomain": {
+          "description": "Labels under the zone it answers: the zone's apex unless stated.",
           "type": [
             "string",
             "null"

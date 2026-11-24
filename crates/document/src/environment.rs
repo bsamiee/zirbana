@@ -236,7 +236,7 @@ pub struct Route {
     pub target: Target,
     /// Labels under the zone it answers: the zone's apex unless stated.
     #[schemars(with = "Option<String>")]
-    pub host: Option<Domain>,
+    pub subdomain: Option<Domain>,
     /// Path from `/` it answers under: every path unless stated.
     #[schemars(with = "Option<String>")]
     pub path: Option<HttpPath>,
@@ -282,7 +282,7 @@ pub struct Set {
 
 /// A route, as a refusal names it: by the address it answers.
 impl From<&Route> for Subject {
-    fn from(value: &Route) -> Self { Self::from(Row::Route { zone: value.zone.clone(), host: value.host.clone(), path: value.path.clone() }) }
+    fn from(value: &Route) -> Self { Self::from(Row::Route { zone: value.zone.clone(), subdomain: value.subdomain.clone(), path: value.path.clone() }) }
 }
 
 /// What names a machine outside `machines` of its environment, `within`.
@@ -326,7 +326,7 @@ pub(crate) fn kept<'environment>(
 }
 
 /// Each rule across the environments, and the apps and account they name, that a document breaks: an environment or a machine declared twice in the
-/// backend, one zone and host routed from two environments, and each rule of each environment (decisions 141 to 162).
+/// backend, one zone and subdomain routed from two environments, and each rule of each environment (decisions 141 to 162).
 pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ {
     let Document { schema: _, backend: _, account, local: _, apps, environments } = document;
     // The app a row of an environment names, or its refusal by that row: an app the backend does not declare, or one its `apps` leaves out.
@@ -348,7 +348,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
     // `servers` under a stated `'machine'`, an instance declared twice, an app the backend does not declare or `apps` leaves out, once however
     // often `apps` lists it, a named queue no app requests, a row's process its app does not declare, a set row's key its app does not set or holds
     // as a secret, a second set row of one app, and a route whose zone `account.zones` lacks, whose target its environment lacks or states no
-    // `port`, or whose zone, host, and path another route states (decisions 143, 147, 152, 158, 160, 161, and 196).
+    // `port`, or whose zone, subdomain, and path another route states (decisions 143, 147, 152, 158, 160, 161, and 196).
     let each = move |environment: &Environment| -> Vec<Refusal> {
         let within = Subject::from(&environment.id);
         let own = iter::chain(&environment.on, environment.servers.iter().flatten()).collect::<BTreeSet<_>>().into_iter().map(|on| (within.clone(), on));
@@ -401,16 +401,16 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
         let rules = unplaced.chain(unclustered).chain(named).chain(serving).chain(placing).chain(set).chain(routes).chain(twice);
         iter::chain(kept(within.clone(), &environment.machines, &environment.containers, &environment.daemons), rules).collect()
     };
-    // Each zone and host by the environments that route it, one DNS record however many paths each states.
-    let hosts = environments
-        .iter()
-        .flat_map(|environment| environment.routes.iter().map(|route| (Subject::from(Row::Route { zone: route.zone.clone(), host: route.host.clone(), path: None }), Subject::from(&environment.id))));
-    let hosts = hosts.fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut hosts, (address, environment)| {
-        hosts.entry(address).or_default().insert(environment);
-        hosts
+    // Each zone and subdomain by the environments that route it, one DNS record however many paths each states.
+    let records = environments.iter().flat_map(|environment| {
+        environment.routes.iter().map(|route| (Subject::from(Row::Route { zone: route.zone.clone(), subdomain: route.subdomain.clone(), path: None }), Subject::from(&environment.id)))
     });
-    let hosts = hosts.into_iter().filter(|(_, by)| by.len() > 1).map(|(subject, by)| Refusal::Duplicate { subject, by });
+    let records = records.fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut records, (address, environment)| {
+        records.entry(address).or_default().insert(environment);
+        records
+    });
+    let records = records.into_iter().filter(|(_, by)| by.len() > 1).map(|(subject, by)| Refusal::Duplicate { subject, by });
     let named = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);
     let machines = duplicates(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
-    named.chain(machines).chain(hosts).chain(environments.iter().flat_map(each))
+    named.chain(machines).chain(records).chain(environments.iter().flat_map(each))
 }

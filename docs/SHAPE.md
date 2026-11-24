@@ -298,7 +298,7 @@ environment('production', {
     place: [place(portfolio.processes.work, box)],
     instances: [instance(postgres, 'main', { on: box })],
     routes: [route(zone, portfolio.processes.web),
-             route(zone, search, { host: 'search' })],
+             route(zone, search, { subdomain: 'search' })],
 });
 ```
 
@@ -325,8 +325,8 @@ environment('fleet', {
 - `servers` names the machines of a cluster that run its control plane: one machine implies it, and an even count is refused
 - A cluster of several machines with no `servers` stated is refused
 - A stateful instance whose machine or form changes with no move stated is refused at planning by name
-- `route(zone, target, { host, path })` takes a zone value and a process or container value, never a host name as text alone
-- `host` of a route is a label under its zone, the zone's apex when absent, and `path` starts at `/`
+- `route(zone, target, { subdomain, path })` takes a zone value and a process or container value, never a host name as text alone
+- `subdomain` of a route is a label under its zone, the zone's apex when absent, and `path` starts at `/`
 - A route is derived only when an app has one process with a port and the account has one zone
 - Every other route is declared: a second zone, a second process with a port, or a container
 - A path inside one port is app code, and a path that splits one host name across processes is a declared route

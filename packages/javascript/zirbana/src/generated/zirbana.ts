@@ -459,10 +459,10 @@ export type Restart = "never" | "on-failure" | "always";
 
 /** A host name and path under a zone of the account that reach a process or a container. */
 export type Route = {
-    /** Labels under the zone it answers: the zone's apex unless stated. */
-    readonly host?: string;
     /** Path from `/` it answers under: every path unless stated. */
     readonly path?: string;
+    /** Labels under the zone it answers: the zone's apex unless stated. */
+    readonly subdomain?: string;
     /** What it reaches, at that thing's `port`. */
     readonly target: ProcessReference | `container:${string}`;
     /** Zone whose names it answers. */
@@ -903,10 +903,10 @@ export function queue(name?: string | {
  * @param target What it reaches, at that thing's `port`.
  */
 export function route(zone: Zone, target: Process & { readonly [_kernel.reference]: ProcessReference } | Container, options: {
-    /** Labels under the zone it answers: the zone's apex unless stated. */
-    readonly host?: string;
     /** Path from `/` it answers under: every path unless stated. */
     readonly path?: string;
+    /** Labels under the zone it answers: the zone's apex unless stated. */
+    readonly subdomain?: string;
 } = {}): Route {
     return { ...options, zone: Object.values(zone)[0].id, target: typeof target === "object" && _kernel.reference in target ? target[_kernel.reference] : typeof target === "object" && "id" in target ? target.id : target };
 }

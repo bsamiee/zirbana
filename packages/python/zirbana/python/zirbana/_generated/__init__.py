@@ -508,10 +508,10 @@ type Restart = Literal["never", "on-failure", "always"]
 class Route(TypedDict):
     """A host name and path under a zone of the account that reach a process or a container."""
 
-    host: NotRequired[str | None]
-    """Labels under the zone it answers: the zone's apex unless stated."""
     path: NotRequired[str | None]
     """Path from `/` it answers under: every path unless stated."""
+    subdomain: NotRequired[str | None]
+    """Labels under the zone it answers: the zone's apex unless stated."""
     target: ProcessReference | ContainerId
     """What it reaches, at that thing's `port`."""
     zone: cloudflare.ZoneId
@@ -837,16 +837,16 @@ def queue(name: str | None = None, /, *, retention: Duration | None = None) -> L
     """
     return "queue" if name is None and retention is None else {"queue": {"name": name, "retention": retention}}
 
-def route(zone: cloudflare.Zone, target: Process | Container, /, *, host: str | None = None, path: str | None = None) -> Route:
+def route(zone: cloudflare.Zone, target: Process | Container, /, *, path: str | None = None, subdomain: str | None = None) -> Route:
     """A host name and path under a zone of the account that reach a process or a container.
 
     Args:
         zone: Zone whose names it answers.
         target: What it reaches, at that thing's `port`.
-        host: Labels under the zone it answers: the zone's apex unless stated.
         path: Path from `/` it answers under: every path unless stated.
+        subdomain: Labels under the zone it answers: the zone's apex unless stated.
     """
-    return {"zone": cast(Mapping[str, cloudflare.ZoneId], next(iter(zone.values())))["id"], "target": cast(ProcessReference | ContainerId, cast(_kernel.Row[ProcessReference], target).reference if isinstance(target, _kernel.Row) else target["id"] if isinstance(target, Mapping) and "id" in target else target), "host": host, "path": path}
+    return {"zone": cast(Mapping[str, cloudflare.ZoneId], next(iter(zone.values())))["id"], "target": cast(ProcessReference | ContainerId, cast(_kernel.Row[ProcessReference], target).reference if isinstance(target, _kernel.Row) else target["id"] if isinstance(target, Mapping) and "id" in target else target), "path": path, "subdomain": subdomain}
 
 def set(app: App, values: Mapping[str, str], /) -> Set:
     """Values of one app's settings in an environment.

@@ -63,7 +63,7 @@ expression: members
     "dependencies": 12,
     "files": 6,
     "lines": 1390,
-    "wide_lines": 27,
+    "wide_lines": 28,
     "structs": 25,
     "enums": 29,
     "variants": 62,
@@ -160,7 +160,7 @@ expression: members
   "zirbana-tests": {
     "dependencies": 24,
     "files": 16,
-    "lines": 8024,
+    "lines": 8026,
     "wide_lines": 536,
     "structs": 2,
     "enums": 6,

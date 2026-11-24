@@ -57,11 +57,11 @@ pub enum Subject {
 pub enum Row {
     /// A route, by the address it answers.
     #[display("the route to `{}`", fmt::from_fn(|formatter| {
-        host.iter().try_for_each(|host| write!(formatter, "{host}."))?;
+        subdomain.iter().try_for_each(|subdomain| write!(formatter, "{subdomain}."))?;
         write!(formatter, "{}", zone.domain)?;
         path.iter().try_for_each(|path| write!(formatter, "{}", path.as_ref()))
     }))]
-    Route { zone: ZoneId, host: Option<Domain>, path: Option<HttpPath> },
+    Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
     #[display("the place row of {process} on `{machine}`")]
     Place { process: ProcessReference, machine: Id<{ Kind::Machine }> },
     #[display("the set row of `{app}`")]

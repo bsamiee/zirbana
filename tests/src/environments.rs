@@ -12,12 +12,12 @@
 //! - `Machine { id, capacity: Capacity }`, with `Capacity::Ssh(Ssh { host: Host, user: Option<String> })` beside the vendors slice's forms (decisions [148], [186])
 //! - `Instance { part: Part, id: Id<Instance>, on, major: Option<NonZero<u16>>, serves: Option<NEVec<Serve>>, keep: Keep }`, `Part` of `Postgres`, `Bucket`, `Cache`, and
 //!   `Stream`, and `Serve` of `App(Id<App>)` and `Shared(Name)` (decisions [153], [171] to [174], [371], [373])
-//! - `Place { process: ProcessReference, machine: Id<Machine> }`, `Route { zone: ZoneId, target: Target, host: Option<Domain>, path: Option<HttpPath> }`, `Target` of
+//! - `Place { process: ProcessReference, machine: Id<Machine> }`, `Route { zone: ZoneId, target: Target, subdomain: Option<Domain>, path: Option<HttpPath> }`, `Target` of
 //!   `Process(ProcessReference)` and `Container(Id<Container>)`, and `Set { app: Id<App>, values: BTreeMap<Key, String> }` (decisions [146], [150] to [152], [176])
 //! - `Container` holds `port: Option<NonZero<u16>>`, and `Container` and `Daemon` hold `on: Option<Id<Machine>>` (decisions [154], [196]); a daemon's `scope` is absent
 //!   where unstated, since a machine gives it `'system'` and `local` gives it `'user'` (section 08.3)
 //! - An environment named `local` is refused at `environments[<i>].id` (decision [145])
-//! - `Subject` holds `Account`, `Zone(ZoneId)`, `Process(ProcessReference)`, and `Row(Box<Row>)`, a row by the fields that make it (decision [146]): `Route { zone, host, path }` by the address
+//! - `Subject` holds `Account`, `Zone(ZoneId)`, `Process(ProcessReference)`, and `Row(Box<Row>)`, a row by the fields that make it (decision [146]): `Route { zone, subdomain, path }` by the address
 //!   it answers, `Place { process, machine }`, and `Set { app }`
 //! - `Field` holds `Servers`, `Machines`, `Capacity`, `Store`, `Backup`, `Target`, and `Value(Key)`, and `By` holds `Unclustered` (a stated `'machine'`), `NoStore` and
 //!   `NoSecrets` (`account` stating neither), `Port` (a target stating no `port`), and `Secret` (a secret a set row or a build's `env` names)
@@ -121,9 +121,9 @@ fn zone(domain: &str) -> Result<ZoneId, Refusal> { Domain::try_new(domain).map(|
 /// The environment `production`, as a refusal names it.
 fn in_production() -> Result<Subject, Refusal> { thing(Kind::Environment, "production") }
 
-/// A route by the address it answers: its zone, its host, and its path.
-fn address(domain: &str, host: Option<&str>, path: Option<&str>) -> Result<Subject, Refusal> {
-    Ok(Subject::from(Row::Route { zone: zone(domain)?, host: host.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()? }))
+/// A route by the address it answers: its zone, its subdomain, and its path.
+fn address(domain: &str, subdomain: Option<&str>, path: Option<&str>) -> Result<Subject, Refusal> {
+    Ok(Subject::from(Row::Route { zone: zone(domain)?, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()? }))
 }
 
 /// A subject naming another its scope does not hold.
@@ -215,11 +215,11 @@ fn production_instances_decode_as_written() -> Result<(), Box<dyn core::error::E
 fn production_routes_and_settings_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let environment = environment(include_str!("../fixtures/environment-production/document.json"))?;
     let want = vec![
-        Route { zone: zone("example.com")?, target: Target::Process(portfolio("web")?), host: None, path: None },
-        Route { zone: zone("example.com")?, target: Target::Container(Id { name: Name::try_new("search")? }), host: Some(Domain::try_new("search")?), path: None },
-        Route { zone: zone("example.org")?, target: Target::Process(portfolio("web")?), host: Some(Domain::try_new("www.app")?), path: Some(HttpPath::try_new("/portfolio")?) },
+        Route { zone: zone("example.com")?, target: Target::Process(portfolio("web")?), subdomain: None, path: None },
+        Route { zone: zone("example.com")?, target: Target::Container(Id { name: Name::try_new("search")? }), subdomain: Some(Domain::try_new("search")?), path: None },
+        Route { zone: zone("example.org")?, target: Target::Process(portfolio("web")?), subdomain: Some(Domain::try_new("www.app")?), path: Some(HttpPath::try_new("/portfolio")?) },
     ];
-    assert_eq!(environment.routes, want, "decisions [151], [176], [177], and [374]: a zone, a process or a container, and a host and path as stated");
+    assert_eq!(environment.routes, want, "decisions [151], [176], [177], and [374]: a zone, a process or container, a subdomain and path as stated");
     let values = BTreeMap::from([(Key::try_new("logLevel")?, "warn".to_owned())]);
     assert_eq!(environment.settings, vec![Set { app: app("portfolio")?, values }], "decision [152]: text by setting key");
     Ok(())
@@ -366,21 +366,21 @@ fn instance_part_decodes_from_its_request_word(#[case] word: &str, #[case] want:
 
 #[rstest]
 #[case::apex(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"}}"#)]
-#[case::one_label(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www"}"#, "www")]
-#[case::labels_under_the_zone(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"api.v2"}"#, "api.v2")]
-#[case::label_opening_with_a_digit(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"2fa"}"#, "2fa")]
+#[case::one_label(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"www"}"#, "www")]
+#[case::labels_under_the_zone(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"api.v2"}"#, "api.v2")]
+#[case::label_opening_with_a_digit(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"2fa"}"#, "2fa")]
 #[case::root_path(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/"}"#, _, "/")]
-#[case::host_and_path(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"}"#, "www", "/shop")]
-fn route_decodes_with_host_and_path_as_written(#[case] route: &str, #[case(opt)] host: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Failure> {
+#[case::subdomain_and_path(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"www","path":"/shop"}"#, "www", "/shop")]
+fn route_decodes_with_subdomain_and_path_as_written(#[case] route: &str, #[case(opt)] subdomain: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Failure> {
     let routes = stated(&format!(r#""routes":[{route}]"#))?.routes;
-    let read = routes.iter().map(|Route { zone, target, host: read_host, path: read_path }| {
+    let read = routes.iter().map(|Route { zone, target, subdomain: read_subdomain, path: read_path }| {
         let process = match target {
             Target::Process(ProcessReference { app, process }) => Some((app.name.as_ref(), process.as_ref())),
             Target::Container(_) => None,
         };
-        (zone.domain.as_ref(), process, read_host.as_ref().map(AsRef::as_ref), read_path.as_ref().map(AsRef::as_ref))
+        (zone.domain.as_ref(), process, read_subdomain.as_ref().map(AsRef::as_ref), read_path.as_ref().map(AsRef::as_ref))
     });
-    assert_eq!(read.collect::<Vec<_>>(), [("example.com", Some(("portfolio", "web")), host, path)], "decision [176]: each field as written, route {route}");
+    assert_eq!(read.collect::<Vec<_>>(), [("example.com", Some(("portfolio", "web")), subdomain, path)], "decision [176]: each field as written, route {route}");
     Ok(())
 }
 
@@ -644,7 +644,8 @@ fn refused_place_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str)
 #[case::target_process_with_a_refused_name(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"Web"}}"#, ".target.process")]
 #[case::target_process_of_an_app_of_another_kind(r#"{"zone":"zone:example.com","target":{"app":"daemon:portfolio","process":"web"}}"#, ".target.app")]
 #[case::target_process_with_a_field_it_does_not_hold(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web","port":3000}}"#, ".target.port")]
-#[case::host_capitalized(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"WWW"}"#, ".host")]
+#[case::subdomain_capitalized(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"WWW"}"#, ".subdomain")]
+#[case::host_in_place_of_subdomain(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www"}"#, ".host")]
 #[case::path_without_slash(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"shop"}"#, ".path")]
 #[case::path_empty(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":""}"#, ".path")]
 #[case::path_with_whitespace(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/my shop"}"#, ".path")]
@@ -936,16 +937,16 @@ fn place_row_of_a_process_its_app_does_not_declare_is_refused_by_its_fields(#[ca
 fn place_row_of_a_declared_process_the_environment_runs_is_kept(#[case] fields: &str) { assert_refusals(&document(&production(fields)), checked, &[], "decision [160]"); }
 
 #[rstest]
-#[case::zone_the_account_lacks(r#"{"zone":"zone:example.net","target":{"app":"app:portfolio","process":"web"},"host":"api","path":"/v1"}"#, ACCOUNT, "example.net", "api", "/v1")]
+#[case::zone_the_account_lacks(r#"{"zone":"zone:example.net","target":{"app":"app:portfolio","process":"web"},"subdomain":"api","path":"/v1"}"#, ACCOUNT, "example.net", "api", "/v1")]
 #[case::account_of_no_zone(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"}}"#, "{}", "example.com")]
 fn route_to_a_zone_the_account_lacks_is_refused_by_its_address(
     #[case] route: &str,
     #[case] account: &str,
     #[case] domain: &str,
-    #[case(opt)] host: Option<&str>,
+    #[case(opt)] subdomain: Option<&str>,
     #[case(opt)] path: Option<&str>,
 ) -> Result<(), Refusal> {
-    let want = unresolved(address(domain, host, path)?, Subject::Zone(zone(domain)?), Subject::Account);
+    let want = unresolved(address(domain, subdomain, path)?, Subject::Zone(zone(domain)?), Subject::Account);
     assert_refusals(&backend(Some(account), None, &production(&format!(r#""routes":[{route}]"#))), checked, &[want], "decisions [146] and [161]");
     Ok(())
 }
@@ -998,11 +999,11 @@ fn route_to_a_container_its_environment_lacks_is_refused_by_its_address(#[case] 
 }
 
 #[rstest]
-#[case::process_with_no_port(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"work"}}"#)]
-#[case::container_with_no_port(r#"{"zone":"zone:example.com","target":"container:search","host":"search","path":"/search"}"#, "search", "/search")]
-fn route_to_a_target_of_no_port_is_refused_by_its_address(#[case] route: &str, #[case(opt)] host: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
+#[case::process_of_no_port(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"work"}}"#)]
+#[case::container_of_no_port(r#"{"zone":"zone:example.com","target":"container:search","subdomain":"search","path":"/search"}"#, "search", "/search")]
+fn route_to_a_target_of_no_port_is_refused_by_its_address(#[case] route: &str, #[case(opt)] subdomain: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>"}}],"routes":[{route}]"#);
-    let want = Refusal::Unhonored { subject: address("example.com", host, path)?, field: Field::Target, by: By::Port };
+    let want = Refusal::Unhonored { subject: address("example.com", subdomain, path)?, field: Field::Target, by: By::Port };
     assert_refusals(&document(&production(&fields)), checked, &[want], "decisions [161] and [196]");
     Ok(())
 }
@@ -1024,25 +1025,26 @@ fn route_to_a_port_of_its_environment_under_a_zone_of_the_account_is_kept(#[case
     _,
     "/shop"
 )]
-#[case::host_and_path_twice(
-    r#"[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"},{"zone":"zone:example.com","target":"container:search","host":"www","path":"/shop"}]"#,
+#[case::subdomain_and_path_twice(
+    r#"[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"www","path":"/shop"},
+        {"zone":"zone:example.com","target":"container:search","subdomain":"www","path":"/shop"}]"#,
     "www",
     "/shop"
 )]
-fn routes_of_one_zone_host_and_path_are_refused_once_by_their_environment(#[case] routes: &str, #[case(opt)] host: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
+fn routes_of_one_zone_subdomain_and_path_are_refused_once_by_their_environment(#[case] routes: &str, #[case(opt)] subdomain: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>","port":7700}}],"routes":{routes}"#);
-    let want = Refusal::Duplicate { subject: address("example.com", host, path)?, by: BTreeSet::from([in_production()?]) };
+    let want = Refusal::Duplicate { subject: address("example.com", subdomain, path)?, by: BTreeSet::from([in_production()?]) };
     assert_refusals(&document(&production(&fields)), checked, &[want], "decision [161]");
     Ok(())
 }
 
 #[rstest]
-#[case::same_host_and_two_paths(r#""host":"www","path":"/shop""#, r#""host":"www","path":"/blog""#, "example.com")]
-#[case::same_path_and_two_hosts(r#""host":"www","path":"/shop""#, r#""host":"shop","path":"/shop""#, "example.com")]
-#[case::same_host_and_path_under_two_zones(r#""host":"www","path":"/shop""#, r#""host":"www","path":"/shop""#, "example.org")]
-#[case::apex_and_a_host(r#""path":"/shop""#, r#""host":"www","path":"/shop""#, "example.com")]
-#[case::a_path_and_none(r#""host":"www""#, r#""host":"www","path":"/shop""#, "example.com")]
-fn two_routes_apart_in_one_of_zone_host_and_path_are_kept(#[case] first: &str, #[case] second: &str, #[case] domain: &str) {
+#[case::same_subdomain_and_two_paths(r#""subdomain":"www","path":"/shop""#, r#""subdomain":"www","path":"/blog""#, "example.com")]
+#[case::same_path_and_two_subdomains(r#""subdomain":"www","path":"/shop""#, r#""subdomain":"shop","path":"/shop""#, "example.com")]
+#[case::same_subdomain_and_path_under_two_zones(r#""subdomain":"www","path":"/shop""#, r#""subdomain":"www","path":"/shop""#, "example.org")]
+#[case::apex_and_a_subdomain(r#""path":"/shop""#, r#""subdomain":"www","path":"/shop""#, "example.com")]
+#[case::a_path_and_none(r#""subdomain":"www""#, r#""subdomain":"www","path":"/shop""#, "example.com")]
+fn two_routes_apart_in_one_of_zone_subdomain_and_path_are_kept(#[case] first: &str, #[case] second: &str, #[case] domain: &str) {
     let (to_web, to_search) =
         (format!(r#"{{"zone":"zone:example.com","target":{{"app":"app:portfolio","process":"web"}},{first}}}"#), format!(r#"{{"zone":"zone:{domain}","target":"container:search",{second}}}"#));
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>","port":7700}}],"routes":[{to_web},{to_search}]"#);
@@ -1050,32 +1052,32 @@ fn two_routes_apart_in_one_of_zone_host_and_path_are_kept(#[case] first: &str, #
 }
 
 #[rstest]
-#[case::host_of_two_environments(
-    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"}]},
-        {"id":"environment:staging","containers":[{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search","host":"www"}]}]"#,
+#[case::subdomain_of_two_environments(
+    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"www","path":"/shop"}]},
+        {"id":"environment:staging","containers":[{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search","subdomain":"www"}]}]"#,
     Some("www"),
     &["production", "staging"]
 )]
-#[case::apex_of_three_environments_past_a_route_of_another_host(
-    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"shop"},
+#[case::apex_of_three_environments_past_a_route_of_another_subdomain(
+    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"shop"},
                                                  {"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/docs"}]},
         {"id":"environment:staging","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/stage"}]},
         {"id":"environment:preview","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"}}]}]"#,
     None,
     &["production", "staging", "preview"]
 )]
-fn one_zone_and_host_routed_from_several_environments_is_refused_once_by_each(#[case] environments: &str, #[case] host: Option<&str>, #[case] by: &[&str]) -> Result<(), Refusal> {
+fn one_zone_and_subdomain_routed_from_several_environments_is_refused_once_by_each(#[case] environments: &str, #[case] subdomain: Option<&str>, #[case] by: &[&str]) -> Result<(), Refusal> {
     let by = by.iter().map(|name| thing(Kind::Environment, name)).collect::<Result<BTreeSet<_>, _>>()?;
-    let want = Refusal::Duplicate { subject: address("example.com", host, None)?, by };
-    assert_refusals(&document(environments), checked, &[want], "decision [161]: one DNS record whatever the paths, the address its zone and host");
+    let want = Refusal::Duplicate { subject: address("example.com", subdomain, None)?, by };
+    assert_refusals(&document(environments), checked, &[want], "decision [161]: one DNS record whatever the paths, by zone and subdomain");
     Ok(())
 }
 
 #[rstest]
-// Decision [161]: a DNS record is its zone and its host.
-#[case::one_host_under_two_zones(
-    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www"}]},
-        {"id":"environment:staging","routes":[{"zone":"zone:example.org","target":{"app":"app:portfolio","process":"web"},"host":"www"}]}]"#
+// Decision [161]: a DNS record is its zone and its subdomain.
+#[case::one_subdomain_under_two_zones(
+    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"subdomain":"www"}]},
+        {"id":"environment:staging","routes":[{"zone":"zone:example.org","target":{"app":"app:portfolio","process":"web"},"subdomain":"www"}]}]"#
 )]
 // Decision [152]: one row per app in each environment.
 #[case::set_rows_of_one_app(
@@ -1201,7 +1203,7 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), R
         {"id":"environment:production","machines":[@web],"on":"machine:far",
          "containers":[{"id":"container:search","image":"<image>"},{"id":"container:search","image":"<image>"}],
          "routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"work"}},
-                   {"zone":"zone:example.net","host":"api","path":"/docs","target":{"app":"app:shop","process":"web"}}],
+                   {"zone":"zone:example.net","subdomain":"api","path":"/docs","target":{"app":"app:shop","process":"web"}}],
          "settings":[{"app":"app:docs","values":{}},{"app":"app:portfolio","values":{"logLevel":"warn","stripeKey":"sk_live","theme":"dark"}}]},
         {"id":"environment:staging","machines":[@box],"on":"machine:far"}
     ]"#;
@@ -1257,7 +1259,7 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), R
     || Ok(Refusal::Unhonored { subject: Subject::from(Row::Set { app: app("portfolio")? }), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret }),
     "the set row of `app:portfolio` holds `stripeKey` in `values`, which `settings` holds as a secret, never written in code nor baked into a build"
 )]
-#[case::host_routed_from_two_environments(
+#[case::subdomain_routed_from_two_environments(
     || Ok(Refusal::Duplicate { subject: address("example.com", Some("www"), None)?, by: BTreeSet::from([in_production()?, thing(Kind::Environment, "staging")?]) }),
     "the route to `www.example.com` is stated more than once, by `environment:production`, `environment:staging`"
 )]

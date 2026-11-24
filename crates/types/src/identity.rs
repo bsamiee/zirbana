@@ -30,7 +30,7 @@ fn labelled(rest: &[u8]) -> bool { rest.len() < 63 && rest.last() != Some(&b'-')
 /// Whether `text` is labels joined by `.`, each a lowercase letter or digit and then the rest of a label, 253 characters in all (decision 142).
 fn dotted(text: &str) -> bool { text.len() <= 253 && text.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) }
 
-/// A domain, or labels under a zone's domain, as a route's `host` holds them (decisions 142 and 176).
+/// A domain, or labels under a zone's domain, as a route's `subdomain` holds them (decisions 142 and 176).
 ///
 /// A refused domain decodes to its refusal alone, through its `FromStr`, where nutype's own decode appends the type's name.
 #[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]

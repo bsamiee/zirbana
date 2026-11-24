@@ -40,8 +40,8 @@
             "place": [{ "process": { "app": "app:portfolio", "process": "work" }, "machine": "machine:box" }],
             "routes": [
                 { "zone": "zone:example.com", "target": { "app": "app:portfolio", "process": "web" } },
-                { "zone": "zone:example.com", "target": "container:search", "host": "search" },
-                { "zone": "zone:example.org", "target": { "app": "app:portfolio", "process": "web" }, "host": "www.app", "path": "/portfolio" }
+                { "zone": "zone:example.com", "target": "container:search", "subdomain": "search" },
+                { "zone": "zone:example.org", "target": { "app": "app:portfolio", "process": "web" }, "subdomain": "www.app", "path": "/portfolio" }
             ],
             "settings": [{ "app": "app:portfolio", "values": { "logLevel": "warn" } }],
             "containers": [
