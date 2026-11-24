@@ -179,7 +179,6 @@ What a session does before it writes, at its start and after its context is comp
 |  [02]   | The format of the binding contract's serialized messages                                                                               | Phase [W1]                               |
 |  [03]   | Whether `gix` writes the snapshot, or the `git` program does                                                                           | Trial [26], before phase [07]            |
 |  [04]   | Each `19rc2` row of `DESIGN.md`, since PostgreSQL 19 was due on 2026-11-19                                                             | Phase [06]                               |
-|  [05]   | The nightly date, which follows Rasm's bump to the newest nightly                                                                      | When Rasm reports its commit             |
 |  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache                                      | Phase [07], with trial [30]              |
 |  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                                                      | Deepen, phase [01]                       |
 |  [11]   | One `Name` serves every kind, so a machine name passes where an app name is wanted: ids branded by kind                                | Phase [03], with the first reference     |

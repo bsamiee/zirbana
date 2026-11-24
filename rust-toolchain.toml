@@ -1,5 +1,5 @@
 [toolchain]
-channel    = "nightly-2026-11-17" # Nightly Rasm's dylint library builds on, both repositories move together
+channel    = "nightly-2026-11-23" # Nightly Rasm's dylint library builds on, both repositories move together
 profile    = "minimal"
 components = ["clippy", "rustfmt", "rust-analyzer", "rust-src", "llvm-tools", "rustc-dev"]
 targets    = [

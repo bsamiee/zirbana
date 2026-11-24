@@ -787,14 +787,6 @@ dependencies = [
  "serde_path_to_error",
  "sysexits",
  "thiserror",
- "zirbana-catalog",
- "zirbana-codegen",
- "zirbana-drivers",
- "zirbana-executor",
- "zirbana-planner",
- "zirbana-providers",
- "zirbana-resolver",
- "zirbana-store",
  "zirbana-types",
 ]
 

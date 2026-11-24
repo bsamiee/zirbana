@@ -16,12 +16,12 @@ expression: members
     "public": 3
   },
   "zirbana": {
-    "dependencies": 16,
+    "dependencies": 8,
     "files": 17,
-    "lines": 251,
-    "structs": 1,
-    "enums": 4,
-    "variants": 11,
+    "lines": 235,
+    "structs": 0,
+    "enums": 3,
+    "variants": 8,
     "traits": 0,
     "aliases": 0,
     "functions": 12,
