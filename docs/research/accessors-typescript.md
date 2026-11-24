@@ -264,7 +264,67 @@ test('orders', async () => {
 - `forcePathStyle: true` is a literal of the file, since section 04 rows [07] to [09] show S3 clients addressing by host name otherwise
 - `import type { Postgres }` names a record in app code's own function parameters and is erased at run time
 
-## [10]-[PEERS]
+## [10]-[SECRETS]
+
+Each means of keeping a secret out of what a runtime prints, tried on section 09's `Postgres` record with its password in `password`, `url`, and `poolUrl`, under Node 26.13.1, Bun 1.4.5, Deno 2.9.8, and TypeScript `7.1.0-beta` with section 07 row [01]'s flags. Scripts sit in the scratchpad under `agents/ts-secrets/`. Forms are `console.log(r)`, `console.log({ db: r })`, `util.inspect(r)`, `JSON.stringify(r)`, an uncaught `Object.assign(new Error(), { db: r })`, and an uncaught `new Error('', { cause: r })`. Each form cell gives Node, Bun, and Deno in order, `S` where output held the secret and `H` where it did not:
+
+| [INDEX] | [MEANS]                                      | [LOG] | [NESTED] | [INSPECT] | [JSON] | [ERROR] | [CAUSE] | [SPREAD] | [CLONE]          |
+| :-----: | :------------------------------------------- | :---: | :------: | :-------: | :----: | :-----: | :-----: | :------- | :--------------- |
+|  [01]   | Plain object                                 |  SSS  |   SSS    |    SSS    |  SSS   |   SSH   |   SHS   | Plain    | Plain            |
+|  [02]   | Secret fields non-enumerable                 |  HSH  |   HSH    |    HHH    |  HHH   |   HSH   |   HHH   | Lost     | Lost             |
+|  [03]   | Secret accessors on a prototype              |  HHH  |   HHH    |    HHH    |  HHH   |   HHH   |   HHH   | Lost     | Lost             |
+|  [04]   | Secret accessors on the object               |  HHH  |   HHH    |    HHH    |  SSS   |   HHH   |   HHH   | Plain    | Plain            |
+|  [05]   | Inspect symbol and `toJSON` on the object    |  HHH  |   HHH    |    HHH    |  HHH   |   SSH   |   SHH   | Plain    | `DataCloneError` |
+|  [06]   | Inspect symbol and `toJSON` on a prototype   |  HHH  |   HHH    |    HHH    |  HHH   |   SSH   |   SHH   | Plain    | Plain            |
+|  [07]   | Frozen class with private fields and getters |  HHH  |   HHH    |    HHH    |  HHH   |   HHH   |   HHH   | Lost     | Lost             |
+|  [08]   | `Proxy` hiding secret keys                   |  SSS  |   SSS    |    SSS    |  HHH   |   SSH   |   SHS   | Lost     | `DataCloneError` |
+|  [09]   | Row [04] under row [06]'s prototype          |  HHH  |   HHH    |    HHH    |  HHH   |   HHH   |   HHH   | Plain    | Plain            |
+|  [10]   | Row [04] under a prototype holding `toJSON`  |  HHH  |   HHH    |    HHH    |  HHH   |   HHH   |   HHH   | Plain    | Plain            |
+
+- `SPREAD` is `{ ...r }` and `postgres({ ...r })`'s `options.pass`, `CLONE` is `structuredClone(r)` and a `worker_threads` worker's message, each alike on each runtime
+- Deno's worker message threw `TypeError` where `structuredClone` threw `DataCloneError`
+- Template string `${r}` printed `[object Object]` under every means, and a property read and a destructuring gave plain text under every means
+- Node's and Bun's uncaught-error rendering skips `Symbol.for('nodejs.util.inspect.custom')` and prints a record's own enumerable fields, which rows [05] and [06] cannot hide
+- Deno prints no own property of an uncaught error, and Bun prints no `cause`
+- Node, Bun, and Deno print an accessor as `[Getter]` without calling it, while `JSON.stringify` calls it
+- Bun's `console.log` prints non-enumerable own properties, and Node's prints a `Proxy`'s target
+- Deno and Bun read `Symbol.for('nodejs.util.inspect.custom')`, `Bun.inspect.custom` is that symbol, and `Deno.customInspect` differs from `Symbol.for('Deno.customInspect')`, which Deno also reads
+- Copies of rows [09] and [10] (`{ ...r }`, `structuredClone(r)`) hold data fields and print the secret
+
+Declarations emitted under `isolatedDeclarations` give `() => Postgres` for every means with the interface unchanged, and no means imports anything. In a literal returned as `Postgres`, `__proto__`, `toJSON`, and a computed key from a `const` holding `Symbol.for(...)` each fail TS2353, while `[Symbol.for('nodejs.util.inspect.custom')]` written inline passes.
+
+Row [10] is the file's means: each record holding a secret, `Resources` with a `secret()` setting among them, comes from one helper of the file, with app code unchanged:
+
+```typescript
+const hiding = {
+    toJSON(this: object): object {
+        return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [key, field.get ? '<hidden>' : field.value]));
+    },
+};
+const sealed = <Open extends object, Secret extends object>(open: Open, secret: Secret): Open & Secret => Object.setPrototypeOf(
+    Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);
+
+db: sealed({ host: read('ZIRBANA_DB_HOST'), port: port('ZIRBANA_DB_PORT'), user: read('ZIRBANA_DB_USER'), database: read('ZIRBANA_DB_DATABASE') },
+           { password: read('ZIRBANA_DB_PASSWORD'), url: read('ZIRBANA_DB_URL'), poolUrl: read('ZIRBANA_DB_POOL_URL') }),
+```
+
+- `Open & Secret` keeps a missing or misspelled field a TS2741 error and checks no excess field
+- `resources()` still reads every variable at its call, and each getter returns a value read once
+- `new S3Client({ ...files, credentials: files })` signs from a sealed `files`, its credential provider returning the record itself, and `new Bun.S3Client(files)` presigns as from a spread copy
+
+What each client printed of its secret when it threw, built from a URL and from options, at a closed port (`ECONNREFUSED`) and at a local server refusing its login (`28P01`, `WRONGPASS`, a 403 `SignatureDoesNotMatch`), read through `util.inspect`, `String`, `stack`, and `JSON.stringify`, alike on each runtime:
+
+| [INDEX] | [CLIENT]                                                   | [ERROR]   | [CLIENT_INSPECT]            |
+| :-----: | :--------------------------------------------------------- | :-------- | :-------------------------- |
+|  [01]   | `postgres` 4.1.1                                           | No secret | `options.pass`              |
+|  [02]   | `redis` 6.4.0                                              | No secret | `Class { _eventsCount: 1 }` |
+|  [03]   | `@aws-sdk/client-s3` 3.1177.0, `{ ...files, credentials }` | No secret | `config.secretAccessKey`    |
+|  [04]   | `@aws-sdk/client-s3` 3.1177.0, `credentials` alone         | No secret | `[Getter/Setter]`           |
+
+- Row [01]: `util.inspect(sql)` prints the password Postgres.js parsed from a URL or took as an option
+- Row [03]: decision [496]'s spread calls each getter and copies `secretAccessKey` into `s3.config`, which `util.inspect(s3)` prints under every means
+
+## [11]-[PEERS]
 
 TypeScript peers that `research/accessor-peers.md` lacks, read at their newest release:
 
@@ -281,7 +341,7 @@ TypeScript peers that `research/accessor-peers.md` lacks, read at their newest r
 - [03]: `static create<Schema>(appRoot: URL, schema: Schema): Promise<Env<{ [K in keyof Schema]: ReturnType<Schema[K]> }>>` (`@adonisjs/env@7.1.1:build/src/env.d.ts:35-39`)
 - Frameworks that own a container or a runtime (Effect, AdonisJS, NestJS, Encore, Nitric, Convex) hand app code a client, and tools outside the app (SST, Aspire, Nitro, Railway) hand it values
 
-## [11]-[CONTRADICTIONS]
+## [12]-[CONTRADICTIONS]
 
 Spec lines these facts contradict:
 
@@ -294,7 +354,7 @@ Spec lines these facts contradict:
 |  [05]   | SHAPE:499                         | Processes send "inside its own transaction"           | A queue's `URL` names database `queue`, apart from the app's (section 05)                    |
 |  [06]   | `phase-06-plan.md` gap [04.8][07] | `cors` lets a browser upload through a presigned URL  | The SDK's default presigned `PUT` fails `BadDigest` on SeaweedFS 4.55 (section 04 row [05])  |
 
-## [12]-[UNVERIFIED]
+## [13]-[UNVERIFIED]
 
 - Unverified: whether `pg-native` over libpq of PostgreSQL 18 or later reaches protocol 3.2 through `max_protocol_version` in its connection string, settled by a `pg-native` connection to 19.0 with that parameter and `pg_stat_ssl` or a packet capture
 - Unverified: `Bun.SQL`'s channel binding, direct TLS, and pipelining, settled by reading `oven-sh/bun@bun-v1.4.5:src/sql/postgres`
@@ -303,4 +363,6 @@ Spec lines these facts contradict:
 - Unverified: S3 path addressing from a container through a network alias of decision [284], settled by the S3 case run inside a container on the member's network
 - Unverified: RustFS rows [07] and [09] of section 04 under `forcePathStyle`, not run
 - Unverified: Node 27's `--allow-env`, which `research/versions.md` names, settled by section 07 rows [07] and [08] under `v27.0.0-alpha`
+- Unverified: an editor's hover of a sealed field of section 10, where only emitted declarations were read, settled by a language server's `textDocument/hover`
+- Unverified: what a structured logger (`pino`) writes of a sealed record, settled by one log line of each
 - Unverified: whether `zirbana/test`'s record can carry `Symbol.asyncDispose` and stay assignable to the file's interfaces under `exactOptionalPropertyTypes`, settled by the S12 client's type test
