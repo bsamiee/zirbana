@@ -6,19 +6,18 @@ End state of this product as a consuming project sees it: what a consumer writes
 
 A consumer touches this product in four ways. Each has its own surface, runs at its own time, and is carried out by its own part of the product:
 
-| [INDEX] | [PLANE] | [CONSUMER_WRITES]                             | [RUNS_WHEN]           | [CARRIED_OUT_BY]                           |
-| :-----: | :------ | :-------------------------------------------- | :-------------------- | :----------------------------------------- |
-|  [01]   | Declare | One backend definition, built from values     | Plan and apply        | Engine, by reconciliation                  |
-|  [02]   | Act     | One command or call naming a thing            | At once               | Engine, as one operation                   |
-|  [03]   | Run     | App code: handlers, and reads of its accessor | Inside an app process | Generated accessor, and the worker library |
-|  [04]   | Test    | One request for a part inside test code       | For one test run      | Engine, with ephemeral lifetime            |
+| [INDEX] | [PLANE] | [CONSUMER_WRITES]                              | [RUNS_WHEN]           | [CARRIED_OUT_BY]                                 |
+| :-----: | :------ | :--------------------------------------------- | :-------------------- | :----------------------------------------------- |
+|  [01]   | Declare | One backend definition, built from values      | Plan and apply        | Engine, by reconciliation                        |
+|  [02]   | Act     | One command or call naming a thing             | At once               | Engine, as one operation                         |
+|  [03]   | Run     | App code: handlers, and reads of its variables | Inside an app process | Its language's own types, and the worker library |
+|  [04]   | Test    | One request for a part inside test code        | For one test run      | Engine, with ephemeral lifetime                  |
 
 ```mermaid
 flowchart LR
     subgraph project["Consuming project"]
         definition["Backend definition"]
         tests["Test code"]
-        accessor["Generated accessor file"]
         code["App code"]
     end
     person["Person or agent"]
@@ -32,8 +31,7 @@ flowchart LR
     engine --> computer["This computer"]
     engine --> machines["Machines"]
     engine --> vendors["Vendor services"]
-    engine -->|writes| accessor
-    code -->|reads| accessor
+    definition -.->|names and types| code
     code -->|run| worker
     engine -.->|environment variables| code
 ```
@@ -53,7 +51,7 @@ Rules every surface of this product follows:
 |  [07]   | Declaring is not acting          | Wanted state and immediate acts have separate surfaces                                                                         |
 |  [08]   | Bare is valid                    | Identity and source are required, every other field has a default, and a request takes a name only to be shared                |
 
-Rule [05] is what lets one engine serve every language: a declaration in TypeScript, Python, or C# becomes one identical document, and no function or generic of one language carries meaning. Rule [02] gives each language's own compiler the check that a named machine exists, where text needed a type trick one language has and others lack. It holds on the run plane: app code passes what its accessor returns, and never a key as text.
+Rule [05] is what lets one engine serve every language: a declaration in TypeScript, Python, or C# becomes one identical document, and no function or generic of one language carries meaning in it. A builder's `const` type parameters keep each key name for the types of app code and change no document. Rule [02] gives each language's own compiler the check that a named machine exists, where text needed a type trick one language has and others lack. It holds on the run plane: app code reads names its own compiler checks, and never a key as text.
 
 Rule [03] keeps a vendor's catalog out of this product: a plan or a region a vendor adds needs no release, and a name its vendor rejects is refused at planning by that vendor's own answer.
 
@@ -352,7 +350,7 @@ environment('production', {
 - An environment overrides a setting with `set(app, {...})`
 - Secret values sit in the account's secret store, and under `local` in the invoking environment's `ZIRBANA_<SETTING>`
 - Plans refuse a missing secret by name
-- Both reach app code through the accessor of section 05.1, beside connection values
+- Both reach app code as variables beside connection values, as section 05.1 draws
 - A setting that `env` of the app's source names reaches its build, at its value in that environment
 - Settings and `needs` keys share one namespace of variables, and two names that yield one variable fail at check
 
@@ -381,7 +379,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 |  [02]   | `zirbana apply [environment]`      | Makes reality match the definition                                   |
 |  [03]   | `zirbana up`                       | Starts the local environment for a working session                   |
 |  [04]   | `zirbana emit`                     | Prints the document a definition produces                            |
-|  [05]   | `zirbana generate`                 | Writes each app's accessor file, and the workflow file               |
+|  [05]   | `zirbana generate`                 | Writes the workflow file                                             |
 |  [06]   | `zirbana connect <name>`           | Opens a shell on a machine, or a client on a part                    |
 |  [07]   | `zirbana logs <name>`              | Reads logs of a machine, part, app, or daemon                        |
 |  [08]   | `zirbana exec <name> -- <command>` | Runs one command there, or on this computer with an app's values set |
@@ -389,7 +387,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 
 - `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect` start from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `sandbox` and a bare `fixture(postgres())` need no definition
-- `up`, `plan`, `apply`, and `generate` write each app's accessor file
+- Each command that starts from the definition writes the module each Python app reads, which Git ignores
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `exec` starts the parts its app needs for the command's life where no `up` holds them
 - `up` starts the parts the apps need and runs no app: a person runs each app through `exec` with its own command, and images are built at apply
@@ -406,15 +404,26 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 
 ## [05]-[RUN]
 
-App code touches this product in two places: a generated file it reads, and a library it imports only where it has background work.
+App code touches this product through typed names of its variables, and through a library it imports only where it has background work.
 
-### [05.1]-[ACCESSOR]
+### [05.1]-[VARIABLES]
+
+```typescript
+// apps/portfolio/src/env.ts
+import type { Variables } from 'zirbana';
+import type { portfolio } from '../app.ts';
+
+declare global {
+    namespace NodeJS {
+        interface ProcessEnv extends Variables<typeof portfolio> {}
+    }
+}
+```
 
 ```typescript
 // apps/portfolio/src/server.ts
-import { resources } from '../zirbana.gen.ts';
-
-const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from ZIRBANA_DB_URL, logLevel from ZIRBANA_LOG_LEVEL
+const url = process.env.ZIRBANA_DB_URL;
+const logLevel = process.env.ZIRBANA_LOG_LEVEL;
 ```
 
 - Connection values reach a process as environment variables, one per output of a member: `ZIRBANA_<KEY>_<PROPERTY>` (`ZIRBANA_DB_URL`, `ZIRBANA_DB_HOST`, `ZIRBANA_FILES_BUCKET`)
@@ -424,13 +433,23 @@ const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from 
 - Each category has one fixed list of properties that every member of it emits
 - `postgres` requests give `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
 - `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
-- Any language reads those variables with no library, and the accessor is a typed reading of them
-- The engine writes one accessor per app, in that app's language, taken from its base: `node`, `python`, `dotnet`, `rust`
-- It sits at `apps/<app>/zirbana.gen.<ext>`: `zirbana.gen.ts`, `zirbana_gen.py`, `Zirbana.Gen.cs`, or `zirbana_gen.rs`
-- `up`, `plan`, `apply`, and `generate` each write it, a project commits it, and the plan run of delivery fails when it is stale
-- It holds names alone, reads environment variables, imports no package of this product, and returns plain data
-- It changes only when its app's declaration does
-- It holds that app's fixtures by `needs` key, each one the declared part value, as section 06 draws
+- Any language reads those variables with no library, and each language's own tooling types their names from what an app's declaration requested
+- App bases give their language: `node`, `python`, `dotnet`, `rust`
+- TypeScript apps import their declaration with `import type`, and `Variables` of `zirbana` maps it to each variable name, typed `string`
+- Node erases `import type` when it strips types, so neither the declaration nor `zirbana` is present at run time, and no production package enters
+- Builders take `const` type parameters, so a declaration keeps its key names in its type and prints the same document
+- Names the declaration lacks are `string | undefined`, refused where a `string` is wanted or under `noPropertyAccessFromIndexSignature`
+- TypeScript apps under a definition of another language read a `.d.ts` the engine writes from the document, which Git ignores
+- C# apps read `obj/Zirbana.g.cs`, which a build target in the `build` folder of package `Zirbana` writes before each compile
+- C# apps reference `Zirbana` with `PrivateAssets="all" IncludeAssets="build;analyzers"`, and no build or publish output holds its engine binary
+- Rust apps read with `include!` what their `build.rs` writes under `OUT_DIR` through a build crate this repository publishes
+- Python apps read a module the engine writes on each command that starts from the definition, and Git ignores it
+- No project commits a file of these, and no stale check of one runs in CI
+- Builds of an app in another language than its definition run the definition, and inside an image build the engine supplies the document
+- Image builds of a Python app take its module from the engine
+- Generated code holds names alone, reads environment variables, imports no package of this product, and returns plain data
+- Generated code changes only when its app's declaration does
+- Generated code holds its app's fixtures by `needs` key, each the declared part value, and a TypeScript test reads its declaration
 
 ### [05.2]-[WORKER]
 
@@ -439,16 +458,16 @@ A worker is background work of any program, and it is built from one import. The
 ```typescript
 // apps/portfolio/src/work.ts
 import { memory, queue, run, schedule, stream, worker } from '@zirbana/worker';
-import { resources } from '../zirbana.gen.ts';
 
-const r = resources();
-const uploads = queue<Upload>(r.uploads);
-const jobs = queue<Job>(r.jobs);
+const { env } = process;
+const uploads = queue<Upload>({ store: env.ZIRBANA_UPLOADS_STORE, url: env.ZIRBANA_UPLOADS_URL, name: env.ZIRBANA_UPLOADS_NAME });
+const jobs = queue<Job>({ store: env.ZIRBANA_JOBS_STORE, url: env.ZIRBANA_JOBS_URL, name: env.ZIRBANA_JOBS_NAME });
+const events = { store: env.ZIRBANA_EVENTS_STORE, url: env.ZIRBANA_EVENTS_URL, name: env.ZIRBANA_EVENTS_NAME };
 const drafts = memory<Draft>();
 
 const resize = worker('resize', { source: uploads, handle: shrink, timeout: '2m',
                                   retry: { attempts: 5, cap: '5m', dead: 'keep' } });
-const audit = worker('audit', { source: stream<Event>(r.events, { from: 'start' }), handle: record });
+const audit = worker('audit', { source: stream<Event>(events, { from: 'start' }), handle: record });
 const nightly = worker('nightly', { source: schedule('0 3 * * *', { into: jobs }), handle: cleanup });
 const thumbs = worker('thumbs', { source: drafts, handle: draw, concurrency: 4 });
 
@@ -460,9 +479,9 @@ Sending work is part of that library, from any process:
 ```typescript
 // apps/portfolio/src/server.ts
 import { queue, send } from '@zirbana/worker';
-import { resources } from '../zirbana.gen.ts';
 
-const uploads = queue<Upload>(resources().uploads);
+const { env } = process;
+const uploads = queue<Upload>({ store: env.ZIRBANA_UPLOADS_STORE, url: env.ZIRBANA_UPLOADS_URL, name: env.ZIRBANA_UPLOADS_NAME });
 await send(uploads, { id: '<id>' }, { key: '<id>', delay: '10s' });
 ```
 
@@ -479,8 +498,8 @@ Fields of a worker:
 
 - The worker library is its own package: `@zirbana/worker` on npm, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` on NuGet
 - It depends on nothing else of this product, and its link to a backend is plain data
-- What the accessor returns for a queue or a stream is `{ store, url, name }`, where `store` is its member's word
-- `queue(r.uploads)` takes that value, and `queue({ store: 'postgres', url: '<address>', name: 'uploads' })` states it in a program with no backend
+- Links of a queue or a stream are `{ store, url, name }`, read from their variables or from generated code, and `store` is the member's word
+- `queue` takes that value, and `queue({ store: 'postgres', url: '<address>', name: 'uploads' })` states it in a program with no backend
 - A queue's SQL is installed by the engine in a backend, and by the library's own `install` call in a program with no backend
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and no schema crosses languages
 - `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue request states how long finished and dead work is kept, 7 days by default
@@ -548,15 +567,16 @@ A test of an app asks by a key of that app's `needs`, in that app's language:
 
 ```typescript
 import { fixture } from 'zirbana/test';
-import { fixtures } from '../zirbana.gen.ts';
+import { portfolio } from '../app.ts';
 
-await using db = await fixture(fixtures.db);
-await using own = await fixture(fixtures.db, { instance: 'own' });
+await using db = await fixture(portfolio.needs.db);
+await using own = await fixture(portfolio.needs.db, { instance: 'own' });
 ```
 
 - A fixture is the same part value an app declares, started from the same image, for the length of one scope
 - The engine starts and removes it, and no second container library enters a project
-- A fixture by key is the declared part value its accessor holds, plain data, and a test in Python or C# starts one without running the definition
+- Fixtures by key are the declared part value, plain data: `needs.<key>` of an app value in TypeScript, and a value of generated code elsewhere
+- Tests in another language than their definition take that value from code a run of the definition writes
 - `fixture` and the engine that starts it arrive with `zirbana` as a development dependency, in every language
 - A `postgres` fixture is by default a fresh database per test on one server per test run, made from a template
 - `instance: 'own'` gives a test a container of its own for that scope, for a test that stops a server or cuts its network
@@ -569,7 +589,7 @@ A project writes its definition in one language, and its apps can be in any.
 
 Each language integration is thin:
 - The declaring package is a small hand-written kernel and generated plain-data builders
-- The accessor file is generated and reads environment variables
+- App code reads environment variables, with names typed in its own language
 - The worker binding is the one place with per-language code: calling handlers, limiting concurrency, and cancelling, in that language's own way
 - That binding sits over a core that holds polling, retry, and leases
 
@@ -618,7 +638,7 @@ Document each of them produces, in part:
 
 ### [07.2]-[APP_CODE]
 
-Accessor and worker library exist in every app language from the first build. Python:
+Typed variables and the worker library exist in every app language from the first build, and TypeScript reads them as section 05.1 draws. Python:
 
 ```python
 import asyncio
@@ -647,7 +667,7 @@ await Send(uploads, new Upload("<id>"), key: "<id>", delay: "10s");
 await Run(resize);
 ```
 
-- An app in Python or C# under a TypeScript definition reads the same names, since its accessor is generated from the document
+- Python or C# apps under a TypeScript definition read the same names from code written from the document, which a run of the definition prints
 - A Rust program uses the worker crate directly, with no binding between it and the core
 
 ## [08]-[FLOWS]
@@ -658,7 +678,7 @@ From a definition to reality:
 flowchart LR
     definition["Backend definition"] -->|run by the engine, prints| document["Document"]
     document --> check["Check against schema"]
-    check --> accessors["Accessor file per app"]
+    check --> modules["Module of each Python app, which Git ignores"]
     check --> resolve["Resolve: defaults, forms, placement"]
     resolve -->|option a form lacks| refuse["Refused, with part, option, and form named"]
     resolve --> units["State units"]
@@ -683,7 +703,7 @@ sequenceDiagram
     R->>C: Run
     C->>E: plan
     E->>L: Read
-    E-->>R: Plan posted on that pull request, stale generated file refused
+    E-->>R: Plan posted on that pull request, stale workflow file refused
     W->>R: Merge
     R->>C: Run
     C->>E: apply
@@ -729,7 +749,7 @@ sequenceDiagram
     D->>E: up
     E->>K: Ensure Docker runs (guest system on a Mac)
     E->>K: Start each part the apps need, from catalog images
-    E-->>D: Accessor file written for each app
+    E-->>D: Module written for each Python app
     D->>E: exec, naming an app and a command
     E-->>D: Command runs with that app's connection values set
     D->>E: Session ends
@@ -747,7 +767,6 @@ Everything of this product inside a consuming repository:
 ├── apps
 │   └── <app>
 │       ├── app.ts                    # this app: source, needs, settings, processes
-│       ├── zirbana.gen.<ext>         # generated accessor, committed, never edited
 │       ├── <manifest>                # worker package, only where this app receives or sends work
 │       ├── sql                       # wanted structure of this app's database, where it has one
 │       └── src                       # app code
@@ -782,13 +801,19 @@ zirbana-worker = "<version>"
 C#, in an app's project file and in its test project:
 
 ```xml
+<!-- <app>.csproj -->
 <PackageReference Include="Zirbana.Worker" Version="<version>" />
+<PackageReference Include="Zirbana" Version="<version>" PrivateAssets="all" IncludeAssets="build;analyzers" />
+
+<!-- <app>.Tests.csproj -->
 <PackageReference Include="Zirbana" Version="<version>" PrivateAssets="all" />
 ```
 
 - `zirbana` holds declaring, test fixtures (`zirbana/test`), the CLI, and the engine, and it is a development dependency
 - The worker package is a production dependency only of an app that receives or sends work
-- An app with no workers adds nothing, since its accessor file needs no package
+- Apps with no workers add no production dependency: C# references `Zirbana` for its build target alone, and Rust adds a build crate
+- Rust apps name this repository's build crate under `[build-dependencies]`, and their `build.rs` calls it
+- No generated file of app code is committed: C# writes under `obj/`, Rust under `OUT_DIR`, and Git ignores what the engine writes
 - The engine arrives inside `zirbana` in every language, and no install script runs
 - On npm it is a per-platform package beneath `zirbana`, run as `npx zirbana`
 - On PyPI it is the binary inside one platform wheel, run as `uv run zirbana`
@@ -796,7 +821,7 @@ C#, in an app's project file and in its test project:
 - A C# definition names `Zirbana` on its own first line, and a C# test project adds it with `PrivateAssets="all"`
 - Precedent: Prisma, Drizzle, and Trigger.dev place a tool package in development dependencies and a library package in production dependencies of one manifest, Dagster does so in a Python `dev` group, and Temporal names its packages by role, as `research/packaging-and-workers.md` records
 - The workflow file is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form
-- `generate` writes the workflow file beside the accessor files, and the plan run of delivery fails when either is stale
+- `generate` writes the workflow file, and the plan run of delivery fails when it is stale
 - `actions.lock` is the workflow lockfile of GitHub Actions, and it pins each action that workflow uses
 
 ## [10]-[COVERAGE]

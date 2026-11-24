@@ -4,13 +4,13 @@ How this repository builds the product of `BRIEF.md`: its pieces, what each is w
 
 ## [01]-[FORM]
 
-One engine holds all logic. Each language gets a declaring package whose definition prints one document for that engine, an accessor file the engine writes per app, and a worker library for code that runs inside an app:
+One engine holds all logic. Each language gets a declaring package whose definition prints one document for that engine, a typed reading of each app's variables in that language, and a worker library for code that runs inside an app:
 
 ```mermaid
 flowchart TB
     subgraph languages["Per language, generated or thin"]
         declaring["Declaring package: kernel by hand, builders generated"]
-        accessor["Accessor file per app: names, read from environment variables"]
+        reading["Typed reading per app: names, read from environment variables"]
         worker["Worker library: builder, dispatch, cancellation"]
     end
     subgraph rust["Written once, in Rust"]
@@ -26,7 +26,7 @@ flowchart TB
     end
     types -->|generates builders| declaring
     declaring -->|one printed document| engine
-    engine -->|writes| accessor
+    declaring -->|names and types| reading
     core -->|native binding| worker
     engine --> store
     engine --> tofu
@@ -39,7 +39,7 @@ flowchart TB
 
 Each language integration is thin:
 - The declaring package is a small hand-written kernel and generated plain-data builders
-- The accessor file is generated and reads environment variables
+- App code reads environment variables, with names typed in its own language
 - The worker binding is the one place with per-language code: calling handlers, limiting concurrency, and cancelling, in that language's own way
 - That binding sits over a core that holds polling, retry, and leases
 
@@ -191,7 +191,7 @@ flowchart LR
     kernel["Kernel per language, written by hand"] --> package["Declaring package"]
     builders --> package
     core -->|same types| engine["Engine reads documents with them"]
-    engine -->|accessor writers of codegen| accessors["Accessor file per app"]
+    engine -->|writers of codegen| generated["Code an app reads, never committed"]
 ```
 
 - Shapes that `catalog` or `providers` must name sit in `types`: names, identities, `keep`, lifetimes, measures, refusals
@@ -209,7 +209,7 @@ flowchart LR
 - Generated builders are committed inside each package's source, apart from hand-written files, and checked in CI, as Dagger, Biome, and oxc commit theirs `[B]`
 - Each generated file has a header comment and is marked `linguist-generated` `[R]`
 - No template holds logic, and no general client generator is used, since a consumer writes builders (`postgres({...})`) and no such generator writes those `[E]`
-- An accessor writer reads a document alone, and an app's language needs no declaring package
+- Writers of code an app reads take a document alone, and builds of an app in another language than its definition run the definition to get it
 
 Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records that order. What the first build holds so that a later language costs a kernel and a generator target:
 
@@ -217,7 +217,7 @@ Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records tha
 | :-----: | :------------------------------------------------------------------------------- | :------------------------------------------------ |
 |  [01]   | A schema version field in every document                                         | A document no engine can date                     |
 |  [02]   | Golden documents, definition to document, as the test contract                   | A second language that prints something else      |
-|  [03]   | No function and no generic trick that carries meaning                            | A shape only TypeScript can state                 |
+|  [03]   | No function and no generic trick that carries meaning in a document              | A shape only TypeScript can state                 |
 |  [04]   | Python builders, generated and unpublished, printing every golden document in CI | TypeScript habits found only when Python is built |
 
 Golden documents are data under `tests/fixtures`, one folder per case holding a definition and the document it must print as plain JSON, written by hand from these specs. The engine's tests compare what `emit` prints with that file, and each language prints every one through its own test runner. Python and C# declaring follow TypeScript, and Rust declaring comes fourth.
@@ -272,7 +272,7 @@ How the engine binary arrives through each registry `[B]`:
 |  [02]   | PyPI       | One platform wheel, the binary under `<name>.data/scripts/` through maturin `bindings = "bin"` | The script itself, run as `uv run zirbana`          | The scripts path of its environment | uv                                 |
 |  [03]   | NuGet      | `runtimes/{rid}/native/` inside `Zirbana`, an ordinary library package                         | None: a definition runs as `dotnet backend.cs plan` | `AppContext.BaseDirectory`          | `Selenium.WebDriver`, `Temporalio` |
 
-- An app with no workers adds nothing: its accessor file imports no package
+- Apps with no workers add no production dependency: C# references `Zirbana` for its build target alone, and Rust adds a build dependency
 - No install script runs, since pnpm and Bun refuse them by default `[E]`
 - One package with subpaths would bring that engine binary into every production image, since per-platform optional dependencies install with whatever imports them
 - NuGet refuses a tool package as a reference, and no .NET tool package exists here: `Zirbana` holds the engine as `Selenium.WebDriver` holds its Rust tool
@@ -377,7 +377,7 @@ zirbana
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── document        # the document type, its slots over catalog and providers, and decode
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
-│   ├── codegen         # per language: builders of a declaring package, accessor
+│   ├── codegen         # per language: builders of a declaring package, code an app reads
 │   ├── zirbana         # the binary: src/commands, then check, session, mcp, and lifetimes as each gains code
 │   ├── worker          # poll and complete on serialized messages, stores, decisions, the Rust API; published
 │   └── worker-c        # the C interface over worker
@@ -407,7 +407,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 |  [06]   | `catalog`   | Category folder, a member as one file until its second form, and `bases` with one module per base                                                                     | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs`   |
 |  [07]   | `providers` | One file per vendor, with that provider's version and lock hashes                                                                                                     | `restate-metadata-providers`, nixpacks `providers`, OpenTofu's own term       |
 |  [08]   | `store`     | Everything stored                                                                                                                                                     | `restate-metadata-store`, `uv-state`, Omicron `ledger`                        |
-|  [09]   | `codegen`   | Builder generator and accessor writers, per language                                                                                                                  | `uniffi_bindgen`, `typeshare-core`                                            |
+|  [09]   | `codegen`   | Builder generator, and writers of code an app reads, per language                                                                                                     | `uniffi_bindgen`, `typeshare-core`                                            |
 |  [10]   | `zirbana`   | The binary, with one file per command under `src/commands`                                                                                                            | `crates/uv`, `crates/ruff`, `crates/zed`                                      |
 |  [11]   | `worker`    | What every binding uses, and the Rust API over it                                                                                                                     | `temporalio-sdk`, `apalis`                                                    |
 |  [12]   | `worker-c`  | The C interface                                                                                                                                                       | `temporalio-sdk-core-c-bridge`, `bitwarden-c`                                 |
@@ -571,7 +571,7 @@ Trials come first, and each later step ends with something a consumer can use:
 |  [00]   | Trials              | Each trial of section 09 marked for this step                                                                                                                                                                                                                 | Nothing: each trial decides a later step                         |
 |  [01]   | Spine in TypeScript | `types`, `zirbana.schema.json`, emit, check, `resolver`, golden documents, the TypeScript kernel and generated builders, Python builders in CI                                                                                                                | Write one definition and read its document                       |
 |  [02]   | This computer       | `docker` driver, Colima, containers, lifetimes, a local daemon, the session process, `tend`                                                                                                                                                                   | Run any container or daemon on a Mac or Linux, unchanged         |
-|  [03]   | Parts               | PostgreSQL, Valkey, SeaweedFS, queue and stream shares, `executor` with the share procedure, `up`, `exec`, fixtures, accessor writers                                                                                                                         | Develop and test against real parts                              |
+|  [03]   | Parts               | PostgreSQL, Valkey, SeaweedFS, queue and stream shares, `executor` with the share procedure, `up`, `exec`, fixtures, each language's typed reading of an app's variables                                                                                      | Develop and test against real parts                              |
 |  [04]   | One machine         | The bucket form of `store`, `planner` and `executor` against a machine, OpenTofu, one machine vendor, an owned machine, DNS, `ssh`, Traefik, bases and app images, the tunnelled registry, routes, settings and secrets, structure, backup, `logs`, `connect` | Run an app on a machine, end to end from a laptop                |
 |  [05]   | Delivery            | Workflow file, drift run                                                                                                                                                                                                                                      | Merge, and see a change applied                                  |
 |  [06]   | Remaining acts      | Remaining acts, sandbox, MCP                                                                                                                                                                                                                                  | Reach anything by name                                           |

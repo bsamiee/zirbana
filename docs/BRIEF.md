@@ -16,7 +16,10 @@ Three things are published, and they are one product:
 |  [02]   | Declaring package | Typed declarations for one language: a small kernel, and builders generated from the engine's types | What a definition imports to declare, and a test to get a fixture |
 |  [03]   | Worker library    | Code that runs inside a program: receiving and sending background work                              | What app code imports, only where it has such work                |
 
-The engine writes one accessor file per app, in that app's language, through which app code reads what its declaration requested. That file is generated code a project commits, and it imports nothing of this product.
+App code reads what its declaration requested with names and types of its own language, and no project commits generated output for it:
+- TypeScript app code types its variables from its app's own declaration
+- C#, Rust, and Python app code reads what a build or the engine writes
+- Nothing of this product enters production for it
 
 It is an SDK and an API at once: the engine has one schema and one document format, and each declaring package is that schema's typed face in one language. Logic is written once, in the engine, and a consumer in TypeScript, Python, or C# gets identical behavior.
 
@@ -233,7 +236,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [25]   | The Rust worker crate is published with the first languages, and declaring in Rust comes fourth                                                                                         | Owner, 2026-11-14                |
 |  [26]   | A definition is a program that prints one document, and declaring needs no live protocol                                                                                                | Council review, 2026-11-14       |
 |  [27]   | Declaring is built for TypeScript first, then Python and C#, then Rust                                                                                                                  | Owner, 2026-11-14                |
-|  [28]   | App code reads a generated accessor file per app, in that app's language                                                                                                                | Council review, 2026-11-14       |
+|  [28]   | App code reads the names and types its declaration requested in its own language, and no project commits generated output for it                                                        | Owner, 2026-11-24                |
 |  [29]   | One store holds everything stored: files under a user's home for `local` alone, and one bucket for any environment with machines                                                        | Builder review, 2026-11-14       |
 |  [30]   | Daemon is a kind a host's supervisor runs, and keep is the value of how a thing is kept                                                                                                 | Council review, 2026-11-14       |
 |  [31]   | A machine is rented or owned, holds a fixed baseline, and sits in one environment                                                                                                       | Council review, 2026-11-14       |
@@ -273,6 +276,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [65]   | A trial runs before the step that needs it, as a live test that stays                                                                                                                   | Owner, 2026-11-24                |
 |  [66]   | A catalog member is one file until it has a second form                                                                                                                                 | Owner, 2026-11-24                |
 |  [67]   | Each vendor and member owns its option types in its own file, and crate `document`, above `catalog` and `providers`, holds the document type that names them                            | Owner, 2026-11-24                |
+|  [68]   | Replaces decision [28]'s committed accessor file: TypeScript types variables from the declaration, C# reads a build target's output, Rust a build crate's, Python a module Git ignores  | Owner, 2026-11-24                |
 
 Decision [08] places `scheduling` in the model and the schema from step [01] of `ARCHITECTURE.md` section 08, and builds the cluster driver and each member's cluster form at its last step. Until then a plan refuses `'cluster'` by name. Its reason is the owner's: adding a cluster to a model shaped without one is a refactor, and building its driver late is not.
 
@@ -291,6 +295,8 @@ Decision [38] is one edited line of the catalog per default. `DESIGN.md` section
 Decisions [55] to [57] rest on a reading of 31 Rust repositories that `research/rust-architecture.md` records. "The engine" stays the word of every file for the program, and only its crate is named `zirbana`. `ARCHITECTURE.md` section 06 draws the tree.
 
 Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.md` section 09 states the input, its snapshot, an app's paths, and how a builder fetches them. Decision [61] is the owner's: a build is what each project configures, and no tool of one consumer is a design input.
+
+Decision [68] rests on `research/accessor-mechanisms.md` and `research/accessor-consumers.md`, and `SHAPE.md` section 05.1 draws it.
 
 ## [11]-[DOCUMENTS]
 
