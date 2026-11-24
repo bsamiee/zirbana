@@ -20,3 +20,8 @@ slow-timeout = { period = "120s", terminate-after = 10 } # The guest case took 5
 filter         = "binary_id(zirbana-live-tests::colima_starts_under_its_home)"
 slow-timeout   = { period = "120s", terminate-after = 5 } # The guest case took 70 to 73 s with Colima's image already cached, and ten minutes leave room to fetch it
 success-output = "immediate"                               # The case writes the time each step of the guest took
+
+[[profile.default.overrides]]
+filter         = "binary_id(zirbana-live-tests::colima_under_launchd)"
+slow-timeout   = { period = "120s", terminate-after = 5 } # The case took 56 to 60 s with Colima's image already cached, and ten minutes leave room to fetch it
+success-output = "immediate"                               # The case writes the time each step of the agent took

@@ -103,16 +103,16 @@ expression: members
   },
   "zirbana-live-tests": {
     "dependencies": 18,
-    "files": 11,
-    "lines": 2380,
-    "wide_lines": 149,
-    "structs": 16,
+    "files": 12,
+    "lines": 2590,
+    "wide_lines": 163,
+    "structs": 18,
     "enums": 10,
     "variants": 51,
     "traits": 0,
     "aliases": 1,
-    "functions": 101,
-    "long_functions": 4,
+    "functions": 107,
+    "long_functions": 5,
     "public": 0
   },
   "zirbana-planner": {
