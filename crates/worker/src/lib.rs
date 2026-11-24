@@ -8,4 +8,4 @@ mod postgres;
 #[cfg(feature = "valkey")]
 mod valkey;
 
-pub use decisions::{Cron, Dead, LEASE, Next, Outcome, Retry, WorkerError, delay, next, renewals, slot};
+pub use decisions::{Cron, LEASE, Next, Outcome, Retry, WorkerError, next, renewals, slot};

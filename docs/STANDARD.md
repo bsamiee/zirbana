@@ -134,23 +134,23 @@ flowchart LR
 
 The ledger of work. A cell names the lane's standing for that phase: open, landed, or blank, and `git log` holds each lane's commit under its phase and lane.
 
-| [INDEX] | [PHASE]              | [BUILDS]                                                                                                                  | [FRONT] | [REBUILD] | [DEEPEN] |
-| :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :------ | :-------- | :------- |
-|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed  | Landed    |          |
-|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed  | Landed    |          |
-|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open    | Landed    |          |
-|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors |         |           |          |
-|  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  |         |           |          |
-|  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |         |           |          |
-|  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                                                  |         |           |          |
-|  [07]   | One machine          | Step [04] of `ARCHITECTURE.md` section 08                                                                                 |         |           |          |
-|  [08]   | Delivery             | Step [05]                                                                                                                 |         |           |          |
-|  [09]   | Acts and MCP         | Step [06]                                                                                                                 |         |           |          |
-|  [10]   | Breadth              | Step [07]                                                                                                                 |         |           |          |
-|  [11]   | Cluster              | Step [08]                                                                                                                 |         |           |          |
-|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            | Open    |           |          |
-|  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                                     |         |           |          |
-|  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                                    |         |           |          |
+| [INDEX] | [PHASE]              | [BUILDS]                                                                                                                  | [FRONT]              | [REBUILD]      | [DEEPEN] |
+| :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :------------------- | :------------- | :------- |
+|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed               | Landed         |          |
+|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed               | Landed         |          |
+|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open                 | Landed         |          |
+|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors |                      |                |          |
+|  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  |                      |                |          |
+|  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |                      |                |          |
+|  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                                                  |                      |                |          |
+|  [07]   | One machine          | Step [04] of `ARCHITECTURE.md` section 08                                                                                 |                      |                |          |
+|  [08]   | Delivery             | Step [05]                                                                                                                 |                      |                |          |
+|  [09]   | Acts and MCP         | Step [06]                                                                                                                 |                      |                |          |
+|  [10]   | Breadth              | Step [07]                                                                                                                 |                      |                |          |
+|  [11]   | Cluster              | Step [08]                                                                                                                 |                      |                |          |
+|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            | Open, slice 1 landed | Slice 1 landed |          |
+|  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                                     |                      |                |          |
+|  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                                    |                      |                |          |
 
 - Phases [01] to [04] are step [01] of `ARCHITECTURE.md` section 08, cut narrow because every later phase stands on them
 - Phases run in order where one reads another's types, and beside each other everywhere else:

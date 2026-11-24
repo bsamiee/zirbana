@@ -1,11 +1,12 @@
-//! Decisions: retry and backoff, lease schedule, dead-lettering, cron arithmetic, shutdown order; no I/O, no clock, no async runtime.
+//! Decisions: what follows each outcome, the retry delay, the renewals of a lease, and the slots of a cron expression; no I/O, no clock, no async runtime.
 
 use core::iter;
 use core::num::NonZero;
+use core::str::FromStr;
 
-use croner::Direction;
 use croner::errors::CronError;
 use croner::parser::{CronParser, Seconds};
+use croner::{Direction, YEAR_LOWER_LIMIT, YEAR_UPPER_LIMIT};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 
@@ -16,15 +17,6 @@ pub struct Retry {
     pub attempts: NonZero<u32> = const { NonZero::new(5).unwrap() },
     /// The longest delay of a retry the handler states no delay for.
     pub cap: SignedDuration = SignedDuration::from_mins(5),
-    /// The place work goes after its attempts.
-    pub dead: Dead = Dead::Keep,
-}
-
-/// The place work goes after its attempts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dead {
-    /// Kept in the store, where it stays readable.
-    Keep,
 }
 
 /// How a handler ended one piece of work.
@@ -45,35 +37,34 @@ pub enum Next {
     Removed,
     /// The work becomes visible again after this delay.
     Delayed(SignedDuration),
-    /// The work goes to this dead place.
-    Dead(Dead),
+    /// The work goes to its dead place.
+    Dead,
 }
 
 /// A lease's length, which each renewal extends it by from the instant of that renewal.
 pub const LEASE: SignedDuration = SignedDuration::from_secs(30);
 
-/// A cron expression of five fields and no seconds field, read in UTC.
+/// A cron expression of five fields and no seconds field, read in UTC, that names at least one slot.
 #[derive(Debug)]
 pub struct Cron(croner::Cron);
 
 /// A refusal of the worker, naming its subject.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
-    #[error("unreadable cron expression `{expression}`")]
+    #[error("refused cron expression `{expression}`")]
     Cron { expression: String, source: CronError },
+    #[error("no slot of cron expression `{expression}` from {at}")]
+    Slot { expression: String, at: Timestamp, source: CronError },
 }
 
-/// The delay before the retry of a failure at `attempt`: one second for a first, doubling with each attempt, never above `cap`.
-#[must_use]
-pub fn delay(attempt: NonZero<u32>, cap: SignedDuration) -> SignedDuration { 2_i64.checked_pow(attempt.get() - 1).map_or(cap, |seconds| SignedDuration::from_secs(seconds).min(cap)) }
-
-/// What follows `outcome` at `attempt`, the store's read count of the work.
+/// What follows `outcome` at `attempt`, the store's read count of the work. A retry the handler states no delay for waits one second at a first attempt, doubling with each attempt, never above `cap`.
 #[must_use]
 pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
     match outcome {
         Outcome::Completed => Next::Removed,
-        Outcome::Retry(stated) if attempt < retry.attempts => Next::Delayed(stated.unwrap_or_else(|| delay(attempt, retry.cap))),
-        Outcome::Retry(_) | Outcome::Failed => Next::Dead(retry.dead),
+        Outcome::Retry(stated) if attempt < retry.attempts =>
+            Next::Delayed(stated.unwrap_or_else(|| 2_i64.checked_pow(attempt.get() - 1).map_or(retry.cap, |seconds| SignedDuration::from_secs(seconds).min(retry.cap)))),
+        Outcome::Retry(_) | Outcome::Failed => Next::Dead,
     }
 }
 
@@ -83,20 +74,29 @@ pub fn renewals(timeout: Option<SignedDuration>) -> impl Iterator<Item = SignedD
     iter::successors(Some(half), move |offset| offset.checked_add(half)).take_while(move |offset| timeout.is_none_or(|timeout| *offset < timeout))
 }
 
-/// The slot of `cron` at or before `at` going backward, an instant on a slot being that slot, or the first slot after `at` going forward.
-pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Result<Timestamp, CronError> {
-    let at = at.to_zoned_datetime(TimeZone::UTC);
-    match direction {
-        Direction::Backward => cron.0.find_previous_occurrence(&at, true),
-        Direction::Forward => cron.0.find_next_occurrence(&at, false),
-    }
-    .map(|slot| slot.timestamp())
+/// The slot of `cron` at or before `at` going backward, an instant on a slot being that slot, or the first slot after `at` going forward, refused for an instant outside the years croner searches.
+pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Result<Timestamp, WorkerError> {
+    let zoned = at.to_zoned_datetime(TimeZone::UTC);
+    (YEAR_LOWER_LIMIT..=YEAR_UPPER_LIMIT)
+        .contains(&i32::from(zoned.year()))
+        .ok_or(CronError::TimeSearchLimitExceeded)
+        .and_then(|()| match direction {
+            Direction::Backward => cron.0.find_previous_occurrence(&zoned, true),
+            Direction::Forward => cron.0.find_next_occurrence(&zoned, false),
+        })
+        .map(|slot| slot.timestamp())
+        .map_err(|source| WorkerError::Slot { expression: cron.0.as_str().to_owned(), at, source })
 }
 
-impl TryFrom<String> for Cron {
-    type Error = WorkerError;
+impl FromStr for Cron {
+    type Err = WorkerError;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        CronParser::builder().seconds(Seconds::Disallowed).build().parse(&value).map(Self).map_err(|source| WorkerError::Cron { expression: value, source })
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        CronParser::builder()
+            .seconds(Seconds::Disallowed)
+            .build()
+            .parse(s)
+            .and_then(|cron| cron.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC), true).map(|_| Self(cron)))
+            .map_err(|source| WorkerError::Cron { expression: s.to_owned(), source })
     }
 }
