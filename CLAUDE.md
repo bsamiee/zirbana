@@ -90,8 +90,11 @@ Behind:
 - Passes remove, rebuild, and deepen: hand-written code a crate provides, text standing for a kind, and each type no consumer reads go
 - No pass adds a type, a public item, or a line without a capability of the specs it gives
 - Files fresh from a front task take one rebuild by an Opus agent that did not write them
-- Rebuilt files take review and landing passes while a pass still lands a fault or a reduction, and a file a pass leaves unchanged waits until it changes
-- A pass is judged by the faults it found, and a wider line, a longer function, or a denser chain in place of a declaration is growth
+- Rebuilt files take review and landing passes while a pass still lands a fault, a reduction, or real depth, and a file a pass leaves unchanged waits
+- A waiting file re-enters when it changes, when a crate, a rule, or a decision it rests on changes, or when research names something for it
+- The directing session lists what re-entered at each landing and each research return, and refills each slot that has work
+- Depth is capability: a limited feature completed across its whole scope, a missing one added, a ledger crate used further, never growth at random
+- A pass is judged by what it landed, and a wider line, a longer function, or a denser chain in place of a declaration is growth
 - Tests take the same passes: a test that cannot fail is deleted, and expected values come from specs
 - Land tasks explore nothing again: each finding is applied, bettered by a stronger form, or refused with a fact
 
