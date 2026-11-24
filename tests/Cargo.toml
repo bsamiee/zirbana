@@ -6,6 +6,7 @@ description = "One Cargo package; fixtures holds golden documents"
 publish = false
 
 [dev-dependencies]
+bollard-stubs.workspace = true
 bytesize.workspace = true
 cargo_metadata.workspace = true
 fs-err.workspace = true
@@ -24,6 +25,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true
+zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 

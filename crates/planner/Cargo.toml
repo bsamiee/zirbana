@@ -6,6 +6,13 @@ description = "Units, ordering, wanted against live"
 publish = false
 
 [dependencies]
+bollard-stubs.workspace = true
+hex.workspace = true
+serde_jcs.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zirbana-document.workspace = true
+zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 
 [lints]

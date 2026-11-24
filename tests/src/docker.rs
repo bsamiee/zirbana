@@ -9,18 +9,15 @@
 //! - `network(backend: &Name) -> NetworkCreateRequest`: the bridge network of `local`
 //! - `planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse]) -> Vec<Change>`: one change per container, in no stated order
 //! - `Change::{Create(Wanted), Recreate(Wanted), Update { name: String, body: ContainerUpdateBody }, Unchanged { name: String }, Remove { name: String }}`, each `name` a Docker name with no `/`
-//! - Each error implements `core::error::Error`, and `Wanted` and `Change` derive `Debug`, `Clone`, and `PartialEq`
+//! - Each error implements `core::error::Error`, `Wanted` derives `Debug`, `Clone`, and `PartialEq`, and `Change` derives `Debug` and `PartialEq`
 //!
-//! Golden documents sit under `tests/ahead/docker-plan/fixtures`, since they have no definition and every folder of `tests/fixtures` holds one.
+//! A refusal of a `ready.within` past 2^53 − 1 nanoseconds (decision [359]) is the resolver's, tested in `resolver.rs`.
 //!
 //! Left open by the specs, and tested nowhere here:
 //! - Whether the plan names the network decision [380] wants while one container joins it, and removes with its last, and in what form
 //! - The `zirbana.deadline` label of an expiring container (decision [226]), which needs a clock that `wanted` does not take
-//! - Whether an update repeats a policy or a resource that already matches, and the retry count it writes beside `unless-stopped`: these tests read an absent
-//!   count as 0 and expect an update to hold the wanted policy and the wanted resources alone
 //! - A `ready.within` below the 1 millisecond floor of Docker's health check
 //! - A held container of a wanted row under the temporary name of an interrupted recreate (decision [213])
-//! - Whether an image build needs a `bollard` feature that brings an async runtime into `planner` (row [52] of `STANDARD.md` section 08)
 
 use core::convert::identity;
 use core::error::Error;
@@ -28,8 +25,8 @@ use core::slice;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, DeviceMapping, DeviceRequest, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig,
-    NetworkingConfig, ResourcesBlkioWeightDevice, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum, ThrottleDevice,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, DeviceMapping, DeviceRequest, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount,
+    MountType, NetworkingConfig, PortBinding, ResourcesBlkioWeightDevice, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum, ThrottleDevice,
 };
 use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, hash_map, vec};
@@ -41,7 +38,7 @@ use rstest::rstest;
 use zirbana_document::{Container, Document, DocumentError, decoded};
 use zirbana_planner::docker::{Change, Wanted, config_hash, network, planned, wanted};
 use zirbana_resolver::{Keep, System, resolved};
-use zirbana_types::{Field, Kind, Name, Refusal, Supervisor};
+use zirbana_types::{Name, Refusal};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -82,9 +79,7 @@ fn container(document: &Document, system: System) -> Result<Container<Keep>, Unr
 fn wanted_of(document: &Document, system: System, digest: &str) -> Result<Wanted, Box<dyn Error>> { Ok(wanted(&document.backend, &container(document, system)?, system, digest)?) }
 
 /// What the driver wants for the container `search` of image `<image>` of backend `tools`, with these fields after its image, on a system, pulled at `DIGEST`.
-fn search(fields: &str, system: System) -> Result<Wanted, Box<dyn Error>> {
-    wanted_of(&document("tools", &format!(r#"{{"id":"container:search","image":"<image>"{fields}}}"#))?, system, DIGEST)
-}
+fn search(fields: &str, system: System) -> Result<Wanted, Box<dyn Error>> { wanted_of(&document("tools", &format!(r#"{{"id":"container:search","image":"<image>"{fields}}}"#))?, system, DIGEST) }
 
 /// What the driver wants for a container of image `<image>` of backend `tools` under this name, with no other field, on Linux, pulled at `DIGEST`.
 fn named(name: &str) -> Result<Wanted, Box<dyn Error>> { wanted_of(&document("tools", &format!(r#"{{"id":"container:{name}","image":"<image>"}}"#))?, System::Linux, DIGEST) }
@@ -162,7 +157,7 @@ fn limited(wanted: Wanted, change: fn(HostConfig) -> HostConfig) -> Wanted { Wan
 
 /// A container no wanted row names, `container:old` under a project where it carries one, with Docker's name for it.
 fn stranger(project: Option<&str>, name: &str) -> ContainerInspectResponse {
-    let labels = project.map(|project| labels([("zirbana.project", project), ("zirbana.name", "container:old")])).unwrap_or_default();
+    let labels = project.map_or_else(HashMap::new, |project| labels([("zirbana.project", project), ("zirbana.name", "container:old")]));
     ContainerInspectResponse {
         id: Some("id-old".to_owned()),
         name: Some(format!("/{name}")),
@@ -205,6 +200,41 @@ fn small() -> ContainerCreateBody {
             restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
             log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
             memory: Some(1_073_741_824),
+            ..HostConfig::default()
+        }),
+        ..ContainerCreateBody::default()
+    }
+}
+
+/// The create body of the byte half of trial [02] (`ARCHITECTURE.md` section 09), as `closures/row-21/src/main.rs` filled it: an image by digest, text past
+/// ASCII, exposed ports, a health check in nanoseconds, port bindings with an empty port and a null one, and a volume mount, beside labels, a restart policy,
+/// and three resources the hash clears.
+fn trial() -> ContainerCreateBody {
+    let bound = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
+    let mount = Mount { target: Some("/var/lib/postgresql".to_owned()), source: Some("zirbana.b.local.main".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
+    ContainerCreateBody {
+        image: Some("postgres@sha256:0123".to_owned()),
+        env: Some(vec!["POSTGRES_PASSWORD=x".to_owned(), "TZ=UTC \u{e9}\u{1f600}".to_owned()]),
+        cmd: Some(vec!["postgres".to_owned(), "-c".to_owned(), "shared_buffers=128MB".to_owned()]),
+        exposed_ports: Some(vec!["5432/tcp".to_owned(), "8080/tcp".to_owned()]),
+        stop_timeout: Some(10),
+        stop_signal: Some("SIGTERM".to_owned()),
+        labels: Some(labels([("zirbana.project", "v"), ("zirbana.name", "v"), ("zirbana.config-hash", "v"), ("zirbana.image", "v")])),
+        healthcheck: Some(HealthConfig {
+            test: Some(vec!["CMD".to_owned(), "pg_isready".to_owned()]),
+            interval: Some(30_000_000_000),
+            timeout: Some(5_000_000_000),
+            retries: Some(3),
+            start_period: Some(60_000_000_000),
+            start_interval: Some(1_000_000_000),
+        }),
+        host_config: Some(HostConfig {
+            memory: Some(68_719_476_736),
+            nano_cpus: Some(4_000_000_000),
+            memory_swap: Some(-1),
+            port_bindings: Some(HashMap::from([("5432/tcp".to_owned(), Some(vec![bound])), ("8080/tcp".to_owned(), None)])),
+            restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
+            mounts: Some(vec![mount]),
             ..HostConfig::default()
         }),
         ..ContainerCreateBody::default()
@@ -260,6 +290,13 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
     },
     "3a838d02e625e7d0a2163400bc108b7cb79cb938bdb36c05236afef19d505330"
 )]
+// The trial printed `393ad1b8…` over this body whole, on macOS and Linux, in a debug and a `dist` build (open row [21]); the same bytes with `Labels`,
+// `RestartPolicy`, `Memory`, `MemorySwap`, and `NanoCpus` taken out by hand:
+// printf '%s' '{"Cmd":["postgres","-c","shared_buffers=128MB"],"Env":["POSTGRES_PASSWORD=x","TZ=UTC é😀"],"ExposedPorts":{"5432/tcp":{},"8080/tcp":{}},' \
+//   '"Healthcheck":{"Interval":30000000000,"Retries":3,"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","pg_isready"],"Timeout":5000000000},' \
+//   '"HostConfig":{"Mounts":[{"Source":"zirbana.b.local.main","Target":"/var/lib/postgresql","Type":"volume"}],' \
+//   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":""}],"8080/tcp":null}},"Image":"postgres@sha256:0123","StopSignal":"SIGTERM","StopTimeout":10}' | shasum -a 256
+#[case::trial_of_the_byte_half(trial(), "b5e1b1b8393d7cd3c882577ee88840e410b9265e29f758ba95ce4d3ffc2fd402")]
 // printf '%s' '{"StopTimeout":9007199254740991}' | shasum -a 256
 #[case::largest_safe_integer(ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_991), ..ContainerCreateBody::default() }, "d8edf5f6a4d3d968993e492f2cfe0433784f8bd27859c2b2d508a2a9abe16392")]
 fn create_body_hashes_to_the_digest_of_its_rfc8785_bytes(#[case] body: ContainerCreateBody, #[case] digest: &str) -> Result<(), Box<dyn Error>> {
@@ -360,18 +397,12 @@ fn hash_reads_the_order_of_a_list() -> Result<(), Box<dyn Error>> {
 
 #[rstest]
 fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn Error>> {
-    let wanted = wanted_of(&golden(include_str!("../ahead/docker-plan/fixtures/container-bare/document.json"))?, system, DIGEST)?;
+    let wanted = wanted_of(&golden(include_str!("../fixtures/local-bare/document.json"))?, system, DIGEST)?;
     let (body, host) = (&wanted.body, host(&wanted.body));
     assert_eq!(wanted.name, "zirbana.tools.local.search", "DESIGN [213] on {system:?}");
     assert_eq!(body.image.as_deref(), Some("<image>"), "DESIGN [214]: the image as its row writes it, on {system:?}");
     let hash = config_hash(body)?;
-    let want = labels([
-        ("zirbana.project", "tools.local"),
-        ("zirbana.name", "container:search"),
-        ("zirbana.config-hash", hash.as_str()),
-        ("zirbana.image", DIGEST),
-        ("zirbana.lifetime", "stable"),
-    ]);
+    let want = labels([("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash.as_str()), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")]);
     assert_eq!(body.labels, Some(want), "DESIGN [212], [217], and [380], and no other label, on {system:?}");
     assert_eq!(reads(host.restart_policy), (Some(RestartPolicyNameEnum::UNLESS_STOPPED), 0), "DESIGN 08.2[02]: `'always'` is `unless-stopped`, on {system:?}");
     assert_eq!(host.auto_remove, None, "DESIGN [379]: a stable container is kept after it stops, on {system:?}");
@@ -387,7 +418,7 @@ fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[v
 
 #[test]
 fn full_container_reaches_docker_as_it_states() -> Result<(), Box<dyn Error>> {
-    let wanted = wanted_of(&golden(include_str!("../ahead/docker-plan/fixtures/container-full/document.json"))?, System::Linux, DIGEST)?;
+    let wanted = wanted_of(&golden(include_str!("../fixtures/container-full/document.json"))?, System::Linux, DIGEST)?;
     let (body, host) = (&wanted.body, host(&wanted.body));
     assert_eq!(wanted.name, "zirbana.tools.local.search", "DESIGN [213]");
     assert_eq!(body.image.as_deref(), Some("<image>"), "DESIGN [214]");
@@ -408,13 +439,7 @@ fn full_container_reaches_docker_as_it_states() -> Result<(), Box<dyn Error>> {
     assert_eq!(host.log_config.and_then(|log| log.typ).as_deref(), Some("local"), "DESIGN [211]");
     assert_eq!(host.extra_hosts, Some(vec!["host.docker.internal:host-gateway".to_owned()]), "DESIGN [256]: the one alias the engine adds on Linux");
     let hash = config_hash(body)?;
-    let want = labels([
-        ("zirbana.project", "tools.local"),
-        ("zirbana.name", "container:search"),
-        ("zirbana.config-hash", hash.as_str()),
-        ("zirbana.image", DIGEST),
-        ("zirbana.lifetime", "stable"),
-    ]);
+    let want = labels([("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash.as_str()), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")]);
     assert_eq!(body.labels, Some(want), "DESIGN [212] and [214]: the hash label holds the hash of its own body");
     Ok(())
 }
@@ -448,7 +473,7 @@ fn each_field_docker_fixes_at_create_changes_the_config_hash(#[case] stated: &st
 
 #[test]
 fn digest_of_a_pull_moves_the_image_label_and_leaves_the_body_and_its_config_hash() -> Result<(), Box<dyn Error>> {
-    let document = golden(include_str!("../ahead/docker-plan/fixtures/container-bare/document.json"))?;
+    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
     let (pulled, moved) = (wanted_of(&document, System::Linux, DIGEST)?, wanted_of(&document, System::Linux, MOVED)?);
     assert_eq!(moved.body.image.as_deref(), Some("<image>"), "DESIGN [214]: the create body holds the image as its row writes it");
     assert_eq!(label(&moved.body, "zirbana.image")?, MOVED, "DESIGN [217]: the digest as pulled");
@@ -527,8 +552,10 @@ fn stop_time_reaches_docker_rounded_up_to_whole_seconds(#[case] fields: &str, #[
 
 #[rstest]
 fn stated_stop_signal_reaches_docker_as_sig_and_its_name(
-    #[values(("HUP", "SIGHUP"), ("INT", "SIGINT"), ("QUIT", "SIGQUIT"), ("KILL", "SIGKILL"), ("USR1", "SIGUSR1"), ("USR2", "SIGUSR2"), ("TERM", "SIGTERM"), ("WINCH", "SIGWINCH"))]
-    signal: (&str, &str),
+    #[values(("HUP", "SIGHUP"), ("INT", "SIGINT"), ("QUIT", "SIGQUIT"), ("KILL", "SIGKILL"), ("USR1", "SIGUSR1"), ("USR2", "SIGUSR2"), ("TERM", "SIGTERM"), ("WINCH", "SIGWINCH"))] signal: (
+        &str,
+        &str,
+    ),
 ) -> Result<(), Box<dyn Error>> {
     let (stated, docker) = signal;
     let wanted = search(&format!(r#","keep":{{"stop":{{"signal":"{stated}"}}}}"#), System::Linux)?;
@@ -557,18 +584,6 @@ fn exec_probe_is_a_health_check_whose_start_period_is_its_time(#[case] fields: &
     };
     // DESIGN [221], 60 seconds where `within` is left out (DESIGN [222]), and a body the hash takes up to 2^53 − 1 (DESIGN [359]).
     assert_eq!(search(fields, System::Linux)?.body.healthcheck, Some(check), "fields: {fields}");
-    Ok(())
-}
-
-#[test]
-fn start_period_past_two_to_the_fifty_third_less_one_nanosecond_is_refused_at_planning() -> Result<(), Box<dyn Error>> {
-    let document = document("tools", r#"{"id":"container:search","image":"<image>","keep":{"ready":{"exec":["true"],"within":"104d 5h 59m 59s 254ms 740us 992ns"}}}"#)?;
-    let want = NEVec::new(Refusal::Unhonored { kind: Kind::Container, name: Name::try_new("search")?, field: Field::Ready, supervisor: Supervisor::Docker });
-    // DESIGN [359]: 2^53 ns, which `serde_jcs` alone would take, is refused naming the container and `ready`.
-    match container(&document, System::Linux) {
-        Err(Unresolved::Refused(refusals)) => assert_eq!(refusals, want, "within 2^53 ns"),
-        other => return Err(format!("DESIGN [359]: refused, got {other:?}").into()),
-    }
     Ok(())
 }
 
@@ -672,10 +687,11 @@ fn container_whose_restart_policy_differs_is_updated_in_place(
 }
 
 #[rstest]
+// A held swap equal to the wanted one is sent beside the memory all the same, since Docker refuses a memory past the swap it holds (DESIGN [392]).
 #[case::memory(
-    |host| HostConfig { memory: Some(1_073_741_824), ..host },
+    |host| HostConfig { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..host },
     |host| HostConfig { memory: Some(536_870_912), ..host },
-    ContainerUpdateBody { memory: Some(1_073_741_824), ..ContainerUpdateBody::default() }
+    ContainerUpdateBody { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..ContainerUpdateBody::default() }
 )]
 #[case::processors(
     |host| HostConfig { nano_cpus: Some(2_000_000_000), ..host },
@@ -688,9 +704,14 @@ fn container_whose_restart_policy_differs_is_updated_in_place(
     ContainerUpdateBody { pids_limit: Some(200), ..ContainerUpdateBody::default() }
 )]
 #[case::memory_beside_a_restart_policy(
-    |host| HostConfig { memory: Some(1_073_741_824), ..host },
-    |host| HostConfig { memory: Some(536_870_912), restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }), ..host },
-    ContainerUpdateBody { memory: Some(1_073_741_824), ..ContainerUpdateBody::default() }
+    |host| HostConfig { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..host },
+    |host| HostConfig {
+        memory: Some(536_870_912),
+        memory_swap: Some(536_870_912),
+        restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }),
+        ..host
+    },
+    ContainerUpdateBody { memory: Some(1_073_741_824), memory_swap: Some(1_073_741_824), ..ContainerUpdateBody::default() }
 )]
 fn container_whose_resources_differ_is_updated_in_place(
     #[case] stated: fn(HostConfig) -> HostConfig,
@@ -700,7 +721,7 @@ fn container_whose_resources_differ_is_updated_in_place(
     let search = limited(search("", System::Linux)?, stated);
     let held = rehosted(holding(&search), observed);
     let want = ("zirbana.tools.local.search".to_owned(), (Some(RestartPolicyNameEnum::UNLESS_STOPPED), 0), resources);
-    // DESIGN [218]: Docker changes a resource in place, beside the restart policy.
+    // DESIGN [218] and [392]: Docker changes a resource in place, beside the wanted restart policy.
     assert_eq!(updated(&plan(slice::from_ref(&search), &[held])?)?, want, "wanted: {:?}", search.body.host_config);
     Ok(())
 }
@@ -778,12 +799,8 @@ fn every_container_of_its_project_is_removed_when_no_row_is_left() -> Result<(),
 #[test]
 fn each_container_is_planned_on_its_own() -> Result<(), Box<dyn Error>> {
     let (search, cache, index) = (named("search")?, named("cache")?, named("index")?);
-    let observed = [
-        holding(&search),
-        relabelled(holding(&index), "zirbana.image", MOVED),
-        stranger(Some("tools.local"), "zirbana.tools.local.old"),
-        stranger(Some("shop.local"), "zirbana.tools.local.foreign"),
-    ];
+    let observed =
+        [holding(&search), relabelled(holding(&index), "zirbana.image", MOVED), stranger(Some("tools.local"), "zirbana.tools.local.old"), stranger(Some("shop.local"), "zirbana.tools.local.foreign")];
     let want = settled(vec![
         Change::Create(cache.clone()),
         Change::Recreate(index.clone()),

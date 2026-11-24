@@ -1,7 +1,0 @@
-{
-    "schema": "<version>",
-    "backend": "tools",
-    "local": {
-        "containers": [{ "id": "container:search", "image": "<image>" }]
-    }
-}

@@ -5,6 +5,7 @@
 mod apps;
 mod catalog;
 mod census;
+mod docker;
 mod document;
 mod resolver;
 mod shapes;

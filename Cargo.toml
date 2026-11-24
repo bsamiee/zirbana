@@ -79,7 +79,14 @@ syn            = { version = "3.0.10", default-features = false, features = ["fu
 
 # --- [DOCKER]
 
-bollard = { version = "=0.21.1", default-features = false, features = ["http", "pipe"] } # Docker Engine API over a Unix socket, `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
+bollard       = { version = "=0.21.1", default-features = false, features = ["http", "pipe"] } # Docker Engine API over a Unix socket, `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
+bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }                   # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
+
+# --- [HASH]
+
+hex       = { version = "0.4.3", default-features = false, features = ["alloc"] } # Lowercase hex text of a config hash
+serde_jcs = { version = "0.4.0", default-features = false }                      # RFC 8785 bytes of a create body, refusing an integer a double changes
+sha2      = { version = "0.11.1", default-features = false }                     # SHA-256 of those bytes
 
 # --- [ASYNC]
 

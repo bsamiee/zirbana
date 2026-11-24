@@ -116,18 +116,18 @@ expression: members
     "public": 0
   },
   "zirbana-planner": {
-    "dependencies": 1,
-    "files": 1,
-    "lines": 3,
-    "wide_lines": 0,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "dependencies": 8,
+    "files": 2,
+    "lines": 199,
+    "wide_lines": 12,
+    "structs": 1,
+    "enums": 1,
+    "variants": 5,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
-    "long_functions": 0,
-    "public": 0
+    "functions": 7,
+    "long_functions": 1,
+    "public": 9
   },
   "zirbana-providers": {
     "dependencies": 1,
@@ -172,16 +172,16 @@ expression: members
     "public": 0
   },
   "zirbana-tests": {
-    "dependencies": 20,
-    "files": 7,
-    "lines": 2963,
-    "wide_lines": 145,
+    "dependencies": 22,
+    "files": 8,
+    "lines": 3878,
+    "wide_lines": 220,
     "structs": 1,
-    "enums": 2,
-    "variants": 11,
+    "enums": 3,
+    "variants": 13,
     "traits": 0,
     "aliases": 5,
-    "functions": 179,
+    "functions": 234,
     "long_functions": 1,
     "public": 0
   },
