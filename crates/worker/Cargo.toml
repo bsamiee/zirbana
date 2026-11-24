@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 croner.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 serde.workspace = true
 thiserror.workspace = true
 

@@ -1,13 +1,16 @@
 //! Decisions of the worker: what follows each outcome and the retry delay, the renewals of a lease, the slots of a cron expression in UTC, and the order of shutdown.
 
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 
-use proptest::prelude::{ProptestConfig, Strategy, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
+use jiff::civil::{DateTime, Weekday};
+use jiff::tz::Offset;
+use proptest::prelude::{ProptestConfig, Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::test_runner::FileFailurePersistence;
 use rstest::rstest;
-use zirbana_worker::{Cron, CronError, Direction, LEASE, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
+use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
 
 #[rstest]
 #[case::first_failure(1, Duration::from_secs(300), Duration::from_secs(1))]
@@ -26,17 +29,15 @@ fn retry_delay_doubles_from_one_second_up_to_its_cap(#[case] attempt: u32, #[cas
     Ok(())
 }
 
-/// Attempts drawn mostly where delays still double, and across every `u32` below the most attempts beside them.
-fn attempts() -> impl Strategy<Value = NonZero<u32>> { prop_oneof![0_u32..80, 0_u32..u32::MAX - 2].prop_map(|offset| NonZero::<u32>::MIN.saturating_add(offset)) }
-
-/// Caps of any length, a fraction of a second among them, from nothing to the longest a duration holds.
-fn caps() -> impl Strategy<Value = Duration> { (prop_oneof![0_u64..=100_000, any::<u64>()], 0_u32..1_000_000_000).prop_map(|(seconds, nanoseconds)| Duration::new(seconds, nanoseconds)) }
-
 proptest! {
     #![proptest_config(ProptestConfig::with_failure_persistence(FileFailurePersistence::WithSource("proptest-regressions")))]
 
+    /// Attempts drawn mostly where delays still double and across every `u32` below the most attempts, under caps of any length from nothing to the longest a duration holds.
     #[test]
-    fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(first in attempts(), second in attempts(), cap in caps()) {
+    fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(
+        [first, second] in prop::array::uniform2(prop_oneof![0_u32..80, 0_u32..u32::MAX - 2].prop_map(|offset| NonZero::<u32>::MIN.saturating_add(offset))),
+        cap in (prop_oneof![0_u64..=100_000, any::<u64>()], 0_u32..1_000_000_000).prop_map(|(seconds, nanoseconds)| Duration::new(seconds, nanoseconds)),
+    ) {
         let (earlier, later) = (first.min(second), first.max(second));
         let delays = [NonZero::<u32>::MIN, earlier, earlier.saturating_add(1), later].map(|attempt| next(&Retry { attempts: NonZero::<u32>::MAX, cap }, attempt, Outcome::Retry { delay: None }));
         prop_assert!(
@@ -45,18 +46,52 @@ proptest! {
             "attempts {earlier} and {later} under {cap:?}: {delays:?}"
         );
     }
+
+    #[test]
+    fn lease_renews_every_fifteen_seconds_until_its_timeout(seconds in prop_oneof![0_u64..=60, 0_u64..=86_400], nanoseconds in 0_u32..1_000_000_000) {
+        let (timeout, step) = (Duration::new(seconds, nanoseconds), Duration::from_secs(15));
+        let last = renewals(Some(timeout)).try_fold(Duration::ZERO, |previous, offset| {
+            prop_assert!(offset.checked_sub(previous) == Some(step) && offset < timeout, "renewal at {offset:?} after {previous:?} for {timeout:?}");
+            Ok(offset)
+        })?;
+        prop_assert!(last + step >= timeout, "last renewal at {last:?} for {timeout:?}");
+    }
+
+    /// Instants across nearly every year a timestamp holds, under expressions of every field a slot turns on, each beside the UTC minutes it names.
+    #[test]
+    fn cron_slots_enclose_an_instant_on_the_minutes_named_with_no_slot_between(
+        (expression, named) in prop::sample::select(vec![
+            ("0 3 * * *", (|date: DateTime| date.minute() == 0 && date.hour() == 3) as fn(DateTime) -> bool),
+            ("*/15 * * * *", |date| date.minute() % 15 == 0),
+            ("0 0 1 JAN *", |date| date.minute() == 0 && date.hour() == 0 && date.day() == 1 && date.month() == 1),
+            ("0 9 * * MON", |date| date.minute() == 0 && date.hour() == 9 && date.weekday() == Weekday::Monday),
+            ("30 */2 1-15 * *", |date| date.minute() == 30 && date.hour() % 2 == 0 && date.day() <= 15),
+            ("0 0 29 2 *", |date| date.minute() == 0 && date.hour() == 0 && date.day() == 29 && date.month() == 2),
+        ]),
+        at in (-377_000_000_000_i64..=253_000_000_000, 0_i32..1_000_000_000).prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)),
+    ) {
+        let on_slot = |instant: Timestamp| instant.as_second().rem_euclid(60) == 0 && instant.subsec_nanosecond() == 0 && named(Offset::UTC.to_datetime(instant));
+        let cron = expression.parse::<Cron>()?;
+        let (before, after) = (slot(&cron, at, Direction::Backward)?, slot(&cron, at, Direction::Forward)?);
+        prop_assert!(before <= at && at < after && on_slot(before) && on_slot(after), "{expression} at {at}: {before} and {after}");
+        prop_assert_eq!(before == at, on_slot(at), "{} at {}: {}", expression, at, before);
+        prop_assert_eq!(slot(&cron, before, Direction::Forward)?, after);
+        prop_assert_eq!(slot(&cron, before, Direction::Backward)?, before);
+        prop_assert_eq!(slot(&cron, after.checked_sub(Duration::from_nanos(1))?, Direction::Backward)?, before);
+    }
 }
 
 #[rstest]
 #[case::completed_on_its_first_attempt(1, Outcome::Completed, Next::Removed)]
 #[case::completed_on_its_last_attempt(5, Outcome::Completed, Next::Removed)]
 #[case::completed_past_its_attempts(6, Outcome::Completed, Next::Removed)]
-#[case::retry_asked_with_no_delay(1, Outcome::Retry { delay: Some(Duration::ZERO) }, Next::Delayed(Duration::ZERO))]
+#[case::retry_asked_with_zero_delay(1, Outcome::Retry { delay: Some(Duration::ZERO) }, Next::Delayed(Duration::ZERO))]
 #[case::retry_asked_below_attempts(1, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Delayed(Duration::from_secs(10)))]
 #[case::retry_asked_past_the_cap(4, Outcome::Retry { delay: Some(Duration::from_mins(10)) }, Next::Delayed(Duration::from_mins(10)))]
 #[case::retry_asked_at_attempts(5, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead)]
 #[case::retry_asked_past_attempts(6, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead)]
 #[case::thrown_on_its_first_attempt(1, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(1)))]
+#[case::thrown_one_below_attempts(4, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(8)))]
 #[case::thrown_at_attempts(5, Outcome::Retry { delay: None }, Next::Dead)]
 #[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, ..Retry::default() })]
 #[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead, Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
@@ -82,20 +117,6 @@ fn lease_with_no_timeout_renews_every_fifteen_seconds() {
     assert_eq!(renewals(None).take(5_000).collect::<Vec<_>>(), (1..=5_000).map(|renewal| Duration::from_secs(15 * renewal)).collect::<Vec<_>>());
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_failure_persistence(FileFailurePersistence::WithSource("proptest-regressions")))]
-
-    #[test]
-    fn lease_renews_every_half_lease_until_its_timeout(seconds in prop_oneof![0_u64..=60, 0_u64..=86_400], nanoseconds in 0_u32..1_000_000_000) {
-        let timeout = Duration::new(seconds, nanoseconds);
-        let last = renewals(Some(timeout)).try_fold(Duration::ZERO, |previous, offset| {
-            prop_assert!(offset.checked_sub(previous) == Some(LEASE / 2) && offset < timeout, "renewal at {offset:?} after {previous:?} for {timeout:?}");
-            Ok(offset)
-        })?;
-        prop_assert!(last + LEASE / 2 >= timeout, "last renewal at {last:?} for {timeout:?}");
-    }
-}
-
 #[rstest]
 #[case::instant_on_its_slot("0 3 * * *", "2026-11-24T03:00:00Z", Direction::Backward, "2026-11-24T03:00:00Z")]
 #[case::nanosecond_before_its_slot("0 3 * * *", "2026-11-24T02:59:59.999999999Z", Direction::Backward, "2026-11-23T03:00:00Z")]
@@ -106,58 +127,32 @@ proptest! {
 #[case::fraction_before_the_epoch("* * * * *", "1969-12-31T23:59:59.5Z", Direction::Backward, "1969-12-31T23:59:00Z")]
 #[case::next_from_a_fraction_before_the_epoch("* * * * *", "1969-12-31T23:59:59.5Z", Direction::Forward, "1970-01-01T00:00:00Z")]
 #[case::weekday_five_centuries_on("0 9 * * MON", "2526-11-24T00:00:00Z", Direction::Backward, "2526-11-18T09:00:00Z")]
-#[case::leap_day_past_a_century_with_none("0 0 29 2 *", "2096-02-29T00:00:00Z", Direction::Forward, "2104-02-29T00:00:00Z")]
 #[case::year_0_leap_day("0 0 29 2 *", "0000-03-01T00:00:00Z", Direction::Backward, "0000-02-29T00:00:00Z")]
 #[case::year_0_into_year_1("0 3 * * *", "0000-12-31T23:59:59Z", Direction::Forward, "0001-01-01T03:00:00Z")]
-#[case::year_1_forward("0 3 * * *", "0001-01-01T00:00:00Z", Direction::Forward, "0001-01-01T03:00:00Z")]
 #[case::year_1_backward_day_wrap("0 3 * * *", "0001-12-31T02:00:00Z", Direction::Backward, "0001-12-30T03:00:00Z")]
 #[case::year_2_backward_into_year_1("0 3 15 * *", "0002-01-10T00:00:00Z", Direction::Backward, "0001-12-15T03:00:00Z")]
-#[case::year_4999_forward_into_year_5000("0 3 15 * *", "4999-12-20T00:00:00Z", Direction::Forward, "5000-01-15T03:00:00Z")]
 #[case::leap_day_past_year_5000("0 0 29 2 *", "4999-06-01T00:00:00Z", Direction::Forward, "5004-02-29T00:00:00Z")]
-#[case::year_5000_backward("0 3 * * *", "5000-12-31T12:00:00Z", Direction::Backward, "5000-12-31T03:00:00Z")]
 #[case::year_5000_forward_day_wrap("0 3 * * *", "5000-01-01T04:00:00Z", Direction::Forward, "5000-01-02T03:00:00Z")]
-#[case::year_5000_forward_minute("* * * * *", "5000-01-01T00:00:00Z", Direction::Forward, "5000-01-01T00:01:00Z")]
-#[case::year_5001_backward("0 3 * * *", "5001-01-02T00:00:00Z", Direction::Backward, "5001-01-01T03:00:00Z")]
-#[case::last_day_a_timestamp_holds("0 3 * * *", "9999-12-30T00:00:00Z", Direction::Backward, "9999-12-29T03:00:00Z")]
-#[case::first_day_a_timestamp_holds("0 3 * * *", "-009999-01-03T00:00:00Z", Direction::Forward, "-009999-01-03T03:00:00Z")]
+#[case::across_the_last_of_400_years_forward("0 3 * * *", "-000001-12-31T23:59:59Z", Direction::Forward, "0000-01-01T03:00:00Z")]
+#[case::across_the_first_of_400_years_backward("0 3 * * *", "2000-01-01T00:00:00Z", Direction::Backward, "1999-12-31T03:00:00Z")]
+#[case::saturday_leap_day_croner_holds_once_in_its_last_forty_years("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Backward, "2020-02-29T00:00:00Z")]
+#[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, "9999-12-30T22:00:00Z")]
+#[case::first_slot_a_timestamp_holds("0 2 * * *", "-009999-01-02T01:59:59Z", Direction::Forward, "-009999-01-02T02:00:00Z")]
 fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: &str, #[case] direction: Direction, #[case] want: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(slot(&expression.parse()?, at.parse()?, direction)?, want.parse::<Timestamp>()?);
     Ok(())
 }
 
 #[rstest]
-#[case::forward_past_the_last_instant("0 3 * * *", "9999-12-30T03:00:00Z", Direction::Forward)]
+#[case::forward_a_minute_past_the_last_instant("1 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Forward)]
 #[case::leap_day_past_the_last_year("0 0 29 2 *", "9999-01-01T00:00:00Z", Direction::Forward)]
-#[case::backward_before_the_first_instant("0 3 * * *", "-009999-01-02T02:00:00Z", Direction::Backward)]
+#[case::backward_seconds_before_the_first_instant("59 1 * * *", "-009999-01-02T01:59:59Z", Direction::Backward)]
+#[case::leap_day_before_the_first_year("0 0 29 2 *", "-009999-01-03T00:00:00Z", Direction::Backward)]
 fn cron_slot_past_the_instants_a_timestamp_holds_is_refused_with_its_expression_and_instant(#[case] expression: &str, #[case] at: &str, #[case] direction: Direction) -> Result<(), Box<dyn Error>> {
     let at = at.parse::<Timestamp>()?;
     let got = slot(&expression.parse()?, at, direction);
-    assert!(matches!(&got, Err(WorkerError::SlotRange { expression: refused, at: from, source: _ }) if refused == expression && *from == at), "{got:?}");
+    assert_matches!(&got, Err(WorkerError::SlotRange { expression: refused, at: from, source: _ }) if refused == expression && *from == at, "{expression} from {at} going {direction:?}");
     Ok(())
-}
-
-/// Instants across nearly every year a timestamp holds, before the epoch and after it.
-fn instants() -> impl Strategy<Value = Timestamp> { (-377_000_000_000_i64..=253_000_000_000, 0_i32..1_000_000_000).prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)) }
-
-/// Expressions of every field a slot turns on: an hour, a step of minutes, a named month, a weekday, a range, and a leap day.
-const EXPRESSIONS: &[&str] = &["0 3 * * *", "*/15 * * * *", "0 0 1 JAN *", "0 9 * * MON", "30 */2 1-15 * *", "0 0 29 2 *"];
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_failure_persistence(FileFailurePersistence::WithSource("proptest-regressions")))]
-
-    #[test]
-    fn cron_slots_enclose_an_instant_on_whole_minutes_with_no_slot_between(
-        expression in prop::sample::select(EXPRESSIONS),
-        at in instants(),
-    ) {
-        let cron = expression.parse::<Cron>()?;
-        let (before, after) = (slot(&cron, at, Direction::Backward)?, slot(&cron, at, Direction::Forward)?);
-        prop_assert!(before <= at && at < after);
-        prop_assert!([before, after].iter().all(|found| found.as_second().rem_euclid(60) == 0 && found.subsec_nanosecond() == 0), "{before} and {after}");
-        prop_assert_eq!(slot(&cron, before, Direction::Forward)?, after);
-        prop_assert_eq!(slot(&cron, before, Direction::Backward)?, before);
-        prop_assert_eq!(slot(&cron, after, Direction::Backward)?, after);
-    }
 }
 
 #[rstest]
@@ -168,19 +163,20 @@ proptest! {
 #[case::blank_text("   ", 0)]
 fn cron_expression_of_other_than_five_fields_is_refused_with_its_text_and_count(#[case] expression: &str, #[case] count: usize) {
     let got = expression.parse::<Cron>();
-    assert!(matches!(&got, Err(WorkerError::Fields { expression: refused, count: counted }) if refused == expression && *counted == count), "{got:?}");
+    assert_matches!(&got, Err(WorkerError::Fields { expression: refused, count: counted }) if refused == expression && *counted == count, "`{expression}` of {count} fields");
 }
 
 #[rstest]
 #[case::illegal_character("0 3 * * $", |source: &CronError| matches!(source, CronError::IllegalCharacters(_)))]
 #[case::date_no_month_holds("0 0 31 4 *", |source: &CronError| matches!(source, CronError::TimeSearchLimitExceeded))]
-fn refused_cron_expression_names_its_text_and_the_parser_error(#[case] expression: &str, #[case] kind: fn(&CronError) -> bool) {
+fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case] expression: &str, #[case] kind: fn(&CronError) -> bool) {
     let got = expression.parse::<Cron>();
-    assert!(matches!(&got, Err(WorkerError::Cron { expression: refused, source }) if refused == expression && kind(source)), "{got:?}");
+    assert_matches!(&got, Err(WorkerError::Cron { expression: refused, source }) if refused == expression && kind(source), "`{expression}`");
 }
 
 #[rstest]
 #[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], &[Poll::Shutdown])]
+#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], &[Poll::Shutdown])]
 #[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], &[Poll::Shutdown])]
 #[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], &[])]
 #[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], &[])]

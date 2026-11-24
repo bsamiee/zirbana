@@ -7,8 +7,7 @@ use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
 
-use croner::parser::{CronParser, Seconds};
-use croner::{CronError, Direction};
+use croner::{CronError, Direction, YEAR_UPPER_LIMIT};
 use jiff::civil::DateTime;
 use jiff::tz::Offset;
 use jiff::{Span, SpanRelativeTo, Timestamp};
@@ -33,7 +32,7 @@ pub enum Outcome {
     /// The handler asked for a retry.
     Retry {
         /// The delay it states, or none where it threw.
-        #[serde(default, deserialize_with = "delay")]
+        #[serde(default, deserialize_with = "duration")]
         delay: Option<Duration>,
     },
     /// The handler failed its work without retry.
@@ -62,7 +61,7 @@ pub enum Poll<Id> {
 }
 
 /// Why running work is cancelled.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
     /// Its handler's `timeout` passed.
@@ -92,10 +91,6 @@ pub enum WorkerError {
     Slot { expression: String, at: Timestamp, source: CronError },
     #[error("the slot of cron expression `{expression}` from {at} lies past the instants a timestamp holds")]
     SlotRange { expression: String, at: Timestamp, source: jiff::Error },
-    #[error("retry delay `{found}` is no length of time")]
-    Delay { found: String, source: jiff::Error },
-    #[error("retry delay `{found}` is not above zero")]
-    DelaySign { found: String },
 }
 
 /// What follows `outcome` at `attempt`, the store's read count of the work. A retry the handler states no delay for waits one second at a first attempt, doubling with each attempt, never above `cap`.
@@ -132,13 +127,13 @@ where I: IntoIterator {
 pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Result<Timestamp, WorkerError> {
     let datetime = Offset::UTC.to_datetime(at);
     let shift = (datetime.year() - 2000).div_euclid(400) * 400;
-    let range = |source| WorkerError::SlotRange { expression: cron.expression.to_string(), at, source };
+    let range = |source| WorkerError::SlotRange { expression: String::from(&*cron.expression), at, source };
     let moved = datetime.with().year(datetime.year() - shift).build().map_err(range)?;
     let found = match direction {
         Direction::Backward => cron.schedule.find_previous_occurrence(&moved, true),
         Direction::Forward => cron.schedule.find_next_occurrence(&moved, false),
     }
-    .map_err(|source| WorkerError::Slot { expression: cron.expression.to_string(), at, source })?;
+    .map_err(|source| WorkerError::Slot { expression: String::from(&*cron.expression), at, source })?;
     found.with().year(found.year() + shift).build().and_then(|slot| Offset::UTC.to_timestamp(slot)).map_err(range)
 }
 
@@ -147,28 +142,29 @@ impl FromStr for Cron {
 
     /// Reads `s`, refused unless it holds five fields and names a slot.
     ///
-    /// The 28 years before croner's last year, 5000, hold every calendar a year takes, so an expression naming no slot in them names none.
+    /// A leap day falls on each weekday within 40 years, across a century with no leap day too, so the 40 years before croner's last year
+    /// hold every calendar a year takes, and an expression naming no slot in them names none.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let count = s.split_whitespace().count();
         (count == 5).ok_or_else(|| WorkerError::Fields { expression: s.to_owned(), count })?;
-        CronParser::builder()
-            .seconds(Seconds::Disallowed)
-            .build()
-            .parse(s)
-            .and_then(|schedule| schedule.find_next_occurrence(&DateTime::constant(4972, 1, 1, 0, 0, 0, 0), true).map(|_| Self { expression: Box::from(s), schedule }))
+        s.parse::<croner::Cron>()
+            .and_then(|schedule| {
+                schedule
+                    .find_next_occurrence(&const { DateTime::constant(i16::try_from(YEAR_UPPER_LIMIT - 40).ok().unwrap(), 1, 1, 0, 0, 0, 0) }, true)
+                    .map(|_| Self { expression: Box::from(s), schedule })
+            })
             .map_err(|source| WorkerError::Cron { expression: s.to_owned(), source })
     }
 }
 
-/// Reads a retry delay as a document's time: text jiff reads, above zero, with a day of 24 hours, as every day of UTC is.
-fn delay<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+/// Reads a time of a message as a document's: text jiff reads, above zero, with a day of 24 hours, as every day of UTC is.
+fn duration<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
 where D: Deserializer<'de> {
-    Option::<String>::deserialize(deserializer)?
-        .map(|found| match found.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())) {
+    Option::<Span>::deserialize(deserializer)?
+        .map(|span| match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
             Ok(length) if length.is_positive() => Ok(length.unsigned_abs()),
-            Ok(_) => Err(WorkerError::DelaySign { found }),
-            Err(source) => Err(WorkerError::Delay { found, source }),
+            Ok(_) => Err(D::Error::custom(format_args!("`{span:#}` is not above zero"))),
+            Err(source) => Err(D::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
         })
         .transpose()
-        .map_err(D::Error::custom)
 }
