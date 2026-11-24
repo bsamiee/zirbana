@@ -301,7 +301,7 @@ One version serves every package:
 - One task writes it into the other manifests
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job, and no release tool's configuration is carried
-- `zirbana-worker` and the Rust fixture package `zirbana` of `DESIGN.md` decision [393] publish to crates.io once a license is stated, since crates.io refuses a crate without one
+- `zirbana-worker` and the Rust fixture package `zirbana` of `DESIGN.md` decision [393] publish to crates.io under the MIT license of the repository's `LICENSE`, which `[workspace.package]` and that crate's manifest state in the commit that first publishes it, since Cargo's lints refuse a workspace field no member inherits
 - Every other crate states `publish = false`
 
 ## [05]-[WORKER_LIBRARY]
@@ -449,7 +449,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker, stated once its binding exists
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
 - Precedent: Biome runs `just` with `xtask` crates for codegen, Restate's `xtask` writes its config schema and docs, and Temporal's sdk-dotnet runs mise tasks `[B]`
-- The repository holds no license file and no release tool's configuration
+- The repository holds its MIT `LICENSE` and no release tool's configuration
 - `deny.toml` states which crate may name which dependency, and section 06.3 is a check
 
 ### [06.3]-[CRATE_DIRECTIONS]
