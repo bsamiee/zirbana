@@ -29,7 +29,7 @@ fn each_module_holds_its_shapes_and_builders_with_arguments_in_call_order() -> R
                 "description": "One server of Hetzner Cloud.",
                 "type": "object",
                 "properties": {
-                    "labels": { "description": "Labels of the server.", "type": "object", "additionalProperties": { "type": "string" } },
+                    "labels": { "description": "Labels of the server.", "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                     "region": { "description": "Region of the server.", "type": "string" },
                     "release": { "description": "Release that declared it.", "type": "string", "x-zirbana": { "fill": "version" } },
                     "size": { "description": "Plan of the server.", "type": "string" },
@@ -137,7 +137,7 @@ fn each_module_holds_its_shapes_and_builders_with_arguments_in_call_order() -> R
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana), (PathBuf::from("src/generated/zirbana/hetzner.ts"), hetzner)],
         "`backend` and its shape in `zirbana`, importing the type `Server` from `zirbana/hetzner` one folder deeper, whose arguments are in call order and not in key order, \
-         which imports the type `Zone` it refers to one folder up and exports its builders under its vendor's name"
+         which imports the type `Zone` it refers to one folder up, leaves a field with a default optional and out of its value, and exports its builders under its vendor's name"
     );
     Ok(())
 }
@@ -314,11 +314,22 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
                 "description": "A route on a zone.",
                 "type": "object",
                 "properties": {
+                    "fallback": { "$ref": "#/$defs/Id_zone", "description": "Zone it falls back to." },
                     "label": { "description": "Label of the route.", "type": "string" },
                     "zone": { "$ref": "#/$defs/Id_zone", "description": "Zone it sits on." },
                 },
                 "required": ["zone"],
-                "x-zirbana": { "builder": { "name": "route", "module": "zirbana", "positional": ["zone", "label"] } },
+                "x-zirbana": { "builder": { "name": "route", "module": "zirbana", "positional": ["zone", "fallback", "label"] } },
+            },
+            "Spread": {
+                "description": "Zones a thing spreads over.",
+                "type": "object",
+                "properties": {
+                    "spares": { "description": "Zones it moves to, at least one.", "type": "array", "items": { "$ref": "#/$defs/Id_zone" }, "minItems": 1 },
+                    "zones": { "description": "Zones it spans.", "type": "array", "items": { "$ref": "#/$defs/Id_zone" } },
+                },
+                "required": ["zones"],
+                "x-zirbana": { "builder": { "name": "spread", "module": "zirbana", "positional": ["zones", "spares"] } },
             },
             "Zone": {
                 "description": "A DNS zone.",
@@ -340,10 +351,20 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
         "\n",
         "/** A route on a zone. */\n",
         "export type Route = {\n",
+        "    /** Zone it falls back to. */\n",
+        "    readonly fallback?: `zone:${string}`;\n",
         "    /** Label of the route. */\n",
         "    readonly label?: string;\n",
         "    /** Zone it sits on. */\n",
         "    readonly zone: `zone:${string}`;\n",
+        "};\n",
+        "\n",
+        "/** Zones a thing spreads over. */\n",
+        "export type Spread = {\n",
+        "    /** Zones it moves to, at least one. */\n",
+        "    readonly spares?: readonly [`zone:${string}`, ...ReadonlyArray<`zone:${string}`>];\n",
+        "    /** Zones it spans. */\n",
+        "    readonly zones: ReadonlyArray<`zone:${string}`>;\n",
         "};\n",
         "\n",
         "/** A DNS zone. */\n",
@@ -365,10 +386,21 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
         " * A route on a zone.\n",
         " *\n",
         " * @param zone Zone it sits on.\n",
+        " * @param fallback Zone it falls back to.\n",
         " * @param label Label of the route.\n",
         " */\n",
-        "export function route(zone: Zone, label?: string): Route {\n",
-        "    return { zone: zone.domain, label: label };\n",
+        "export function route(zone: Zone, fallback?: Zone, label?: string): Route {\n",
+        "    return { zone: zone.domain, fallback: fallback?.domain, label: label };\n",
+        "}\n",
+        "\n",
+        "/**\n",
+        " * Zones a thing spreads over.\n",
+        " *\n",
+        " * @param zones Zones it spans.\n",
+        " * @param spares Zones it moves to, at least one.\n",
+        " */\n",
+        "export function spread(zones: ReadonlyArray<Zone>, spares?: readonly [Zone, ...ReadonlyArray<Zone>]): Spread {\n",
+        "    return { zones: zones.map((value) => value.domain), spares: spares && [spares[0].domain, ...spares.slice(1).map((value) => value.domain)] };\n",
         "}\n",
         "\n",
         "/**\n",
@@ -384,7 +416,8 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "a reference taken by position typed as the value of its kind and printed as its identity, and a positional the shape leaves optional marked so"
+        "a reference taken by position, alone, in a list, or in a list of at least one, required or not, typed as the value of its kind and printed as its identity, \
+         and a positional the shape leaves optional marked so"
     );
     Ok(())
 }
@@ -430,6 +463,13 @@ fn form_over_a_named_record_is_tagged_by_its_key_and_a_shape_that_is_no_form_is_
                 "required": ["pair"],
                 "x-zirbana": { "builder": { "name": "pair", "module": "zirbana", "positional": [] } },
             },
+            "Wrap": {
+                "description": "A named record.",
+                "type": "object",
+                "properties": { "package": { "$ref": "#/$defs/Package", "description": "Package it wraps." } },
+                "required": ["package"],
+                "x-zirbana": { "builder": { "name": "wrap", "module": "zirbana", "positional": [] } },
+            },
         },
     });
     let zirbana = [
@@ -461,6 +501,12 @@ fn form_over_a_named_record_is_tagged_by_its_key_and_a_shape_that_is_no_form_is_
         "    };\n",
         "};\n",
         "\n",
+        "/** A named record. */\n",
+        "export type Wrap = {\n",
+        "    /** Package it wraps. */\n",
+        "    readonly package: Package;\n",
+        "};\n",
+        "\n",
         "/** @param folder Folder. */\n",
         "export function node(folder: string): Base {\n",
         "    return { node: { folder: folder } };\n",
@@ -485,12 +531,20 @@ fn form_over_a_named_record_is_tagged_by_its_key_and_a_shape_that_is_no_form_is_
         "}): Pair {\n",
         "    return { ...options };\n",
         "}\n",
+        "\n",
+        "/** A named record. */\n",
+        "export function wrap(options: {\n",
+        "    /** Package it wraps. */\n",
+        "    readonly package: Package;\n",
+        "}): Wrap {\n",
+        "    return { ...options };\n",
+        "}\n",
     ]
     .concat();
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "a form whose one key holds a named record takes that record's fields under its key, a shape with one record field and no form keeps it as a field, \
+        "a form whose one key holds a named record takes that record's fields under its key, a shape with one record field, inline or named, and no form keeps it as a field, \
          and a builder with no doc of its own opens its comment with its parameters"
     );
     Ok(())
@@ -517,6 +571,13 @@ fn form_with_no_field_is_its_word_and_a_form_with_fields_is_tagged_by_its_builde
                         "required": ["file"],
                         "type": "object",
                         "x-zirbana": { "builder": { "name": "file", "module": "zirbana", "positional": ["file"] } },
+                    },
+                    {
+                        "additionalProperties": false,
+                        "description": "A file the engine downloads.",
+                        "properties": { "url": { "type": "string" } },
+                        "required": ["url"],
+                        "type": "object",
                     },
                 ],
             },
@@ -558,6 +619,8 @@ fn form_with_no_field_is_its_word_and_a_form_with_fields_is_tagged_by_its_builde
         "/** Where its program comes from. */\n",
         "export type Binary = \"present\" | {\n",
         "    readonly file: string;\n",
+        "} | {\n",
+        "    readonly url: string;\n",
         "};\n",
         "\n",
         "/** One backend. */\n",
@@ -614,7 +677,7 @@ fn form_with_no_field_is_its_word_and_a_form_with_fields_is_tagged_by_its_builde
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "a form with no builder stays a word, a builder of a form with no field returns its word, and one with fields returns them under its tag or as its one key"
+        "a form with no builder stays a word or a record, a builder of a form with no field returns its word, and one with fields returns them under its tag or as its one key"
     );
     Ok(())
 }
@@ -642,7 +705,8 @@ fn closed_words_counts_and_records_with_no_builder_are_types_a_writer_states_in_
                 "properties": {
                     "attempts": { "anyOf": [{ "$ref": "#/$defs/Attempts" }, { "type": "null" }], "description": "How many starts it tries." },
                     "cpus": { "description": "Processors it may use.", "format": "uint16", "maximum": 65535, "minimum": 1, "type": ["integer", "null"] },
-                    "signal": { "anyOf": [{ "$ref": "#/$defs/Signal" }, { "type": "null" }], "description": "Signal sent first." },
+                    "pids": { "description": "Processes it may start.", "type": ["null", "integer"] },
+                    "signal": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/Signal" }], "description": "Signal sent first." },
                 },
                 "type": "object",
             },
@@ -669,6 +733,8 @@ fn closed_words_counts_and_records_with_no_builder_are_types_a_writer_states_in_
         "    readonly attempts?: Attempts;\n",
         "    /** Processors it may use. */\n",
         "    readonly cpus?: number;\n",
+        "    /** Processes it may start. */\n",
+        "    readonly pids?: number;\n",
         "    /** Signal sent first. */\n",
         "    readonly signal?: Signal;\n",
         "};\n",
@@ -692,7 +758,7 @@ fn closed_words_counts_and_records_with_no_builder_are_types_a_writer_states_in_
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "a closed set of words is a union of its words, a count is a number, and a record with no builder is a type of plain fields"
+        "a closed set of words is a union of its words, a count is a number, a record with no builder is a type of plain fields, and `null` leaves an option wherever it is listed"
     );
     Ok(())
 }
@@ -757,12 +823,98 @@ fn builder_of_the_one_form_of_a_shape_is_written() -> Result<(), CodegenError> {
 }
 
 #[test]
+fn vendor_module_imports_a_sibling_vendor_and_exports_each_of_its_builders() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({ "backend": { "type": "string" } }),
+        &json!(["backend"]),
+        &json!({
+            "Server": {
+                "type": "object",
+                "properties": { "zone": { "$ref": "#/$defs/Zone" } },
+                "required": ["zone"],
+                "x-zirbana": { "builder": { "name": "server", "module": "zirbana/hetzner", "positional": ["zone"] } },
+            },
+            "Volume": {
+                "type": "object",
+                "properties": { "size": { "type": "string" } },
+                "required": ["size"],
+                "x-zirbana": { "builder": { "name": "volume", "module": "zirbana/hetzner", "positional": ["size"] } },
+            },
+            "Zone": {
+                "type": "object",
+                "properties": { "domain": { "type": "string" } },
+                "required": ["domain"],
+                "x-zirbana": { "builder": { "name": "zone", "module": "zirbana/cloudflare", "positional": ["domain"] } },
+            },
+        }),
+    );
+    let zirbana = [
+        HEADER,
+        "\n",
+        "/** One backend. */\n",
+        "export type Document = {\n",
+        "    readonly backend?: string;\n",
+        "};\n",
+        "\n",
+        "/** One backend. */\n",
+        "export function backend(backend?: string): Document {\n",
+        "    return { backend: backend };\n",
+        "}\n",
+    ]
+    .concat();
+    let cloudflare = [
+        HEADER,
+        "\n",
+        "export type Zone = {\n",
+        "    readonly domain: string;\n",
+        "};\n",
+        "\n",
+        "export function zone(domain: string): Zone {\n",
+        "    return { domain: domain };\n",
+        "}\n",
+        "\n",
+        "export const cloudflare = { zone } as const;\n",
+    ]
+    .concat();
+    let hetzner = [
+        HEADER,
+        "\n",
+        "import {type Zone as Zone} from \"../zirbana/cloudflare.ts\";\n",
+        "\n",
+        "export type Server = {\n",
+        "    readonly zone: Zone;\n",
+        "};\n",
+        "\n",
+        "export type Volume = {\n",
+        "    readonly size: string;\n",
+        "};\n",
+        "\n",
+        "export function server(zone: Zone): Server {\n",
+        "    return { zone: zone };\n",
+        "}\n",
+        "\n",
+        "export function volume(size: string): Volume {\n",
+        "    return { size: size };\n",
+        "}\n",
+        "\n",
+        "export const hetzner = { server, volume } as const;\n",
+    ]
+    .concat();
+    assert_eq!(
+        modules(&description)?,
+        vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana), (PathBuf::from("src/generated/zirbana/cloudflare.ts"), cloudflare), (PathBuf::from("src/generated/zirbana/hetzner.ts"), hetzner)],
+        "`zirbana/hetzner` imports the type `Zone` from its sibling `zirbana/cloudflare` through the package's generated root, and its object holds both its builders"
+    );
+    Ok(())
+}
+
+#[test]
 fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError> {
     let description = json!({
         "title": "Document",
         "description": "One backend, unlike `dist/**/*.js`.",
         "type": "object",
-        "properties": { "backend": { "description": "Name, unlike `src/**/*.ts`.\nUnique per account.", "type": "string" } },
+        "properties": { "backend": { "description": "Name, unlike `src/**/*.ts`.\n\nOnly supported by forms that read `vendor/**/*.ts`.", "type": "string" } },
         "required": ["backend"],
         "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": ["backend"] } },
     });
@@ -773,7 +925,8 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError>
         "export type Document = {\n",
         "    /**\n",
         "     * Name, unlike `src/**\\/*.ts`.\n",
-        "     * Unique per account.\n",
+        "     *\n",
+        "     * Only supported by forms that read `vendor/**\\/*.ts`.\n",
         "     */\n",
         "    readonly backend: string;\n",
         "};\n",
@@ -782,7 +935,8 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError>
         " * One backend, unlike `dist/**\\/*.js`.\n",
         " *\n",
         " * @param backend Name, unlike `src/**\\/*.ts`.\n",
-        " * Unique per account.\n",
+        " *\n",
+        " * Only supported by forms that read `vendor/**\\/*.ts`.\n",
         " */\n",
         "export function backend(backend: string): Document {\n",
         "    return { backend: backend };\n",
@@ -792,7 +946,8 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError>
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "`*/` of a doc escaped so it ends no comment of one line or of many, and each line of a parameter's doc a line of the function's comment"
+        "`*/` of a doc escaped on every line so it ends no comment of one line or of many, and each line of a field's doc, its blank line and its note of support included, \
+         a line of its comment and of the function's"
     );
     Ok(())
 }
@@ -830,24 +985,24 @@ fn misplaced_field_is_refused_naming_builder_and_field(#[case] description: Valu
     assert_eq!(refused, Err(Ok((refusal.0.to_owned(), refusal.1.to_owned(), refusal.2))), "the builder, the field, and what is wrong with it");
 }
 
-#[test]
-fn builder_of_a_shape_that_is_neither_a_record_nor_a_word_is_refused_by_its_name() {
-    let description = rooted(
-        &json!({ "backend": { "description": "Name.", "type": "string" } }),
-        &json!(["backend"]),
-        &json!({
-            "Restart": {
-                "description": "Whether it starts again.",
-                "oneOf": [{ "const": "never", "type": "string" }, { "const": "always", "type": "string" }],
-                "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } },
-            },
-        }),
-    );
+#[rstest]
+#[case::union(json!({
+    "oneOf": [{ "const": "never", "type": "string" }, { "const": "always", "type": "string" }],
+    "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } },
+}))]
+#[case::text(json!({ "type": "string", "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
+#[case::count(json!({ "type": "integer", "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
+#[case::null(json!({ "type": "null", "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
+#[case::list(json!({ "type": "array", "items": { "type": "string" }, "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
+#[case::map(json!({ "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
+#[case::named(json!({ "$ref": "#/$defs/Document", "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }))]
+fn builder_of_a_shape_that_is_neither_a_record_nor_a_word_is_refused_by_its_name(#[case] restart: Value) {
+    let description = rooted(&json!({ "backend": { "description": "Name.", "type": "string" } }), &json!(["backend"]), &json!({ "Restart": restart }));
     let refused = modules(&description).map(|_| ()).map_err(|error| match error {
         CodegenError::Unbuilt { builder } => Ok(builder),
         other => Err(other.to_string()),
     });
-    assert_eq!(refused, Err(Ok("restart".to_owned())), "the builder of a union, which makes no one value");
+    assert_eq!(refused, Err(Ok("restart".to_owned())), "the builder of a shape that makes no record and no word");
 }
 
 #[test]
@@ -883,13 +1038,17 @@ fn kind_no_builder_makes_is_refused_by_its_kind() {
 #[case::type_no_generator_reads(rooted(&json!({ "backend": { "description": "Name.", "type": "boolean" } }), &json!(["backend"]), &json!({})), "properties.backend.type")]
 #[case::two_types_neither_null(rooted(&json!({ "both": { "description": "Two types.", "type": ["string", "integer"] } }), &json!([]), &json!({})), "properties.both")]
 #[case::reference_outside_the_description(
-    rooted(&json!({ "server": { "$ref": "#/definitions/Server", "description": "One server.", "type": "string" } }), &json!([]), &json!({})),
+    rooted(&json!({ "server": { "$ref": "#/definitions/Server", "description": "One server." } }), &json!([]), &json!({ "Server": { "type": "object", "properties": {} } })),
     "properties.server",
 )]
 #[case::list_of_no_item(rooted(&json!({ "list": { "description": "Items.", "type": "array" } }), &json!([]), &json!({})), "properties.list")]
 #[case::list_of_at_least_two(rooted(&json!({ "pair": { "description": "Two names.", "type": "array", "items": { "type": "string" }, "minItems": 2 } }), &json!([]), &json!({})), "properties.pair")]
 #[case::object_of_no_field_and_no_value(rooted(&json!({ "bare": { "description": "Anything.", "type": "object" } }), &json!([]), &json!({})), "properties.bare")]
 #[case::open_record(rooted(&json!({ "open": { "description": "Any key.", "type": "object", "properties": {}, "additionalProperties": true } }), &json!([]), &json!({})), "properties.open")]
+#[case::open_record_with_a_field(
+    rooted(&json!({ "open": { "description": "Any key.", "type": "object", "properties": { "name": { "type": "string" } }, "additionalProperties": true } }), &json!([]), &json!({})),
+    "properties.open",
+)]
 #[case::record_with_values_beside_its_fields(
     rooted(&json!({ "mixed": { "description": "Both.", "type": "object", "properties": { "name": { "type": "string" } }, "additionalProperties": { "type": "string" } } }), &json!([]), &json!({})),
     "properties.mixed",
