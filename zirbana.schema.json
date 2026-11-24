@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One backend as its definition printed it.",
+  "properties": {
+    "backend": {
+      "description": "Name of the backend, which marks everything made for it.",
+      "type": "string"
+    },
+    "schema": {
+      "description": "Release that printed this document.",
+      "type": "string",
+      "x-zirbana": {
+        "fill": "version"
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "backend"
+  ],
+  "title": "Document",
+  "type": "object",
+  "x-zirbana": {
+    "builder": "backend",
+    "module": "zirbana",
+    "positional": [
+      "backend"
+    ]
+  }
+}

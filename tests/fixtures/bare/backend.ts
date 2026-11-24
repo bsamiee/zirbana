@@ -1,3 +1,3 @@
-import zirbana from "../../../packages/javascript/zirbana/package.json" with { type: "json" };
+import { backend } from 'zirbana';
 
-export default { schema: zirbana.version, backend: "tools" };
+export default backend('tools');

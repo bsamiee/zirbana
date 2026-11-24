@@ -2,5 +2,11 @@
   "name": "zirbana",
   "version": "0.0.0",
   "description": "Declaring, test fixtures, CLI, engine",
-  "type": "module"
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/generated/zirbana.d.ts",
+      "default": "./dist/generated/zirbana.js"
+    }
+  }
 }

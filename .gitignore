@@ -7,3 +7,5 @@ __pycache__/
 /packages/dotnet/*/obj/
 .claude/settings.local.json
 .claude/worktrees/
+/packages/javascript/*/dist/
+*.tsbuildinfo

@@ -4,16 +4,16 @@ expression: members
 ---
 {
   "xtask": {
-    "dependencies": 4,
-    "files": 1,
-    "lines": 8,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "dependencies": 12,
+    "files": 3,
+    "lines": 173,
+    "structs": 2,
+    "enums": 2,
+    "variants": 7,
     "traits": 0,
     "aliases": 0,
-    "functions": 1,
-    "public": 0
+    "functions": 9,
+    "public": 3
   },
   "zirbana": {
     "dependencies": 16,
@@ -40,16 +40,16 @@ expression: members
     "public": 0
   },
   "zirbana-codegen": {
-    "dependencies": 3,
-    "files": 11,
-    "lines": 30,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "dependencies": 9,
+    "files": 13,
+    "lines": 239,
+    "structs": 5,
+    "enums": 4,
+    "variants": 7,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
-    "public": 0
+    "functions": 5,
+    "public": 6
   },
   "zirbana-drivers": {
     "dependencies": 2,
@@ -148,9 +148,9 @@ expression: members
     "public": 0
   },
   "zirbana-types": {
-    "dependencies": 6,
+    "dependencies": 7,
     "files": 2,
-    "lines": 73,
+    "lines": 80,
     "structs": 4,
     "enums": 1,
     "variants": 2,

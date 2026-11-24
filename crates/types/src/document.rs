@@ -1,6 +1,10 @@
 //! The document a definition prints: its shape, and its decode with each failure named by field.
+//!
+//! The schema of that shape is the interface description: `x-zirbana` of a shape names its builder, the module that exports it, and its positional fields in order,
+//! and `x-zirbana` of a field names what the kernel fills it with.
 
 use nutype::nutype;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
@@ -42,12 +46,15 @@ impl TryFrom<String> for Schema {
 }
 
 /// One backend as its definition printed it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("x-zirbana" = { "builder": "backend", "module": "zirbana", "positional": ["backend"] }))]
 pub struct Document {
     /// Release that printed this document.
+    #[schemars(with = "String", extend("x-zirbana" = { "fill": "version" }))]
     pub schema: Schema,
     /// Name of the backend, which marks everything made for it.
+    #[schemars(with = "String")]
     pub backend: Name,
 }
 

@@ -5,6 +5,9 @@ use zirbana_providers as _;
 use zirbana_types as _;
 
 mod csharp;
+mod description;
 mod python;
 mod rust;
-mod typescript;
+pub mod typescript;
+
+pub use description::{CodegenError, Fault};
