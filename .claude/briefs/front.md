@@ -19,7 +19,7 @@ Rules of the code:
 - A refusal is typed data naming its subject, built where its rule is tested
 - What differs per case is data one function reads
 - No `allow`, no wrapper that forwards, no text standing for a kind
-- A stage's output is a type of its own where its guarantees differ from its input's, with no option that is always present
+- A default that needs no context is the stated type's own, and a stage declares only the fields it decides, carrying every other field unchanged
 - A function past about 60 lines is split by what it does where the lints allow, and no line is widened in place of a declaration: the formatter's width is the one width
 - A decision the specs leave open and this brief does not close is stopped on and reported, never guessed
 

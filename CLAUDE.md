@@ -34,7 +34,7 @@ Research files by phase:
 - Test first: a golden document or a live test fails, then the smallest code passes it
 - Before a crate of the ledger (`docs/STANDARD.md` section 03) is first used, read its source at the pinned release under `~/.cargo/registry/src`, and call its member in place of writing one
 - No `allow` attribute, no wrapper that only forwards, no type ahead of its consumer, no placeholder file or stub module
-- A stage's output is a type of its own where its guarantees differ from its input's, with no option that is always present
+- A default that needs no context is the stated type's own, and a stage declares only the fields it decides, carrying every other field unchanged
 - A structural change to the repository needs proof from named Rust projects, read from their source, before it is proposed
 - Newest only: each crate, tool, and setting is at its newest release, a prerelease included, and nothing is written for an older one
 - Work delegated to another agent is reviewed line by line against the standard by the session that delegated it, and its claims are checked against the gate
