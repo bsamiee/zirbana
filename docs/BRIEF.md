@@ -17,8 +17,7 @@ Three things are published, and they are one product:
 |  [03]   | Worker library    | Code that runs inside a program: receiving and sending background work                              | What app code imports, only where it has such work                |
 
 App code reads what its declaration requested with names and types of its own language, and no project commits generated output for it:
-- TypeScript app code types its variables from its app's own declaration
-- C#, Rust, and Python app code reads what a build or the engine writes
+- App code in every language reads one file the engine writes per app, which Git ignores
 - Nothing of this product enters production for it
 
 It is an SDK and an API at once: the engine has one schema and one document format, and each declaring package is that schema's typed face in one language. Logic is written once, in the engine, and a consumer in TypeScript, Python, or C# gets identical behavior.
@@ -276,7 +275,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [65]   | A trial runs before the step that needs it, as a live test that stays                                                                                                                   | Owner, 2026-11-24                |
 |  [66]   | A catalog member is one file until it has a second form                                                                                                                                 | Owner, 2026-11-24                |
 |  [67]   | Each vendor and member owns its option types in its own file, and crate `document`, above `catalog` and `providers`, holds the document type that names them                            | Owner, 2026-11-24                |
-|  [68]   | Replaces decision [28]'s committed accessor file: TypeScript types variables from the declaration, C# reads a build target's output, Rust a build crate's, Python a module Git ignores  | Owner, 2026-11-24                |
+|  [68]   | Replaces decision [28]'s committed accessor file: each app reads one file the engine writes in its language, which Git ignores                                                          | Owner, 2026-11-24                |
 
 Decision [08] places `scheduling` in the model and the schema from step [01] of `ARCHITECTURE.md` section 08, and builds the cluster driver and each member's cluster form at its last step. Until then a plan refuses `'cluster'` by name. Its reason is the owner's: adding a cluster to a model shaped without one is a refactor, and building its driver late is not.
 
@@ -296,7 +295,7 @@ Decisions [55] to [57] rest on a reading of 31 Rust repositories that `research/
 
 Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.md` section 09 states the input, its snapshot, an app's paths, and how a builder fetches them. Decision [61] is the owner's: a build is what each project configures, and no tool of one consumer is a design input.
 
-Decision [68] rests on `research/accessor-mechanisms.md` and `research/accessor-consumers.md`, and `SHAPE.md` section 05.1 draws it.
+Decision [68] rests on `research/accessor-shapes.md`, which tried each form with the real compilers, and on the accessor research before it, and `SHAPE.md` section 05.1 draws it.
 
 ## [11]-[DOCUMENTS]
 
@@ -330,9 +329,14 @@ Decision [68] rests on `research/accessor-mechanisms.md` and `research/accessor-
 |  [26]   | `research/docker-access.md`         | How the engine comes to hold a Docker it can reach on Linux, with trials on fresh guests                | Reference, 2026-11-24       |
 |  [27]   | `research/queue-alternatives.md`    | Every store but pgmq that could hold the queue on PostgreSQL 19, with what each asks of a consumer      | Reference, 2026-11-24       |
 |  [28]   | `research/option-types.md`          | Where 13 Rust projects keep option types owned by many members, and nine layouts held against the rules | Reference, 2026-11-24       |
-|  [29]   | `research/iac-tools.md`             | Tools the engine could stand on                                                                         | Reference, verdict replaced |
-|  [30]   | `research/rasm-audit.md`            | One real project with the problems of section 03                                                        | Record                      |
-|  [31]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                                                 | Record, replaced by this    |
-|  [32]   | `research/ORIGIN.md`                | Owner's words that started this work                                                                    | Record, binds nothing       |
+|  [29]   | `research/one-machine.md`           | What phase 07 must build, read from the specs, with its gaps                                            | Reference, 2026-11-24       |
+|  [30]   | `research/accessor-mechanisms.md`   | How app code in each language can read what its declaration requested, by trial                         | Reference, 2026-11-24       |
+|  [31]   | `research/accessor-consumers.md`    | What a consumer writes to read what its app requested, case by case                                     | Reference, 2026-11-24       |
+|  [32]   | `research/accessor-peers.md`        | How peers hand app code its resources, read at source                                                   | Reference, 2026-11-24       |
+|  [33]   | `research/accessor-shapes.md`       | Each form of reading what an app requested, tried with the real compilers                               | Reference, 2026-11-24       |
+|  [34]   | `research/iac-tools.md`             | Tools the engine could stand on                                                                         | Reference, verdict replaced |
+|  [35]   | `research/rasm-audit.md`            | One real project with the problems of section 03                                                        | Record                      |
+|  [36]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                                                 | Record, replaced by this    |
+|  [37]   | `research/ORIGIN.md`                | Owner's words that started this work                                                                    | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

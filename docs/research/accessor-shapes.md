@@ -360,7 +360,7 @@ const { db, logLevel } = resources();
 
 Builder surface each form needs in the generated `zirbana.ts`, counted against today's (section 02):
 
-| [INDEX] | [ITEM]                                | [TODAY] | [DECIDED_FORM]                                                        |    [RECOMMENDED]     |
+| [INDEX] | [ITEM]                                | [TODAY] | [DECIDED_FORM]                                                        | [RECOMMENDED]        |
 | :-----: | :------------------------------------ | :-----: | :-------------------------------------------------------------------- | :------------------: |
 |  [01]   | Type parameters on `app`              |    0    | 2, `const` not needed (trial 03.1[07])                                |          0           |
 |  [02]   | Return type of `app`                  |  `App`  | `App` without `needs`, `settings`, plus both                          |        `App`         |
@@ -373,7 +373,34 @@ Builder surface each form needs in the generated `zirbana.ts`, counted against t
 - Counts under the decided form come from the stand-in of trial 03.1, which is the least that passed its cases
 - The recommended form returns each request builder to its named union, as the generator writes builders today
 
-## [10]-[UNVERIFIED]
+## [10]-[ROW_TRIALS]
+
+Trials of open rows [73], [94], and [96] to [98], run on 2026-11-24 for the native mechanisms before the owner chose one file per app, on Rust `nightly-2026-11-23`, Node 26.13.1, .NET SDK 11.0.100 with the Roslyn server of C# extension 2.160.4, Python 3.15.2, uv 0.13.9, and ty 0.0.109. C# Dev Kit and Rider were not installed.
+
+| [INDEX] | [ROW] | [CASE]                                                                              | [RESULT]                                                                                               |
+| :-----: | :---- | :---------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------- |
+|  [01]   | [73]  | C# test project reading `Fixtures.Db` of its referenced app's generated file        | CS0122: decision [295] makes each generated type `internal`                                            |
+|  [02]   | [73]  | Same, with the build target imported in the test project                            | Target wrote the test project's own file for the referenced app, and the test read it                  |
+|  [03]   | [73]  | Rust integration test under `tests/`                                                | Own crate, reaching generated constants only through a library that exports them                       |
+|  [04]   | [73]  | pytest plugin of a development dependency, writing the module in `pytest_configure` | `uv run pytest` passed on a checkout with no module                                                    |
+|  [05]   | [94]  | `uv init --app`, with and without `--package`                                       | `src/<name>/__init__.py` under `uv_build` both ways                                                    |
+|  [06]   | [94]  | `uv init --app --no-package`                                                        | `main.py` at the app's root, no build system                                                           |
+|  [07]   | [94]  | Module `src/ingest/_zirbana.py`                                                     | `from ._zirbana import resources` in app code and `from ingest._zirbana import fixtures` in a test ran |
+|  [08]   | [94]  | Module `zirbana.py` inside a package, a script in that folder running               | `import zirbana` reaches it through `sys.path[0]`, shadowing the declaring package                     |
+|  [09]   | [94]  | ty over a module Git ignores                                                        | Resolves it, and refuses a wrong type and a misspelled field in it                                     |
+|  [10]   | [96]  | C# target in `build/*.targets`, the files a definition's run read as `Inputs`       | Skipped when nothing changed or only `Program.cs` did, reran on a definition file's edit               |
+|  [11]   | [96]  | Target paths in a `PropertyGroup` evaluated before the SDK's targets                | `$(IntermediateOutputPath)` empty, and the file written into the project folder                        |
+|  [12]   | [96]  | Supplied file, `cargo::rerun-if-env-changed` and `dotnet build -p:<property>`       | Each copied it and built with no Node on `PATH`                                                        |
+|  [13]   | [97]  | `build.rs` naming each file a Node load hook saw the definition read                | Reran on each such file and on no other                                                                |
+|  [14]   | [97]  | `build.rs` naming its own output under `OUT_DIR`                                    | Package dirty on every build                                                                           |
+|  [15]   | [98]  | rust-analyzer over `include!` of `OUT_DIR`                                          | Completed each field, and a new key after a save ran `cargo check`                                     |
+|  [16]   | [98]  | Roslyn server, `obj` deleted, then a key added to the declaration                   | Completed after its design-time build, and showed the key after a build alone                          |
+
+- uv workspaces share one `.venv` among their apps, so a module at one top-level place resolves to one app of the workspace
+- Roslyn's `LoadedProject` watches the project file and the creation or removal of `.cs`, `.cshtml`, and `.razor` files under the project folder alone
+- Rows [01], [03], [04], [08], and [09] bear on one file per app, and open rows [73] and [94] hold what they leave open
+
+## [11]-[UNVERIFIED]
 
 - Unverified: live completion in C# Dev Kit or Rider over `zirbana/Zirbana.g.cs` and in rust-analyzer over `src/zirbana/mod.rs`, where builds and `rust-analyzer diagnostics` resolved both as ordinary source; settled by typing `r.` in each editor over the scratch projects
 - Unverified: whether a Python package `src/<package>/zirbana/` beside a `.gitignore` of `*` resolves under ty, Pyright, and `uv run` as the module of trial 03.7[13] did; settled by that folder in the scratch project of `others.sh`

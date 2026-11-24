@@ -210,7 +210,7 @@ flowchart LR
 - Generated builders are committed inside each package's source, apart from hand-written files, and checked in CI, as Dagger, Biome, and oxc commit theirs `[B]`
 - Each generated file has a header comment and is marked `linguist-generated` `[R]`
 - No template holds logic, and no general client generator is used, since a consumer writes builders (`postgres({...})`) and no such generator writes those `[E]`
-- Writers of code an app reads take a document alone, and builds of an app in another language than its definition run the definition to get it
+- Writers of the file an app reads take a document alone, and no build of an app runs the definition
 
 Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records that order. What the first build holds so that a later language costs a kernel and a generator target:
 
@@ -269,21 +269,24 @@ How the engine binary arrives through each registry `[B]`:
 
 | [INDEX] | [REGISTRY] | [BINARY_ARRIVES_AS]                                                                            | [COMMAND]                                           | [LIBRARY_FINDS_IT_BY]               | [PRECEDENT]                        |
 | :-----: | :--------- | :--------------------------------------------------------------------------------------------- | :-------------------------------------------------- | :---------------------------------- | :--------------------------------- |
-|  [01]   | npm        | Exact-version per-platform `optionalDependencies`, with `os`, `cpu`, and `libc` fields         | `bin` launcher of `zirbana`, run as `npx zirbana`   | Resolving the platform package      | SST, Biome                         |
+|  [01]   | npm        | Exact-version per-platform `optionalDependencies`, with `os` and `cpu` fields alone            | `bin` launcher of `zirbana`, run as `npx zirbana`   | Resolving the platform package      | SST, Biome                         |
 |  [02]   | PyPI       | One platform wheel, the binary under `<name>.data/scripts/` through maturin `bindings = "bin"` | The script itself, run as `uv run zirbana`          | The scripts path of its environment | uv                                 |
 |  [03]   | NuGet      | `runtimes/{rid}/native/` inside `Zirbana`, an ordinary library package                         | None: a definition runs as `dotnet backend.cs plan` | `AppContext.BaseDirectory`          | `Selenium.WebDriver`, `Temporalio` |
 
-- Apps with no workers add no production dependency: C# references `Zirbana` for its build target alone, and Rust adds a build dependency
+- Apps with no workers add no production dependency, and the project file of such a C# app names nothing of this product
 - No install script runs, since pnpm and Bun refuse them by default `[E]`
 - One package with subpaths would bring that engine binary into every production image, since per-platform optional dependencies install with whatever imports them
 - NuGet refuses a tool package as a reference, and no .NET tool package exists here: `Zirbana` holds the engine as `Selenium.WebDriver` holds its Rust tool
-- Engine platform packages are three: macOS arm64, and Linux x64 and arm64 as static musl builds
+- Engine platform packages are three: macOS arm64, and Linux x64 and arm64, each one static musl build that runs on any libc
+- npm and pnpm skip in silence a package that states `libc` of `musl` on a glibc host, so an engine package states no `libc`
 - Worker platform packages are five, in napi-rs spelling: `darwin-arm64`, `linux-x64-gnu`, `linux-arm64-gnu`, `linux-x64-musl`, `linux-arm64-musl`
 - Per-platform packages are release output, and no source folder holds them
 - `@zirbana/worker` states no `engines`, and the worker wheel is built for both ABIs, `abi3` and `abi3t`
 - Both Python packages state `requires-python = ">=3.15"`
 - `zirbana` on PyPI and NuGet is published early as CLI, engine, and fixtures, before it holds declaring
-- A package on a Mac holds the Mac binary alone, and for a machine the deploying computer fetches the sibling Linux platform package, checks its registry integrity hash, and copies the binary over SSH
+- `Zirbana` on NuGet holds the engine of every runtime identifier, and a build copies each into its consumer's output
+- npm and PyPI packages on a Mac hold the Mac binary alone
+- For a machine, the deploying computer fetches the sibling Linux platform package, checks its registry integrity hash, and copies the binary over SSH
 - Peers that split one manifest this way: Prisma, Drizzle, Trigger.dev, and Dagster `[P]`
 - Temporal names its packages by role, and `-runtime` as a name appears in compilers and code generators alone `[P]`
 - `-sdk` names the in-app library on npm, PyPI, and crates.io, and `Sdk` names a build-time package on NuGet `[P]`, and these files say declaring package and worker library
@@ -602,7 +605,7 @@ The one list of what only running code settles. Each is a small trial, done befo
 
 | [INDEX] | [CLAIM]                                                                                                                                                  | [TRIAL]                                                                                                                                                                                                                                                                                                | [STEP]     |
 | :-----: | :------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------: |
-|  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit                                              | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`                                                                                                                                                                               |    [01]    |
+|  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit                                              | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`, as a case of `live-tests`, where the engine arrived through each with no install script on a Mac and on Linux arm64 and x64 on 2026-11-24                                    |    [01]    |
 |  [02]   | The config hash of a Docker object has one frozen canonical byte form                                                                                    | One container updated by hand and one recreated by hand, each planned and seen, where golden hashes of a fixed create body already matched across a debug and a `dist` build on macOS and Linux on 2026-11-24                                                                                          |    [00]    |
 |  [03]   | The session process removes what a killed caller leaves                                                                                                  | A caller's whole process group killed and its labelled containers seen removed within 15 seconds, then the session process killed and `tend` seen removing                                                                                                                                             |    [02]    |
 |  [04]   | The store's lock by conditional write holds on the chosen bucket                                                                                         | State in one bucket of a store that is not AWS, with two runs at once and one refused by `If-None-Match`                                                                                                                                                                                               |    [04]    |

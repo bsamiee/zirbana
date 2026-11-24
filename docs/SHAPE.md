@@ -388,7 +388,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 
 - `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect` start from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `sandbox` and a bare `fixture(postgres())` need no definition
-- Each command that starts from the definition writes the module each Python app reads, which Git ignores
+- Each command that starts from the definition writes the file each app reads, which Git ignores
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `exec` starts the parts its app needs for the command's life where no `up` holds them
 - `up` starts the parts the apps need and runs no app: a person runs each app through `exec` with its own command, and images are built at apply
@@ -410,19 +410,13 @@ App code touches this product through typed names of its variables, and through 
 ### [05.1]-[VARIABLES]
 
 ```typescript
-// apps/portfolio/src/env.ts
-import type { Variables } from 'zirbana';
-import type { portfolio } from '../app.ts';
-
-export const env = process.env as Variables<typeof portfolio>;
-```
-
-```typescript
 // apps/portfolio/src/server.ts
-import { env } from './env.ts';
+import { resources } from '../zirbana/resources.ts';
 
-const url = env.ZIRBANA_DB_URL;
-const logLevel = env.ZIRBANA_LOG_LEVEL;
+const { db, logLevel } = resources();
+db.url;                    // string
+db.port;                   // number
+db.poolURL;                // compile error
 ```
 
 - Connection values reach a process as environment variables, one per output of a member: `ZIRBANA_<KEY>_<PROPERTY>` (`ZIRBANA_DB_URL`, `ZIRBANA_DB_HOST`, `ZIRBANA_FILES_BUCKET`)
@@ -432,25 +426,22 @@ const logLevel = env.ZIRBANA_LOG_LEVEL;
 - Each category has one fixed list of properties that every member of it emits
 - `postgres` requests give `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
 - `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
-- Any language reads those variables with no library, and each language's own tooling types their names from what an app's declaration requested
+- Any language reads those variables with no library, and each app's file types them from what its declaration requested
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
-- TypeScript apps import their declaration with `import type`, and `Variables` of `zirbana` maps it to each variable name
-- `Variables` types each variable `string`, and a queue's or a stream's `STORE` as its category's member words, which worker `queue` and `stream` take
-- Node erases `import type` when it strips types, so neither the declaration nor `zirbana` is present at run time, and no production package enters
-- Builders take `const` type parameters, so a declaration keeps its key names in its type and prints the same document
-- Names the declaration lacks, another app's or a misspelling, are refused at their access in any program
-- TypeScript apps under a definition of another language import `Variables` from `zirbana.d.ts`, which Git ignores
-- Each command that starts from the definition writes `zirbana.d.ts` from the document at the root of each such app's folder
-- C# apps read `obj/Zirbana.g.cs`, which a build target in the `build` folder of package `Zirbana` writes before each compile
-- C# apps reference `Zirbana` with `PrivateAssets="all" IncludeAssets="build;analyzers"`, and no build or publish output holds its engine binary
-- Rust apps read with `include!` what their `build.rs` writes under `OUT_DIR` through a build crate this repository publishes
-- Python apps read a module the engine writes on each command that starts from the definition, and Git ignores it
+- Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, which holds a `.gitignore` of `*`
+- Each file exports `resources()`, one record per `needs` key and setting read at its call, and `fixtures`, each key's declared part value
+- TypeScript apps import `zirbana/resources.ts` by its relative path
+- C# apps compile `zirbana/Zirbana.g.cs` through the SDK's default glob and reference no package of this product for it
+- .NET configuration reads each name as one flat key (`builder.Configuration["ZIRBANA_DB_URL"]`), since only `__` forms a section
+- Rust apps declare `mod zirbana;` over `src/zirbana/mod.rs`
+- Python apps import `<package>.zirbana`, a folder `zirbana` inside their package
+- Names the declaration lacks, another app's or a misspelling, are refused at their access in any program, and no builder holds a type parameter for them
+- Each app's file is written from the document alone, so an app in another language than its definition reads it the same way
+- Each file is stale from an edit of its app's declaration until the next command
+- Clones before their first command lack each file, and every import of one fails until a command runs
 - No project commits a file of these, and no stale check of one runs in CI
-- Builds of an app in another language than its definition run the definition, and inside an image build the engine supplies the document
-- Image builds of a Python app take its module from the engine
+- Image builds take each app's file from the engine
 - Generated code holds names alone, reads environment variables, imports no package of this product, and returns plain data
-- Generated code changes only when its app's declaration does
-- Generated code holds its app's fixtures by `needs` key, each the declared part value, and a TypeScript test reads its declaration
 
 ### [05.2]-[WORKER]
 
@@ -459,16 +450,16 @@ A worker is background work of any program, and it is built from one import. The
 ```typescript
 // apps/portfolio/src/work.ts
 import { memory, queue, run, schedule, stream, worker } from '@zirbana/worker';
+import { resources } from '../zirbana/resources.ts';
 
-const { env } = process;
-const uploads = queue<Upload>({ store: env.ZIRBANA_UPLOADS_STORE, url: env.ZIRBANA_UPLOADS_URL, name: env.ZIRBANA_UPLOADS_NAME });
-const jobs = queue<Job>({ store: env.ZIRBANA_JOBS_STORE, url: env.ZIRBANA_JOBS_URL, name: env.ZIRBANA_JOBS_NAME });
-const events = { store: env.ZIRBANA_EVENTS_STORE, url: env.ZIRBANA_EVENTS_URL, name: env.ZIRBANA_EVENTS_NAME };
+const r = resources();
+const uploads = queue<Upload>(r.uploads);
+const jobs = queue<Job>(r.jobs);
 const drafts = memory<Draft>();
 
 const resize = worker('resize', { source: uploads, handle: shrink, timeout: '2m',
                                   retry: { attempts: 5, cap: '5m', dead: 'keep' } });
-const audit = worker('audit', { source: stream<Event>(events, { from: 'start' }), handle: record });
+const audit = worker('audit', { source: stream<Event>(r.events, { from: 'start' }), handle: record });
 const nightly = worker('nightly', { source: schedule('0 3 * * *', { into: jobs }), handle: cleanup });
 const thumbs = worker('thumbs', { source: drafts, handle: draw, concurrency: 4 });
 
@@ -480,9 +471,9 @@ Sending work is part of that library, from any process:
 ```typescript
 // apps/portfolio/src/server.ts
 import { queue, send } from '@zirbana/worker';
+import { resources } from '../zirbana/resources.ts';
 
-const { env } = process;
-const uploads = queue<Upload>({ store: env.ZIRBANA_UPLOADS_STORE, url: env.ZIRBANA_UPLOADS_URL, name: env.ZIRBANA_UPLOADS_NAME });
+const uploads = queue<Upload>(resources().uploads);
 await send(uploads, { id: '<id>' }, { key: '<id>', delay: '10s' });
 ```
 
@@ -568,16 +559,15 @@ A test of an app asks by a key of that app's `needs`, in that app's language:
 
 ```typescript
 import { fixture } from 'zirbana/test';
-import { portfolio } from '../app.ts';
+import { fixtures } from '../zirbana/resources.ts';
 
-await using db = await fixture(portfolio.needs.db);
-await using own = await fixture(portfolio.needs.db, { instance: 'own' });
+await using db = await fixture(fixtures.db);
+await using own = await fixture(fixtures.db, { instance: 'own' });
 ```
 
 - A fixture is the same part value an app declares, started from the same image, for the length of one scope
 - The engine starts and removes it, and no second container library enters a project
-- Fixtures by key are the declared part value, plain data: `needs.<key>` of an app value in TypeScript, and a value of generated code elsewhere
-- Tests in another language than their definition take that value from code a run of the definition writes
+- Fixtures by key are the declared part value, plain data: `fixtures.<key>` of the app's file, in every language
 - `fixture` and the engine that starts it arrive with `zirbana` as a development dependency, in every language
 - A `postgres` fixture is by default a fresh database per test on one server per test run, made from a template
 - `instance: 'own'` gives a test a container of its own for that scope, for a test that stops a server or cuts its network
@@ -644,7 +634,7 @@ Typed variables and the worker library exist in every app language from the firs
 ```python
 import asyncio
 from zirbana_worker import queue, run, send, worker
-from .zirbana_gen import resources
+from .zirbana import resources
 
 r = resources()
 uploads = queue(r.uploads, Upload)
@@ -668,7 +658,7 @@ await Send(uploads, new Upload("<id>"), key: "<id>", delay: "10s");
 await Run(resize);
 ```
 
-- Python or C# apps under a TypeScript definition read the same names from code written from the document, which a run of the definition prints
+- Apps of every language read the same names from the file the engine writes from the document
 - A Rust program uses the worker crate directly, with no binding between it and the core
 
 ## [08]-[FLOWS]
@@ -679,7 +669,7 @@ From a definition to reality:
 flowchart LR
     definition["Backend definition"] -->|run by the engine, prints| document["Document"]
     document --> check["Check against schema"]
-    check --> modules["Module of each Python app, which Git ignores"]
+    check --> files["File of each app, which Git ignores"]
     check --> resolve["Resolve: defaults, forms, placement"]
     resolve -->|option a form lacks| refuse["Refused, with part, option, and form named"]
     resolve --> units["State units"]
@@ -750,7 +740,7 @@ sequenceDiagram
     D->>E: up
     E->>K: Ensure Docker runs (guest system on a Mac)
     E->>K: Start each part the apps need, from catalog images
-    E-->>D: Module written for each Python app
+    E-->>D: File written for each app
     D->>E: exec, naming an app and a command
     E-->>D: Command runs with that app's connection values set
     D->>E: Session ends
@@ -804,7 +794,6 @@ C#, in an app's project file and in its test project:
 ```xml
 <!-- <app>.csproj -->
 <PackageReference Include="Zirbana.Worker" Version="<version>" />
-<PackageReference Include="Zirbana" Version="<version>" PrivateAssets="all" IncludeAssets="build;analyzers" />
 
 <!-- <app>.Tests.csproj -->
 <PackageReference Include="Zirbana" Version="<version>" PrivateAssets="all" />
@@ -812,9 +801,8 @@ C#, in an app's project file and in its test project:
 
 - `zirbana` holds declaring, test fixtures (`zirbana/test`), the CLI, and the engine, and it is a development dependency
 - The worker package is a production dependency only of an app that receives or sends work
-- Apps with no workers add no production dependency: C# references `Zirbana` for its build target alone, and Rust adds a build crate
-- Rust apps name this repository's build crate under `[build-dependencies]`, and their `build.rs` calls it
-- No generated file of app code is committed: C# writes under `obj/`, Rust under `OUT_DIR`, and Git ignores what the engine writes
+- Apps with no workers add no production dependency, and the project file of such a C# app names nothing of this product
+- No generated file of app code is committed: the engine writes each into a folder that ignores itself
 - The engine arrives inside `zirbana` in every language, and no install script runs
 - On npm it is a per-platform package beneath `zirbana`, run as `npx zirbana`
 - On PyPI it is the binary inside one platform wheel, run as `uv run zirbana`
