@@ -186,6 +186,8 @@ pub enum Rule {
     Domain,
     #[display("a host: an IP address, or labels as a domain holds them")]
     Host,
+    #[display("a program: a name with no `/`, or a path from `/`")]
+    Program,
 }
 
 /// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.

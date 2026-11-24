@@ -592,7 +592,8 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/Id_daemon"
-          }
+          },
+          "uniqueItems": true
         },
         "binary": {
           "description": "Where its program comes from.",

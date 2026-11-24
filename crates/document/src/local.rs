@@ -1,14 +1,16 @@
 //! `local`, the environment of this computer: Docker's settings here, and the containers and daemons a writer declares in it.
 
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use core::str::FromStr;
+use core::{fmt, iter};
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, MapAccess, Unexpected};
-use serde_with::{MapPreventDuplicates, serde_as};
-use zirbana_types::{Command, ExternallyTagged, Id, Keep, Kind, Lifetime, Object, Size, Tagged, Word};
+use serde::de::{self, Error as _, MapAccess, SeqAccess, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_with::{DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
+use zirbana_types::{Command, ExternallyTagged, Id, Keep, Kind, Lifetime, Object, Refusal, Rule, Size, Tagged, Word};
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[serde_as]
@@ -96,7 +98,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>> {
     pub id: Id<{ Kind::Daemon }>,
     /// Program and its arguments.
     #[schemars(with = "Vec<String>", length(min = 1))]
-    pub command: Command,
+    pub command: CommandLine,
     /// Where its program comes from.
     #[serde_as(deserialize_as = "ExternallyTagged<Binary>")]
     #[serde(default)]
@@ -118,8 +120,9 @@ pub struct Daemon<K = Keep, S = Option<Scope>> {
     #[serde(default)]
     pub limits: Limits,
     /// Daemons it starts after.
+    #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
     #[serde(default)]
-    pub after: Vec<Id<{ Kind::Daemon }>>,
+    pub after: BTreeSet<Id<{ Kind::Daemon }>>,
     /// Its output.
     #[serde_as(deserialize_as = "Object<Logs>")]
     #[serde(default)]
@@ -130,6 +133,66 @@ pub struct Daemon<K = Keep, S = Option<Scope>> {
     pub keep: K,
     /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
     pub on: Option<Id<{ Kind::Machine }>>,
+}
+
+/// A daemon's program and its arguments, written as one list whose first item is the program (decision 441).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    pub program: Program,
+    pub arguments: Vec<String>,
+}
+
+/// The program of a daemon's command: a name its host finds, or a path from `/` (decision 383).
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
+pub enum Program {
+    /// A name with no `/`.
+    Bare(String),
+    /// A path from `/`.
+    Absolute(String),
+}
+
+impl FromStr for Program {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.find('/') {
+            Some(0) => Ok(Self::Absolute(s.to_owned())),
+            None if !s.is_empty() => Ok(Self::Bare(s.to_owned())),
+            Some(_) | None => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
+        }
+    }
+}
+
+/// A program as written, which each supervisor's file holds.
+impl AsRef<str> for Program {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Bare(text) | Self::Absolute(text) => text,
+        }
+    }
+}
+
+/// Reads a command line from a list, each item's refusal at its own index.
+struct Line;
+
+impl<'de> Visitor<'de> for Line {
+    type Value = CommandLine;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a program and its arguments, as a list of one item at least") }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<CommandLine, A::Error>
+    where A: SeqAccess<'de> {
+        let program = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+        let arguments = iter::from_fn(|| seq.next_element().transpose()).collect::<Result<_, _>>()?;
+        Ok(CommandLine { program, arguments })
+    }
+}
+
+impl<'de> Deserialize<'de> for CommandLine {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        deserializer.deserialize_seq(Line)
+    }
 }
 
 /// Where a daemon's program comes from.

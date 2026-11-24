@@ -27,7 +27,7 @@ deny                          = [
     { crate = "zirbana-types", wrappers = ["zirbana", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
     { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
-    { crate = "zirbana-document", wrappers = ["zirbana", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-document", wrappers = ["zirbana", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana", "zirbana-drivers", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana", "zirbana-tests", "zirbana-live-tests"] },

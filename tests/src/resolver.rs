@@ -4,7 +4,7 @@
 use core::error::Error;
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nev};
@@ -12,7 +12,7 @@ use proptest::option;
 use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Logs, Scope, decoded};
+use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, DocumentError, Limits, Logs, Program, Scope, decoded};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{
     Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe,
@@ -80,14 +80,14 @@ fn kept_sync() -> Result<Resolved, Refusal> {
     let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
     Ok(Daemon {
         id: Id { name: Name::try_new("sync")? },
-        command: nev!["sync".to_owned()],
+        command: CommandLine { program: Program::Bare("sync".to_owned()), arguments: Vec::new() },
         binary: Binary::Present,
         scope: Scope::User,
         env: BTreeMap::new(),
         cwd: None,
         user: None,
         limits: Limits { memory: None, cpus: None, files: None },
-        after: Vec::new(),
+        after: BTreeSet::new(),
         logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
         on: None,
@@ -126,19 +126,19 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
     let stop = Stop { signal: Some(Signal::Hup), within: Duration::try_from(30.seconds())? };
     let sync = Daemon {
         id: Id { name: Name::try_new("sync")? },
-        command: nev!["/opt/sync/sync".to_owned(), "--watch".to_owned()],
+        command: CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--watch".to_owned()] },
         binary: Binary::File("./bin/sync".to_owned()),
         scope: Scope::System,
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         cwd: Some("/srv/sync".to_owned()),
         user: Some("sync".to_owned()),
         limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
-        after: vec![Id { name: Name::try_new("net")? }],
+        after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
         logs: Logs { max: Size(const { NonZero::new(100_000_000).unwrap() }) },
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
         on: None,
     };
-    let net = Daemon { id: Id { name: Name::try_new("net")? }, command: nev!["net".to_owned()], ..kept_sync()? };
+    let net = Daemon { id: Id { name: Name::try_new("net")? }, command: CommandLine { program: Program::Bare("net".to_owned()), arguments: Vec::new() }, ..kept_sync()? };
     assert_eq!(sorted(resolved(&document, Os::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");
     Ok(())
 }
@@ -477,8 +477,8 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
     let sync = Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? };
     let refused = vec![Refusal::Unhonored { subject: sync, field: Field::After, by: By::Supervisor(Supervisor::Launchd) }];
     assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
-    let kept = ids.iter().map(|id| Ok(Daemon { id: id.clone(), command: nev![id.name.to_string()], ..kept_sync()? }));
-    let want = kept.chain([Ok(Daemon { after: ids.clone(), ..kept_sync()? })]).collect::<Result<Vec<_>, Refusal>>()?;
+    let kept = ids.iter().map(|id| Ok(Daemon { id: id.clone(), command: CommandLine { program: Program::Bare(id.name.to_string()), arguments: Vec::new() }, ..kept_sync()? }));
+    let want = kept.chain([Ok(Daemon { after: ids.iter().cloned().collect(), ..kept_sync()? })]).collect::<Result<Vec<_>, Refusal>>()?;
     assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
     Ok(())
 }

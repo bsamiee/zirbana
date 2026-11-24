@@ -1,15 +1,16 @@
 //! Trial [20] of `docs/ARCHITECTURE.md` section 09: `MemoryMax=` and `CPUQuota=` of the unit `zirbana_planner::supervisor::unit` writes hold
 //! under a lingering user's manager on each distribution a machine may run (decision 237, `docs/DESIGN.md` section 08.3), read back from the
-//! unit's own `memory.max` and `cpu.max`. Beside it, open row [143] of `docs/STANDARD.md` section 08: what reaches a program from an argument
-//! of its command that holds a line break, in the unit as it is written and with that break written as the escape `\n`.
+//! unit's own `memory.max` and `cpu.max`. Beside it, open row [143] of `docs/STANDARD.md` section 08: each argument of a command reaches its
+//! program as written, and a program at a path holding a space, `$`, and `%` runs, from the `ExecStart=` that unit writes. An argument is written
+//! in double quotes where it holds a character outside `A-Z a-z 0-9 _ . / : @ + , = -`, with `\` and `"` escaped, a line break and a carriage
+//! return written as the escapes `\n` and `\r`, since systemd ends a line at either (`src/basic/fileio.c` of systemd 262.2), `$` and `%` doubled,
+//! and no other character escaped, since a quoted word keeps every other character (`systemd.syntax(7)`, `src/basic/extract-word.c`).
 //!
 //! Each distribution runs as one privileged container of Docker of this computer, `zirbana-trial-systemd-<distribution>`, with systemd as its
 //! PID 1, from an image of the same name built from the folder beside this file, which adds systemd, dbus, and the PAM module lingering needs,
 //! and one user, `zirbana-trial`. Docker's own install script names the families a machine may run, and each row is the newest release of one
 //! (`docs/research/docker-access.md` section 01, row 03). Each case removes its container and image, and a base image the build pulled, on
 //! every path out of it.
-
-#![feature(array_try_map)]
 
 use core::time::Duration;
 use std::io::{self, Write as _};
@@ -169,29 +170,25 @@ fn memory_and_processors_of_a_user_unit_hold_under_a_lingering_manager(#[case] c
 }
 
 #[test]
-fn a_line_break_in_an_argument_reaches_the_program_as_written_and_as_the_escape_n() -> io::Result<()> {
-    const ARGUMENT: &str = "first\nsecond";
-    let (host, uid) = started("zirbana-trial-systemd-line-break", "debian:trixie", "apt.Dockerfile")?;
-    let (raw, Unit { service: raw_service, environment: raw_environment }) = written("raw", &["/usr/bin/printf", "[%s]", ARGUMENT], &json!({}))?;
-    let (escaped, Unit { service: escaped_service, environment: escaped_environment }) = written("escaped", &["/usr/bin/printf", "[%s]", ARGUMENT], &json!({}))?;
-    // The planner writes the break inside the quoted argument as it is, and the escaped unit holds `\n` in its place, the one change.
-    let quoted = format!("\"{ARGUMENT}\"");
-    assert_eq!(escaped_service.matches(&quoted).count(), 1, "the unit holds the argument once, quoted:\n{escaped_service}");
-    let escaped_service = escaped_service.replace(&quoted, r#""first\nsecond""#);
-    let names = [installed(&host, &raw, &raw_service, &raw_environment)?, installed(&host, &escaped, &escaped_service, &escaped_environment)?];
+fn each_argument_reaches_its_program_as_written_from_a_path_holding_a_space_a_dollar_and_a_percent() -> io::Result<()> {
+    // One argument per character the quoting decides: each that is escaped, each that is doubled, each a quoted word keeps as it is, an argument
+    // that is a lone `;`, which unquoted would end the command, and an empty one.
+    const ARGUMENTS: [&str; 16] = ["first\nsecond", "a\rb", r"back\slash", r"trailing\", r"a\nb", r#"say "hi""#, "it's", "$HOME", "${HOME}", "100%", "%n", ";", "", "tab\there", "two words", "café"];
+    // The program `printf` copied to a path whose space, `$`, and `%` the unit quotes and doubles.
+    const PROGRAM: &str = "/opt/zirbana trial/print $x %n";
+    let (host, uid) = started("zirbana-trial-systemd-escapes", "debian:13", "apt.Dockerfile")?;
+    succeeded(docker(&["exec", &host.name, "sh", "-c", r#"mkdir -p "${1%/*}" && cp /usr/bin/printf "$1""#, "sh", PROGRAM])?)?;
+    let command = [PROGRAM, "[%s]"].into_iter().chain(ARGUMENTS).collect::<Vec<_>>();
+    let (daemon, Unit { service, environment }) = written("escapes", &command, &json!({}))?;
+    let name = installed(&host, &daemon, &service, &environment)?;
     succeeded(user(&host, &uid, &["daemon-reload"])?)?;
-    let [raw_read, escaped_read] = names.clone().try_map(|name| {
-        let started = user(&host, &uid, &["start", &name])?;
-        let ended = awaited(&host, &uid, &name, "ExecMainCode", |code| code != "0")?;
-        let shown = printed(user(&host, &uid, &["show", "--property", "LoadState", "--property", "ActiveState", "--property", "ExecStart", &name])?)?;
-        let output = docker(&["exec", &host.name, "cat", &kept(Scope::User, Path::new(HOME), Own::Log { name: &name }).display().to_string()])?;
-        let read = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-        writeln!(io::stdout(), "[{name}] start exited {}: {}| main code {ended}\n{shown}\nlog: \"{}\"", started.status, String::from_utf8_lossy(&started.stderr), read.escape_debug())?;
-        io::Result::Ok(read)
-    })?;
-    let journal = printed(docker(&["exec", &host.name, "journalctl", "--boot", "--no-pager", "--output", "cat"])?)?;
-    let journal = journal.lines().filter(|line| line.contains("zirbana.")).collect::<Vec<_>>().join("\n");
-    writeln!(io::stdout(), "journal:\n{journal}\nraw unit:\n{raw_service}")?;
-    assert_eq!((raw_read.as_str(), escaped_read.as_str()), ("[first\nsecond]", "[first\nsecond]"), "what `printf [%s]` printed of {ARGUMENT:?}, from {names:?}");
+    let started = user(&host, &uid, &["start", &name])?;
+    let ended = awaited(&host, &uid, &name, "ExecMainCode", |code| code != "0")?;
+    let output = docker(&["exec", &host.name, "cat", &kept(Scope::User, Path::new(HOME), Own::Log { name: &name }).display().to_string()])?;
+    let read = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    let line = service.lines().find(|line| line.starts_with("ExecStart=")).unwrap_or_default();
+    writeln!(io::stdout(), "[{name}] start exited {}: {}| main code {ended}\n{line}\nlog: \"{}\"", started.status, String::from_utf8_lossy(&started.stderr), read.escape_debug())?;
+    let want = ARGUMENTS.map(|argument| ["[", argument, "]"].concat()).concat();
+    assert_eq!(read, want, "what `printf [%s]` at {PROGRAM:?} printed of each argument, from {line}");
     Ok(())
 }

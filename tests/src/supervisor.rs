@@ -1,18 +1,27 @@
 //! The pure half of the supervisor driver: the property list launchd reads and the unit systemd reads for a daemon `resolved` gives, the status
-//! `launchctl list` prints, the folder the engine keeps its own files in, and the renewal of a lifetime.
+//! `launchctl list` and `systemctl show` print, the plan of a host's daemons against the files and status a driver read, the folder the engine
+//! keeps its own files in, and the renewal of a lifetime.
 //!
-//! Written ahead of its code from `DESIGN.md` sections 08.2 to 08.4 and 11, decisions 102, 205, 220, 227, 230, 232, 233, 236 to 239, 382 to 386,
-//! and 391 of its section 16, and `SHAPE.md` section 03.4. The interface these tests call, in `zirbana_planner::supervisor`, with no file written,
-//! no job loaded, and no clock read:
+//! Written ahead of its code from `DESIGN.md` sections 08.2 to 08.4 and 11, decisions 102, 205, 220, 227, 230 to 241, 382 to 386, 391, 405, 421,
+//! 430, and 431 of its section 16, open rows 129 and 143 of `STANDARD.md` section 08, rule 11 of its section 02, and `SHAPE.md` section 03.4. The
+//! interface these tests call, in `zirbana_planner::supervisor`, with no file read or written, no job loaded, no command run, and no clock read:
 //! - `property_list(backend, environment, daemon, home)`: the bytes of the property list of a resolved daemon, a
-//!   `zirbana_document::Daemon<zirbana_resolver::Keep>`
+//!   `zirbana_document::Daemon<zirbana_resolver::Keep, Scope>`
 //! - `unit(backend, environment, daemon, home)`: a `Unit` holding the text of the daemon's service unit and of the environment file it names
-//! - `status(label, exit, output)`: the `Status` that `launchctl list <label>` printed with that exit code, or an error naming the label, exit, and
+//! - `status(label, exit, output)` and `unit_status(unit, exit, output)`: the `Status` that `launchctl list <label>` or `systemctl show <unit>` of
+//!   `MainPID`, `ExecMainCode`, `ExecMainStatus`, and `NeedDaemonReload` printed with that exit code, or an error naming the command, exit, and
 //!   output
-//! - `kept(scope, home, own)`: where the engine keeps one of its own files, an `Own`: its folder, a daemon's log, or its environment file
+//! - `planned(backend, environment, home, wanted, held, loaded)`: one `Change` per daemon's name, from each wanted daemon beside what its
+//!   supervisor reads, a `Rendered`, and the `Status` of its job, against each file the driver read with its bytes and each name the supervisor
+//!   lists as loaded
+//! - `kept(scope, home, own)`: where the engine keeps one of its own files, an `Own`: its folder, a daemon's log, its environment file, its
+//!   uploaded binary, or the engine's own copy
 //! - `renewed(deadline, now, time)`: a renewal at an instant
 //! - `renewal(record, deadline, container, stats, now)`: the deadline file a sweep writes, a `Record`, from the file it read, the label's deadline,
 //!   the container's `zirbana.time` label, and a one-shot `stats` (decisions 226 to 228)
+//!
+//! A property list states the session types of its scope's domains, `Aqua` and `Background` for `gui/<uid>` and `user/<uid>`, and `System` for
+//! `system`, since `launchctl bootstrap` refuses a job naming another domain's session with exit 5 (open row 129, tried on macOS 27.2.1).
 //!
 //! `property_list` and `unit` write what the resolver leaves to the host where a daemon states none: a default `PATH`, the engine's folder as its
 //! folder, and no user (decision 391). No stage writes a default stop signal, so a unit states `KillSignal=` only where the daemon states a signal,
@@ -22,24 +31,37 @@
 //! A property list is compared byte for byte in the form `plutil -convert xml1` writes, keys in byte order, as decision 230 states. A unit and an
 //! environment file are compared as the lines of each section in one order, since no line orders sections or directives.
 //!
+//! What each change is, by the bytes on disk and the status of the job (decisions 233, 235, and 405):
+//! - A daemon's bytes differ where any file its supervisor reads is absent from `held` or holds other bytes, and a job is loaded where its status
+//!   is anything but `Status::Unloaded`
+//! - `Load`: a daemon whose start is not `'manual'` and whose job is unloaded, whatever its bytes
+//! - `Reload`: a daemon whose job is loaded and whose bytes differ, whatever its start
+//! - `Write`: a daemon whose start is `'manual'`, whose job is unloaded, and whose bytes differ
+//! - `Unchanged`: a daemon whose bytes are equal and whose job is loaded, or whose start is `'manual'` and whose bytes are equal
+//! - `Remove`: a name under `zirbana.<backend>.<environment>.` that a held file carries and no wanted daemon has, a held file's name being the
+//!   prefix and the first dot-free word after it, where that word is a `Name` (decision 240), and a name `loaded` lists that no wanted daemon has
+//!   and no held file carries, with no file (decision 431)
+//! - One change per name, and two where a held file of a wanted name sits at a path its wanted files lack, its `Remove` first (decision 430), in
+//!   byte order of the names
+//!
 //! Owed elsewhere, and tested nowhere here:
-//! - The two refusals of decision 383, which the next landing over `crates/document` writes: a program holding `/` past its first character, a
-//!   `Value` refusal at its path, and a program that differs from its uploaded file's name, a refusal at check
-//! - The pure parts of the driver slice: `zirbana.colima` (decision 209), `zirbana.tend` (decisions 49, 250, 251), the domain and folder of a job
-//!   (decision 231), removal by prefix (decision 240), the paths of an uploaded binary and the engine's own copy (decisions 241, 383), and expiry at
-//!   an instant (decision 252)
+//! - A program that differs from its uploaded file's name, a refusal at check, and a program found nowhere on its host (decisions 383, 419)
+//! - `zirbana.colima` (decision 209), `zirbana.tend` and its timer (decisions 49, 250, 251), an uploaded binary, the own copy, and lingering as
+//!   changes of the plan (decision 241, section 08.2 row 01), and expiry at an instant (decision 252)
 
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use bollard_stubs::models::{ContainerNetworkStats, ContainerStatsResponse, ContainerSummary};
 use jiff::{SignedDuration, Span, Timestamp, ToSpan as _};
+use proptest::collection::btree_set;
 use proptest::prelude::{Strategy as _, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
+use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope, decoded};
-use zirbana_planner::supervisor::{Own, Record, Status, Unit, kept, property_list, renewal, renewed, status, unit};
+use zirbana_planner::supervisor::{Change, Own, Record, Rendered, Status, Unit, kept, planned, property_list, renewal, renewed, status, unit, unit_status};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{Duration, Name};
 
@@ -66,16 +88,22 @@ const KEEP_ALIVE_ON_FAILURE: &str = "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>
 /// A golden document with `<version>` written as the engine's, decoded.
 fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", VERSION).as_bytes()) }
 
+/// A document of backend `tools` whose `local` holds these daemons, decoded.
+fn local(daemons: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"daemons":[{daemons}]}}}}"#).as_bytes()) }
+
 /// A document of backend `tools` whose `local` holds the daemon `sync` of command `/opt/sync/sync --watch`, with these fields after its command.
-fn sync(fields: &str) -> Result<Document, DocumentError> {
-    decoded(format!(r#"{{"schema":"{VERSION}","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}]}}}}"#).as_bytes())
+fn sync(fields: &str) -> Result<Document, DocumentError> { local(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}"#)) }
+
+/// Every daemon `resolved` gives a document on a system: the one place the suite builds a resolved daemon.
+fn resolved_daemons(document: &Document, system: Os) -> Result<Vec<Daemon<Keep, Scope>>, Box<dyn Error>> {
+    let Resources { containers: _, daemons, instances: _ } = resolved(document, system).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
+    Ok(daemons)
 }
 
-/// The daemon of this name in a document, as `resolved` gives it on a system: the one place the suite builds a resolved daemon and reads a field of it.
+/// The daemon of this name in a document, as `resolved` gives it on a system.
 fn daemon_of(document: &Document, system: Os, name: &str) -> Result<Daemon<Keep, Scope>, Box<dyn Error>> {
-    let Resources { containers: _, daemons, instances: _ } = resolved(document, system).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
     let name = Name::try_new(name)?;
-    daemons.into_iter().find(|daemon| daemon.id.name == name).ok_or_else(|| format!("no daemon `{name}` resolved").into())
+    resolved_daemons(document, system)?.into_iter().find(|daemon| daemon.id.name == name).ok_or_else(|| format!("no daemon `{name}` resolved").into())
 }
 
 /// The property list of the daemon `sync` of a document in `local`, on a Mac whose user's home is `MAC_HOME`, as text.
@@ -368,7 +396,11 @@ fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Res
 // every argument (DESIGN [384]), each character outside that set quoting an argument alone; an empty argument is quoted, else it would be none.
 #[case::arguments_of_safe_characters(r#"["/opt/sync/sync","AZaz09_./:@+,=-"]"#, "ExecStart=/opt/sync/sync AZaz09_./:@+,=-")]
 #[case::quoted_arguments(r#"["/opt/sync/sync","two words","say\"hi\"","a\\b","$HOME","100%","it's",""]"#, r#"ExecStart=/opt/sync/sync "two words" "say\"hi\"" "a\\b" "$$HOME" "100%%" "it's" """#)]
-#[case::program_needing_quotes(r#"["/opt/my $dir/sync%1","--watch"]"#, r#"ExecStart="/opt/my $$dir/sync%%1" --watch"#)]
+// systemd runs the program's path with its specifiers expanded and no variable, so its `$` is written once (open row [143], tried on systemd 257).
+#[case::program_needing_quotes(r#"["/opt/my $dir/sync%1","--watch"]"#, r#"ExecStart="/opt/my $dir/sync%%1" --watch"#)]
+// systemd ends a unit's line at a line break and at a carriage return, so each is the escape it reads inside the quotes, where a backslash before an
+// `n` stays two characters (open row [143], `systemd.syntax(7)`).
+#[case::line_break_and_carriage_return(r#"["/opt/sync/sync","first\nsecond","a\rb","a\\nb"]"#, r#"ExecStart=/opt/sync/sync "first\nsecond" "a\rb" "a\\nb""#)]
 fn command_becomes_exec_start_in_its_order(#[case] command: &str, #[case] line: &str) -> Result<(), Box<dyn Error>> {
     let document = golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":{command}}}]}}}}"#))?;
     let want = edited(LINUX_BARE, &[("ExecStart=/opt/sync/sync --watch", line)])?;
@@ -504,6 +536,353 @@ fn every_signal_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// What `systemctl show` prints of the four properties of decision 421 for a unit holding its loaded bytes, at the values systemd 257.13 read in
+/// each state (`research/this-computer.md` section 07).
+fn shown(pid: u32, code: u8, status: u8) -> String { format!("MainPID={pid}\nExecMainCode={code}\nExecMainStatus={status}\nNeedDaemonReload=no\n") }
+
+#[rstest]
+#[case::no_file_never_loaded(shown(0, 0, 0), Status::Unloaded)]
+#[case::enabled_and_started(shown(159, 0, 0), Status::Running { pid: const { NonZero::new(159).unwrap() } })]
+// A daemon a person stopped reads the signal of the stop and stays as left.
+#[case::stopped_by_systemctl_stop(shown(0, 2, 15), Status::Signalled { signal: const { NonZero::new(15).unwrap() } })]
+// An enabled unit keeps the record of its last run, as launchd's `LastExitStatus` does.
+#[case::enabled_exit_zero_under_on_failure(shown(0, 1, 0), Status::Exited { code: 0 })]
+#[case::exit_two_waiting_to_restart(shown(0, 1, 2), Status::Exited { code: 2 })]
+#[case::killed_under_no(shown(0, 2, 9), Status::Signalled { signal: const { NonZero::new(9).unwrap() } })]
+#[case::program_missing(shown(0, 1, 203), Status::Exited { code: 203 })]
+// A main process decides alone, whatever the record of an earlier run holds.
+#[case::running_after_a_run_that_exited_two(shown(360, 1, 2), Status::Running { pid: const { NonZero::new(360).unwrap() } })]
+// Code 3, dumped, is a signal as code 2 is (DESIGN [421]).
+#[case::dumped(shown(0, 3, 6), Status::Signalled { signal: const { NonZero::new(6).unwrap() } })]
+fn systemctl_show_of_each_state_reads_as_its_status(#[case] output: String, #[case] want: Status) -> Result<(), Box<dyn Error>> {
+    assert_eq!(unit_status("zirbana.tools.local.sync.service", 0, &output)?, want, "DESIGN [421]: output {output}");
+    Ok(())
+}
+
+#[rstest]
+// `ExecMainCode` 4 trapped, 5 stopped, and 6 continued end no run (DESIGN [421]).
+#[case::trapped(0, shown(0, 4, 5))]
+#[case::stopped(0, shown(0, 5, 19))]
+#[case::continued(0, shown(0, 6, 18))]
+#[case::signal_of_zero(0, shown(0, 2, 0))]
+#[case::process_id_of_no_number(0, "MainPID=x\nExecMainCode=0\nExecMainStatus=0\nNeedDaemonReload=no\n".to_owned())]
+#[case::no_code(0, "MainPID=0\nExecMainStatus=0\nNeedDaemonReload=no\n".to_owned())]
+#[case::no_status(0, "MainPID=0\nExecMainCode=1\nNeedDaemonReload=no\n".to_owned())]
+#[case::no_output(0, String::new())]
+#[case::another_exit(1, shown(0, 0, 0))]
+fn systemctl_show_of_another_code_exit_or_text_fails_naming_its_command(#[case] exit: i32, #[case] output: String) -> Result<(), Box<dyn Error>> {
+    let unit = "zirbana.tools.local.sync.service";
+    let message = unit_status(unit, exit, &output).err().ok_or_else(|| format!("a status read from exit {exit}, output: {output}"))?.to_string();
+    assert_eq!(message, format!("`systemctl show {unit}` exited {exit} with no status of its job: {output}"), "DESIGN [421]");
+    Ok(())
+}
+
+// --- [PLAN]
+
+/// Property list of `sync` under user scope.
+const AGENT: &str = "/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist";
+
+/// Unit of `sync` under user scope.
+const USER_UNIT: &str = "/home/dev/.config/systemd/user/zirbana.tools.local.sync.service";
+
+/// Environment file of `sync` under user scope.
+const USER_ENV: &str = "/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env";
+
+/// Name of the daemon `sync` of backend `tools` in `local`.
+const SYNC: &str = "zirbana.tools.local.sync";
+
+/// Bytes of the wanted property list of `sync`, written by hand: the plan compares bytes and reads none.
+const PLIST: &[u8] = b"<plist of zirbana.tools.local.sync, as wanted>";
+
+/// Bytes of a property list of `sync` that a person edited.
+const EDITED: &[u8] = b"<plist of zirbana.tools.local.sync, edited by hand>";
+
+/// Text of the wanted unit of `sync`.
+const SERVICE: &str = "[Service]\nExecStart=/opt/sync/sync --watch\n";
+
+/// Text of the wanted environment file of `sync`.
+const ENVIRONMENT: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n";
+
+/// A job running as a process.
+const RUNNING_JOB: Status = Status::Running { pid: NonZero::new(4_242).unwrap() };
+
+/// Held files as the driver read them.
+fn held(files: &[(&str, &[u8])]) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, bytes)| (PathBuf::from(path), bytes.to_vec())).collect() }
+
+/// Paths as a removal names them.
+fn paths(paths: &[&str]) -> BTreeSet<PathBuf> { paths.iter().map(PathBuf::from).collect() }
+
+/// The plan of backend `tools` in `local` under a home, with these names listed as loaded.
+fn plan(home: &str, wanted: &[(Daemon<Keep, Scope>, Rendered, Status)], files: &[(&str, &[u8])], loaded: &[&str]) -> Result<Vec<Change>, Box<dyn Error>> {
+    let loaded = loaded.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+    Ok(planned(&Name::try_new("tools")?, &Name::try_new("local")?, Path::new(home), wanted, &held(files), &loaded))
+}
+
+/// The unit and environment file of `sync`, as `unit` gives them.
+fn sync_unit() -> Rendered { Rendered::Systemd(Unit { service: SERVICE.to_owned(), environment: ENVIRONMENT.to_owned() }) }
+
+#[rstest]
+#[case::no_file_and_no_job("", None, Status::Unloaded, Change::Load { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+// A loaded job with no file was loaded from bytes the engine cannot see, so it is reloaded (DESIGN [235]).
+#[case::no_file_and_a_running_job("", None, RUNNING_JOB, Change::Reload { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+#[case::edited_file_and_no_job("", Some(EDITED), Status::Unloaded, Change::Load { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+#[case::edited_file_and_a_running_job("", Some(EDITED), RUNNING_JOB, Change::Reload { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+// `launchctl list` prints a loaded job alone, so a last run's exit or signal is a loaded job (DESIGN [233]).
+#[case::edited_file_and_a_job_that_exited("", Some(EDITED), Status::Exited { code: 3 }, Change::Reload { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+#[case::edited_file_and_a_job_a_signal_ended(
+    "",
+    Some(EDITED),
+    Status::Signalled { signal: const { NonZero::new(9).unwrap() } },
+    Change::Reload { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) }
+)]
+#[case::wanted_file_and_a_running_job("", Some(PLIST), RUNNING_JOB, Change::Unchanged { name: SYNC.to_owned() })]
+#[case::wanted_file_and_a_job_that_exited("", Some(PLIST), Status::Exited { code: 0 }, Change::Unchanged { name: SYNC.to_owned() })]
+// Presence is read by status (DESIGN 08.4[04], [235]): a wanted file whose job is gone is loaded again.
+#[case::wanted_file_and_no_job("", Some(PLIST), Status::Unloaded, Change::Load { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+// A manual daemon is written and not loaded (DESIGN 08.2[01], [405]).
+#[case::manual_with_no_file(r#","keep":{"start":"manual"}"#, None, Status::Unloaded, Change::Write { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+#[case::manual_with_an_edited_file(r#","keep":{"start":"manual"}"#, Some(EDITED), Status::Unloaded, Change::Write { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) })]
+#[case::manual_with_its_wanted_file(r#","keep":{"start":"manual"}"#, Some(PLIST), Status::Unloaded, Change::Unchanged { name: SYNC.to_owned() })]
+// A manual job a person started stays as it runs.
+#[case::manual_with_its_wanted_file_started_by_hand(r#","keep":{"start":"manual"}"#, Some(PLIST), RUNNING_JOB, Change::Unchanged { name: SYNC.to_owned() })]
+// A manual job a person started runs on under its new bytes (DESIGN [405], [235]).
+#[case::manual_with_an_edited_file_started_by_hand(
+    r#","keep":{"start":"manual"}"#,
+    Some(EDITED),
+    RUNNING_JOB,
+    Change::Reload { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) }
+)]
+fn launchd_daemon_is_planned_from_its_bytes_on_disk_and_the_status_of_its_job(
+    #[case] fields: &str,
+    #[case] file: Option<&[u8]>,
+    #[case] status: Status,
+    #[case] want: Change,
+) -> Result<(), Box<dyn Error>> {
+    let daemon = daemon_of(&sync(fields)?, Os::Macos, "sync")?;
+    let files = file.map(|bytes| (AGENT, bytes)).into_iter().collect::<Vec<_>>();
+    assert_eq!(plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), status)], &files, &[])?, vec![want], "fields: {fields}, held: {file:?}");
+    Ok(())
+}
+
+#[test]
+fn launchd_daemon_under_system_scope_is_planned_in_the_system_folder() -> Result<(), Box<dyn Error>> {
+    let daemon = daemon_of(&sync(r#","scope":"system""#)?, Os::Macos, "sync")?;
+    let want = Change::Load { name: SYNC.to_owned(), files: held(&[("/Library/LaunchDaemons/zirbana.tools.local.sync.plist", PLIST)]) };
+    // DESIGN 08.3[03]: `/Library/LaunchDaemons` under system scope, whatever the home.
+    assert_eq!(plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), Status::Unloaded)], &[], &[])?, vec![want], "a system daemon with no file");
+    Ok(())
+}
+
+#[test]
+fn plan_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Result<(), Box<dyn Error>> {
+    let document = golden(r#"{"schema":"<version>","backend":"search-tools","local":{"daemons":[{"id":"daemon:indexer","command":["/opt/sync/sync"]}]}}"#)?;
+    let daemon = daemon_of(&document, Os::Macos, "indexer")?;
+    let changes = planned(
+        &Name::try_new("search-tools")?,
+        &Name::try_new("home")?,
+        Path::new("/Users/ops"),
+        &[(daemon, Rendered::Launchd(PLIST.to_vec()), Status::Unloaded)],
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    let want = Change::Load { name: "zirbana.search-tools.home.indexer".to_owned(), files: held(&[("/Users/ops/Library/LaunchAgents/zirbana.search-tools.home.indexer.plist", PLIST)]) };
+    assert_eq!(changes, vec![want], "DESIGN 08.4[01], 08.3[03]: search-tools, home, indexer, /Users/ops");
+    Ok(())
+}
+
+#[rstest]
+#[case::no_files_and_no_job("", None, None, Status::Unloaded, Change::Load { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) })]
+#[case::wanted_files_and_a_running_job("", Some(SERVICE), Some(ENVIRONMENT), RUNNING_JOB, Change::Unchanged { name: SYNC.to_owned() })]
+#[case::wanted_files_and_no_job(
+    "",
+    Some(SERVICE),
+    Some(ENVIRONMENT),
+    Status::Unloaded,
+    Change::Load { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) }
+)]
+// Each file decides alone: a variable changed by hand reloads a daemon whose unit is as wanted (DESIGN [239], [235]).
+#[case::edited_environment_file(
+    "",
+    Some(SERVICE),
+    Some("PATH=/opt/bin\n"),
+    RUNNING_JOB,
+    Change::Reload { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) }
+)]
+#[case::edited_unit(
+    "",
+    Some("[Service]\nExecStart=/opt/sync/sync\n"),
+    Some(ENVIRONMENT),
+    RUNNING_JOB,
+    Change::Reload { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) }
+)]
+#[case::environment_file_gone(
+    "",
+    Some(SERVICE),
+    None,
+    Status::Exited { code: 1 },
+    Change::Reload { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) }
+)]
+#[case::unit_gone(
+    "",
+    None,
+    Some(ENVIRONMENT),
+    RUNNING_JOB,
+    Change::Reload { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) }
+)]
+#[case::manual_with_no_files(
+    r#","keep":{"start":"manual"}"#,
+    None,
+    None,
+    Status::Unloaded,
+    Change::Write { name: SYNC.to_owned(), files: held(&[(USER_UNIT, SERVICE.as_bytes()), (USER_ENV, ENVIRONMENT.as_bytes())]) }
+)]
+fn systemd_daemon_is_planned_from_the_bytes_of_its_unit_and_its_environment_file(
+    #[case] fields: &str,
+    #[case] service: Option<&str>,
+    #[case] environment: Option<&str>,
+    #[case] status: Status,
+    #[case] want: Change,
+) -> Result<(), Box<dyn Error>> {
+    let daemon = daemon_of(&sync(fields)?, Os::Linux, "sync")?;
+    let files = [service.map(|text| (USER_UNIT, text.as_bytes())), environment.map(|text| (USER_ENV, text.as_bytes()))].into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(plan(LINUX_HOME, &[(daemon, sync_unit(), status)], &files, &[])?, vec![want], "fields: {fields}, unit: {service:?}, environment file: {environment:?}");
+    Ok(())
+}
+
+#[test]
+fn systemd_daemon_under_system_scope_is_planned_in_the_system_folders() -> Result<(), Box<dyn Error>> {
+    let daemon = daemon_of(&sync(r#","scope":"system""#)?, Os::Linux, "sync")?;
+    let files = held(&[("/etc/systemd/system/zirbana.tools.local.sync.service", SERVICE.as_bytes()), ("/var/lib/zirbana/daemons/zirbana.tools.local.sync.env", ENVIRONMENT.as_bytes())]);
+    // DESIGN 08.3[03] and [239]: `/etc/systemd/system`, and the environment file in `/var/lib/zirbana` of decision [205].
+    assert_eq!(plan(LINUX_HOME, &[(daemon, sync_unit(), Status::Unloaded)], &[], &[])?, vec![Change::Load { name: SYNC.to_owned(), files }], "a system daemon with no file");
+    Ok(())
+}
+
+#[rstest]
+#[case::property_list_no_row_wants(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local.old.plist"], vec![Change::Remove {
+    name: "zirbana.tools.local.old".to_owned(),
+    files: paths(&["/Users/dev/Library/LaunchAgents/zirbana.tools.local.old.plist"]),
+}])]
+#[case::system_property_list_no_row_wants(MAC_HOME, &["/Library/LaunchDaemons/zirbana.tools.local.old.plist"], vec![Change::Remove {
+    name: "zirbana.tools.local.old".to_owned(),
+    files: paths(&["/Library/LaunchDaemons/zirbana.tools.local.old.plist"]),
+}])]
+// A name's unit and environment file leave together.
+#[case::unit_and_environment_file_no_row_wants(
+    LINUX_HOME,
+    &["/home/dev/.config/systemd/user/zirbana.tools.local.old.service", "/home/dev/.zirbana/daemons/zirbana.tools.local.old.env"],
+    vec![Change::Remove {
+        name: "zirbana.tools.local.old".to_owned(),
+        files: paths(&["/home/dev/.config/systemd/user/zirbana.tools.local.old.service", "/home/dev/.zirbana/daemons/zirbana.tools.local.old.env"]),
+    }]
+)]
+#[case::environment_file_left_alone(LINUX_HOME, &["/home/dev/.zirbana/daemons/zirbana.tools.local.old.env"], vec![Change::Remove {
+    name: "zirbana.tools.local.old".to_owned(),
+    files: paths(&["/home/dev/.zirbana/daemons/zirbana.tools.local.old.env"]),
+}])]
+// The engine's own jobs share the shorter prefix and are never removed by it (DESIGN [240]).
+#[case::own_colima_job(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.colima.plist"], vec![])]
+#[case::own_tend_job(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.tend.plist"], vec![])]
+#[case::own_tend_timer(LINUX_HOME, &["/home/dev/.config/systemd/user/zirbana.tend.timer", "/home/dev/.config/systemd/user/zirbana.tend.service"], vec![])]
+#[case::another_backend(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.shop.local.old.plist"], vec![])]
+#[case::another_environment_of_its_backend(LINUX_HOME, &["/home/dev/.config/systemd/user/zirbana.tools.staging.old.service"], vec![])]
+// A prefix ends at its dot: `local-two` and `tools-x` begin with the text of `local` and `tools` alone.
+#[case::an_environment_whose_name_begins_with_its_own(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local-two.old.plist"], vec![])]
+#[case::a_backend_whose_name_begins_with_its_own(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.tools-x.local.old.plist"], vec![])]
+#[case::a_job_of_another_program(MAC_HOME, &["/Users/dev/Library/LaunchAgents/com.example.sync.plist"], vec![])]
+// A file named the prefix and one extension names no daemon, and neither does a word after the prefix that is no name (DESIGN [240]).
+#[case::file_named_its_prefix(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local.plist"], vec![])]
+#[case::word_that_is_no_name(MAC_HOME, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local.Old.plist"], vec![])]
+// A daemon's rotated logs leave with it, its name the first word after the prefix (DESIGN [236], [240]).
+#[case::rotated_logs_of_an_unwanted_daemon(
+    MAC_HOME,
+    &["/Users/dev/Library/LaunchAgents/zirbana.tools.local.web.plist", "/Users/dev/.zirbana/logs/zirbana.tools.local.web.log", "/Users/dev/.zirbana/logs/zirbana.tools.local.web.log.3"],
+    vec![Change::Remove {
+        name: "zirbana.tools.local.web".to_owned(),
+        files: paths(&[
+            "/Users/dev/Library/LaunchAgents/zirbana.tools.local.web.plist",
+            "/Users/dev/.zirbana/logs/zirbana.tools.local.web.log",
+            "/Users/dev/.zirbana/logs/zirbana.tools.local.web.log.3",
+        ]),
+    }]
+)]
+fn held_file_of_its_own_prefix_no_row_wants_is_removed_and_every_other_is_left(#[case] home: &str, #[case] files: &[&str], #[case] want: Vec<Change>) -> Result<(), Box<dyn Error>> {
+    let files = files.iter().map(|path| (*path, b"<held>".as_slice())).collect::<Vec<_>>();
+    assert_eq!(plan(home, &[], &files, &[])?, want, "DESIGN 08.4[02], [240]: held {files:?}");
+    Ok(())
+}
+
+#[test]
+fn loaded_job_whose_file_is_gone_is_removed() -> Result<(), Box<dyn Error>> {
+    let want = vec![Change::Remove { name: "zirbana.tools.local.web".to_owned(), files: BTreeSet::new() }];
+    // DESIGN [431]: a name the supervisor lists as loaded that no row wants and no held file carries is unloaded.
+    assert_eq!(plan(MAC_HOME, &[], &[], &["zirbana.tools.local.web"])?, want, "loaded `zirbana.tools.local.web`, nothing held");
+    Ok(())
+}
+
+#[rstest]
+// The engine's own jobs and other environments stay, whatever the supervisor lists (DESIGN [240]).
+#[case::own_job(&["zirbana.colima", "zirbana.tend"])]
+#[case::another_environment(&["zirbana.tools.staging.web"])]
+#[case::name_past_a_daemon_s(&["zirbana.tools.local.web.service"])]
+// A loaded name a row wants is that row's.
+#[case::wanted(&["zirbana.tools.local.sync"])]
+fn loaded_name_outside_the_prefix_or_wanted_is_no_removal(#[case] loaded: &[&str]) -> Result<(), Box<dyn Error>> {
+    let daemon = daemon_of(&sync("")?, Os::Macos, "sync")?;
+    let want = vec![Change::Unchanged { name: SYNC.to_owned() }];
+    assert_eq!(plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), RUNNING_JOB)], &[(AGENT, PLIST)], loaded)?, want, "DESIGN [240], [431]: loaded {loaded:?}");
+    Ok(())
+}
+
+#[test]
+fn daemon_whose_scope_changed_removes_its_old_file_before_its_change() -> Result<(), Box<dyn Error>> {
+    let daemon = daemon_of(&sync("")?, Os::Macos, "sync")?;
+    let old = "/Library/LaunchDaemons/zirbana.tools.local.sync.plist";
+    let want = vec![Change::Remove { name: SYNC.to_owned(), files: paths(&[old]) }, Change::Load { name: SYNC.to_owned(), files: held(&[(AGENT, PLIST)]) }];
+    // DESIGN [430]: wanted under user scope, its file held under system scope.
+    assert_eq!(plan(MAC_HOME, &[(daemon, Rendered::Launchd(PLIST.to_vec()), Status::Unloaded)], &[(old, PLIST)], &[])?, want, "held at {old}");
+    Ok(())
+}
+
+#[test]
+fn plan_of_no_daemon_and_no_file_is_empty() -> Result<(), Box<dyn Error>> {
+    assert_eq!(plan(MAC_HOME, &[], &[], &[])?, vec![], "no row and nothing held");
+    Ok(())
+}
+
+#[test]
+fn every_daemon_and_every_file_of_its_prefix_takes_one_change_in_byte_order_of_names() -> Result<(), Box<dyn Error>> {
+    // Rows written out of name order, so a plan in document order fails (rule [11] of `STANDARD.md` section 02).
+    let document = local(
+        r#"{"id":"daemon:sync","command":["/opt/sync/sync"]},
+           {"id":"daemon:net","command":["/opt/net/net"]},
+           {"id":"daemon:watch","command":["/opt/watch/watch"],"keep":{"start":"manual"}},
+           {"id":"daemon:cache","command":["/opt/cache/cache"]}"#,
+    )?;
+    let mut jobs = BTreeMap::from([("sync", ("<sync>", RUNNING_JOB)), ("net", ("<net>", RUNNING_JOB)), ("watch", ("<watch>", Status::Unloaded)), ("cache", ("<cache>", Status::Unloaded))]);
+    let wanted = resolved_daemons(&document, Os::Macos)?
+        .into_iter()
+        .map(|daemon| {
+            let name = daemon.id.name.to_string();
+            let (bytes, status) = jobs.remove(name.as_str()).ok_or_else(|| format!("no bytes and status for `{name}`"))?;
+            Ok::<_, Box<dyn Error>>((daemon, Rendered::Launchd(bytes.as_bytes().to_vec()), status))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let agents = |name: &str| format!("/Users/dev/Library/LaunchAgents/zirbana.{name}.plist");
+    let (sync, net, watch, cache, old) = (agents("tools.local.sync"), agents("tools.local.net"), agents("tools.local.watch"), agents("tools.local.cache"), agents("tools.local.old"));
+    let (colima, shop) = (agents("colima"), agents("shop.local.sync"));
+    let files = [(&sync, "<sync, edited>"), (&net, "<net>"), (&old, "<old>"), (&colima, "<colima>"), (&shop, "<shop>")].map(|(path, text)| (path.as_str(), text.as_bytes()));
+    let want = vec![
+        Change::Load { name: "zirbana.tools.local.cache".to_owned(), files: held(&[(cache.as_str(), b"<cache>")]) },
+        Change::Unchanged { name: "zirbana.tools.local.net".to_owned() },
+        Change::Remove { name: "zirbana.tools.local.old".to_owned(), files: paths(&[old.as_str()]) },
+        Change::Reload { name: "zirbana.tools.local.sync".to_owned(), files: held(&[(sync.as_str(), b"<sync>")]) },
+        Change::Write { name: "zirbana.tools.local.watch".to_owned(), files: held(&[(watch.as_str(), b"<watch>")]) },
+    ];
+    assert_eq!(plan(MAC_HOME, &wanted, &files, &[])?, want, "four rows of each kind, a stray file, and two files outside the prefix");
+    Ok(())
+}
+
 // --- [FOLDER]
 
 #[rstest]
@@ -515,10 +894,12 @@ fn every_signal_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
 #[case::log_under_system_scope(Scope::System, LINUX_HOME, Own::Log { name: "zirbana.tools.home.exporter" }, "/var/lib/zirbana/logs/zirbana.tools.home.exporter.log")]
 #[case::environment_file_under_user_scope(Scope::User, LINUX_HOME, Own::Environment { name: "zirbana.tools.local.sync" }, "/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env")]
 #[case::environment_file_under_system_scope(Scope::System, LINUX_HOME, Own::Environment { name: "zirbana.tools.home.exporter" }, "/var/lib/zirbana/daemons/zirbana.tools.home.exporter.env")]
+#[case::uploaded_binary_under_user_scope(Scope::User, MAC_HOME, Own::Upload { name: "zirbana.tools.local.sync", file: "syncd" }, "/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd")]
+#[case::own_copy_under_system_scope(Scope::System, LINUX_HOME, Own::Engine { version: "1.4.2" }, "/var/lib/zirbana/engine/1.4.2/zirbana")]
 #[case::deadline_under_user_scope(Scope::User, MAC_HOME, Own::Deadline { name: "zirbana.tools.local.search" }, "/Users/dev/.zirbana/deadlines/zirbana.tools.local.search")]
 #[case::deadline_under_system_scope(Scope::System, LINUX_HOME, Own::Deadline { name: "zirbana.tools.home.search" }, "/var/lib/zirbana/deadlines/zirbana.tools.home.search")]
 fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[case] home: &str, #[case] own: Own<'_>, #[case] want: &str) {
-    assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [226], [236], [239]: home {home}, want {want}");
+    assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [226], [236], [239], [241]: home {home}, want {want}");
 }
 
 // --- [LIFETIME]
@@ -671,5 +1052,32 @@ proptest! {
         let want = (moved * 20 > nanoseconds).then_some(later);
         prop_assert_eq!(renewed(deadline, now, time)?, want, "deadline {}, now {}, time {}ns", deadline, now, nanoseconds);
         prop_assert_eq!(renewed(later, now, time)?, None, "a second renewal of {} at {} for {}ns", later, now, nanoseconds);
+    }
+
+    /// Every wanted daemon and every name under the prefix that a held file alone carries take one change each, a load for an unloaded daemon and a
+    /// removal for a held name, in byte order of names, and a held name outside the prefix takes none (rule 11 of `STANDARD.md` section 02,
+    /// decisions 235 and 240).
+    #[test]
+    fn plan_names_each_wanted_and_each_stray_name_once_in_order(
+        wanted in btree_set("[a-z][a-z0-9]{0,5}", 0..5),
+        stray in btree_set("[a-z][a-z0-9]{0,5}", 0..5),
+        foreign in btree_set("[a-z][a-z0-9]{0,5}", 0..3),
+    ) {
+        let failed = |error: Box<dyn Error>| TestCaseError::fail(error.to_string());
+        let rows = wanted.iter().map(|name| format!(r#"{{"id":"daemon:{name}","command":["/opt/{name}"]}}"#)).collect::<Vec<_>>().join(",");
+        let daemons = local(&rows).map_err(|error| TestCaseError::fail(error.to_string())).and_then(|document| resolved_daemons(&document, Os::Macos).map_err(failed))?;
+        let jobs = daemons.into_iter().map(|daemon| (daemon, Rendered::Launchd(b"<wanted>".to_vec()), Status::Unloaded)).collect::<Vec<_>>();
+        let agent = |name: &str| format!("/Users/dev/Library/LaunchAgents/zirbana.{name}.plist");
+        let files = stray.iter().map(|name| agent(&format!("tools.local.{name}"))).chain(foreign.iter().map(|name| agent(&format!("shop.local.{name}")))).collect::<Vec<_>>();
+        let held_files = files.iter().map(|path| (path.as_str(), b"<held>".as_slice())).collect::<Vec<_>>();
+        let changes = plan(MAC_HOME, &jobs, &held_files, &[]).map_err(failed)?;
+        // The reference: a union of two sets, each name of it a load where a row wants it and a removal otherwise.
+        let want = wanted.union(&stray).map(|name| (format!("zirbana.tools.local.{name}"), wanted.contains(name))).collect::<Vec<_>>();
+        let got = changes.iter().map(|change| match change {
+            Change::Load { name, files: _ } => Ok((name.clone(), true)),
+            Change::Remove { name, files: _ } => Ok((name.clone(), false)),
+            Change::Reload { name: _, files: _ } | Change::Write { name: _, files: _ } | Change::Unchanged { name: _ } => Err(TestCaseError::fail(format!("unexpected change {change:?}"))),
+        }).collect::<Result<Vec<_>, _>>()?;
+        prop_assert_eq!(got, want, "wanted {:?}, stray {:?}, foreign {:?}", wanted, stray, foreign);
     }
 }

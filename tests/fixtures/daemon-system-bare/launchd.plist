@@ -16,6 +16,10 @@
 	</dict>
 	<key>Label</key>
 	<string>zirbana.tools.local.sync</string>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>System</string>
+	</array>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/opt/sync/sync</string>

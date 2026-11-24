@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::{SignedDuration, ToSpan as _};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_document::{Binary, Container, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Schema, Scope, decoded};
+use zirbana_document::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Program, Schema, Scope, decoded};
 use zirbana_types::{
     Attempts, By, Duration, ExecProbe, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Rule, Signal, Size, Start, Stop, Subject, TcpProbe,
 };
@@ -38,14 +38,14 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
             }],
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("sync")? },
-                command: nev!["/opt/sync/sync".to_owned(), "--watch".to_owned()],
+                command: CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--watch".to_owned()] },
                 binary: Binary::Present,
                 scope: None,
                 env: BTreeMap::new(),
                 cwd: None,
                 user: None,
                 limits: Limits::default(),
-                after: Vec::new(),
+                after: BTreeSet::new(),
                 logs: Logs::default(),
                 keep: Keep { start: Some(Start::Login), restart: Some(Restart::OnFailure), ..Keep::default() },
                 on: None,
@@ -82,14 +82,14 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
             }],
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("exporter")? },
-                command: nev!["exporter".to_owned()],
+                command: CommandLine { program: Program::Bare("exporter".to_owned()), arguments: Vec::new() },
                 binary: Binary::File("./bin/exporter".to_owned()),
                 scope: None,
                 env: BTreeMap::new(),
                 cwd: None,
                 user: None,
                 limits: Limits::default(),
-                after: Vec::new(),
+                after: BTreeSet::new(),
                 logs: Logs::default(),
                 keep: Keep {
                     restart: Some(Restart::Always),
@@ -171,6 +171,14 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::binary_file_as_a_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"file"}]}"#, "local.daemons[0].binary")]
 #[case::binary_file_without_its_path(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":null}}]}"#, "local.daemons[0].binary.file")]
 #[case::after_a_container(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["container:sync"]}]}"#, "local.daemons[0].after[0]")]
+// A daemon is after another once (open row [39] of `STANDARD.md` section 08).
+#[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after")]
+// A program holding `/` that does not begin with it is refused at its own item, and an argument at its own (DESIGN [383], [441]).
+#[case::program_from_a_folder_inside(r#"{"daemons":[{"id":"daemon:sync","command":["bin/sync","a"]}]}"#, "local.daemons[0].command[0]")]
+#[case::program_from_its_own_folder(r#"{"daemons":[{"id":"daemon:sync","command":["./sync"]}]}"#, "local.daemons[0].command[0]")]
+#[case::program_of_no_text(r#"{"daemons":[{"id":"daemon:sync","command":[""]}]}"#, "local.daemons[0].command[0]")]
+#[case::argument_that_is_no_text(r#"{"daemons":[{"id":"daemon:sync","command":["sync",5]}]}"#, "local.daemons[0].command[1]")]
+#[case::command_as_text(r#"{"daemons":[{"id":"daemon:sync","command":"sync"}]}"#, "local.daemons[0].command")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
 #[case::processors_of_a_daemon_past_the_most(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"cpus":65536}}]}"#, "local.daemons[0].limits.cpus")]
 #[case::no_open_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":0}}]}"#, "local.daemons[0].limits.files")]
@@ -395,20 +403,40 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
     ]}"#;
     let want = Daemon {
         id: Id { name: Name::try_new("sync")? },
-        command: nev!["sync".to_owned()],
+        command: CommandLine { program: Program::Bare("sync".to_owned()), arguments: Vec::new() },
         binary: Binary::Present,
         scope: Some(Scope::System),
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         cwd: Some("/srv/sync".to_owned()),
         user: Some("sync".to_owned()),
         limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: Some(NonZero::<u16>::MAX), files: Some(NonZero::<u32>::MAX) },
-        after: vec![Id { name: Name::try_new("net")? }],
+        after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
         logs: Logs { max: Size(const { NonZero::new(70_000_000).unwrap() }) },
         keep: Keep { start: Some(Start::Boot), ..Keep::default() },
         on: None,
     };
     assert_eq!(fault(fields)?.local.and_then(|local| local.daemons.into_iter().next()), Some(want), "local: {fields}");
     Ok(())
+}
+
+#[rstest]
+#[case::path_from_the_root(r#"["/opt/sync/sync","--x=./a"]"#, CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--x=./a".to_owned()] })]
+#[case::name_alone(r#"["sync"]"#, CommandLine { program: Program::Bare("sync".to_owned()), arguments: Vec::new() })]
+fn daemon_command_decodes_into_its_program_and_its_arguments(#[case] command: &str, #[case] want: CommandLine) -> Result<(), String> {
+    let fields = format!(r#"{{"daemons":[{{"id":"daemon:sync","command":{command}}}]}}"#);
+    let got = fault(&fields)?.local.and_then(|local| local.daemons.into_iter().next()).map(|daemon| daemon.command);
+    // DESIGN [441]: an argument holding `/` is kept as written, since the rule reads the program alone.
+    assert_eq!(got, Some(want), "command: {command}");
+    Ok(())
+}
+
+#[rstest]
+#[case::path_from_a_folder_inside("bin/sync")]
+#[case::path_from_its_own_folder("./sync")]
+#[case::path_ending_in_its_folder("sync/")]
+#[case::program_of_no_text("")]
+fn program_neither_a_name_nor_a_path_from_the_root_is_refused(#[case] text: &str) {
+    assert_eq!(text.parse::<Program>(), Err(Refusal::Value { rule: Rule::Program, found: text.to_owned() }), "DESIGN [441]: program {text:?}");
 }
 
 /// Each rule across fields a document of these `local` fields breaks, or `None` when it breaks none.
@@ -470,21 +498,6 @@ fn container_whose_lifetime_admits_its_restart_is_kept(#[case] lifetime: &str, #
 #[test]
 fn daemon_after_a_daemon_local_does_not_declare_is_refused_by_both() -> Result<(), Box<dyn core::error::Error>> {
     let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]},{"id":"daemon:net","command":["net"]}]}"#;
-    assert_eq!(
-        broken(fields)?,
-        Some(nev![Refusal::Unresolved {
-            subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? },
-            names: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("vpn")? },
-            within: Box::new(Subject::Local),
-        }]),
-        "local: {fields}"
-    );
-    Ok(())
-}
-
-#[test]
-fn daemon_after_one_undeclared_daemon_twice_is_refused_once() -> Result<(), Box<dyn core::error::Error>> {
-    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#;
     assert_eq!(
         broken(fields)?,
         Some(nev![Refusal::Unresolved {

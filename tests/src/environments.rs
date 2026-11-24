@@ -35,7 +35,9 @@ use proptest::arbitrary::any;
 use proptest::collection::vec;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_document::{Binary, Capacity, Container, Daemon, DocumentError, Environment, Hosting, Instance, Limits, Logs, Machine, Part, Place, Route, Scheduling, Serve, Set, Ssh, Target};
+use zirbana_document::{
+    Binary, Capacity, CommandLine, Container, Daemon, DocumentError, Environment, Hosting, Instance, Limits, Logs, Machine, Part, Place, Program, Route, Scheduling, Serve, Set, Ssh, Target,
+};
 use zirbana_types::{
     By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Rule, Size, Stop, Subject, ZoneId,
 };
@@ -239,14 +241,14 @@ fn production_containers_and_daemons_decode_as_written() -> Result<(), Box<dyn c
     assert_eq!(environment.containers, vec![search], "decisions [154], [196], and [386]: `on` and `port` of a container, its lifetime left out at its type's own");
     let exporter = Daemon {
         id: Id { name: Name::try_new("exporter")? },
-        command: nev!["exporter".to_owned()],
+        command: CommandLine { program: Program::Bare("exporter".to_owned()), arguments: Vec::new() },
         binary: Binary::File("./bin/exporter".to_owned()),
         scope: None,
         env: BTreeMap::new(),
         cwd: None,
         user: None,
         limits: Limits { memory: None, cpus: None, files: None },
-        after: Vec::new(),
+        after: BTreeSet::new(),
         logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep {
             restart: Some(Restart::Always),

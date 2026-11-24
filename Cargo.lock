@@ -2558,6 +2558,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zirbana-document",
  "zirbana-planner",
  "zirbana-resolver",
  "zirbana-types",

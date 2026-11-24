@@ -11,4 +11,4 @@ pub use account::{Account, Bucket, Capacity, Form, Member, Network, Repository, 
 pub use app::{App, Image, Process, Queue, Reference, Request, Setting, Source};
 pub use document::{Document, DocumentError, Schema, decoded};
 pub use environment::{Environment, Hosting, Instance, Machine, Part, Place, Route, Scheduling, Serve, Set, Ssh, Target};
-pub use local::{Binary, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Scope};
+pub use local::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, Scope};

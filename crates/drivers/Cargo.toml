@@ -23,6 +23,7 @@ tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "time"] }
+zirbana-document.workspace = true
 zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true

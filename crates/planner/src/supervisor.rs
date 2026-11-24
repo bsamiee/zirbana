@@ -1,11 +1,12 @@
 //! Each daemon of `local` under the supervisor of its host, and the files and lifetimes the engine keeps on a host.
 //!
-//! The bytes of a daemon's launchd property list and the text of its systemd unit, which a driver compares with what it reads on disk (decision 235),
-//! the status `launchctl list` printed, where the engine keeps each of its own files, and the renewal of an expiring container's deadline.
+//! The bytes of a daemon's launchd property list and the text of its systemd unit, the status each supervisor printed of a job, the plan of a host's
+//! daemons against the files and status a driver read (decision 235), where the engine keeps each of its own files, and the renewal of an expiring
+//! container's deadline.
 
 use core::iter;
 use core::num::{NonZero, ParseIntError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +15,8 @@ use jiff::{Span, Timestamp};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use zirbana_document::{Daemon, Limits, Scope};
-use zirbana_resolver::Keep;
-use zirbana_types::{Attempts, Duration, Name, Ready, Refusal, Restart, Size, Stop};
+use zirbana_resolver::{Keep, Os};
+use zirbana_types::{Attempts, Duration, Name, Ready, Refusal, Restart, Size, Start, Stop};
 
 use crate::docker::TIME;
 
@@ -26,7 +27,14 @@ pub struct Unit {
     pub environment: String,
 }
 
-/// What `launchctl list <label>` printed of a job (decision 233).
+/// What a host's supervisor reads for one daemon: the bytes of its property list on a Mac, or its unit on Linux.
+#[derive(Debug)]
+pub enum Rendered {
+    Launchd(Vec<u8>),
+    Systemd(Unit),
+}
+
+/// The status of a job, as `launchctl list <label>` (decision 233) or `systemctl show` (decision 421) printed it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     /// Loaded in no domain the reading reached.
@@ -44,13 +52,43 @@ pub enum Status {
     },
 }
 
-/// A reading of `launchctl list` that states no status: an exit other than 0 and 113, or output with neither key (decision 233).
+/// A reading of a supervisor's command that states no status, naming that command, `launchctl list <label>` or `systemctl show <unit>`, with its
+/// exit and output (decisions 233 and 421).
 #[derive(Debug, thiserror::Error)]
-#[error("`launchctl list {label}` exited {exit} with no status of its job: {output}")]
+#[error("`{command}` exited {exit} with no status of its job: {output}")]
 pub struct ParseStatusError {
-    label: String,
+    command: String,
     exit: i32,
     output: String,
+}
+
+/// One change of a host's daemons, each `name` a daemon's `zirbana.<backend>.<environment>.<name>` and `files` every file its supervisor reads,
+/// by path, with its bytes (decisions 235 and 405).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Write each file and load the job.
+    Load {
+        name: String,
+        files: BTreeMap<PathBuf, Vec<u8>>,
+    },
+    /// Write each file and load the job again under them, enabling nothing.
+    Reload {
+        name: String,
+        files: BTreeMap<PathBuf, Vec<u8>>,
+    },
+    /// Write each file and leave the job unloaded.
+    Write {
+        name: String,
+        files: BTreeMap<PathBuf, Vec<u8>>,
+    },
+    Unchanged {
+        name: String,
+    },
+    /// Unload the job and remove each of these files.
+    Remove {
+        name: String,
+        files: BTreeSet<PathBuf>,
+    },
 }
 
 /// One of the engine's own files in its folder on a host, each `name` a daemon's, `zirbana.<backend>.<environment>.<name>`.
@@ -62,6 +100,10 @@ pub enum Own<'name> {
     Log { name: &'name str },
     /// A daemon's variables, as systemd reads them.
     Environment { name: &'name str },
+    /// A daemon's uploaded binary, by its file's name.
+    Upload { name: &'name str, file: &'name str },
+    /// The engine's own copy of this version.
+    Engine { version: &'name str },
     /// The renewed deadline of an expiring container, by Docker's name for it (decision 226).
     Deadline { name: &'name str },
 }
@@ -86,7 +128,8 @@ pub enum RenewalError {
 /// in byte order of its keys (decision 230).
 ///
 /// Where the daemon states none it holds the `PATH` of decision 232, the engine's folder as its folder, and no user (decision 391), and `command`
-/// is written as given.
+/// is written as given. A user's job loads in each of its domains, `gui/<uid>` and `user/<uid>`, by the session types `Aqua` and `Background`,
+/// and a system's job by `System`, since launchd refuses a job whose list names another domain's session.
 pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<Vec<u8>> {
     /// One value of a property list.
     enum Value<'job> {
@@ -118,7 +161,7 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, S
         id: _,
         command,
         binary: _,
-        scope: _,
+        scope,
         env: _,
         cwd: _,
         user,
@@ -143,7 +186,20 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, S
             },
         ),
         ("Label", Some(Value::String(&name))),
-        ("ProgramArguments", Some(Value::Array(command.iter().map(String::as_str).map(Value::String).collect()))),
+        (
+            "LimitLoadToSessionType",
+            Some(Value::Array(
+                match scope {
+                    Scope::User => ["Aqua", "Background"].as_slice(),
+                    Scope::System => ["System"].as_slice(),
+                }
+                .iter()
+                .copied()
+                .map(Value::String)
+                .collect(),
+            )),
+        ),
+        ("ProgramArguments", Some(Value::Array(iter::once(command.program.as_ref()).chain(command.arguments.iter().map(String::as_str)).map(Value::String).collect()))),
         ("RunAtLoad", Some(Value::Bool(true))),
         ("SoftResourceLimits", files()),
         ("StandardErrorPath", Some(Value::String(&log))),
@@ -167,7 +223,9 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, S
 /// The unit of a daemon and its environment file.
 ///
 /// Each time is in whole seconds, each size in bytes, a signal is `SIG` and its name, and each daemon it starts after is its unit's name (decision
-/// 382), with the backoff of section 08.2 and the quoting of decision 384.
+/// 382), with the backoff of section 08.2 and the quoting of decision 384, a line break and a carriage return inside a quoted argument written
+/// as the escapes `\n` and `\r`, since systemd ends a line of a unit at either, and `$` of the program written once, since systemd runs its path
+/// as written.
 ///
 /// Where the daemon states none it holds the `PATH` of decision 232, the engine's folder as its folder, and no user (decision 391), and `command`
 /// is written as given.
@@ -197,8 +255,13 @@ pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, ho
     let quoted = |text: &str| {
         if text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=-".contains(&byte)) { text.to_owned() } else { format!(r#""{}""#, text.replace('\\', r"\\").replace('"', r#"\""#)) }
     };
-    // Every argument doubles `$` and `%`, which systemd expands in a command line alone, and an empty one is quoted, else it would be none.
-    let arguments = command.iter().map(|argument| if argument.is_empty() { r#""""#.to_owned() } else { quoted(argument).replace('$', "$$").replace('%', "%%") });
+    // Every argument doubles `$` and `%`, which systemd expands in a command line alone, and an empty one is quoted, else it would be none. The
+    // program doubles `%` alone, since systemd expands specifiers in the path it runs and no variable.
+    let arguments = command
+        .arguments
+        .iter()
+        .map(|argument| if argument.is_empty() { r#""""#.to_owned() } else { quoted(argument).replace('$', "$$").replace('%', "%%").replace('\n', r"\n").replace('\r', r"\r") });
+    let arguments = iter::once(quoted(command.program.as_ref()).replace('%', "%%")).chain(arguments);
     let service = [
         Some(format!(
             "Type={}",
@@ -251,7 +314,90 @@ pub fn status(label: &str, exit: i32, output: &str) -> Result<Status, ParseStatu
             Ok(NonZero::new(low & 0x7F).map_or(Status::Exited { code }, |signal| Status::Signalled { signal }))
         }
         (0, Some(Err(ParseIntError { .. })), _) | (0, None, Some(Err(ParseIntError { .. })) | None) | (i32::MIN..=-1 | 1..=112 | 114..=i32::MAX, _, _) =>
-            Err(ParseStatusError { label: label.to_owned(), exit, output: output.to_owned() }),
+            Err(ParseStatusError { command: format!("launchctl list {label}"), exit, output: output.to_owned() }),
+    }
+}
+
+/// The status of a unit from what `systemctl show` printed of `MainPID`, `ExecMainCode`, and `ExecMainStatus`, and its exit (decision 421).
+///
+/// A main process is running, code 0 with none is not loaded, code 1 an exit of `ExecMainStatus`, codes 2 and 3 a signal of it, and any other
+/// code, exit, or output fails the reading.
+pub fn unit_status(unit: &str, exit: i32, output: &str) -> Result<Status, ParseStatusError> {
+    let value = |key: &str| output.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='));
+    let failed = || ParseStatusError { command: format!("systemctl show {unit}"), exit, output: output.to_owned() };
+    match (exit, value("MainPID").map(str::parse::<u32>), value("ExecMainCode").map(str::parse::<u8>), value("ExecMainStatus").map(str::parse::<u8>)) {
+        (0, Some(Ok(pid)), Some(Ok(code)), Some(Ok(status))) => match (NonZero::new(pid), code) {
+            (Some(pid), _) => Ok(Status::Running { pid }),
+            (None, 0) => Ok(Status::Unloaded),
+            (None, 1) => Ok(Status::Exited { code: status }),
+            (None, 2 | 3) => NonZero::new(status).map(|signal| Status::Signalled { signal }).ok_or_else(failed),
+            (None, 4..=u8::MAX) => Err(failed()),
+        },
+        (i32::MIN..=-1 | 1..=i32::MAX, _, _, _)
+        | (0, None | Some(Err(ParseIntError { .. })), _, _)
+        | (0, _, None | Some(Err(ParseIntError { .. })), _)
+        | (0, _, _, None | Some(Err(ParseIntError { .. }))) => Err(failed()),
+    }
+}
+
+/// The plan of the daemons of `environment` of `backend` on a host: one change per daemon's name, in byte order of names.
+///
+/// Each wanted daemon comes beside what its supervisor reads and the status of its job, `held` holds each file the driver read with its bytes, and
+/// `loaded` each name the supervisor lists as loaded (decision 431). A daemon's bytes differ where a file its supervisor reads is absent from
+/// `held` or holds other bytes, and its job is loaded where its status is any but `Unloaded`: a loaded job whose bytes differ is reloaded, an
+/// unloaded one loaded, and a manual one written and left unloaded (decisions 233, 235, and 405). A name under `zirbana.<backend>.<environment>.`
+/// that a held file or `loaded` carries and no daemon wants is removed, a file carrying the first dot-free word after that prefix, where it is a
+/// `Name` (decision 240), and a held file of a wanted name at a path its files lack is removed before its change (decision 430).
+#[must_use]
+pub fn planned(backend: &Name, environment: &Name, home: &Path, wanted: &[(Daemon<Keep, Scope>, Rendered, Status)], held: &BTreeMap<PathBuf, Vec<u8>>, loaded: &BTreeSet<String>) -> Vec<Change> {
+    let prefix = prefixed(backend, environment);
+    // A word after the prefix that is no name carries no daemon's name (decision 240), and a name refuses nothing else.
+    let under = |word: &str| match Name::try_new(word) {
+        Ok(name) => Some(format!("{prefix}{name}")),
+        Err(Refusal::Value { rule: _, found: _ } | Refusal::Duplicate { .. } | Refusal::Unresolved { .. } | Refusal::Unhonored { .. } | Refusal::Cycle { .. }) => None,
+    };
+    let listed = loaded.iter().filter_map(|name| Some((under(name.strip_prefix(&prefix)?)?, None)));
+    let carrying = held.keys().filter_map(|path| Some((under(path.file_name()?.to_str()?.strip_prefix(&prefix)?.split_once('.')?.0)?, Some(path.clone()))));
+    let mut carried = listed.chain(carrying).fold(BTreeMap::<String, BTreeSet<PathBuf>>::new(), |mut carried, (name, path)| {
+        carried.entry(name).or_default().extend(path);
+        carried
+    });
+    let mut plan = wanted
+        .iter()
+        .map(|(daemon, rendered, status)| {
+            let name = named(backend, environment, &daemon.id.name);
+            // Every file the daemon's supervisor reads: its property list, or its unit beside its environment file (decision 239).
+            let files = match rendered {
+                Rendered::Launchd(bytes) => BTreeMap::from([(folder(Os::Macos, daemon.scope, home).join(format!("{name}.plist")), bytes.clone())]),
+                Rendered::Systemd(Unit { service, environment: variables }) => BTreeMap::from([
+                    (folder(Os::Linux, daemon.scope, home).join(format!("{name}.service")), service.clone().into_bytes()),
+                    (kept(daemon.scope, home, Own::Environment { name: &name }), variables.clone().into_bytes()),
+                ]),
+            };
+            let differ = files.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
+            let strays = carried.remove(&name).unwrap_or_default().into_iter().filter(|path| !files.contains_key(path)).collect::<BTreeSet<_>>();
+            let change = match (*status == Status::Unloaded, differ, daemon.keep.start == Start::Manual) {
+                (false, true, _) => Change::Reload { name: name.clone(), files },
+                (true, _, false) => Change::Load { name: name.clone(), files },
+                (true, true, true) => Change::Write { name: name.clone(), files },
+                (false, false, _) | (true, false, true) => Change::Unchanged { name: name.clone() },
+            };
+            (name.clone(), [(!strays.is_empty()).then_some(Change::Remove { name, files: strays }), Some(change)])
+        })
+        .collect::<BTreeMap<_, _>>();
+    plan.extend(carried.into_iter().map(|(name, strays)| (name.clone(), [Some(Change::Remove { name, files: strays }), None])));
+    plan.into_values().flatten().flatten().collect()
+}
+
+/// The folder of a host's supervisor files under a scope: `~/Library/LaunchAgents` or `/Library/LaunchDaemons` on a Mac, and
+/// `~/.config/systemd/user` or `/etc/systemd/system` on Linux (section 08.3 row 03).
+#[must_use]
+pub fn folder(os: Os, scope: Scope, home: &Path) -> PathBuf {
+    match (os, scope) {
+        (Os::Macos, Scope::User) => home.join("Library/LaunchAgents"),
+        (Os::Macos, Scope::System) => PathBuf::from("/Library/LaunchDaemons"),
+        (Os::Linux, Scope::User) => home.join(".config/systemd/user"),
+        (Os::Linux, Scope::System) => PathBuf::from("/etc/systemd/system"),
     }
 }
 
@@ -267,6 +413,8 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Own::Folder => folder,
         Own::Log { name } => folder.join(format!("logs/{name}.log")),
         Own::Environment { name } => folder.join(format!("daemons/{name}.env")),
+        Own::Upload { name, file } => folder.join(format!("daemons/{name}/{file}")),
+        Own::Engine { version } => folder.join(format!("engine/{version}/zirbana")),
         Own::Deadline { name } => folder.join(format!("deadlines/{name}")),
     }
 }
@@ -299,8 +447,12 @@ pub fn renewal(record: Option<&Record>, deadline: Timestamp, container: &Contain
     })
 }
 
+/// The prefix of each daemon's name of an environment of a backend, `zirbana.<backend>.<environment>.` (section 08.4).
+#[must_use]
+pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("zirbana.{backend}.{environment}.") }
+
 /// A daemon's name, `zirbana.<backend>.<environment>.<name>`, as launchd label and unit name (section 08.4).
-fn named(backend: &Name, environment: &Name, name: &Name) -> String { format!("zirbana.{backend}.{environment}.{name}") }
+fn named(backend: &Name, environment: &Name, name: &Name) -> String { format!("{}{name}", prefixed(backend, environment)) }
 
 /// A daemon's name, the log both its outputs go to (decision 236), and the folder it runs in: its own, or the engine's folder for its scope
 /// (decision 391).
