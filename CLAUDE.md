@@ -4,12 +4,30 @@ Zirbana is a software development kit for a whole backend, with a Rust engine. `
 
 ## [01]-[RESUME]
 
-At the start of a session and after each compaction of context, before any edit:
+At session start and after each compaction, before any edit, with context kept under 300,000 tokens:
 
-1. Read `docs/STANDARD.md` whole, then `docs/BRIEF.md` and `docs/SHAPE.md`, then the sections of `docs/DESIGN.md` and `docs/ARCHITECTURE.md` the open phase names
-2. Load the `rust:coding` skill and read every reference file of it the open phase touches, then load `code:refactor` and `code:test`
-3. Run `mise run gate`, and read `git status` and `git log --oneline -15`
-4. Find the open cell in section 06 of `docs/STANDARD.md`, and continue that lane of that phase
+1. Read `docs/STANDARD.md`, `docs/BRIEF.md`, `docs/SHAPE.md`, `docs/ARCHITECTURE.md`, and `docs/DESIGN.md` whole
+2. Read under `docs/research` only files an open phase names below, agents read the others
+3. Load `rust:coding` with each reference an open phase touches, then `code:refactor` and `code:test`, and `writing:prose` before a document edit
+4. Read `git status --short`, `git log --oneline -15`, running agents through `ListAgents`, and unread reports in the scratchpad
+5. Find open cells in section 06 of `docs/STANDARD.md`, continue each, and fill every free slot of section 03
+6. Run `mise run gate` on an export of `HEAD` (`git archive HEAD | tar -x -C <scratch>`) while agents hold uncommitted work
+
+Research files by phase:
+
+| [INDEX] | [PHASE]                   | [FILE]                                           |
+| :-----: | :------------------------ | :----------------------------------------------- |
+|  [01]   | [03] Shapes               | `shapes.md`                                      |
+|  [02]   | [04] Catalog and resolver | `resolver.md`                                    |
+|  [03]   | [05] This computer        | `builder-review.md`, `engine-and-sdk.md`         |
+|  [04]   | [06] Parts                | `postgres-19.md`                                 |
+|  [05]   | [07] One machine          | `build-input.md`                                 |
+|  [06]   | [W1] to [W3] Worker       | `worker-contract.md`, `packaging-and-workers.md` |
+|  [07]   | Crate choice, any phase   | `crates.md`, `versions.md`                       |
+|  [08]   | Repository structure      | `rust-architecture.md`                           |
+
+- Reports and diffs are read when acted on, a report through `jq -r .response <report>.json`
+- Agents read whole files for the directing session wherever a summary serves, and return facts by `path:line`
 
 ## [02]-[RULES]
 
@@ -27,25 +45,51 @@ At the start of a session and after each compaction of context, before any edit:
 
 ## [03]-[TEAM]
 
-Up to five Opus agents and five `agy` runs work at a time, each fresh and each on one scoped task. A lane that can move never waits on a free slot being filled elsewhere, and no agent is started to redo work another holds.
+Three groups work at once, each agent fresh and on one scoped task:
 
-| [INDEX] | [TASK]  | [RUN_BY] | [DOES]                                                                                | [BRIEF]                     |
-| :-----: | :------ | :------- | :------------------------------------------------------------------------------------ | :-------------------------- |
-|  [01]   | Front   | Opus     | Builds one slice test-first                                                           | `.claude/briefs/front.md`   |
-|  [02]   | Ahead   | Opus     | Writes the next slice's tests from the specs, unwired, while the current one is built | `.claude/briefs/ahead.md`   |
-|  [03]   | Rebuild | Opus     | Rebuilds named files it did not write, with no report to follow                       | `.claude/briefs/rebuild.md` |
-|  [04]   | Review  | `agy`    | Reads three or four files in depth and reports code changes by `path:line`            | `.claude/briefs/review.md`  |
-|  [05]   | Tests   | `agy`    | Reads test files as detectors and reports each test's source and break                | `.claude/briefs/tests.md`   |
-|  [06]   | Land    | Opus     | Lands one report: applies, betters, or refuses each finding                           | `.claude/briefs/land.md`    |
-|  [07]   | Prose   | Opus     | Corrects the documents with `writing:prose` after each phase lands, adding nothing    | `.claude/briefs/prose.md`   |
+| [INDEX] | [GROUP]  | [SLOTS]                           | [WORK]                                                                      |
+| :-----: | :------- | :-------------------------------- | :-------------------------------------------------------------------------- |
+|  [01]   | Phases   | One agent per slice that can run  | Front and ahead tasks of every phase section 06 of `docs/STANDARD.md` opens |
+|  [02]   | Behind   | Five Opus agents, five `agy` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
+|  [03]   | Research | Two or three Opus agents          | Research tasks: newest facts for open and coming phases                     |
 
-- A brief is sent as it is written, with the target appended after its last line: files, a report path, or a slice with its decisions. No other sentence is added, so every pass of one kind reads one instruction
-- An Opus agent is told to read its brief file and follow it. An `agy` run takes the brief as its prompt: `agy -p "$(cat .claude/briefs/review.md) <target>" --disable-slash-commands --model gemini-4-neon --effort xhigh --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --print-timeout 60m > <report>.json`, and its report is `.response` of that file
-- Agents work in this checkout, never in a worktree: a brief names the files an agent owns, and no two running agents own one file
-- An agent runs the checks of its own crate (`cargo clippy -p`, `cargo nextest run -p`), and leaves the full gate, the census, and the commit to the session that directs it
-- An agent never runs `git add -A`, `git commit`, or a command that rewrites files it does not own
-- The directing session reads every returned diff line by line against `docs/STANDARD.md` and commits each lane on its own: on the checks of the lane's crates while other agents hold work in the checkout, and on `mise run gate` at each quiet point and before a phase's front lane is marked landed
-- A file fresh from the front lane takes a rebuild by an Opus agent that did not write it, and a file rebuilt once takes review and landing passes after that, as often as a slot is free. No file is finished, and section 06 of `docs/STANDARD.md` shows which have had no pass
-- Review and landing are two agents: `agy` reads and reports, and one Opus agent lands that report. The landing agent explores nothing again: it applies what is right, refuses in writing what is wrong, and does better where a stronger form exists, with fewer lines, types, and public items, and more depth
-- Tests are reviewed as code is: a test that cannot fail is deleted, never kept, and tests of a slice are written ahead of its code where the specs and the slice before it fix their form
-- Work is sequential where one slice reads another's types and parallel everywhere else: section 06 of `docs/STANDARD.md` states which phases and slices run beside each other
+| [INDEX] | [TASK]   | [RUN_BY] | [DOES]                                                                             | [BRIEF]                      |
+| :-----: | :------- | :------- | :--------------------------------------------------------------------------------- | :--------------------------- |
+|  [01]   | Front    | Opus     | Builds one slice test-first                                                        | `.claude/briefs/front.md`    |
+|  [02]   | Ahead    | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built | `.claude/briefs/ahead.md`    |
+|  [03]   | Rebuild  | Opus     | Rebuilds named files it did not write, with no report to follow                    | `.claude/briefs/rebuild.md`  |
+|  [04]   | Review   | `agy`    | Reads three or four files in depth and reports code changes by `path:line`         | `.claude/briefs/review.md`   |
+|  [05]   | Tests    | `agy`    | Reads test files as detectors and reports each test's source and break             | `.claude/briefs/tests.md`    |
+|  [06]   | Land     | Opus     | Applies, betters, or refuses each finding of one report                            | `.claude/briefs/land.md`     |
+|  [07]   | Prose    | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing          | `.claude/briefs/prose.md`    |
+|  [08]   | Research | Opus     | Reads newest sources for one question and writes facts into `docs/research`        | `.claude/briefs/research.md` |
+
+Dispatch:
+- Briefs go out unchanged with their target appended: files, a report path, or a slice with its decisions
+- Opus agents are told to read their brief file and follow it
+- `agy` runs take a brief as prompt: `agy -p "$(cat .claude/briefs/<brief>.md) <target>" --disable-slash-commands --model gemini-4-neon --effort xhigh --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --print-timeout 60m > <report>.json`
+- Agents work in this checkout, never in a worktree, and no two running agents own one file
+- Agents run their own crate's checks (`cargo clippy -p`, `cargo nextest run -p`), and never `git add`, `git commit`, or `mise run gate`
+
+Phases:
+- Slices run in order where one reads another's types, and at once everywhere else, as section 06 of `docs/STANDARD.md` states
+- While one phase is built, its successor is prepared: a research task inventories its specs with gaps and contradictions
+- The directing session then closes each gap as a decision in `docs/DESIGN.md`, and an ahead task writes that phase's tests
+- Front tasks of a prepared phase start the moment its predecessor's types are committed
+
+Behind:
+- Passes remove, rebuild, and deepen: hand-written code a crate provides, text standing for a kind, and each type no consumer reads go
+- No pass adds a type, a public item, or a line without a capability of the specs it gives
+- Files fresh from a front task take one rebuild by an Opus agent that did not write them
+- Rebuilt files take review and land passes for as long as a slot is free, and no file is finished
+- Tests take the same passes: a test that cannot fail is deleted, and expected values come from specs
+- Land tasks explore nothing again: each finding is applied, bettered by a stronger form, or refused with a fact
+
+Research:
+- Researchers read existing documents first, then newest sources: PostgreSQL and its extensions, crates, tools, and peers
+- Crates a researcher finds enter the ledger as named rows, and the next review and rebuild of that concern apply them
+- Facts that contradict a governing document are reported, and the directing session corrects that document
+
+Commits:
+- The directing session reads each returned diff line by line against `docs/STANDARD.md` and commits it at once
+- A task's commit rests on its crates' checks while other agents hold work, and on the full gate over an export of `HEAD` after
