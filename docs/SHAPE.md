@@ -421,10 +421,13 @@ App code touches this product through typed names of its variables, and through 
 
 ```typescript
 // apps/portfolio/src/server.ts
+import postgres from 'postgres';
+import { S3Client } from '@aws-sdk/client-s3';
 import { resources } from './zirbana/resources.ts';
 
-const { db, logLevel } = resources();
-db.url;                    // string
+const { db, files } = resources();
+await using sql = postgres(db.poolUrl);
+const s3 = new S3Client({ ...files, credentials: files });
 db.port;                   // number
 db.poolURL;                // compile error
 ```
@@ -440,11 +443,20 @@ db.poolURL;                // compile error
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
 - Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, `backend` for Rust, which holds a `.gitignore` of `*`
 - Each file exports `resources()`, one record per `needs` key and setting read at its call, and `fixtures`, each key's declared part value
+- Records hold values alone, and app code builds each client it chooses from them, owns it, and closes it
+- `resources()` fails once, naming every variable missing or malformed
+- Records printed or logged show no password, URL, key, or secret, and app code reads each as plain text
+- Cache records hold their key prefix, which app code passes to its client or writes before each key
+- Bucket records hold path-style addressing where their language's client needs it, and TypeScript's the checksum setting of a presigned upload
 - TypeScript apps import `zirbana/resources.ts` from the folder their `tsconfig.json` names as `rootDir`, or from their own folder where it names none
 - C# apps compile `zirbana/Zirbana.g.cs` beside their `dotnet` source's project file through the SDK's default glob, with no package of this product, its `public` types in the app's root namespace, which the file's own `global using` brings into every file of the app
 - .NET configuration reads each name as one flat key (`builder.Configuration["ZIRBANA_DB_URL"]`), since only `__` forms a section
-- Rust apps declare `mod backend;` in the root file of their `rust` source's binary, over `backend/mod.rs` beside that file, so `zirbana` names the crate of fixtures alone
-- `backend/mod.rs` opens with `#![allow(dead_code)]`, and a field a program leaves unread fails no build under `-D warnings`
+- C# app code reads `Resources.Load(builder.Configuration)` in a host and `Resources.Load()` elsewhere
+- C# records give the connection strings Npgsql and both Valkey clients read
+- Rust apps declare `#[rustfmt::skip] mod backend;` in their binary's root, over `backend/mod.rs` beside it, leaving `zirbana` to the fixtures' crate
+- Rust apps with a library declare `#[rustfmt::skip] pub mod backend;` in the library's root instead, which their integration tests reach
+- `backend/mod.rs` opens with an `allow(dead_code)` and its `reason` and documents every item, passing `-D warnings` and `missing_docs`
+- Rust apps whose package, a dependency, or a module of their own is named `backend` are refused by name
 - Python apps import `<package>.zirbana`, a folder inside the package their `pyproject.toml` names, under `src/` or at their folder's root
 - Names the declaration lacks, another app's or a misspelling, are refused at their access in any program, and no builder holds a type parameter for them
 - Each app's file is written from the document alone, so an app in another language than its definition reads it the same way
@@ -452,7 +464,7 @@ db.poolURL;                // compile error
 - Clones before their first command lack each file, and every import of one fails until a command runs
 - No project commits a file of these, and no stale check of one runs in CI
 - Image builds take each app's file from the engine
-- Generated code holds names alone, reads environment variables, imports no package of this product, and returns plain data
+- Generated code holds names alone, reads environment variables, imports no package of this product or of a store's client, and returns plain data
 
 ### [05.2]-[WORKER]
 
@@ -588,6 +600,7 @@ public sealed class DbTests
     public async Task HoldsVectors()
     {
         await using var db = await Fixture(Fixtures.Db);
+        await using var host = new WebApplicationFactory<Program>().WithWebHostBuilder(b => { foreach (var (name, value) in db) b.UseSetting(name, value); });
     }
 }
 ```
@@ -596,6 +609,8 @@ public sealed class DbTests
 - The engine starts and removes it, and no second container library enters a project
 - Fixtures by key are the declared part value, plain data: `fixtures.<key>` of the app's file, in every language
 - C# tests sit in `namespace <App>.Tests;` and read `Fixtures` of their app's file with no `using`
+- Fixtures answer values a test passes where app code passes a record
+- Fixture values fit a TypeScript interface, build Python's record class, reach a C# host through `UseSetting`, and build a Rust record through `read`
 - `fixture` and the engine that starts it arrive with `zirbana` as a development dependency, in every language
 - A `postgres` fixture is by default a fresh database per test on one server per test run, made from a template
 - `instance: 'own'` gives a test a container of its own for that scope, for a test that stops a server or cuts its network
@@ -663,7 +678,7 @@ Typed variables and the worker library exist in every app language from the firs
 ```python
 import asyncio
 from zirbana_worker import queue, run, send, worker
-from .zirbana import resources
+from ingest.zirbana import resources
 
 r = resources()
 uploads = queue(r.uploads, Upload)
@@ -688,7 +703,8 @@ await Run(resize);
 ```
 
 - Apps of every language read the same names from the file the engine writes from the document
-- A Rust program uses the worker crate directly, with no binding between it and the core
+- Python app code imports `<package>.zirbana`, an app with no package naming its project, since a relative import runs inside a package alone
+- Rust programs use the worker crate directly, with no binding between it and the core, on a stable toolchain, since the crate enables no feature gate
 
 ## [08]-[FLOWS]
 
@@ -838,6 +854,7 @@ C#, in an app's project file and in its test project:
 - On npm it is a per-platform package beneath `zirbana`, run as `npx zirbana`
 - On PyPI it is the binary inside one platform wheel, run as `uv run zirbana`
 - On NuGet `Zirbana` is one library package that holds the engine, a C# definition runs as `dotnet backend.cs plan`, and no .NET tool is installed
+- On crates.io `zirbana` depends by target on a crate per platform holding the engine, and a Rust test finds the engine on `PATH` until those publish
 - A C# definition names `Zirbana` on its own first line, and a C# test project adds it with `PrivateAssets="all"`
 - Precedent: Prisma, Drizzle, and Trigger.dev place a tool package in development dependencies and a library package in production dependencies of one manifest, Dagster does so in a Python `dev` group, and Temporal names its packages by role, as `research/packaging-and-workers.md` records
 - The workflow file is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form
