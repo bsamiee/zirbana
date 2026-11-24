@@ -161,15 +161,15 @@ expression: members
   },
   "zirbana-worker": {
     "dependencies": 5,
-    "files": 6,
-    "lines": 276,
+    "files": 3,
+    "lines": 320,
     "structs": 2,
     "enums": 3,
-    "variants": 8,
+    "variants": 10,
     "traits": 0,
     "aliases": 0,
-    "functions": 14,
-    "public": 12
+    "functions": 16,
+    "public": 14
   },
   "zirbana-worker-c": {
     "dependencies": 1,

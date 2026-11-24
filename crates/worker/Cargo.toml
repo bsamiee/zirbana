@@ -5,10 +5,6 @@ edition.workspace = true
 description = "Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them"
 publish = false
 
-[features]
-postgres = []
-valkey = []
-
 [dependencies]
 croner.workspace = true
 jiff.workspace = true
