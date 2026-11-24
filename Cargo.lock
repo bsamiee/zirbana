@@ -1986,16 +1986,6 @@ version = "0.0.0"
 dependencies = [
  "bollard",
  "futures",
- "zirbana-store",
- "zirbana-types",
-]
-
-[[package]]
-name = "zirbana-executor"
-version = "0.0.0"
-dependencies = [
- "zirbana-planner",
- "zirbana-types",
 ]
 
 [[package]]
@@ -2049,13 +2039,6 @@ dependencies = [
  "nonempty-collections",
  "zirbana-catalog",
  "zirbana-document",
- "zirbana-types",
-]
-
-[[package]]
-name = "zirbana-store"
-version = "0.0.0"
-dependencies = [
  "zirbana-types",
 ]
 
@@ -2116,27 +2099,6 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "thiserror",
-]
-
-[[package]]
-name = "zirbana-worker-c"
-version = "0.0.0"
-dependencies = [
- "zirbana-worker",
-]
-
-[[package]]
-name = "zirbana-worker-napi"
-version = "0.0.0"
-dependencies = [
- "zirbana-worker",
-]
-
-[[package]]
-name = "zirbana-worker-py"
-version = "0.0.0"
-dependencies = [
- "zirbana-worker",
 ]
 
 [[package]]

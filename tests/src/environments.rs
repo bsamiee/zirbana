@@ -194,7 +194,7 @@ fn owned_machine_of_host_alone_decodes_as_written() -> Result<(), Box<dyn core::
 
 #[test]
 fn production_machines_and_placement_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/fixtures/environment-production/document.json"))?;
+    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
     let owned = |name: &str, host: &str, user: &str| -> Result<Machine, Refusal> {
         Ok(Machine { id: machine(name)?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: Some(user.to_owned()) }) })
     };
@@ -209,7 +209,7 @@ fn production_machines_and_placement_decode_as_written() -> Result<(), Box<dyn c
 
 #[test]
 fn production_instances_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/fixtures/environment-production/document.json"))?;
+    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
     let want = vec![
         Instance {
             part: Part::Postgres,
@@ -234,7 +234,7 @@ fn production_instances_decode_as_written() -> Result<(), Box<dyn core::error::E
 
 #[test]
 fn production_routes_and_settings_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/fixtures/environment-production/document.json"))?;
+    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
     let want = vec![
         Route { zone: zone("example.com")?, target: Target::Process(portfolio("web")?), host: None, path: None },
         Route { zone: zone("example.com")?, target: Target::Container(Id { name: Name::try_new("search")? }), host: Some(Domain::try_new("search")?), path: None },
@@ -248,7 +248,7 @@ fn production_routes_and_settings_decode_as_written() -> Result<(), Box<dyn core
 
 #[test]
 fn production_containers_and_daemons_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/fixtures/environment-production/document.json"))?;
+    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
         image: "<image>".to_owned(),
@@ -285,7 +285,7 @@ fn production_containers_and_daemons_decode_as_written() -> Result<(), Box<dyn c
 
 #[test]
 fn fleet_under_a_cluster_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/fixtures/environment-fleet/document.json"))?;
+    let environment = golden(include_str!("../ahead/environment/environment-fleet/document.json"))?;
     let owned = |name: &str, host: &str, user: Option<&str>| -> Result<Machine, Refusal> {
         Ok(Machine { id: machine(name)?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: user.map(str::to_owned) }) })
     };

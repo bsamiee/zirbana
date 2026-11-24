@@ -286,6 +286,6 @@ fn census_matches_its_snapshot() -> Result<(), CensusError> {
             walked(package.manifest_path.with_file_name(""), Counts { dependencies, ..Counts::default() }).map(|counts| (package.name.into_inner(), counts))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    insta::with_settings!({ snapshot_path => "../fixtures", prepend_module_to_snapshot => false }, { insta::assert_json_snapshot!("census", members) });
+    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_json_snapshot!("census", members) });
     Ok(())
 }

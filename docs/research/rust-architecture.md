@@ -202,6 +202,7 @@ Biome commits its per-platform packages (`packages/@biomejs/cli-*`); Restate gen
 |  [10]   | Release config                              | 7             | `dist-workspace.toml`: uv, ruff, Restate, Turso; `cliff.toml`: oxc, Rolldown, Shuttle                      |
 |  [11]   | `.config/nextest.toml`                      | 10            | uv, ruff, Zed, Omicron, Restate                                                                            |
 |  [12]   | Root `package.json` + `pnpm-workspace.yaml` | 3             | Biome, oxc, Rolldown (also Rspack)                                                                         |
+|  [13]   | Root `pyproject.toml` + `uv.lock`           | 1             | Turso, `bindings/python` a member, and pydantic outside the 31, `pydantic-core` a member, read 2026-11-24  |
 
 ## [09]-[UNVERIFIED]
 

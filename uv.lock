@@ -5,7 +5,6 @@ requires-python = ">=3.15"
 [manifest]
 members = [
     "zirbana",
-    "zirbana-worker",
 ]
 
 [[package]]
@@ -96,7 +95,7 @@ wheels = [
 
 [[package]]
 name = "zirbana"
-source = { editable = "zirbana" }
+source = { editable = "packages/python/zirbana" }
 
 [package.dev-dependencies]
 dev = [
@@ -111,7 +110,3 @@ dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ty", specifier = ">=0.0.109" },
 ]
-
-[[package]]
-name = "zirbana-worker"
-source = { editable = "worker" }

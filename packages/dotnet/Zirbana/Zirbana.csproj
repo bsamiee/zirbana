@@ -1,6 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <TargetFramework>net11.0</TargetFramework>
-    <Description>Declaring, test fixtures, CLI, engine</Description>
-  </PropertyGroup>
-</Project>

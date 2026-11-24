@@ -297,7 +297,7 @@ How the engine binary arrives through each registry `[B]`:
 One version serves every package:
 - The Cargo workspace version is the source
 - maturin reads it for both Python packages, and locking them needs Cargo
-- `cargo xtask write` writes it into `Directory.Build.props` for .NET, and `check` compares that file byte for byte
+- `cargo xtask write` writes it into `Directory.Build.props` for .NET once the first .NET project enters, and `check` compares that file byte for byte
 - One task writes it into the other manifests
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job, and no release tool's configuration is carried
@@ -398,8 +398,11 @@ zirbana
 ├── zirbana.schema.json # generated, committed, checked in CI
 ├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml  deny.toml  .cargo/config.toml
 ├── mise.toml           # runtimes and tasks
-└── package.json  pnpm-workspace.yaml  pnpm-lock.yaml
+├── package.json  pnpm-workspace.yaml  pnpm-lock.yaml
+└── pyproject.toml  uv.lock
 ```
+
+The tree is the repository's whole form, and a crate or package enters it with its first reader, in the phase of `STANDARD.md` section 06 that brings that reader: `executor` in phase [05], `store` in phase [06], `Zirbana` of `packages/dotnet` in phase [08], and `worker-c`, the Node and Python binding crates, and `Zirbana.Worker` in phase [W3].
 
 What each crate holds, and whose name and boundary it follows `[R]`:
 
@@ -434,14 +437,14 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 
 - The workspace has a virtual root manifest with `resolver = "3"`, `[workspace.package]`, and an internal crate in `[workspace.dependencies]` once a crate uses it
 - `[workspace.lints.rust]` and `[workspace.lints.clippy]` are filled, as all 24 projects read that have the table fill it `[R]`
-- `default-members` leaves out the binding crates and `live-tests`, and a root `cargo check` needs no Python
+- `default-members` leaves out `live-tests` and each binding crate once it enters, and a root `cargo check` needs no Python
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
 - `mise.toml` holds Node, pnpm, Python, uv, and .NET, and it pins no OpenTofu: tests use the engine's fetched copy
 - Both pin this repository's own tools, and no consumer meets either
 - `cargo xtask` does the work that needs the Rust types: `zirbana.schema.json` and generated source, each with a check mode
 - `mise run gate` runs every check a change passes before it lands, and `STANDARD.md` states each one
 - `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does `[B]`
-- The pnpm workspace sits at the repository root, as Biome, Rolldown, oxc, and Rspack keep theirs `[B]`
+- The pnpm and uv workspaces sit at the repository root beside their lockfiles, as Biome, Rolldown, oxc, and Rspack keep pnpm's `[B]` and Turso and pydantic keep uv's `[R]`
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker, stated once its binding exists
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
 - Precedent: Biome runs `just` with `xtask` crates for codegen, Restate's `xtask` writes its config schema and docs, and Temporal's sdk-dotnet runs mise tasks `[B]`

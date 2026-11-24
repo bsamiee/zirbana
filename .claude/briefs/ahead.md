@@ -13,7 +13,7 @@ What you write:
 - A property under `proptest` where a rule holds for every value and one sentence states it
 
 Rules:
-- Everything you write sits under `tests/ahead/<slice>/`, which no crate and no test reads: the test module as one `.rs` file, and the golden documents under `fixtures/`. The workspace builds and the gate stays green while the code is absent. The agent that writes the code moves both into `tests/src` and `tests/fixtures`, registers the module, and sees it fail first
+- Everything you write sits under `tests/ahead`, which no crate and no test reads: the test module as `tests/ahead/<slice>.rs`, and the golden documents as one folder per case under `tests/ahead/<slice>/`. The workspace builds and the gate stays green while the code is absent. The agent that writes the code moves both into `tests/src` and `tests/fixtures`, registers the module, and sees it fail first
 - A definition file (`backend.ts`) is written only for builders that exist. For the rest, the golden document alone is the contract
 - Where the specs leave a case open and the decisions below do not close it, you write no test for it and list it as unspecified
 - Each test names the spec line its expected value comes from, in a comment of one line only where the name cannot carry it

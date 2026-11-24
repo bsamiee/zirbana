@@ -38,10 +38,9 @@ mod tests {
     fn check_exits_by_its_verdict_on_the_repository_above_the_manifest_and_names_each_stale_file(#[case] stale: &[&str], #[case] status: ExitCode) -> Result<(), Box<dyn core::error::Error>> {
         let folder = tempfile::tempdir()?;
         let root = folder.path();
-        ["packages/javascript/zirbana/package.json", "packages/javascript/worker/package.json"].into_iter().try_for_each(|manifest| {
-            fs_err::create_dir_all(root.join(manifest).with_file_name(""))?;
-            fs_err::write(root.join(manifest), format!("{{ \"version\": \"{}\" }}\n", env!("CARGO_PKG_VERSION")))
-        })?;
+        let manifest = root.join("packages/javascript/zirbana/package.json");
+        fs_err::create_dir_all(manifest.with_file_name(""))?;
+        fs_err::write(manifest, format!("{{ \"version\": \"{}\" }}\n", env!("CARGO_PKG_VERSION")))?;
         xtask::run(Command::Write, root)?;
         stale.iter().try_for_each(|file| fs_err::write(root.join(file), "edited\n"))?;
         let mut stderr = Vec::new();

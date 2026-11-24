@@ -20,7 +20,6 @@ use xtask::{Command, XtaskError};
 
 const WORKSPACE: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = "packages/javascript/zirbana/package.json";
-const WORKER: &str = "packages/javascript/worker/package.json";
 const DESCRIPTION: &str = "zirbana.schema.json";
 const BUILDERS: &str = "packages/javascript/zirbana/src/generated/zirbana.ts";
 const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
@@ -34,15 +33,13 @@ enum Edit {
     Locked,
 }
 
-/// A tree at `repository` in a folder removed when dropped, holding each package manifest at the workspace's version and every file `write`
+/// A tree at `repository` in a folder removed when dropped, holding the package manifest at the workspace's version and every file `write`
 /// writes, then changed by these edits, where a path that leaves the tree reaches the folder around it.
 fn written(edits: &[(&str, Edit)]) -> Result<(TempDir, PathBuf), XtaskError> {
     let folder = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let root = folder.path().join("repository");
-    [MANIFEST, WORKER].into_iter().try_for_each(|manifest| {
-        fs_err::create_dir_all(root.join(manifest).with_file_name(""))?;
-        fs_err::write(root.join(manifest), format!("{{ \"name\": \"zirbana\", \"version\": \"{WORKSPACE}\" }}\n"))
-    })?;
+    fs_err::create_dir_all(root.join(MANIFEST).with_file_name(""))?;
+    fs_err::write(root.join(MANIFEST), format!("{{ \"name\": \"zirbana\", \"version\": \"{WORKSPACE}\" }}\n"))?;
     xtask::run(Command::Write, &root)?;
     edits.iter().try_for_each(|(path, edit)| {
         let path = root.join(path);
@@ -152,7 +149,6 @@ fn generated_folder_removed_fails_check_naming_each_file_write_put_there_until_w
 
 #[rstest]
 #[case::package(MANIFEST, "9.9.9")]
-#[case::worker(WORKER, "9.9.9")]
 #[case::prerelease(MANIFEST, "WORKSPACE-rc.1")]
 #[case::surrounding_space(MANIFEST, " WORKSPACE ")]
 #[case::empty(MANIFEST, "")]
@@ -170,7 +166,6 @@ fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[ca
 #[case::trailing(MANIFEST, "{ \"version\": \"WORKSPACE\" } {}\n", ".")]
 #[case::no_version(MANIFEST, "{ \"name\": \"zirbana\" }\n", ".")]
 #[case::version_no_text(MANIFEST, "{ \"version\": 1 }\n", "version")]
-#[case::worker_no_version(WORKER, "{ \"name\": \"@zirbana/worker\" }\n", ".")]
 fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] manifest: &str, #[case] text: &str, #[case] field: &str) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[])?;
     fs_err::write(root.join(manifest), text.replace("WORKSPACE", WORKSPACE))?;

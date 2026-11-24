@@ -192,8 +192,6 @@ importers:
         specifier: workspace:*
         version: link:packages/javascript/zirbana
 
-  packages/javascript/worker: {}
-
   packages/javascript/zirbana: {}
 
 packages:

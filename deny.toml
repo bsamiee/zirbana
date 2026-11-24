@@ -36,7 +36,6 @@ deny                          = [
     { crate = "zirbana-codegen", wrappers = ["zirbana", "zirbana-tests", "xtask"] },
     { crate = "zirbana-worker", wrappers = ["zirbana-worker-c", "zirbana-worker-napi", "zirbana-worker-py", "zirbana-tests"] },
     { crate = "xtask", wrappers = ["xtask"], reason = "Its library reaches engine crates, which no worker crate may" },
-    { crate = "zirbana-live-tests", wrappers = ["zirbana-live-tests"], reason = "It may reach drivers and store, which no worker crate may" },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     # --- [REFUSED]
     { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },

@@ -2,9 +2,7 @@
 node_modules/
 .venv/
 __pycache__/
-/packages/python/dist/
-/packages/dotnet/*/bin/
-/packages/dotnet/*/obj/
+/dist/
 .claude/settings.local.json
 .claude/worktrees/
 /packages/javascript/*/dist/

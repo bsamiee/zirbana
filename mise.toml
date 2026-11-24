@@ -8,22 +8,16 @@ dotnet = "11.0.100"
 [env]
 _.path = ["{{env.HOME}}/.cargo/bin"] # rustup's own cargo ahead of mise's shim, which fails inside the Git checkout of the lint library and reads no `rust-toolchain.toml`
 
-[tasks."dotnet:build"]
-description = "Build both .NET packages"
-run = "dotnet build packages/dotnet/Zirbana.slnx"
-
 [tasks."javascript:install"]
 description = "Install the pnpm workspace"
 run = "pnpm install"
 
 [tasks."python:build"]
 description = "Build the zirbana wheel through maturin, with the engine binary inside"
-dir = "packages/python"
 run = "uv build --wheel --package zirbana"
 
 [tasks."python:lock"]
-description = "Write uv.lock of both Python packages"
-dir = "packages/python"
+description = "Write uv.lock of the Python workspace"
 run = "uv lock"
 
 [tasks.gate]

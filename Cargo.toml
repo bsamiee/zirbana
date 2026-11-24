@@ -2,7 +2,7 @@
 
 [workspace]
 resolver        = "3"
-members         = ["crates/*", "packages/javascript/worker", "packages/python/worker", "tests", "live-tests", "xtask"]
+members         = ["crates/*", "tests", "live-tests", "xtask"]
 default-members = ["crates/*", "tests", "xtask"]
 
 [workspace.package]
@@ -23,9 +23,7 @@ zirbana-drivers   = { path = "crates/drivers" }
 zirbana-planner   = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
 zirbana-resolver  = { path = "crates/resolver" }
-zirbana-store    = { path = "crates/store" }
 zirbana-types     = { path = "crates/types" }
-zirbana-worker    = { path = "crates/worker" }
 
 # --- [ERRORS]
 

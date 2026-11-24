@@ -104,14 +104,13 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
             })
         }
         Command::Check => {
-            ["packages/javascript/zirbana/package.json", "packages/javascript/worker/package.json"].into_iter().try_for_each(|manifest| {
-                let text = fs_err::read_to_string(root.join(manifest))?;
-                let (mut json, mut track) = (serde_json::Deserializer::from_str(&text), Track::new());
-                let Manifest { version } = Manifest::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
-                    .and_then(|decoded| json.end().map(|()| decoded))
-                    .map_err(|source| XtaskError::Manifest { path: PathBuf::from(manifest), source: serde_path_to_error::Error::new(track.path(), source) })?;
-                (version == WORKSPACE).ok_or_else(|| XtaskError::Version { path: PathBuf::from(manifest), found: version })
-            })?;
+            let manifest = "packages/javascript/zirbana/package.json";
+            let stated = fs_err::read_to_string(root.join(manifest))?;
+            let (mut json, mut track) = (serde_json::Deserializer::from_str(&stated), Track::new());
+            let Manifest { version } = Manifest::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
+                .and_then(|decoded| json.end().map(|()| decoded))
+                .map_err(|source| XtaskError::Manifest { path: PathBuf::from(manifest), source: serde_path_to_error::Error::new(track.path(), source) })?;
+            (version == WORKSPACE).ok_or_else(|| XtaskError::Version { path: PathBuf::from(manifest), found: version })?;
             let stale = wanted
                 .into_iter()
                 .filter_map(|(path, text)| match fs_err::read(root.join(&path)) {

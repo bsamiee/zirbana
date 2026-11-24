@@ -6,8 +6,6 @@ description = "Drivers make resources real: each one reads a live system, compar
 publish = false
 
 [dependencies]
-zirbana-types.workspace = true
-zirbana-store.workspace = true
 bollard.workspace = true
 futures.workspace = true
 
