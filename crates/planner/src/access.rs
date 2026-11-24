@@ -8,8 +8,8 @@ use core::num::ParseIntError;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
-use std::slice;
 
+use shlex::QuoteError;
 use zirbana_resolver::Os;
 
 /// Docker's install script at commit `8ad27bd` of `docker/docker-install`, of 2026-11-06.
@@ -34,6 +34,9 @@ pub enum Unregrouped {
     Held,
     #[error("`/etc/group` names group `{GROUP}` by an id that is no number")]
     Group(#[from] ParseIntError),
+    /// A word of the invocation holds a NUL byte, which no word of a shell holds.
+    #[error("a word of the command to run again holds a NUL byte")]
+    Nul(#[from] QuoteError),
 }
 
 /// The socket of this computer's Docker: the engine's own Colima guest at `colima/zirbana/docker.sock` of the engine's `folder` on a Mac
@@ -78,8 +81,8 @@ pub fn installing<'step>(script: &'step Path, user: &'step str, terminal: bool) 
 /// The command, program first, that runs `invocation`, a program and its arguments, again under `sg docker`.
 ///
 /// It runs where `groups`, the text of `/etc/group`, lists `user` in group `docker` and `held`, the ids of the process's groups, lacks that group's
-/// id. A process keeps the groups its login gave it, and `sg -c` hands one line to `/bin/sh -c`, so each word stands in single quotes with each `'`
-/// in it written `'\''`, behind `exec`, which makes that shell the program (decision 204). A process run so holds the group, so it runs again once.
+/// id. A process keeps the groups its login gave it, and `sg -c` hands one line to `/bin/sh -c`, so each word stands as `shlex` quotes it for a
+/// POSIX shell, behind `exec`, which makes that shell the program (decision 204). A process run so holds the group, so it runs again once.
 pub fn regrouped(groups: &str, user: &str, held: &[u32], invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[OsString; 4], Unregrouped> {
     let found = groups.lines().find_map(|line| match line.split(':').next_chunk().ok()? {
         [GROUP, _, id, members] if members.split(',').any(|member| member == user) => Some(id.parse::<u32>()),
@@ -89,13 +92,8 @@ pub fn regrouped(groups: &str, user: &str, held: &[u32], invocation: impl IntoIt
         None => Err(Unregrouped::Unlisted { user: user.to_owned() }),
         Some(id) if held.contains(&id) => Err(Unregrouped::Held),
         Some(_) => {
-            let line = invocation.into_iter().fold(b"exec".to_vec(), |mut line, word| {
-                line.extend(b" '");
-                let quoted = word.as_ref().as_bytes().iter().flat_map(|byte| if *byte == b'\'' { br"'\''".as_slice() } else { slice::from_ref(byte) });
-                line.extend(quoted);
-                line.push(b'\'');
-                line
-            });
+            let words = invocation.into_iter().collect::<Vec<_>>();
+            let line = shlex::bytes::try_join(iter::once(b"exec".as_slice()).chain(words.iter().map(|word| word.as_ref().as_bytes())))?;
             Ok([OsString::from("sg"), OsString::from(GROUP), OsString::from("-c"), OsString::from_vec(line)])
         }
     }

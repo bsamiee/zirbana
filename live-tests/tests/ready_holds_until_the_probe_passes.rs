@@ -1,5 +1,6 @@
 //! Readiness of phase 05 on real Docker: a container's `{ exec }` waited on as Docker's `healthy`, and its `{ http }` and `{ tcp }` passed by the
-//! helper the planner states, run in its network namespace and read by its exit alone (decisions 47, 221, 223, 408 to 410).
+//! helper the planner states, run in its network namespace and read by its exit alone (decisions 47, 221, 223, 408 to 411), a container that exits
+//! before it is ready failing its gate at once.
 //!
 //! Each case declares the container `search` of the backend `zirbana-trial-<case>` with one `ready`, resolves it, and makes it as `apply`
 //! will: the project's network and the container of `wanted`, named `zirbana.zirbana-trial-<case>.local.search`, from `traefik/whoami`, an image
@@ -9,6 +10,7 @@
 //! of its start.
 
 use core::error::Error;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
@@ -18,6 +20,7 @@ use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
 use tokio::process::Command;
 use tokio::time;
@@ -66,6 +69,8 @@ enum Ungated {
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("the gate failed more than once: {0:?}")]
+    Several(NEVec<DriverError>),
 }
 
 /// The socket of the daemon the `docker` program reaches.
@@ -87,6 +92,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
     let wanted = wanted(&document.backend, &container, Os::Linux, "unread", None)?;
+    // The helper's image by its pin, which a plan pulls before its create.
+    if let Some(pin) = wanted.helper.as_ref().and_then(|helper| helper.image.clone()) {
+        docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
+    }
     let ports = format!("{backend}-ports");
     let script = "nc -lk -p 9002 -e true & socat TCP-LISTEN:9003,fork,reuseaddr,linger=0 EXEC:true & sleep 3; exec nc -lk -p 9006 -e true";
     let server = ContainerCreateBody {
@@ -128,21 +137,30 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     removed.0?;
     removed.1?;
     removed.2?;
-    match gate {
-        Ok(()) => Ok((Gate::Ready, left)),
-        Err(DriverError::Unready { name: _, reason: Unready::Failed { code } }) => Ok((Gate::Failed(code), left)),
-        Err(DriverError::Unready { name: _, reason: Unready::Exited }) => Ok((Gate::Exited, left)),
-        Err(DriverError::Unready { name: _, reason: Unready::Unhealthy }) => Ok((Gate::Unhealthy, left)),
-        Err(DriverError::Docker(bollard::errors::Error::DockerResponseServerError { status_code, message: _ })) => Ok((Gate::Refused(status_code), left)),
-        Err(
-            error @ (DriverError::Outdated { message: _ }
-            | DriverError::Moved { image: _, digest: _ }
-            | DriverError::Registry { image: _, source: _ }
-            | DriverError::Unanswered { subject: _ }
-            | DriverError::Record { file: _, source: _ }
-            | DriverError::Renewal(_)
-            | DriverError::Docker(_)),
-        ) => Err(error.into()),
+    let failure = match gate {
+        Ok(()) => return Ok((Gate::Ready, left)),
+        Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
+        Err(failures) => failures.into_nonempty_iter().next().0,
+    };
+    match failure {
+        DriverError::Unready { name: _, reason: Unready::Failed { code } } => Ok((Gate::Failed(code), left)),
+        DriverError::Unready { name: _, reason: Unready::Exited } => Ok((Gate::Exited, left)),
+        DriverError::Unready { name: _, reason: Unready::Unhealthy } => Ok((Gate::Unhealthy, left)),
+        DriverError::Docker(bollard::errors::Error::DockerResponseServerError { status_code, message: _ }) => Ok((Gate::Refused(status_code), left)),
+        error @ (DriverError::Outdated { message: _ }
+        | DriverError::Moved { image: _, digest: _ }
+        | DriverError::Registry { image: _, source: _ }
+        | DriverError::Unanswered { subject: _ }
+        | DriverError::Record { file: _, source: _ }
+        | DriverError::Renewal(_)
+        | DriverError::Fetch(_)
+        | DriverError::Ended { command: _, status: _ }
+        | DriverError::Unreached { socket: _, source: _ }
+        | DriverError::Stopped { socket: _ }
+        | DriverError::Refused { socket: _, source: _ }
+        | DriverError::Nameless { uid: _ }
+        | DriverError::Io(_)
+        | DriverError::Docker(_)) => Err(error.into()),
     }
 }
 
@@ -166,6 +184,9 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 // `CMD` runs the image's own program with no shell (decision 221).
 #[case::exec_healthy("ready-exec-healthy", r#"{"exec":["/whoami","-h"],"within":"10s"}"#, Stop::Never, Gate::Ready)]
 #[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"3s"}"#, Stop::Never, Gate::Unhealthy)]
+// A container that exits before it is healthy fails its gate at once, where waiting out the 60 seconds of `within` would read it unhealthy
+// (decision 411).
+#[case::exec_exited("ready-exec-exited", r#"{"exec":["/whoami","-h"],"within":"60s"}"#, Stop::Before, Gate::Exited)]
 #[tokio::test]
 async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stop: Stop, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;

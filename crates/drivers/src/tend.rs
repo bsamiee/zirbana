@@ -16,8 +16,9 @@ use futures::{StreamExt as _, stream};
 use nonempty_collections::NEVec;
 use tokio::net::UnixStream;
 use zirbana_document::Scope;
+use zirbana_planner::docker::SESSION;
 use zirbana_planner::supervisor::{Own, Record, folder, kept};
-use zirbana_planner::tend::{Observed, SESSION, Sweep, listed};
+use zirbana_planner::tend::{Observed, Sweep, listed};
 use zirbana_resolver::Os;
 
 use crate::docker::{Docker, DriverError};

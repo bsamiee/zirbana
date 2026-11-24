@@ -8,18 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 
-use crate::docker::{DEADLINE, LIFETIME, PROJECT, RENEW};
+use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};
 use crate::supervisor::Record;
 
 /// Minutes between two sweeps, at which the timer of each host runs `tend` (decision 250).
 pub(crate) const MINUTES: u8 = 15;
 
-/// The label of an object a session holds, by which a driver lists networks and volumes (decision 248).
-pub const SESSION: &str = "zirbana.session";
-
-/// The values of `zirbana.lifetime` and `zirbana.project` a sweep reads (decisions 212 and 223).
+/// The value of `zirbana.lifetime` a sweep reads (decision 212).
 const EXPIRING: &str = "expiring";
-const PROBE: &str = "probe";
 
 /// The label filters a driver lists containers by, one listing each: expiring, of a session, and a probe helper (decisions 223, 229, and 252).
 #[must_use]
@@ -58,8 +54,6 @@ pub struct Sweep {
 /// where it was created before the previous sweep in whole seconds, and an own copy where no job names its version.
 #[must_use]
 pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
-    /// The label of the engine whose session process holds an object (decision 248).
-    const ENGINE: &str = "zirbana.engine";
     let Observed { containers, networks, volumes, deadlines, answered, copies, named } = observed;
     let dead = |labels| labelled(labels, SESSION).is_some() && labelled(labels, ENGINE).is_some_and(|engine| !answered.contains(engine));
     let removed = containers.iter().filter(|container| {

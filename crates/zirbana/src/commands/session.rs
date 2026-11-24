@@ -228,8 +228,10 @@ async fn served(listener: UnixListener, docker: &Docker) -> Result<(), SessionEr
             },
             Some((label, outcome)) = removals.next() => {
                 counts = counts.removed(String::as_str(&label), Instant::now().into_std());
-                if let Err(failure) = outcome {
-                    report(&failure).await?;
+                if let Err(failures) = outcome {
+                    for failure in failures {
+                        report(&failure).await?;
+                    }
                 }
                 for (id, request, held) in waiting.extract_if(.., |(_, _, held)| *held == label) {
                     if let Some(peer) = peers.get_mut(&id) {

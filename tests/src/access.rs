@@ -15,7 +15,7 @@
 //! fresh guest, each the driver's, in `live-tests/tests/docker_installs_on_linux.rs`, and an older daemon's refusal as Docker 28.0.4 sends it, in
 //! `live-tests/tests/docker_answers_at_the_named_version.rs`.
 
-use core::assert_matches;
+use core::{assert_matches, iter};
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
@@ -30,8 +30,8 @@ use zirbana_resolver::Os;
 /// name `docker` begins.
 const GROUPS: &str = "root:x:0:\nsudo:x:27:zirbana-trial\ndocker-users:x:990:zirbana\ndocker:x:989:ann,zirbana-trial,bob\nzirbana-trial:x:1000:\n";
 
-/// An `/etc/passwd` where `ann`'s group id is 1000, the user id of `zirbana-trial`.
-const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\n";
+/// An `/etc/passwd` where `ann`'s group id is 1000, the user id of `zirbana-trial`, and `bob`'s is 1001, no user's id.
+const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\nbob:x:1003:1001::/home/bob:/bin/sh\n";
 
 #[rstest]
 #[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/colima/zirbana/docker.sock")]
@@ -44,6 +44,7 @@ fn the_endpoint_is_the_engine_s_colima_guest_on_a_mac_and_the_system_daemon_on_l
 #[case::docker_28(400, "client version 1.53 is too new. Maximum supported API version is 1.48", true)]
 #[case::docker_29(400, "client version 1.99 is too new. Maximum supported API version is 1.54", true)]
 #[case::another_refusal(400, "invalid filter 'zirbana-trial'", false)]
+#[case::too_new_of_another_subject(400, "request body version 1.53 is too new", false)]
 #[case::too_old(400, "client version 1.53 is too old. Minimum supported API version is 1.54", false)]
 #[case::another_status(500, "client version 1.53 is too new. Maximum supported API version is 1.48", false)]
 fn only_a_400_calling_the_client_version_too_new_is_an_older_daemon_s_refusal(#[case] status: u16, #[case] message: &str, #[case] older: bool) {
@@ -71,14 +72,21 @@ fn the_script_runs_at_the_pinned_release_and_the_user_joins_docker_each_under_su
 }
 
 #[test]
-fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_quoted() -> Result<(), Unregrouped> {
-    let invocation = ["/opt/zirbana trial/zirbana", "apply", "it's", "two words", "line\nbreak", ""];
-    assert_eq!(
-        regrouped(GROUPS, "zirbana-trial", &[1000, 27], invocation)?,
-        ["sg", "docker", "-c", "exec '/opt/zirbana trial/zirbana' 'apply' 'it'\\''s' 'two words' 'line\nbreak' ''"].map(OsStr::new),
-        "decision 204: `sg docker -c` with the program and each argument in single quotes, a quote within written '\\''"
-    );
+fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_whole() -> io::Result<()> {
+    let words = ["it's", "two words", "line\nbreak", "", "$HOME", "`id`", "a\\b", "*"];
+    let [sg, group, command, line] = regrouped(GROUPS, "zirbana-trial", &[1000, 27], iter::chain(["printf", "%s\\0"], words)).map_err(io::Error::other)?;
+    assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "decision 204: `sg docker -c` and one line");
+    let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
+    let want = words.iter().flat_map(|word| [word.as_bytes(), b"\0"]).flatten().copied().collect::<Vec<_>>();
+    // Decision 204: the line `/bin/sh -c` reads starts the program by `exec`, each word reaching it whole, none split, expanded, or joined.
+    assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {line:?}`");
     Ok(())
+}
+
+#[test]
+fn a_word_holding_a_nul_byte_is_refused() {
+    let again = regrouped(GROUPS, "zirbana-trial", &[1000], ["zirbana", "a\0b"]);
+    assert_matches!(again, Err(Unregrouped::Nul(_)), "no word of a shell holds a NUL byte");
 }
 
 #[rstest]
@@ -87,7 +95,7 @@ fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_wor
 #[case::listed_in_another_group_alone("zirbana", &[1000], "group `docker` does not list user `zirbana`: `sudo usermod -aG docker zirbana` adds it")]
 fn a_process_that_would_be_refused_again_is_never_run_again(#[case] user: &str, #[case] held: &[u32], #[case] refusal: &str) {
     let again = regrouped(GROUPS, user, held, ["/usr/local/bin/zirbana", "apply"]);
-    assert_matches!(again.map_err(|refused| refused.to_string()), Err(words) if words == refusal, "user {user} holding {held:?}");
+    assert_eq!(again.err().map(|refused| refused.to_string()).as_deref(), Some(refusal), "user {user} holding {held:?}");
 }
 
 #[test]
@@ -102,7 +110,7 @@ proptest! {
     /// the format, since `printf` with none prints it once.
     #[test]
     fn every_word_reaches_its_program_whole_through_the_shell_sg_starts(words in prop::collection::vec("[ -~\n]{0,6}", 1..5)) {
-        let invocation = ["printf", "%s\\0"].into_iter().chain(words.iter().map(String::as_str));
+        let invocation = iter::chain(["printf", "%s\\0"], words.iter().map(String::as_str));
         let [_, _, _, line] = regrouped(GROUPS, "zirbana-trial", &[1000], invocation).map_err(io::Error::other)?;
         let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
         let want = words.iter().flat_map(|word| [word.as_bytes(), b"\0"]).flatten().copied().collect::<Vec<_>>();

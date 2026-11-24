@@ -37,7 +37,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::reached;
 use zirbana_planner::access::endpoint;
-use zirbana_planner::tend::{SESSION, listed};
+use zirbana_planner::docker::SESSION;
+use zirbana_planner::tend::listed;
 use zirbana_resolver::Os;
 
 /// The answer `attach` prints to its hold, whose result is the label it holds.
@@ -167,7 +168,7 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
     cleared(&docker, NAME).await?;
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
-        made(&docker, NAME, &HashMap::from([("zirbana.session".to_owned(), label)])).await?;
+        made(&docker, NAME, &HashMap::from([("zirbana.session".to_owned(), label), ("zirbana.engine".to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
         let before = held(&docker, NAME).await?;
         let group = attach.id().ok_or_else(|| io::Error::other("attach ended before its kill")).and_then(|id| i32::try_from(id).map_err(io::Error::other))?;
         kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("attach has no process id"))?, Signal::KILL).map_err(io::Error::from)?;

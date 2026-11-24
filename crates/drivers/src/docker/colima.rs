@@ -87,6 +87,13 @@ pub async fn observed(invocation: &Invocation, folder: &Path, path: &OsStr) -> R
             | DriverError::Unready { name: _, reason: _ }
             | DriverError::Record { file: _, source: _ }
             | DriverError::Renewal(_)
+            | DriverError::Fetch(_)
+            | DriverError::Ended { command: _, status: _ }
+            | DriverError::Unreached { socket: _, source: _ }
+            | DriverError::Stopped { socket: _ }
+            | DriverError::Refused { socket: _, source: _ }
+            | DriverError::Nameless { uid: _ }
+            | DriverError::Io(_)
             | DriverError::Docker(_)),
         ) => Err(source.into()),
     }

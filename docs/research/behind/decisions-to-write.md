@@ -28,3 +28,17 @@ From the rebuild of the resolver and catalog, with its tests in `tests/src/place
 - The RustFS member sets `RUSTFS_CHECK_UPDATE=false` in its container, entering with slice S3's member records
 - `postgres.pin` names the stock image at the tag's digest of 2026-11-24 until slice S1 builds this repository's image, under decision [201]
 - A vendor instance that states `keep` values equal to the defaults passes, since `Instance.keep` cannot tell stated from left out: for the shapes' rebuild
+
+## [03]-[DOCKER]
+
+From the rebuild of the Docker plan, driver, and executor, with its tests in `tests/src/docker.rs` and its live cases:
+
+- Amend decision [214]: with `labels`, `host_config.restart_policy`, and each resource Moby's update applies at the API version the engine names cleared (`moby daemon/container/container_unix.go:244-335`), the five per-device blkio lists among the fixed until the engine names 1.55; a resource Docker fixes at create, `init` and `ulimits` among them, stays in the hash, and the image is hashed as its row writes it. Open row [173] of `STANDARD.md` then takes the image's hash to its platform manifest digest
+- Amend decision [204]: with its own arguments, each quoted for a POSIX shell by `shlex`, once
+- Amend decision [248]: removes by its session label and its engine's version label, containers by force with their anonymous volumes, then networks, then volumes, each object tried whatever another answered, the whole tried up to 10 times one second apart, an older daemon's refusal at once
+- Amend decision [435]: a wanted container name or the project's network name held by an object without its `zirbana.project` fails `plan`, which decision [478] states for the network
+- Amend decision [221]: waits on `healthy` until `within` ends, and fails at once as exited where the container stops with no restart under way
+- Amend decisions [223] and [400]: the helper's image is pulled by `plan`'s `Pull` at its pin's digest
+- Section 07.1: a create's warnings are printed to the engine's stderr and fail nothing
+- A resource a row states and Docker holds otherwise is an update in place beside the wanted restart policy, with `MemorySwap` beside any `Memory`, and a held resource the row leaves unset stays a recreate: amend decision [218]
+- A reference with neither tag nor digest pulls `latest` alone

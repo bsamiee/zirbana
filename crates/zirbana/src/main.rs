@@ -11,7 +11,6 @@ use nonempty_collections::NEVec;
 use sysexits::ExitCode;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::colima::GuestError;
-use zirbana_drivers::docker::install::AccessError;
 use zirbana_drivers::supervisor::JobError;
 use zirbana_planner::docker::HeldError;
 
@@ -78,8 +77,6 @@ enum EngineError {
     #[error(transparent)]
     Guest(#[from] GuestError),
     #[error(transparent)]
-    Access(#[from] AccessError),
-    #[error(transparent)]
     Docker(#[from] DriverError),
     #[error(transparent)]
     Job(#[from] JobError),
@@ -103,11 +100,20 @@ impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         // The status of a failure of Docker or of a container on it.
         let docker = |error: &DriverError| match error {
-            DriverError::Outdated { message: _ } | DriverError::Registry { image: _, source: _ } | DriverError::Unready { name: _, reason: _ } | DriverError::Docker(_) => Self::Unavailable,
+            DriverError::Outdated { message: _ }
+            | DriverError::Registry { image: _, source: _ }
+            | DriverError::Unready { name: _, reason: _ }
+            | DriverError::Fetch(_)
+            | DriverError::Ended { command: _, status: _ }
+            | DriverError::Unreached { socket: _, source: _ }
+            | DriverError::Stopped { socket: _ }
+            | DriverError::Refused { socket: _, source: _ }
+            | DriverError::Docker(_) => Self::Unavailable,
             DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ } => Self::Protocol,
-            DriverError::Record { file: _, source } => source.kind().into(),
+            DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Renewal(_) => Self::DataErr,
+            DriverError::Nameless { uid: _ } => Self::NoUser,
         };
         match value {
             EngineError::Io { operation: Operation::Read | Operation::Print(_) | Operation::Count | Operation::Lock | Operation::Regroup, source } => source.into(),
@@ -125,11 +131,6 @@ impl From<EngineError> for ExitCode {
                 GuestError::Fetch(_) | GuestError::Ended { command: _, status: _ } => Self::Unavailable,
                 GuestError::Docker(error) => docker(&error),
                 GuestError::Io(source) => source.into(),
-            },
-            EngineError::Access(error) => match error {
-                AccessError::Nameless { uid: _ } => Self::NoUser,
-                AccessError::Fetch(_) | AccessError::Ended { command: _, status: _ } | AccessError::Unreached { socket: _, source: _ } => Self::Unavailable,
-                AccessError::Io(source) => source.into(),
             },
             EngineError::Docker(error) => docker(&error),
             EngineError::Applied(errors) => docker(errors.first()),

@@ -17,53 +17,31 @@
 //! - A `{ http }` with no port on a container that states none (decision [224]), which `resolved` refuses as `Unhonored` by Docker, tested in
 //!   `resolver.rs`, so no such container reaches `wanted`
 //! - A daemon's probe at `127.0.0.1` through `hyper` (decision [225]), the driver's own
-//! - The fetch of the helper's image, its create, the wait sent before its start, its removal when the probed container exits (decision [410]), and
-//!   the pass rule over each port kind of `research/ready-probes.md` section 02 row [20]: live cases of `live-tests/tests/ready_holds_until_the_probe_passes.rs`
+//! - The pull of the helper's image, which `docker.rs` tests among a plan's pulls, its create, the wait sent after its start, its removal when the
+//!   probed container exits (decision [410]), and the pass rule over each port kind of `research/ready-probes.md` section 02 row [20]: live cases of
+//!   `live-tests/tests/ready_holds_until_the_probe_passes.rs`
 
 use core::iter;
 use std::collections::HashMap;
 
-use bollard_stubs::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
-use nonempty_collections::NEVec;
-use proptest::prelude::{Strategy as _, prop_assert_eq, prop_oneof, proptest};
+use bollard_stubs::models::{ContainerCreateBody, HostConfig};
+use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_document::{Container, Document, DocumentError, decoded};
+use zirbana_document::{Container, Document};
 use zirbana_planner::docker::wanted;
-use zirbana_resolver::{Keep, Os, resolved};
-use zirbana_types::{Ready, Refusal};
+use zirbana_resolver::{Keep, Os};
+use zirbana_types::Ready;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// What fails a case before its assertions run.
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Document(#[from] DocumentError),
-    #[error("refused at resolve: {0:?}")]
-    Resolved(NEVec<Refusal>),
-    #[error("{0} containers where the document declares one")]
-    Containers(usize),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-}
-
-/// A golden document with `<version>` written as the engine's, decoded.
-fn golden(document: &str) -> Result<Document, DocumentError> { decoded(document.replace("<version>", VERSION).as_bytes()) }
-
-/// The one container the resolver gives a document on Linux: the only place the suite names the resolver's output.
-fn container(document: &Document) -> Result<Container<Keep>, Failure> {
-    let resources = resolved(document, Os::Linux).map_err(Failure::Resolved)?;
-    let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
-    Ok(container)
-}
+use crate::docker::{Failure, PIN, document, logs, nanoseconds, resolved_of};
+use crate::document::golden;
 
 /// The helper the driver wants for a resolved container of a document's backend on Linux, whatever its image's digest.
 fn helper(document: &Document, container: &Container<Keep>) -> Result<Option<ContainerCreateBody>, Failure> { Ok(wanted(&document.backend, container, Os::Linux, "sha256:unread", None)?.helper) }
 
 /// The helper of the one container of a backend's `local`, written as a document writes it.
 fn helped(backend: &str, row: &str) -> Result<Option<ContainerCreateBody>, Failure> {
-    let document = decoded(format!(r#"{{"schema":"{VERSION}","backend":"{backend}","local":{{"containers":[{row}]}}}}"#).as_bytes())?;
-    helper(&document, &container(&document)?)
+    let document = document(backend, row)?;
+    helper(&document, &resolved_of(&document, Os::Linux)?)
 }
 
 /// The helper of the container `search` of image `<image>` of backend `tools` whose `keep.ready` is this value.
@@ -84,16 +62,10 @@ fn split(body: &ContainerCreateBody) -> (ContainerCreateBody, Option<String>, Fl
 
 /// The body every helper of the container `zirbana.<backend>.local.<name>` holds beside its command.
 fn beside(backend: &str, name: &str) -> ContainerCreateBody {
-    // `curlimages/curl:8.23.0` of 2026-10-28 by its digest (`phase-05-plan.md` 04.3[01]), written as `Rule::Reference` writes an image by digest.
-    const PIN: &str = "curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
     ContainerCreateBody {
         image: Some(PIN.to_owned()),
         labels: Some(HashMap::from([("zirbana.project".to_owned(), "probe".to_owned())])),
-        host_config: Some(HostConfig {
-            network_mode: Some(format!("container:zirbana.{backend}.local.{name}")),
-            log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
-            ..HostConfig::default()
-        }),
+        host_config: Some(HostConfig { network_mode: Some(format!("container:zirbana.{backend}.local.{name}")), log_config: Some(logs()), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
 }
@@ -130,7 +102,7 @@ fn curl(seconds: &str, url: &str) -> (ContainerCreateBody, Option<String>, Flags
 fn tcp_probe_of_the_full_golden_document_is_one_loop_of_nc() -> Result<(), Failure> {
     let document = golden(include_str!("../fixtures/local-full/document.json"))?;
     // DESIGN [409]: the loop of BusyBox's `nc` in the pinned image's `sh`, with the port and the 30 seconds `within` of the golden document states.
-    assert_eq!(helper(&document, &container(&document)?)?, Some(tcp("7700", "30")), "helper of `{{ tcp: 7700, within: '30s' }}`");
+    assert_eq!(helper(&document, &resolved_of(&document, Os::Linux)?)?, Some(tcp("7700", "30")), "helper of `{{ tcp: 7700, within: '30s' }}`");
     Ok(())
 }
 
@@ -206,7 +178,7 @@ fn exec_probe_is_a_health_check_and_takes_no_helper() -> Result<(), Failure> {
 fn container_with_no_ready_takes_no_helper() -> Result<(), Failure> {
     let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
     // DESIGN 08.2[04]: ready once started.
-    assert_eq!(helper(&document, &container(&document)?)?, None, "the bare golden document");
+    assert_eq!(helper(&document, &resolved_of(&document, Os::Linux)?)?, None, "the bare golden document");
     Ok(())
 }
 
@@ -214,7 +186,7 @@ fn container_with_no_ready_takes_no_helper() -> Result<(), Failure> {
 fn notify_takes_no_helper() -> Result<(), Failure> {
     // `resolved` refuses `notify` on a container (DESIGN 08.2[04]), so the row sets it on a resolved container by hand.
     let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
-    let resolved = container(&document)?;
+    let resolved = resolved_of(&document, Os::Linux)?;
     let notify = Container { keep: Keep { ready: Some(Ready::Notify), ..resolved.keep }, ..resolved };
     assert_eq!(helper(&document, &notify)?, None, "DESIGN 08.2[04]: `notify` is systemd's word, and no helper hears it");
     Ok(())
@@ -229,7 +201,7 @@ proptest! {
     fn every_port_path_and_time_reaches_the_http_helper(
         port in 1_u16..=65_535,
         path in "/[a-z0-9._~\\[\\]{}-]{0,12}(/[a-z0-9._~\\[\\]{}-]{1,8}){0,2}",
-        nanoseconds in prop_oneof![(1_u64..=86_400).prop_map(|seconds| seconds * 1_000_000_000), 1_u64..=86_400_000_000_000],
+        nanoseconds in nanoseconds(),
     ) {
         let helper = search(&format!(r#"{{"http":":{port}{path}","within":"{nanoseconds}ns"}}"#))?;
         let url = ["http://127.0.0.1:", &port.to_string(), &path].concat();
@@ -240,7 +212,7 @@ proptest! {
     #[test]
     fn every_port_and_time_reaches_the_tcp_loop(
         port in 1_u16..=65_535,
-        nanoseconds in prop_oneof![(1_u64..=86_400).prop_map(|seconds| seconds * 1_000_000_000), 1_u64..=86_400_000_000_000],
+        nanoseconds in nanoseconds(),
     ) {
         let helper = search(&format!(r#"{{"tcp":{port},"within":"{nanoseconds}ns"}}"#))?;
         prop_assert_eq!(helper, Some(tcp(&port.to_string(), &nanoseconds.div_ceil(1_000_000_000).to_string())));

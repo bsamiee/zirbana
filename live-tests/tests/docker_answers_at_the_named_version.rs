@@ -10,8 +10,8 @@
 //! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The older daemon is
 //! `docker:28.0.4-dind`, Docker 28.0.4 at API 1.48, the release GitHub's `ubuntu-24.04` runner holds, run on that daemon as the container
 //! `zirbana-trial-outdated` and reached from this computer through a Unix socket of the case's own, relayed to its published port. The case
-//! removes that container and its image before it asserts. The wait runs `busybox` for 6 seconds as `zirbana-trial-wait` under a limit of 2,
-//! and removes it before it asserts.
+//! removes a container of that name a killed run left before it starts, and that container and its image before it asserts. The wait runs
+//! `busybox` for 6 seconds as `zirbana-trial-wait` under a limit of 2, and removes it before it asserts.
 
 use core::pin::pin;
 use core::time::Duration;
@@ -143,6 +143,11 @@ async fn docker_of_this_computer_answers_the_engine() -> Result<(), Error> {
 async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_command() -> Result<(), Error> {
     const OUTDATED: &str = "docker:28.0.4-dind";
     let (docker, folder) = (reached(&socket().await?)?, TempDir::new()?);
+    let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
+    match docker.remove_container("zirbana-trial-outdated", forced()).await {
+        Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
+        Err(error) => return Err(error),
+    }
     docker.create_image(Some(CreateImageOptions { from_image: Some(OUTDATED.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     // Docker 28.0.4 runs as a container of the daemon of this computer, and answers the engine through a socket relayed to its published port.
     let answered = async {
@@ -174,12 +179,13 @@ async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_c
             tokio::io::copy_bidirectional(&mut unix, &mut tcp).await
         };
         let older = reached(&folder.path().join("outdated.sock"))?;
-        let (relayed, answered) = tokio::join!(relaying, older.version());
+        // A request that fails before it connects leaves the relay waiting, so the wait is bounded.
+        let (relayed, answered) = time::timeout(Duration::from_secs(30), async { tokio::join!(relaying, older.version()) }).await.map_err(io::Error::from)?;
         relayed?;
         Ok::<_, Error>(answered.map(|version| version.version).map_err(DriverError::from))
     }
     .await;
-    let removed = docker.remove_container("zirbana-trial-outdated", Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await;
+    let removed = docker.remove_container("zirbana-trial-outdated", forced()).await;
     let unpulled = docker.remove_image(OUTDATED, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await;
     let answered = answered?;
     removed?;

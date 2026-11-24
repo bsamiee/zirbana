@@ -32,8 +32,9 @@ use tokio::time::{self, Instant};
 use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
 use zirbana_planner::access::endpoint;
+use zirbana_planner::docker::SESSION;
 use zirbana_planner::supervisor::{Own, ParseStatusError, Record, Status, kept, status, timer};
-use zirbana_planner::tend::{SESSION, listed};
+use zirbana_planner::tend::listed;
 use zirbana_resolver::Os;
 
 /// The label of the job the case loads.

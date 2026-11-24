@@ -1,13 +1,14 @@
 //! Apply of `local` on real Docker: the planner's steps, carried out by the executor through the Docker driver in their order and under a bound,
 //! pull an image by its tag at the digest `plan` read, create the project's network and its containers, start each whose `start` is `'boot'`,
 //! recreate, update in place, and remove what the document no longer holds, a running ephemeral container among them, and leave a plan with
-//! nothing to do, and a pull that finds another digest than the plan's fails naming both (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and
-//! 428). The order and the bound of the executor's steps are tested with no Docker in `tests/src/executor.rs`.
+//! nothing to do, a pull that finds another digest than the plan's fails naming both, an image written with no tag is pulled at `latest` alone,
+//! and a plan whose containers removed themselves since it was made is carried out (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and 428).
+//! The order and the bound of the executor's steps are tested with no Docker in `tests/src/executor.rs`.
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. Each case's backend is
 //! `zirbana-trial-<case>`, so its containers are `zirbana.zirbana-trial-<case>.local.<name>` and its network `zirbana.zirbana-trial-<case>.local`,
 //! and each case removes every container and network of its project before it asserts. The case that pulls by tag removes `TAG` before and
-//! after it.
+//! after it, and the case of an image with no tag removes every image of its repository before and after it.
 
 #![feature(exit_status_error)]
 
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
-use bollard::query_parameters::RemoveImageOptions;
+use bollard::query_parameters::{RemoveImageOptions, WaitContainerOptions};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
@@ -178,7 +179,8 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
         let after_second = (plan(&docker, &second).await?, search, cache, held_second.into_iter().filter_map(|held| held.name).collect::<Vec<_>>());
         apply(&last).await?;
         let (containers, networks, _) = observed(&docker, &first.backend).await?;
-        Ok::<_, Unapplied>((read, pulled, made, after_first, after_second, plan(&docker, &last).await?, containers.len(), networks.len()))
+        let networks = networks.iter().filter(|held| held.labels.as_ref().and_then(|labels| labels.get("zirbana.project")).is_some_and(|project| *project == format!("zirbana-trial-{CASE}.local")));
+        Ok::<_, Unapplied>((read, pulled, made, after_first, after_second, plan(&docker, &last).await?, containers.len(), networks.count()))
     })
     .await;
     let (removed, unpulled) = (cleared(CASE).await, unpulled().await);
@@ -234,8 +236,79 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_and_that_digest() -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;
     let moved = format!("sha256:{}", "0".repeat(64));
-    let failure = Box::pin(changed(&docker, Change::Pull { image: BASE.to_owned(), digest: moved.clone() })).await.err().ok_or("a pull Docker holds at no such digest passed")?;
+    let failures = Box::pin(changed(&docker, Change::Pull { image: BASE.to_owned(), digest: moved.clone() })).await.err().ok_or("a pull Docker holds at no such digest passed")?;
     let words = format!("`{BASE}` is no longer at {moved}, the digest `plan` read for it");
-    assert_eq!(failure.to_string(), words, "DESIGN [401]: the pulled digest is checked against the plan's, and its failure names the image and the plan's digest");
+    assert_eq!(
+        failures.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [words],
+        "DESIGN [401]: the pulled digest is checked against the plan's, and its failure names the image and the plan's digest"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_written_with_no_tag_is_pulled_at_latest_alone() -> Result<(), Box<dyn Error>> {
+    const CASE: &str = "apply-untagged";
+    // A repository of ten tags of a few kilobytes each, every one of which Docker pulls for a reference with no tag and no digest (moby
+    // `api/swagger.yaml`, `fromImage`), and whose `latest` serves each architecture of a Mac's guest and of a Linux computer.
+    const REPOSITORY: &str = "hello-world";
+    let docker = reached(&socket().await?)?;
+    let reference = format!("reference={REPOSITORY}");
+    let unpulled = async || {
+        let images = cli(&["images", "--quiet", "--filter", &reference]).await?;
+        let images = images.split_whitespace().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        if !images.is_empty() {
+            cli(&[["rmi", "--force"].as_slice(), &images].concat()).await?;
+        }
+        io::Result::Ok(())
+    };
+    unpulled().await?;
+    cleared(CASE).await?;
+    let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{REPOSITORY}","keep":{{"start":"manual","restart":"never"}}}}"#))?;
+    let run = async {
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &document).await?).await.map_err(Unapplied::Applied)?;
+        Ok::<_, Unapplied>(cli(&["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", &reference]).await?)
+    }
+    .await;
+    let (removed, unpulled) = (cleared(CASE).await, unpulled().await);
+    let tags = run?;
+    removed?;
+    unpulled?;
+    assert_eq!(tags.lines().collect::<Vec<_>>(), [format!("{REPOSITORY}:latest")], "the one tag `plan` read the digest of, where Docker holds the tags {tags:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Result<(), Box<dyn Error>> {
+    const CASE: &str = "apply-gone";
+    let docker = reached(&socket().await?)?;
+    cleared(CASE).await?;
+    let name = |container: &str| format!("zirbana.zirbana-trial-{CASE}.local.{container}");
+    // Two ephemeral containers that run `true`, which `apply` leaves stopped, and Docker removes at the exit of a start by hand (decision 406).
+    let row = |container: &str, env: &str| format!(r#"{{"id":"container:{container}","image":"{BASE}","command":["true"],"env":{{{env}}},"lifetime":"ephemeral"}}"#);
+    let (first, second) = (local(CASE, &[row("changed", ""), row("dropped", "")].join(","))?, local(CASE, &row("changed", r#""EXTRA":"1""#))?);
+    // Starts a container by hand and waits until Docker removed it at its exit, a wait that finds it removed already among them.
+    let exited = async |container: &str| {
+        cli(&["start", &name(container)]).await?;
+        match docker.wait_container(&name(container), Some(WaitContainerOptions { condition: "removed".to_owned() })).try_collect::<Vec<_>>().await {
+            Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
+            Err(error) => Err(Unapplied::Docker(error)),
+        }
+    };
+    let run = async {
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &first).await?).await.map_err(Unapplied::Applied)?;
+        // Made before the exits, a recreate of `changed` and a removal of `dropped`.
+        let steps = plan(&docker, &second).await?;
+        exited("changed").await?;
+        exited("dropped").await?;
+        applied(|change| changed(&docker, change), BOUND, steps).await.map_err(Unapplied::Applied)?;
+        let (held, _, _) = observed(&docker, &first.backend).await?;
+        Ok::<_, Unapplied>(held.into_iter().map(|held| (held.name, held.config.and_then(|config| config.env).unwrap_or_default().contains(&"EXTRA=1".to_owned()))).collect::<Vec<_>>())
+    }
+    .await;
+    let removed = cleared(CASE).await;
+    let held = run?;
+    removed?;
+    assert_eq!(held, [(Some(format!("/{}", name("changed"))), true)], "a recreate of a container gone since `plan` creates it, and a removal of one finds it removed");
     Ok(())
 }

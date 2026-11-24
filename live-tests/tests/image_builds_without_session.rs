@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use zirbana_drivers::docker::built;
+use zirbana_drivers::docker::{DriverError, built};
 
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
@@ -36,7 +36,7 @@ async fn docker() -> Result<Docker, Error> {
 
 /// Builds `dockerfile` tagged `tag` with these build arguments, and returns what the build answered and the id Docker gives `tag` after it, with
 /// `tag` removed where the build made it.
-async fn tagged(docker: &Docker, tag: &str, arguments: &[(&str, &str)], dockerfile: String) -> Result<(Result<Option<String>, Error>, Result<Option<String>, Error>), Error> {
+async fn tagged(docker: &Docker, tag: &str, arguments: &[(&str, &str)], dockerfile: String) -> Result<(Result<String, DriverError>, Result<Option<String>, Error>), Error> {
     let buildargs = arguments.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect::<HashMap<_, _>>();
     let answered = built(docker, BuildImageOptions { t: Some(tag.to_owned()), buildargs: Some(buildargs), ..BuildImageOptions::default() }, dockerfile).await;
     let named = docker.inspect_image(tag).await.map(|image| image.id);
@@ -85,17 +85,15 @@ async fn served<T>(build: impl AsyncFnOnce(&str, &str, &str) -> Result<T, Error>
 }
 
 #[tokio::test]
-async fn an_in_memory_dockerfile_builds_under_buildkit_with_no_session() -> Result<(), Error> {
+async fn an_in_memory_dockerfile_builds_under_buildkit_with_no_session() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, tag) = (docker().await?, "zirbana-trial-build:plain");
     let (answered, named) = tagged(&docker, tag, &[], format!("FROM {BASE}\nRUN printf trial > /proof && test \"$(cat /proof)\" = trial\n")).await?;
-    let answered = answered?;
-    assert_matches!(answered, Some(_), "the build answers the id of the image it made");
-    assert_eq!(answered, named?, "the id the build answers is the id Docker gives the tag it built");
+    assert_eq!(Some(answered?), named?, "the build answers the id of the image it made, the id Docker gives the tag it built");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_cache_mount_keeps_what_an_earlier_build_wrote() -> Result<(), Error> {
+async fn a_cache_mount_keeps_what_an_earlier_build_wrote() -> Result<(), Box<dyn core::error::Error>> {
     const WRITE: &str = "echo \"$NONCE\" > /cache/seen";
     let (docker, nonce) = (docker().await?, jiff::Timestamp::now().as_nanosecond().to_string());
     let mounted = |step: &str| format!("FROM {BASE}\nARG NONCE\nRUN --mount=type=cache,id=zirbana-trial-cache,target=/cache {step}\n");
@@ -104,8 +102,8 @@ async fn a_cache_mount_keeps_what_an_earlier_build_wrote() -> Result<(), Error> 
     let description = serde_json::to_string(&format!("cached mount /cache from exec /bin/sh -c {WRITE} with id \"/zirbana-trial-cache\""))?;
     let mount = HashMap::from([("type".to_owned(), vec!["exec.cachemount".to_owned()]), ("description".to_owned(), vec![description])]);
     let swept = docker.prune_build(Some(PruneBuildOptions { filters: Some(mount), ..PruneBuildOptions::default() })).await?.caches_deleted.unwrap_or_default();
-    assert_eq!(wrote?, wrote_named?, "the first build writes the build argument {nonce} into the cache mount, and answers the id of its image");
-    assert_eq!(read?, read_named?, "the second build finds {nonce} in the cache mount the first wrote, and answers the id of its image");
+    assert_eq!(Some(wrote?), wrote_named?, "the first build writes the build argument {nonce} into the cache mount, and answers the id of its image");
+    assert_eq!(Some(read?), read_named?, "the second build finds {nonce} in the cache mount the first wrote, and answers the id of its image");
     assert_eq!(swept.len(), 1, "the case removes the one cache mount it made by its description");
     Ok(())
 }
@@ -116,7 +114,10 @@ async fn a_snapshot_fetched_by_git_builds_with_no_session() -> Result<(), Error>
     let dockerfile = format!("FROM scratch AS src\nARG SOURCE\nADD ${{SOURCE}} /\nFROM {BASE}\nCOPY --from=src proof.txt /proof\nRUN test \"$(cat /proof)\" = zirbana-trial-snapshot\n");
     served(async |source, commit, tree| {
         let (answered, named) = tagged(&docker, "zirbana-trial-build:snapshot", &[("SOURCE", &format!("{source}&checksum={commit}"))], dockerfile).await?;
-        assert_eq!(answered?, named?, "the builder fetches tree {tree} at commit {commit} with Git, builds from it, and answers the id of its image");
+        assert!(
+            answered.as_ref().is_ok_and(|id| named.as_ref().is_ok_and(|named| named.as_ref() == Some(id))),
+            "the builder fetches tree {tree} at commit {commit} with Git, builds from it, and answers the id of its image: {answered:?}, {named:?}"
+        );
         Ok(())
     })
     .await
@@ -150,7 +151,7 @@ async fn a_platform_list_is_refused_by_the_build_endpoint() -> Result<(), Error>
     let refused = built(&docker, BuildImageOptions { platform: "linux/amd64,linux/arm64".to_owned(), ..BuildImageOptions::default() }, format!("FROM {BASE}\n")).await;
     assert_matches!(
         refused,
-        Err(Error::DockerResponseServerError { status_code: 400, message }) if message.contains("\"linux/amd64,linux/arm64\""),
+        Err(DriverError::Docker(Error::DockerResponseServerError { status_code: 400, message })) if message.contains("\"linux/amd64,linux/arm64\""),
         "Docker refuses two platforms in one build request, naming them"
     );
     Ok(())

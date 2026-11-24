@@ -2619,6 +2619,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2",
+ "shlex",
  "thiserror",
  "zirbana-document",
  "zirbana-resolver",

@@ -45,7 +45,7 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             staged.write_all(&bytes)?;
             staged.persist(&file).map(drop).map_err(io::Error::from)
         });
-        renamed.await.map_err(io::Error::from).and_then(|renamed| renamed).map_err(failed)?;
+        renamed.await.map_err(io::Error::from).flatten().map_err(failed)?;
     }
     Ok(record)
 }

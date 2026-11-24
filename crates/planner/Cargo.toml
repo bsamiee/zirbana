@@ -17,6 +17,7 @@ serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 sha2.workspace = true
+shlex.workspace = true
 thiserror.workspace = true
 zirbana-document.workspace = true
 zirbana-resolver.workspace = true

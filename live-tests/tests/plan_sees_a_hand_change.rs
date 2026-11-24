@@ -1,24 +1,36 @@
 //! Trial 02 of `docs/ARCHITECTURE.md` section 09, its plan half: a container of `local` the engine created, changed by hand, is planned as
 //! that change from what the Docker driver observes by label and lists by name (decisions 212, 213, and 218): an update by hand as an update, a
 //! memory limit set by hand as a recreate, a container made again by hand under the project's label alone as a recreate, one made again under
-//! every label as unchanged, since its labels are the record, and a name held by a container with no label refused at planning.
+//! every label as unchanged, since its labels are the record, and a container or network name held by an object with no label refused at
+//! planning. A daemon's default ulimits, which an inspection reports on every container, change no plan (decisions 214 and 434).
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. Each case creates the network and the
 //! one container of its backend `zirbana-trial-<case>` from the planner's own bodies, as `apply` creates them, makes its change with the
-//! `docker` program, and removes that container, named `zirbana.zirbana-trial-<case>.local.search`, and that network before it asserts.
+//! `docker` program, and removes that container, named `zirbana.zirbana-trial-<case>.local.search`, and that network before it asserts. The
+//! daemon with default ulimits is `docker:29.10.0-dind` run on that daemon as the container `zirbana-trial-ulimits` with
+//! `--default-ulimit nofile=1024:2048`, reached through a Unix socket of the case's own relayed to its published port, and removed with its image
+//! before the case asserts.
 
 #![feature(exit_status_error)]
 
 use core::error::Error;
-use core::{iter, slice};
-use std::io;
+use core::pin::pin;
+use core::time::Duration;
+use core::{future, iter, slice};
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 use std::process::Stdio;
 
-use bollard::models::{ContainerUpdateBody, RestartPolicy, RestartPolicyNameEnum};
-use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, RemoveContainerOptions};
-use futures::TryStreamExt as _;
+use bollard::Docker;
+use bollard::models::{ContainerCreateBody, ContainerUpdateBody, HostConfig, PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum};
+use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::{NEVec, nev};
+use tempfile::TempDir;
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
+use tokio::task::JoinSet;
+use tokio::time;
 use zirbana_document::{Container, DocumentError, decoded};
 use zirbana_drivers::docker::{DriverError, observed, reached};
 use zirbana_planner::docker::{Change, HeldError, Steps, Wanted, network, planned, wanted};
@@ -74,27 +86,37 @@ fn search(case: &str) -> Result<(Name, Wanted), Unplanned> {
     Ok((document.backend.clone(), wanted(&document.backend, &container, system, DIGEST, None)?))
 }
 
-/// Creates the network and the container `search` of backend `zirbana-trial-<case>` from the planner's bodies, makes a change by hand, and
-/// returns what the change printed and the plan before and after it, with that container and network removed.
-///
-/// Docker of this computer is the daemon at the socket of the `docker` program's current context.
-async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
+/// Docker of this computer, the daemon at the socket of the `docker` program's current context.
+async fn docker() -> Result<Docker, Unplanned> {
     let host = cli(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
     let socket = host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?;
-    let (docker, (backend, search)) = (reached(socket.as_ref())?, search(case)?);
-    let plan = async || {
-        let (containers, networks, listed) = observed(&docker, &backend).await?;
-        Ok::<_, Unplanned>(planned(&backend, slice::from_ref(&search), &containers, &networks, &listed))
-    };
+    Ok(reached(socket.as_ref())?)
+}
+
+/// The plan of the container `search` of a backend, from what the driver observes of a daemon.
+async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
+    let (containers, networks, listed) = observed(docker, backend).await?;
+    Ok(planned(backend, slice::from_ref(search), &containers, &networks, &listed))
+}
+
+/// Creates the network and the container `search` of backend `zirbana-trial-<case>` on a daemon from the planner's bodies, its image pulled.
+async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-    let project = network(&backend);
-    let name = project.name.clone();
-    docker.create_network(project).await?;
+    docker.create_network(network(backend)).await?;
+    docker.create_container(Some(CreateContainerOptions { name: Some(search.name.clone()), ..CreateContainerOptions::default() }), search.body.clone()).await?;
+    Ok(())
+}
+
+/// Creates the network and the container `search` of backend `zirbana-trial-<case>` from the planner's bodies, makes a change by hand, and
+/// returns what the change printed and the plan before and after it, with that container and network removed.
+async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
+    let (docker, (backend, search)) = (docker().await?, search(case)?);
+    let name = network(&backend).name;
     let planned = async {
-        docker.create_container(Some(CreateContainerOptions { name: Some(search.name.clone()), ..CreateContainerOptions::default() }), search.body.clone()).await?;
-        let before = plan().await?;
+        created(&docker, &backend, &search).await?;
+        let before = plan(&docker, &backend, &search).await?;
         let printed = change(&search).await?;
-        Ok::<_, Unplanned>((printed, [before, plan().await?]))
+        Ok::<_, Unplanned>((printed, [before, plan(&docker, &backend, &search).await?]))
     }
     .await;
     let removed = docker.remove_container(&search.name, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await;
@@ -176,5 +198,85 @@ async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder(
     assert_eq!(before, Ok(kept("hand-bare")), "the container as the engine creates it is planned unchanged");
     let held = HeldError { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), id: id.get(..12).unwrap_or(&id).to_owned() };
     assert_eq!(after, Err(nev![held]), "a wanted name held by a container with no project label fails `plan`, naming that container, and the engine removes and renames nothing it did not make");
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
+    let (docker, (backend, search)) = (docker().await?, search("hand-network")?);
+    let name = network(&backend).name;
+    let id = cli(&["network", "create", &name]).await?;
+    let planned = plan(&docker, &backend, &search).await;
+    let removed = cli(&["network", "rm", &name]).await;
+    let planned = planned?;
+    removed?;
+    let held = HeldError { name, id: id.get(..12).unwrap_or(&id).to_owned() };
+    assert_eq!(planned, Err(nev![held]), "DESIGN [435]: a network of the project's name with no project label fails `plan`, where Docker refuses its create with 409");
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Error>> {
+    const NAME: &str = "zirbana-trial-ulimits";
+    const DIND: &str = "docker:29.10.0-dind";
+    const LISTENING: &[u8] = b"API listen on [::]:2375";
+    let (docker, folder, (backend, search)) = (docker().await?, TempDir::new()?, search("ulimits")?);
+    // Serves each connection to a listener by a connection of its own to the published port, each relay ending when the future is dropped.
+    let relay = async |mut unix: UnixStream, mut tcp: TcpStream| tokio::io::copy_bidirectional(&mut unix, &mut tcp).await;
+    let relayed = async |listener: UnixListener, address: &str| -> io::Result<()> {
+        let mut relays = JoinSet::new();
+        loop {
+            let (unix, _) = listener.accept().await?;
+            relays.spawn(relay(unix, TcpStream::connect(address).await?));
+        }
+    };
+    docker.create_image(Some(CreateImageOptions { from_image: Some(DIND.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+    let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
+    match docker.remove_container(NAME, forced()).await {
+        Ok(()) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let planned = async {
+        let port = "2375/tcp".to_owned();
+        let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
+        let host_config = HostConfig { privileged: Some(true), port_bindings: Some([(port.clone(), Some(vec![binding]))].into()), ..HostConfig::default() };
+        let cmd = Some(vec!["--default-ulimit".to_owned(), "nofile=1024:2048".to_owned()]);
+        let body = ContainerCreateBody { image: Some(DIND.to_owned()), cmd, env: Some(vec!["DOCKER_TLS_CERTDIR=".to_owned()]), host_config: Some(host_config), ..ContainerCreateBody::default() };
+        docker.create_container(Some(CreateContainerOptions { name: Some(NAME.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+        docker.start_container(NAME, None).await?;
+        let said = docker.logs(NAME, Some(LogsOptions { follow: true, stdout: true, stderr: true, ..LogsOptions::default() }));
+        let mut listening = said.try_skip_while(|said| future::ready(Ok(!said.as_ref().windows(LISTENING.len()).any(|window| window == LISTENING))));
+        time::timeout(Duration::from_secs(60), listening.try_next()).await.map_err(io::Error::from)??.ok_or_else(|| io::Error::other("Docker 29.10.0 ended before it listened"))?;
+        let ports = docker.inspect_container(NAME, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
+        let published = ports.get(&port).cloned().flatten().unwrap_or_default().into_iter().find_map(|published| published.host_port).ok_or_else(|| io::Error::other("Docker published no port"))?;
+        let address = format!("127.0.0.1:{published}");
+        // Colima forwards the published port a moment after Docker listens.
+        let tries = stream::repeat(()).then(async |()| {
+            time::sleep(Duration::from_millis(200)).await;
+            TcpStream::connect(&address).await
+        });
+        let refused = |tried: &io::Result<TcpStream>| future::ready(matches!(tried, Err(refusal) if matches!(refusal.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset)));
+        time::timeout(Duration::from_secs(30), pin!(tries.skip_while(refused)).next()).await.map_err(io::Error::from)?.ok_or_else(|| io::Error::other("the published port took no connection"))??;
+        let socket: PathBuf = folder.path().join("ulimits.sock");
+        let (listener, inner) = (UnixListener::bind(&socket)?, reached(&socket)?);
+        let planning = async {
+            created(&inner, &backend, &search).await?;
+            let ulimits = inner.inspect_container(&search.name, None).await?.host_config.and_then(|host| host.ulimits);
+            Ok::<_, Unplanned>((ulimits, plan(&inner, &backend, &search).await?))
+        };
+        tokio::select! {
+            ended = relayed(listener, &address) => Err(ended.err().unwrap_or_else(|| io::Error::other("the relay ended")).into()),
+            planned = planning => planned,
+        }
+    }
+    .await;
+    let removed = docker.remove_container(NAME, forced()).await;
+    let unpulled = docker.remove_image(DIND, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await;
+    let (ulimits, planned) = planned?;
+    removed?;
+    unpulled?;
+    let held = ResourcesUlimits { name: Some("nofile".to_owned()), soft: Some(1024), hard: Some(2048) };
+    assert_eq!(ulimits, Some(vec![held]), "Docker 29.10.0 reports its default ulimits on a container created with none (moby `daemon/inspect.go:89-90`)");
+    assert_eq!(planned, Ok(kept("ulimits")), "DESIGN [214] and [434]: a resource Docker fixes at create sits in the hash, so what a daemon fills in recreates nothing");
     Ok(())
 }

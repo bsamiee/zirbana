@@ -24,8 +24,8 @@ use tempfile::{NamedTempFile, TempDir};
 use tokio::fs::File;
 use tokio::net::UnixListener;
 use tokio::runtime::Builder;
-use zirbana_drivers::docker::install::{AccessError, Closed, accessed};
-use zirbana_drivers::docker::reached;
+use zirbana_drivers::docker::install::accessed;
+use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_drivers::fetch::{self, fetched};
 use zirbana_planner::access::{SCRIPT, SCRIPT_SHA256, endpoint};
 use zirbana_resolver::Os;
@@ -64,7 +64,7 @@ async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::R
     let reached = accessed(&folder.path().join("docker.sock"), ["apply"]).await;
     assert_matches!(
         reached,
-        Err(AccessError::Unreached { socket, source: Closed::Stopped }) if socket == folder.path().join("docker.sock"),
+        Err(DriverError::Stopped { socket }) if socket == folder.path().join("docker.sock"),
         "gap 04.5 row 02: a socket file no daemon listens on"
     );
     Ok(())

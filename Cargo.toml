@@ -118,6 +118,9 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["codec"
 jsonrpsee-types = { version = "0.26.2", default-features = false }                   # JSON-RPC 2.0 requests, answers, and error codes of the session process
 sysinfo         = { version = "0.40.4", default-features = false, features = ["system"] } # The parent and start time of a process, which a session label hashes
 
+# --- [SHELL]
+shlex = { version = "2.0.1", default-features = false, features = ["std"] } # Words quoted for a POSIX shell, the line `sg -c` hands to `/bin/sh -c`
+
 # --- [TESTING]
 
 insta  = { version = "1.49.0", default-features = false, features = ["json"] } # Golden documents and the census as committed snapshots
