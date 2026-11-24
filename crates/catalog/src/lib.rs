@@ -4,6 +4,8 @@
 //! and options, each as data the resolver and the document read. A member's folder and file enter with its first options or form, and its
 //! pin sits in one pin file an updater bumps.
 
+use core::num::{NonZero, ParseIntError};
+
 mod bases;
 mod relational_database;
 
@@ -44,6 +46,7 @@ pub struct Interface {
 /// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
 /// - PostgreSQL cuts an identifier past `MAX_IDENTIFIER_LENGTH` bytes, so a database's owner text stops short of it by `_owner`, leaving its migrator
 ///   `<owner>_owner` whole (decision 327), a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past 47
+///   (decision 111), where the login role of each request of a queue, spelled from its own owner text, holds 63 (decisions 273 and 282)
 /// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
@@ -78,7 +81,7 @@ pub const fn image(member: Member) -> &'static str {
 ///
 /// # Errors
 /// The text where the pin's tag opens with no whole number.
-pub fn major(member: Member) -> Result<core::num::NonZero<u16>, core::num::ParseIntError> {
+pub fn major(member: Member) -> Result<NonZero<u16>, ParseIntError> {
     let pin = image(member);
     let reference = pin.split_once('@').map_or(pin, |(reference, _)| reference);
     let tag = reference.rsplit_once(':').map_or(reference, |(_, tag)| tag);

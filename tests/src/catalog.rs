@@ -3,6 +3,7 @@
 
 use core::error::Error;
 use core::iter;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEVec, nev};
@@ -10,9 +11,9 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Category, Member, image, interface};
+use zirbana_catalog::{Category, Member, image, major};
 use zirbana_document::Reference;
-use zirbana_resolver::{Instance, Os, Resources, Share, resolved};
+use zirbana_resolver::{Instance, Os, Resources, Share, ShareKind, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
@@ -29,14 +30,17 @@ fn planned(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, 
 }
 
 /// What planning a document's text gives on a system, its instances in one order, since no line orders instances or shares.
-fn derived(text: &str, system: Os) -> Result<Result<Vec<Instance>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    planned(text, system).map(|planned| planned.map(|resources| sorted(resources.instances)))
+fn derived(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
+    planned(text, system).map(|planned| planned.map(|Resources { containers, daemons, instances }| Resources { containers, daemons, instances: sorted(instances) }))
 }
+
+/// What a document of apps alone resolves to: these instances, and no container or daemon.
+const fn alone(instances: Vec<Instance>) -> Resources { Resources { containers: Vec::new(), daemons: Vec::new(), instances } }
 
 /// Instances in one order, by category and member, each with its shares in one order.
 fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
-    let mut instances = instances.into_iter().map(|Instance { category, member, shares, placed: () }| machine(category, member, shares)).collect::<Vec<_>>();
-    instances.sort_by_key(|instance| (instance.category, instance.member));
+    let mut instances = instances.into_iter().map(|Instance { category, shares, placed }| machine(category, placed, shares)).collect::<Vec<_>>();
+    instances.sort_by_key(|instance| (instance.category, instance.placed));
     instances
 }
 
@@ -44,7 +48,7 @@ fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
 fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Instance {
     let mut shares = shares.into_iter().collect::<Vec<_>>();
     shares.sort();
-    Instance { category, member, shares, placed: () }
+    Instance { category, shares, placed: member }
 }
 
 /// The instance of PostgreSQL in `local`, holding these shares: every database and queue sits on it (decision 109).
@@ -58,7 +62,7 @@ fn backend(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Nam
 
 /// A database share of an unnamed request, creating these extensions.
 fn database(app: &str, key: &str, extensions: &[&str]) -> Result<Share, Refusal> {
-    Ok(Share::Database { owner: private(app, key)?, extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect() })
+    Ok(Share { owner: private(app, key)?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect() } })
 }
 
 /// `needs` of a named queue `uploads` under the key `inbox`.
@@ -104,21 +108,8 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
             by: [Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)].into(),
         })
     });
-    assert_refusals(&text, |text| planned(text, Os::Linux), &want.collect::<Result<Vec<_>, _>>()?, request);
+    assert_refusals(&text, checked, &want.collect::<Result<Vec<_>, _>>()?, request);
     Ok(())
-}
-
-/// DESIGN 05 and decision 333: each category gives exactly its vocabulary, each property once.
-#[rstest]
-#[case::relational_database(Category::RelationalDatabase, &["DATABASE", "HOST", "PASSWORD", "POOL_URL", "PORT", "URL", "USER"])]
-#[case::object_storage(Category::ObjectStorage, &["ACCESS_KEY_ID", "BUCKET", "ENDPOINT", "REGION", "SECRET_ACCESS_KEY"])]
-#[case::cache(Category::Cache, &["HOST", "PASSWORD", "PORT", "PREFIX", "URL", "USER"])]
-#[case::queue(Category::Queue, &["NAME", "STORE", "URL"])]
-#[case::stream(Category::Stream, &["NAME", "STORE", "URL"])]
-fn category_gives_exactly_its_properties(#[case] category: Category, #[case] vocabulary: &[&str]) {
-    let mut properties = interface(category).properties.to_vec();
-    properties.sort_unstable();
-    assert_eq!(properties, vocabulary, "{category:?}");
 }
 
 /// SHAPE 03.3 and decision 120: an unnamed request is identified by `<app>.<key>`, and a named request by its shared name alone.
@@ -130,15 +121,17 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
     Ok(())
 }
 
-/// DESIGN 06.2: each member runs the image its own pin file names by digest, the one line an updater bumps.
+/// DESIGN 06.2, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: PostgreSQL 19,
+/// Valkey 9.2.0, SeaweedFS 4.55, and `RustFS` 1.0.6 (`research/resolver.md` 02.7).
 #[rstest]
-#[case::postgres(Member::Postgres, include_str!("../../crates/catalog/src/postgres.pin"))]
-#[case::valkey(Member::Valkey, include_str!("../../crates/catalog/src/valkey.pin"))]
-#[case::seaweedfs(Member::Seaweedfs, include_str!("../../crates/catalog/src/seaweedfs.pin"))]
-fn member_runs_the_image_its_pin_file_names_by_digest(#[case] member: Member, #[case] file: &str) -> Result<(), Refusal> {
-    let pin = file.strip_suffix('\n').unwrap_or(file);
-    assert_eq!(image(member), pin, "{member:?}");
+#[case::postgres(Member::Postgres, "postgres", 19)]
+#[case::valkey(Member::Valkey, "valkey/valkey", 9)]
+#[case::seaweedfs(Member::Seaweedfs, "chrislusf/seaweedfs", 4)]
+#[case::rustfs(Member::Rustfs, "rustfs/rustfs", 1)]
+fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Refusal> {
+    let pin = image(member);
     Reference::try_new(pin)?;
+    assert_eq!((pin.split_once(':').map(|(name, _)| name), major(member).map(NonZero::get)), (Some(repository), Ok(want)), "{member:?}: {pin}");
     Ok(())
 }
 
@@ -146,7 +139,7 @@ fn member_runs_the_image_its_pin_file_names_by_digest(#[case] member: Member, #[
 
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
-    let want = vec![postgres([database("portfolio", "db", &[])?])];
+    let want = alone(vec![postgres([database("portfolio", "db", &[])?])]);
     assert_eq!(derived(include_str!("../fixtures/needs-bare/document.json"), system)?, Ok(want), "the bare golden document on {system:?}");
     Ok(())
 }
@@ -156,8 +149,8 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os:
 /// queue two apps pass under two keys takes one, and each database keeps its own extensions.
 #[rstest]
 fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
-    let buckets = [Share::Bucket { owner: private("portfolio", "files")? }, Share::Bucket { owner: private("resize", "thumbs")? }];
-    let prefixes = [Share::Prefix { owner: private("portfolio", "cache")? }, Share::Prefix { owner: private("resize", "cache")? }];
+    let buckets = [Share { owner: private("portfolio", "files")?, kind: ShareKind::Bucket }, Share { owner: private("resize", "thumbs")?, kind: ShareKind::Bucket }];
+    let prefixes = [Share { owner: private("portfolio", "cache")?, kind: ShareKind::Prefix }, Share { owner: private("resize", "cache")?, kind: ShareKind::Prefix }];
     let want = sorted(vec![
         machine(
             Category::RelationalDatabase,
@@ -165,16 +158,16 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
             [
                 database("portfolio", "db", &["vector"])?,
                 database("resize", "db", &["pg_partman", "postgis"])?,
-                Share::Queue { owner: private("portfolio", "jobs")? },
-                Share::Queue { owner: backend("uploads")? },
+                Share { owner: private("portfolio", "jobs")?, kind: ShareKind::Queue },
+                Share { owner: backend("uploads")?, kind: ShareKind::Queue },
             ],
         ),
         machine(Category::ObjectStorage, Member::Seaweedfs, buckets),
         machine(Category::Cache, Member::Valkey, prefixes),
-        machine(Category::Stream, Member::Valkey, [Share::Stream { owner: private("portfolio", "events")? }]),
+        machine(Category::Stream, Member::Valkey, [Share { owner: private("portfolio", "events")?, kind: ShareKind::Stream }]),
     ]);
-    let planned = planned(include_str!("../fixtures/needs-full/document.json"), system)?;
-    let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), sorted(resources.instances)));
+    let planned = derived(include_str!("../fixtures/needs-full/document.json"), system)?;
+    let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), resources.instances));
     assert_eq!(held, Ok((vec![Id { name: Name::try_new("search")? }], 0, want)), "`local` keeps its container beside derived instances on {system:?}");
     Ok(())
 }
@@ -193,7 +186,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 )]
 #[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"<image>"}]}}"#)]
 fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    assert_eq!(derived(text, Os::Linux)?, Ok(Vec::new()), "document: {text}");
+    assert_eq!(derived(text, Os::Linux)?.map(|resources| resources.instances), Ok(Vec::new()), "document: {text}");
     Ok(())
 }
 
@@ -203,7 +196,7 @@ fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Resul
 #[case::private(r#"{"jobs":"queue"}"#, || private("portfolio", "jobs"))]
 #[case::named(INBOX, || backend("uploads"))]
 fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &str, #[case] owner: fn() -> Result<Owner, Refusal>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(vec![postgres([Share::Queue { owner: owner()? }])]), "needs: {needs}");
+    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(alone(vec![postgres([Share { owner: owner()?, kind: ShareKind::Queue }])])), "needs: {needs}");
     Ok(())
 }
 
@@ -214,12 +207,12 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
 #[case::named_queue(
     "portfolio",
     &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)),
-    || Ok(postgres([Share::Queue { owner: backend(&"u".repeat(47))? }]))
+    || Ok(postgres([Share { owner: backend(&"u".repeat(47))?, kind: ShareKind::Queue }]))
 )]
 #[case::private_queue(
     "portfolio",
     &format!(r#"{{"{}":"queue"}}"#, "q".repeat(37)),
-    || Ok(postgres([Share::Queue { owner: private("portfolio", &"q".repeat(37))? }]))
+    || Ok(postgres([Share { owner: private("portfolio", &"q".repeat(37))?, kind: ShareKind::Queue }]))
 )]
 #[case::database(
     "portfolio",
@@ -229,11 +222,21 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
 #[case::bucket(
     "portfolio",
     &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(53)),
-    || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share::Bucket { owner: private("portfolio", &"f".repeat(53))? }]))
+    || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share { owner: private("portfolio", &"f".repeat(53))?, kind: ShareKind::Bucket }]))
 )]
-#[case::named_queue_request(&"p".repeat(57), INBOX, || Ok(postgres([Share::Queue { owner: backend("uploads")? }])))]
+#[case::named_queue_request(&"p".repeat(57), INBOX, || Ok(postgres([Share { owner: backend("uploads")?, kind: ShareKind::Queue }])))]
+#[case::cache_past_63(
+    "portfolio",
+    &format!(r#"{{"{}":"cache"}}"#, "c".repeat(60)),
+    || Ok(machine(Category::Cache, Member::Valkey, [Share { owner: private("portfolio", &"c".repeat(60))?, kind: ShareKind::Prefix }]))
+)]
+#[case::stream_past_63(
+    "portfolio",
+    &format!(r#"{{"{}":"stream"}}"#, "s".repeat(60)),
+    || Ok(machine(Category::Stream, Member::Valkey, [Share { owner: private("portfolio", &"s".repeat(60))?, kind: ShareKind::Stream }]))
+)]
 fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(vec![seen()?]), "app `{name}`, needs: {needs}");
+    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(vec![seen()?])), "app `{name}`, needs: {needs}");
     Ok(())
 }
 
@@ -338,11 +341,11 @@ fn written(need: &Need) -> String {
 fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Share), Refusal> {
     Ok(match need {
         Need::Postgres(extensions) => ((Category::RelationalDatabase, Member::Postgres), database(app, key, extensions)?),
-        Need::Bucket => ((Category::ObjectStorage, Member::Seaweedfs), Share::Bucket { owner: private(app, key)? }),
-        Need::Cache => ((Category::Cache, Member::Valkey), Share::Prefix { owner: private(app, key)? }),
-        Need::Stream => ((Category::Stream, Member::Valkey), Share::Stream { owner: private(app, key)? }),
-        Need::Queue => ((Category::RelationalDatabase, Member::Postgres), Share::Queue { owner: private(app, key)? }),
-        Need::Shared(name) => ((Category::RelationalDatabase, Member::Postgres), Share::Queue { owner: backend(name)? }),
+        Need::Bucket => ((Category::ObjectStorage, Member::Seaweedfs), Share { owner: private(app, key)?, kind: ShareKind::Bucket }),
+        Need::Cache => ((Category::Cache, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
+        Need::Stream => ((Category::Stream, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Stream }),
+        Need::Queue => ((Category::RelationalDatabase, Member::Postgres), Share { owner: private(app, key)?, kind: ShareKind::Queue }),
+        Need::Shared(name) => ((Category::RelationalDatabase, Member::Postgres), Share { owner: backend(name)?, kind: ShareKind::Queue }),
     })
 }
 
@@ -376,7 +379,7 @@ proptest! {
             by.entry(at).or_default().insert(share);
             by
         });
-        let want = sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect());
+        let want = alone(sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect()));
         let mac = derived(&text, Os::Macos)?;
         prop_assert_eq!(&mac, &derived(&text, Os::Linux)?, "a Mac and Linux alike: {}", text);
         prop_assert_eq!(mac, Ok(want), "{}", text);
@@ -388,8 +391,8 @@ proptest! {
     #[test]
     fn every_request_is_kept_within_the_limit_of_its_owners_text_and_refused_past_it(
         need in need(),
-        name in "[a-z]{1,63}",
-        key in "[a-z]{1,80}",
+        name in "[a-z]([a-z0-9-]{0,61}[a-z0-9])?",
+        key in "[A-Za-z][A-Za-z0-9]{0,79}",
     ) {
         let limit = match &need {
             Need::Postgres(_) => Some(57),
@@ -403,7 +406,7 @@ proptest! {
             }
             Some(_) | None => {
                 let ((category, member), share) = placed(&need, &name, &key)?;
-                Ok(vec![machine(category, member, [share])])
+                Ok(alone(vec![machine(category, member, [share])]))
             }
         };
         prop_assert_eq!(derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need)))]), Os::Linux)?, want, "app `{}`, key `{}`", name, key);

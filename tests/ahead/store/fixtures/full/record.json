@@ -1,0 +1,14 @@
+{<head>
+  "<instances>": {
+    "postgres": {
+      "<secrets>": { "password": "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP" },
+      "<ports>": { "5432": 49153, "6432": 49154 },
+      "<shares>": {
+        "portfolio": {
+          "<secrets>": { "portfolio": "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf", "portfolio_owner": "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU" },
+          "<structure>": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    }
+  }
+}

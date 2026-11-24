@@ -1,6 +1,7 @@
 //! What a document breaks: one variant per relation, each naming its subjects as typed data.
 
 use core::fmt;
+use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, ZoneId};
@@ -47,6 +48,8 @@ pub enum Subject {
     Variable { app: Id<{ Kind::App }>, name: String },
     #[display("{_0}")]
     Process(ProcessReference),
+    #[display("port `{_0}`")]
+    Port(NonZero<u16>),
     /// A row, boxed so that no variant outgrows the error a decode returns.
     #[display("{_0}")]
     Row(Box<Row>),
@@ -145,6 +148,8 @@ pub enum Field {
     Major,
     #[display("`place` rows")]
     Place,
+    #[display("a `serves`")]
+    Serves,
 }
 
 /// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
@@ -188,6 +193,8 @@ pub enum By {
     Catalog,
     #[display("naming more than one machine, where a route reaches it through one machine's proxy")]
     Routed,
+    #[display("left out, where it is a second instance of its member")]
+    Second,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
