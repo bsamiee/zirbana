@@ -355,7 +355,75 @@ A developer renames a `needs` key, adds a setting, or removes a request, and wha
 
 ## [10]-[PEERS]
 
-PLACEHOLDER
+Each peer at its newest release, read on 2026-11-24 from its source, documents, and issues. The letter in [FORM] is the candidate of section 02 the peer's form matches:
+
+| [INDEX] | [PEER]            | [VERSION]                                     | [FORM] | [GENERATED]                                           | [COMMITTED]                                | [PRODUCTION]                     |
+| :-----: | :---------------- | :-------------------------------------------- | :----- | :---------------------------------------------------- | :----------------------------------------- | :------------------------------- |
+|  [01]   | SST               | `sst` 4.17.2, 2026-10-08                      | B      | `sst-env.d.ts` at root and beside each `package.json` | Allowed by its docs                        | `sst`                            |
+|  [02]   | Prisma 7          | 7.10.1, 2026-10-15                            | A      | Whole client at a required `output` path              | Ignored by `prisma init`                   | `@prisma/client`                 |
+|  [03]   | Prisma 8          | 8.0.0-rc.35, 2026-11-23, npm `latest`         | B      | `contract.json` and `contract.d.ts`                   | Yes, with `emit:check` in its example      | `@prisma/orm-<target>`           |
+|  [04]   | Cloudflare        | wrangler 4.167.0, 2026-11-23                  | B      | `worker-configuration.d.ts`                           | Recommended, with `wrangler types --check` | Nothing; the runtime gives `env` |
+|  [05]   | Cloudflare config | `@cloudflare/config` 1.0.0-rc.4, 2026-11-23   | C      | None                                                  | Not applicable                             | Stated not yet stable            |
+|  [06]   | Encore            | `encore.dev` 1.58.10, 2026-11-23              | None   | `encore.gen/`, `encore.gen.go`, service clients alone | Ignored in every template                  | `encore.dev`                     |
+|  [07]   | T3 Env            | `@t3-oss/env-core` 0.13.11, 2026-03-22        | C      | None; the app writes a schema                         | Not applicable                             | Package and a validator          |
+|  [08]   | Convex            | `convex` 1.51.0, 2026-11-18                   | A      | `convex/_generated`                                   | Yes, by its docs                           | `convex`                         |
+|  [09]   | GraphQL Codegen   | `@graphql-codegen/cli` 8.0.0, 2026-11-07      | A, D   | Where the project points it                           | No verdict; `--check` offered              | Project's choice                 |
+|  [10]   | Relay             | `relay-compiler` 21.0.1, 2026-05-27           | A      | `__generated__` folders                               | Recommended, with the compiler run in CI   | `relay-runtime`                  |
+|  [11]   | Aspire            | 17.0.0, 2026-11-18                            | E      | None                                                  | Not applicable                             | A client package per part        |
+|  [12]   | Hosting platforms | Heroku, Railway, Render, Fly, read 2026-11-24 | E      | None                                                  | Not applicable                             | Nothing                          |
+
+Sources of each row:
+- [01]: `import { Resource } from "sst"` is a Proxy reading `SST_RESOURCE_<name>` as one JSON value per resource, then `SST_RESOURCES_JSON`, then an encrypted file (`anomalyco/sst@v4.17.2:sdk/js/src/resource/node.ts:16-56`, `shared.ts:13-80`); `sst-env.d.ts` declares `declare module "sst" { export interface Resource … }` and Python's `sst.pyi` types every resource `Any` (`pkg/types/typescript/typescript.go:62-139`, `pkg/types/python/python.go:14-40`); "You can check the generated `sst-env.d.ts` types into source control" (`www/src/content/docs/docs/linking.mdx:180`)
+- [02]: "An output path is required for the `prisma-client` generator" (`prisma/orm@7.10.1:packages/client-generator-ts/src/generator.ts:13-28`), `prisma init` appends the client to `.gitignore` (`packages/cli/src/Init.ts:657-661`), and generated code imports `@prisma/client/runtime` (`generator.ts:78`)
+- [02]: Prisma's post "Why Prisma ORM generates code into node_modules" (prisma/web, 2025-05-23, lines 84-92) gives the reason output left `node_modules`: tools assume a package manager alone changes that folder, which cost a language server restart per generate, a Next.js monorepo plugin, and `COPY node_modules/.prisma` in Dockerfiles
+- [03]: `prisma contract emit` writes both files, called "emitted artefacts" (`prisma/orm@v8.0.0-rc.25:skills/prisma-8/references/contract.md:12-17`); the example runs `"emit:check": "pnpm emit && git diff --exit-code src/prisma/contract.json src/prisma/contract.d.ts"` (`examples/prisma-8-demo-sqlite/package.json:10`), and its app code imports a runtime package and the generated type alone (`src/prisma/db.ts:1-10`)
+- [04]: "We recommend you commit your generated types file for use in CI", and "if you commit your generated types file, use `--check` in CI" (`cloudflare/cloudflare-docs@0f437ae0a6:src/content/docs/workers/languages/typescript/index.mdx:143, 171-176`); `wrangler dev` compares a hash in the file's header and logs "Your types might be out of date" (`cloudflare/workers-sdk@wrangler@4.167.0:packages/wrangler/src/type-generation/helpers.ts:18, 88-91, 299-410`)
+- [05]: `defineWorker({ env: { MY_KV: bindings.kv() } })` and `type Env = InferEnv<UnwrapConfig<typeof config>>`, no file generated, and the README states it "is not yet stable enough for external use" (`packages/config/src/inference.ts:307-330`, `packages/config/README.md`)
+- [06]: The declaration is app code (`new SQLDatabase(name)`), runtime values come from `ENCORE_RUNTIME_CONFIG` and `ENCORE_INFRA_CONFIG_PATH` (`encoredev/encore@v1.58.10:runtimes/core/src/lib.rs:678-872`), and templates ignore `/encore.gen`, `encore.gen.go`, `encore.gen.cue` (`encoredev/examples@d55d60141c`, `.gitignore` of `ts/hello-world`, `ts/empty`, `hello-world`)
+- [07]: `createEnv` reads `process.env` by default and throws `"Invalid environment variables"` at import (`t3-oss/t3-env@@t3-oss/env-core@0.13.11:packages/core/src/index.ts:316, 361-366`); Next.js needs each client key listed again in `runtimeEnv`, since its bundler removes reads it cannot see (`docs/src/app/docs/nextjs/page.mdx:61, 70`)
+- [08]: "Check this folder in to your git repo. That way your code will typecheck without needing to run `npx convex codegen` or `npx convex dev`" (`get-convex/convex-backend@3934f2c:npm-packages/docs/docs/understanding/best-practices/other-recommendations.mdx:35-49`); since 1.44.0 `_generated/server.d.ts` types `env` from the variables `convex.config.ts` names (`get-convex/convex-js@npm/1.51.0:CHANGELOG.md:215-218`, `src/cli/codegen_templates/server.ts:60`)
+- [09]: Docs recommend `predev` and `prestart` scripts and a CI run, and `--check` exits 1 when files would change (`dotansimha/graphql-code-generator@@graphql-codegen/cli@8.0.0:website/content/docs/getting-started/development-workflow.mdx:12-32`, `config-reference/codegen-config.mdx:226-249`)
+- [10]: "We recommend committing Relay's generated artifacts to source control … generated types are present without needing an additional build, and allows for inspection of generated artifacts in code review" (`facebook/relay@v21.0.1:website/docs/getting-started/production.mdx:30`)
+- [11]: `WithReference` sets `ConnectionStrings__<name>` and one `<NAME>_<PROPERTY>` variable per connection property (`microsoft/aspire@v17.0.0:src/Aspire.Hosting/ResourceBuilderExtensions.cs:1335-1340, 1401-1409, 1460-1467`), read by `builder.AddNpgsqlDataSource("postgresdb")` from .NET's own `ConnectionStrings` section (`src/Components/Aspire.Npgsql/README.md:24, 44-54`)
+- [12]: Heroku sets `DATABASE_URL` and states a failover or rotation can change it (`devcenter.heroku.com/articles/connecting-heroku-postgres`), Railway resolves `${{SERVICE.VAR}}` into variables (`docs.railway.com/variables`), Render names `connectionString` and `connectionPoolString` (`render.com/docs/blueprint-spec`), and Fly sets `DATABASE_URL` on attach (`fly.io/docs/postgres/managing/attach-detach`)
+
+What a stale or missing file or value does in each peer:
+
+| [INDEX] | [PEER]     | [AT_EDIT_OR_BUILD]                                   | [AT_START_OR_USE]                                                            |
+| :-----: | :--------- | :--------------------------------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | SST        | "Property 'X' does not exist on type 'Resource'"     | `"X" is not linked in your sst.config.ts`, or "SST links are active" missing |
+|  [02]   | Prisma 7   | Client typed `any` by a stub                         | "@prisma/client did not initialize yet. Please run `prisma generate`"        |
+|  [03]   | Prisma 8   | Type errors                                          | A warning at start, `db verify` exits 4 on `CONTRACT.MARKER_MISMATCH`        |
+|  [04]   | Cloudflare | Type errors; `--check` fails in CI                   | Unverified                                                                   |
+|  [05]   | Encore     | `~encore/clients` unresolved until `encore run`      | `topic not configured` where static analysis missed a use                    |
+|  [06]   | T3 Env     | At build only where a config file imports the schema | Throws at import                                                             |
+|  [07]   | Convex     | Type errors; an untyped stub before first analysis   | None found                                                                   |
+|  [08]   | Codegen    | `--check` exits 1                                    | None found                                                                   |
+|  [09]   | Aspire     | None                                                 | First read of a missing connection string                                    |
+
+What developers report, with links:
+- A clone that does not build until a command runs, where output is ignored: Encore #1499 (2024-10-18), "My `encore.gen.go` is not being generated"; Prisma #5266, "Cannot find module `.prisma/client`", and #21194 (open, 2023-09-22), "did not initialize yet" in a symlinked package
+- A file that builds in development and fails in a normal build: SST #6048 (2025-08-17), "everything seems to work ok during dev … when i normally build i get … `Property 'Poster' does not exist on type 'Resource'`"; SvelteKit's default `tsconfig` omits `sst-env.d.ts` (SST #5287, open)
+- A failure moved to production by a runtime read: SST #6775 (open, 2026-04-20), "lambdas were inadventently deployed without being linked … Is there anyway that these errors could be moved to buildtime?"
+- A runtime package that pulls build tools into production: Prisma #29929 (open, 2026-08-07), "`@prisma/client@7.9.1` peer-depends on `prisma` … a production install keeps the entire CLI + Studio toolchain"
+- A committed file that differs per computer: Convex #173 (2026-07-03), "half the team lives with a perpetually dirty working tree", from ordering that differed between Windows and macOS; GraphQL Codegen #5106, output order "creates a large git diff"
+- A stale check that misreads a committed file: wrangler #16561 (2026-10-29) and GraphQL Codegen #10309 (open), CRLF endings fail `--check`; wrangler #16101 (2026-10-06), an edited body passes `--check`
+- A committed file emptied by a command: SST #6907 (open, 2026-06-09), `sst remove` empties `sst-env.d.ts`
+- A generated reader that holds a value read once: Convex backend #639 (open, 2026-11-09), generated `env` "stays at its first value after `env set`" where `process.env.X` sees the new one
+- A schema-inferred reader failing in a tool outside the framework: T3 Env #180 (2024-02-01, 39 comments), `drizzle-kit` fails with `DATABASE_URL: [ 'Required' ]` since it loads no `.env.local`
+- A generated type file that cannot be imported as a module: wrangler #8802 (2025-04-06), "you can't do `import { Request } from "./worker-configuration.d.ts"`"
+
+Facts across peers:
+- Prisma 8 and Cloudflare both moved to candidate B: a committed type-only file, a runtime package or a runtime-given object, and a CI check that regenerates and compares
+- Relay and Convex commit full generated source, for two stated reasons: code type-checks with no extra build, and a reviewer reads the generated change
+- Encore and Prisma 7 ignore their output, and both carry newcomer reports of a fresh clone that does not build
+- Every peer with a runtime package (SST, Prisma, Encore, Convex) is a product app code calls at runtime anyway
+- SST gives other languages a runtime reader of the same variables (Python `from sst import Resource`, Go `resource.Get`, Rust `sst_sdk`), and its Python stub types every resource `Any` (`sdk/python/src/sst/__init__.py:9-62`, `sdk/golang/resource/resource.go:15-106`, `sdk/rust/src/lib.rs:11-80`)
+- Cloudflare's inferred form, which matches candidate C, exists only as a release candidate its own README calls unstable
+- Aspire's variable names follow .NET's own `ConnectionStrings` section, so .NET code reads them with no package of Aspire's, and Aspire's client packages add typed registration on top
+- A build-time generator that needs an outside input commits that input: sqlx 0.9.1 commits its `.sqlx` folder so a build needs no database, with `prepare --check` failing when stale (`launchbadge/sqlx@v0.9.1:sqlx-cli/README.md:128-147`)
+- A .NET source generator's output exists in memory alone unless `EmitCompilerGeneratedFiles` is set (`dotnet/docs@174709909:docs/core/project-sdk/msbuild-props.md:1808-1810`), and .NET's own configuration binding generator is one (`docs/core/extensions/configuration-generator.md:9-23`)
+- Twelve-factor stores configuration in environment variables as "a language- and OS-agnostic standard" (`heroku/12factor@main:content/en/config.md:18`)
 
 ## [11]-[COUNTERFACTUALS]
 
@@ -395,4 +463,9 @@ Each row quotes both sides:
 
 - Unverified: whether a generic `app<const N, const S>()` that keeps `needs` and `settings` keys prints the same document and passes ARCH:217, settled by a golden document type-checked under `tsc --build tests/fixtures` with that signature
 - Unverified: whether pyright and mypy find a per-app `.pyi` stub for one shared runtime module when two Python apps sit in one repository, settled by two apps and one `pyright` run at the root
+- Unverified: what a stale `worker-configuration.d.ts` does at runtime, settled by a binding removed from the configuration and kept in the file, then `wrangler dev`
+- Unverified: whether Encore's documents state committing or ignoring `encore gen client` output, settled by encore.dev's page for that command
+- Unverified: whether Prisma 7's documents, beyond `prisma init`, state committing or ignoring the generated client, settled by `prisma/web` under `apps/docs/content/docs/orm/v7`
+- Unverified: whether a .NET IDE shows a source generator's output with no file on disk, settled by Microsoft's source generators overview and one project opened in an IDE
+- Unverified: reports aimed at plain, untyped variable names in general, beyond the missing-variable reports of T3 Env, settled by a search of issue trackers and forums
 - Unverified: whether one root `tsconfig.json` program holding two apps' type-only augmentations of one module merges them into one type, settled by `tsc --noEmit` over two augmenting files

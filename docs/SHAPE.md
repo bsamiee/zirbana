@@ -390,7 +390,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `sandbox` and a bare `fixture(postgres())` need no definition
 - `up`, `plan`, `apply`, and `generate` write each app's accessor file
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
-- `up` runs apps through `exec` with no image, and images are built at apply
+- `up` starts the parts the apps need and runs no app: a person runs each app through `exec` with its own command, and images are built at apply
 - Two processes that state one `port` are refused under `up`, since each runs on this computer
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
 - Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
