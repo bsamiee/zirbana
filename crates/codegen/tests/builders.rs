@@ -1274,6 +1274,284 @@ fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_val
     Ok(())
 }
 
+/// Runs `calls` in Node as a module beside the modules this description makes and a copy of the package's manifest and kernel, in a folder Node removes after,
+/// and returns what it prints, as JSON.
+fn printed(description: &Value, calls: &str) -> Result<Value, Box<dyn core::error::Error>> {
+    const PACKAGE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/javascript/zirbana");
+    const LOADER: &str = r#"
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [modules, calls, root] = process.argv.slice(1);
+const folder = mkdtempSync(join(tmpdir(), "zirbana-"));
+try {
+    for (const [name, source] of [...JSON.parse(modules), ["src/calls.ts", calls]]) {
+        mkdirSync(dirname(join(folder, name)), { recursive: true });
+        writeFileSync(join(folder, name), source);
+    }
+    for (const name of ["package.json", "src/kernel.ts"]) cpSync(join(root, name), join(folder, name));
+    await import(pathToFileURL(join(folder, "src/calls.ts")).href);
+} finally {
+    rmSync(folder, { recursive: true, force: true });
+}
+"#;
+    let generated = serde_json::to_string(&modules(description)?)?;
+    let output = Command::new("node").args(["--input-type=module", "--eval", LOADER, &generated, calls, PACKAGE]).output()?;
+    assert!(output.status.success(), "Node runs the module: {}", String::from_utf8_lossy(&output.stderr));
+    Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&output.stdout))?)
+}
+
+#[test]
+fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_its_record() -> Result<(), Box<dyn core::error::Error>> {
+    let description = rooted(
+        &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
+        &json!([]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": {
+                    "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" },
+                    "settings": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Setting" } },
+                    "source": { "$ref": "#/$defs/Source" },
+                },
+                "required": ["id", "source"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id", "source"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Package": {
+                "type": "object",
+                "properties": {
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } },
+                    "folder": { "type": "string" },
+                },
+                "required": ["folder"],
+            },
+            "Setting": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": { "setting": { "type": "string" } },
+                        "required": ["setting"],
+                        "x-zirbana": { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } },
+                    },
+                    { "const": "secret", "type": "string", "x-zirbana": { "builder": { "name": "secret", "module": "zirbana", "positional": [] } } },
+                ],
+            },
+            "Source": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": { "node": { "$ref": "#/$defs/Package" } },
+                        "required": ["node"],
+                        "x-zirbana": { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } },
+                    },
+                    { "type": "object", "properties": { "python": { "$ref": "#/$defs/Package" } }, "required": ["python"] },
+                ],
+            },
+        }),
+    );
+    let zirbana = [
+        HEADER,
+        "\n",
+        "import * as _kernel from \"../kernel.ts\";\n",
+        "\n",
+        "export type App = {\n",
+        "    readonly id: `app:${string}`;\n",
+        "    readonly settings?: { readonly [key: string]: Setting };\n",
+        "    readonly source: Source;\n",
+        "};\n",
+        "\n",
+        "/** One backend. */\n",
+        "export type Document = {\n",
+        "    readonly apps?: ReadonlyArray<App>;\n",
+        "};\n",
+        "\n",
+        "export type Package = {\n",
+        "    readonly env?: { readonly [key: string]: Setting };\n",
+        "    readonly folder: string;\n",
+        "};\n",
+        "\n",
+        "export type Setting = {\n",
+        "    readonly setting: string;\n",
+        "} | \"secret\";\n",
+        "\n",
+        "export type Source = {\n",
+        "    readonly node: Package;\n",
+        "} | {\n",
+        "    readonly python: Package;\n",
+        "};\n",
+        "\n",
+        "export function app(name: string, source: Source, options: {\n",
+        "    readonly settings?: { readonly [key: string]: Setting };\n",
+        "} = {}): App {\n",
+        "    return { ...options, id: `app:${name}`, source: _kernel.keyed(source, options.settings, [[\"node\", \"env\"], [\"python\", \"env\"]]) };\n",
+        "}\n",
+        "\n",
+        "/** One backend. */\n",
+        "export function backend(options: {\n",
+        "    readonly apps?: ReadonlyArray<App>;\n",
+        "} = {}): Document {\n",
+        "    return { ...options };\n",
+        "}\n",
+        "\n",
+        "export function setting(setting: string): Setting {\n",
+        "    return { setting: setting };\n",
+        "}\n",
+        "\n",
+        "export function secret(): Setting {\n",
+        "    return \"secret\";\n",
+        "}\n",
+        "\n",
+        "export function node(folder: string, options: {\n",
+        "    readonly env?: { readonly [key: string]: Setting };\n",
+        "} = {}): Source {\n",
+        "    return { node: { ...options, folder: folder } };\n",
+        "}\n",
+    ]
+    .concat();
+    assert_eq!(
+        modules(&description)?,
+        vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
+        "the marked map typed as the values of `settings`, wherever it sits, and `app`, whose record holds `settings` and the map below `source`, printing the map \
+         through the kernel along each path to it, while `node`, whose record holds no `settings`, passes it as given"
+    );
+    let calls = r#"
+import { app, node, setting } from "./generated/zirbana.ts";
+const apiUrl = setting("https://api.example.com");
+const twice = setting("info");
+const shared = node("./apps/portfolio", { env: { API_URL: apiUrl, LEVEL: twice, LOOSE: setting("loose") } });
+console.log(JSON.stringify([
+    app("portfolio", shared, { settings: { apiUrl, debug: twice, info: twice } }),
+    app("mirror", shared, { settings: { url: apiUrl } }),
+    app("ingest", { python: { folder: "./apps/ingest", env: { API_URL: apiUrl } } }),
+]));
+"#;
+    assert_eq!(
+        printed(&description, calls)?,
+        json!([
+            {
+                "id": "app:portfolio",
+                "settings": { "apiUrl": { "setting": "https://api.example.com" }, "debug": { "setting": "info" }, "info": { "setting": "info" } },
+                "source": { "node": { "folder": "./apps/portfolio", "env": { "API_URL": "apiUrl", "LEVEL": { "setting": "info" }, "LOOSE": { "setting": "loose" } } } },
+            },
+            {
+                "id": "app:mirror",
+                "settings": { "url": { "setting": "https://api.example.com" } },
+                "source": { "node": { "folder": "./apps/portfolio", "env": { "API_URL": "url", "LEVEL": { "setting": "info" }, "LOOSE": { "setting": "loose" } } } },
+            },
+            { "id": "app:ingest", "source": { "python": { "folder": "./apps/ingest", "env": { "API_URL": { "setting": "https://api.example.com" } } } } },
+        ]),
+        "the key of the one setting holding the same object, the value as passed where two keys or none hold it, each app keying its own copy of one source, \
+         and a form no builder makes keyed alike"
+    );
+    Ok(())
+}
+
+#[test]
+fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prints_it() -> Result<(), Box<dyn core::error::Error>> {
+    let description = rooted(
+        &json!({ "backend": { "type": "string" } }),
+        &json!(["backend"]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": {
+                    "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" },
+                    "processes": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Process" }, "x-zirbana": { "attach": "ProcessReference" } },
+                },
+                "required": ["id"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id"] } },
+            },
+            "Container": {
+                "type": "object",
+                "properties": { "id": { "$ref": "#/$defs/Id_container", "x-zirbana": "identity" } },
+                "required": ["id"],
+                "x-zirbana": { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Id_container": { "type": "string", "x-zirbana": { "kind": "container" } },
+            "Place": {
+                "type": "object",
+                "properties": { "machine": { "type": "string" }, "process": { "$ref": "#/$defs/ProcessReference" } },
+                "required": ["machine", "process"],
+                "x-zirbana": { "builder": { "name": "place", "module": "zirbana", "positional": ["process", "machine"] } },
+            },
+            "Process": { "type": "object", "properties": { "entry": { "type": "string" }, "port": { "type": "integer" } } },
+            "ProcessReference": {
+                "type": "object",
+                "properties": { "app": { "$ref": "#/$defs/Id_app" }, "process": { "type": "string" } },
+                "required": ["app", "process"],
+            },
+            "Route": {
+                "type": "object",
+                "properties": { "target": { "anyOf": [{ "$ref": "#/$defs/ProcessReference" }, { "$ref": "#/$defs/Id_container" }] } },
+                "required": ["target"],
+                "x-zirbana": { "builder": { "name": "route", "module": "zirbana", "positional": ["target"] } },
+            },
+        }),
+    );
+    let built = modules(&description)?;
+    let text = built.first().map_or_default(|(_, text)| text.as_str());
+    let functions =
+        text.split("\n\n").map(str::trim_end).filter(|item| ["export function app", "export function place", "export function route"].iter().any(|head| item.starts_with(head))).collect::<Vec<_>>();
+    assert_eq!(
+        functions,
+        [
+            [
+                "export function app(name: string, options: {\n",
+                "    readonly processes?: { readonly [key: string]: Process };\n",
+                "} = {}): App & { readonly processes: { readonly [key: string]: Process & { readonly [_kernel.reference]: ProcessReference } } } {\n",
+                "    return { ...options, id: `app:${name}`, processes: _kernel.attach(options.processes, (key): ProcessReference => ({ app: `app:${name}`, process: key })) };\n",
+                "}",
+            ]
+            .concat(),
+            [
+                "export function place(process: Process & { readonly [_kernel.reference]: ProcessReference }, machine: string): Place {\n",
+                "    return { process: process[_kernel.reference], machine: machine };\n",
+                "}",
+            ]
+            .concat(),
+            [
+                "export function route(target: Process & { readonly [_kernel.reference]: ProcessReference } | Container): Route {\n",
+                "    return { target: typeof target === \"object\" && _kernel.reference in target ? target[_kernel.reference] : ",
+                "typeof target === \"object\" && \"id\" in target ? target.id : target };\n",
+                "}",
+            ]
+            .concat(),
+        ],
+        "`app` returning each row with its reference under the kernel's symbol, and `place` and `route` taking such a row, alone or beside a container, and printing its reference"
+    );
+    let calls = r#"
+import { app, container, place, route } from "./generated/zirbana.ts";
+const portfolio = app("portfolio", { processes: { web: { port: 3000 }, work: { entry: "w.js" } } });
+const row = { port: 1 };
+const [first, second] = [app("first", { processes: { web: row } }), app("second", { processes: { web: row } })];
+console.log(JSON.stringify([
+    portfolio,
+    place(portfolio.processes.work, "box"),
+    place(first.processes.web, "one"),
+    place(second.processes.web, "two"),
+    route(portfolio.processes.web),
+    route(container("search")),
+]));
+"#;
+    assert_eq!(
+        printed(&description, calls)?,
+        json!([
+            { "id": "app:portfolio", "processes": { "web": { "port": 3000 }, "work": { "entry": "w.js" } } },
+            { "process": { "app": "app:portfolio", "process": "work" }, "machine": "box" },
+            { "process": { "app": "app:first", "process": "web" }, "machine": "one" },
+            { "process": { "app": "app:second", "process": "web" }, "machine": "two" },
+            { "target": { "app": "app:portfolio", "process": "web" } },
+            { "target": "container:search" },
+        ]),
+        "the app printed with no reference, each place and route printing the reference of its row, one row passed to two apps carrying each app's, \
+         and a container beside it printed as its identity"
+    );
+    Ok(())
+}
+
 #[test]
 fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError> {
     let description = json!({
@@ -1372,6 +1650,68 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError>
         "Id_backend": { "type": "string", "x-zirbana": { "kind": "backend" } },
     })),
     ("backend", "id", Fault::Order),
+)]
+#[case::key_naming_a_field_no_builder_holds(
+    rooted(&json!({ "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } } }), &json!([]), &json!({})),
+    ("backend", "env", Fault::Unkeyed),
+)]
+#[case::key_naming_a_field_that_is_no_map(
+    rooted(&json!({
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } },
+        "settings": { "type": "string" },
+    }), &json!([]), &json!({})),
+    ("backend", "env", Fault::Unkeyed),
+)]
+#[case::key_below_a_list(
+    rooted(&json!({
+        "settings": { "type": "object", "additionalProperties": { "type": "string" } },
+        "sources": { "type": "array", "items": {
+            "type": "object",
+            "properties": { "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } } },
+        } },
+    }), &json!([]), &json!({})),
+    ("backend", "env", Fault::Unkeyed),
+)]
+#[case::attach_by_a_builder_with_no_identity(
+    rooted(&json!({ "rows": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } } }), &json!([]), &json!({
+        "Held": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+        "Row": { "type": "object", "properties": {} },
+    })),
+    ("backend", "rows", Fault::Unattached),
+)]
+#[case::attach_of_a_shape_holding_no_identity_of_its_builder(
+    rooted(&json!({
+        "id": { "$ref": "#/$defs/Id_backend", "x-zirbana": "identity" },
+        "rows": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } },
+    }), &json!(["id"]), &json!({
+        "Held": { "type": "object", "properties": { "backend": { "type": "string" }, "name": { "type": "string" } }, "required": ["backend", "name"] },
+        "Id_backend": { "type": "string", "x-zirbana": { "kind": "backend" } },
+        "Row": { "type": "object", "properties": {} },
+    })),
+    ("backend", "rows", Fault::Unattached),
+)]
+#[case::attach_of_a_shape_the_description_lacks(
+    rooted(&json!({
+        "id": { "$ref": "#/$defs/Id_backend", "x-zirbana": "identity" },
+        "rows": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } },
+    }), &json!(["id"]), &json!({
+        "Id_backend": { "type": "string", "x-zirbana": { "kind": "backend" } },
+        "Row": { "type": "object", "properties": {} },
+    })),
+    ("backend", "rows", Fault::Unattached),
+)]
+#[case::attach_below_the_record_of_its_builder(
+    rooted(&json!({
+        "id": { "$ref": "#/$defs/Id_backend", "x-zirbana": "identity" },
+        "nested": { "type": "object", "properties": {
+            "rows": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } },
+        } },
+    }), &json!(["id"]), &json!({
+        "Held": { "type": "object", "properties": { "backend": { "$ref": "#/$defs/Id_backend" }, "name": { "type": "string" } }, "required": ["backend", "name"] },
+        "Id_backend": { "type": "string", "x-zirbana": { "kind": "backend" } },
+        "Row": { "type": "object", "properties": {} },
+    })),
+    ("backend", "rows", Fault::Unattached),
 )]
 fn misplaced_field_is_refused_naming_builder_and_field(#[case] description: Value, #[case] refusal: (&str, &str, Fault)) {
     assert_matches!(

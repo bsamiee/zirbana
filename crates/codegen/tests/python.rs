@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_codegen::python::builders::modules;
 use zirbana_codegen::{CodegenError, Fault};
@@ -24,21 +25,23 @@ fn rooted(properties: &Value, positional: &Value, shapes: &Value) -> Value {
     })
 }
 
-/// Imports the package the modules of this description make in the project's Python, from a folder Python removes after, and runs `assertions` there
-/// with its `_generated` package as `g`, failing with Python's error.
+/// Imports the package the modules of this description make, beside a copy of the declaring package's kernel, in the declaring package's environment, from a
+/// folder Python removes after, and runs `assertions` there with its `_generated` package as `g`, failing with Python's error.
 fn imported(description: &Value, assertions: &str) -> Result<(), Box<dyn core::error::Error>> {
+    const PACKAGE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/python/zirbana");
     const LOADER: &str = r#"
-import importlib, json, pathlib, sys, tempfile
+import importlib, json, pathlib, shutil, sys, tempfile
 with tempfile.TemporaryDirectory() as root:
-    for name, source in json.loads(sys.argv[1]):
+    for name, source in [*json.loads(sys.argv[1]), ("python/zirbana/__init__.py", "")]:
         path = pathlib.Path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source)
+    shutil.copy(pathlib.Path(sys.argv[3], "python/zirbana/_kernel.py"), pathlib.Path(root, "python/zirbana/_kernel.py"))
     sys.path.insert(0, str(pathlib.Path(root, "python")))
     exec(sys.argv[2], {"g": importlib.import_module("zirbana._generated")})
 "#;
     let generated = serde_json::to_string(&modules(description)?)?;
-    let output = Command::new("python3").args(["-I", "-c", LOADER, generated.as_str(), assertions]).output()?;
+    let output = Command::new("uv").args(["run", "--directory", PACKAGE, "python", "-I", "-c", LOADER, generated.as_str(), assertions, PACKAGE]).output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     Ok(())
 }
@@ -1504,12 +1507,181 @@ fn builder_of_an_empty_description_opens_its_docstring_with_its_arguments() -> R
     Ok(())
 }
 
-#[test]
-fn refused_description_fails_naming_its_builder_field_and_fault() {
-    let description = rooted(&json!({ "backend": { "description": "Name.", "type": "string" } }), &json!(["missing"]), &json!({}));
+#[rstest]
+#[case::absent_positional(rooted(&json!({ "backend": { "description": "Name.", "type": "string" } }), &json!(["missing"]), &json!({})), ("backend", "missing", Fault::Absent))]
+#[case::key_naming_a_field_no_builder_holds(
+    rooted(&json!({ "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } } }), &json!([]), &json!({})),
+    ("backend", "env", Fault::Unkeyed),
+)]
+#[case::attach_by_a_builder_with_no_identity(
+    rooted(&json!({ "rows": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } } }), &json!([]), &json!({
+        "Held": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+        "Row": { "type": "object", "properties": {} },
+    })),
+    ("backend", "rows", Fault::Unattached),
+)]
+fn refused_description_fails_naming_its_builder_field_and_fault(#[case] description: Value, #[case] refusal: (&str, &str, Fault)) {
     let refused = modules(&description).map(|_| ()).map_err(|error| match error {
         CodegenError::Field { builder, field, fault } => Ok((builder, field, fault)),
         other => Err(other.to_string()),
     });
-    assert_eq!(refused, Err(Ok(("backend".to_owned(), "missing".to_owned(), Fault::Absent))), "the builder and its absent positional field");
+    assert_eq!(refused, Err(Ok((refusal.0.to_owned(), refusal.1.to_owned(), refusal.2))), "the builder, its field, and what is wrong with it");
+}
+
+#[test]
+fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_its_record() -> Result<(), Box<dyn core::error::Error>> {
+    let description = rooted(
+        &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
+        &json!([]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": {
+                    "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" },
+                    "settings": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Setting" } },
+                    "source": { "$ref": "#/$defs/Source" },
+                },
+                "required": ["id", "source"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id", "source"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Package": {
+                "type": "object",
+                "properties": {
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } },
+                    "folder": { "type": "string" },
+                },
+                "required": ["folder"],
+            },
+            "Setting": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": { "setting": { "type": "string" } },
+                        "required": ["setting"],
+                        "x-zirbana": { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } },
+                    },
+                    { "const": "secret", "type": "string", "x-zirbana": { "builder": { "name": "secret", "module": "zirbana", "positional": [] } } },
+                ],
+            },
+            "Source": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": { "node": { "$ref": "#/$defs/Package" } },
+                        "required": ["node"],
+                        "x-zirbana": { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } },
+                    },
+                    { "type": "object", "properties": { "python": { "$ref": "#/$defs/Package" } }, "required": ["python"] },
+                ],
+            },
+        }),
+    );
+    let built = modules(&description)?;
+    let text = built.first().map_or_default(|(_, text)| text.as_str());
+    assert_eq!(
+        text.split("\n\n").map(str::trim_end).filter(|item| item.starts_with("class Package") || item.starts_with("def app")).collect::<Vec<_>>(),
+        [
+            "class Package(TypedDict):\n    env: NotRequired[Mapping[str, Setting] | None]\n    folder: str",
+            "def app(name: str, source: Source, /, *, settings: Mapping[str, Setting] | None = None) -> App:\n    \
+             return {\"id\": AppId(f\"app:{name}\"), \"source\": _kernel.keyed(source, settings, [[\"node\", \"env\"], [\"python\", \"env\"]]), \"settings\": settings}",
+        ],
+        "the marked map typed as the values of `settings`, and `app`, whose record holds `settings` and the map below `source`, printing it through the kernel along each path"
+    );
+    imported(
+        &description,
+        r#"
+api_url = g.setting("https://api.example.com")
+twice = g.setting("info")
+shared = g.node("./apps/portfolio", env={"API_URL": api_url, "LEVEL": twice, "LOOSE": g.setting("loose")})
+portfolio = g.app("portfolio", shared, settings={"apiUrl": api_url, "debug": twice, "info": twice})
+assert portfolio["source"] == {"node": {"folder": "./apps/portfolio", "env": {"API_URL": "apiUrl", "LEVEL": {"setting": "info"}, "LOOSE": {"setting": "loose"}}}}, portfolio
+mirror = g.app("mirror", shared, settings={"url": api_url})
+assert mirror["source"] == {"node": {"folder": "./apps/portfolio", "env": {"API_URL": "url", "LEVEL": {"setting": "info"}, "LOOSE": {"setting": "loose"}}}}, mirror
+ingest = g.app("ingest", {"python": {"folder": "./apps/ingest", "env": {"API_URL": api_url}}})
+assert ingest == {"id": "app:ingest", "source": {"python": {"folder": "./apps/ingest", "env": {"API_URL": {"setting": "https://api.example.com"}}}}, "settings": None}, ingest
+assert shared["node"]["env"]["API_URL"] is api_url, shared
+"#,
+    )
+}
+
+#[test]
+fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prints_it() -> Result<(), Box<dyn core::error::Error>> {
+    let description = rooted(
+        &json!({ "backend": { "type": "string" } }),
+        &json!(["backend"]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": {
+                    "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" },
+                    "processes": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Process" }, "x-zirbana": { "attach": "ProcessReference" } },
+                },
+                "required": ["id"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id"] } },
+            },
+            "Container": {
+                "type": "object",
+                "properties": { "id": { "$ref": "#/$defs/Id_container", "x-zirbana": "identity" } },
+                "required": ["id"],
+                "x-zirbana": { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Id_container": { "type": "string", "x-zirbana": { "kind": "container" } },
+            "Place": {
+                "type": "object",
+                "properties": { "machine": { "type": "string" }, "process": { "$ref": "#/$defs/ProcessReference" } },
+                "required": ["machine", "process"],
+                "x-zirbana": { "builder": { "name": "place", "module": "zirbana", "positional": ["process", "machine"] } },
+            },
+            "Process": { "type": "object", "properties": { "entry": { "type": "string" }, "port": { "type": "integer" } } },
+            "ProcessReference": {
+                "type": "object",
+                "properties": { "app": { "$ref": "#/$defs/Id_app" }, "process": { "type": "string" } },
+                "required": ["app", "process"],
+            },
+            "Route": {
+                "type": "object",
+                "properties": { "target": { "anyOf": [{ "$ref": "#/$defs/ProcessReference" }, { "$ref": "#/$defs/Id_container" }] } },
+                "required": ["target"],
+                "x-zirbana": { "builder": { "name": "route", "module": "zirbana", "positional": ["target"] } },
+            },
+        }),
+    );
+    let built = modules(&description)?;
+    let text = built.first().map_or_default(|(_, text)| text.as_str());
+    assert_eq!(
+        text.split("\n\n").map(str::trim_end).filter(|item| ["def app", "def place", "def route"].iter().any(|head| item.starts_with(head))).collect::<Vec<_>>(),
+        [
+            "def app(name: str, /, *, processes: Mapping[str, Process] | None = None) -> App:\n    \
+             return {\"id\": AppId(f\"app:{name}\"), \"processes\": None if processes is None else \
+             {key: cast(Process, _kernel.Row(row, {\"app\": AppId(f\"app:{name}\"), \"process\": key})) for key, row in processes.items()}}",
+            "def place(process: Process, machine: str, /) -> Place:\n    \
+             return {\"process\": cast(_kernel.Row[ProcessReference], process).reference, \"machine\": machine}",
+            "def route(target: Process | Container, /) -> Route:\n    \
+             return {\"target\": cast(ProcessReference | ContainerId, cast(_kernel.Row[ProcessReference], target).reference if isinstance(target, _kernel.Row) \
+             else target[\"id\"] if isinstance(target, Mapping) and \"id\" in target else target)}",
+        ],
+        "`app` copying each row into the kernel's row with its reference, and `place` and `route` taking such a row, alone or beside a container, and printing its reference"
+    );
+    imported(
+        &description,
+        r#"
+import json
+portfolio = g.app("portfolio", processes={"web": {"port": 3000}, "work": {"entry": "w.js"}})
+assert json.loads(json.dumps(portfolio)) == {"id": "app:portfolio", "processes": {"web": {"port": 3000}, "work": {"entry": "w.js"}}}, portfolio
+assert g.place(portfolio["processes"]["work"], "box") == {"process": {"app": "app:portfolio", "process": "work"}, "machine": "box"}
+row = {"port": 1}
+both = [g.app("first", processes={"web": row}), g.app("second", processes={"web": row})]
+assert [g.place(app["processes"]["web"], "one")["process"] for app in both] == [{"app": "app:first", "process": "web"}, {"app": "app:second", "process": "web"}]
+assert g.route(portfolio["processes"]["web"]) == {"target": {"app": "app:portfolio", "process": "web"}}
+assert g.route(g.container("search")) == {"target": "container:search"}
+try:
+    g.place({"port": 1}, "box")
+except AttributeError:
+    pass
+else:
+    raise AssertionError("a row no app returned is refused")
+"#,
+    )
 }

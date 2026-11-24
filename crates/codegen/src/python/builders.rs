@@ -11,7 +11,7 @@ use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use serde_json::Value;
 
-use crate::description::{self, Builder, CodegenError, Count, Description, Field, Kind, Made, Node, Place, Reference, Shape, Tag};
+use crate::description::{self, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Reference, Shape, Stand, Tag};
 
 /// Whether `word` is a keyword of Python 3.15, as `keyword.kwlist` lists them, which no class field or parameter can be named.
 fn keyword(word: &str) -> bool {
@@ -221,7 +221,7 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
         Shape::Count => quote!(int),
         Shape::Word(word) => quote!($(python::import("typing", "Literal"))[$(quoted(*word))]),
         Shape::List { item, filled: _ } => quote!($(python::import("collections.abc", "Sequence"))[$(inner(item, referred, "Item"))]),
-        Shape::Map(item) => quote!($(python::import("collections.abc", "Mapping"))[str, $(inner(item, false, "Value"))]),
+        Shape::Map(item) => quote!($(python::import("collections.abc", "Mapping"))[str, $(inner(description::valued(read, node, item), false, "Value"))]),
         Shape::Record(_) => named(module, owner, name.to_owned()),
         Shape::Union(members) => {
             let spoken = |member: &Node<'description>| match &member.shape {
@@ -235,10 +235,11 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
             });
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }
-        Shape::Named(shape) => match read.identities.get(shape) {
-            Some(kind) if referred => named(module, home(read, kind.shape), kind.shape.to_owned()),
-            Some(kind) => named(module, home(read, kind.shape), identity(kind.word)),
-            None => named(module, home(read, shape), (*shape).to_owned()),
+        Shape::Named(shape) => match (read.attached.get(*shape), read.identities.get(*shape)) {
+            (Some(row), _) if referred => named(module, home(read, row), (*row).to_owned()),
+            (_, Some(kind)) if referred => named(module, home(read, kind.shape), kind.shape.to_owned()),
+            (_, Some(kind)) => named(module, home(read, kind.shape), identity(kind.word)),
+            (_, None) => named(module, home(read, shape), (*shape).to_owned()),
         },
     }
 }
@@ -247,7 +248,7 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
 /// where not required, and its docstring stating each. A builder that returns a word where its one argument is absent takes that argument as `None` by default.
 ///
 /// A field that refers to things takes the thing, alone, as the item of a list, or beside values of a union it writes whole, and the builder writes the identity field of each.
-fn function<'description>(read: &Description<'description>, module: &str, Builder { name, doc, shape, made }: &Builder<'description>) -> python::Tokens {
+fn function<'description>(read: &Description<'description>, module: &str, Builder { name, doc, shape, made, keyed, attached: attaching }: &Builder<'description>) -> python::Tokens {
     let fields = match made {
         Made::Word(_) => &[][..],
         Made::Record { tag: _, fields } => fields.as_slice(),
@@ -281,25 +282,39 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
     // The type a parameter that places `field` takes, a record no name holds there named under the record this builder places.
     let accepted = |node: &Node<'description>, referred, field: &str| typed(read, module, owner, node, referred, &child(&context, false, field));
     let worded = matches!(made, Made::Record { tag: Some(Tag { key: _, word: true }), fields: _ });
-    // The identity a field that refers to things writes of the value `parameter` holds, none where it refers to no thing. A value beside others of a union is cast
-    // to what the document holds, since ty narrows no union of records by a key.
-    let identity = |field: &str, placed: &Field<'description>, parameter: &str| {
-        let Reference { kind: Kind { word: _, shape: _, field: key }, count, alone } = description::referred(read, &placed.node.shape)?;
+    // A name the kernel of this builder's package exports, read through that kernel.
+    let kernel = |item: &str| python::import(format!("{}._kernel", module.split_once('/').map_or(module, |(package, _)| package)), item).with_module_alias("_kernel");
+    // The identity a field that refers to things writes of the value `parameter` holds, or the reference attached to a row it takes, none where it refers to no
+    // thing. A value beside others of a union is cast to what the document holds, since ty narrows no union of records by a key.
+    let picked = |field: &str, placed: &Field<'description>, parameter: &str| {
+        let Reference { held, count } = description::referred(read, &placed.node.shape)?;
         let each = match &placed.node.shape {
             Shape::List { item, filled: _ } => item,
             Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => &placed.node,
         };
-        let held = accepted(each, false, field);
-        let (item, held) = match (count, placed.required) {
-            (Count::One, true) => (parameter, held),
-            (Count::One, false) => (parameter, quote!($held | None)),
-            (Count::List | Count::Filled, _) => ("value", held),
+        let document = accepted(each, false, field);
+        let (item, document) = match (count, placed.required) {
+            (Count::One, true) => (parameter, document),
+            (Count::One, false) => (parameter, quote!($document | None)),
+            (Count::List | Count::Filled, _) => ("value", document),
         };
-        let picked = quote!($item[$(quoted(*key))]);
-        let picked = if alone {
-            picked
-        } else {
-            quote!($(python::import("typing", "cast"))($held, $picked if isinstance($item, $(python::import("collections.abc", "Mapping"))) and $(quoted(*key)) in $item else $item))
+        let cast = python::import("typing", "cast");
+        let project = |stand: &Stand<'_>| match stand {
+            Stand::Thing(Kind { word: _, shape: _, field: key }) => quote!($item[$(quoted(*key))]),
+            Stand::Row(reference) => quote!($(&cast)($(kernel("Row"))[$(named(module, home(read, reference), (*reference).to_owned()))], $item).reference),
+        };
+        let (picked, alone) = match &held {
+            Held::Alone(stand) => (project(stand), true),
+            Held::Among(stands) => (
+                quote!($(&cast)($document, $(stands.iter().rfold(quote!($item), |rest, stand| {
+                    let test = match stand {
+                        Stand::Thing(Kind { word: _, shape: _, field: key }) => quote!(isinstance($item, $(python::import("collections.abc", "Mapping"))) and $(quoted(*key)) in $item),
+                        Stand::Row(_) => quote!(isinstance($item, $(kernel("Row")))),
+                    };
+                    quote!($(project(stand)) if $test else $rest)
+                })))),
+                false,
+            ),
         };
         Some(match (count, alone, placed.required) {
             (Count::One, true, false) => quote!(None if $parameter is None else $picked),
@@ -307,6 +322,25 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
             (Count::List | Count::Filled, _, true) => quote!([$picked for value in $parameter]),
             (Count::List | Count::Filled, _, false) => quote!(None if $parameter is None else [$picked for value in $parameter]),
         })
+    };
+    // The identity this builder makes, which each reference it attaches holds.
+    let own = fields.iter().find_map(|(field, placed, place)| match place {
+        Place::Name(word) => Some(quote!($(accepted(&placed.node, false, field))(f$(quoted(format!("{word}:{{name}}")))))),
+        Place::Argument | Place::Option | Place::Kernel(_) => None,
+    });
+    // What the builder prints for `field`, which the writer passes as `parameter`: none where it prints that parameter as passed.
+    let printed = |field: &str, placed: &Field<'description>, parameter: &str| {
+        let below = keyed.iter().filter_map(|(path, by)| path.split_first().filter(|(first, _)| **first == field).map(|(_, rest)| (rest, *by))).collect::<Vec<_>>();
+        let through = below.chunk_by(|(_, left), (_, right)| left == right).fold(picked(field, placed, parameter), |printed, chunk| {
+            let [(_, by), ..] = chunk else { return printed };
+            let paths = quote!([$(for (path, _) in chunk join (, ) => [$(for step in *path join (, ) => $(quoted(*step)))])]);
+            Some(quote!($(kernel("keyed"))($(printed.unwrap_or_else(|| quote!($parameter))), $(spelled(by)), $paths)))
+        });
+        let Some((_, attach)) = attaching.iter().find(|(attached, _)| *attached == field) else { return through };
+        let reference = quote!({$(quoted(attach.identity)): $(own.clone()), $(quoted(attach.name)): key});
+        let row = named(module, home(read, attach.row), attach.row.to_owned());
+        let rows = quote!({key: $(python::import("typing", "cast"))($row, $(kernel("Row"))(row, $reference)) for key, row in $(through.unwrap_or_else(|| quote!($parameter))).items()});
+        Some(if placed.required { rows } else { quote!(None if $parameter is None else $rows) })
     };
     let taken = |field: &str, placed: &Field<'description>| (spelled(field), placed.node.doc, placed.required && !worded, accepted(&placed.node, true, field));
     let positional = fields
@@ -335,15 +369,14 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
     let value = match made {
         Made::Word(word) => quote!($(quoted(*word))),
         Made::Record { tag, fields: _ } => {
-            let package = module.split_once('/').map_or(module, |(package, _)| package);
             let entries = fields.iter().map(|(field, placed, place)| {
                 let value = match place {
-                    Place::Name(word) => quote!($(accepted(&placed.node, false, field))(f$(quoted(format!("{word}:{{name}}"))))),
+                    Place::Name(_) => own.clone().unwrap_or_default(),
                     Place::Argument | Place::Option => {
                         let parameter = spelled(field);
-                        identity(field, placed, &parameter).unwrap_or_else(|| quote!($parameter))
+                        printed(field, placed, &parameter).unwrap_or_else(|| quote!($parameter))
                     }
-                    Place::Kernel(fill) => quote!($(python::import(format!("{package}._kernel"), fill.to_string()).with_module_alias("_kernel"))),
+                    Place::Kernel(fill) => quote!($(kernel(&fill.to_string()))),
                 };
                 quote!($(quoted(*field)): $value)
             });
