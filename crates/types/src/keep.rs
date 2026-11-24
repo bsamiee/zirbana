@@ -3,19 +3,25 @@
 //! A field the writer left out stays absent: its default depends on what is kept and where, which the resolver knows.
 
 use core::num::NonZero;
+use core::str::FromStr;
 
 use nonempty_collections::NEVec;
 use nutype::nutype;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, Error as _, MapAccess, Unexpected};
+use serde_with::{DeserializeFromStr, serde_as};
 
+use crate::app::{Formed, Forms};
 use crate::{Duration, Refusal, Rule};
 
 /// A program and its arguments, as an argument list.
 pub type Command = NEVec<String>;
 
 /// How a daemon, a container, or an app process is kept.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Keep {
     /// When it starts.
@@ -25,6 +31,8 @@ pub struct Keep {
     /// How many starts its supervisor tries.
     pub attempts: Option<Attempts>,
     /// When a started thing counts as ready.
+    #[serde_as(deserialize_as = "Option<Formed<Ready>>")]
+    #[serde(default)]
     pub ready: Option<Ready>,
     /// How it is stopped.
     pub stop: Option<Stop>,
@@ -66,22 +74,51 @@ pub enum Attempts {
 }
 
 /// When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(rename_all = "lowercase")]
 pub enum Ready {
     /// The program tells systemd itself.
     Notify,
-    #[serde(untagged)]
+    #[schemars(untagged)]
     Http(HttpProbe),
-    #[serde(untagged)]
+    #[schemars(untagged)]
     Tcp(TcpProbe),
-    #[serde(untagged)]
+    #[schemars(untagged)]
     Exec(ExecProbe),
 }
 
-/// Ready once an HTTP request answers.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+/// Fields of a probe as a writer states them, one of `http`, `tcp`, and `exec` beside an optional `within`.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Probe {
+    http: Option<Http>,
+    tcp: Option<NonZero<u16>>,
+    exec: Option<Command>,
+    within: Option<Duration>,
+}
+
+impl<'de> Forms<'de> for Ready {
+    const EXPECTED: &'static str = "`notify`, or one probe of `http`, `tcp`, or `exec` beside an optional `within`";
+
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: de::Error {
+        (word == "notify").then_some(Self::Notify).ok_or_else(|| E::invalid_value(Unexpected::Str(word), &Self::EXPECTED))
+    }
+
+    fn entries<A>(map: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        match Probe::deserialize(MapAccessDeserializer::new(map))? {
+            Probe { http: Some(http), tcp: None, exec: None, within } => Ok(Self::Http(HttpProbe { http, within })),
+            Probe { http: None, tcp: Some(tcp), exec: None, within } => Ok(Self::Tcp(TcpProbe { tcp, within })),
+            Probe { http: None, tcp: None, exec: Some(exec), within } => Ok(Self::Exec(ExecProbe { exec, within })),
+            Probe { http: _, tcp: _, exec: _, within: _ } => Err(A::Error::invalid_value(Unexpected::Map, &Self::EXPECTED)),
+        }
+    }
+}
+
+/// Ready once an HTTP request answers.
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct HttpProbe {
     /// Where the request goes.
     pub http: Http,
@@ -90,8 +127,8 @@ pub struct HttpProbe {
 }
 
 /// Ready once a port accepts a connection.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct TcpProbe {
     /// Port that accepts.
     pub tcp: NonZero<u16>,
@@ -100,8 +137,8 @@ pub struct TcpProbe {
 }
 
 /// Ready once a command exits with success.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct ExecProbe {
     /// Command that succeeds.
     #[schemars(with = "Vec<String>", length(min = 1))]
@@ -111,8 +148,7 @@ pub struct ExecProbe {
 }
 
 /// Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String")]
 pub struct Http {
     /// Port the request goes to, where the probe states one.
@@ -121,18 +157,23 @@ pub struct Http {
     pub path: HttpPath,
 }
 
-impl TryFrom<String> for Http {
-    type Error = Refusal;
+impl FromStr for Http {
+    type Err = Refusal;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let (port, path) = match value.strip_prefix(':').map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len()))) {
-            None => (None, value.as_str()),
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let refused = || Refusal::Value { rule: Rule::Http, found: s.to_owned() };
+        let (port, path) = match s.strip_prefix(':').map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len()))) {
+            None => (None, s),
             Some((digits, path)) => match (digits.bytes().all(|byte| byte.is_ascii_digit()), digits.parse::<NonZero<u16>>()) {
                 (true, Ok(port)) => (Some(port), path),
-                (false, Ok(_)) | (true | false, Err(_)) => return Err(Refusal::Value { rule: Rule::Http, found: value }),
+                (false, Ok(_)) | (true | false, Err(_)) => return Err(refused()),
             },
         };
-        HttpPath::try_new(path).map(|path| Self { port, path })
+        // The path's own refusal names the path alone, where the probe's names all it states.
+        match HttpPath::try_new(path) {
+            Ok(path) => Ok(Self { port, path }),
+            Err(_) => Err(refused()),
+        }
     }
 }
 
@@ -147,7 +188,7 @@ fn routed(path: &str) -> Result<(), Refusal> {
 }
 
 /// How a kept thing is stopped.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Stop {
     /// Signal sent first.
@@ -171,7 +212,7 @@ pub enum Signal {
 }
 
 /// When a container stops existing.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Lifetime {
     /// Removed when it stops, or when its session's last connection closes.

@@ -52,7 +52,7 @@ genco = { version = "0.20.1", default-features = false, features = ["alloc"] } #
 
 # --- [NEWTYPES]
 
-nutype = { version = "0.8.0", default-features = false, features = ["serde"] } # Checked values whose constructor is their one way in
+nutype = { version = "0.8.0", default-features = false, features = ["derive_unchecked", "serde"] } # Checked values whose constructor is their one way in, decoded through their own `FromStr` where nutype appends text
 
 # --- [COLLECTIONS]
 
@@ -60,7 +60,7 @@ nonempty-collections = { version = "1.4.0", default-features = false, features =
 
 # --- [TIME_AND_SIZE]
 
-bytesize = { version = "2.7.0", default-features = false, features = ["serde", "std"] } # Sizes a document writes as text with a unit, SI and IEC
+bytesize = { version = "2.7.0", default-features = false, features = ["std"] }          # Sizes a document writes as text with a unit, SI and IEC
 croner   = { version = "5.0.0", default-features = false, features = ["jiff"] }         # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
 jiff     = { version = "1.0.2", default-features = false, features = ["std"] }          # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 

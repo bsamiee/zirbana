@@ -1,16 +1,19 @@
 //! Names a writer chooses, and the identity a document gives each thing it declares.
 
 use core::marker::ConstParamTy;
+use core::str::FromStr;
 use std::collections::BTreeSet;
 
 use nutype::nutype;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde_with::DeserializeFromStr;
 
 use crate::{Refusal, Rule};
 
 /// A name a writer chose for one thing of a backend, which becomes a host name of a route, a unit name, and a label.
-#[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr, Deserialize))]
+///
+/// A refused name decodes to its refusal alone, through its `FromStr`, where nutype's own decode appends the type's name.
+#[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Name(String);
 
 fn named(name: &str) -> Result<(), Refusal> {
@@ -42,21 +45,20 @@ pub enum Kind {
 }
 
 /// Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(with = "String", rename = "Id_{KIND}", extend("x-zirbana" = { "kind": KIND.to_string() }))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
     pub name: Name,
 }
 
-impl<const KIND: Kind> TryFrom<String> for Id<KIND> {
-    type Error = Refusal;
+impl<const KIND: Kind> FromStr for Id<KIND> {
+    type Err = Refusal;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
             Some((Ok(kind), name)) if kind == KIND => Name::try_new(name).map(|name| Self { name }),
-            Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: value }),
+            Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
         }
     }
 }
@@ -72,6 +74,6 @@ pub enum Owner {
 
 /// Each identity of one kind declared more than once, once.
 pub(crate) fn repeated<'id, const KIND: Kind>(ids: impl Iterator<Item = &'id Id<KIND>>) -> impl Iterator<Item = Refusal> {
-    let mut seen = BTreeSet::new();
-    ids.filter(|id| !seen.insert(*id)).collect::<BTreeSet<_>>().into_iter().map(|id| Refusal::Repeated { kind: KIND, name: id.name.clone() })
+    let (mut seen, mut refused) = (BTreeSet::new(), BTreeSet::new());
+    ids.filter(move |id| !seen.insert(*id) && refused.insert(*id)).map(|id| Refusal::Repeated { kind: KIND, name: id.name.clone() })
 }

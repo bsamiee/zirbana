@@ -97,9 +97,12 @@ export type Docker = {
     readonly cpus?: number;
     /** Memory of the Linux guest of a Mac. */
     readonly memory?: Size;
-    /** When Docker starts. */
-    readonly start?: Start;
+    /** When Docker starts, where the engine starts it on first use otherwise. */
+    readonly start?: DockerStart;
 };
+
+/** When Docker of this computer starts, as a writer departs from its start on first use. */
+export type DockerStart = "login";
 
 /** One backend as its definition printed it, holding what its writer stated and nothing else. */
 export type Document = {

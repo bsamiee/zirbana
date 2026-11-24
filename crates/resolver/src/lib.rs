@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytesize::ByteSize;
 use jiff::ToSpan as _;
 use nonempty_collections::NEVec;
-use zirbana_catalog::{Category, Form, Member, UNINSTALLABLE, image, interface};
+use zirbana_catalog::{Category, Interface, Member, UNINSTALLABLE, interface};
 use zirbana_types::{
     Attempts, Binary, Container, Daemon, Document, Duration, Field, Keep, Kind, Lifetime, Logs, Owner, Postgres, Queue, Ready, Refusal, Request, Restart, Scope, Signal, Size, Start, Stop, Supervisor,
 };
@@ -26,13 +26,12 @@ pub struct Resources {
 }
 
 /// A running part the requests of the apps derive, one per category and member, holding each share placed on it.
+///
+/// `local` is `'machine'` (DESIGN 07.3), so each instance takes its member's `machine` form and runs its member's pin.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Instance {
     pub category: Category,
     pub member: Member,
-    pub form: Form,
-    /// Image it runs, its member's pin.
-    pub image: &'static str,
     pub shares: Vec<Share>,
 }
 
@@ -119,35 +118,37 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
             ..daemon
         })
         .collect::<Vec<_>>();
-    // Each request with the category of its share, a named queue once however many apps pass it, beside the extensions it requests that no instance installs.
-    let (placed, uninstallable): (BTreeSet<_>, Vec<_>) = document
+    // Each request as the category of its share and that share, a named queue once however many apps pass it.
+    let placed = document
         .apps
         .iter()
         .flat_map(|app| {
             app.needs.iter().map(move |(key, request)| {
                 let owner = Owner::App { app: app.id.clone(), key: key.clone() };
                 match request {
-                    Request::Postgres(Postgres { extensions, structure: _ }) => {
-                        let extensions = extensions.iter().cloned().collect::<BTreeSet<_>>();
-                        let refused = extensions
-                            .iter()
-                            .filter(|extension| UNINSTALLABLE.contains(&extension.as_str()))
-                            .map(|extension| Refusal::Extension { app: app.id.clone(), key: key.clone(), extension: extension.clone() })
-                            .collect::<Vec<_>>();
-                        ((Category::RelationalDatabase, Share::Database { owner, extensions }), refused)
-                    }
-                    Request::Bucket => ((Category::ObjectStorage, Share::Bucket { owner }), Vec::new()),
-                    Request::Cache => ((Category::Cache, Share::Prefix { owner }), Vec::new()),
-                    Request::Stream => ((Category::Stream, Share::Stream { owner }), Vec::new()),
-                    Request::Queue => ((Category::Queue, Share::Queue { owner }), Vec::new()),
-                    Request::Shared(Queue { name }) => ((Category::Queue, Share::Queue { owner: Owner::Backend { name: name.clone() } }), Vec::new()),
+                    Request::Postgres(Postgres { extensions, structure: _ }) => (Category::RelationalDatabase, Share::Database { owner, extensions: extensions.iter().cloned().collect() }),
+                    Request::Bucket => (Category::ObjectStorage, Share::Bucket { owner }),
+                    Request::Cache => (Category::Cache, Share::Prefix { owner }),
+                    Request::Stream => (Category::Stream, Share::Stream { owner }),
+                    Request::Queue => (Category::Queue, Share::Queue { owner }),
+                    Request::Shared(Queue { name }) => (Category::Queue, Share::Queue { owner: Owner::Backend { name: name.clone() } }),
                 }
             })
         })
-        .unzip();
-    let past = placed.iter().filter_map(|(category, share)| {
-        let (Share::Database { owner, extensions: _ } | Share::Bucket { owner } | Share::Prefix { owner } | Share::Queue { owner } | Share::Stream { owner }) = share;
-        interface(*category).limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| Refusal::Share { owner: owner.clone(), limit })
+        .collect::<BTreeSet<_>>();
+    // Each share on the instance its category states, beside each refusal it forces: an extension no instance can install, and a name past its member's limit.
+    let (held, forced) = placed.into_iter().fold((BTreeMap::<_, Vec<_>>::new(), Vec::new()), |(mut held, mut forced), (category, share)| {
+        let Interface { instance, limit } = interface(category);
+        let (owner, extensions) = match &share {
+            Share::Database { owner, extensions } => (owner, Some(extensions)),
+            Share::Bucket { owner } | Share::Prefix { owner } | Share::Queue { owner } | Share::Stream { owner } => (owner, None),
+        };
+        forced.extend(
+            extensions.into_iter().flatten().filter(|extension| UNINSTALLABLE.contains(&extension.as_str())).map(|extension| Refusal::Extension { owner: owner.clone(), extension: extension.clone() }),
+        );
+        forced.extend(limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| Refusal::Share { owner: owner.clone(), limit }));
+        held.entry(instance).or_default().push(share);
+        (held, forced)
     });
     let refusals = containers
         .iter()
@@ -161,18 +162,8 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
                 supervisor,
             })
         })
-        .chain(uninstallable.into_iter().flatten())
-        .chain(past)
+        .chain(forced)
         .collect::<Vec<_>>();
-    // `local` is `'machine'` (DESIGN 07.3), so each instance takes its member's `machine` form.
-    let instances = placed
-        .into_iter()
-        .fold(BTreeMap::<_, Vec<_>>::new(), |mut held, (category, share)| {
-            held.entry(interface(category).instance).or_default().push(share);
-            held
-        })
-        .into_iter()
-        .map(|((category, member), shares)| Instance { category, member, form: Form::Machine, image: image(member), shares })
-        .collect();
+    let instances = held.into_iter().map(|((category, member), shares)| Instance { category, member, shares }).collect();
     NEVec::try_from_vec(refusals).map_or(Ok(Resources { containers, daemons, instances }), Err)
 }

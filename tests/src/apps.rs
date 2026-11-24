@@ -423,7 +423,7 @@ fn key_outside_the_rule_is_refused_as_written(#[case] key: &str) {
 
 #[test]
 fn identity_of_an_app_reads_its_kind_and_name() -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(Id::<{ Kind::App }>::try_from("app:portfolio".to_owned())?, Id { name: Name::try_new("portfolio")? }, "decision [100]: `app:` and the app's name");
+    assert_eq!("app:portfolio".parse::<Id<{ Kind::App }>>()?, Id { name: Name::try_new("portfolio")? }, "decision [100]: `app:` and the app's name");
     Ok(())
 }
 
@@ -433,7 +433,7 @@ fn identity_of_an_app_reads_its_kind_and_name() -> Result<(), Box<dyn core::erro
 #[case::with_its_kind_capitalized("App:portfolio")]
 #[case::with_another_separator("app.portfolio")]
 fn identity_of_another_kind_or_none_is_refused_as_written(#[case] id: &str) {
-    assert_eq!(Id::<{ Kind::App }>::try_from(id.to_owned()).map(|_| ()), Err(Refusal::Value { rule: Rule::Identity(Kind::App), found: id.to_owned() }), "id: {id}");
+    assert_eq!(id.parse::<Id<{ Kind::App }>>().map(|_| ()), Err(Refusal::Value { rule: Rule::Identity(Kind::App), found: id.to_owned() }), "id: {id}");
 }
 
 // --- [REFUSED]

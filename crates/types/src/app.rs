@@ -272,7 +272,7 @@ enum Part {
 }
 
 /// A value written as a bare word or as one key holding its fields, read with the path of each field kept.
-trait Forms<'de>: Sized {
+pub(crate) trait Forms<'de>: Sized {
     /// What is expected, in words.
     const EXPECTED: &'static str;
 
@@ -344,7 +344,7 @@ impl<'de> Forms<'de> for Structure {
 }
 
 /// Reads a value with forms, as the field conversion of each field that holds one.
-struct Formed<T>(PhantomData<T>);
+pub(crate) struct Formed<T>(PhantomData<T>);
 
 impl<'de, T> Visitor<'de> for Formed<T>
 where T: Forms<'de>
@@ -379,6 +379,7 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let refused = apps.iter().flat_map(|app| {
         let named = |key: &Key| format!("ZIRBANA_{}", key.as_ref().to_shouty_snake_case());
         let needs = app.needs.iter().flat_map(|(key, request)| {
+            // The property vocabulary of each category (DESIGN 05), stated here alone: this rule is its one reader, and `types` reads no `catalog`.
             let properties: &[&str] = match request {
                 Request::Postgres(_) => &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"],
                 Request::Queue | Request::Shared(_) | Request::Stream => &["STORE", "URL", "NAME"],

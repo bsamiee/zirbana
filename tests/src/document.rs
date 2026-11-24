@@ -51,6 +51,13 @@ fn refusal_states_what_was_found_and_what_is_accepted() {
     assert_eq!(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }.to_string(), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"), "both releases");
 }
 
+#[test]
+fn refused_name_is_printed_as_its_refusal_alone() {
+    let printed = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"Tools"}}"#).as_bytes()).map(|_| ()).map_err(|error| error.to_string());
+    let refusal = Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() };
+    assert!(printed.as_ref().is_err_and(|text| text.starts_with(&format!("backend: {refusal} at line 1 column "))), "the path, the refusal, and its place, nothing between: {printed:?}");
+}
+
 #[rstest]
 #[case::unknown_key(r#"{"schema":"ENGINE","backend":"tools","extra":1}"#, "extra")]
 #[case::refused_name(r#"{"schema":"ENGINE","backend":"Tools"}"#, "backend")]

@@ -2,9 +2,9 @@
 
 from collections.abc import Mapping, Sequence
 from typing import Literal, NewType, NotRequired, TypedDict
-from zirbana._kernel import version
+import zirbana._kernel as _kernel
 
-__all__ = ["App", "AppId", "Attempts", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "Document", "Dotnet", "Duration", "ExecProbe", "Expiring", "Files", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "Limits", "Local", "Logs", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backend", "container", "daemon", "ephemeral", "expiring", "file", "stable"]
+__all__ = ["App", "AppId", "Attempts", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "ExecProbe", "Files", "Http", "HttpProbe", "Image", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Package", "Postgres", "Process", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Scope", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Start", "Stop", "Structure", "TcpProbe", "app", "backend", "container", "daemon", "ephemeral", "expiring", "file", "stable"]
 
 AppId = NewType("AppId", str)
 
@@ -123,8 +123,11 @@ class Docker(TypedDict):
     """Processors of the Linux guest of a Mac."""
     memory: NotRequired[Size | None]
     """Memory of the Linux guest of a Mac."""
-    start: NotRequired[Start | None]
-    """When Docker starts."""
+    start: NotRequired[DockerStart | None]
+    """When Docker starts, where the engine starts it on first use otherwise."""
+
+type DockerStart = Literal["login"]
+"""When Docker of this computer starts, as a writer departs from its start on first use."""
 
 class Document(TypedDict):
     """One backend as its definition printed it, holding what its writer stated and nothing else."""
@@ -164,7 +167,7 @@ class ExecProbe(TypedDict):
     within: NotRequired[Duration | None]
     """How long a start may take to succeed."""
 
-Files = TypedDict("Files", {"folder": str, "from": NotRequired[Base | None]})
+Files = TypedDict("Files", {"folder": "str", "from": "NotRequired[Base | None]"})
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
 
 type Http = str
@@ -204,9 +207,9 @@ type Lifetime = Literal["ephemeral"] | LifetimeExpiring | Literal["stable"]
 class LifetimeExpiring(TypedDict):
     """Removed once a time passes, which a stated condition renews."""
 
-    expiring: Expiring
+    expiring: LifetimeExpiringFields
 
-class Expiring(TypedDict):
+class LifetimeExpiringFields(TypedDict):
     renew: NotRequired[Renew | None]
     """What renews that time."""
     time: Duration
@@ -410,7 +413,7 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, local: Local 
         apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
         local: This computer, an environment every backend has whether or not it is stated.
     """
-    return {"backend": backend, "apps": apps, "local": local, "schema": version}
+    return {"backend": backend, "apps": apps, "local": local, "schema": _kernel.version}
 
 def ephemeral() -> Lifetime:
     """Removed when it stops, or when its session's last connection closes."""

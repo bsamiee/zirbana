@@ -4,15 +4,15 @@ expression: members
 ---
 {
   "xtask": {
-    "dependencies": 12,
+    "dependencies": 14,
     "files": 3,
-    "lines": 169,
+    "lines": 248,
     "structs": 1,
     "enums": 2,
-    "variants": 7,
+    "variants": 9,
     "traits": 0,
-    "aliases": 1,
-    "functions": 7,
+    "aliases": 0,
+    "functions": 10,
     "public": 3
   },
   "zirbana": {
@@ -28,27 +28,27 @@ expression: members
     "public": 0
   },
   "zirbana-catalog": {
-    "dependencies": 2,
-    "files": 19,
-    "lines": 136,
+    "dependencies": 0,
+    "files": 1,
+    "lines": 59,
     "structs": 1,
-    "enums": 3,
-    "variants": 9,
+    "enums": 2,
+    "variants": 8,
     "traits": 0,
     "aliases": 0,
-    "functions": 3,
-    "public": 12
+    "functions": 2,
+    "public": 8
   },
   "zirbana-codegen": {
     "dependencies": 9,
     "files": 14,
-    "lines": 2357,
+    "lines": 2996,
     "structs": 8,
     "enums": 11,
     "variants": 74,
     "traits": 0,
     "aliases": 0,
-    "functions": 42,
+    "functions": 49,
     "public": 9
   },
   "zirbana-drivers": {
@@ -114,14 +114,14 @@ expression: members
   "zirbana-resolver": {
     "dependencies": 5,
     "files": 1,
-    "lines": 178,
+    "lines": 169,
     "structs": 2,
     "enums": 2,
     "variants": 7,
     "traits": 0,
     "aliases": 0,
     "functions": 1,
-    "public": 13
+    "public": 11
   },
   "zirbana-store": {
     "dependencies": 1,
@@ -138,26 +138,26 @@ expression: members
   "zirbana-tests": {
     "dependencies": 17,
     "files": 7,
-    "lines": 2372,
+    "lines": 2460,
     "structs": 1,
     "enums": 2,
     "variants": 10,
     "traits": 0,
     "aliases": 1,
-    "functions": 155,
+    "functions": 160,
     "public": 0
   },
   "zirbana-types": {
     "dependencies": 12,
     "files": 8,
-    "lines": 1086,
-    "structs": 32,
-    "enums": 23,
-    "variants": 92,
+    "lines": 1167,
+    "structs": 33,
+    "enums": 24,
+    "variants": 94,
     "traits": 1,
     "aliases": 1,
-    "functions": 25,
-    "public": 138
+    "functions": 28,
+    "public": 139
   },
   "zirbana-worker": {
     "dependencies": 8,

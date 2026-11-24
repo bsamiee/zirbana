@@ -1,5 +1,6 @@
 //! `local`, the environment of this computer: Docker's settings here, and the containers and daemons a writer declares in it.
 
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use serde_with::{MapPreventDuplicates, serde_as};
 
 use crate::identity::repeated;
-use crate::{Command, Id, Keep, Kind, Lifetime, Refusal, Restart, Size, Start};
+use crate::{Command, Id, Keep, Kind, Lifetime, Refusal, Restart, Size};
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -25,15 +26,23 @@ pub struct Local {
 }
 
 /// Docker of this computer, as a writer departs from the engine's own choices.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Docker {
     /// Processors of the Linux guest of a Mac.
     pub cpus: Option<NonZero<u16>>,
     /// Memory of the Linux guest of a Mac.
     pub memory: Option<Size>,
-    /// When Docker starts.
-    pub start: Option<Start>,
+    /// When Docker starts, where the engine starts it on first use otherwise.
+    pub start: Option<DockerStart>,
+}
+
+/// When Docker of this computer starts, as a writer departs from its start on first use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DockerStart {
+    /// With its user's login.
+    Login,
 }
 
 /// A Docker container for any purpose, with a lifetime.
@@ -117,7 +126,7 @@ pub enum Scope {
 }
 
 /// Resources a daemon may hold.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Memory it may hold.
@@ -129,27 +138,36 @@ pub struct Limits {
 }
 
 /// Output of a daemon, written to a file `tend` rotates.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
     /// Size at which the file rotates.
     pub max: Option<Size>,
 }
 
-/// Each rule across the fields of `local` it breaks: an identity declared twice, an ephemeral container that restarts, and a daemon after one `local`
-/// does not declare. A user under user scope is the resolver's to refuse, since only it knows the scope a daemon left out.
+/// Each rule across the fields of `local` it breaks: an identity declared twice, an ephemeral container that restarts, a daemon after one `local`
+/// does not declare, and a daemon after itself through `after`. A user under user scope is the resolver's to refuse, since only it knows the scope a
+/// daemon left out.
 pub(crate) fn broken(local: &Local) -> impl Iterator<Item = Refusal> {
-    let declared = local.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
-    let restarts = local.containers.iter().filter_map(|container| match (&container.lifetime, container.keep.as_ref().and_then(|keep| keep.restart)) {
+    let restarts = local.containers.iter().filter_map(|container| match (container.lifetime, container.keep.as_ref().and_then(|keep| keep.restart)) {
         (Some(Lifetime::Ephemeral), Some(restart @ (Restart::OnFailure | Restart::Always))) => Some(Refusal::Restarts { container: container.id.clone(), restart }),
         (Some(Lifetime::Ephemeral), Some(Restart::Never) | None)
         | (Some(Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable) | None, Some(Restart::Never | Restart::OnFailure | Restart::Always) | None) => None,
     });
-    let undeclared = local
-        .daemons
-        .iter()
-        .flat_map(|daemon| daemon.after.iter().map(move |after| (daemon, after)))
-        .filter(move |(_, after)| !declared.contains(after))
-        .map(|(daemon, after)| Refusal::Undeclared { daemon: daemon.id.clone(), after: after.clone() });
-    repeated(local.containers.iter().map(|container| &container.id)).chain(repeated(local.daemons.iter().map(|daemon| &daemon.id))).chain(restarts).chain(undeclared)
+    let after = local.daemons.iter().fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut after, daemon| {
+        after.entry(&daemon.id).or_default().extend(&daemon.after);
+        after
+    });
+    // Every daemon each one starts after, directly or through others, grown until a step adds none.
+    let reached = |daemon| {
+        iter::successors(after.get(daemon).cloned(), |reached: &BTreeSet<_>| {
+            let next = reached.iter().filter_map(|id| after.get(id)).flatten().chain(reached).copied().collect::<BTreeSet<_>>();
+            (next.len() > reached.len()).then_some(next)
+        })
+        .last()
+    };
+    let undeclared = after.iter().flat_map(|(daemon, ids)| ids.iter().filter(|id| !after.contains_key(*id)).map(|id| Refusal::Undeclared { daemon: (*daemon).clone(), after: (*id).clone() }));
+    let cycles = after.keys().filter(|daemon| reached(**daemon).is_some_and(|reached| reached.contains(**daemon))).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone() });
+    let rules = undeclared.chain(cycles).collect::<Vec<_>>();
+    repeated(local.containers.iter().map(|container| &container.id)).chain(repeated(local.daemons.iter().map(|daemon| &daemon.id))).chain(restarts).chain(rules)
 }

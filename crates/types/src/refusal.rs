@@ -3,7 +3,6 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
-use bytesize::ByteSize;
 use jiff::SpanFieldwise;
 use nonempty_collections::NEVec;
 
@@ -20,8 +19,6 @@ pub enum Refusal {
     Value { rule: Rule, found: String },
     #[error("`{:#}` is not a span of time above zero", found.0)]
     Duration { found: SpanFieldwise },
-    #[error("`{found}` is not a size above zero")]
-    Size { found: ByteSize },
     /// Two things of one kind declared with one identity.
     #[error("`{kind}:{name}` is declared more than once")]
     Repeated { kind: Kind, name: Name },
@@ -31,6 +28,9 @@ pub enum Refusal {
     /// A daemon that starts after one its environment does not declare.
     #[error("`{daemon}` starts after `{after}`, which `local` does not declare")]
     Undeclared { daemon: Id<{ Kind::Daemon }>, after: Id<{ Kind::Daemon }> },
+    /// A daemon that starts after itself through `after`, an order no supervisor can keep.
+    #[error("`{daemon}` starts after itself, through `after`")]
+    Cycle { daemon: Id<{ Kind::Daemon }> },
     /// Keys of one app that yield one variable, each of which a process reads under that one name.
     #[error("`{app}` yields `{variable}` from each of its keys {}", fmt::from_fn(|formatter| {
         keys.iter().enumerate().try_for_each(|(index, key)| write!(formatter, "{}`{key}`", if index == 0 { "" } else { ", " }))
@@ -46,8 +46,8 @@ pub enum Refusal {
     #[error("`{kind}:{name}` holds a `{field}` that {supervisor} cannot honor")]
     Unhonored { kind: Kind, name: Name, field: Field, supervisor: Supervisor },
     /// An extension a database requests that its PostgreSQL cannot install.
-    #[error("`{app}` requests `{extension}` for `{key}`, which PostgreSQL cannot install")]
-    Extension { app: Id<{ Kind::App }>, key: Key, extension: String },
+    #[error("`{owner}` requests `{extension}`, which PostgreSQL cannot install")]
+    Extension { owner: Owner, extension: String },
     /// A share whose name runs past the limit of the member that holds it.
     #[error("`{owner}` names a share past {limit} characters, the limit of its member")]
     Share { owner: Owner, limit: usize },
@@ -79,6 +79,8 @@ pub enum Rule {
     Identity(Kind),
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
+    #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
+    Size,
     #[display("a key: a letter, then letters and digits")]
     Key,
     #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]

@@ -9,9 +9,9 @@ use proptest::collection::{btree_map, vec as list};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Category, Form, Member, properties};
+use zirbana_catalog::{Category, Member, image};
 use zirbana_resolver::{Resources, Share, System, resolved};
-use zirbana_types::{DocumentError, Id, Key, Name, Owner, Refusal, decoded};
+use zirbana_types::{DocumentError, Id, Key, Name, Owner, Reference, Refusal, decoded};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -37,21 +37,21 @@ fn planned(text: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>
     }
 }
 
-/// One derived instance as these tests read it: its category, member, form, and shares.
-type Seen = (Category, Member, Form, Vec<Share>);
+/// One derived instance as these tests read it: its category, member, and shares.
+type Seen = (Category, Member, Vec<Share>);
 
 /// Instances of an outcome in one order, each with its shares in one order, since no line orders instances or shares.
 fn instances(outcome: Result<Resources, Vec<Refusal>>) -> Result<Vec<Seen>, Vec<Refusal>> {
-    outcome.map(|resources| sorted(resources.instances.into_iter().map(|instance| (instance.category, instance.member, instance.form, instance.shares)).collect()))
+    outcome.map(|resources| sorted(resources.instances.into_iter().map(|instance| (instance.category, instance.member, instance.shares)).collect()))
 }
 
 /// Instances in one order, each with its shares in one order.
 fn sorted(seen: Vec<Seen>) -> Vec<Seen> {
     let mut seen = seen
         .into_iter()
-        .map(|(category, member, form, mut shares)| {
+        .map(|(category, member, mut shares)| {
             shares.sort();
-            (category, member, form, shares)
+            (category, member, shares)
         })
         .collect::<Vec<_>>();
     seen.sort();
@@ -61,11 +61,11 @@ fn sorted(seen: Vec<Seen>) -> Vec<Seen> {
 /// What the resolver derives in `local` for a document of these apps, on a system.
 fn derived(apps: &[String], system: System) -> Result<Result<Vec<Seen>, Vec<Refusal>>, DocumentError> { planned(&document(apps), system).map(instances) }
 
-/// An instance in `local`, which takes a `machine` form (DESIGN 07.3), of this category and member, holding these shares.
+/// An instance in `local` of this category and member, holding these shares.
 fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Seen {
     let mut shares = shares.into_iter().collect::<Vec<_>>();
     shares.sort();
-    (category, member, Form::Machine, shares)
+    (category, member, shares)
 }
 
 /// Identity of an unnamed request: its app and its key (SHAPE 03.3).
@@ -84,24 +84,41 @@ fn longest() -> String { "p".repeat(63) }
 
 // --- [CATALOG]
 
+/// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl` yields `ZIRBANA_MAIN_POOL_URL`.
+const PROPERTIES: [(&str, &str); 10] = [
+    ("HOST", "Host"),
+    ("PORT", "Port"),
+    ("USER", "User"),
+    ("PASSWORD", "Password"),
+    ("DATABASE", "Database"),
+    ("URL", "Url"),
+    ("POOL_URL", "PoolUrl"),
+    ("STORE", "Store"),
+    ("NAME", "Name"),
+    ("BUCKET", "Bucket"),
+];
+
+/// DESIGN 05: each category has one fixed property vocabulary, so a request under `main` yields `ZIRBANA_MAIN_<PROPERTY>` for each property of its category's and for no other,
+/// and a setting beside it that yields one of those variables is refused by both keys. A cache's vocabulary is empty: DESIGN 06.4 names none of its address, credential, and prefix.
 #[rstest]
-#[case::relational_database(Category::RelationalDatabase, &["DATABASE", "HOST", "PASSWORD", "POOL_URL", "PORT", "URL", "USER"])]
-#[case::queue(Category::Queue, &["NAME", "STORE", "URL"])]
-#[case::stream(Category::Stream, &["NAME", "STORE", "URL"])]
-fn category_states_its_one_fixed_property_vocabulary(#[case] category: Category, #[case] want: &[&str]) {
-    let mut got = properties(category).to_vec();
-    got.sort_unstable();
-    assert_eq!(got, want, "DESIGN 05: the properties of {category:?}, each once");
-}
-
-#[test]
-fn object_storage_gives_its_bucket() {
-    assert!(properties(Category::ObjectStorage).contains(&"BUCKET"), "SHAPE 05.1: `ZIRBANA_FILES_BUCKET`, got {:?}", properties(Category::ObjectStorage));
-}
-
-#[test]
-fn postgres_is_the_word_a_queue_store_holds() {
-    assert_eq!(Member::Postgres.to_string(), "postgres", "SHAPE 05.2: `queue({{ store: 'postgres', url, name }})`");
+#[case::relational_database(r#"{"postgres":{}}"#, &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"])]
+#[case::object_storage(r#""bucket""#, &["BUCKET"])]
+#[case::cache(r#""cache""#, &[])]
+#[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
+#[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
+#[case::stream(r#""stream""#, &["STORE", "URL", "NAME"])]
+fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
+    let settings = PROPERTIES.iter().map(|(_, word)| format!(r#""main{word}":{{"setting":"<value>"}}"#)).collect::<Vec<_>>().join(",");
+    let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"main":{request}}},"settings":{{{settings}}}}}"#)]);
+    let want = PROPERTIES.iter().filter(|(property, _)| vocabulary.contains(property)).map(|(property, word)| -> Result<Refusal, Refusal> {
+        Ok(Refusal::Variable {
+            app: Id { name: Name::try_new("portfolio")? },
+            variable: format!("ZIRBANA_MAIN_{property}"),
+            keys: [Key::try_new("main")?, Key::try_new(format!("main{word}"))?].into(),
+        })
+    });
+    assert_eq!(planned(&text, System::Linux)?.err().unwrap_or_default(), ordered(want.collect::<Result<Vec<_>, _>>()?), "request: {request}");
+    Ok(())
 }
 
 #[test]
@@ -143,17 +160,16 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
     Ok(())
 }
 
-/// DESIGN [109]: Valkey serves a cache and a stream as two instances from one pin, and DESIGN 06.2[04] gives each member its own pin.
-#[test]
-fn cache_and_stream_instances_run_one_image_pin_apart_from_every_other_member() -> Result<(), Box<dyn core::error::Error>> {
-    let resources = planned(include_str!("../ahead/catalog/fixtures/needs-full/document.json"), System::Linux)?.map_err(|refusals| format!("refused: {refusals:?}"))?;
-    let image = |category: Category| resources.instances.iter().find(|instance| instance.category == category).map(|instance| &instance.image);
-    let (database, bucket, cache, stream) = (image(Category::RelationalDatabase), image(Category::ObjectStorage), image(Category::Cache), image(Category::Stream));
-    assert!([database, bucket, cache, stream].iter().all(Option::is_some), "an instance of each category: {:?}", resources.instances.len());
-    assert_eq!(cache, stream, "Valkey's one pin");
-    assert_ne!(database, cache, "PostgreSQL's pin against Valkey's");
-    assert_ne!(bucket, cache, "SeaweedFS's pin against Valkey's");
-    assert_ne!(database, bucket, "PostgreSQL's pin against SeaweedFS's");
+/// DESIGN 06.2[04]: each member pins its image by digest, PostgreSQL's official image at tag `19` (DESIGN 06.6[02]), and Valkey's and SeaweedFS's own images at the releases
+/// research read, each digest as `research/postgres-19.md` section [08] and `research/parts.md` record it.
+#[rstest]
+#[case::postgres(Member::Postgres, "postgres:19@sha256:e99b3320", "1f4ca0")]
+#[case::valkey(Member::Valkey, "valkey/valkey:9.2.0@sha256:1c2b25b0", "84056")]
+#[case::seaweedfs(Member::Seaweedfs, "chrislusf/seaweedfs:4.55@sha256:", "")]
+fn member_runs_its_image_pinned_by_digest(#[case] member: Member, #[case] named: &str, #[case] digest_end: &str) -> Result<(), Refusal> {
+    let pin = image(member);
+    assert!(pin.starts_with(named) && pin.ends_with(digest_end), "{member:?} pins `{pin}`, where its image is `{named}…{digest_end}`");
+    Reference::try_new(pin)?;
     Ok(())
 }
 
@@ -322,8 +338,8 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))];
-    let (portfolio, db) = (Id { name: Name::try_new("portfolio")? }, Key::try_new("db")?);
-    let want = refused.iter().map(|extension| Refusal::Extension { app: portfolio.clone(), key: db.clone(), extension: (*extension).to_owned() });
+    let owner = private("portfolio", "db")?;
+    let want = refused.iter().map(|extension| Refusal::Extension { owner: owner.clone(), extension: (*extension).to_owned() });
     assert_eq!(derived(&apps, system)?, Err(ordered(want)), "extensions: {extensions} on {system:?}");
     Ok(())
 }
@@ -365,8 +381,8 @@ fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, Syst
         app("resize", &format!(r#"{{"db":{{"postgres":{{"extensions":["pg_search"]}}}},"{database}":{{"postgres":{{}}}},"inbox":{{"queue":{{"name":"{named}"}}}}}}"#)),
     ];
     let want = [
-        Refusal::Extension { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new("db")?, extension: "timescaledb".to_owned() },
-        Refusal::Extension { app: Id { name: Name::try_new("resize")? }, key: Key::try_new("db")?, extension: "pg_search".to_owned() },
+        Refusal::Extension { owner: private("portfolio", "db")?, extension: "timescaledb".to_owned() },
+        Refusal::Extension { owner: private("resize", "db")?, extension: "pg_search".to_owned() },
         Refusal::Share { owner: private("portfolio", &queue)?, limit: 47 },
         Refusal::Share { owner: backend(&named)?, limit: 47 },
         Refusal::Share { owner: private("resize", &database)?, limit: 63 },

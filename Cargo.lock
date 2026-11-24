@@ -59,9 +59,6 @@ name = "bytesize"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "camino"
@@ -1107,6 +1104,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "fs-err",
+ "ignore",
  "nonempty-collections",
  "rstest",
  "schemars",
@@ -1114,6 +1112,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sysexits",
+ "tempfile",
  "thiserror",
  "zirbana-codegen",
  "zirbana-types",
@@ -1137,10 +1136,6 @@ dependencies = [
 [[package]]
 name = "zirbana-catalog"
 version = "0.0.0"
-dependencies = [
- "derive_more",
- "zirbana-types",
-]
 
 [[package]]
 name = "zirbana-codegen"

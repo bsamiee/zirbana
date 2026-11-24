@@ -1,6 +1,4 @@
 //! The resolver over `local`: each declared container and daemon with every default applied for the operating system of this computer, or every refusal a supervisor forces.
-//!
-//! Golden documents of this slice sit under `tests/ahead/resolver-local/fixtures`, since they have no definition and every folder of `tests/fixtures` holds one.
 
 use core::convert::identity;
 use core::num::NonZero;
@@ -97,14 +95,14 @@ fn kept_sync() -> Result<Daemon, Refusal> {
 
 #[rstest]
 fn bare_document_resolves_with_every_default(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let document = golden(include_str!("../ahead/resolver-local/fixtures/local-bare/document.json"))?;
+    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
     assert_eq!(settled(resolved(&document, system)), Ok(Resources { containers: vec![kept_search()?], daemons: vec![kept_sync()?], instances: Vec::new() }), "the bare golden document on {system:?}");
     Ok(())
 }
 
 #[test]
 fn full_document_resolves_on_linux_as_it_states() -> Result<(), Box<dyn core::error::Error>> {
-    let document = golden(include_str!("../ahead/resolver-local/fixtures/local-full/document.json"))?;
+    let document = golden(include_str!("../fixtures/local-full/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
         image: "<image>".to_owned(),
@@ -145,7 +143,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Result<(), Box<dyn core::er
 
 #[test]
 fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor() -> Result<(), Box<dyn core::error::Error>> {
-    let document = golden(include_str!("../ahead/resolver-local/fixtures/local-full/document.json"))?;
+    let document = golden(include_str!("../fixtures/local-full/document.json"))?;
     let (name, supervisor) = (Name::try_new("sync")?, Supervisor::Launchd);
     let want = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After].map(|field| Refusal::Unhonored { kind: Kind::Daemon, name: name.clone(), field, supervisor });
     assert_eq!(settled(resolved(&document, System::Mac)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");

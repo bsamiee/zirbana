@@ -10,6 +10,7 @@ zirbana-types.workspace = true
 zirbana-codegen.workspace = true
 clap.workspace = true
 fs-err.workspace = true
+ignore.workspace = true
 nonempty-collections.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -20,6 +21,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
