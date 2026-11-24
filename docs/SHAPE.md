@@ -53,7 +53,7 @@ Rules every surface of this product follows:
 |  [07]   | Declaring is not acting          | Wanted state and immediate acts have separate surfaces                                                                         |
 |  [08]   | Bare is valid                    | Identity and source are required, every other field has a default, and a request takes a name only to be shared                |
 
-Rule [05] is what lets one engine serve every language: a declaration in TypeScript, Python, or C# becomes one identical document, and no function or generic of one language carries meaning. Rule [02] gives each language's own compiler the check that a named machine exists, where text needed a type trick one language has and others lack. It holds on the run plane too: app code passes what its accessor returns, and never a key as text.
+Rule [05] is what lets one engine serve every language: a declaration in TypeScript, Python, or C# becomes one identical document, and no function or generic of one language carries meaning. Rule [02] gives each language's own compiler the check that a named machine exists, where text needed a type trick one language has and others lack. It holds on the run plane: app code passes what its accessor returns, and never a key as text.
 
 Rule [03] keeps a vendor's catalog out of this product: a plan or a region a vendor adds needs no release, and a name its vendor rejects is refused at planning by that vendor's own answer.
 
@@ -104,11 +104,11 @@ export default backend('<name>', {
 - A second machine is one more `machine(...)` line, and a hundred are a hundred lines of one form
 - A name a writer chooses is a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most, since it becomes a host name, a unit name, and a label
 - `network` of `account` names the private network machines join, and it is optional: with none, machines are reached at their public address
-- `secrets` of `account` names the secret store, where secret values, each vendor's credential, the root key of stored state, and the key of an owned machine live
+- `secrets` of `account` names the secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine
 - A vendor's credential is held under its provider's own variable name (`HCLOUD_TOKEN`), and no field of `account` repeats it
 - `store` of `account` names the bucket that holds stored state, and any environment with machines needs it
 - A backend with `local` alone needs no `account`: its stored state sits in files under the user's home
-- Under `scheduling: 'cluster'` an account also states `registry`, the registry that holds app images
+- Under `scheduling: 'cluster'` an account states `registry`, the registry that holds app images
 
 ### [03.2]-[ENVIRONMENT]
 
@@ -127,7 +127,7 @@ environment('production', {
 
 | [INDEX] | [FIELD]      | [VALUES]                          | [DEFAULT]        | [EFFECT]                                                             |
 | :-----: | :----------- | :-------------------------------- | :--------------- | :------------------------------------------------------------------- |
-|  [01]   | `machines`   | Machine values                    | None             | Capacity this environment may place things on                        |
+|  [01]   | `machines`   | Machine values                    | None             | Capacity this environment can place things on                        |
 |  [02]   | `on`         | Machine value                     | Its one machine  | Where everything lands unless a field or a `place` row names another |
 |  [03]   | `hosting`    | `'self'`, `'vendor'`              | `'self'`         | Form every part takes unless `forms` names another                   |
 |  [04]   | `scheduling` | `'machine'`, `'cluster'`          | `'machine'`      | Docker per machine, or one K3s cluster across those machines         |
@@ -269,7 +269,7 @@ export default backend('tools', {
 - Daemons are declared in an environment only, `local` or a named one, and `daemon` is an import of the declaring package
 - `command` is an argument list, and `binary` states where its program comes from: present on the host, or `file(...)` that the engine uploads
 - `keep` states how a continuously running thing is kept: `start`, `restart`, `attempts`, `ready`, `stop`
-- `keep` is one value for a daemon, a container, and an app process, and a self-hosted container form of a part takes it too
+- `keep` is one value for a daemon, a container, and an app process, and a self-hosted container form of a part takes it
 - `keep` on a hosted or embedded form of a part is refused
 - Under `scheduling: 'cluster'` a container and an app process are workloads, and a `keep` value a workload controller cannot honor is refused by name
 - Under `scheduling: 'cluster'` a daemon stays a systemd unit on the node its `on` names, with every field honored
@@ -308,7 +308,7 @@ environment('fleet', {
 
 - Under `'machine'`, `on` of an environment is its default machine: implied with one machine, and required with several
 - An environment of several machines under `'machine'` with no `on` fails planning, with that environment named
-- `on` is also a field of each thing an environment declares: an instance, a container, a daemon
+- `on` is a field of each thing an environment declares: an instance, a container, a daemon
 - An app names no machine, so an app process that runs elsewhere is one `place(process, machine)` row
 - Replicas of a process run on the machines its `place` rows name, and replicas of a routed process on two machines are refused under `'machine'`
 - Parts and processes on two machines of one environment reach each other over the account's private network, and with no `network` such a placement is refused at planning
@@ -339,7 +339,7 @@ environment('production', {
 
 - An app declares each setting it reads: `setting(default)` for a plain value, and `secret()` for one that is never written in code
 - An environment overrides a setting with `set(app, {...})`
-- Secret values live in the account's secret store, and a plan refuses a missing one by name
+- Secret values sit in the account's secret store, and a plan refuses a missing one by name
 - Both reach app code through the accessor of section 05.1, beside connection values
 - A setting that `env` of the app's source names also reaches its build, at its value in that environment
 - Settings and `needs` keys share one namespace of variables, and two names that yield one variable fail at check
@@ -357,7 +357,7 @@ const search = part('search', {
 
 - Composed parts are outside the first build
 - A composed part states its outputs as named output kinds, as data
-- Members that ship with the product are written in the engine, with upgrade, backup, and structure logic a composed part lacks
+- Members the product includes are written in the engine, with upgrade, backup, and structure logic a composed part lacks
 
 ## [04]-[ACT]
 
@@ -377,13 +377,13 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 
 - `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect` start from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `sandbox` and a bare `fixture(postgres())` need no definition
-- `up`, `plan`, `apply`, and `generate` also write each app's accessor file
+- `up`, `plan`, `apply`, and `generate` write each app's accessor file
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `up` runs apps through `exec` with no image, and images are built at apply
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
 - Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
 - `plan` states for each app what rebuilds it: a change in its own paths, or any change where it states `build`
-- Each command is also a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool an agent can call
+- Each command is a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool an agent can call
 - `plan` and `apply` are commands a person can type and delivery never needs: a merge applies, as section 08 draws
 - A sandbox is an application container with a lifetime and no environment, so it needs no file and no state unit of a backend
 - A sandbox is expiring unless its maker states another lifetime
@@ -413,7 +413,7 @@ const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from 
 - `up`, `plan`, `apply`, and `generate` each write it, a project commits it, and the plan run of delivery fails when it is stale
 - It holds names alone, reads environment variables, imports no package of this product, and returns plain data
 - It changes only when its app's declaration does
-- It also holds that app's fixtures by `needs` key, each one the declared part value, as section 06 draws
+- It holds that app's fixtures by `needs` key, each one the declared part value, as section 06 draws
 
 ### [05.2]-[WORKER]
 
@@ -456,7 +456,7 @@ Fields of a worker:
 |  [01]   | `source`      | Where work comes from                                                                         |
 |  [02]   | `handle`      | The function that does one piece of work, given that work and a context of its id and attempt |
 |  [03]   | `concurrency` | How many pieces run at once                                                                   |
-|  [04]   | `timeout`     | Time one piece may take, ended through each language's own cancellation                       |
+|  [04]   | `timeout`     | Time one piece can take, ended through each language's own cancellation                       |
 |  [05]   | `retry`       | `attempts`, `backoff`, `cap` of a delay, and `dead`, the place work goes after its attempts   |
 |  [06]   | Hooks         | Functions called around each piece of work                                                    |
 
@@ -468,7 +468,7 @@ Fields of a worker:
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and no schema crosses languages
 - `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue states how long finished and dead work is kept
 - With the default store, sending is one SQL function (`pgmq.send`), so a process also sends without the library, inside its own transaction
-- `timeout` is cooperative: it reaches a handler as its language's own cancellation, lease renewal stops when it passes, and the old handler may still be running
+- `timeout` is cooperative: it reaches a handler as its language's own cancellation, lease renewal stops when it passes, and the old handler can still be running
 - A handler completes its work, asks for a retry after a delay, or fails it without retry
 - Planned and undrawn: priority, bulk send, redrive of dead work, and a cron time zone with catch-up
 
@@ -579,9 +579,9 @@ Document each of them produces, in part:
 {
     "schema": "<version>",
     "backend": "<name>",
-    "machines": [{ "id": "machine:web", "form": { "vendor": "hetzner", "size": "<plan>", "region": "<region>" } }],
-    "apps": [{ "id": "app:portfolio", "source": { "base": "node", "folder": "./apps/portfolio" },
-               "needs": { "db": { "id": "portfolio.db", "part": "postgres", "extensions": ["vector"] } } }],
+    "machines": [{ "id": "machine:web", "form": { "hetzner": { "size": "<plan>", "region": "<region>" } } }],
+    "apps": [{ "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } },
+               "needs": { "db": { "postgres": { "extensions": ["vector"] } } } }],
     "environments": [{ "id": "environment:production", "machines": ["machine:web"] }]
 }
 ```

@@ -13,7 +13,7 @@ Facts behind the decisions that carry the basis "Builder review, 2026-11-14": ho
 
 - A one-file `backend.cs` with a `#:package` line ran `dotnet run backend.cs -- plan production` on SDK 11.0.100, and the library found and ran `runtimes/osx-arm64/native/<binary>`
 - NuGet refuses a tool package as a reference from a `#:package` line, with NU1212
-- A one-file C# program compiles builder calls with no `using static` only when its package ships `build/<Id>.props` with `<Using Include="…" Static="true" />`
+- A one-file C# program compiles builder calls with no `using static` only when its package includes `build/<Id>.props` with `<Using Include="…" Static="true" />`
 - `Grpc.Tools` carries `protoc` under `tools/{os}_{arch}/` with `build/` targets, and EF Core splits `dotnet-ef` (a tool) from `Microsoft.EntityFrameworkCore.Design`
 - Aspire's AppHost library finds its CLI through about 700 lines of `build/` targets that call `dnx aspire.cli@<same version>`
 - SST's launcher is about 30 lines, and its platform packages are written at release by `sdk/js/scripts/release.ts`
@@ -65,7 +65,7 @@ Facts behind the decisions that carry the basis "Builder review, 2026-11-14": ho
 Cluster facts:
 - Dokku's k3s scheduler installs K3s over SSH with `cluster:add --role server|worker`, "requires usage of a docker registry", and uses cert-manager and volume claims with a storage class — <https://github.com/dokku/dokku/blob/master/docs/deployment/schedulers/k3s.md>
 - A K3s server needs 2 cores and 2 GB, and an agent 512 MB, and its embedded registry mirror "is read-only, and cannot be pushed to"
-- K3s ships its own Traefik with the Gateway provider off
+- K3s includes its own Traefik with the Gateway provider off
 - A Deployment accepts only `restartPolicy: Always`, a count of retries is `backoffLimit` of a Job, and `nodeName` bypasses the scheduler — <https://github.com/kubernetes/website/blob/main/content/en/docs/concepts/workloads/controllers/deployment.md>
 - Traefik: "built-in Let's Encrypt integration works with IngressRoute but does not automatically issue certificates for Gateway API listeners. For Gateway API, you should use cert-manager" — <https://github.com/traefik/traefik/blob/master/docs/content/expose/kubernetes/advanced.md>
 - score-k8s makes `postgres`, `redis`, and `s3` each a StatefulSet and `route` an `HTTPRoute`, with no operator — <https://github.com/score-spec/score-k8s/blob/main/internal/provisioners/default/zz-default.provisioners.yaml>

@@ -206,7 +206,7 @@ Host workload today is repository tooling: an Nx remote cache, a receiver of Tai
 
 [DEFECTS]:
 - `held` lists existing stacks and returns matching rows, else row `local`, so backend state chooses where an app deploys
-- First deploy to a host therefore needs `--stack=<host>` typed once by hand, and no file records that choice
+- First deploy to a host needs `--stack=<host>` typed once by hand, and no file records that choice
 - `request.context.projectName === manifest.name` splits one function into 2 programs by a name comparison
 - Repository stack and host stacks return together and apply at once, though a tagged `TailnetKey` needs tag owners of stack `rasm`
 
@@ -267,7 +267,7 @@ GitHub Actions reads workflows as YAML files under `.github/workflows/` [S02], s
 |  [07]   | `.config/hk.pkl`          | Step `compose` runs `docker compose --profile '*' config --quiet` on each Compose file       |
 
 [DEFECTS]:
-- `PULUMI_HOME` is `.cache/pulumi`, so a Pulumi Cloud login lives in a folder named and treated as cache
+- `PULUMI_HOME` is `.cache/pulumi`, so a Pulumi Cloud login sits in a folder named and treated as cache
 - `NODE_VERSION` flows from mise to `platform-stack.ts` to a Compose build argument to `mise install node` inside an image
 - `docker-cli` installs from Docker's `test` channel, matching host engine `29.10.0-rc.1`
 - `crane` is installed and no file calls it

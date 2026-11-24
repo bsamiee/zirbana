@@ -10,7 +10,7 @@ Facts behind two decisions: how one implementation serves many languages, and wh
 |  [02]   | Dagger            | Engine, GraphQL schema, modules         | SDK runtime, code generator            | `dagger` CLI and a container engine          |
 |  [03]   | Aspire            | .NET host, integrations with attributes | Guest code generator                   | Node, and a CLI bundle of about 200 MB       |
 |  [04]   | jsii, CDK Terrain | TypeScript library                      | Runtime client, binding generator      | Node on `PATH` under every language          |
-|  [05]   | Rust core, FFI    | Rust core                               | Bridge crate and idiomatic layer       | Nothing, a native library ships in a package |
+|  [05]   | Rust core, FFI    | Rust core                               | Bridge crate and idiomatic layer       | Nothing, a package includes a native library |
 |  [06]   | Wasm components   | Core component and WIT                  | Host bindings                          | A Wasm runtime, none for .NET today          |
 |  [07]   | API description   | Specification                           | Emitter and generated client           | A server running elsewhere                   |
 
@@ -34,7 +34,7 @@ Protocols between a thin SDK and a local engine:
 - JSON-RPC 2.0: Aspire over local sockets, LSP and MCP over stdio — <https://modelcontextprotocol.io/specification/latest/changelog>
 - GraphQL over HTTP: Dagger
 
-Shipping an engine binary inside a language package:
+Publishing an engine binary inside a language package:
 - npm: one optional dependency per platform, as esbuild, Biome, and Turborepo do — <https://registry.npmjs.org/esbuild/latest>
 - pnpm 10 and Bun run no install scripts by default, so a binary must arrive without one — <https://pnpm.io/blog/releases/10.26>, <https://bun.com/docs/pm/lifecycle>
 - Python: wheels carrying a binary through maturin `bindings = "bin"`, as uv does, under a 100 MB file limit — <https://github.com/astral-sh/uv/blob/main/pyproject.toml>
@@ -42,14 +42,14 @@ Shipping an engine binary inside a language package:
 
 Language runtimes, newest stable on 2026-11-13:
 
-| [INDEX] | [RUNTIME] | [VERSION]                       | [FACT]                                                             |
-| :-----: | :-------- | :------------------------------ | :----------------------------------------------------------------- |
+| [INDEX] | [RUNTIME] | [VERSION]                       | [FACT]                                                               |
+| :-----: | :-------- | :------------------------------ | :------------------------------------------------------------------- |
 |  [01]   | Node      | 26.13.1, LTS since 2026-10-28   | Runs `.ts` directly, erasable syntax alone: no `enum`, no decorators |
-|  [02]   | Deno, Bun | 2.9.8, 1.4.4                    | Run `.ts` directly                                                 |
-|  [03]   | Python    | 3.15.2                          | None                                                               |
-|  [04]   | .NET      | 11.0.0, with 10.0.15 as LTS     | `dotnet run app.cs` runs one file as a program                     |
-|  [05]   | Rust      | 1.100.0                         | None                                                               |
-|  [06]   | Go        | 1.27.4                          | None                                                               |
+|  [02]   | Deno, Bun | 2.9.8, 1.4.4                    | Run `.ts` directly                                                   |
+|  [03]   | Python    | 3.15.2                          | None                                                                 |
+|  [04]   | .NET      | 11.0.0, with 10.0.15 as LTS     | `dotnet run app.cs` runs one file as a program                       |
+|  [05]   | Rust      | 1.100.0                         | None                                                                 |
+|  [06]   | Go        | 1.27.4                          | None                                                                 |
 
 Rows rest on <https://nodejs.org/api/typescript.html>, <https://endoflife.date/nodejs>, <https://endoflife.date/python>, <https://learn.microsoft.com/dotnet/core/sdk/file-based-apps>, and <https://static.rust-lang.org/dist/channel-rust-stable.toml>.
 
@@ -76,20 +76,20 @@ Rows rest on <https://nodejs.org/api/typescript.html>, <https://endoflife.date/n
 
 ## [03]-[RUST_AGAINST_GO]
 
-| [INDEX] | [CAPABILITY]              | [GO]                                    | [RUST]                                            |
-| :-----: | :------------------------ | :-------------------------------------- | :------------------------------------------------ |
-|  [01]   | Docker Engine API         | `moby/moby/client` 0.6.3, first party   | `bollard` 0.21.1, one owner, API 1.52             |
-|  [02]   | Image build from code     | BuildKit `client/llb` 0.35.0            | `bollard-llb` 0.1.0 of 2026-10-12, amd64 proven   |
-|  [03]   | Image assembly by layers  | `go-containerregistry` 0.22.1           | `ocidir` 0.8.0 with `oci-client` 0.18.0           |
-|  [04]   | Kubernetes                | `client-go` 0.37.2                      | `kube` 5.1.0, CNCF Sandbox                        |
-|  [05]   | SSH and SFTP              | `x/crypto/ssh` 0.59.0, `pkg/sftp`       | `russh` 0.65.1, `russh-sftp` 3.0.1                |
-|  [06]   | Tailnet inside a binary   | `tsnet`, mature                         | `tailscale` 0.7.1, an experimental preview        |
-|  [07]   | Hosting a provider plugin | `go-plugin` 1.8.0                       | None maintained                                   |
-|  [08]   | Writing a provider        | `terraform-plugin-framework` 1.19.0     | `tf-provider` 0.2.2, last updated 2024            |
+| [INDEX] | [CAPABILITY]              | [GO]                                     | [RUST]                                            |
+| :-----: | :------------------------ | :--------------------------------------- | :------------------------------------------------ |
+|  [01]   | Docker Engine API         | `moby/moby/client` 0.6.3, first party    | `bollard` 0.21.1, one owner, API 1.52             |
+|  [02]   | Image build from code     | BuildKit `client/llb` 0.35.0             | `bollard-llb` 0.1.0 of 2026-10-12, amd64 proven   |
+|  [03]   | Image assembly by layers  | `go-containerregistry` 0.22.1            | `ocidir` 0.8.0 with `oci-client` 0.18.0           |
+|  [04]   | Kubernetes                | `client-go` 0.37.2                       | `kube` 5.1.0, CNCF Sandbox                        |
+|  [05]   | SSH and SFTP              | `x/crypto/ssh` 0.59.0, `pkg/sftp`        | `russh` 0.65.1, `russh-sftp` 3.0.1                |
+|  [06]   | Tailnet inside a binary   | `tsnet`, mature                          | `tailscale` 0.7.1, an experimental preview        |
+|  [07]   | Hosting a provider plugin | `go-plugin` 1.8.0                        | None maintained                                   |
+|  [08]   | Writing a provider        | `terraform-plugin-framework` 1.19.0      | `tf-provider` 0.2.2, last updated 2024            |
 |  [09]   | systemd and launchd       | `go-systemd` 22.7.0, `kardianos/service` | `zbus_systemd`, `service-manager` 0.11.0, `plist` |
-|  [10]   | Lima and Colima           | Lima is a Go module                     | None, both run as programs                        |
-|  [11]   | ACME                      | `lego` 5.6.0                            | `instant-acme` 0.8.5                              |
-|  [12]   | PostgreSQL structure diff | `pg-schema-diff` 1.0.9, MIT             | None found, `pg_query` parses alone               |
+|  [10]   | Lima and Colima           | Lima is a Go module                      | None, both run as programs                        |
+|  [11]   | ACME                      | `lego` 5.6.0                             | `instant-acme` 0.8.5                              |
+|  [12]   | PostgreSQL structure diff | `pg-schema-diff` 1.0.9, MIT              | None found, `pg_query` parses alone               |
 
 - Rows [07] and [08] matter only to an engine that hosts providers or is itself a provider, and driving `tofu` as a program needs neither
 - Rows [10] and [12] are programs of their own (`colima`, `pg-schema-diff`) that any engine starts as a subprocess

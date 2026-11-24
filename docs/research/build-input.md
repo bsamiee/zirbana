@@ -96,7 +96,7 @@ What 24 tools do by default when a tree holds uncommitted work, at the moment of
 |  [12]   | Helm, kubectl, Bazel              | Working tree in silence, and Bazel stamps only through `--workspace_status_command`                                                | None                                                                                                                            | <https://bazel.build/docs/user-manual>                                  |
 |  [13]   | Tilt                              | Working tree in silence, with `.git` excluded                                                                                      | None                                                                                                                            | <https://docs.tilt.dev/>                                                |
 |  [14]   | changesets, semantic-release, SST | Working tree in silence, with no check found in source                                                                             | None                                                                                                                            | changesets `packages/cli/src/commands`                                  |
-|  [15]   | Heroku, Dokku, Capistrano         | A pushed ref alone ships                                                                                                           | `heroku builds:create` archives the working directory minus `.gitignore`                                                        | <https://github.com/heroku/heroku-builds>                               |
+|  [15]   | Heroku, Dokku, Capistrano         | A pushed ref alone deploys                                                                                                         | `heroku builds:create` archives the working directory minus `.gitignore`                                                        | <https://github.com/heroku/heroku-builds>                               |
 |  [16]   | Argo CD, Flux                     | Git is the source                                                                                                                  | `argocd app sync --local`, refused while auto-sync is on, and `flux push artifact` with a source and revision its caller passes | argo-cd `cmd/argocd/commands/app.go`, line 1958                         |
 
 Counts over those 24 tools, by default:
@@ -182,7 +182,7 @@ How the closure of workspace packages is read with nothing kept by a consumer:
 - .NET — <https://learn.microsoft.com/en-us/visualstudio/msbuild/evaluate-items-and-properties>, <https://learn.microsoft.com/en-us/visualstudio/msbuild/customize-by-directory>, <https://learn.microsoft.com/en-us/nuget/consume-packages/central-package-management>, <https://learn.microsoft.com/en-us/dotnet/core/tools/global-json>
 - A workspace is valid only with every member's manifest present: with one unrelated member removed `uv lock --check` fails with "needs to be updated", and with that member's `pyproject.toml` alone put back it passes, in a test
 - uv's Docker guide states that it "cannot assert that the uv.lock file is up-to-date without the … workspace member pyproject.toml files" — <https://github.com/astral-sh/uv/blob/main/docs/guides/integration/docker.md>
-- cargo-chef ships "all the Cargo.toml files" and writes dummy targets
+- cargo-chef copies "all the Cargo.toml files" and writes dummy targets
 - UNVERIFIED: that the JSON of `pnpm ls` includes paths, that lockfile version 13 is pnpm's default, that Nx infers `tsconfig` `paths` edges from imports, and that Cargo refuses a workspace with a member's manifest absent
 
 ## [06]-[SELECTION_CACHE_IDENTITY]
@@ -436,7 +436,7 @@ BuildKit's Git source, v0.35.0:
 - The checkout on a builder fixes modes from Git, owner root, and the umask
 - Git protocol version 2: "Wants can be anything and are not limited to advertised objects" — <https://github.com/git/git/blob/v2.56.1/Documentation/gitprotocol-v2.adoc>
 - The `docker-ce` package lists `git` under Recommends — <https://github.com/docker/docker-ce-packaging/blob/main/deb/common/control>
-- Apple's Command Line Tools ship `git-daemon`, seen on the test Mac, and GitHub's `ubuntu-24.04` runner ships Git 2.56.1 — <https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md>
+- Apple's Command Line Tools include `git-daemon`, seen on the test Mac, and GitHub's `ubuntu-24.04` runner includes Git 2.56.1 — <https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md>
 - `git daemon --export-all --base-path=<repos> --listen=127.0.0.1 --port=<port>` served every Git route above, and a daemon inside Colima reached it at `host.lima.internal`, in a test
 
 Git bundles, BuildKit v0.30 and later:
@@ -535,7 +535,7 @@ Counts by what decides a rebuild, where one platform can sit in several rows:
 
 - Vercel moved from path lists and the Ignored Build Step to tool detection in 2022-11, to built-in graph skipping in 2024-07, made it the default in 2025-02 and lockfile-aware in 2025-03, and then deprecated `turbo-ignore`
 - Turborepo added `--affected` in v2.1 on 2024-08-27
-- Nx shipped `@nx/docker` in 21.4.0 on 2025-08-15, which adds `docker:build` with inputs `production` and `^production`
+- Nx released `@nx/docker` in 21.4.0 on 2025-08-15, which adds `docker:build` with inputs `production` and `^production`
 - Later moves of the other platforms are path lists: Cloudflare's watch paths of 2024-12, and Railway's watch paths filled once at import of 2025-09
 
 What those platforms take as the settings of a build:
@@ -569,7 +569,7 @@ Nx 24.0.6:
 |  [06]   | Needs an install | Yes: with no `node_modules` it stops with "Could not find Nx modules", and plugins run their own toolchains while building the graph, as `@nx/dotnet` 24.0.6 starts `dotnet` for its MSBuild analyzer |
 |  [07]   | Speed, measured  | 0.69 s on 4 projects. On 304 projects and 30,611 files: 3.5 s cold, 1.2 s warm, and 1.1 s after one edit                                                                                              |
 
-- `nx show target inputs` landed in pull request 34414 on 2026-02-20 and first shipped in Nx 22.6.0 on 2026-03-18 — <https://github.com/nrwl/nx/blob/master/packages/nx/src/command-line/show/show-target/inputs.ts>
+- `nx show target inputs` landed in pull request 34414 on 2026-02-20 and was first released in Nx 22.6.0 on 2026-03-18 — <https://github.com/nrwl/nx/blob/master/packages/nx/src/command-line/show/show-target/inputs.ts>
 - A library linked through `tsconfig` `paths` alone and imported from source became a `static` edge with its files listed, in a test, which confirms a claim that sections 05 and 12 mark UNVERIFIED
 - It always lists `nx.json`, `.gitignore`, and `.nxignore` — <https://github.com/nrwl/nx/blob/master/packages/nx/src/native/tasks/hash_planner.rs>
 - It leaves out `pnpm-lock.yaml` and the root `package.json`, hashing npm packages by resolved name, and it leaves out spec files, unrelated libraries, and the root `.env`, while an app's own `apps/<app>/.env` is listed

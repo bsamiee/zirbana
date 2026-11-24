@@ -4,7 +4,7 @@ Brief for a new product in its own repository. It states what the product is, wh
 
 ## [01]-[PRODUCT]
 
-A software development kit for a whole backend. A project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product ships makes real systems match those declarations and keeps them matched.
+The product is a software development kit for a whole backend. A project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product includes makes real systems match those declarations and keeps them matched.
 
 Consumers state what they want. The product holds everything else: correct settings for each part, differences between one computer and another, how an app becomes an image, how a thing is started and kept running, how a change reaches a real system, and how a part is upgraded without losing its data.
 
@@ -16,7 +16,7 @@ Three things are published, and they are one product:
 |  [02]   | Declaring package | Typed declarations for one language: a small kernel, and builders generated from the engine's types | What a definition imports to declare, and a test to get a fixture |
 |  [03]   | Worker library    | Code that runs inside a program: receiving and sending background work                              | What app code imports, only where it has such work                |
 
-The engine also writes one accessor file per app, in that app's language, through which app code reads what its declaration requested. That file is generated code a project commits, and it imports nothing of this product.
+The engine writes one accessor file per app, in that app's language, through which app code reads what its declaration requested. That file is generated code a project commits, and it imports nothing of this product.
 
 It is an SDK and an API at once: the engine has one schema and one document format, and each declaring package is that schema's typed face in one language. Logic is written once, in the engine, so a consumer in TypeScript, Python, or C# gets identical behavior.
 
@@ -138,7 +138,7 @@ Products that cover one part of this one. None found matches it whole, and each 
 |  [21]   | CloudNativePG, pgautoupgrade      | PostgreSQL major upgrade run without a person                           | One part                                               | Part        |
 |  [22]   | pgschema, Atlas                   | Database structure applied from a declared state                        | Structure of one database kind                         | Part        |
 |  [23]   | Railpack, Cloud Native Buildpacks | Image from source with no build file                                    | Detection by an outside project, or a second toolchain | App         |
-|  [24]   | Kamal, SST, Fly.io                | Image built and shipped with a deploy                                   | A build file a consumer writes                         | App         |
+|  [24]   | Kamal, SST, Fly.io                | Image built and released with a deploy                                  | A build file a consumer writes                         | App         |
 |  [25]   | .NET SDK, ko, Jib                 | Image assembled from a host build with no daemon                        | Output that is portable alone                          | App         |
 
 Rows rest on `DESIGN.md`, `research/iac-tools.md`, `research/backend-map.md`, `research/engine-and-sdk.md`, `research/packaging-and-workers.md`, `research/builder-review.md`, and `research/postgres-19.md`. That search covered the systems those files name and proves no absence beyond them.
@@ -230,7 +230,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [22]   | Newest is the version the installed catalog names, and resolving makes no network call                                                                                           | Owner, 2026-11-14                |
 |  [23]   | A major release of a part that stores data is held until a writer states it, as `major` of an instance                                                                           | Owner, 2026-11-14                |
 |  [24]   | One generated GitHub Actions file plans on a pull request and applies on merge                                                                                                   | Owner, 2026-11-14                |
-|  [25]   | The Rust worker crate ships with the first languages, and declaring in Rust comes fourth                                                                                         | Owner, 2026-11-14                |
+|  [25]   | The Rust worker crate is published with the first languages, and declaring in Rust comes fourth                                                                                  | Owner, 2026-11-14                |
 |  [26]   | A definition is a program that prints one document, and declaring needs no live protocol                                                                                         | Council review, 2026-11-14       |
 |  [27]   | Declaring is built for TypeScript first, then Python and C#, then Rust                                                                                                           | Owner, 2026-11-14                |
 |  [28]   | App code reads a generated accessor file per app, in that app's language                                                                                                         | Council review, 2026-11-14       |
@@ -244,7 +244,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [36]   | The repository is `github.com/bsamiee/zirbana`, private, and it holds no license file                                                                                            | Owner, 2026-11-14                |
 |  [37]   | Every category names its default member, a bare request is always valid, and no default waits on a measurement                                                                   | Owner, 2026-11-14                |
 |  [38]   | Defaults are PostgreSQL, SQLite, DuckDB, ClickHouse, Valkey, SeaweedFS for object storage, pgmq on PostgreSQL for a queue, and Valkey streams for a stream                       | Builder review, 2026-11-14       |
-|  [39]   | The catalog may name a prerelease of a part that stores data, and PostgreSQL's default major is 19 at its release candidate                                                      | Owner, 2026-11-14                |
+|  [39]   | The catalog can name a prerelease of a part that stores data, and PostgreSQL's default major is 19 at its release candidate                                                      | Owner, 2026-11-14                |
 |  [40]   | `Zirbana` on NuGet is one library package that carries the engine, and no .NET tool package exists                                                                               | Owner, 2026-11-14                |
 |  [41]   | A declaring package is a hand-written kernel and builders generated from annotated Rust types, committed and checked in CI, with no general client generator                     | Owner, 2026-11-14                |
 |  [42]   | `rust` is an app base in the first build                                                                                                                                         | Owner, 2026-11-14                |

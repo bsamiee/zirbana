@@ -1,6 +1,6 @@
 # Zirbana
 
-Zirbana is a software development kit for a whole backend: a project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product ships makes real systems match those declarations and keeps them matched.
+Zirbana is a software development kit for a whole backend: a project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product includes makes real systems match those declarations and keeps them matched.
 
 Read `docs/BRIEF.md` first, and `docs/STANDARD.md` before writing Rust.
 

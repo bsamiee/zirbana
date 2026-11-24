@@ -35,7 +35,7 @@ What a consumer adds per project, with registry versions read on 2026-11-14:
 
 - `@temporalio/core-bridge`, 154 MB unpacked, is a production dependency of `@temporalio/worker`
 - Wheels of `temporalio` and `restate-sdk` are built per platform
-- Of the 18 projects of this structure in that table, 14 ship one package, or an in-app library with a separately installed binary: SST, Convex, Alchemy, Modal, Encore, Temporal, Restate, Inngest, Hatchet, Nitric, Pulumi, Dagger, Alembic, Testcontainers
+- Of the 18 projects of this structure in that table, 14 publish one package, or an in-app library with a separately installed binary: SST, Convex, Alchemy, Modal, Encore, Temporal, Restate, Inngest, Hatchet, Nitric, Pulumi, Dagger, Alembic, Testcontainers
 - Four place a development package and a production package in one manifest: Prisma, Drizzle, Trigger.dev, Dagster
 - Trigger.dev's manual setup states: "pin the version of the CLI to the same version as the SDK"
 
@@ -66,7 +66,7 @@ What a consumer adds per project, with registry versions read on 2026-11-14:
 - uv's documentation states "development dependencies are local-only", and "the `dev` group is synced by default"
 - Python extras (`[project.optional-dependencies]`) carry in-app options: `testcontainers[postgres]`, `restate-sdk[serde]`
 - Temporal, Restate, Hatchet, and Inngest have no Python CLI package: each CLI is a separate binary (Temporal: `brew install temporal`)
-- Modal ships its CLI inside its one in-app package
+- Modal includes its CLI in its one in-app package
 - `Grpc.Tools` documentation: "The tooling package isn't required at runtime, so the dependency is marked with the `PrivateAssets="All"` setting."
 - `Grpc.Tools` and `Microsoft.EntityFrameworkCore.Design` both declare `<developmentDependency>true</developmentDependency>` in their nuspec
 - EF Core installs through `dotnet tool install --global dotnet-ef`, or as a local tool through `.config/dotnet-tools.json` and `dotnet tool restore`
@@ -161,7 +161,7 @@ Whether each runtime can load a native Rust core:
 
 Edge runtimes:
 - Cloudflare Workers: WebAssembly works, with no threads and experimental WASI — `developers.cloudflare.com/workers/runtime-apis/webassembly`
-- Cloudflare Workers: Restate ships `restate-sdk-cloudflare-workers` with patched bindings of its WebAssembly core
+- Cloudflare Workers: Restate publishes `restate-sdk-cloudflare-workers` with patched bindings of its WebAssembly core
 - Cloudflare Workers in Python accept pure-Python, PyEmscripten, or Pyodide packages alone, so a PyO3 wheel cannot load there
 - Vercel Edge: WebAssembly loads only through an import with the `?module` suffix, with no compiling at runtime — `vercel.com/docs/functions/runtimes/edge`
 - Vercel recommends moving off Edge, and Next.js 16.3 drops `runtime = 'edge'`
