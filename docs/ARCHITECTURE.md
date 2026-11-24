@@ -228,7 +228,8 @@ How a definition runs, with no host for any language inside the engine:
 
 - A definition is a program that prints one document, and the engine reads that document from its output
 - For TypeScript the engine imports `backend.ts` in Node and prints its default export as JSON, so a TypeScript definition calls no `emit`
-- The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, Node not startable 69, a definition that fails 78, a refused document 65
+- The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, Node not startable 69, a definition that fails or exports no default 78, a refused document 65
+- A reader that closes stdout early ends `emit` as a success, and any other failed write exits by its `io::Error`
 - `zirbana emit` prints that same document for tests and for CI
 - Declaring needs no live protocol, since a declaration is plain data and passes no handle or callback
 - A call of an act from a declaring package starts the engine with arguments and reads JSON back

@@ -31,7 +31,7 @@ At the start of a session and after each compaction of context, before any edit:
 - Agents work in this checkout, never in a worktree: a brief names the files an agent owns, and no two running agents own one file
 - An agent runs the checks of its own crate (`cargo clippy -p`, `cargo nextest run -p`), and leaves the full gate, the census, and the commit to the session that directs it
 - An agent never runs `git add -A`, `git commit`, or a command that rewrites files it does not own
-- The directing session reads every returned diff line by line against `docs/STANDARD.md`, runs `mise run gate`, and commits each lane on its own
+- The directing session reads every returned diff line by line against `docs/STANDARD.md` and commits each lane on its own: on the checks of the lane's crates while other agents hold work in the checkout, and on `mise run gate` at each quiet point and before a phase's front lane is marked landed
 - Every landed file is rebuilt once by a reader that did not write it, and section 06 of `docs/STANDARD.md` shows which are still owed
 - Review and landing are two agents: a second model family (`agy`, through `delegate:antigravity`) reads three or four landed files in depth against the standard and returns a report of code changes by `path:line`, and one Opus agent with the skills loaded and the docs read lands that report
 - The landing agent explores nothing again: it applies what is right, pushes back in writing where a finding is wrong, and does better where a finding points the right way but a stronger form exists, with fewer lines, types, and public items, and more depth

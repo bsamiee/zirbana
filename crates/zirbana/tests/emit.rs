@@ -1,106 +1,101 @@
 //! `zirbana emit`, run as the built binary: the document a definition prints on stdout, and each failure told apart by exit status and stderr.
 
-use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::string::FromUtf8Error;
 
 use rstest::rstest;
-use serde_json::{Deserializer, Value};
+use serde_json::Value;
 use sysexits::ExitCode;
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
-const BINARY: &str = env!("CARGO_BIN_EXE_zirbana");
 
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Json(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Trailing(#[from] serde_json::Error),
-    #[error(transparent)]
-    Text(#[from] FromUtf8Error),
-}
-
-/// One JSON value and nothing after it, as a reader of stdout takes it.
-fn json(text: &[u8]) -> Result<Value, Failure> {
-    let mut input = Deserializer::from_slice(text);
-    let value = serde_path_to_error::deserialize(&mut input)?;
-    input.end().map(|()| value).map_err(Failure::from)
-}
-
-/// A directory of this test's own under Cargo's temporary folder for integration tests.
-fn directory(case: &str) -> io::Result<PathBuf> {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("emit").join(case);
-    fs_err::create_dir_all(&directory).map(|()| directory)
+/// `zirbana emit` in a fresh directory of this test's own holding these files, each `<version>` written as the engine's.
+fn emit(case: &str, files: &[(&str, &str)]) -> io::Result<Command> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("emit").join(case);
+    fs_err::remove_dir_all(&root).or_else(|error| (error.kind() == io::ErrorKind::NotFound).then_some(()).ok_or(error))?;
+    fs_err::create_dir_all(&root)?;
+    files.iter().try_for_each(|(file, text)| fs_err::write(root.join(file), text.replace("<version>", ENGINE)))?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    command.arg("emit").current_dir(root);
+    Ok(command)
 }
 
 #[test]
-fn each_fixture_definition_prints_its_golden_document_alone() -> Result<(), Failure> {
+#[expect(clippy::disallowed_methods, reason = "Any JSON decodes into a `Value`, so its decode fails only at a line and column, with no field path to name")]
+fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let cases = fs_err::read_dir(&fixtures)?.map(|entry| entry.and_then(|entry| entry.file_type().map(|kind| kind.is_dir().then(|| entry.path())))).collect::<io::Result<Vec<_>>>()?;
     let (got, want): (Vec<_>, Vec<_>) = cases
         .into_iter()
         .flatten()
         .map(|case| {
-            let output = Command::new(BINARY).arg("emit").current_dir(&case).output()?;
-            let expected = json(fs_err::read_to_string(case.join("document.json"))?.replace("<version>", ENGINE).as_bytes())?;
-            let name = case.file_name().map(OsStr::to_owned);
-            Ok(((name.clone(), ExitCode::try_from(output.status), json(&output.stdout).map_err(|error| error.to_string())), (name, Ok(ExitCode::Ok), Ok(expected))))
+            let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&case).output()?;
+            let golden = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", ENGINE))?;
+            Ok(((case.clone(), ExitCode::try_from(output.status), serde_json::from_slice::<Value>(&output.stdout).map_err(|error| error.to_string())), (case, Ok(ExitCode::Ok), Ok(golden))))
         })
-        .collect::<Result<Vec<_>, Failure>>()?
+        .collect::<io::Result<Vec<_>>>()?
         .into_iter()
         .unzip();
     assert!(!want.is_empty(), "a case folder under {}", fixtures.display());
-    assert_eq!(got, want, "each case: its folder, the exit status, and stdout as one JSON document");
+    assert_eq!(got, want, "each case: its folder, the exit status, and stdout as one JSON document and nothing after it");
     Ok(())
 }
 
 #[test]
-fn directory_without_definition_exits_no_input() -> Result<(), Failure> {
-    let output = Command::new(BINARY).arg("emit").current_dir(directory("without-definition")?).output()?;
-    let stderr = String::from_utf8(output.stderr)?;
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::NoInput), b"".as_slice()), "status, and an empty stdout");
-    assert!(stderr.contains("backend.ts"), "stderr names the definition it looked for: {stderr}");
+fn definition_under_a_typeless_package_prints_its_document_unchanged_beside_its_own_warnings() -> io::Result<()> {
+    let output = emit("typeless", &[("package.json", "{}"), ("backend.ts", r#"process.emitWarning("unpinned parts"); export default { schema: "<version>", backend: "tools" };"#)])?.output()?;
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let warnings = stderr.lines().filter_map(|line| line.split_once("Warning: ").map(|(_, warning)| warning)).collect::<Vec<_>>();
+    assert_eq!((ExitCode::try_from(output.status), stdout), (Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#).into()), "status, and stdout as `JSON.stringify` wrote it");
+    assert_eq!(warnings, ["unpinned parts"], "the definition's own warning, and no other: {stderr}");
+    Ok(())
+}
+
+#[rstest]
+#[case::without_definition("without-definition", &[], ExitCode::NoInput, "backend.ts")]
+#[case::failing_definition("failing-definition", &[("backend.ts", r#"throw new Error("definition broke: no machines");"#)], ExitCode::Config, "definition broke: no machines")]
+#[case::failing_after_its_document("failing-late", &[("backend.ts", r#"export default { schema: "<version>", backend: "tools" }; process.exitCode = 3;"#)], ExitCode::Config, "exit status: 3")]
+#[case::without_default_export("without-default-export", &[("backend.ts", r#"export const backend = { schema: "<version>", backend: "tools" };"#)], ExitCode::Config, "default export")]
+#[case::refused_document("refused-document", &[("backend.ts", r#"export default { schema: "<version>", backend: "Tools" };"#)], ExitCode::DataErr, "backend: `Tools`")]
+fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] case: &str, #[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &str) -> io::Result<()> {
+    let output = emit(case, files)?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout");
+    assert!(stderr.contains(named), "stderr names {named}: {stderr}");
     Ok(())
 }
 
 #[rstest]
 #[case::absent_from_path("node-absent", &[])]
-#[case::not_executable("node-not-executable", &["node"])]
-fn node_that_cannot_start_exits_unavailable(#[case] case: &str, #[case] files: &[&str]) -> Result<(), Failure> {
-    let root = directory(case)?;
-    fs_err::write(root.join("backend.ts"), format!(r#"export default {{ schema: "{ENGINE}", backend: "tools" }};"#))?;
-    files.iter().try_for_each(|file| fs_err::write(root.join(file), "#!/bin/sh\n"))?;
-    let output = Command::new(BINARY).arg("emit").current_dir(&root).env("PATH", &root).output()?;
-    let stderr = String::from_utf8(output.stderr)?;
+#[case::not_executable("node-not-executable", &[("node", "#!/bin/sh\n")])]
+fn node_that_cannot_start_exits_unavailable(#[case] case: &str, #[case] programs: &[(&str, &str)]) -> io::Result<()> {
+    let output = emit(case, &[programs, &[("backend.ts", r#"export default { schema: "<version>", backend: "tools" };"#)]].concat())?.env("PATH", ".").output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Unavailable), b"".as_slice()), "status, and an empty stdout");
     assert!(stderr.contains("node"), "stderr names the program that did not start: {stderr}");
     Ok(())
 }
 
 #[test]
-fn failing_definition_exits_config_and_passes_its_own_report() -> Result<(), Failure> {
-    let root = directory("failing-definition")?;
-    fs_err::write(root.join("backend.ts"), r#"throw new Error("definition broke: no machines");"#)?;
-    let output = Command::new(BINARY).arg("emit").current_dir(&root).output()?;
-    let stderr = String::from_utf8(output.stderr)?;
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Config), b"".as_slice()), "status, and an empty stdout");
-    assert!(stderr.contains("definition broke: no machines"), "stderr holds what the definition reported: {stderr}");
+fn reader_that_closed_stdout_ends_output_as_success() -> io::Result<()> {
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    let output = emit("closed-stdout", &[("backend.ts", r#"export default { schema: "<version>", backend: "tools" };"#)])?.stdout(writer).output()?;
+    assert_eq!((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr)), (Ok(ExitCode::Ok), "".into()), "status, and an empty stderr");
     Ok(())
 }
 
 #[test]
-fn refused_document_exits_data_err_naming_its_field() -> Result<(), Failure> {
-    let root = directory("refused-document")?;
-    fs_err::write(root.join("backend.ts"), format!(r#"export default {{ schema: "{ENGINE}", backend: "Tools" }};"#))?;
-    let output = Command::new(BINARY).arg("emit").current_dir(&root).output()?;
-    let stderr = String::from_utf8(output.stderr)?;
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::DataErr), b"".as_slice()), "status, and an empty stdout");
-    assert!(stderr.contains("backend: `Tools`"), "stderr names the field at fault, then the value it refused: {stderr}");
+fn stdout_file_past_its_size_limit_exits_io_err() -> io::Result<()> {
+    let engine = emit("oversized-stdout", &[("backend.ts", r#"export default { schema: "<version>", backend: "tools" };"#)])?;
+    let output = Command::new("sh")
+        .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" emit > document.json"#, env!("CARGO_BIN_EXE_zirbana")])
+        .current_dir(engine.get_current_dir().unwrap_or_else(|| Path::new(".")))
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::IoErr), "status: {stderr}");
+    assert!(stderr.contains("could not print the document"), "stderr names the write that failed: {stderr}");
     Ok(())
 }
 
@@ -108,15 +103,15 @@ fn refused_document_exits_data_err_naming_its_field() -> Result<(), Failure> {
 #[case::no_command(&[])]
 #[case::unknown_command(&["frobnicate"])]
 fn arguments_outside_a_command_exit_usage(#[case] arguments: &[&str]) -> io::Result<()> {
-    let output = Command::new(BINARY).args(arguments).current_dir(directory("arguments")?).output()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Usage), "arguments: {arguments:?}");
     Ok(())
 }
 
 #[test]
-fn help_lists_emit_on_stdout_and_exits_ok() -> Result<(), Failure> {
-    let output = Command::new(BINARY).arg("--help").current_dir(directory("arguments")?).output()?;
-    let stdout = String::from_utf8(output.stdout)?;
+fn help_lists_emit_on_stdout_and_exits_ok() -> io::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("--help").output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "help is no failure");
     assert!(stdout.contains("emit"), "help names the command: {stdout}");
     Ok(())
