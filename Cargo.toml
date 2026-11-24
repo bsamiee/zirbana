@@ -18,12 +18,9 @@ edition = "2024"
 
 zirbana-catalog   = { path = "crates/catalog" }
 zirbana-codegen   = { path = "crates/codegen" }
-zirbana-drivers   = { path = "crates/drivers" }
-zirbana-executor  = { path = "crates/executor" }
 zirbana-planner   = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
-zirbana-resolver  = { path = "crates/resolver" }
-zirbana-store     = { path = "crates/store" }
+zirbana-store    = { path = "crates/store" }
 zirbana-types     = { path = "crates/types" }
 zirbana-worker    = { path = "crates/worker" }
 
@@ -49,11 +46,11 @@ schemars            = { version = "1.2.3", default-features = false, features = 
 
 # --- [SOURCE_TEXT]
 
-genco = { version = "0.20.1", default-features = false, features = ["std"] } # Source text of each declaring package's language: imports, quoting, and indentation
+genco = { version = "0.20.1", default-features = false, features = ["alloc"] } # Source text of each declaring package's language: imports, quoting, and indentation
 
 # --- [NEWTYPES]
 
-nutype = { version = "0.8.0", default-features = false, features = ["serde", "std"] } # Checked values whose constructor is their one way in
+nutype = { version = "0.8.0", default-features = false, features = ["serde"] } # Checked values whose constructor is their one way in
 
 # --- [COLLECTIONS]
 
@@ -63,7 +60,7 @@ validated            = { version = "1.0.0", default-features = false }          
 # --- [TIME_AND_SIZE]
 
 bytesize = { version = "2.7.0", default-features = false, features = ["serde", "std"] } # Sizes a document writes as text with a unit, SI and IEC
-croner   = { version = "5.0.0", default-features = false, features = ["jiff", "std"] }  # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
+croner   = { version = "5.0.0", default-features = false, features = ["jiff"] }         # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
 jiff     = { version = "1.0.2", default-features = false, features = ["serde", "std"] } # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 
 # --- [FILES]
@@ -121,15 +118,18 @@ pedantic = { level = "deny", priority = -1 } # Strict lints with occasional fals
 
 # --- [PARTIALITY]
 
-exit                   = "deny" # `process::exit` outside `main`, boundary translates results into exit codes
-expect_used            = "deny" # `expect` on `Option` and `Result`, consumers compose without unwrapping
-infinite_loop          = "deny" # Endless loops in functions not returning `!`, signatures state divergence
-missing_assert_message = "deny" # Assertions without message outside test code, each failure names its broken invariant
-panic                  = "deny" # `panic!` calls, expected failures use the result type
-todo                   = "deny" # `todo!` placeholders, work runs to completion
-unimplemented          = "deny" # `unimplemented!` placeholders, work runs to completion
-unreachable            = "deny" # `unreachable!` calls, invalid states stay unrepresentable at construction
-unwrap_used            = "deny" # `unwrap` on `Option` and `Result`, consumers compose without unwrapping
+exit                          = "deny" # `process::exit` outside `main`, boundary translates results into exit codes
+expect_used                   = "deny" # `expect` on `Option` and `Result`, consumers compose without unwrapping
+indexing_slicing              = "deny" # `slice[i]` and `slice[a..b]` panicking out of bounds, `get` returns absence
+infinite_loop                 = "deny" # Endless loops in functions not returning `!`, signatures state divergence
+missing_assert_message        = "deny" # Assertions without message outside test code, each failure names its broken invariant
+multiple_unsafe_ops_per_block = "deny" # Unsafe operations sharing one `unsafe` block in a crate allowing `unsafe_code`, each operation states its own invariant
+panic                         = "deny" # `panic!` calls, expected failures use the result type
+todo                          = "deny" # `todo!` placeholders, work runs to completion
+undocumented_unsafe_blocks    = "deny" # `unsafe` blocks without a `// SAFETY:` comment in a crate allowing `unsafe_code`
+unimplemented                 = "deny" # `unimplemented!` placeholders, work runs to completion
+unreachable                   = "deny" # `unreachable!` calls, invalid states stay unrepresentable at construction
+unwrap_used                   = "deny" # `unwrap` on `Option` and `Result`, consumers compose without unwrapping
 
 # --- [OUTPUT]
 
@@ -235,7 +235,7 @@ unused_trait_names       = "deny" # `use Trait` imported for its methods alone, 
 # --- [NAMING]
 
 error_impl_error           = "deny" # Error types named `Error`, each names raising package
-min_ident_chars            = "deny" # Single-character identifiers, single letters name coordinate axes, color channels, and IEC 61672-1 weightings alone
+min_ident_chars            = "deny" # Single-character identifiers, every binding names what it holds
 module_name_repetitions    = "deny" # Item names repeating their module's name, paths state module once
 renamed_function_params    = "deny" # Trait impls renaming trait parameters, trait owns each parameter name
 shadow_unrelated           = "deny" # Bindings reusing a name for an unrelated value, each name states one value
@@ -243,7 +243,6 @@ single_char_lifetime_names = "deny" # Single-character lifetime names, each life
 
 # --- [ALLOWED]
 
-empty_enums                 = "allow" # Flags kind markers `impl_typed_uuid_kinds!` declares per entity
 future_not_send             = "allow" # Demands `Sync` on generic parameters an async fn borrows, return-type notation binds `Send` at spawning use site
 manual_assert               = "allow" # Rewrites flagged `panic!` calls into run-time assertions, expected failures use the result type
 missing_errors_doc          = "allow" # Names and types state each contract in place of doc comments
@@ -259,17 +258,15 @@ type_complexity             = "allow" # Scores nested generic types and asks for
 # --- [CARGO]
 
 [workspace.lints.cargo]
-default                       = { level = "deny", priority = -1 } # Correctness, suspicious, and style lints Cargo warns on by default, every finding fails check
-pedantic                      = { level = "deny", priority = -1 } # Binary names off kebab case and `readme` keys restating inferred file, each fact is stated once
-non_kebab_case_features       = "deny"                            # Feature names off kebab case, one spelling beside kebab-case package and binary names
-non_kebab_case_packages       = "deny"                            # Package names off kebab case, Nx project, package, and installed binary share one spelling
-unused_workspace_dependencies = "allow"                           # Flags catalog rows held for future members, Cargo resolves inherited rows alone
+default                 = { level = "deny", priority = -1 } # Correctness, suspicious, and style lints Cargo warns on by default, an unused `[workspace.dependencies]` row among them, every finding fails check
+pedantic                = { level = "deny", priority = -1 } # Binary names off kebab case and `readme` keys restating inferred file, each fact is stated once
+non_kebab_case_features = "deny"                            # Feature names off kebab case, one spelling beside kebab-case package and binary names
+non_kebab_case_packages = "deny"                            # Package names off kebab case, package and installed binary share one spelling
 
 # --- [RUSTDOC]
 
 [workspace.lints.rustdoc]
-all                      = { level = "deny", priority = -1 } # Broken and private intra-doc links, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
-missing_crate_level_docs = "allow"                           # Asks for `//!` docs atop every crate, names and types state each contract in place of doc comments
+all = { level = "deny", priority = -1 } # Broken and private intra-doc links, missing crate docs, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
 
 # --- [DYLINT]
 

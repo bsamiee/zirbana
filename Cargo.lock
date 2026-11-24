@@ -40,6 +40,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytesize"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "camino"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -87,15 +96,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "rand_core",
-]
-
-[[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]
@@ -175,9 +175,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c0d18af839fad650d1673db4e2e40cfad3288dcb84a13670a9014e8d0978008"
 dependencies = [
- "chrono",
  "jiff",
- "serde",
 ]
 
 [[package]]
@@ -885,6 +883,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
+name = "validated"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "944c1c11796b4873eb4a0a9a18673ca81346a038d08fbbd7d8ee396c872c2930"
+dependencies = [
+ "nonempty-collections",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -945,7 +952,6 @@ dependencies = [
  "fs-err",
  "rstest",
  "serde_json",
- "serde_path_to_error",
  "sysexits",
  "thiserror",
  "zirbana-types",
@@ -1025,10 +1031,13 @@ dependencies = [
 name = "zirbana-tests"
 version = "0.0.0"
 dependencies = [
+ "bytesize",
  "cargo_metadata",
  "fs-err",
  "ignore",
  "insta",
+ "jiff",
+ "nonempty-collections",
  "rstest",
  "serde",
  "serde_json",
@@ -1042,13 +1051,17 @@ dependencies = [
 name = "zirbana-types"
 version = "0.0.0"
 dependencies = [
+ "bytesize",
  "derive_more",
+ "jiff",
+ "nonempty-collections",
  "nutype",
  "schemars",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "thiserror",
+ "validated",
 ]
 
 [[package]]

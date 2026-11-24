@@ -2,15 +2,13 @@
 xtask = "run --package xtask --"
 
 [build]
-rustflags = ["-Zthreads=0"] # Parallel frontend on every core. This spelling may repeat, and it does: a worktree under this folder reads this file twice, where `--jobs-frontend` given twice stops rustc
+rustflags   = ["-Zthreads=0"] # Parallel frontend on every core. This spelling may repeat, and it does: a worktree under this folder reads this file twice, where `--jobs-frontend` given twice stops rustc
+fingerprint = "content"       # Freshness by checksum, which `-Zchecksum-freshness` reads, where a touched file alone rebuilds under mtime
 
 [env]
 DYLINT_RUSTFLAGS = "-Zflatten-format-args=no"
 
-[resolver]
-feature-unification = "workspace"
-
 [unstable]
-checksum-freshness  = true
-feature-unification = true
-gc                  = true
+checksum-freshness = true
+fine-grain-locking = true # Agents share one checkout, and a build locks its own units in place of the whole build folder
+gc                 = true
