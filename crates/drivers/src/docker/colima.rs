@@ -1,5 +1,5 @@
 //! Colima's guest on a Mac, row 02 of `docs/ARCHITECTURE.md` section 03: `colima` with `lima` and the `docker` client, fetched into the engine's
-//! folder and driven by arguments and exit codes.
+//! folder on first need and driven by arguments and exit codes.
 //!
 //! Each program's pin beside this file names its file for each Mac architecture with the SHA-256 its publisher states, read on 2026-11-24 from
 //! `colima-Darwin-<arch>.sha256sum` of Colima's release v0.10.3, `SHA256SUMS` of Lima's release v2.3.0, and `docker-29.10.0.tgz.sha256` beside
@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 
 use tokio::process::Command;
 use tokio::time;
@@ -31,7 +31,8 @@ pub enum GuestError {
     Unpinned { program: &'static str },
     #[error("could not fetch a program Colima needs")]
     Fetch(#[from] Unfetched),
-    /// A command of `colima`, whose own error it printed, Apple's refusal of a size among them (decision 427).
+    /// A command of `colima` that ended otherwise than its caller reads: a step, whose own error it printed, Apple's refusal of a size among them
+    /// (decision 427), or a status that ended other than 0 or 1.
     #[error("`colima {command}` ended with {status}")]
     Ended { command: String, status: ExitStatus },
     #[error("the engine's folder holds `:`, which `PATH` cannot")]
@@ -58,33 +59,26 @@ pub async fn locked(folder: &Path) -> io::Result<fs_err::File> {
     }
 }
 
-/// What the engine's guest is, under the engine's folder `folder` and the caller's `PATH`.
+/// What the engine's guest is, under the engine's folder `folder` and the caller's `PATH`, with nothing made or fetched, since `plan` changes
+/// nothing (`docs/SHAPE.md` section 04).
 ///
-/// Its folders are made and its programs fetched where absent first (decision 206), so no call of `colima` reads a home other than the engine's.
-/// A guest runs where its status prints, and its Docker then answers a ping at the engine's API version or refuses it as too new (decision 429).
+/// Where a home of the invocation or the engine's `colima` is absent no guest of the engine runs, and no `colima` runs, since Colima reads
+/// `~/.colima` in place of a `COLIMA_HOME` that is no folder (decision 206). A status that exits 1 is a stopped profile, and a guest runs where it
+/// exits 0, its Docker then answering a ping at the engine's API version or refusing it as too new (decision 429).
 pub async fn observed(invocation: &Invocation, folder: &Path, path: &OsStr) -> Result<Observed, GuestError> {
-    /// Each program Colima needs, by its pin, the place of its program under the engine's folder, and how its file holds it: `colima` itself, Lima's
-    /// archive unpacked whole beside `bin` (decision 414), and the client alone of Docker's archive (decisions 206 and 413).
-    const PROGRAMS: [(&str, &str, Packed); 3] = [
-        (include_str!("colima.pin"), "bin/colima", Packed::Bare),
-        (include_str!("lima.pin"), "bin/limactl", Packed::Whole("./bin/limactl")),
-        (include_str!("docker.pin"), "bin/docker", Packed::Member("docker/docker")),
-    ];
-    for (_, home) in &invocation.environment {
-        fs_err::tokio::create_dir_all(home).await?;
-    }
-    for (pin, into, packed) in PROGRAMS {
-        if !fs_err::tokio::try_exists(folder.join(into)).await? {
-            let (url, sha256) = pinned(pin, env::consts::ARCH).ok_or(GuestError::Unpinned { program: into })?;
-            installed(url, sha256, folder, into, packed).await?;
+    let program = folder.join("bin/colima");
+    for place in invocation.environment.iter().map(|(_, home)| home.as_path()).chain([program.as_path()]) {
+        if !fs_err::tokio::try_exists(place).await? {
+            return Ok(Observed::Stopped);
         }
     }
-    let status = colima(&invocation.environment, folder, path)?.args(STATUS).stderr(Stdio::null()).output().await?;
-    if !status.status.success() {
+    let Output { status, stdout, stderr: _ } = colima(&invocation.environment, folder, path)?.args(STATUS).output().await?;
+    if status.code() == Some(1) {
         return Ok(Observed::Stopped);
     }
+    status.success().ok_or_else(|| GuestError::Ended { command: STATUS.join(" "), status })?;
     match reached(&endpoint(Os::Macos, folder)).map_err(DriverError::from)?.ping().await.map_err(DriverError::from) {
-        Ok(_) => Ok(Observed::Running(status.stdout)),
+        Ok(_) => Ok(Observed::Running(stdout)),
         Err(DriverError::Outdated { message: _ }) => Ok(Observed::Outdated),
         Err(
             source @ (DriverError::Moved { image: _, digest: _ }
@@ -98,7 +92,28 @@ pub async fn observed(invocation: &Invocation, folder: &Path, path: &OsStr) -> R
     }
 }
 
-/// Carries out what the guest needs, each command of `colima` in turn, a planned restart and a replacement among them (decisions 429 and 440).
+/// Makes the homes of the invocation and puts each program Colima needs at its pin, before a first call of `colima` (decisions 206 and 413).
+///
+/// Each fetches in turn where the program present is not at its pin: `colima` itself, Lima's archive unpacked whole beside `bin` (decision
+/// 414), and the client alone of Docker's archive.
+pub async fn prepared(invocation: &Invocation, folder: &Path) -> Result<(), GuestError> {
+    const PROGRAMS: [(&str, &str, Packed); 3] = [
+        (include_str!("colima.pin"), "bin/colima", Packed::Bare),
+        (include_str!("lima.pin"), "bin/limactl", Packed::Whole("./bin/limactl")),
+        (include_str!("docker.pin"), "bin/docker", Packed::Member("docker/docker")),
+    ];
+    for (_, home) in &invocation.environment {
+        fs_err::tokio::create_dir_all(home).await?;
+    }
+    for (pin, into, packed) in PROGRAMS {
+        let (url, sha256) = pinned(pin, env::consts::ARCH).ok_or(GuestError::Unpinned { program: into })?;
+        installed(url, sha256, folder, into, packed).await?;
+    }
+    Ok(())
+}
+
+/// Carries out what the guest needs, each command of `colima` in turn once the invocation is `prepared`, a planned restart and a replacement
+/// among them (decisions 429 and 440).
 pub async fn carried(guest: Guest, invocation: Invocation, folder: &Path, path: &OsStr) -> Result<(), GuestError> {
     let Invocation { arguments, environment } = invocation;
     for step in steps(guest, arguments) {

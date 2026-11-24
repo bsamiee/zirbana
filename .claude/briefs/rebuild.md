@@ -18,6 +18,9 @@ The rebuild follows `code:refactor` in its own order: remove, then one structure
 - A capability found partial or absent is completed in this pass across its whole scope, through a crate member or a stronger form, never beside the code
 - A pass that only removes is half a pass, and a file left as it was names the advanced input it serves and each crate member it calls
 - Make it cheaper: one pass where there were two, no allocation where a borrow serves, no feature or derive that buys nothing
+- Where a public name, an argument list, a type, or a shape is the fault, change it, and rebuild every consumer in the same pass: a change listed for a later pass is a pass not done, and a file another agent holds is the one reason to list one
+- Fewer functions, and each one left the better for the pass: total over its input, its logic rebuilt where a simpler rule gives the same outputs, and written with the newest language feature or crate member that states it, from the `rust:coding` reference on language features read whole and each crate's newest release
+- Fewer types: a struct or an enum that holds what a tuple, a std or crate type, or another type's variant states leaves, and the code that read it is rebuilt to need none
 
 Limits:
 - Every input the target handled before, it handles after. A dropped case is a regression

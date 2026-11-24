@@ -42,7 +42,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::Instant;
 use zirbana_document::{Daemon, Docker, Scope, decoded};
-use zirbana_drivers::docker::colima::observed;
+use zirbana_drivers::docker::colima::{observed, prepared};
 use zirbana_planner::colima::{Guest, Invocation, Observed, guest, start};
 use zirbana_planner::supervisor::{Own, Status, kept, property_list, status};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
@@ -169,8 +169,9 @@ fn a_killed_agent_leaves_its_guest_running_and_its_relaunch_ignores_it() -> io::
     let seen = |docker: &Docker| runtime.block_on(observed(&invocation(docker), &folder, OsStr::new(PATH))).map_err(io::Error::other);
     let planned = |docker: &Docker| guest(docker, &seen(docker)?).map_err(io::Error::other);
 
-    // Decisions 206, 413, and 414: the three programs arrive in `bin/` at their releases, and no guest runs under a new home.
+    // Decisions 206, 413, and 414: no guest runs under a new home, and the three programs arrive in `bin/` at their releases.
     assert_matches!(seen(&small)?, Observed::Stopped, "decision 208: no guest runs under a new home");
+    runtime.block_on(prepared(&invocation(&small), &folder)).map_err(io::Error::other)?;
     fs_err::create_dir_all(folder.join("logs"))?;
     writeln!(log, "fetched in {:.1} s", began.elapsed().as_secs_f64())?;
 

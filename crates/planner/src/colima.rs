@@ -29,9 +29,9 @@ pub struct Invocation {
 }
 
 /// What the driver saw of the guest.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Observed {
-    /// No guest runs, the status command having failed.
+    /// No guest runs: the engine's folder holds no home or no `colima` for one, or Colima's status exits 1 as it does for a stopped profile.
     Stopped,
     /// A guest runs, and its status printed these bytes.
     Running(Vec<u8>),
@@ -80,19 +80,20 @@ pub fn guest(docker: &Docker, observed: &Observed) -> Result<Guest, serde_path_t
         cpu: u16,
         memory: u64,
     }
-    let Docker { cpus, memory, start: _ } = docker;
-    let status = match observed {
-        Observed::Stopped => return Ok(Guest::Start),
-        Observed::Outdated => return Ok(Guest::Replace),
-        Observed::Running(status) => status,
-    };
-    let (mut json, mut track) = (serde_json::Deserializer::from_slice(status), Track::new());
-    let Reported { cpu, memory: reported } = Object::<Reported>(PhantomData)
-        .deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
-        .and_then(|decoded| json.end().map(|()| decoded))
-        .map_err(|source| serde_path_to_error::Error::new(track.path(), source))?;
-    let differs = cpus.is_some_and(|cpus| cpus.get() != cpu) || memory.is_some_and(|Size(bytes)| mebibytes(bytes.get()) << 20 != reported);
-    Ok(if differs { Guest::Restart } else { Guest::Unchanged })
+    match observed {
+        Observed::Stopped => Ok(Guest::Start),
+        Observed::Outdated => Ok(Guest::Replace),
+        Observed::Running(status) => {
+            let Docker { cpus, memory, start: _ } = docker;
+            let (mut json, mut track) = (serde_json::Deserializer::from_slice(status), Track::new());
+            let Reported { cpu, memory: reported } = Object::<Reported>(PhantomData)
+                .deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
+                .and_then(|decoded| json.end().map(|()| decoded))
+                .map_err(|source| serde_path_to_error::Error::new(track.path(), source))?;
+            let differs = cpus.is_some_and(|cpus| cpus.get() != cpu) || memory.is_some_and(|Size(bytes)| mebibytes(bytes.get()) << 20 != reported);
+            Ok(if differs { Guest::Restart } else { Guest::Unchanged })
+        }
+    }
 }
 
 /// The commands of `colima` that carry out what the guest needs, in order, each the arguments after the program, `start` being the arguments of
@@ -114,9 +115,9 @@ pub fn steps(guest: Guest, start: Vec<String>) -> Vec<Vec<String>> {
 /// architecture (decision 413).
 #[must_use]
 pub fn pinned<'pin>(pin: &'pin str, arch: &str) -> Option<(&'pin str, &'pin str)> {
-    pin.lines().find_map(|row| match row.split_ascii_whitespace().collect::<Vec<_>>()[..] {
-        [named, url, sha256] if named == arch => Some((url, sha256)),
-        _ => None,
+    pin.lines().map(str::split_ascii_whitespace).find_map(|mut words| match (words.next_chunk().ok()?, words.next()) {
+        ([named, url, sha256], None) if named == arch => Some((url, sha256)),
+        ([_, _, _], _) => None,
     })
 }
 

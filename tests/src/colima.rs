@@ -19,6 +19,7 @@
 //!   the arguments after the program, `start` being the arguments `start` gave
 //! - `pinned(pin: &str, arch: &str) -> Option<(&str, &str)>`: the URL and the SHA-256 of the file a pin names for an architecture, a pin being one
 //!   row per architecture of the architecture as Rust's `std::env::consts::ARCH` names it, the URL, and the SHA-256 in hex
+//! - `STATUS: [&str; 4]`: the arguments of `colima` that print the status of the engine's guest
 //!
 //! Arguments are compared whole as Colima reads them: `start`, then each flag with the value after it in one order, since no line orders a command's
 //! flags, and `--activate=false` one argument since a boolean flag reads no value after it. A memory reaches `--memory` as its bytes rounded down to
@@ -32,9 +33,9 @@
 //! Owed elsewhere, and tested nowhere here:
 //! - The agent `zirbana.colima` of `start: 'login'` (decision [209]), a property list of `planner::supervisor` whose `ProgramArguments` are
 //!   `<home>/.zirbana/bin/colima`, the `arguments` of `start`, and `--foreground`, and its reload in place of a planned restart (decision [440])
-//! - The fetch of `colima`, `lima`, and `docker` at their pins, the folders created before the first call, the lock of `colima/start.lock`, the
-//!   `PATH` holding the engine's `bin/` first, and the refusal the driver observes as `Outdated` (decision [206], section 04.4 rows [01], [02],
-//!   [05]): the driver's, in `live-tests/tests/colima_starts_under_its_home.rs`
+//! - The fetch of `colima`, `lima`, and `docker` at their pins and again once a pin changes, the folders created before the first call, the lock of
+//!   `colima/start.lock`, the `PATH` holding the engine's `bin/` first, an observation that makes and fetches nothing, and the refusal the driver
+//!   observes as `Outdated` (decision [206], section 04.4 rows [01], [02], [05]): the driver's, in `live-tests/tests/colima_starts_under_its_home.rs`
 
 use core::num::NonZero;
 use core::{assert_matches, iter};
@@ -44,7 +45,7 @@ use proptest::prelude::{any, prop, prop_assert_eq, prop_assume, proptest};
 use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_document::{Docker, DockerStart};
-use zirbana_planner::colima::{Guest, Observed, guest, pinned, start, steps};
+use zirbana_planner::colima::{Guest, Observed, STATUS, guest, pinned, start, steps};
 use zirbana_types::Size;
 
 /// One MiB in bytes.
@@ -243,6 +244,12 @@ fn each_guest_is_carried_out_by_its_steps_then_the_engines_start(#[case] guest: 
 }
 
 #[test]
+fn status_is_read_as_one_json_object_of_the_engines_profile() {
+    // `research/this-computer.md` 05[14]: `colima status --json` prints one JSON object; DESIGN [206]: of profile `zirbana`.
+    assert_eq!(read(&STATUS.map(str::to_owned)), Some(("status", vec![("--json", None), ("--profile", Some("zirbana"))])), "{STATUS:?}");
+}
+
+#[test]
 fn guest_that_runs_at_its_size_takes_no_step() {
     // DESIGN [210]: a running guest at its stated size is left as it runs.
     let start = started(&docker(Some(3), Some(5 * GIB)), 14, 36 * GIB).unwrap_or_default();
@@ -251,10 +258,11 @@ fn guest_that_runs_at_its_size_takes_no_step() {
 
 // --- [PINS]
 
-/// A pin of two rows, the second architecture's file named first, each hash distinct.
+/// A pin of two rows, the second architecture's file named first, each hash distinct, and a third row of four words.
 const PIN: &str = concat!(
     "x86_64 https://example.com/v1.2.3/tool-x86_64 1111111111111111111111111111111111111111111111111111111111111111\n",
     "aarch64 https://example.com/v1.2.3/tool-arm64 2222222222222222222222222222222222222222222222222222222222222222\n",
+    "arm64 https://example.com/v1.2.3/tool-arm64 3333333333333333333333333333333333333333333333333333333333333333 signed\n",
 );
 
 #[rstest]
@@ -262,6 +270,8 @@ const PIN: &str = concat!(
 #[case::second_row("aarch64", Some(("https://example.com/v1.2.3/tool-arm64", "2222222222222222222222222222222222222222222222222222222222222222")))]
 #[case::unlisted("riscv64", None)]
 #[case::prefix_of_a_listed_one("x86", None)]
+// A row of the architecture holding a word past its hash is no row of a pin.
+#[case::row_of_four_words("arm64", None)]
 fn pin_names_the_file_of_each_architecture_it_lists(#[case] arch: &str, #[case] want: Option<(&str, &str)>) {
     // `phase-05-plan.md` 04.4[01]: one pin per program, holding its file for each Mac architecture.
     assert_eq!(pinned(PIN, arch), want, "{arch}");

@@ -81,21 +81,31 @@ pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut File) -
     if found == sha256 { Ok(()) } else { Err(Unfetched::Mismatch { url, pinned: sha256, found }) }
 }
 
-/// Fetches `url` into `folder` and places its program at `into` under `folder`, executable, by a rename once every other member is in place, so a
-/// program present is a fetch whole.
+/// Places the program `url` holds at `into` under `folder`, unless the program there is already the one `sha256` pins.
 ///
-/// The bytes land in a temporary file under `folder`, and an archive among them is read as a stream from that file once its hash is checked
-/// (rule 09 of `docs/STANDARD.md` section 02), each member in the archive's order, `tar` refusing one that would land outside `folder`. A failure
-/// leaves no partial file behind.
+/// The program is made executable and placed by a rename once every other member is in place, so a program present is a fetch whole. The bytes
+/// land in a temporary file under `folder`, and an archive among them is read as a stream from that file once its hash is checked (rule 09 of
+/// `docs/STANDARD.md` section 02), each member in the archive's order, `tar` refusing one that would land outside `folder`. A failure leaves no
+/// partial file behind. After the program, its receipt `<into>.sha256` is placed by a rename of its own, holding the SHA-256 that fetch was
+/// checked against, so a call reads those 64 bytes alone where the pin is unchanged, and a pin changed since, or a fetch cut short between the
+/// two renames, fetches again (decision 413).
 pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, into: &'static str, packed: Packed) -> Result<(), Unfetched> {
     let program = folder.join(into);
-    let place = program.parent().map_or_else(|| folder.to_owned(), Path::to_owned);
-    fs_err::tokio::create_dir_all(&place).await?;
-    let file = NamedTempFile::new_in(&place)?;
+    let receipt = program.with_added_extension("sha256");
+    let received = match fs_err::tokio::read(&receipt).await {
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
+        read => read?,
+    };
+    if received == sha256.as_bytes() {
+        return Ok(());
+    }
+    let place = program.parent().unwrap_or(folder);
+    fs_err::tokio::create_dir_all(place).await?;
+    let file = NamedTempFile::new_in(place)?;
     fetched(url, sha256, &mut File::from_std(file.reopen()?)).await?;
     // The program `member` of the archive, copied into a temporary file beside its place, with every other member unpacked inside `rest`.
     let unpacked = async |archived: NamedTempFile, member: &'static str, rest: Option<PathBuf>| -> Result<NamedTempFile, Unfetched> {
-        let place = place.clone();
+        let place = place.to_owned();
         task::spawn_blocking(move || {
             let (mut archive, mut held) = (Archive::new(GzDecoder::new(archived.reopen()?)), NamedTempFile::new_in(place)?);
             let found = archive.entries()?.try_fold(false, |found, entry| {
@@ -118,5 +128,8 @@ pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, i
     };
     held.as_file().set_permissions(Permissions::from_mode(0o755))?;
     held.persist(&program).map_err(|error| error.error)?;
+    let stamped = NamedTempFile::new_in(place)?;
+    fs_err::tokio::write(stamped.path(), sha256).await?;
+    stamped.persist(&receipt).map_err(|error| error.error)?;
     Ok(())
 }

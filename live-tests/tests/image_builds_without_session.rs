@@ -34,21 +34,16 @@ async fn docker() -> Result<Docker, Error> {
     Ok(docker)
 }
 
-/// Removes an image a case tagged, where its build made one.
-async fn removed(docker: &Docker, tag: &str) -> Result<(), Error> {
-    match docker.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
-        Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// Builds `dockerfile` tagged `tag` with these build arguments, and returns what the build answered and the id Docker gives `tag` after it, with
-/// `tag` removed.
+/// `tag` removed where the build made it.
 async fn tagged(docker: &Docker, tag: &str, arguments: &[(&str, &str)], dockerfile: String) -> Result<(Result<Option<String>, Error>, Result<Option<String>, Error>), Error> {
     let buildargs = arguments.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect::<HashMap<_, _>>();
     let answered = built(docker, BuildImageOptions { t: Some(tag.to_owned()), buildargs: Some(buildargs), ..BuildImageOptions::default() }, dockerfile).await;
     let named = docker.inspect_image(tag).await.map(|image| image.id);
-    removed(docker, tag).await.map(|()| (answered, named))
+    match docker.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
+        Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok((answered, named)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Serves a repository holding `proof.txt` in one commit under the ref `refs/zirbana/snapshots/<tree>` with `git daemon`, and runs `build` with
