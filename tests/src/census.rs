@@ -11,19 +11,21 @@ use ignore::types::TypesBuilder;
 use rstest::rstest;
 use serde::Serialize;
 use syn::visit::{self, Visit};
-use syn::{Item, Signature, Visibility};
+use syn::{Block, ImplItemFn, Item, Signature, TraitItemFn, Visibility};
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 struct Counts {
     dependencies: usize,
     files: usize,
     lines: usize,
+    wide_lines: usize,
     structs: usize,
     enums: usize,
     variants: usize,
     traits: usize,
     aliases: usize,
     functions: usize,
+    long_functions: usize,
     public: usize,
 }
 
@@ -37,9 +39,20 @@ impl<'ast> Visit<'ast> for Counts {
             Item::Struct(_) => self.structs += 1,
             Item::Trait(_) => self.traits += 1,
             Item::Type(_) | Item::TraitAlias(_) => self.aliases += 1,
+            Item::Fn(item) => self.long_functions += long(&item.sig, &item.block),
             _ => {}
         }
         visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        self.long_functions += long(&node.sig, &node.block);
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
+        self.long_functions += node.default.as_ref().map_or(0, |block| long(&node.sig, block));
+        visit::visit_trait_item_fn(self, node);
     }
 
     fn visit_signature(&mut self, node: &'ast Signature) {
@@ -69,9 +82,12 @@ enum CensusError {
     Parse { path: PathBuf, source: syn::Error },
 }
 
+fn long(sig: &Signature, block: &Block) -> usize { usize::from(block.brace_token.span.close().end().line - sig.fn_token.span.start().line >= 60) }
+
 fn counted(mut counts: Counts, source: &str) -> Result<Counts, syn::Error> {
     counts.visit_file(&syn::parse_file(source)?);
-    Ok(Counts { files: counts.files + 1, lines: counts.lines + source.lines().count(), ..counts })
+    let wide = source.lines().filter(|line| line.chars().count() > 150).count();
+    Ok(Counts { files: counts.files + 1, lines: counts.lines + source.lines().count(), wide_lines: counts.wide_lines + wide, ..counts })
 }
 
 fn walked(root: impl AsRef<Path>, held: Counts) -> Result<Counts, CensusError> {
@@ -144,6 +160,8 @@ fn walk_reaches_each_crate_linked_from_its_root(#[case] edges: &[(&str, &[&str])
     assert_eq!(reached(&linked, "types"), expected.iter().copied().collect::<BTreeSet<_>>(), "crates reached from `types`");
 }
 
+const HELD: Counts = Counts { dependencies: 11, files: 2, lines: 30, wide_lines: 12, structs: 3, enums: 4, variants: 5, traits: 6, aliases: 7, functions: 8, long_functions: 13, public: 9 };
+
 #[rstest]
 #[case::items(
     concat!(
@@ -159,7 +177,7 @@ fn walk_reaches_each_crate_linked_from_its_root(#[case] edges: &[(&str, &[&str])
         "impl Held { pub fn inner(&self) {} }\n",
         "mod nested { pub(crate) struct Deep; pub(super) type Narrow = u8; fn body() { enum Local { Only } } }\n",
     ),
-    Counts { dependencies: 11, files: 3, lines: 41, structs: 5, enums: 8, variants: 12, traits: 7, aliases: 10, functions: 13, public: 15 },
+    Counts { files: 3, lines: 41, structs: 5, enums: 8, variants: 12, traits: 7, aliases: 10, functions: 13, public: 15, ..HELD },
 )]
 #[case::tuple_trait_impl_and_foreign(
     concat!(
@@ -168,12 +186,35 @@ fn walk_reaches_each_crate_linked_from_its_root(#[case] edges: &[(&str, &[&str])
         "impl Named for Pair { fn name(&self) -> u8 { self.0 } }\n",
         "unsafe extern \"C\" { pub fn ffi_call(); }\n",
     ),
-    Counts { dependencies: 11, files: 3, lines: 34, structs: 4, enums: 4, variants: 5, traits: 7, aliases: 7, functions: 11, public: 12 },
+    Counts { files: 3, lines: 34, structs: 4, traits: 7, functions: 11, public: 12, ..HELD },
 )]
-#[case::empty("", Counts { dependencies: 11, files: 3, lines: 30, structs: 3, enums: 4, variants: 5, traits: 6, aliases: 7, functions: 8, public: 9 })]
+#[case::empty("", Counts { files: 3, ..HELD })]
 fn counted_file_adds_its_hand_count_to_what_its_crate_holds(#[case] source: &str, #[case] expected: Counts) -> Result<(), syn::Error> {
-    let held = Counts { dependencies: 11, files: 2, lines: 30, structs: 3, enums: 4, variants: 5, traits: 6, aliases: 7, functions: 8, public: 9 };
-    assert_eq!(counted(held, source)?, expected, "source:\n{source}");
+    assert_eq!(counted(HELD, source)?, expected, "source:\n{source}");
+    Ok(())
+}
+
+#[test]
+fn counted_file_adds_its_lines_past_150_columns_and_its_functions_past_60_lines() -> Result<(), syn::Error> {
+    let source = format!(
+        concat!(
+            "// {at_limit}\n",
+            "// {past_limit}\n",
+            "// {past_limit_wide}\n",
+            "fn sixty() {{\n{fifty_eight}}}\n",
+            "/// Two lines of attributes.\n#[inline]\nfn sixty_below_its_attributes() {{\n{fifty_eight}}}\n",
+            "fn sixty_one() {{\n{fifty_nine}}}\n",
+            "impl Held {{\n    fn sixty_one() {{\n{fifty_nine}    }}\n}}\n",
+            "trait Named {{\n    fn sixty_one() {{\n{fifty_nine}    }}\n    fn declared();\n}}\n",
+        ),
+        at_limit = "é".repeat(147),
+        past_limit = "e".repeat(148),
+        past_limit_wide = "é".repeat(148),
+        fifty_eight = "    step();\n".repeat(58),
+        fifty_nine = "    step();\n".repeat(59),
+    );
+    let counts = counted(HELD, &source)?;
+    assert_eq!((counts.wide_lines, counts.long_functions), (14, 16), "lines of 151 characters, and functions of 61 lines");
     Ok(())
 }
 

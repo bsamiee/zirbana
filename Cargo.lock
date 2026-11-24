@@ -1239,6 +1239,7 @@ dependencies = [
  "insta",
  "jiff 1.0.2",
  "nonempty-collections",
+ "proc-macro2",
  "proptest",
  "rstest",
  "serde",
