@@ -18,7 +18,7 @@ Three things are published, and they are one product:
 
 The engine writes one accessor file per app, in that app's language, through which app code reads what its declaration requested. That file is generated code a project commits, and it imports nothing of this product.
 
-It is an SDK and an API at once: the engine has one schema and one document format, and each declaring package is that schema's typed face in one language. Logic is written once, in the engine, so a consumer in TypeScript, Python, or C# gets identical behavior.
+It is an SDK and an API at once: the engine has one schema and one document format, and each declaring package is that schema's typed face in one language. Logic is written once, in the engine, and a consumer in TypeScript, Python, or C# gets identical behavior.
 
 ## [02]-[AUDIENCE]
 
@@ -31,18 +31,18 @@ It is an SDK and an API at once: the engine has one schema and one document form
 
 Problems of present practice that it removes:
 
-| [INDEX] | [PROBLEM]                  | [TODAY]                                                                               |
-| :-----: | :------------------------- | :------------------------------------------------------------------------------------ |
-|  [01]   | Assembly by hand           | Build files, service files, YAML, and shell scripts written and kept per project      |
-|  [02]   | Parts are never ready      | Each project sets up its database again: version, extensions, sockets, roles, backup  |
-|  [03]   | Place is baked in          | Moving a part from a project's own machine to a vendor service rewrites code          |
-|  [04]   | Machines hold everything   | One machine definition lists every service, and a second machine is a copy            |
-|  [05]   | Computers differ           | Mac and Linux computers run containers differently, and projects carry the fix        |
-|  [06]   | No form for a whim         | Sandboxes and lone databases for a trial are made by hand and forgotten               |
-|  [07]   | Delivery by hand           | Changes reach real systems through commands a person types in a certain order         |
-|  [08]   | Background work is tangled | Daemons and workers are set up per operating system and per vendor, inside infra code |
-|  [09]   | Remote work is hard        | Reaching a machine takes knowledge of keys, addresses, and file paths                 |
-|  [10]   | Five tools, five models    | A project combines a provisioning tool, a machine tool, a deploy tool, and more       |
+| [INDEX] | [PROBLEM]                  | [TODAY]                                                                                   |
+| :-----: | :------------------------- | :---------------------------------------------------------------------------------------- |
+|  [01]   | Assembly by hand           | Build files, service files, YAML, and shell scripts written and kept per project          |
+|  [02]   | Parts are never ready      | Each project configures its database again: version, extensions, sockets, roles, backup   |
+|  [03]   | Place is baked in          | Moving a part from a project's own machine to a vendor service rewrites code              |
+|  [04]   | Machines hold everything   | One machine definition lists every service, and a second machine is a copy                |
+|  [05]   | Computers differ           | Mac and Linux computers run containers differently, and projects hold the fix             |
+|  [06]   | No form for a whim         | Sandboxes and lone databases for a trial are made by hand and forgotten                   |
+|  [07]   | Delivery by hand           | Changes reach real systems through commands a person types in a certain order             |
+|  [08]   | Background work is tangled | Daemons and workers are configured per operating system and per vendor, inside infra code |
+|  [09]   | Remote work is hard        | Reaching a machine takes knowledge of keys, addresses, and file paths                     |
+|  [10]   | Five tools, five models    | A project combines a provisioning tool, a machine tool, a deploy tool, and more           |
 
 `research/rasm-audit.md` records one real project with every one of these problems, and `research/ORIGIN.md` keeps the owner's words on finding them. The mistake found there is the one this product exists to make impossible: one machine was defined with everything jammed into it, where machine, part, container, app, daemon, and worker are separate kinds at separate levels.
 
@@ -92,7 +92,7 @@ What a consumer can declare or use:
 - Each catalog category has members this product integrates, each a choice a consumer can set, and one of them is the default a bare request takes
 - Anything outside the catalog is a container or a composed part
 - Each member has a self-hosted form and, where vendors sell one, a hosted form behind one interface
-- Self-hosted forms carry every setting this product integrates, and hosted forms carry the options of that vendor's service this product integrates
+- Self-hosted forms hold every setting this product integrates, and hosted forms hold the options of that vendor's service this product integrates
 - Options a chosen form lacks are refused at planning with that option named, before anything changes
 - Parts default to the newest release that the installed release of this product names, and consumer code names no version beyond a held major
 - Major releases of a part that stores data convert its stored files, and this product runs that conversion itself
@@ -126,7 +126,7 @@ Products that cover one part of this one. None found matches it whole, and each 
 |  [09]   | Kamal, Coolify, Dokploy, Uncloud  | Apps and databases on a person's own machines                           | YAML, Compose files, or a dashboard, no drift check    | App         |
 |  [10]   | Dokku                             | One app model on plain machines and on K3s                              | Apps alone, by commands typed on a host                | Environment |
 |  [11]   | Dagger                            | Engine, one schema, generated SDK per language                          | Lifetime of one pipeline run                           | Whole form  |
-|  [12]   | Colima                            | Docker on a Mac inside a Linux guest                                    | Set up by each person or project                       | Container   |
+|  [12]   | Colima                            | Docker on a Mac inside a Linux guest                                    | Configured by each person or project                   | Container   |
 |  [13]   | Incus                             | Containers and VMs, ephemeral on request                                | Imperative commands                                    | Container   |
 |  [14]   | Coder                             | Sandbox from a template, stopped when idle                              | Development workspaces                                 | Operation   |
 |  [15]   | Hosted sandboxes (E2B, Modal)     | Sandbox through an API, stopped when idle                               | Machines of that vendor alone                          | Operation   |
@@ -193,7 +193,7 @@ A rule of the product, set by its owner so that nothing old is carried from its 
 - Everything else is shaped for the newest version that exists, an alpha, a beta, a preview, or a release candidate included: the Rust toolchain, the TypeScript compiler, tools, and catalog images
 - Nothing is written for an older version: no split, no fallback, no compatibility branch
 - The product writes no check of its own for an older version, and a manifest states the runtime its package is built for, which that ecosystem's installer reads
-- Newest of a part is the version the installed catalog names, so a part rises when a project raises this product, and resolving makes no network call
+- Newest of a part is the version the installed catalog names, a part rises when a project raises this product, and resolving makes no network call
 - The catalog names a prerelease of a part that stores data where one is the newest: PostgreSQL's default major was 19 from its release candidate on, and 19.0 was released on 2026-11-19
 - One exception serves upgrades: the catalog keeps an image of each major of a stateful part it can upgrade from, since a conversion needs the old major's programs
 - A standard replaces its predecessors outright: Gateway API and no Ingress, OTLP and no second telemetry protocol, ACME and no manual certificate
@@ -245,7 +245,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [37]   | Every category names its default member, a bare request is always valid, and no default waits on a measurement                                                                   | Owner, 2026-11-14                |
 |  [38]   | Defaults are PostgreSQL, SQLite, DuckDB, ClickHouse, Valkey, SeaweedFS for object storage, pgmq on PostgreSQL for a queue, and Valkey streams for a stream                       | Builder review, 2026-11-14       |
 |  [39]   | The catalog can name a prerelease of a part that stores data, and PostgreSQL's default major is 19, released on 2026-11-19                                                       | Owner, 2026-11-14                |
-|  [40]   | `Zirbana` on NuGet is one library package that carries the engine, and no .NET tool package exists                                                                               | Owner, 2026-11-14                |
+|  [40]   | `Zirbana` on NuGet is one library package that holds the engine, and no .NET tool package exists                                                                                 | Owner, 2026-11-14                |
 |  [41]   | A declaring package is a hand-written kernel and builders generated from annotated Rust types, committed and checked in CI, with no general client generator                     | Owner, 2026-11-14                |
 |  [42]   | `rust` is an app base in the first build                                                                                                                                         | Owner, 2026-11-14                |
 |  [43]   | On a Linux developer computer with no Docker the engine installs it with Docker's own script at a pinned version, asking for sudo once                                           | Owner, 2026-11-14                |
@@ -259,7 +259,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [51]   | Fixture and ephemeral cleanup belong to one detached engine process per user                                                                                                     | Builder review, 2026-11-14       |
 |  [52]   | Identity and telemetry are categories outside the first build                                                                                                                    | Builder review, 2026-11-14       |
 |  [53]   | The PostgreSQL member uses no outside tool where the server does the job, and one tool each for queue, structure, backup, and pooling                                            | Owner, 2026-11-14                |
-|  [54]   | No name or structure of the repository is coined: each crate, folder, and file carries an ordinary name that named projects use                                                  | Owner, 2026-11-14                |
+|  [54]   | No name or structure of the repository is coined: each crate, folder, and file has an ordinary name that named projects use                                                      | Owner, 2026-11-14                |
 |  [55]   | Crates are `types`, `resolver`, `planner`, `executor`, `drivers`, `catalog`, `providers`, `store`, `codegen`, the binary `zirbana`, `worker`, and `worker-c`                     | Architecture review, 2026-11-14  |
 |  [56]   | Language packages sit under `packages`, golden documents under `tests/fixtures`, live tests in `live-tests`, and the interface description is `zirbana.schema.json`              | Architecture review, 2026-11-14  |
 |  [57]   | Planning and execution are separate crates, and the traits of procedures sit in `types`                                                                                          | Architecture review, 2026-11-14  |
@@ -293,32 +293,34 @@ Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.m
 
 ## [11]-[DOCUMENTS]
 
-| [INDEX] | [FILE]                              | [HOLDS]                                                                         | [STANDING]                  |
-| :-----: | :---------------------------------- | :------------------------------------------------------------------------------ | :-------------------------- |
-|  [01]   | `BRIEF.md`                          | This brief                                                                      | Governs every other file    |
-|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                                      | Specification               |
-|  [03]   | `DESIGN.md`                         | Model: levels, catalog, images, lifetimes, daemons, reconciliation              | Specification               |
-|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product, and its trials                          | Specification               |
-|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the lanes of work                | Specification               |
-|  [06]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                           | Reference                   |
-|  [07]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                           | Reference, 2026-11-13       |
-|  [08]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages                | Reference, 2026-11-14       |
-|  [09]   | `research/builder-review.md`        | How peers implement what this product builds, read from their source            | Reference, 2026-11-14       |
-|  [10]   | `research/postgres-19.md`           | What PostgreSQL 19 provides, and which tools run on it                          | Reference, 2026-11-14       |
-|  [11]   | `research/rust-architecture.md`     | How 31 Rust repositories lay out workspaces, crates, tests, and packages        | Reference, 2026-11-14       |
-|  [12]   | `research/names.md`                 | How projects are named, and checks of candidate names                           | Reference, 2026-11-14       |
-|  [13]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on          | Reference, 2026-11-24       |
-|  [14]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust              | Reference, 2026-11-14       |
-|  [15]   | `research/shapes.md`                | Every shape a consumer can state, read from the specs, with their gaps          | Reference, 2026-11-24       |
-|  [16]   | `research/worker-contract.md`       | Each promise of the worker library, and what each named crate provides          | Reference, 2026-11-24       |
-|  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs               | Reference, 2026-11-24       |
-|  [18]   | `research/crates.md`                | Which crate owns each concern at its newest release, and what it replaces       | Reference, 2026-11-24       |
-|  [19]   | `research/this-computer.md`         | What phase 05 must build, read from the specs and each program's source         | Reference, 2026-11-24       |
-|  [20]   | `research/parts.md`                 | What phase 06 must build, read from the specs and each product's source         | Reference, 2026-11-24       |
-|  [21]   | `research/environment.md`           | What the environment and vendors slices of phase 03 must state, with their gaps | Reference, 2026-11-24       |
-|  [22]   | `research/iac-tools.md`             | Tools the engine could stand on                                                 | Reference, verdict replaced |
-|  [23]   | `research/rasm-audit.md`            | One real project with the problems of section 03                                | Record                      |
-|  [24]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                         | Record, replaced by this    |
-|  [25]   | `research/ORIGIN.md`                | Owner's words that started this work                                            | Record, binds nothing       |
+| [INDEX] | [FILE]                              | [HOLDS]                                                                          | [STANDING]                  |
+| :-----: | :---------------------------------- | :------------------------------------------------------------------------------- | :-------------------------- |
+|  [01]   | `BRIEF.md`                          | This brief                                                                       | Governs every other file    |
+|  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                                       | Specification               |
+|  [03]   | `DESIGN.md`                         | Model: levels, catalog, images, lifetimes, daemons, reconciliation               | Specification               |
+|  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product, and its trials                           | Specification               |
+|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the lanes of work                 | Specification               |
+|  [06]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                            | Reference                   |
+|  [07]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                            | Reference, 2026-11-13       |
+|  [08]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages                 | Reference, 2026-11-14       |
+|  [09]   | `research/builder-review.md`        | How peers implement what this product builds, read from their source             | Reference, 2026-11-14       |
+|  [10]   | `research/postgres-19.md`           | What PostgreSQL 19 provides, and which tools run on it                           | Reference, 2026-11-14       |
+|  [11]   | `research/rust-architecture.md`     | How 31 Rust repositories lay out workspaces, crates, tests, and packages         | Reference, 2026-11-14       |
+|  [12]   | `research/names.md`                 | How projects are named, and checks of candidate names                            | Reference, 2026-11-14       |
+|  [13]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on           | Reference, 2026-11-24       |
+|  [14]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust               | Reference, 2026-11-14       |
+|  [15]   | `research/shapes.md`                | Every shape a consumer can state, read from the specs, with their gaps           | Reference, 2026-11-24       |
+|  [16]   | `research/worker-contract.md`       | Each promise of the worker library, and what each named crate provides           | Reference, 2026-11-24       |
+|  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs                | Reference, 2026-11-24       |
+|  [18]   | `research/crates.md`                | Which crate owns each concern at its newest release, and what it replaces        | Reference, 2026-11-24       |
+|  [19]   | `research/this-computer.md`         | What phase 05 must build, read from the specs and each program's source          | Reference, 2026-11-24       |
+|  [20]   | `research/parts.md`                 | What phase 06 must build, read from the specs and each product's source          | Reference, 2026-11-24       |
+|  [21]   | `research/environment.md`           | What the environment and vendors slices of phase 03 must state, with their gaps  | Reference, 2026-11-24       |
+|  [22]   | `research/queue-store.md`           | How far pgmq holds each queue promise on PostgreSQL 19, and what closes the rest | Reference, 2026-11-24       |
+|  [23]   | `research/ready-probes.md`          | Every way the engine can learn that a container serves, with trials on Colima    | Reference, 2026-11-24       |
+|  [24]   | `research/iac-tools.md`             | Tools the engine could stand on                                                  | Reference, verdict replaced |
+|  [25]   | `research/rasm-audit.md`            | One real project with the problems of section 03                                 | Record                      |
+|  [26]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                          | Record, replaced by this    |
+|  [27]   | `research/ORIGIN.md`                | Owner's words that started this work                                             | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

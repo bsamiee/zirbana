@@ -5,7 +5,6 @@ Zirbana is a software development kit for a whole backend, with a Rust engine. `
 ## [01]-[RESUME]
 
 At session start and after each compaction, before any edit, with context kept under 300,000 tokens:
-
 1. Read `docs/STANDARD.md`, `docs/BRIEF.md`, `docs/SHAPE.md`, `docs/ARCHITECTURE.md`, and `docs/DESIGN.md` whole
 2. Read under `docs/research` only files an open phase names below, agents read the others
 3. Load `rust:coding` with each reference an open phase touches, then `code:refactor` and `code:test`, and `writing:prose` before a document edit
@@ -45,7 +44,7 @@ Research files by phase:
 
 ## [03]-[TEAM]
 
-Three groups work at once, each agent fresh and on one scoped task:
+Three groups work at once, each agent fresh and on one scoped task, and each task is one role of `[WORK_THROUGHPUT]` in the owner's global instructions:
 
 | [INDEX] | [GROUP]  | [SLOTS]                           | [WORK]                                                                      |
 | :-----: | :------- | :-------------------------------- | :-------------------------------------------------------------------------- |
@@ -53,16 +52,16 @@ Three groups work at once, each agent fresh and on one scoped task:
 |  [02]   | Behind   | Five Opus agents, five `agy` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
 |  [03]   | Research | Two or three Opus agents          | Research tasks: newest facts for open and coming phases                     |
 
-| [INDEX] | [TASK]   | [RUN_BY] | [DOES]                                                                             | [BRIEF]                      |
-| :-----: | :------- | :------- | :--------------------------------------------------------------------------------- | :--------------------------- |
-|  [01]   | Front    | Opus     | Builds one slice test-first                                                        | `.claude/briefs/front.md`    |
-|  [02]   | Ahead    | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built | `.claude/briefs/ahead.md`    |
-|  [03]   | Rebuild  | Opus     | Rebuilds named files it did not write, with no report to follow                    | `.claude/briefs/rebuild.md`  |
-|  [04]   | Review   | `agy`    | Reads three or four files in depth and reports code changes by `path:line`         | `.claude/briefs/review.md`   |
-|  [05]   | Tests    | `agy`    | Reads test files as detectors and reports each test's source and break             | `.claude/briefs/tests.md`    |
-|  [06]   | Land     | Opus     | Applies, betters, or refuses each finding of one report                            | `.claude/briefs/land.md`     |
-|  [07]   | Prose    | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing          | `.claude/briefs/prose.md`    |
-|  [08]   | Research | Opus     | Reads newest sources for one question and writes facts into `docs/research`        | `.claude/briefs/research.md` |
+| [INDEX] | [TASK]   | [ROLE]             | [RUN_BY] | [DOES]                                                                             | [BRIEF]                      |
+| :-----: | :------- | :----------------- | :------- | :--------------------------------------------------------------------------------- | :--------------------------- |
+|  [01]   | Front    | Landing            | Opus     | Builds one slice test-first                                                        | `.claude/briefs/front.md`    |
+|  [02]   | Ahead    | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built | `.claude/briefs/ahead.md`    |
+|  [03]   | Rebuild  | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                    | `.claude/briefs/rebuild.md`  |
+|  [04]   | Review   | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`         | `.claude/briefs/review.md`   |
+|  [05]   | Tests    | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break             | `.claude/briefs/tests.md`    |
+|  [06]   | Land     | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                            | `.claude/briefs/land.md`     |
+|  [07]   | Prose    | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing          | `.claude/briefs/prose.md`    |
+|  [08]   | Research | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`        | `.claude/briefs/research.md` |
 
 Dispatch:
 - Briefs go out unchanged with their target appended: files, a report path, or a slice with its decisions
@@ -82,7 +81,7 @@ Behind:
 - Passes remove, rebuild, and deepen: hand-written code a crate provides, text standing for a kind, and each type no consumer reads go
 - No pass adds a type, a public item, or a line without a capability of the specs it gives
 - Files fresh from a front task take one rebuild by an Opus agent that did not write them
-- Rebuilt files take review and land passes for as long as a slot is free, and no file is finished
+- Rebuilt files take review and landing passes for as long as a slot is free, and no file is finished
 - Tests take the same passes: a test that cannot fail is deleted, and expected values come from specs
 - Land tasks explore nothing again: each finding is applied, bettered by a stronger form, or refused with a fact
 

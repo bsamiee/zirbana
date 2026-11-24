@@ -50,7 +50,7 @@ What the specs place in `types` for the member interface:
 |  [07]   | Shape a consumer states    | One type in `types`, `catalog`, or `providers`, and no second type restates it                             | STANDARD:36                   |
 |  [08]   | Type ahead of its consumer | Refused: a type enters with the consumer that reads it, in that consumer's commit                          | STANDARD:35, CLAUDE.md:37     |
 
-- No line names the traits, their methods, or what a step of a procedure is: `DESIGN.md` states "a driver carries out each step" (ARCH:503) and no list of steps
+- No line names the traits, their methods, or what a step of a procedure is: `ARCHITECTURE.md` states "a driver carries out each step" (ARCH:503) and no list of steps
 - Procedures have no consumer in phase [04]: `executor` carries out a plan from phase [06] on (STANDARD:144), where options, pins, and resources have the resolver as consumer in phase [04] (ARCH:502)
 - `crates/types/src/lib.rs:1` states "the traits of procedures" in its crate doc, and the crate holds none on 2026-11-24
 - `crates/catalog/src` holds one doc-only file per member and per base on 2026-11-24, and `crates/resolver/src/lib.rs` holds three `use ... as _` lines alone
@@ -59,7 +59,7 @@ What the specs place in `types` for the member interface:
 
 ### [02.1]-[CATEGORIES]
 
-The six categories phase [04] touches, as `DESIGN.md` section 06.1 states each:
+The categories phase [04] touches, as `DESIGN.md` section 06.1 states each:
 
 | [INDEX] | [CATEGORY]            | [ASKED_BY]  | [DEFAULT]  | [SHARE_KIND]       | [RUNS_AS]         | [PROPERTIES]                                                      | [SOURCE]                   |
 | :-----: | :-------------------- | :---------- | :--------- | :----------------- | :---------------- | :---------------------------------------------------------------- | :------------------------- |
@@ -92,7 +92,7 @@ Every fact of the PostgreSQL member, from `DESIGN.md` section 06.6 unless cited 
 |  [09]   | Transport        | TCP with SCRAM on a Docker network, the private network address across machines, no Unix socket                          | DESIGN:373, 406                 |
 |  [10]   | Endpoints        | `URL` is direct, `POOL_URL` pooled by PgBouncer in transaction mode                                                      | DESIGN:374, 407                 |
 |  [11]   | Roles            | Migrator owns schema, runtime holds data privileges alone                                                                | DESIGN:375                      |
-|  [12]   | Tuning           | Memory computed when the container starts, from its host, so resolving reads no machine                                  | DESIGN:376, 409, ARCH:80        |
+|  [12]   | Tuning           | Memory computed when the container starts, from its host, and resolving reads no machine                                 | DESIGN:376, 409, ARCH:80        |
 |  [13]   | Preset settings  | `io_min_workers`, `io_max_workers`, lz4 TOAST, JIT off, `max_locks_per_transaction` 128, SCRAM alone                     | DESIGN:400-403                  |
 |  [14]   | Telemetry        | `pg_stat_statements` and `auto_explain` on                                                                               | DESIGN:381                      |
 |  [15]   | Server defaults  | UUIDv7, data checksums, asynchronous I/O                                                                                 | DESIGN:382                      |
@@ -202,7 +202,7 @@ Newest release of each member image and tool on 2026-11-24, from Docker Hub's ta
 |  [08]   | PgBouncer  | `1.26.1`                                 | 2026-10-14 | None                                                                      | `1.26.1`, DESIGN:1364    |
 
 - PostgreSQL 19 was released on 2026-11-19 (<https://www.postgresql.org/about/news/postgresql-19-released-3449/>), and Docker Hub holds tags `19`, `19.0`, `19-trixie`, `19-bookworm`, and `19-alpine` beside `19rc2`
-- The digest of `postgres:19.0` was updated on 2026-11-24, so a tag's digest moves while its name holds
+- The digest of `postgres:19.0` was updated on 2026-11-24, and a tag's digest moves while its name holds
 - `valkey/valkey` is the Valkey project's own Docker Hub repository, and `library/valkey` answers 404
 - Release notes of pgschema `v1.15.0` and `v2.0.0`, pgBackRest `2.60.1`, and pgmq `v1.13.2` hold no line naming PostgreSQL 19
 - SeaweedFS `4.55` has a `weed mini` command, "a complete SeaweedFS setup optimized for S3 beginners and small/dev use cases", with S3 on port 8333, master on 9333, and filer on 8888 (`seaweedfs/seaweedfs@4.55:weed/command/mini.go:345-346, 450, 476, 538`)
@@ -235,7 +235,7 @@ Choice of form follows one order, most specific winning (DESIGN:184-187):
 
 ### [03.2]-[DEFAULTS]
 
-Defaults of fields a document may leave out, with what each default depends on. `shapes` 02 holds each field's [DEFAULT] cell, and rows here name the input the resolver needs to compute it:
+Defaults of fields a document can leave out, with what each default depends on. `shapes` 02 holds each field's [DEFAULT] cell, and rows here name the input the resolver needs to compute it:
 
 | [INDEX] | [FIELD]                      | [DEFAULT]                                                                   | [DEPENDS_ON]                                  | [SOURCE]                       |
 | :-----: | :--------------------------- | :-------------------------------------------------------------------------- | :-------------------------------------------- | :----------------------------- |
@@ -340,7 +340,7 @@ What a process receives:
 |  [09]   | `URL` of a relational database | The direct endpoint, and `POOL_URL` the pooled one                                | DESIGN:407                         |
 |  [10]   | A queue or a stream            | `{ store, url, name }`, `store` the member's word                                 | DESIGN:360, SHAPE:464              |
 
-- Generated credentials of a part are held in `store`, since a live system never hands one out (ARCH:129), so a password is no value the pure resolver computes
+- Generated credentials of a part are held in `store`, since a live system never hands one out (ARCH:129), and a password is no value the pure resolver computes
 - A process on another machine reaches a part at the private network address, which the baseline binds (DESIGN:525, 373), and that address is a machine fact in state (DESIGN:497)
 - `exec <app>` sets an app's connection values and settings on this computer with no `.env` file (SHAPE:380)
 
@@ -370,7 +370,7 @@ What "resources grouped into units" holds:
 
 ### [04.1]-[INPUT_EACH_NEEDS]
 
-Rows of `shapes` 05.2, 05.3, and 05.5, by the input that settles each. The resolver reads no clock, file, socket, or variable (STANDARD:41, ARCH:80), so a refusal it raises reads the document, the catalog, and values handed to it:
+Rows of `shapes` 05.2, 05.3, and 05.5, by the input that settles each. The resolver reads no clock, file, socket, or variable (STANDARD:41, ARCH:80), and a refusal it raises reads the document, the catalog, and values handed to it:
 
 | [INDEX] | [ROWS]                             | [SUBJECT]                                           | [INPUT_NEEDED]                                        |
 | :-----: | :--------------------------------- | :-------------------------------------------------- | :---------------------------------------------------- |
@@ -432,7 +432,7 @@ Every resource kind a later driver makes real, with the fields the specs give it
 | :-----: | :------------------- | :------------- | :-------------------------------------------------------------------------------------------------------------------- | :-------------------------------------- |
 |  [01]   | Container            | `docker`       | Image by digest, command, env, volumes, keep as restart policy, health check, stop signal and timeout                 | ARCH:92, DESIGN:631-635, 681, SHAPE:353 |
 |  [02]   | Container labels     | `docker`       | Project, config hash in a frozen canonical form, image digest, lifetime policy and first deadline                     | DESIGN:503, 505, 985, ARCH:101          |
-|  [03]   | Ephemeral container  | `docker`       | Docker's `AutoRemove`, so a stop removes it                                                                           | DESIGN:989, 647                         |
+|  [03]   | Ephemeral container  | `docker`       | Docker's `AutoRemove`, and a stop removes it                                                                          | DESIGN:989, 647                         |
 |  [04]   | Volume               | `docker`       | Kept over a development part's session, held by a stateful instance                                                   | DESIGN:966, 273                         |
 |  [05]   | Network              | `docker`       | A Docker network the containers of one machine share                                                                  | DESIGN:373, 406                         |
 |  [06]   | Image build          | `docker`       | Generated Dockerfile, snapshot ref, input hash label, revision, tree id                                               | DESIGN:744, 864, 877, 878, ARCH:110     |
@@ -450,10 +450,10 @@ Every resource kind a later driver makes real, with the fields the specs give it
 |  [18]   | Ledger entry         | `store`        | Retired marks, held majors, applied commit per unit                                                                   | ARCH:128                                |
 |  [19]   | Node constraint      | Cluster, later | A node selector on a label the engine sets, under `'cluster'`                                                         | DESIGN:571, ARCH:118                    |
 
-- A container is recreated when its config hash or image digest differs from the wanted one (DESIGN:504), so the hash input is the resolved container's fields
+- A container is recreated when its config hash or image digest differs from the wanted one (DESIGN:504), and the hash input is the resolved container's fields
 - Docker changes restart policy and resources in place and recreates a container for anything else (DESIGN:711)
 - Containers and daemons never pass through OpenTofu (ARCH:153)
-- An accessor file is written from a document alone, so an app's language needs no declaring package (ARCH:205)
+- An accessor file is written from a document alone, and an app's language needs no declaring package (ARCH:205)
 - A plan names each change and each procedure as data (ARCH:82), and the planner takes observed state as a value a driver read (STANDARD:42)
 
 ## [06]-[PEERS]
@@ -518,7 +518,7 @@ How peers shape a category, a member, a form, and a registry of many members, re
 |  [12]   | Provisioner fields     | Score  | `uri`, `type`, `class`, `id`, `init`, `state`, `shared`, `outputs`, `files`, `volumes`, `services`, `supported_params`, `expected_outputs` | `score-compose@0.50.0:internal/provisioners/templateprov/template.go:40-85`                                 |
 |  [13]   | Render order           | Score  | `init`, `state`, `shared`, `outputs`, then files and services, each seeing the one before                                                  | `template.go:211-288`                                                                                       |
 |  [14]   | Matching               | Score  | Type, then class and id where set, first match in list order, and a changed provisioner for a provisioned resource refused                 | `template.go:143-152`, `internal/provisioners/core.go:325-334`                                              |
-|  [15]   | Default order          | Score  | Defaults written as `zz-default.provisioners.yaml`, read last by file name, so any earlier file overrides                                  | `internal/command/init.go:225`, `internal/provisioners/loader/load.go:39, 86-106`                           |
+|  [15]   | Default order          | Score  | Defaults written as `zz-default.provisioners.yaml`, read last by file name, and any earlier file overrides                                 | `internal/command/init.go:225`, `internal/provisioners/loader/load.go:39, 86-106`                           |
 |  [16]   | Shared instance        | Score  | One `shared` key per instance (`default-provisioners-postgres-instance`), the first writer fixing it                                       | `internal/command/default.provisioners.yaml:121-217`                                                        |
 |  [17]   | PostgreSQL outputs     | Score  | `host`, `port`, `name`, `database`, `username`, `password`, from `postgres:17-alpine`, a `-init` service running idempotent SQL            | `default.provisioners.yaml:121-217`                                                                         |
 |  [18]   | Other outputs          | Score  | `redis`: `host`, `port`, `username`, `password`. `s3`: `bucket`, `access_key_id`, `secret_key`, `endpoint`, `region`. `route`: none        | `default.provisioners.yaml:58-118, 283-382, 495-599`                                                        |
@@ -547,7 +547,7 @@ How peers shape a category, a member, a form, and a registry of many members, re
 
 ## [07]-[GAPS]
 
-What the specs leave unstated that a type or a function of phase [04] must decide. No row fills its gap, and rows of `shapes` 07 are not repeated.
+What the specs leave unstated that a type or a function of phase [04] must decide. Rows of `shapes` 07 are not repeated.
 
 | [INDEX] | [GAP]                                                                                                                      | [TOUCHED_AT]                   |
 | :-----: | :------------------------------------------------------------------------------------------------------------------------- | :----------------------------- |
@@ -586,13 +586,13 @@ Each row quotes both sides. Where a row can be read without conflict, its readin
 | :-----: | :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
 |  [01]   | Sole form under `'vendor'`       | DESIGN:187: "Sole form of a member that has one, where `hosting` has no effect"                                                        | DESIGN:191: "A category that no vendor of a backend offers under `hosting: 'vendor'` is refused at planning by name"                     | Rule [03] binds embedded members and the queue share alone, or every first member, which has one form, takes it under `'vendor'` |
 |  [02]   | PostgreSQL's major               | DESIGN:370, 371: "Major 19 at its release candidate", "tag `19rc2`", and BRIEF:197, 247                                                | PostgreSQL 19 released on 2026-11-19, and `postgres:19.0` exists on Docker Hub, section 02.7                                             | The catalog names `19.0`, as BRIEF:193 states newest, or the decision text stays until phase [06] (STANDARD:180)                 |
-|  [03]   | One pin per member               | DESIGN:261: "One pin file per member, by digest"                                                                                       | DESIGN:359: "Valkey is a member of two categories, cache and stream, with one image pin"                                                 | ARCH:407 keeps one module both members read, so "member" means a product                                                         |
+|  [03]   | One pin per member               | DESIGN:261: "One pin file per member, by digest"                                                                                       | DESIGN:359: "Valkey is a member of two categories, cache and stream, with one image pin"                                                 | ARCH:407 keeps one module both members read, and "member" means a product                                                        |
 |  [04]   | Where vocabulary sits            | DESIGN:259: a category states "Outputs every member of it emits", and SHAPE:409                                                        | ARCH:196: the description states "the outputs a member gives an accessor"                                                                | Each member gives its category's list, or a member adds outputs                                                                  |
 |  [05]   | Readiness's kind                 | DESIGN:264: a form states "Readiness", beside resources                                                                                | ARCH:502, 503 list options, pins, and resources as data, and four procedures, without readiness                                          | Readiness is data like `keep.ready` (DESIGN:634), or a procedure                                                                 |
 |  [06]   | Traits before a consumer         | ARCH:503: "a form writes each as code against the traits of `types`", and STANDARD:159 lands the member interface first in phase [04]  | STANDARD:35: "A type enters with the consumer that reads it", and `executor` reads procedures from phase [06] (STANDARD:144)             | Phase [04] states data alone, or the traits enter with forms before any caller                                                   |
 |  [07]   | Catalog file layout              | STANDARD:46 and BRIEF:274: "A catalog member is one file until its second form"                                                        | `crates/catalog/src/lib.rs:1` and `crates/catalog/Cargo.toml:5`: "one folder per member, one file per form"                              | The code doc predates decision [66], and the files on disk follow STANDARD:46                                                    |
-|  [08]   | Stage of a refusal               | ARCH:80: Resolve holds "refusal of an option a form lacks", and SHAPE:645 draws it off resolve                                         | DESIGN:196: "Options a form lacks fail planning", and STANDARD:142 lists refusals in phase [04]                                          | "At planning" names the command `plan`, which runs resolve, so both hold                                                         |
-|  [09]   | Derived instance per environment | DESIGN:153: "a first request for a member in an environment creates one shared instance there"                                         | DESIGN:292: "each machine runs one instance" of the reverse proxy                                                                        | The reverse proxy is asked by the environment (DESIGN:232), so rule DESIGN:153 binds app requests alone                          |
+|  [08]   | Stage of a refusal               | ARCH:80: Resolve holds "refusal of an option a form lacks", and SHAPE:645 draws it off resolve                                         | DESIGN:196: "Options a form lacks fail planning", and STANDARD:142 lists refusals in phase [04]                                          | "At planning" names the command `plan`, which runs resolve, and both hold                                                        |
+|  [09]   | Derived instance per environment | DESIGN:153: "a first request for a member in an environment creates one shared instance there"                                         | DESIGN:292: "each machine runs one instance" of the reverse proxy                                                                        | The reverse proxy is asked by the environment (DESIGN:232), and rule DESIGN:153 binds app requests alone                         |
 |  [10]   | Instance lifetime                | DESIGN:963: a part instance is "Stable", with "One per environment" as unit                                                            | DESIGN:966: a development part is an "Ephemeral container, kept volume" of no unit, and DESIGN:957 "One catalog member serves every row" | Lifetime follows the act (`up` against apply), and `local` holds development parts                                               |
 |  [11]   | Versions of tools                | DESIGN:1352: pgmq `v1.13.1`, DESIGN:418: pgschema 1.14.1, DESIGN:1363: pgBackRest `2.60.0`, ARCH:533: Traefik `rc.3`                   | Section 02.7: pgmq `v1.13.2`, pgschema `v1.15.0`, pgBackRest `2.60.1`, Traefik `v3.8.0`                                                  | Each line was true when read, and newest only (BRIEF:191-200) moves each                                                         |
 |  [12]   | A form for `local`               | DESIGN:547: "`local` is `'machine'` on a developer computer"                                                                           | SHAPE:232, 262: `local` takes `docker`, `containers`, `daemons`, with no `hosting`, `forms`, or `members` drawn                          | `local` always takes `machine` forms of catalog defaults, or it takes an environment's choices (shapes 07[11])                   |

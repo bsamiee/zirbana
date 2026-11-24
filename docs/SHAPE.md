@@ -206,7 +206,7 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `env` maps each variable its build reads to a setting value of that app (`const apiUrl = setting('<url>')`), since a bundler bakes such values into its output
 - A secret is refused in a build's `env`, by name: what a bundler bakes in is public
 - No install setting exists: an install comes from the lockfile
-- The product knows bases and nothing else of a project's build, so a stated `build` is a command it runs and never reads
+- The product knows bases and nothing else of a project's build, and a stated `build` is a command it runs and never reads
 - `files(folder)` is a folder that needs no build, and `files(folder, { from })` serves the named output folder of a base's build
 - `image(reference)` names an image by digest for anything the bases cannot build, and no Dockerfile field exists
 - `needs` requests a share of a part under a key this app chose, and that key names what app code reads
@@ -309,7 +309,7 @@ environment('fleet', {
 - Under `'machine'`, `on` of an environment is its default machine: implied with one machine, and required with several
 - An environment of several machines under `'machine'` with no `on` fails planning, with that environment named
 - `on` is a field of each thing an environment declares: an instance, a container, a daemon
-- An app names no machine, so an app process that runs elsewhere is one `place(process, machine)` row
+- An app names no machine, and an app process that runs elsewhere is one `place(process, machine)` row
 - Replicas of a process run on the machines its `place` rows name, and replicas of a routed process on two machines are refused under `'machine'`
 - Parts and processes on two machines of one environment reach each other over the account's private network, and with no `network` such a placement is refused at planning
 - Under `'cluster'` an environment's `on` is refused, since the scheduler places what no row constrains
@@ -341,7 +341,7 @@ environment('production', {
 - An environment overrides a setting with `set(app, {...})`
 - Secret values sit in the account's secret store, and a plan refuses a missing one by name
 - Both reach app code through the accessor of section 05.1, beside connection values
-- A setting that `env` of the app's source names also reaches its build, at its value in that environment
+- A setting that `env` of the app's source names reaches its build, at its value in that environment
 - Settings and `needs` keys share one namespace of variables, and two names that yield one variable fail at check
 
 ### [03.7]-[COMPOSED_PART]
@@ -385,7 +385,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `plan` states for each app what rebuilds it: a change in its own paths, or any change where it states `build`
 - Each command is a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool an agent can call
 - `plan` and `apply` are commands a person can type and delivery never needs: a merge applies, as section 08 draws
-- A sandbox is an application container with a lifetime and no environment, so it needs no file and no state unit of a backend
+- A sandbox is an application container with a lifetime and no environment, and it needs no file and no state unit of a backend
 - A sandbox is expiring unless its maker states another lifetime
 - A sandbox runs on this computer unless `on` names a machine
 
@@ -404,7 +404,7 @@ const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from 
 
 - Connection values reach a process as environment variables, one per output of a member: `ZIRBANA_<KEY>_<PROPERTY>` (`ZIRBANA_DB_URL`, `ZIRBANA_DB_HOST`, `ZIRBANA_FILES_BUCKET`)
 - A setting reaches it as `ZIRBANA_<SETTING>` (`ZIRBANA_LOG_LEVEL`)
-- A key or a setting name is written in upper case with an underscore at each word boundary, so `logLevel` is `LOG_LEVEL`
+- A key or a setting name is written in upper case with an underscore at each word boundary (`logLevel` is `LOG_LEVEL`)
 - The prefix keeps every name clear of `PATH`, `HOME`, and an app's own variables
 - Each category has one fixed list of properties that every member of it emits: a `postgres` request gives `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
 - Any language reads those variables with no library, and the accessor is a typed reading of them
@@ -467,7 +467,7 @@ Fields of a worker:
 - A queue's SQL is installed by the engine in a backend, and by the library's own `install` call in a program with no backend
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and no schema crosses languages
 - `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue states how long finished and dead work is kept
-- With the default store, sending is one SQL function (`pgmq.send`), so a process also sends without the library, inside its own transaction
+- With the default store, sending is one SQL function (`pgmq.send`), and a process can send without the library, inside its own transaction
 - `timeout` is cooperative: it reaches a handler as its language's own cancellation, lease renewal stops when it passes, and the old handler can still be running
 - A handler completes its work, asks for a retry after a delay, or fails it without retry
 - Planned and undrawn: priority, bulk send, redrive of dead work, and a cron time zone with catch-up
@@ -505,17 +505,17 @@ Where a worker runs is a second choice, and handlers never change with it:
 |  [03]   | A program on a host with no Docker | `run(...)`, in the program a daemon's `command` names | launchd or systemd                                              |
 
 What a consumer never writes, since the library's core holds it once for every language:
-- Polling, leases, and acknowledgment of each message, so a crash returns work and success removes it, and a handler can see one message twice
+- Polling, leases, and acknowledgment of each message: a crash returns work and success removes it, and a handler can see one message twice
 - Retry with backoff, a limit, and a place for work that keeps failing
 - Shutdown in two phases that finishes work in progress within a grace period when a process is told to stop
 - Limits on how much runs at once, and time limits per handler
-- Trace context: each message carries `traceparent`, and each language's layer opens its span through that language's own OpenTelemetry API
+- Trace context: each message holds `traceparent`, and each language's layer opens its span through that language's own OpenTelemetry API
 - Which product serves a queue or a stream: PostgreSQL, Valkey, or a vendor's service each answer one value
 
 How it meets a backend, with neither side knowing the other's logic:
 - A process row states that a process exists, and nothing of a worker's schedule, queue, or stream reaches a deploy
 - A worker process is long-running, and its sources run inside it
-- `worker` is the same import in each language, bound to one shared core, so behavior is identical in TypeScript, Python, C#, and Rust
+- `worker` is the same import in each language, bound to one shared core, and behavior is identical in TypeScript, Python, C#, and Rust
 - Section 07.2 draws it in Python and C#
 
 ## [06]-[TEST]
@@ -538,8 +538,8 @@ await using own = await fixture(fixtures.db, { instance: 'own' });
 ```
 
 - A fixture is the same part value an app declares, started from the same image, for the length of one scope
-- The engine starts and removes it, so no second container library enters a project
-- A fixture by key is the declared part value its accessor holds, plain data, so a test in Python or C# starts one without running the definition
+- The engine starts and removes it, and no second container library enters a project
+- A fixture by key is the declared part value its accessor holds, plain data, and a test in Python or C# starts one without running the definition
 - `fixture` and the engine that starts it arrive with `zirbana` as a development dependency, in every language
 - A `postgres` fixture is by default a fresh database per test on one server per test run, made from a template
 - `instance: 'own'` gives a test a container of its own for that scope, for a test that stops a server or cuts its network
@@ -589,13 +589,13 @@ Document each of them produces, in part:
 - A definition is a program that prints one document, and that is the whole contract of a language
 - The engine starts that program and reads its output: Node on `backend.ts`, whose default export is the backend
 - A Python or C# definition prints its own document through one `emit` call
-- A C# definition is a one-file program, so it names this product's package and version on its first line and enters no app's project file
+- A C# definition is a one-file program, and it names this product's package and version on its first line and enters no app's project file
 - `Zirbana` brings its static usings, so a one-file definition calls `Machine`, `App`, and `Emit` with no `using` line
 - A command reaches the engine through each language's own runner: `npx zirbana plan`, `uv run zirbana plan`, `dotnet backend.cs plan`
 - Each declaring package follows its language's naming, and no field needs a reserved word
-- Every builder of every declaring package is generated from one set of types, so a field, a default, or a closed set of words cannot differ between languages
+- Every builder of every declaring package is generated from one set of types, and a field, a default, or a closed set of words cannot differ between languages
 - An option that only some forms support says so in its builder's doc comment, and a plan refuses it by name under a form that lacks it
-- A document carries the version of its schema, the release that printed it, and the engine refuses any release but its own
+- A document holds the version of its schema, the release that printed it, and the engine refuses any release but its own
 - A refused document names the path of the field at fault
 - Rust declaring comes fourth, after these three
 
@@ -775,7 +775,7 @@ C#, in an app's project file and in its test project:
 - The engine arrives inside `zirbana` in every language, and no install script runs
 - On npm it is a per-platform package beneath `zirbana`, run as `npx zirbana`
 - On PyPI it is the binary inside one platform wheel, run as `uv run zirbana`
-- On NuGet `Zirbana` is one library package that carries the engine, a C# definition runs as `dotnet backend.cs plan`, and no .NET tool is installed
+- On NuGet `Zirbana` is one library package that holds the engine, a C# definition runs as `dotnet backend.cs plan`, and no .NET tool is installed
 - A C# definition names `Zirbana` on its own first line, and a C# test project adds it with `PrivateAssets="all"`
 - Precedent: Prisma, Drizzle, and Trigger.dev place a tool package in development dependencies and a library package in production dependencies of one manifest, Dagster does so in a Python `dev` group, and Temporal names its packages by role, as `research/packaging-and-workers.md` records
 - The workflow file is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form

@@ -20,7 +20,7 @@ One command runs every check, and a change lands only when it passes: `mise run 
 |  [10]   | `cargo nextest run --workspace`                     | Every test, with a leak and a slow limit                                                            | `.config/nextest.toml`                    |
 |  [11]   | The census, a test of that same run                 | What each crate holds: files, lines, types, variants, functions, `pub` markers, dependencies        | `tests/fixtures/census.snap`              |
 
-- The toolchain is one dated nightly in `rust-toolchain.toml`, the date Rasm's lint library builds on, and a bump lands in Rasm first
+- The toolchain is one dated nightly in `rust-toolchain.toml`, the date Rasm's lint library builds on, and an update lands in Rasm first
 - A crate enables each feature gate it uses at its root, and a gate enters with the code that reads it
 - No `allow` attribute exists: a lint that is wrong for one site takes `expect` with its reason, and one wrong for the repository leaves `Cargo.toml` with its reason
 - A rule with no check is no rule: a new rule arrives as a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
@@ -42,7 +42,7 @@ Rules particular to this repository. Each follows from `BRIEF.md` or `ARCHITECTU
 |  [06]   | What differs per member, per form, per supervisor, or per language is data one function reads                        | One function per case                                  |
 |  [07]   | `types`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable       | Rules that need a machine to test                      |
 |  [08]   | The planner takes observed state as a value, and a driver is the one thing that observes                             | A planner with a driver inside                         |
-|  [09]   | A byte stream is passed as a stream: an archive, a log, a layer, a query result                                      | A whole payload held in memory                         |
+|  [09]   | A byte stream is passed as a stream: an archive, a log, a layer, a query result                                      | Whole content held in memory                           |
 |  [10]   | Every concurrent call takes its bound from its caller as `NonZero`                                                   | Unbounded fan-out against a machine or a vendor        |
 |  [11]   | Hashed bytes come from the RFC 8785 canonicalizer, and order that reaches a plan or a hash comes from an ordered map | A hash that differs between two builds of the engine   |
 |  [12]   | A catalog member is one file until its second form, and a file is split by what it holds past about 400 lines        | Folders of one-line files                              |
@@ -97,14 +97,14 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 
 - Two profiles exist: `release` for the bindings a consumer's process loads, which unwind, and `dist` for the engine binary, which aborts
 - Both build with one codegen unit, full link-time optimization, and stripped symbols
-- npm, PyPI, and NuGet packages include the engine binary, so its size is a cost of every consumer: no dependency enters for one call a ledger crate already makes
+- npm, PyPI, and NuGet packages include the engine binary, and its size is a cost of every consumer: no dependency enters for one call a ledger crate already makes
 - Static musl builds take an allocator of their own, chosen with the first measurement of the engine under load
 - A measurement decides each choice above a default: `cargo build --timings`, `cargo bloat`, `cargo llvm-lines`, and `-Zprint-type-sizes`
 - Binary size and build time join the census once the engine has a first command, where a count is stable across computers
 
 ## [05]-[LANES]
 
-Work moves in three lanes, each one phase behind the next, so code is rebuilt while it is still small and never while it is still being written:
+Work moves in three lanes, each one phase behind the next, and code is rebuilt while it is small and never while it is being written:
 
 ```mermaid
 flowchart LR
@@ -138,7 +138,7 @@ flowchart LR
 
 ## [06]-[PHASES]
 
-The ledger of work. A cell names the lane's standing for that phase: open, landed, or blank, and `git log` holds each lane's commit under its phase and lane.
+A cell names the lane's standing for that phase: open, landed, or blank, and `git log` holds each lane's commit under its phase and lane.
 
 | [INDEX] | [PHASE]              | [BUILDS]                                                                                                                  | [FRONT]                                 | [REBUILD]                                 | [DEEPEN] |
 | :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :-------------------------------------- | :---------------------------------------- | :------- |

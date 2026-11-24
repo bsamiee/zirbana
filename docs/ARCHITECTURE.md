@@ -47,7 +47,7 @@ Why this form, against the others real projects use `[E]`:
 
 | [INDEX] | [FORM]                                            | [USED_BY]              | [VERDICT_HERE]                                                                                            |
 | :-----: | :------------------------------------------------ | :--------------------- | :-------------------------------------------------------------------------------------------------------- |
-|  [01]   | Engine, schema, generated packages                | Pulumi, Dagger, Aspire | Chosen: logic sits in the engine, so a package of one language needs none                                 |
+|  [01]   | Engine, schema, generated packages                | Pulumi, Dagger, Aspire | Chosen: logic sits in the engine, and a package of one language needs none                                |
 |  [02]   | Live protocol between a definition and its engine | Pulumi, Aspire         | Refused for declaring: those definitions pass handles and callbacks, and a declaration here is plain data |
 |  [03]   | Program that prints one document                  | AWS CDK, synthesizing  | Chosen for declaring: nothing stays open between a definition and the engine                              |
 |  [04]   | Library carried by a host                         | AWS CDK through jsii   | Refused: every language needs Node underneath, and imports are slow                                       |
@@ -59,7 +59,7 @@ Rows [02] and [03] rest on pages outside `[E]`: Pulumi's language host sends reg
 
 Forms [01], [03], and [05] meet in one Rust workspace. An engine as a separate program suits declaring and acting, where a consumer's program runs briefly and Docker, SSH, and vendor APIs do the work. A core bound into a process suits workers, where code runs for as long as an app does and a second program beside each app would be a burden.
 
-"The engine" is the word of every file for that program. Its binary crate is `zirbana`, named for the product, since real binary crates carry their product's name and `engine` names libraries `[R]`.
+"The engine" is the word of every file for that program. Its binary crate is `zirbana`, named for the product, since real binary crates have their product's name and `engine` names libraries `[R]`.
 
 ## [02]-[ENGINE]
 
@@ -77,7 +77,7 @@ Stages a document passes through, each one a crate or a module of the binary wit
 |  [06]   | Operations | `zirbana`               | A name                    | A session, logs, or a new sandbox             | Declarations not yet applied   |
 |  [07]   | Lifetimes  | `zirbana`               | Things with a stated end  | Removal at that end                           | What a thing is for            |
 
-Resolve is where this product's value sits: defaults of each catalog member, choice of form per environment, placement on machines, and refusal of an option a form lacks. It is pure: same model in, same resources out, with no network call, so every rule of `DESIGN.md` is tested without a machine. `resolver` links no driver, and the compiler holds that. A part's version for that reason comes from the catalog of this release, never from a registry read, and a value that needs a machine fact (memory tuning of a part) is computed when its container starts.
+Resolve is where this product's value sits: defaults of each catalog member, choice of form per environment, placement on machines, and refusal of an option a form lacks. It is pure: same model in, same resources out, with no network call, and every rule of `DESIGN.md` is tested without a machine. `resolver` links no driver, and the compiler holds that. A part's version for that reason comes from the catalog of this release, never from a registry read, and a value that needs a machine fact (memory tuning of a part) is computed when its container starts.
 
 Planning is apart from execution, as Omicron and Polars keep them `[R]`: `planner` takes live state as a value a driver read and names each change, a procedure among them, as data, and `executor` carries a plan out through drivers and looks each procedure up.
 
@@ -98,20 +98,20 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 |  [07]   | `git`        | The working tree of a consuming repository       | `gix`, in process, and `git daemon` to serve a snapshot             | A snapshot ref                      |
 
 - Drivers [01] to [03] keep no second copy of reality: a live system is asked what exists, and labels and marked files say what this product owns
-- Docker objects carry a project label, a config-hash label in a frozen canonical byte form, and an image-digest label, which is Docker Compose's model `[B]`
+- Docker objects have a project label, a config-hash label in a frozen canonical byte form, and an image-digest label, which is Docker Compose's model `[B]`
 - Driver [04] keeps a record, since no vendor API is certain to say which resources a backend owns, and OpenTofu keeps that record
 - A machine's baseline under `scheduling: 'machine'` is fixed: Docker Engine, Git, the private network join where an account states one, the product's `tend` timer, and daemon units this product writes
 - Driver [02] installs Docker with Docker's own convenience script at a pinned version, and offers no general package or file management
-- One SSH converge path serves rented and owned machines, so the baseline rises with each release of this product
+- One SSH converge path serves rented and owned machines, and the baseline rises with each release of this product
 - Cloud-init on a rented machine installs the access key and nothing else
-- Driver [06] is one client for everything: `bollard`'s own SSH route starts the system `ssh` program, so the engine hands Docker's socket to `bollard` as a custom transport over a `russh` stream `[B]`
+- Driver [06] is one client for everything: `bollard`'s own SSH route starts the system `ssh` program, and the engine hands Docker's socket to `bollard` as a custom transport over a `russh` stream `[B]`
 - Driver [03] writes property lists and units itself: the `service-manager` crate runs on the local host alone, uses the legacy `launchctl load`, and reads no drift `[B]`
 - Driver [03] writes the `tend` timer and the backup timer of each stateful instance
-- Driver [01] builds an image from a multi-stage Dockerfile the engine generates in memory and sends through Docker's build API, so no consumer writes a build file
+- Driver [01] builds an image from a multi-stage Dockerfile the engine generates in memory and sends through Docker's build API, and no consumer writes a build file
 - Driver [07] reads a working tree and writes its snapshot as one Git tree object, limited by pathspecs to the paths builds need, and it touches no index, branch, or stash of a user `[I]`
 - Driver [07] writes the ref `refs/zirbana/snapshots/<tree>` and serves the repository on a loopback port with `git daemon`, and a machine's daemon reaches that port through an SSH remote forward `[I]`
 - `gix` writes that snapshot, since `git2` runs no external filter and the `ignore` crate drops tracked files that match an ignore pattern `[I]`
-- Driver [01] reads an app's paths in `docker/context.rs`, "context" being Docker's word, and its build request carries the Dockerfile alone, since the builder fetches the snapshot with Git `[I]`
+- Driver [01] reads an app's paths in `docker/context.rs`, "context" being Docker's word, and its build request holds the Dockerfile alone, since the builder fetches the snapshot with Git `[I]`
 - A pnpm or Cargo closure is read from the snapshot's manifests and lockfile, and a uv or .NET closure by that tool's own command in a container of that base, kept under the tree ids of those manifests `[I]`
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 - Drivers implement the traits of procedures that `types` defines, against which each form of a catalog member writes its share procedure, backup, restore, and upgrade
@@ -149,7 +149,7 @@ OpenTofu sits beneath the vendor driver alone:
 - A vendor's credential is read from the account's secret store under its provider's own variable name (`HCLOUD_TOKEN`) and passed to `tofu` under that name
 - A rented machine is such a resource, created and destroyed through its vendor's provider
 - Values of one unit reach the next as known values, which meets OpenTofu's limit on provider settings unknown before apply `[E]`
-- State encryption is off until configured `[E]`, so the engine passes a key provider on every run, fed by the store's root key
+- State encryption is off until configured `[E]`, and the engine passes a key provider on every run, fed by the store's root key
 - Containers and daemons never pass through OpenTofu: their live systems answer what exists, and a second record would drift from them
 
 ## [03]-[HELPER_PROGRAMS]
@@ -200,9 +200,9 @@ flowchart LR
 - A declaring package has two parts: a kernel written by hand, and builders generated from that description
 - The kernel holds the value and reference model, printing the document, starting the engine, the fixture client, and act calls, in a few hundred lines
 - Generated builders are committed inside each package's source, apart from hand-written files, and checked in CI, as Dagger, Biome, and oxc commit theirs `[B]`
-- Each generated file carries a header comment and is marked `linguist-generated` `[R]`
+- Each generated file has a header comment and is marked `linguist-generated` `[R]`
 - No template holds logic, and no general client generator is used, since a consumer writes builders (`postgres({...})`) and no such generator writes those `[E]`
-- An accessor writer reads a document alone, so an app's language needs no declaring package
+- An accessor writer reads a document alone, and an app's language needs no declaring package
 
 Declaring is built for TypeScript first. Decision [27] of `BRIEF.md` records that order. What the first build holds so that a later language costs a kernel and a generator target:
 
@@ -219,18 +219,18 @@ Golden documents are data under `tests/fixtures`, one folder per case holding a 
 
 How a definition runs, with no host for any language inside the engine:
 
-| [INDEX] | [LANGUAGE] | [A_CONSUMER_RUNS]        | [WHAT_RUNS_THE_FILE]                                                           |
-| :-----: | :--------- | :----------------------- | :----------------------------------------------------------------------------- |
-|  [01]   | TypeScript | `npx zirbana plan`       | Node, started by the engine on `backend.ts` with no build step                 |
-|  [02]   | Python     | `uv run zirbana plan`    | Python, started by the engine                                                  |
-|  [03]   | C#         | `dotnet backend.cs plan` | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it carries |
-|  [04]   | Any        | `zirbana logs <name>`    | The same: a command that starts from a definition emits again                  |
+| [INDEX] | [LANGUAGE] | [A_CONSUMER_RUNS]        | [WHAT_RUNS_THE_FILE]                                                         |
+| :-----: | :--------- | :----------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | TypeScript | `npx zirbana plan`       | Node, started by the engine on `backend.ts` with no build step               |
+|  [02]   | Python     | `uv run zirbana plan`    | Python, started by the engine                                                |
+|  [03]   | C#         | `dotnet backend.cs plan` | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it holds |
+|  [04]   | Any        | `zirbana logs <name>`    | The same: a command that starts from a definition emits again                |
 
 - A definition is a program that prints one document, and the engine reads that document from its output
-- For TypeScript the engine imports `backend.ts` in Node and prints its default export as JSON, so a TypeScript definition calls no `emit`
+- For TypeScript the engine imports `backend.ts` in Node and prints its default export as JSON, and a TypeScript definition calls no `emit`
 - The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, an unreadable one 77, a folder in its place 74, Node not startable 69, a definition that fails or exports no default 78, a refused document 65
 - A reader that closes stdout early ends any command as a success, and any other failed write exits by its `io::Error`
-- What a definition itself writes to stdout goes to stderr, so the document is the default export alone
+- What a definition itself writes to stdout goes to stderr, and the document is the default export alone
 - `zirbana emit` prints that same document for tests and for CI
 - Declaring needs no live protocol, since a declaration is plain data and passes no handle or callback
 - A call of an act from a declaring package starts the engine with arguments and reads JSON back
@@ -239,10 +239,10 @@ How a definition runs, with no host for any language inside the engine:
 - Module `session` of the binary is that process, and Testcontainers' Ryuk and Aspire's detached orchestrator are its precedent `[B]`
 - Engine serves its operations to agents as MCP tools, each request alone
 - Revision 2026-07-28 of the Model Context Protocol is stateless: no `initialize` handshake, `server/discover` required, and logs to stderr `[V]`
-- Node strips types from a project's own files and refuses files under `node_modules`, so a declaring package is published as JavaScript with type declarations
-- A definition file holds erasable syntax alone `[E]`, so a closed set of words is a union a writer passes as text, never an `enum`
+- Node strips types from a project's own files and refuses files under `node_modules`, and a declaring package is published as JavaScript with type declarations
+- A definition file holds erasable syntax alone `[E]`, and a closed set of words is a union a writer passes as text, never an `enum`
 - `backend.cs` names `Zirbana` and its version on its first line, since a one-file program has no project file
-- `Zirbana` includes `build/Zirbana.props` with static usings, so a one-file definition compiles with no `using` line `[B]`
+- `Zirbana` includes `build/Zirbana.props` with static usings, and a one-file definition compiles with no `using` line `[B]`
 
 ### [04.3]-[PACKAGES]
 
@@ -266,23 +266,23 @@ How the engine binary arrives through each registry `[B]`:
 - An app with no workers adds nothing: its accessor file imports no package
 - No install script runs, since pnpm and Bun refuse them by default `[E]`
 - One package with subpaths would bring that engine binary into every production image, since per-platform optional dependencies install with whatever imports them
-- NuGet refuses a tool package as a reference, and no .NET tool package exists here: `Zirbana` carries the engine as `Selenium.WebDriver` carries its Rust tool
+- NuGet refuses a tool package as a reference, and no .NET tool package exists here: `Zirbana` holds the engine as `Selenium.WebDriver` holds its Rust tool
 - Engine platform packages are three: macOS arm64, and Linux x64 and arm64 as static musl builds
 - Worker platform packages are five, in napi-rs spelling: `darwin-arm64`, `linux-x64-gnu`, `linux-arm64-gnu`, `linux-x64-musl`, `linux-arm64-musl`
 - Per-platform packages are release output, and no source folder holds them
 - `@zirbana/worker` states no `engines`, and the worker wheel is built for both ABIs, `abi3` and `abi3t`
 - Both Python packages state `requires-python = ">=3.15"`
 - `zirbana` on PyPI and NuGet is published early as CLI, engine, and fixtures, before it holds declaring
-- A package on a Mac holds the Mac binary alone, so for a machine the deploying computer fetches the sibling Linux platform package, checks its registry integrity hash, and copies the binary over SSH
+- A package on a Mac holds the Mac binary alone, and for a machine the deploying computer fetches the sibling Linux platform package, checks its registry integrity hash, and copies the binary over SSH
 - Peers that split one manifest this way: Prisma, Drizzle, Trigger.dev, and Dagster `[P]`
 - Temporal names its packages by role, and `-runtime` as a name appears in compilers and code generators alone `[P]`
-- `-sdk` names the in-app library on npm, PyPI, and crates.io, and `Sdk` names a build-time package on NuGet `[P]`, so these files say declaring package and worker library
+- `-sdk` names the in-app library on npm, PyPI, and crates.io, and `Sdk` names a build-time package on NuGet `[P]`, and these files say declaring package and worker library
 
 ### [04.4]-[RELEASE]
 
 One version serves every package:
 - The Cargo workspace version is the source
-- maturin reads it for both Python packages, so locking them needs Cargo, and `Directory.Build.props` holds it for .NET
+- maturin reads it for both Python packages, and locking them needs Cargo, and `Directory.Build.props` holds it for .NET
 - One task writes it into the other manifests
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job, and no release tool's configuration is carried
@@ -290,7 +290,7 @@ One version serves every package:
 
 ## [05]-[WORKER_LIBRARY]
 
-Code inside an app cannot be a declaration, so it has a library of its own. Its core is Rust, bound into each language as a native library, as Temporal binds one core under each of its SDKs `[E]`:
+Code inside an app cannot be a declaration, and it has a library of its own. Its core is Rust, bound into each language as a native library, as Temporal binds one core under each of its SDKs `[E]`:
 
 | [INDEX] | [LAYER]         | [WRITTEN]                        | [HOLDS]                                                                                     |
 | :-----: | :-------------- | :------------------------------- | :------------------------------------------------------------------------------------------ |
@@ -324,8 +324,8 @@ The binding contract is defined once, as serialized messages, each one JSON valu
 - Cancellation and shutdown reach a language through poll, as Temporal's activity task does `[B]`
 - A handler receives a context of id and attempt, and attempt is the envelope's read count
 - Lease renewal stops when a handler's `timeout` passes, and the old handler can still be running
-- Dispatch, concurrency primitives, and cancellation belong to each language, which is why `timeout` is cooperative
-- The envelope carries `traceparent` in its headers, and each language's layer opens the span through its own OpenTelemetry API
+- Dispatch, concurrency primitives, and cancellation belong to each language, and `timeout` is cooperative
+- The envelope holds `traceparent` in its headers, and each language's layer opens the span through its own OpenTelemetry API
 - The core exports no spans, since a span the core exported could not parent a handler's own
 - `send` goes through the core, and with the default store it is also one public SQL function `[G]`
 - The engine installs a queue's SQL in a backend, and the library's `install` call in a program with no backend
@@ -352,7 +352,7 @@ The worker library is a track of its own that needs no engine: its decisions and
 
 ## [06]-[REPOSITORY]
 
-One repository, one Cargo workspace, one version. It is a single product released as one. No workspace tool sits above Cargo, which means no Nx, Turbo, or Bazel: each language's own tool builds its packages. Every name below is an ordinary one that named Rust projects use, as `[R]` records from 31 repositories.
+One repository, one Cargo workspace, one version. It is a single product released as one. No workspace tool (Nx, Turbo, Bazel) sits above Cargo: each language's own tool builds its packages. Every name below is an ordinary one that named Rust projects use, as `[R]` records from 31 repositories.
 
 ### [06.1]-[TREE]
 
@@ -415,8 +415,8 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 ### [06.2]-[TOOLS_AND_TASKS]
 
 - The workspace has a virtual root manifest with `resolver = "3"`, `[workspace.package]`, and an internal crate in `[workspace.dependencies]` once a crate uses it
-- `[workspace.lints.rust]` and `[workspace.lints.clippy]` are filled, as all 24 projects read that carry the table fill it `[R]`
-- `default-members` leaves out the binding crates and `live-tests`, so a root `cargo check` needs no Python
+- `[workspace.lints.rust]` and `[workspace.lints.clippy]` are filled, as all 24 projects read that have the table fill it `[R]`
+- `default-members` leaves out the binding crates and `live-tests`, and a root `cargo check` needs no Python
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
 - `mise.toml` holds Node, pnpm, Python, uv, and .NET, and it pins no OpenTofu: tests use the engine's fetched copy
 - Both pin this repository's own tools, and no consumer meets either
@@ -428,7 +428,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
 - Precedent: Biome runs `just` with `xtask` crates for codegen, Restate's `xtask` writes its config schema and docs, and Temporal's sdk-dotnet runs mise tasks `[B]`
 - The repository holds no license file and no release tool's configuration
-- `deny.toml` states which crate may name which dependency, so section 06.3 is a check
+- `deny.toml` states which crate may name which dependency, and section 06.3 is a check
 
 ### [06.3]-[CRATE_DIRECTIONS]
 
@@ -482,7 +482,7 @@ Rules that keep it from becoming what `research/rasm-audit.md` describes:
 |  [09]   | A file past about 400 lines is split by what it holds, never by size                                               | Mega files, and arbitrary splits                 |
 |  [10]   | No code serves an older version of anything, as `BRIEF.md` section 09 states, beyond the kept images of an upgrade | Compatibility layers, and version gates          |
 |  [11]   | Everything stored passes through `store`                                                                           | A second record with its own lock and key        |
-|  [12]   | No name is coined: a crate, a folder, or a file carries a word of these specs or of its ecosystem                  | Names a newcomer must learn                      |
+|  [12]   | No name is coined: a crate, a folder, or a file has a word of these specs or of its ecosystem                      | Names a newcomer must learn                      |
 
 Conventions inside a crate `[R]`:
 - A module is `name.rs` with a `name/` folder, and no `mod.rs` exists, as Zed, Materialize, and rust-analyzer keep theirs
@@ -490,7 +490,7 @@ Conventions inside a crate `[R]`:
 - Files are grouped by concern, never one type per file
 - Each crate has one error type with `thiserror`, the binary among them, and no crate uses `anyhow`
 - `build.rs` exists only for napi-build and the C header
-- Generated files carry a header comment, sit apart from hand-written ones, and are marked `linguist-generated` in `.gitattributes`
+- Generated files have a header comment, sit apart from hand-written ones, and are marked `linguist-generated` in `.gitattributes`
 - Golden documents are plain JSON a person wrote, never a snapshot a run produced, and `insta` holds the census and output a person approved
 
 ### [06.5]-[MEMBER_INTERFACE]
@@ -501,13 +501,13 @@ One catalog member is one implementation of one interface, which is what makes r
 - A form states its resources, readiness, share procedure, backup and restore, and upgrade
 - Options, pins, and resources are data that `resolver` reads
 - Share procedure, backup, restore, and upgrade are procedures: a form writes each as code against the traits of `types`, and a driver carries out each step
-- An option carries an annotation of the forms that support it, which reaches each generated builder's doc comment and each refusal at planning
+- An option has an annotation of the forms that support it, which reaches each generated builder's doc comment and each refusal at planning
 - An embedded member states a volume, a path output, and a backup command alone
 - No cluster form file exists before step [08] of section 08
 
 ## [07]-[SHAPED_FOR]
 
-What code and configuration of this repository are shaped for on 2026-11-14, from `[V]`, `[G]`, and section 17 of `DESIGN.md`. `BRIEF.md` section 09 states the rule, decision [33] of `BRIEF.md` records it, and each release moves these up:
+What code and configuration of this repository are shaped for, each row read on the date its standing states or on 2026-11-14, from `[V]`, `[G]`, and section 17 of `DESIGN.md`. `BRIEF.md` section 09 states the rule, decision [33] of `BRIEF.md` records it, and each release moves these up:
 
 | [INDEX] | [THING]                | [SHAPED_FOR]                                       | [STANDING]                                                     | [SHAPE_IT_GIVES]                                                                                                                                |
 | :-----: | :--------------------- | :------------------------------------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -524,7 +524,7 @@ What code and configuration of this repository are shaped for on 2026-11-14, fro
 |  [11]   | csbindgen              | 1.9.8                                              | Stable                                                         | None                                                                                                                                            |
 |  [12]   | napi                   | 3.16                                               | Stable                                                         | Per-platform packages by exact-version `optionalDependencies`, with `os`, `cpu`, and `libc` fields                                              |
 |  [13]   | schemars               | 1.2                                                | Stable                                                         | JSON Schema 2020-12, with `extend` annotations                                                                                                  |
-|  [14]   | bollard                | 0.21.1                                             | Stable                                                         | Docker Engine API 1.52, where Engine 29.9.3 serves 1.56 and the release candidate of 29.10 serves 1.57                                          |
+|  [14]   | bollard                | 0.21.1                                             | Stable                                                         | Docker Engine API 1.53 as its default, where Engine 29.10.0 serves 1.57                                                                         |
 |  [15]   | OpenTofu               | 1.13.9                                             | Stable, and 1.14 has no tag                                    | State encryption always on                                                                                                                      |
 |  [16]   | Kubernetes, K3s        | 1.37                                               | `v1.37.2` and `v1.37.2+k3s1`, read 2026-11-12                  | Gateway API alone, no Ingress                                                                                                                   |
 |  [17]   | GitHub Actions         | Workflow lockfile `.github/workflows/actions.lock` | Generally available 2026-10-28                                 | `pull_request_target` is blocked by default in public repositories from 2026-12-02                                                              |
@@ -534,7 +534,7 @@ What code and configuration of this repository are shaped for on 2026-11-14, fro
 |  [21]   | macOS                  | Newest, Apple silicon alone                        | Not read for `[V]`                                             | No Intel build                                                                                                                                  |
 |  [22]   | Linux                  | x86-64 and arm64, systemd                          | Not read for `[V]`                                             | No second init system                                                                                                                           |
 
-Row [14] is the one place a dependency bounds the newest: the engine speaks the Docker Engine API version that `bollard` carries. Row [18] is why MCP is served per request.
+Row [14] is the one place a dependency bounds the newest: the engine speaks the Docker Engine API version that `bollard` uses. Row [18] is why MCP is served per request.
 
 How the rule reads against this table:
 - Rows [03], [07], and [10] are runtimes a consumer's app must run on, and each targets its newest stable release
@@ -560,12 +560,12 @@ Trials come first, and each later step ends with something a consumer can use:
 |  [07]   | Breadth             | Python and C# declaring, nginx and other second members, hosted forms, major upgrades, Rust declaring                                                                                                                                      | Declare in a second language, and choose among members and forms |
 |  [08]   | Cluster             | Cluster driver, K3s baseline, cluster form of each member                                                                                                                                                                                  | Change one word to run on a cluster                              |
 
-- A trial runs before the step that needs it, as a case of `live-tests` that stays, so no code is built on an untried claim and none is written to be thrown away
+- A trial runs before the step that needs it, as a case of `live-tests` that stays, and no code is built on an untried claim and none is written to be thrown away
 - Step [00] holds the one trial that can change the model before `types` exists
 - Step [01] is checked through golden documents: one definition per case, each with the document it must print
 - Step [02] comes before machines because it proves the hardest promise, one declaration on every computer, with no account anywhere
 - Step [04] is run from a laptop, since a first apply has no CI identity, as `DESIGN.md` section 13 states
-- The model and `types` carry `scheduling` and its two words from step [01], and forms that each own their resources and procedures leave room for a cluster form
+- The model and `types` hold `scheduling` and its two words from step [01], and forms that each own their resources and procedures leave room for a cluster form
 - Step [08] is last because adding a cluster to a model shaped without one is a refactor, and building its driver late is not
 - Until step [08], a plan refuses `scheduling: 'cluster'` by name, as it refuses any form a member lacks
 - The worker library is a parallel track, as section 05 states: its decisions and memory store from step [01] on, then its stores against real Docker from step [02] on, then `worker-c` and the Node, Python, and .NET bindings
@@ -579,7 +579,7 @@ The one list of what only running code settles. Each is a small trial, done befo
 | :-----: | :--------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ | :----: |
 |  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit      | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`                                      |  [01]  |
 |  [02]   | The config hash of a Docker object has one frozen canonical byte form                                            | Golden hashes compared across two builds of the engine, then one container changed by hand, planned, and seen                                                 |  [00]  |
-|  [03]   | The session process removes what a killed caller leaves                                                          | A test runner's whole process group killed and its fixtures seen removed, then the session process killed too and `tend` seen removing                        |  [02]  |
+|  [03]   | The session process removes what a killed caller leaves                                                          | A test runner's whole process group killed and its fixtures seen removed, then the session process killed and `tend` seen removing                            |  [02]  |
 |  [04]   | The store's lock by conditional write holds on the chosen bucket                                                 | State in one bucket of a store that is not AWS, with two runs at once and one refused by `If-None-Match`                                                      |  [04]  |
 |  [05]   | Engine drives `tofu` from generated JSON with a local backend, state copied from and to the store, encrypted     | One DNS record and one rented machine created, drifted, and corrected                                                                                         |  [04]  |
 |  [06]   | One `russh` client reaches Docker's socket through a forwarded stream and carries a registry by remote forward   | One container run and one image pulled on a machine through `bollard`'s custom transport                                                                      |  [04]  |

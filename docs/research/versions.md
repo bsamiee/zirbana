@@ -30,11 +30,11 @@ Facts behind one rule, newest only: the newest stable version of each tool this 
 |  [04]   | Type stripping | Stable and on by default in 26                                          | The same in 27                                                                                              |
 
 - Node 27 becomes Current on 2027-04-22 and LTS on 2027-10-20, and reaches end of life on 2030-04-30 — <https://nodejs.org/dist/index.json>, <https://raw.githubusercontent.com/nodejs/Release/main/schedule.json>
-- From 27 one major ships per year in April, every release becomes LTS in October, the odd and even split ends, and a version number matches its year — <https://nodejs.org/en/blog/announcements/evolving-the-nodejs-release-schedule>
+- From 27 one major is released per year in April, every release becomes LTS in October, the odd and even split ends, and a version number matches its year — <https://nodejs.org/en/blog/announcements/evolving-the-nodejs-release-schedule>
 - An alpha is a signed, tagged release tested through CITGM, with semver-major changes allowed, running October to March, and not for production
 - That page shows tags like `27.0.0-alpha.1`, the real tags are `alpha.0.0.0`, `alpha.0.1.0`, and `alpha.0.1.1`, and the page states that its schedule is not final
-- Node 27 carries V8 15.6, whose `v8.serialize` and `structuredClone` format an older Node cannot read — <https://nodejs.org/en/blog/release/v27.0.0-alpha.0.0.0>
-- Node 27 also: `NODE_MODULE_VERSION` 153, `node::ObjectWrap` deprecated, OpenSSL 3 or later required, an `--allow-env` permission, `req.headers` of `http` with a null prototype, `domain` deprecated at runtime, an experimental `net/promises`, and a test runner moved to AsyncLocalStorage
+- Node 27 includes V8 15.6, with a `v8.serialize` and `structuredClone` format an older Node cannot read — <https://nodejs.org/en/blog/release/v27.0.0-alpha.0.0.0>
+- Node 27: `NODE_MODULE_VERSION` 153, `node::ObjectWrap` deprecated, OpenSSL 3 or later required, an `--allow-env` permission, `req.headers` of `http` with a null prototype, `domain` deprecated at runtime, an experimental `net/promises`, and a test runner moved to AsyncLocalStorage
 - `alpha.0.1.1` notarizes `bin/node` in the darwin tarballs and backports V8 fixes — <https://github.com/nodejs/node/releases/tag/v27.0.0-alpha.0.1.1>
 - Node 26 bundles npm 11.20.0, and the 27 alphas from `alpha.0.1.0` bundle npm 12.2.2
 - The main branch is Node 28, with `NODE_MODULE_VERSION` 155, and no 28 release or tag exists — <https://github.com/nodejs/node/blob/main/src/node_version.h>
@@ -60,11 +60,11 @@ Facts behind one rule, newest only: the newest stable version of each tool this 
 |  [01]   | pnpm    | 12.23.0 as `latest` and `next-12`, 2026-11-22, and 11.29.0 as `latest-11` | None, and no 13.x     |
 |  [02]   | npm     | 12.2.3, 2026-11-18                                                        | None, and no 13.x     |
 
-- pnpm 12.0 shipped on 2026-08-26 and is a rewrite in Rust — <https://pnpm.io/blog/releases/12.0>
+- pnpm 12.0 was released on 2026-08-26 and is a rewrite in Rust — <https://pnpm.io/blog/releases/12.0>
 - From pnpm 11 `.npmrc` holds registry and authentication alone, and every other setting sits in `pnpm-workspace.yaml` — <https://pnpm.io/blog/releases/11.0>
 - From pnpm 11 the `"pnpm"` field of `package.json` is ignored, an `allowBuilds` map replaces `onlyBuiltDependencies`, `minimumReleaseAge` defaults to 1440, settings read from `pnpm_config_*` variables, and Node 22 or later is required
 - From pnpm 12 an unknown workspace key is an error where the pnpm version is pinned, and `--frozen-lockfile false` is gone
-- npm 12.0.0 shipped on 2026-07-08 — <https://github.com/npm/cli/releases/tag/v12.0.0>
+- npm 12.0.0 was released on 2026-07-08 — <https://github.com/npm/cli/releases/tag/v12.0.0>
 - npm 12 blocks lifecycle scripts of dependencies unless the root `allowScripts` allows them, defaults `allow-git` and `allow-remote` to `none`, throws on an unknown flag, and ignores `npm-shrinkwrap.json`
 - npm 12 requires Node 22.22.2 or later of 22, 24.15.0 or later of 24, or 26 and later
 - Per-platform packages take `os`, `cpu`, and `libc` fields, with `libc` only beside `os: linux` — <https://napi.rs/docs/deep-dive/release>
@@ -125,7 +125,7 @@ Facts behind one rule, newest only: the newest stable version of each tool this 
 - `build.build-dir` is stable since 1.91, and resolver 3 since 1.84
 - On edition 2024 and later `default-features = false` overrides an inherited workspace dependency
 - Edition — <https://github.com/rust-lang/rust/blob/master/compiler/rustc_span/src/edition.rs>, where `LATEST_STABLE_EDITION` is `Edition2024`
-- Still unstable: `-Zscript`, public dependencies, and artifact dependencies through `-Zbindeps` — <https://doc.rust-lang.org/nightly/cargo/reference/unstable.html>
+- Unstable: `-Zscript`, public dependencies, and artifact dependencies through `-Zbindeps` — <https://doc.rust-lang.org/nightly/cargo/reference/unstable.html>
 
 How large Rust workspaces run their tasks and pin their tools, from each repository root on github.com on 2026-11-24:
 
@@ -142,7 +142,7 @@ How large Rust workspaces run their tasks and pin their tools, from each reposit
 - None of those uses cargo-make
 - `rust-toolchain.toml` pins channel 1.100.0 in Biome, oxc, Rolldown, Restate, and uv, 1.100 in Temporal, and 1.88 in Turso
 - `temporalio/sdk-core` redirects to `temporalio/sdk-rust`
-- `.cargo/config.toml` sets `[registry] global-min-publish-age` to 3 days in Biome, 7 days in Restate, and 14 days in Temporal, and Temporal also sets `[resolver] incompatible-publish-age = "deny"`
+- `.cargo/config.toml` sets `[registry] global-min-publish-age` to 3 days in Biome, 7 days in Restate, and 14 days in Temporal, and Temporal sets `[resolver] incompatible-publish-age = "deny"`
 
 ## [08]-[BINDING_TOOLS_AND_DOCKER]
 
@@ -200,7 +200,7 @@ How large Rust workspaces run their tasks and pin their tools, from each reposit
 |  [07]   | Immutable actions       | Not released: the 2026-03-26 security roadmap lists immutable publishing of actions as future work, undated | <https://github.blog/news-insights/product-news/whats-coming-to-our-github-actions-2026-security-roadmap/> |
 |  [08]   | ARM32 hosted runners    | Jobs on ARM32 Linux and Windows end by 2026-12-08                                                           | <https://github.blog/changelog/2026-11-12-actions-for-arm32-linux-windows-retirement/>                     |
 
-- The lockfile is `.github/workflows/actions.lock`, generated with `gh actions-lock`, and an administrator can turn on a "Require lockfile" policy
+- The lockfile is `.github/workflows/actions.lock`, generated with `gh actions-lock`, and an administrator can enable a "Require lockfile" policy
 - Immutable releases, with protected tags and assets, are generally available since 2025-10-28 for any release, and no changelog entry names immutable actions — <https://github.blog/changelog/2025-10-28-immutable-releases-are-now-generally-available/>
 - Entries from 2026-11-14 to 2026-11-24 that touch Actions: RHEL 9 and 10 images for larger hosted runners generally available on 2026-11-19, and code coverage uploads refusing a report format other than Cobertura XML on 2026-11-23
 - A lack of YAML merge keys is reported by third parties alone
@@ -237,6 +237,6 @@ What exists in a prerelease and in no stable release:
 
 ## [13]-[UNVERIFIED]
 
-- Unverified: the date of a first .NET 12 preview, since neither release metadata, `dotnet/core`, nor NuGet holds one; a `12.0/releases.json` in .NET release metadata would settle it
-- Unverified: what rustc 1.101 stabilizes and its release date, since `RELEASES.md` holds no 1.101 section; that section on master would settle it
-- Unverified: whether bollard 0.22 raises its Engine API past 1.53, since its main branch still states 1.53; `src/docker.rs` at the 0.22.0 tag would settle it
+- Unverified: the date of a first .NET 12 preview, since neither release metadata, `dotnet/core`, nor NuGet holds one; a `12.0/releases.json` in .NET release metadata settles it
+- Unverified: what rustc 1.101 stabilizes and its release date, since `RELEASES.md` holds no 1.101 section; that section on master settles it
+- Unverified: whether bollard 0.22 raises its Engine API past 1.53, since its main branch still states 1.53; `src/docker.rs` at the 0.22.0 tag settles it

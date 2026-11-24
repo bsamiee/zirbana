@@ -52,7 +52,7 @@ Every builder a consumer calls on the declare and test planes. A module of "None
 - The six vendor modules of the sketches stand for whichever vendors a project uses (SHAPE:3)
 - `postgres` is called as a request (`postgres({...})`, SHAPE:173) and passed uncalled as a member (`instance(postgres, ...)`, SHAPE:124), where the member `rustfs` is called (`rustfs()`, SHAPE:122)
 - Python takes positionals and then keyword arguments, and C# names each builder in PascalCase with named arguments (SHAPE:564-573, 593, 595)
-- Each command is also a call of the declaring package and a tool an agent can call (SHAPE:386), and only `sandbox` and `emit` are drawn as calls: `plan`, `apply`, `up`, `generate`, `connect`, `logs`, and `exec` have no call drawn (SHAPE:366-376)
+- Each command is a call of the declaring package and a tool an agent can call (SHAPE:386), and only `sandbox` and `emit` are drawn as calls: `plan`, `apply`, `up`, `generate`, `connect`, `logs`, and `exec` have no call drawn (SHAPE:366-376)
 - `zirbana.schema.json` states per builder its name, module, positional fields, reference fields and their kind, closed sets, defaults, the forms that support each option, and a member's outputs (ARCH:196)
 
 Builders of the worker library, which no document carries: its link to a backend is plain data, and nothing of a worker reaches a deploy (SHAPE:464, 516).
@@ -69,7 +69,7 @@ Builders of the worker library, which no document carries: its link to a backend
 
 ## [02]-[FIELDS]
 
-Rule [08] of `SHAPE.md` section 02 states that identity and source are required and every other field has a default (SHAPE:54), and `DESIGN.md` states that each field has a default (DESIGN:82). A [REQUIRED] cell of "Unstated" means no line says whether that field may be left out. A [REFERS_TO] cell names the kind a field holds by passing a value, under rule [02] (SHAPE:48).
+Rule [08] of `SHAPE.md` section 02 states that identity and source are required and every other field has a default (SHAPE:54), and `DESIGN.md` states that each field has a default (DESIGN:82). A [REQUIRED] cell of "Unstated" means no line says whether that field can be left out. A [REFERS_TO] cell names the kind a field holds by passing a value, under rule [02] (SHAPE:48).
 
 ### [02.1]-[BACKEND]
 
@@ -349,7 +349,7 @@ These fields belong to the worker library and reach no document (SHAPE:464, 516)
 
 | [INDEX] | [IDENTITY]                             | [FORMED_AS]                                                                                  | [SOURCE]                                  |
 | :-----: | :------------------------------------- | :------------------------------------------------------------------------------------------- | :---------------------------------------- |
-|  [01]   | Backend, `"backend": "<name>"`         | The backend's name, bare                                                                     | SHAPE:581, document.rs:51                 |
+|  [01]   | Backend, `"backend": "<name>"`         | The backend's name, unqualified                                                              | SHAPE:581, document.rs:51                 |
 |  [02]   | `machine:web`                          | `machine:` and the machine's name                                                            | SHAPE:582                                 |
 |  [03]   | `app:portfolio`                        | `app:` and the app's name                                                                    | SHAPE:583                                 |
 |  [04]   | `environment:production`               | `environment:` and the environment's name                                                    | SHAPE:585                                 |
@@ -372,7 +372,7 @@ These fields belong to the worker library and reach no document (SHAPE:464, 516)
 |  [21]   | A name a writer chooses                | A lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most | SHAPE:105, DESIGN:1249, document.rs:54-59 |
 
 - A name becomes a host name, a unit name, and a label (SHAPE:105, document.rs:29)
-- One `Name` type serves every kind in the code, so a machine name passes where an app name is wanted, and ids branded by kind are open for phase [03] (STANDARD:175)
+- One `Name` type serves every kind in the code, and a machine name passes where an app name is wanted, and ids branded by kind are open for phase [03] (STANDARD:175)
 - Container, daemon, zone, route, and place rows have no document id drawn (SHAPE:578-586)
 
 ## [05]-[REFUSALS]
@@ -465,7 +465,7 @@ Rules whose subjects are two or more fields, at any stage. `STANDARD.md` states 
 |  [18]   | A stateful instance's changed machine or form needs a stated move           | `on`, `forms`, `hosting`, stored state            | Planning             | SHAPE:318                   |
 |  [19]   | Only a second instance of one member states `serves`, with no refusal named | `serves`, `instances`                             | None                 | SHAPE:150, DESIGN:154       |
 |  [20]   | Any environment with machines needs `store`, with no refusal named          | `account.store`, `machines`                       | None                 | SHAPE:109, DESIGN:1078      |
-|  [21]   | Under `'cluster'` an account also states `registry`, with no refusal named  | `account.registry`, `scheduling`                  | None                 | SHAPE:111, DESIGN:885       |
+|  [21]   | Under `'cluster'` an account states `registry`, with no refusal named       | `account.registry`, `scheduling`                  | None                 | SHAPE:111, DESIGN:885       |
 |  [22]   | A machine is in one environment, with no refusal named                      | `machines` of every environment                   | None                 | SHAPE:152, DESIGN:149       |
 |  [23]   | `set` names settings of that app, with no refusal named                     | `set`, `settings` of an app                       | None                 | SHAPE:336, 341              |
 
@@ -548,7 +548,7 @@ Values written as text with a unit or a format, and what the specs state of each
 
 ## [07]-[GAPS]
 
-What the specs leave unstated that a type must decide. No row fills its gap.
+What the specs leave unstated that a type must decide.
 
 | [INDEX] | [GAP]                                                                                                                                                              | [TOUCHED_AT]                                                   |
 | :-----: | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------- |
@@ -558,13 +558,13 @@ What the specs leave unstated that a type must decide. No row fills its gap.
 |  [04]   | The module of `python`, `dotnet`, `rust`, `files`, `image`, `ephemeral`, `stable`, `instance`, `place`, `route`, `set`, `part`, `sandbox`, and each member builder | SHAPE:122, 124, 167, 189-194, 229, 279, 291-293, 336, 352, 386 |
 |  [05]   | Request builders of SQLite, DuckDB, ClickHouse, and durable key-value data                                                                                         | DESIGN:225-227, 350                                            |
 |  [06]   | Options of `bucket`, `cache`, `stream`, and `queue` requests                                                                                                       | SHAPE:174, DESIGN:258                                          |
-|  [07]   | Which requests take a name, and where a name sits when a request also takes options                                                                                | SHAPE:169, 214                                                 |
+|  [07]   | Which requests take a name, and where a name sits when a request takes options                                                                                     | SHAPE:169, 214                                                 |
 |  [08]   | Options a member takes under `members`, and the values of a "tuned" instance                                                                                       | SHAPE:138, 159, DESIGN:260                                     |
 |  [09]   | Where `keep` of a self-hosted part is written: on `instance`, on a member value, or elsewhere                                                                      | SHAPE:272, DESIGN:106, 659                                     |
 |  [10]   | Whether `instance` takes `lifetime`, where lifetime "sits on an instance"                                                                                          | DESIGN:957, 963, 1161, SHAPE:124                               |
 |  [11]   | Fields `local` takes beyond `docker`, `containers`, and `daemons`, where `local` "is an environment"                                                               | SHAPE:232, 262, DESIGN:93, 547                                 |
 |  [12]   | Fields of `docker` of `local` for mounts and ports, the default size, and the words `start` takes beyond `'login'`                                                 | SHAPE:233, DESIGN:481, 490, 649                                |
-|  [13]   | Whether a writer may name an environment `local`                                                                                                                   | SHAPE:62, 262, DESIGN:701                                      |
+|  [13]   | Whether a writer can name an environment `local`                                                                                                                   | SHAPE:62, 262, DESIGN:701                                      |
 |  [14]   | Default lifetime of a declared container: DESIGN:107 points to section 11, whose table has no declared-container row                                               | DESIGN:107, 959-967, SHAPE:279                                 |
 |  [15]   | Default `restart` of an ephemeral declared container, given rule [01] of section 05.4                                                                              | SHAPE:281, DESIGN:632, 658, 662                                |
 |  [16]   | Docker's reading of `start: 'manual'`, which the keep table gives for launchd and systemd alone                                                                    | DESIGN:631, 662                                                |
@@ -593,8 +593,8 @@ What the specs leave unstated that a type must decide. No row fills its gap.
 |  [39]   | Fields of vendor values and whether each is required: `hetzner.server`, `github.repository`, `tailscale.tailnet`, `cloudflare.r2`                                  | SHAPE:85, 90, 92, 121                                          |
 |  [40]   | Default of `servers` with several machines under `'cluster'` and none stated                                                                                       | SHAPE:134, 317                                                 |
 |  [41]   | How a form value names the category it serves, and two form values for one category                                                                                | SHAPE:121, 135, DESIGN:185                                     |
-|  [42]   | Whether `members` may list two members of one category                                                                                                             | SHAPE:136, 159                                                 |
-|  [43]   | Whether `machines` of a named environment may be empty                                                                                                             | SHAPE:130                                                      |
+|  [42]   | Whether `members` can list two members of one category                                                                                                             | SHAPE:136, 159                                                 |
+|  [43]   | Whether `machines` of a named environment can be empty                                                                                                             | SHAPE:130                                                      |
 |  [44]   | Default and further words of `renew`                                                                                                                               | SHAPE:279, 280, 386                                            |
 |  [45]   | `structure` as text or `{ folder, allow }`, and the list of hazard kinds                                                                                           | SHAPE:216, 217, DESIGN:421                                     |
 |  [46]   | Extension names as packages (pgvector) or as extensions (`vector`)                                                                                                 | SHAPE:173, DESIGN:395                                          |
@@ -617,7 +617,7 @@ Each row quotes both sides. Where a row can be read without conflict, its readin
 |  [05]   | A source names a build output      | SHAPE:199: "A source names the app's project folder on a named base, never a build output", and DESIGN:728 the same                                               | SHAPE:210: "`files(folder, { from })` serves the named output folder of a base's build", and DESIGN:741: "The output folder of a base's build"                    | The rule binds the base value inside `from`, and `files` alone names an output, or the two lines conflict                                                                                                 |
 |  [06]   | Base folder of a path in a source  | SHAPE:198: "A path in a source value is read from the repository's root, where the definition sits"                                                               | SHAPE:193: `files('dist', { from: node('./apps/docs') })`, where `'dist'` is "the named output folder of a base's build" (SHAPE:210)                              | `'dist'` is `<root>/dist` by SHAPE:198, or the output folder of the build of `./apps/docs` by SHAPE:210                                                                                                   |
 |  [07]   | `schema`                           | SHAPE:598: "A document carries the version of its schema, the release that printed it, and the engine refuses any release but its own"                            | DESIGN:1250: "A document states the release that printed it as `schema`", and document.rs:48-49 holds one `schema` field                                          | SHAPE:598 names one value twice in apposition, which DESIGN:1250 and the code match, or two values. ARCH:211 says "A schema version field" and supports either                                            |
-|  [08]   | A function in a declaration        | SHAPE:51: "No function, class instance, or open handle sits in a declaration"                                                                                     | SHAPE:124: `instance(postgres, 'main', { on: box, major: 19 })` passes the builder `postgres` uncalled                                                            | The kernel prints the function as a member word, so no function reaches the document, or the sketch breaks rule [05]                                                                                      |
+|  [08]   | A function in a declaration        | SHAPE:51: "No function, class instance, or open handle sits in a declaration"                                                                                     | SHAPE:124: `instance(postgres, 'main', { on: box, major: 19 })` passes the builder `postgres` uncalled                                                            | The kernel prints the function as a member word, and no function reaches the document, or the sketch breaks rule [05]                                                                                     |
 |  [09]   | Whether `files` is a base          | SHAPE:64: "Base is what an app's source names: `node`, `python`, `dotnet`, `rust`, or `files`"                                                                    | DESIGN:52: a base is an "Ecosystem an app's source names, with its package manager and base image", and SHAPE:411 lists accessors for four bases, without `files` | `files` is a base with no package manager and no accessor, or a source that is no base, as DESIGN:741 gives it "That base's own" build through `from`                                                     |
 |  [10]   | Default of `forms`                 | SHAPE:135: `forms` default "None"                                                                                                                                 | DESIGN:97: "`forms`, `members`, `backup`" with default "Catalog defaults, and no backup"                                                                          | DESIGN:97 gives one default per field and leaves `forms` out, or gives `forms` the catalog default                                                                                                        |
 |  [11]   | Wording of the name rule           | SHAPE:105: "a lowercase letter, then lowercase letters, digits, and inner hyphens"                                                                                | document.rs:14: "a name: a letter, then lowercase letters, digits, and inner hyphens", where the check at document.rs:56 takes `a` to `z` first                   | The refusal's text drops "lowercase", and the check matches SHAPE:105                                                                                                                                     |
