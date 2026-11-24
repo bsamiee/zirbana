@@ -114,6 +114,7 @@ flowchart LR
 - A phase is front work once, rebuild work once, and deepen work as often as a weakness is named
 - A lane owns a file while it works: rebuild opens no file the front lane has open, and waits for the phase to land
 - The rebuild is done by a reader that did not write the phase, given the code and the two skills and never the author's reasons
+- One to four agents work at a time in one checkout, each owning named files, and the session that directs them runs the gate and commits each lane
 - A rebuild that leaves the census where it was states why in its commit
 - Each lane of each phase is one commit when its gate is green, named for its phase and lane (`Phase 01 front: ...`), and loose work beside it is committed with it
 - Committing waits on nothing but a green gate: no approval, no batch, and a commit is never held for a later one

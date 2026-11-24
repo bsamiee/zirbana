@@ -24,3 +24,12 @@ At the start of a session and after each compaction of context, before any edit:
 - Section 06 of `docs/STANDARD.md` is updated in the commit that lands a lane
 - A landed lane is the moment to stop and compare: reread the specs the phase rests on, and correct a document only where it and the code differ
 - A focused second reading of landed files by another model (`delegate:antigravity`, `delegate:codex`) feeds the rebuild and deepen lanes
+
+## [03]-[TEAM]
+
+- One to four fresh agents work at a time, each on one scoped task: the front lane, one rebuild of named files, one deepen of a named weakness, or one reading that returns facts
+- Agents work in this checkout, never in a worktree: a brief names the files an agent owns, and no two running agents own one file
+- An agent runs the checks of its own crate (`cargo clippy -p`, `cargo nextest run -p`), and leaves the full gate, the census, and the commit to the session that directs it
+- An agent never runs `git add -A`, `git commit`, or a command that rewrites files it does not own
+- The directing session reads every returned diff line by line against `docs/STANDARD.md`, runs `mise run gate`, and commits each lane on its own
+- Every landed file is rebuilt once by a reader that did not write it, and section 06 of `docs/STANDARD.md` shows which are still owed
