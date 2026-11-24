@@ -50,13 +50,13 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 | [INDEX] | [CONCERN]                              | [OWNER]                                  | [STANDING]                                                   |
 | :-----: | :------------------------------------- | :--------------------------------------- | :----------------------------------------------------------- |
 |  [01]   | Errors                                 | `thiserror`                              | In use                                                       |
-|   [02]  | Wire encode and decode, with field paths| `serde`, `serde_json`, `serde_path_to_error`| In use                                                       |
-|   [03]  | Snapshots, and cases as rows           | `insta`, `rstest`                        | In use                                                       |
+|  [02]   | Wire encode and decode, with field paths| `serde`, `serde_json`, `serde_path_to_error`| In use                                                       |
+|  [03]   | Snapshots, and cases as rows           | `insta`, `rstest`                        | In use                                                       |
 |  [04]   | Rust source as a syntax tree           | `syn`                                    | In use, in tests                                             |
 |  [05]   | Workspace members as Cargo resolves    | `cargo_metadata`                         | In use, in tests                                             |
 |  [06]   | File calls, and walks under ignore files | `fs-err`, `ignore`                     | In use, in tests                                             |
-|   [07]  | Operator impls and words of a fieldless enum| `derive_more`                            | In use                                                       |
-|   [08]  | Checked names and identifiers          | `nutype`, `newtype-uuid`                 | `nutype` in use, `newtype-uuid` named, phase 3               |
+|  [07]   | Words of a fieldless enum              | `derive_more`                            | In use                                                       |
+|  [08]   | Checked names and identifiers          | `nutype`, `newtype-uuid`                 | `nutype` in use, `newtype-uuid` named, phase 3               |
 |  [09]   | Time, durations, cron, sizes           | `jiff`, `croner`, `bytesize`             | Named, phase 1                                               |
 |  [10]   | Schema of the interface description    | `schemars`                               | Named, phase 2                                               |
 |  [11]   | Arguments and exit status              | `clap`, `sysexits`                       | Named, phase 1                                               |
@@ -127,10 +127,10 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 
 | [INDEX] | [PHASE]              | [BUILDS]                                                                                              | [FRONT] | [REBUILD] | [DEEPEN] |
 | :-----: | :------------------- | :---------------------------------------------------------------------------------------------------- | :------ | :-------- | :------- |
-|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                   | Landed  |           |          |
-|   [01]  | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                  | Landed  |           |          |
-|   [02]  | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens| Open    |           |          |
-|   [03]  | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors|         |           |          |
+|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                   | Landed  | Landed    |          |
+|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                  | Landed  |           |          |
+|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens| Open    |           |          |
+|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors|         |           |          |
 |  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                              |         |           |          |
 |  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                        |         |           |          |
 |  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                              |         |           |          |

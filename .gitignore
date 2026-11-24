@@ -6,3 +6,4 @@ __pycache__/
 /packages/dotnet/*/bin/
 /packages/dotnet/*/obj/
 .claude/settings.local.json
+.claude/worktrees/

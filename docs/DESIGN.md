@@ -1246,8 +1246,8 @@ Decisions of `BRIEF.md` section 10 govern. Decided for the model, each with its 
 |  [89]   | Which files reach an image is each base's own packaging rule                                                                                     | Each ecosystem states it already (build-input research, 2026-11-14)                                                                 |
 |  [90]   | In a Jujutsu workspace the snapshot is the tree of its working-copy commit                                                                       | That tree keeps a user's own tracking settings (build-input research, 2026-11-14)                                                   |
 |  [91]   | Git is on the deploying computer and in a machine's baseline                                                                                     | A builder fetches with it, and equal snapshots give equal `COPY` keys on any client (build-input research, 2026-11-14)              |
-|   [92]  | A name a writer chooses is a letter, then lowercase letters, digits, and inner hyphens, 63 characters at most                                    | It becomes a host name of a route, a unit name, and a label, and this rule is the one all three accept (phase 01, 2026-11-24)       |
-|   [93]  | A document states the release that printed it as `schema`, and the engine refuses any release but its own                                        | The engine arrives inside the declaring package at one version, and nothing is written for an older one (phase 01, 2026-11-24)      |
+|  [92]   | A name a writer chooses is a letter, then lowercase letters, digits, and inner hyphens, 63 characters at most                                    | It becomes a host name of a route, a unit name, and a label, and this rule is the one all three accept (phase 01, 2026-11-24)       |
+|  [93]   | A document states the release that printed it as `schema`, and the engine refuses any release but its own                                        | The engine arrives inside the declaring package at one version, and nothing is written for an older one (phase 01, 2026-11-24)      |
 
 ## [17]-[SOURCES]
 
