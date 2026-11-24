@@ -11,6 +11,8 @@
 //!   output
 //! - `kept(scope, home, own)`: where the engine keeps one of its own files, an `Own`: its folder, a daemon's log, or its environment file
 //! - `renewed(deadline, now, time)`: a renewal at an instant
+//! - `renewal(record, deadline, container, stats, now)`: the deadline file a sweep writes, a `Record`, from the file it read, the label's deadline,
+//!   the container's `zirbana.time` label, and a one-shot `stats` (decisions 226 to 228)
 //!
 //! `property_list` and `unit` write what the resolver leaves to the host where a daemon states none: a default `PATH`, the engine's folder as its
 //! folder, and no user (decision 391). No stage writes a default stop signal, so a unit states `KillSignal=` only where the daemon states a signal,
@@ -24,19 +26,20 @@
 //! - The two refusals of decision 383, which the next landing over `crates/document` writes: a program holding `/` past its first character, a
 //!   `Value` refusal at its path, and a program that differs from its uploaded file's name, a refusal at check
 //! - The pure parts of the driver slice: `zirbana.colima` (decision 209), `zirbana.tend` (decisions 49, 250, 251), the domain and folder of a job
-//!   (decision 231), removal by prefix (decision 240), the paths of an uploaded binary, the engine's own copy, and a deadline file (decisions 226,
-//!   241, 383), the first deadline and expiry at an instant (decisions 226, 252), and traffic renewal (decisions 20, 50, 228)
+//!   (decision 231), removal by prefix (decision 240), the paths of an uploaded binary and the engine's own copy (decisions 241, 383), and expiry at
+//!   an instant (decision 252)
 
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use bollard_stubs::models::{ContainerNetworkStats, ContainerStatsResponse, ContainerSummary};
 use jiff::{SignedDuration, Span, Timestamp, ToSpan as _};
 use proptest::prelude::{Strategy as _, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope, decoded};
-use zirbana_planner::supervisor::{Own, Status, Unit, kept, property_list, renewed, status, unit};
+use zirbana_planner::supervisor::{Own, Record, Status, Unit, kept, property_list, renewal, renewed, status, unit};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{Duration, Name};
 
@@ -512,8 +515,10 @@ fn every_signal_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
 #[case::log_under_system_scope(Scope::System, LINUX_HOME, Own::Log { name: "zirbana.tools.home.exporter" }, "/var/lib/zirbana/logs/zirbana.tools.home.exporter.log")]
 #[case::environment_file_under_user_scope(Scope::User, LINUX_HOME, Own::Environment { name: "zirbana.tools.local.sync" }, "/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env")]
 #[case::environment_file_under_system_scope(Scope::System, LINUX_HOME, Own::Environment { name: "zirbana.tools.home.exporter" }, "/var/lib/zirbana/daemons/zirbana.tools.home.exporter.env")]
+#[case::deadline_under_user_scope(Scope::User, MAC_HOME, Own::Deadline { name: "zirbana.tools.local.search" }, "/Users/dev/.zirbana/deadlines/zirbana.tools.local.search")]
+#[case::deadline_under_system_scope(Scope::System, LINUX_HOME, Own::Deadline { name: "zirbana.tools.home.search" }, "/var/lib/zirbana/deadlines/zirbana.tools.home.search")]
 fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[case] home: &str, #[case] own: Own<'_>, #[case] want: &str) {
-    assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [236], [239]: home {home}, want {want}");
+    assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [226], [236], [239]: home {home}, want {want}");
 }
 
 // --- [LIFETIME]
@@ -547,6 +552,84 @@ fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(
     let last = Timestamp::MAX.checked_sub(SignedDuration::from_secs(2))?;
     assert_eq!(renewed(deadline, last, time)?, Some(Timestamp::MAX), "DESIGN [227]: 2 seconds after {last}, 10 past the deadline");
     assert_eq!(renewed(deadline, last.checked_add(SignedDuration::from_nanos(1))?, time).ok(), None, "DESIGN [227]: a nanosecond later");
+    Ok(())
+}
+
+#[rstest]
+#[case::no_bytes_yet(r#"{"deadline":"2026-11-26T10:00:00Z","received":0}"#, Record { deadline: Timestamp::constant(1_795_687_200, 0), received: 0 })]
+// `u64::MAX` bytes, the counter Docker's `rx_bytes` holds.
+#[case::most_bytes(r#"{"deadline":"2027-01-01T00:00:00Z","received":18446744073709551615}"#, Record { deadline: Timestamp::constant(1_798_761_600, 0), received: u64::MAX })]
+fn deadline_file_holds_the_deadline_and_the_bytes_received(#[case] file: &str, #[case] want: Record) -> Result<(), Box<dyn Error>> {
+    assert_eq!(serde_path_to_error::deserialize::<_, Record>(&mut serde_json::Deserializer::from_str(file))?, want, "DESIGN [226], the plan's 04.7[02]: {file}");
+    Ok(())
+}
+
+/// A listed container renewed by `activity` whose `zirbana.time` label holds this text (decision 212).
+fn summary(time: &str) -> ContainerSummary {
+    let labels = [("zirbana.lifetime", "expiring"), ("zirbana.renew", "activity"), ("zirbana.time", time)].map(|(key, value)| (key.to_owned(), value.to_owned()));
+    ContainerSummary { names: Some(vec!["/zirbana.tools.local.search".to_owned()]), labels: Some(labels.into_iter().collect()), ..ContainerSummary::default() }
+}
+
+/// A one-shot `stats` of a container: no networks, or each network with the bytes it received and sent.
+fn stats(networks: Option<&[(&str, u64, u64)]>) -> ContainerStatsResponse {
+    let networks = networks.map(|networks| {
+        networks.iter().map(|(name, received, sent)| ((*name).to_owned(), ContainerNetworkStats { rx_bytes: Some(*received), tx_bytes: Some(*sent), ..ContainerNetworkStats::default() })).collect()
+    });
+    ContainerStatsResponse { networks, ..ContainerStatsResponse::default() }
+}
+
+/// A deadline file of 2026-11-24T10:00:00Z, written when the container had received 1000 bytes, of a container renewed by one hour, whose label's
+/// deadline of 2026-11-26T10:00:00Z the file's replaces.
+#[rstest]
+// A container with no network is never renewed by traffic, its networks absent or empty (the plan's 04.7[03]).
+#[case::networks_absent(None, "2026-11-24T09:30:00Z", None)]
+#[case::networks_empty(Some(&[][..]), "2026-11-24T09:30:00Z", None)]
+#[case::bytes_unchanged(Some(&[("zirbana.tools.local", 1000, 50)][..]), "2026-11-24T09:30:00Z", None)]
+// The bytes of every network are summed: 600 and 400 are the 1000 of the record (DESIGN [228]).
+#[case::bytes_unchanged_across_two_networks(Some(&[("zirbana.tools.local", 600, 50), ("bridge", 400, 50)][..]), "2026-11-24T09:30:00Z", None)]
+// Sent bytes renew nothing, since a container that polls out would renew itself (DESIGN [228]).
+#[case::sent_bytes_alone_changed(Some(&[("zirbana.tools.local", 1000, 99_999)][..]), "2026-11-24T09:30:00Z", None)]
+// One packet of 70 bytes reached an idle container on a bridge every few minutes (`research/this-computer.md` 04[21]).
+#[case::an_idle_packet(Some(&[("zirbana.tools.local", 1070, 50)][..]), "2026-11-24T09:30:00Z", None)]
+// "more than 16 KiB" above the record (DESIGN [228]): 16384 bytes above is none, and one byte past it renews.
+#[case::at_the_floor(Some(&[("zirbana.tools.local", 17_384, 50)][..]), "2026-11-24T09:30:00Z", None)]
+#[case::a_byte_past_the_floor(Some(&[("zirbana.tools.local", 17_385, 50)][..]), "2026-11-24T09:30:00Z", Some(("2026-11-24T10:30:00Z", 17_385)))]
+#[case::past_the_floor_across_two_networks(Some(&[("zirbana.tools.local", 10_000, 50), ("bridge", 7_385, 50)][..]), "2026-11-24T09:30:00Z", Some(("2026-11-24T10:30:00Z", 17_385)))]
+// A restart starts the counters again, so a lower count is a new baseline that renews nothing (DESIGN [228]).
+#[case::fewer_bytes(Some(&[("zirbana.tools.local", 200, 50)][..]), "2026-11-24T09:30:00Z", Some(("2026-11-24T10:00:00Z", 200)))]
+// Now plus an hour is the deadline itself, which `renewed` writes nothing for (DESIGN [227]).
+#[case::past_the_floor_while_the_deadline_is_an_hour_away(Some(&[("zirbana.tools.local", 17_385, 50)][..]), "2026-11-24T09:00:00Z", None)]
+fn traffic_renews_a_deadline_when_the_bytes_received_pass_the_floor(
+    #[case] networks: Option<&[(&str, u64, u64)]>,
+    #[case] now: Timestamp,
+    #[case] want: Option<(&str, u64)>,
+) -> Result<(), Box<dyn Error>> {
+    let record = Record { deadline: "2026-11-24T10:00:00Z".parse()?, received: 1000 };
+    let want = want.map(|(deadline, received)| deadline.parse().map(|deadline| Record { deadline, received })).transpose()?;
+    let label = "2026-11-26T10:00:00Z".parse()?;
+    assert_eq!(renewal(Some(&record), label, &summary("1h"), &stats(networks), now)?, want, "DESIGN [227], [228]: networks {networks:?}, now {now}");
+    Ok(())
+}
+
+#[rstest]
+// A first sweep records the label's deadline and the bytes its interface took as it came up, and renews nothing (DESIGN [228]).
+#[case::bytes_of_an_interface_come_up(1432)]
+#[case::bytes_past_any_floor(99_999)]
+fn first_sweep_records_the_labels_deadline_and_renews_nothing(#[case] received: u64) -> Result<(), Box<dyn Error>> {
+    let label: Timestamp = "2026-11-24T10:00:00Z".parse()?;
+    let observed = renewal(None, label, &summary("1h"), &stats(Some(&[("zirbana.tools.local", received, 50)])), "2026-11-24T09:30:00Z".parse()?)?;
+    assert_eq!(observed, Some(Record { deadline: label, received }), "DESIGN [228]: no deadline file, {received} bytes");
+    Ok(())
+}
+
+#[test]
+fn renewal_reads_its_time_from_the_label() -> Result<(), Box<dyn Error>> {
+    let (record, label, now) = (Record { deadline: "2026-11-24T10:00:00Z".parse()?, received: 1000 }, "2026-11-26T10:00:00Z".parse()?, "2026-11-24T09:30:00Z".parse()?);
+    let traffic = stats(Some(&[("zirbana.tools.local", 17_385, 50)]));
+    // DESIGN [212], [227]: now plus the label's hour and a half.
+    let want = Record { deadline: "2026-11-24T11:00:00Z".parse()?, received: 17_385 };
+    assert_eq!(renewal(Some(&record), label, &summary("1h 30m"), &traffic, now)?, Some(want), "`zirbana.time` of `1h 30m`");
+    assert!(renewal(Some(&record), label, &summary("soon"), &traffic, now).is_err(), "`zirbana.time` of `soon`");
     Ok(())
 }
 

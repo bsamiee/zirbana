@@ -9,12 +9,15 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use jiff::Timestamp;
+use bollard_stubs::models::{ContainerStatsResponse, ContainerSummary};
+use jiff::{Span, Timestamp};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use zirbana_document::{Daemon, Limits, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Attempts, Duration, Name, Ready, Restart, Size, Stop};
+use zirbana_types::{Attempts, Duration, Name, Ready, Refusal, Restart, Size, Stop};
+
+use crate::docker::TIME;
 
 /// A daemon's service unit, and the environment file it names.
 #[derive(Debug)]
@@ -59,6 +62,24 @@ pub enum Own<'name> {
     Log { name: &'name str },
     /// A daemon's variables, as systemd reads them.
     Environment { name: &'name str },
+    /// The renewed deadline of an expiring container, by Docker's name for it (decision 226).
+    Deadline { name: &'name str },
+}
+
+/// The deadline file of an expiring container: its deadline, and the bytes it had received when a sweep last wrote it (decision 226).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Record {
+    pub deadline: Timestamp,
+    pub received: u64,
+}
+
+/// What fails a renewal: a `zirbana.time` label that states no time above zero, or jiff's refusal of that label's text or of the deadline it gives.
+#[derive(Debug, thiserror::Error)]
+pub enum RenewalError {
+    #[error(transparent)]
+    Time(#[from] Refusal),
+    #[error(transparent)]
+    Jiff(#[from] jiff::Error),
 }
 
 /// The property list of a daemon, as `plutil -convert xml1` writes it: the XML declaration, Apple's doctype, tab indentation, and each dictionary
@@ -246,6 +267,7 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Own::Folder => folder,
         Own::Log { name } => folder.join(format!("logs/{name}.log")),
         Own::Environment { name } => folder.join(format!("daemons/{name}.env")),
+        Own::Deadline { name } => folder.join(format!("deadlines/{name}")),
     }
 }
 
@@ -256,6 +278,25 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
 pub fn renewed(deadline: Timestamp, now: Timestamp, time: Duration) -> Result<Option<Timestamp>, jiff::Error> {
     let later = now.checked_add(*time.as_ref())?;
     Ok((later.duration_since(deadline) > *time.as_ref() / 20).then_some(later))
+}
+
+/// The record a sweep writes for an expiring container that traffic renews, or none where it writes nothing (decision 228).
+///
+/// It reads the container's deadline file where one is held, the `deadline` of its label, the time of its `zirbana.time` label, and a one-shot
+/// `stats`. With no file it records that deadline and the bytes received, summed over the container's networks. With a file it records the file's
+/// deadline beside a count below the file's, a new baseline, renews by `renewed` past 16 KiB above the file's count, and writes nothing otherwise.
+/// A container with no network in its `stats` is never renewed by traffic, and a first sweep of one records nothing, as a container with no time
+/// label renews by nothing.
+pub fn renewal(record: Option<&Record>, deadline: Timestamp, container: &ContainerSummary, stats: &ContainerStatsResponse, now: Timestamp) -> Result<Option<Record>, RenewalError> {
+    let networks = stats.networks.iter().flatten().map(|(_, network)| network.rx_bytes.unwrap_or_default());
+    let Some(received) = networks.reduce(u64::saturating_add) else { return Ok(None) };
+    Ok(match (record, container.labels.as_ref().and_then(|labels| labels.get(TIME))) {
+        (None, _) => Some(Record { deadline, received }),
+        (Some(held), _) if received < held.received => Some(Record { deadline: held.deadline, received }),
+        (Some(held), _) if received - held.received <= 16 * 1024 => None,
+        (Some(held), Some(time)) => renewed(held.deadline, now, Duration::try_from(time.parse::<Span>()?)?)?.map(|renewed| Record { deadline: renewed, received }),
+        (Some(_), None) => None,
+    })
 }
 
 /// A daemon's name, `zirbana.<backend>.<environment>.<name>`, as launchd label and unit name (section 08.4).

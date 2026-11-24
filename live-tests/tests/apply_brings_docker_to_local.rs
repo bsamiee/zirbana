@@ -64,7 +64,7 @@ async fn planned_of(docker: &Docker, document: &Document) -> Result<Result<[Vec<
     };
     let containers = resolved(document, system).map_err(|refusals| format!("refused at resolve: {refusals:?}"))?.containers;
     let wanted = stream::iter(containers)
-        .then(async |container| Ok::<_, Box<dyn Error>>(wanted(&document.backend, &container, system, &digest(docker, &container.image).await?)?))
+        .then(async |container| Ok::<_, Box<dyn Error>>(wanted(&document.backend, &container, system, &digest(docker, &container.image).await?, None)?))
         .try_collect::<Vec<_>>()
         .await?;
     let (held, networks, listed) = observed(docker, &document.backend).await?;

@@ -1985,9 +1985,14 @@ name = "zirbana-drivers"
 version = "0.0.0"
 dependencies = [
  "bollard",
+ "fs-err",
  "futures",
  "hyper",
  "hyper-util",
+ "jiff 1.0.2",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
  "thiserror",
  "tokio",
  "zirbana-planner",

@@ -71,7 +71,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let wanted = wanted(&document.backend, &container, Os::Linux, "unread")?;
+    let wanted = wanted(&document.backend, &container, Os::Linux, "unread", None)?;
     let ports = format!("{backend}-ports");
     let script = "nc -lk -p 9002 -e true & socat TCP-LISTEN:9003,fork,reuseaddr,linger=0 EXEC:true & sleep 3; exec nc -lk -p 9006 -e true";
     let server = ContainerCreateBody {

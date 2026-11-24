@@ -1,7 +1,7 @@
 //! Each container of `local` on Docker, over Docker's own models.
 //!
-//! Its name and create body, the config hash its labels carry, the bridge network of its project, and the changes that bring what a driver observed
-//! to what is wanted, in the steps that carry them out.
+//! Its name and create body, the config hash and the deadline its labels carry, the bridge network of its project, and the changes that bring what a
+//! driver observed to what is wanted, in the steps that carry them out.
 
 use core::iter;
 use std::collections::{BTreeSet, HashMap};
@@ -10,6 +10,7 @@ use bollard_stubs::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Network, NetworkCreateRequest,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use sha2::{Digest as _, Sha256};
 use zirbana_document::Container;
@@ -23,6 +24,8 @@ const CONFIG_HASH: &str = "zirbana.config-hash";
 const IMAGE: &str = "zirbana.image";
 const LIFETIME: &str = "zirbana.lifetime";
 const RENEW: &str = "zirbana.renew";
+pub(crate) const TIME: &str = "zirbana.time";
+const DEADLINE: &str = "zirbana.deadline";
 
 /// One container as the driver creates it.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,12 +79,15 @@ pub enum Change {
 }
 
 /// The name and create body of one resolved container of `local`, pulled at `digest`, under the defaults of `DESIGN.md` sections 07.1 and 08.2.
-pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &str) -> Result<Wanted, serde_json::Error> {
+///
+/// A `deadline`, which `carried` gives an expiring container, is its label `zirbana.deadline` in RFC 3339 in UTC (decision 226), and a stated
+/// `renew` takes its time beside it as `zirbana.time` in jiff's friendly form, which a sweep renews by (decision 212).
+pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, serde_json::Error> {
     let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port: _, on: _ } = container;
     let (project, network) = (project(backend), network(backend).name);
     let (renew, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),
-        Lifetime::Expiring { time: _, renew } => (*renew, None),
+        Lifetime::Expiring { time, renew } => (renew.map(|renew| (renew, time)), None),
         Lifetime::Stable => (None, None),
     };
     // Docker counts a health check's times in nanoseconds, and an `i64` past them saturates, which the canonicalizer refuses as past 2^53.
@@ -131,10 +137,23 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &
         }),
         ..ContainerCreateBody::default()
     };
-    let name = format!("zirbana.{project}.{}", id.name);
     let labels = [(PROJECT, project), ("zirbana.name", id.to_string()), (CONFIG_HASH, config_hash(&body)?), (IMAGE, digest.to_owned()), (LIFETIME, lifetime.to_string())];
-    let labels = iter::chain(labels, renew.map(|renew| (RENEW, renew.to_string()))).map(|(key, value)| (key.to_owned(), value)).collect();
-    Ok(Wanted { name, body: ContainerCreateBody { labels: Some(labels), ..body }, started: *start == Start::Boot, helper: helper(backend, container) })
+    let renewed = renew.into_iter().flat_map(|(renew, time)| [(RENEW, renew.to_string()), (TIME, format!("{:#}", time.as_ref()))]);
+    let labels = iter::chain(labels, renewed).chain(deadline.map(|deadline| (DEADLINE, deadline.to_string()))).map(|(key, value)| (key.to_owned(), value)).collect();
+    Ok(Wanted { name: name(backend, container), body: ContainerCreateBody { labels: Some(labels), ..body }, started: *start == Start::Boot, helper: helper(backend, container) })
+}
+
+/// The deadline `wanted` takes for a container at `now`, none where it is not expiring.
+///
+/// It is the `zirbana.deadline` label of the container Docker holds under its name where that label reads as an RFC 3339 instant, since a recreate
+/// must not extend a lifetime (decision 226), and `now` plus its time otherwise, for a create and for a held container made expiring from stable or
+/// labelled by another writer (decision 432).
+pub fn carried(backend: &Name, container: &Container<Keep>, observed: &[ContainerInspectResponse], now: Timestamp) -> Result<Option<Timestamp>, jiff::Error> {
+    let Lifetime::Expiring { time, renew: _ } = &container.lifetime else { return Ok(None) };
+    let name = name(backend, container);
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a held deadline that reads as no instant is another writer's, and the recreate takes a create's"))]
+    let held = observed.iter().find(|held| named(held) == Some(name.as_str())).and_then(|held| label(held, DEADLINE)?.parse().ok());
+    held.map_or_else(|| now.checked_add(*time.as_ref()), Ok).map(Some)
 }
 
 /// SHA-256 in lowercase hex over the RFC 8785 bytes of a create body, its labels, its restart policy, and each resource Docker changes in place
@@ -165,9 +184,6 @@ pub fn network(backend: &Name) -> NetworkCreateRequest {
 /// A held container differs by its labels or by a limit no update clears, which recreates it, or by its restart policy, which an update changes in
 /// place. No container of `local` states a resource, so each resource Docker holds past the zero it reports for an unset one is such a limit.
 pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network], listed: &[ContainerSummary]) -> Result<[Vec<Change>; 3], NEVec<HeldError>> {
-    // Docker's name for a held container, which its inspection writes after a `/`.
-    fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
-    fn label<'held>(held: &'held ContainerInspectResponse, key: &str) -> Option<&'held String> { held.config.as_ref()?.labels.as_ref()?.get(key) }
     let (project, network) = (project(backend), network(backend));
     let refused = wanted.iter().filter_map(|wanted| {
         let holder = listed.iter().find(|held| held.names.iter().flatten().any(|name| name.trim_start_matches('/') == wanted.name))?;
@@ -178,7 +194,7 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
     NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)?;
     let kept = wanted.iter().map(|wanted| {
         let Some(held) = observed.iter().find(|held| named(held) == Some(wanted.name.as_str())) else { return Change::Create(wanted.clone()) };
-        let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW].into_iter().any(|key| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
+        let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME].into_iter().any(|key| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
         let (host, restart_policy) = (held.host_config.as_ref(), wanted.body.host_config.as_ref().and_then(|host| host.restart_policy.clone()));
         match (relabelled || host.is_some_and(limited), host.and_then(|host| host.restart_policy.as_ref()) == restart_policy.as_ref()) {
             (true, _) => Change::Recreate(wanted.clone()),
@@ -203,6 +219,15 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
 
 /// `<backend>.local`, the project of a backend's `local` (decision 212).
 pub(crate) fn project(backend: &Name) -> String { format!("{backend}.local") }
+
+/// Docker's name for a container of `local`, `zirbana.<backend>.local.<name>` (decision 213).
+fn name(backend: &Name, container: &Container<Keep>) -> String { format!("zirbana.{}.{}", project(backend), container.id.name) }
+
+/// Docker's name for a held container, which its inspection writes after a `/`.
+fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
+
+/// The value of one label of a held container.
+fn label<'held>(held: &'held ContainerInspectResponse, key: &str) -> Option<&'held String> { held.config.as_ref()?.labels.as_ref()?.get(key) }
 
 /// Reads over each resource field of `ContainerUpdateBody`, which Docker changes in place of a host config beside its restart policy.
 macro_rules! resources {

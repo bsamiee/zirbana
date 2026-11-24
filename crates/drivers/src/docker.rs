@@ -2,6 +2,7 @@
 
 use core::future;
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,11 +21,13 @@ use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use zirbana_planner::docker::{Change, Wanted, network};
+use zirbana_planner::supervisor::RenewalError;
 use zirbana_resolver::Os;
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
 
+pub mod deadline;
 pub mod probe;
 
 /// What Docker refuses the engine, or fails at.
@@ -43,6 +46,11 @@ pub enum DriverError {
     /// A container started and not ready, which `apply` leaves as it is (decision 411).
     #[error("`{name}` is not ready by its `keep.ready`: {reason}")]
     Unready { name: String, reason: Unready },
+    /// An expiring container's deadline file, which a renewal could not read or write (decision 226).
+    #[error("the deadline file `{}`", file.display())]
+    Record { file: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Renewal(#[from] RenewalError),
     #[error(transparent)]
     Docker(Error),
 }

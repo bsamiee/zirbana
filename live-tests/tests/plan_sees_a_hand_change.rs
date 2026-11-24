@@ -58,7 +58,7 @@ fn search(case: &str) -> Result<(Name, Wanted), Box<dyn Error>> {
     };
     let resources = resolved(&document, system).map_err(|refusals| format!("refused at resolve: {refusals:?}"))?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| format!("{} containers where the document declares one", containers.len()))?;
-    Ok((document.backend.clone(), wanted(&document.backend, &container, system, DIGEST)?))
+    Ok((document.backend.clone(), wanted(&document.backend, &container, system, DIGEST, None)?))
 }
 
 /// The steps the planner plans from what the driver observes of a backend.

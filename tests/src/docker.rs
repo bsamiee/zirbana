@@ -2,8 +2,12 @@
 //! and the plan of each container from what is wanted and what a driver observed, with no Docker and no clock.
 //!
 //! Interface these tests are written against, in `zirbana_planner::docker`, over `bollard_stubs::models`:
-//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: Os, digest: &str) -> Result<Wanted, _>`: the name and
-//!   create body of one resolved container of `local`, pulled at `digest`
+//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted,
+//!   _>`: the name and create body of one resolved container of `local`, pulled at `digest`, an expiring one carrying its deadline as the label
+//!   `zirbana.deadline`, in RFC 3339 in UTC (decision 226), and a stated `renew` its time as `zirbana.time`, in jiff's friendly form (decision 212)
+//! - `carried(backend: &Name, container: &Container<Keep>, observed: &[ContainerInspectResponse], now: Timestamp) -> Result<Option<Timestamp>, jiff::Error>`:
+//!   the deadline `wanted` takes, none for a container that is not expiring, the readable `zirbana.deadline` label of the held container of its name, or
+//!   `now` plus its time (decision 432)
 //! - `Wanted { name: String, body: ContainerCreateBody, started: bool }`
 //! - `config_hash(body: &ContainerCreateBody) -> Result<String, _>`: decisions 214 and 215 of `DESIGN.md` section 16
 //! - `network(backend: &Name) -> NetworkCreateRequest`: the bridge network of `local`
@@ -19,7 +23,8 @@
 //! `local` states, so the plan updates a restart policy alone in place.
 //!
 //! Left open by the specs, and tested nowhere here:
-//! - The `zirbana.deadline` label of an expiring container (decision 226), which needs a clock that `wanted` does not take
+//! - A deadline given to a container that is not expiring, and none given to an expiring one
+//! - The text of a deadline holding a fraction of a second, which RFC 3339 writes with any count of digits
 //! - A `ready.within` below the 1 millisecond floor of Docker's health check
 //! - A held container of a wanted row under the temporary name of an interrupted recreate (decision 213)
 
@@ -32,6 +37,7 @@ use bollard_stubs::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
     NetworkingConfig, PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum,
 };
+use jiff::{Timestamp, ToSpan as _};
 use proptest::collection::{btree_map, hash_map, vec};
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, prop_assert, prop_assert_eq, prop_assert_ne, prop_oneof, proptest};
@@ -40,7 +46,7 @@ use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_document::{Container, Document, DocumentError, decoded};
-use zirbana_planner::docker::{Change, HeldError, Wanted, config_hash, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Wanted, carried, config_hash, network, planned, wanted};
 use zirbana_resolver::{Keep, Os, resolved};
 use zirbana_types::Name;
 
@@ -64,12 +70,38 @@ fn document(backend: &str, container: &str) -> Result<Document, DocumentError> {
     decoded(format!(r#"{{"schema":"{VERSION}","backend":"{backend}","local":{{"containers":[{container}]}}}}"#).as_bytes())
 }
 
-/// What the driver wants for the one container the resolver gives a document, under the document's backend, on a system, pulled at a digest: the
-/// only place the suite names the resolver's output, and it reads no field of it.
-fn wanted_of(document: &Document, system: Os, digest: &str) -> Result<Wanted, Box<dyn Error>> {
+/// The container `search` of backend `tools`, expiring two days after it is made.
+const EXPIRING: &str = r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d"}}}"#;
+
+/// The container `search` of backend `tools`, expiring two days after it is made and renewed by traffic.
+const RENEWED: &str = r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":"activity"}}}"#;
+
+/// 2026-11-26T10:00:00Z, as seconds since the epoch.
+const NOV_26: Timestamp = Timestamp::constant(1_795_687_200, 0);
+
+/// 2027-01-01T00:00:00Z, as seconds since the epoch.
+const NEW_YEAR: Timestamp = Timestamp::constant(1_798_761_600, 0);
+
+/// The one container the resolver gives a document on a system: the only place the suite names the resolver's output, and it reads no field of it.
+fn resolved_of(document: &Document, system: Os) -> Result<Container<Keep>, Box<dyn Error>> {
     let resources = resolved(document, system).map_err(|refusals| format!("refused at resolve: {refusals:?}"))?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| format!("{} containers where the document declares one", containers.len()))?;
-    Ok(wanted(&document.backend, &container, system, digest)?)
+    Ok(container)
+}
+
+/// What the driver wants for the one container the resolver gives a document, under the document's backend, on a system, pulled at a digest, with no
+/// deadline.
+fn wanted_of(document: &Document, system: Os, digest: &str) -> Result<Wanted, Box<dyn Error>> { Ok(wanted(&document.backend, &resolved_of(document, system)?, system, digest, None)?) }
+
+/// What the driver wants for a container of backend `tools` on Linux, pulled at `DIGEST`, with a deadline.
+fn dated(stated: &str, deadline: Option<Timestamp>) -> Result<Wanted, Box<dyn Error>> {
+    let document = document("tools", stated)?;
+    Ok(wanted(&document.backend, &resolved_of(&document, Os::Linux)?, Os::Linux, DIGEST, deadline)?)
+}
+
+/// The deadline a container of backend `tools` carries at `now`, from what Docker holds.
+fn carried_of(stated: &str, observed: &[ContainerInspectResponse], now: Timestamp) -> Result<Option<Timestamp>, Box<dyn Error>> {
+    Ok(carried(&Name::try_new("tools")?, &resolved_of(&document("tools", stated)?, Os::Linux)?, observed, now)?)
 }
 
 /// What the driver wants for the container `search` of image `<image>` of backend `tools`, with these fields after its image, on a system, pulled at `DIGEST`.
@@ -145,6 +177,11 @@ fn reported(held: ContainerInspectResponse) -> ContainerInspectResponse {
         ulimits: Some(Vec::new()),
         ..host
     })
+}
+
+/// A held container under a Docker name, carrying these labels alone.
+fn held<const N: usize>(name: &str, pairs: [(&str, &str); N]) -> ContainerInspectResponse {
+    ContainerInspectResponse { name: Some(format!("/{name}")), config: Some(ContainerConfig { labels: Some(labels(pairs)), ..ContainerConfig::default() }), ..ContainerInspectResponse::default() }
 }
 
 /// A container no wanted row names, `container:old` under a project where it carries one, with Docker's name for it.
@@ -800,6 +837,136 @@ fn wanted_name_its_own_project_holds_is_planned_from_what_is_observed() -> Resul
 fn container_starts_once_created_where_its_start_is_boot(#[case] fields: &str, #[case] started: bool) -> Result<(), Box<dyn Error>> {
     // DESIGN [405] and [406]: `'manual'` is created and left stopped, an ephemeral container among them by its default.
     assert_eq!(search(fields, Os::Linux)?.started, started, "fields: {fields}");
+    Ok(())
+}
+
+// --- [DEADLINE]
+
+#[rstest]
+#[case::two_days_ahead(EXPIRING, NOV_26, "2026-11-26T10:00:00Z")]
+#[case::at_a_year_start(EXPIRING, NEW_YEAR, "2027-01-01T00:00:00Z")]
+#[case::renewed_by_activity(RENEWED, NOV_26, "2026-11-26T10:00:00Z")]
+fn expiring_container_carries_its_deadline_as_an_rfc3339_label_in_utc(#[case] stated: &str, #[case] deadline: Timestamp, #[case] want: &str) -> Result<(), Box<dyn Error>> {
+    assert_eq!(label(&dated(stated, Some(deadline))?.body, "zirbana.deadline")?, want, "DESIGN [212], [226]: container {stated}, deadline {}", deadline.as_second());
+    Ok(())
+}
+
+#[rstest]
+#[case::renewed_by_activity(r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"1h 30m","renew":"activity"}}}"#, Some("1h 30m"))]
+// Nothing reads the time of a container no traffic renews, so no label holds it (DESIGN [212]).
+#[case::not_renewed(r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"1h 30m"}}}"#, None)]
+fn renewed_container_carries_its_time_as_a_label(#[case] stated: &str, #[case] want: Option<&str>) -> Result<(), Box<dyn Error>> {
+    assert_eq!(label(&dated(stated, Some(NOV_26))?.body, "zirbana.time").ok().as_deref(), want, "DESIGN [212]: container {stated}");
+    Ok(())
+}
+
+#[test]
+fn deadline_sits_in_a_label_outside_the_create_body_and_its_config_hash() -> Result<(), Box<dyn Error>> {
+    let (first, second) = (dated(EXPIRING, Some(NOV_26))?, dated(EXPIRING, Some(NEW_YEAR))?);
+    assert_ne!(label(&first.body, "zirbana.deadline")?, label(&second.body, "zirbana.deadline")?, "two deadlines reach two labels");
+    // DESIGN [214]: labels sit outside the hash, so the deadline changes neither the body Docker fixes nor its hash.
+    assert_eq!(label(&first.body, "zirbana.config-hash")?, label(&second.body, "zirbana.config-hash")?, "DESIGN [214]");
+    assert_eq!(ContainerCreateBody { labels: None, ..first.body }, ContainerCreateBody { labels: None, ..second.body }, "DESIGN [214]: every field but labels");
+    Ok(())
+}
+
+#[test]
+fn held_container_whose_deadline_label_alone_differs_is_left_as_it_is() -> Result<(), Box<dyn Error>> {
+    let (held, wanted) = (holding(&dated(EXPIRING, Some(NOV_26))?), dated(EXPIRING, Some(NEW_YEAR))?);
+    // DESIGN [218], 07.1: a recreate follows the config-hash, image, lifetime, renew, and time labels alone.
+    assert_eq!(plan(&[wanted], &[held])?, vec![Change::Unchanged { name: "zirbana.tools.local.search".to_owned() }], "DESIGN [218]");
+    Ok(())
+}
+
+#[rstest]
+// DESIGN [212], 07.1: a changed time changes the label the plan compares where `renew` is stated, so its deadline stays in force by a recreate.
+#[case::renewed_by_activity(r#","renew":"activity""#, true)]
+// The first deadline is all a time decides where no traffic renews (DESIGN [226]).
+#[case::not_renewed("", false)]
+fn held_container_whose_time_changed_is_recreated_where_renew_is_stated(#[case] renew: &str, #[case] recreated: bool) -> Result<(), Box<dyn Error>> {
+    let stated = |time: &str| format!(r#"{{"id":"container:search","image":"<image>","lifetime":{{"expiring":{{"time":"{time}"{renew}}}}}}}"#);
+    let held = holding(&dated(&stated("1d"), Some(NOV_26))?);
+    let deadline = carried_of(&stated("2d"), slice::from_ref(&held), "2026-11-25T12:00:00Z".parse()?)?;
+    assert_eq!(deadline, Some(NOV_26), "DESIGN [226]: the held deadline carried, renew `{renew}`");
+    let wanted = dated(&stated("2d"), deadline)?;
+    let want = if recreated { vec![pull(), Change::Recreate(wanted.clone())] } else { vec![Change::Unchanged { name: "zirbana.tools.local.search".to_owned() }] };
+    assert_eq!(plan(&[wanted], &[held])?, want, "time 1d held, 2d wanted, renew `{renew}`");
+    Ok(())
+}
+
+#[rstest]
+// The first deadline is the instant of the create plus the stated time, in UTC (DESIGN [226]).
+#[case::created_two_days_ahead(EXPIRING, vec![], "2026-11-24T10:00:00Z", Some("2026-11-26T10:00:00Z"))]
+#[case::created_an_hour_and_a_half_ahead(
+    r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"1h 30m"}}}"#,
+    vec![],
+    "2026-11-24T10:00:00Z",
+    Some("2026-11-24T11:30:00Z")
+)]
+// A recreate carries the deadline then in force, earlier or later than a fresh one would be (DESIGN [226]).
+#[case::held_deadline_earlier_than_a_fresh_one(
+    EXPIRING,
+    vec![held("zirbana.tools.local.search", [("zirbana.lifetime", "expiring"), ("zirbana.deadline", "2026-11-25T08:00:00Z")])],
+    "2026-11-24T20:00:00Z",
+    Some("2026-11-25T08:00:00Z")
+)]
+#[case::held_deadline_later_than_a_fresh_one(
+    r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"1h"}}}"#,
+    vec![held("zirbana.tools.local.search", [("zirbana.lifetime", "expiring"), ("zirbana.deadline", "2026-11-30T00:00:00Z")])],
+    "2026-11-24T20:00:00Z",
+    Some("2026-11-30T00:00:00Z")
+)]
+// A held container is the one of its name, and another's deadline is not carried.
+#[case::held_container_of_another_name(
+    EXPIRING,
+    vec![held("zirbana.tools.local.other", [("zirbana.lifetime", "expiring"), ("zirbana.deadline", "2026-11-25T08:00:00Z")])],
+    "2026-11-24T10:00:00Z",
+    Some("2026-11-26T10:00:00Z")
+)]
+#[case::held_container_of_another_backend(
+    EXPIRING,
+    vec![held("zirbana.shop.local.search", [("zirbana.lifetime", "expiring"), ("zirbana.deadline", "2026-11-25T08:00:00Z")])],
+    "2026-11-24T10:00:00Z",
+    Some("2026-11-26T10:00:00Z")
+)]
+// A held container made expiring from stable carries no deadline, so its recreate starts an expiring life (DESIGN [432]).
+#[case::held_container_that_was_stable(EXPIRING, vec![held("zirbana.tools.local.search", [("zirbana.lifetime", "stable")])], "2026-11-24T10:00:00Z", Some("2026-11-26T10:00:00Z"))]
+#[case::held_deadline_unreadable(
+    EXPIRING,
+    vec![held("zirbana.tools.local.search", [("zirbana.lifetime", "expiring"), ("zirbana.deadline", "soon")])],
+    "2026-11-24T10:00:00Z",
+    Some("2026-11-26T10:00:00Z")
+)]
+// DESIGN [212]: a deadline applies to an expiring container alone, whatever a held one carries.
+#[case::stable(r#"{"id":"container:search","image":"<image>"}"#, vec![held("zirbana.tools.local.search", [("zirbana.deadline", "2026-11-25T08:00:00Z")])], "2026-11-24T10:00:00Z", None)]
+#[case::ephemeral(r#"{"id":"container:search","image":"<image>","lifetime":"ephemeral"}"#, vec![], "2026-11-24T10:00:00Z", None)]
+fn deadline_a_container_carries_is_its_held_label_or_its_creation_plus_its_time(
+    #[case] stated: &str,
+    #[case] observed: Vec<ContainerInspectResponse>,
+    #[case] now: Timestamp,
+    #[case] want: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let want = want.map(str::parse::<Timestamp>).transpose()?;
+    assert_eq!(carried_of(stated, &observed, now)?, want, "container {stated}, now {now}, observed {observed:?}");
+    Ok(())
+}
+
+#[test]
+fn deadline_past_the_last_instant_fails() -> Result<(), Box<dyn Error>> {
+    let now = Timestamp::MAX.checked_sub(1.hour())?;
+    assert!(carried_of(EXPIRING, &[], now).is_err(), "DESIGN [226]: two days after {now}");
+    Ok(())
+}
+
+#[test]
+fn recreate_of_an_expiring_container_carries_the_deadline_of_the_one_it_replaces() -> Result<(), Box<dyn Error>> {
+    let held = holding(&dated(EXPIRING, Some(NOV_26))?);
+    let changed = r#"{"id":"container:search","image":"<image>","command":["search","--serve"],"lifetime":{"expiring":{"time":"2d"}}}"#;
+    let deadline = carried_of(changed, slice::from_ref(&held), "2026-11-25T12:00:00Z".parse()?)?;
+    let steps = plan(&[dated(changed, deadline)?], &[held])?;
+    let [Change::Pull { .. }, Change::Recreate(recreated)] = steps.as_slice() else { return Err(format!("a pull and a recreate, got {steps:?}").into()) };
+    // DESIGN [226]: a recreate for a changed config must not extend a lifetime.
+    assert_eq!(label(&recreated.body, "zirbana.deadline")?, "2026-11-26T10:00:00Z", "DESIGN [226]: a command changed on 2026-11-25 at noon");
     Ok(())
 }
 

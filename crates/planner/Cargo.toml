@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 bollard-stubs.workspace = true
 hex.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
