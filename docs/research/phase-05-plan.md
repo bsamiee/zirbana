@@ -200,9 +200,9 @@ What trial [02] and open rows [136], [149], and [151] settled for each slice on 
 - S6: `Program: FromStr` refuses as `Refusal::Value { rule: Rule::Program, found }`, `Rule::Program` reads "a program: a name with no `/`, or a path from `/`", and the program's refusal sits at `command[0]`
 - S6: `#[schemars(with = "Vec<String>", length(min = 1))]` stays on `Daemon::command`, so the schema and the generators do not change, and a container's `command` and the `exec` probe keep `Command`
 - S6: decision [383]'s uploaded name, decision [419]'s lookup along `PATH`, and the program `property_list` and `unit` write each read `Program`, and none checks text
-- S8: `planner::session` as it landed gains `Hold::Removing`, and `due(self, now) -> (Self, BTreeSet<String>)` moves each label it lists from `Closed` to `Removing` (decision [436])
-- S8: `removed` deletes a `Removing` entry, where it deleted `Closed`, and leaves `Open` and a later `Closed` as they are, and `idle` stays false while any entry exists (decision [436])
-- S8: `held` of a `Removing` label sets `Open(1)` at once, and `serve` answers that hold when the label's removal ends (decision [437])
+- S8: `planner::session` holds the labels whose removal runs in a set of their own, and `due(self, now) -> (Self, BTreeSet<String>)` moves each label it lists into that set, so a label held and closed again during a long removal falls due no second time while the first runs (decision [436])
+- S8: `removed` takes a label out of that set and changes nothing for a label no removal runs for, and `idle` stays false while a label is held, waits, or is being removed (decision [436])
+- S8: `held` raises a label's count at once, `removing(label)` tells `serve` that label's removal runs, and `serve` answers such a hold when that removal ends (decision [437])
 - S8: `Counts` takes `std::time::Instant` and `Duration` in place of `jiff::Timestamp` and `SignedDuration`, and `serve` sleeps until `tokio::time::Instant::from_std` of the instant `Counts` names (decision [438])
 - S8: `tests/src/session.rs` takes one `Instant::now()` as its start in place of the constant `STARTED`, so a test reads the clock and the planner reads none (decision [438])
 - S8: `Counts::next` gives the earliest instant a label falls due or the process falls idle, or none while every label is held or removing (decision [439])
