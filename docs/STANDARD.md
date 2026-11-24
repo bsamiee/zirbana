@@ -6,15 +6,17 @@ How Rust is written in this repository, and how work on it is ordered. `ARCHITEC
 
 One command runs every check, and a change lands only when it passes: `mise run gate`.
 
-| [INDEX] | [CHECK]                             | [HOLDS]                                                                                         | [STATED_IN]                         |
-| :-----: | :---------------------------------- | :---------------------------------------------------------------------------------------------- | :---------------------------------- |
-|  [01]   | `cargo fmt --all --check`           | One layout: width 200, style edition 2027, imports grouped by module                            | `rustfmt.toml`                      |
-|  [02]   | `cargo clippy --workspace`          | `warnings`, `all`, `pedantic`, `nursery`, and `cargo` at deny, with the restriction lints named | `Cargo.toml`, `[workspace.lints]`   |
-|  [03]   | The same run                        | Calls and types this repository refuses by name, each with the member that replaces it          | `clippy.toml`                       |
-|  [04]   | `cargo dylint --all`                | Duplicate bodies and types, discarded and stringified errors, detached tasks, blocking calls    | Rasm `tools/dylint`, read by Git    |
-|  [05]   | `cargo deny check`                  | Which crate may name which dependency, crates refused outright, licenses, and sources           | `deny.toml`                         |
-|  [06]   | `cargo nextest run --workspace`     | Every test, with a leak and a slow limit                                                        | `.config/nextest.toml`              |
-|  [07]   | The census, a test of that same run | What each crate holds: files, lines, types, variants, functions, `pub` markers, dependencies    | `tests/fixtures/census.snap`        |
+| [INDEX] | [CHECK]                                | [HOLDS]                                                                                          | [STATED_IN]                       |
+| :-----: | :------------------------------------- | :----------------------------------------------------------------------------------------------- | :-------------------------------- |
+|  [01]   | `cargo fmt --all --check`              | One layout: width 200, style edition 2027, imports grouped by module                             | `rustfmt.toml`                    |
+|  [02]   | `cargo clippy --workspace`             | `warnings`, `all`, `pedantic`, `nursery`, and `cargo` at deny, with the restriction lints named  | `Cargo.toml`, `[workspace.lints]` |
+|  [03]   | The same run                           | Calls and types this repository refuses by name, each with the member that replaces it           | `clippy.toml`                     |
+|  [04]   | `cargo dylint --all`                   | Duplicate bodies and types, discarded and stringified errors, detached tasks, blocking calls     | Rasm `tools/dylint`, read by Git  |
+|  [05]   | `cargo deny check`                     | Which crate may name which dependency, crates refused outright, licenses, and sources            | `deny.toml`                       |
+|  [06]   | `cargo xtask check`                    | `zirbana.schema.json`, generated builders, and the version of each manifest match the Rust types | `xtask`                           |
+|  [07]   | `pnpm exec tsc --build tests/fixtures` | Every definition of a golden document type-checks against the built declaring package            | `tests/fixtures/tsconfig.json`    |
+|  [08]   | `cargo nextest run --workspace`        | Every test, with a leak and a slow limit                                                         | `.config/nextest.toml`            |
+|  [09]   | The census, a test of that same run    | What each crate holds: files, lines, types, variants, functions, `pub` markers, dependencies     | `tests/fixtures/census.snap`      |
 
 - The toolchain is one dated nightly in `rust-toolchain.toml`, the date Rasm's lint library builds on, and a bump lands in Rasm first
 - A crate enables each feature gate it uses at its root, and a gate enters with the code that reads it
@@ -28,56 +30,57 @@ One command runs every check, and a change lands only when it passes: `mise run 
 
 Rules particular to this repository. Each follows from `BRIEF.md` or `ARCHITECTURE.md`, and the skills hold everything else.
 
-| [INDEX] | [RULE]                                                                                                              | [KEEPS_OUT]                                             |
-| :-----: | :------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------ |
-|  [01]   | A type enters with the consumer that reads it, in the commit that adds that consumer                                | Types written ahead of use                              |
-|  [02]   | A shape a consumer states is one type in `types`, `catalog`, or `providers`, and no second type restates it         | A wire type beside a domain type beside a builder type  |
-|  [03]   | A function that only forwards to a member of an external crate is removed, and its callers call that member         | Wrappers                                                |
-|  [04]   | A refusal is one variant naming its subject (part, option, form, field, supervisor), built where the rule is tested | Refusals as text, and a second error per stage          |
-|  [05]   | Values that follow a rule are computed, and a table holds only what no rule derives                                 | Branches per member, per supervisor, per language       |
-|  [06]   | What differs per member, per form, per supervisor, or per language is data one function reads                       | One function per case                                   |
-|  [07]   | `types`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable      | Rules that need a machine to test                       |
-|  [08]   | The planner takes observed state as a value, and a driver is the one thing that observes                            | A planner with a driver inside                          |
-|  [09]   | A byte stream is passed as a stream: an archive, a log, a layer, a query result                                     | A whole payload held in memory                          |
-|  [10]   | Every concurrent call takes its bound from its caller as `NonZero`                                                  | Unbounded fan-out against a machine or a vendor         |
-|  [11]   | Hashed bytes come from the RFC 8785 canonicalizer, and order that reaches a plan or a hash comes from an ordered map | A hash that differs between two builds of the engine    |
-|  [12]   | A catalog member is one file until its second form, and a file is split by what it holds past about 400 lines       | Folders of one-line files                               |
+| [INDEX] | [RULE]                                                                                                               | [KEEPS_OUT]                                            |
+| :-----: | :------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------- |
+|  [01]   | A type enters with the consumer that reads it, in the commit that adds that consumer                                 | Types written ahead of use                             |
+|  [02]   | A shape a consumer states is one type in `types`, `catalog`, or `providers`, and no second type restates it          | A wire type beside a domain type beside a builder type |
+|  [03]   | A function that only forwards to a member of an external crate is removed, and its callers call that member          | Wrappers                                               |
+|  [04]   | A refusal is one variant naming its subject (part, option, form, field, supervisor), built where the rule is tested  | Refusals as text, and a second error per stage         |
+|  [05]   | Values that follow a rule are computed, and a table holds only what no rule derives                                  | Branches per member, per supervisor, per language      |
+|  [06]   | What differs per member, per form, per supervisor, or per language is data one function reads                        | One function per case                                  |
+|  [07]   | `types`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable       | Rules that need a machine to test                      |
+|  [08]   | The planner takes observed state as a value, and a driver is the one thing that observes                             | A planner with a driver inside                         |
+|  [09]   | A byte stream is passed as a stream: an archive, a log, a layer, a query result                                      | A whole payload held in memory                         |
+|  [10]   | Every concurrent call takes its bound from its caller as `NonZero`                                                   | Unbounded fan-out against a machine or a vendor        |
+|  [11]   | Hashed bytes come from the RFC 8785 canonicalizer, and order that reaches a plan or a hash comes from an ordered map | A hash that differs between two builds of the engine   |
+|  [12]   | A catalog member is one file until its second form, and a file is split by what it holds past about 400 lines        | Folders of one-line files                              |
 
 ## [03]-[LEDGER]
 
 One external crate owns each concern. A row is in use once a manifest names it, and a named row is read at its pinned release, its source included, before the phase that first uses it writes code.
 
-| [INDEX] | [CONCERN]                              | [OWNER]                                  | [STANDING]                                                   |
-| :-----: | :------------------------------------- | :--------------------------------------- | :----------------------------------------------------------- |
-|  [01]   | Errors                                 | `thiserror`                              | In use                                                       |
-|  [02]   | Wire encode and decode, with field paths| `serde`, `serde_json`, `serde_path_to_error`| In use                                                       |
-|  [03]   | Snapshots, and cases as rows           | `insta`, `rstest`                        | In use                                                       |
-|  [04]   | Rust source as a syntax tree           | `syn`                                    | In use, in tests                                             |
-|  [05]   | Workspace members as Cargo resolves    | `cargo_metadata`                         | In use, in tests                                             |
-|  [06]   | File calls, and walks under ignore files | `fs-err`, `ignore`                     | In use, in tests                                             |
-|  [07]   | Words of a fieldless enum              | `derive_more`                            | In use                                                       |
-|  [08]   | Checked names and identifiers          | `nutype`, `newtype-uuid`                 | `nutype` in use, `newtype-uuid` named, phase 3               |
-|  [09]   | Time, durations, cron, sizes           | `jiff`, `croner`, `bytesize`             | Named, phase 1                                               |
-|  [10]   | Schema of the interface description    | `schemars`                               | Named, phase 2                                               |
-|  [11]   | Arguments and exit status              | `clap`, `sysexits`                       | In use                                                       |
-|  [12]   | Variable names from keys               | `heck`                                   | Named, phase 3                                               |
-|  [13]   | Generated cases                        | `proptest`                               | Named, phase 4                                               |
-|  [14]   | Docker Engine API                      | `bollard`                                | Named, phase 5                                               |
-|  [15]   | Hashed bytes of a Docker object        | `serde_json_canonicalizer`               | Named, phase 5, with trial [02]                              |
-|  [16]   | Property lists of launchd              | `plist`, through `serde`                 | Named, phase 5                                               |
-|  [17]   | Session process on a Unix socket       | `jsonrpsee`                              | Named, phase 5, not yet read                                 |
-|  [18]   | Async runtime, tasks, streams          | `tokio`, `tokio-util`, `futures`         | Named, phase 5                                               |
-|  [19]   | PostgreSQL queue store                 | `pgmq` over `sqlx`                       | Named, worker track, not yet read, alpha at its newest       |
-|  [20]   | Valkey stream store                    | `fred`                                   | Named, worker track, not yet read, against `redis`           |
-|  [21]   | Retry schedules                        | `backon`                                 | Named, worker track                                          |
-|  [22]   | Node, Python, and C# bindings          | `napi`, `pyo3`, `csbindgen`              | Named, worker track                                          |
-|  [23]   | SSH and SFTP                           | `russh`, `russh-sftp`                    | Named, phase 7                                               |
-|  [24]   | Bucket, and the lock of a unit         | `object_store`, `PutMode::Create`        | Named, phase 7, with trial [04]                              |
-|  [25]   | Stored state under the root key        | `age`                                    | Named, phase 7, not yet read                                 |
-|  [26]   | Git snapshot                           | `gix`, with the `git` program behind it  | Named, phase 7: research lists "tree from index" as not done |
-|  [27]   | MCP                                    | `rmcp`                                   | Named, phase 9, the stateless revision not yet confirmed     |
-|  [28]   | Kubernetes                             | `kube`                                   | Named, phase 11                                              |
-|  [29]   | Terraform JSON                         | None found: `serde` records of what `providers` writes | Named, phase 7                                 |
+| [INDEX] | [CONCERN]                                | [OWNER]                                                | [STANDING]                                                                         |
+| :-----: | :--------------------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------------------- |
+|  [01]   | Errors                                   | `thiserror`                                            | In use                                                                             |
+|  [02]   | Wire encode and decode, with field paths | `serde`, `serde_json`, `serde_path_to_error`           | In use                                                                             |
+|  [03]   | Snapshots, and cases as rows             | `insta`, `rstest`                                      | In use                                                                             |
+|  [04]   | Rust source as a syntax tree             | `syn`                                                  | In use, in tests                                                                   |
+|  [05]   | Workspace members as Cargo resolves      | `cargo_metadata`                                       | In use, in tests                                                                   |
+|  [06]   | File calls, and walks under ignore files | `fs-err`, `ignore`                                     | In use, in tests                                                                   |
+|  [07]   | Words of a fieldless enum                | `derive_more`                                          | In use                                                                             |
+|  [08]   | Checked names and identifiers            | `nutype`, `newtype-uuid`                               | `nutype` in use, `newtype-uuid` named, phase 3                                     |
+|  [09]   | Time, durations, cron, sizes             | `jiff`, `croner`, `bytesize`                           | Named, phase 1                                                                     |
+|  [10]   | Schema of the interface description      | `schemars`                                             | In use                                                                             |
+|  [11]   | Arguments and exit status                | `clap`, `sysexits`                                     | In use                                                                             |
+|  [12]   | Variable names from keys                 | `heck`                                                 | Named, phase 3                                                                     |
+|  [13]   | Generated cases                          | `proptest`                                             | Named, phase 4                                                                     |
+|  [14]   | Docker Engine API                        | `bollard`                                              | Named, phase 5                                                                     |
+|  [15]   | Hashed bytes of a Docker object          | `serde_json_canonicalizer`                             | Named, phase 5, with trial [02]                                                    |
+|  [16]   | Property lists of launchd                | `plist`, through `serde`                               | Named, phase 5                                                                     |
+|  [17]   | Session process on a Unix socket         | `jsonrpsee`                                            | Named, phase 5, not yet read                                                       |
+|  [18]   | Async runtime, tasks, streams            | `tokio`, `tokio-util`, `futures`                       | Named, phase 5                                                                     |
+|  [19]   | PostgreSQL queue store                   | pgmq's SQL functions through `sqlx`                    | Named, worker track: the `pgmq` crate needs `chrono` and a license the bans refuse |
+|  [20]   | Valkey stream store                      | `redis` at its release candidate                       | Named, worker track: `fred` was last released 2025-02-27 and types no `IFEQ`       |
+|  [21]   | Retry schedules                          | `backon`                                               | Named, worker track                                                                |
+|  [22]   | Node, Python, and C# bindings            | `napi`, `pyo3`, `csbindgen`                            | Named, worker track                                                                |
+|  [23]   | SSH and SFTP                             | `russh`, `russh-sftp`                                  | Named, phase 7                                                                     |
+|  [24]   | Bucket, and the lock of a unit           | `object_store`, `PutMode::Create`                      | Named, phase 7, with trial [04]                                                    |
+|  [25]   | Stored state under the root key          | `age`                                                  | Named, phase 7, not yet read                                                       |
+|  [26]   | Git snapshot                             | `gix`, with the `git` program behind it                | Named, phase 7: research lists "tree from index" as not done                       |
+|  [27]   | MCP                                      | `rmcp`                                                 | Named, phase 9, the stateless revision not yet confirmed                           |
+|  [28]   | Kubernetes                               | `kube`                                                 | Named, phase 11                                                                    |
+|  [29]   | Terraform JSON                           | None found: `serde` records of what `providers` writes | Named, phase 7                                                                     |
+|  [30]   | Source text of each generated language   | `genco`                                                | In use                                                                             |
 
 - Every row of `[workspace.dependencies]` states `default-features = false` and each feature a member reads
 - One crate per concern: a second HTTP client, TLS stack, time crate, or JSON crate is refused in `deny.toml` when its first owner enters
@@ -114,7 +117,11 @@ flowchart LR
 - A phase is front work once, rebuild work once, and deepen work as often as a weakness is named
 - A lane owns a file while it works: rebuild opens no file the front lane has open, and waits for the phase to land
 - The rebuild is done by a reader that did not write the phase, given the code and the two skills and never the author's reasons
-- One to four agents work at a time in one checkout, each owning named files, and the session that directs them runs the gate and commits each lane
+- Up to five Opus agents and five `agy` runs work at a time in one checkout, each owning named files, and the session that directs them runs the gate and commits each lane
+- Each kind of task has one brief under `.claude/briefs`, sent unchanged with its target appended, as `CLAUDE.md` section 03 lists
+- Tests of a slice are written ahead of its code, from the specs and unwired, while the slice before it is built
+- After its rebuild a file takes review and landing passes for as long as work continues: a second model reads and reports, and one agent lands the report
+- When a phase's front lane lands, one agent corrects the prose of every document under `writing:prose`, adding nothing
 - A rebuild that leaves the census where it was states why in its commit
 - Each lane of each phase is one commit when its gate is green, named for its phase and lane (`Phase 01 front: ...`), and loose work beside it is committed with it
 - Committing waits on nothing but a green gate: no approval, no batch, and a commit is never held for a later one
@@ -126,26 +133,32 @@ flowchart LR
 
 The ledger of work. A cell names the lane's standing for that phase: open, landed, or blank, and `git log` holds each lane's commit under its phase and lane.
 
-| [INDEX] | [PHASE]              | [BUILDS]                                                                                              | [FRONT] | [REBUILD] | [DEEPEN] |
-| :-----: | :------------------- | :---------------------------------------------------------------------------------------------------- | :------ | :-------- | :------- |
-|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                   | Landed  | Landed    |          |
-|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                  | Landed  | Landed    |          |
-|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens| Open    |           |          |
-|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors|         |           |          |
-|  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                              |         |           |          |
-|  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                        |         |           |          |
-|  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                              |         |           |          |
-|  [07]   | One machine          | Step [04] of `ARCHITECTURE.md` section 08                                                             |         |           |          |
-|  [08]   | Delivery             | Step [05]                                                                                             |         |           |          |
-|  [09]   | Acts and MCP         | Step [06]                                                                                             |         |           |          |
-|  [10]   | Breadth              | Step [07]                                                                                             |         |           |          |
-|  [11]   | Cluster              | Step [08]                                                                                             |         |           |          |
-|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format        |         |           |          |
-|  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                 |         |           |          |
-|  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                |         |           |          |
+| [INDEX] | [PHASE]              | [BUILDS]                                                                                                                  | [FRONT] | [REBUILD] | [DEEPEN] |
+| :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------------------ | :------ | :-------- | :------- |
+|  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed  | Landed    |          |
+|  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed  | Landed    |          |
+|  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open    |           |          |
+|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors |         |           |          |
+|  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  |         |           |          |
+|  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |         |           |          |
+|  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                                                  |         |           |          |
+|  [07]   | One machine          | Step [04] of `ARCHITECTURE.md` section 08                                                                                 |         |           |          |
+|  [08]   | Delivery             | Step [05]                                                                                                                 |         |           |          |
+|  [09]   | Acts and MCP         | Step [06]                                                                                                                 |         |           |          |
+|  [10]   | Breadth              | Step [07]                                                                                                                 |         |           |          |
+|  [11]   | Cluster              | Step [08]                                                                                                                 |         |           |          |
+|  [W1]   | Worker decisions     | Retry, lease schedule, dead-lettering, cron arithmetic, shutdown order, and the message format                            |         |           |          |
+|  [W2]   | Worker core          | Poll and complete over the memory store, then PostgreSQL, then Valkey                                                     |         |           |          |
+|  [W3]   | Worker surfaces      | The Rust API, the C interface, and the Node, Python, and .NET bindings                                                    |         |           |          |
 
 - Phases [01] to [04] are step [01] of `ARCHITECTURE.md` section 08, cut narrow because every later phase stands on them
-- The worker track runs beside phase [05] and later, and no phase of it reads an engine crate
+- Phases run in order where one reads another's types, and beside each other everywhere else:
+  - The Python builders of phase [02] run beside phase [03], since they read the interface description alone
+  - In phase [03] the container and daemon slice lands first and fixes the form of an identity, a tagged shape, and a rule across fields. The app slice and the vendors slice then run beside each other, and the environment slice lands last, since it refers to all of them
+  - A slice's builders are generated once its types land, and the next slice's tests are written while it is built
+  - In phase [04] the member interface lands first, and members and resolver rules then run beside each other
+- No phase of the worker track reads an engine crate: [W1] and the memory store of [W2] run beside phase [03], and its other stores wait for phase [05], since they are tested against real Docker
+- A [DEEPEN] cell counts the review and landing passes a phase has taken since its rebuild
 
 ## [07]-[RESUME]
 
@@ -160,16 +173,20 @@ What a session does before it writes, at its start and after its context is comp
 
 ## [08]-[OPEN]
 
-| [INDEX] | [QUESTION]                                                                                       | [SETTLED_AT]                   |
-| :-----: | :----------------------------------------------------------------------------------------------- | :----------------------------- |
-|  [01]   | A license, since crates.io refuses `zirbana-worker` without one, and decision [36] holds none    | Before a first release         |
-|  [02]   | The format of the binding contract's serialized messages                                         | Phase [W1]                     |
-|  [03]   | Whether `gix` writes the snapshot, or the `git` program does                                     | Trial [26], before phase [07]  |
-|  [04]   | Each `19rc2` row of `DESIGN.md`, since PostgreSQL 19 was due on 2026-11-19                       | Phase [06]                     |
-|  [05]   | The nightly date, which follows Rasm's bump to the newest nightly                                | When Rasm reports its commit   |
-|  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache | Phase [07], with trial [30]    |
-|  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                 | Deepen, phase [01]             |
-|  [11]   | One `Name` serves every kind, so a machine name passes where an app name is wanted: ids branded by kind| Phase [03], with the first reference|
-|  [12]   | `deny_unknown_fields` refuses `flatten`, so a tagged shape is one record per variant              | Phase [03], with the first tagged shape|
-|  [13]   | Rules across fields need a pass after decode and an error enum of `types`, where `decoded` returns one foreign error| Phase [03], with the first such rule|
-|  [14]   | `Refusal` holds what it found as text, where a typed subject per rule would let a caller match it | Phase [04], with the resolver's refusals|
+| [INDEX] | [QUESTION]                                                                                                                             | [SETTLED_AT]                             |
+| :-----: | :------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------- |
+|  [01]   | A license, since crates.io refuses `zirbana-worker` without one, and decision [36] holds none                                          | Before a first release                   |
+|  [02]   | The format of the binding contract's serialized messages                                                                               | Phase [W1]                               |
+|  [03]   | Whether `gix` writes the snapshot, or the `git` program does                                                                           | Trial [26], before phase [07]            |
+|  [04]   | Each `19rc2` row of `DESIGN.md`, since PostgreSQL 19 was due on 2026-11-19                                                             | Phase [06]                               |
+|  [05]   | The nightly date, which follows Rasm's bump to the newest nightly                                                                      | When Rasm reports its commit             |
+|  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache                                      | Phase [07], with trial [30]              |
+|  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                                                      | Deepen, phase [01]                       |
+|  [11]   | One `Name` serves every kind, so a machine name passes where an app name is wanted: ids branded by kind                                | Phase [03], with the first reference     |
+|  [12]   | `deny_unknown_fields` refuses `flatten`, so a tagged shape is one record per variant                                                   | Phase [03], with the first tagged shape  |
+|  [13]   | Rules across fields need a pass after decode and an error enum of `types`, where `decoded` returns one foreign error                   | Phase [03], with the first such rule     |
+|  [14]   | `Refusal` holds what it found as text, where a typed subject per rule would let a caller match it                                      | Phase [04], with the resolver's refusals |
+|  [15]   | pgmq dedups nothing, so `send`'s `key` and one enqueue per schedule slot need a table and SQL of the worker's own                      | Phase [W1]                               |
+|  [16]   | pgmq's `set_vt`, `delete`, and `archive` match a message id alone, so a handler whose lease lapsed can remove a later reader's message | Phase [W1]                               |
+|  [17]   | pgmq keeps finished and dead work by age only for a partitioned queue, which needs `pg_partman`                                        | Phase [W1]                               |
+|  [18]   | `napi` and `pyo3-async-runtimes` each start a tokio runtime of their own unless handed the core's                                      | Phase [W3]                               |

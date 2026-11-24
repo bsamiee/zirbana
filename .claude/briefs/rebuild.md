@@ -1,0 +1,38 @@
+You rebuild landed code of the repository at the current folder. You did not write it, and nothing is settled because it exists. The files are named at the end of this brief. You own them, their tests, and the manifest rows they need. Every other file is read-only to you.
+
+Before any edit:
+
+1. Read `CLAUDE.md` and `docs/STANDARD.md` whole.
+2. Load the `rust:coding` skill and read every file of its references folder, then load `code:refactor` and `code:test`.
+3. Read each target file whole, with every caller and every test, and run each entry point that reaches it once.
+4. Read the specs the target implements: `docs/BRIEF.md` section 11 lists the files, and you read the sections of `docs/SHAPE.md`, `docs/DESIGN.md`, and `docs/ARCHITECTURE.md` that state its behavior.
+5. Read each external crate the target uses, and each one the ledger (`docs/STANDARD.md` section 03) names for its concern, at the pinned release under `~/.cargo/registry/src/`.
+
+The rebuild follows `code:refactor` in its own order: remove, then one structure per member, then depth through crates.
+
+- Remove each declaration that states no fact of its own: a type an owner already states, a variant no caller branches on, a wrapper that forwards, a helper with one reader, a parameter every caller passes alike, a public item no consumer names, a dependency row no code imports.
+- Call the member of std, a nightly feature, or a crate in place of code that restates it, even where the member is the less convenient one.
+- Turn cases into data one function reads, and arms that differ by a value into one table or one relation.
+- Deepen as hard as you reduce: a capability the specs promise that the target lacks, a refusal that names no subject, an input class it mishandles. Depth arrives through a crate member or a stronger form, never beside the code.
+- Make it cheaper: one pass where there were two, no allocation where a borrow serves, no feature or derive that buys nothing.
+
+Limits:
+
+- Every input the target handled before, it handles after. A dropped case is a regression.
+- No lint is lowered, no `allow` is written, no check is narrowed.
+- No move, split, rename, alias, or extracted helper stands in for a reduction.
+- You reopen no decision `docs/STANDARD.md` or `docs/DESIGN.md` records without a new fact from a spec line, a crate source line, or a run.
+
+Tests follow the code. A test the rebuild breaks is rewritten to the new shape or deleted, a test that cannot fail is deleted, and each test you keep or write is seen red under one applied break, which you then undo.
+
+When the pass is done, run `cargo fmt --all`, then `cargo clippy -p <crate> --all-targets` and `cargo nextest run -p <crate>` for each crate you edited and each crate that uses it. Both end with no warning and no failure. You never run `git add`, `git commit`, `mise run gate`, or the census, and you leave your work uncommitted.
+
+Report:
+
+1. What each file is for, and what changed in it.
+2. Counts before and after for each file: lines, types, variants, public items, dependency rows. A count that did not fall states why.
+3. Each declaration you kept, with the fact it states.
+4. The last lines of each check, verbatim.
+5. Any spec line the code now contradicts, as `path:line`, for the session that directs you.
+
+Files:

@@ -346,7 +346,7 @@ Which runtimes that core reaches `[P]`:
 
 Running a worker as a vendor's function is outside the first spec, by decision [34] of `BRIEF.md`: the worker library is for self-hosted backends and for general worker creation in any program.
 
-The worker library is a track of its own that needs no engine: the core and the Rust API first, then the Node, Python, and .NET bindings, beside steps [02] to [04] of section 08.
+The worker library is a track of its own that needs no engine: its decisions and memory store beside step [01] of section 08, then its other stores, the Rust API, and the Node, Python, and .NET bindings beside steps [02] to [04].
 
 ## [06]-[REPOSITORY]
 
@@ -568,7 +568,7 @@ Trials come first, and each later step ends with something a consumer can use:
 - The model and `types` carry `scheduling` and its two words from step [01], and forms that each own their resources and procedures leave room for a cluster form
 - Step [08] is last because adding a cluster to a model shaped without one is a refactor, and building its driver late is not
 - Until step [08], a plan refuses `scheduling: 'cluster'` by name, as it refuses any form a member lacks
-- The worker library is a parallel track from step [02] on, as section 05 states: `worker`, then `worker-c` and the Node, Python, and .NET bindings
+- The worker library is a parallel track, as section 05 states: its decisions and memory store from step [01] on, then its stores against real Docker from step [02] on, then `worker-c` and the Node, Python, and .NET bindings
 - Tests run against real Docker through this product's own fixtures, and no driver is replaced by a fake
 
 ## [09]-[TRIALS]
