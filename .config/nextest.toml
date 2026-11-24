@@ -25,3 +25,8 @@ success-output = "immediate"                               # The case writes the
 filter         = "binary_id(zirbana-live-tests::colima_under_launchd)"
 slow-timeout   = { period = "120s", terminate-after = 5 } # The case took 56 to 60 s with Colima's image already cached, and ten minutes leave room to fetch it
 success-output = "immediate"                               # The case writes the time each step of the agent took
+
+[[profile.default.overrides]]
+filter         = "binary_id(zirbana-live-tests::systemd_keeps_a_unit)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution builds this file for musl Linux, then its image, and runs seven cases inside, and twenty minutes leave room for a build from nothing
+success-output = "immediate"                               # The case writes each distribution's systemd release and what the cases inside it printed
