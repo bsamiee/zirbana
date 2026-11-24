@@ -4,14 +4,13 @@ use core::{fmt, iter};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use genco::fmt::{Config, FmtWriter};
 use genco::lang::python;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use serde_json::Value;
 
-use crate::description::{self, Bare, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Reference, Shape, Stand, Tag};
+use crate::description::{self, Bare, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Shape, Stand, Tag};
 
 /// Whether `word` is a keyword of Python 3.15, as `keyword.kwlist` lists them, which no class field or parameter can be named.
 fn keyword(word: &str) -> bool {
@@ -145,11 +144,7 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
                 $['\n']
                 $(for item in items join ($['\n']) => $item)
             };
-            let mut source = FmtWriter::new(HEADER.to_owned());
-            tokens
-                .format_file(&mut source.as_formatter(&Config::from_lang::<python::Python>()), &python::Config::default())
-                .map_err(|fmt::Error| CodegenError::Format { module: (*module).to_owned() })?;
-            Ok((file, source.into_inner()))
+            tokens.to_file_string().map(|source| (file, [HEADER, &source].concat())).map_err(|fmt::Error| CodegenError::Format { module: (*module).to_owned() })
         })
         .collect()
 }
@@ -245,24 +240,24 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
 }
 
 /// One builder as a function: its positional fields in call order, then every other field the writer states as a keyword, each left out as `None`
-/// where not required, and its docstring stating each. A builder that returns a word where its one argument is absent takes that argument as `None` by default.
+/// where not required, and its docstring stating each. A builder that returns a word where its one argument is absent takes that argument as `None`
+/// by default.
 ///
-/// A field that refers to things takes the thing, alone, as the item of a list, or beside values of a union it writes whole, and the builder writes the identity field of each.
+/// A field that refers to things takes the thing, alone, as the item of a list, or beside values of a union it writes whole, and the builder writes
+/// the identity field of each.
 fn function<'description>(read: &Description<'description>, module: &str, Builder { name, doc, shape, made, keyed, attached: attaching }: &Builder<'description>) -> python::Tokens {
-    let fields = match made {
-        Made::Word(_) => &[][..],
-        Made::Record { tag: _, fields } => fields.as_slice(),
-    };
+    let fields = description::placing(made);
+    // The record whose fields this builder places, by the name `classes` gives it, under which each record no name holds that a parameter takes is
+    // named, with the module that defines it: the form of the union this builder makes, the record that form's tag holds, or the named shape that
+    // tag holds.
     let members = read.shapes.get(shape).map_or(&[][..], |(_, node)| match &node.shape {
         Shape::Union(members) => members.as_slice(),
         Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
     });
-    // The record whose fields this builder places, by the name `classes` gives it, under which each record no name holds that a parameter takes is
-    // named, with the module that defines it: the form of the union this builder makes, the record that form's tag holds, or the named shape that
-    // tag holds.
-    let (owner, context) = match made {
-        Made::Record { tag: Some(Tag { key: tag, word: _ }), fields: _ } => members.iter().find_map(|member| match &member.shape {
-            Shape::Record(keys)
+    let (owner, context) = members
+        .iter()
+        .find_map(|member| match (made, &member.shape) {
+            (Made::Record { tag: Some(Tag { key: tag, word: _ }), fields: _ }, Shape::Record(keys))
                 if keys.len() == 1
                     && let Some(field) = keys.get(tag) =>
                 Some(match &field.node.shape {
@@ -270,15 +265,14 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
                     Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) =>
                         (home(read, shape), child(&variant(shape, member), true, tag)),
                 }),
-            Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
-        }),
-        Made::Record { tag: None, fields: _ } => members
-            .iter()
-            .find(|member| matches!(&member.shape, Shape::Record(keys) if keys.len() == fields.len() && fields.iter().all(|(field, _, _)| keys.contains_key(field))))
-            .map(|member| (home(read, shape), variant(shape, member))),
-        Made::Word(_) => None,
-    }
-    .unwrap_or_else(|| (home(read, shape), (*shape).to_owned()));
+            (Made::Record { tag: None, fields: _ }, Shape::Record(keys)) if keys.len() == fields.len() && fields.iter().all(|(field, _, _)| keys.contains_key(field)) =>
+                Some((home(read, shape), variant(shape, member))),
+            (
+                Made::Word(_) | Made::Record { tag: _, fields: _ },
+                Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_),
+            ) => None,
+        })
+        .unwrap_or_else(|| (home(read, shape), (*shape).to_owned()));
     // The type a parameter that places `field` takes, a record no name holds there named under the record this builder places.
     let accepted = |node: &Node<'description>, referred, field: &str| typed(read, module, owner, node, referred, &child(&context, false, field));
     let worded = matches!(made, Made::Record { tag: Some(Tag { key: _, word: Some(_) }), fields: _ });
@@ -287,16 +281,15 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
     // The identity a field that refers to things writes of the value `parameter` holds, or the reference attached to a row it takes, none where it refers to no
     // thing. A value beside others of a union is cast to what the document holds, since ty narrows no union of records by a key.
     let picked = |field: &str, placed: &Field<'description>, parameter: &str| {
-        let Reference { held, count } = description::referred(read, &placed.node.shape)?;
+        let (held, count) = description::referred(read, &placed.node.shape)?;
         let each = match &placed.node.shape {
             Shape::List { item, filled: _ } => item,
             Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => &placed.node,
         };
         let identity = accepted(each, false, field);
-        let (item, document) = match (count, placed.required) {
-            (Count::One, true) => (parameter, identity.clone()),
-            (Count::One, false) => (parameter, quote!($(&identity) | None)),
-            (Count::List | Count::Filled, _) => ("value", identity.clone()),
+        let (item, optional) = match count {
+            Count::One => (parameter, !placed.required),
+            Count::List | Count::Filled => ("value", false),
         };
         let cast = python::import("typing", "cast");
         let project = |stand: &Stand<'_>| match stand {
@@ -305,37 +298,28 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
                 quote!($(&cast)($(python::import("collections.abc", "Mapping"))[str, $(&identity)], next(iter($item.values())))[$(quoted(*key))]),
             Stand::Row(reference) => quote!($(&cast)($(kernel("Row"))[$(named(module, home(read, reference), (*reference).to_owned()))], $item).reference),
         };
-        let (picked, alone) = match &held {
-            Held::Alone(stand) => (project(stand), true),
-            Held::Among(stands) => (
-                quote!($(&cast)($document, $(stands.iter().rfold(quote!($item), |rest, stand| {
-                    let test = match stand {
-                        Stand::Thing(Kind { word: _, shape: _, field: key, tagged: _ }) => quote!(isinstance($item, $(python::import("collections.abc", "Mapping"))) and $(quoted(*key)) in $item),
-                        Stand::Row(_) => quote!(isinstance($item, $(kernel("Row")))),
-                    };
-                    quote!($(project(stand)) if $test else $rest)
-                })))),
-                false,
-            ),
+        let picked = match &held {
+            Held::Alone(stand) => quote!($(if optional { None if $parameter is None else$[' '] })$(project(stand))),
+            Held::Among(stands) => quote!($(&cast)($(&identity)$(if optional { $[' ']| None }), $(stands.iter().rfold(quote!($item), |rest, stand| {
+                let test = match stand {
+                    Stand::Thing(Kind { word: _, shape: _, field: key, tagged: _ }) => quote!(isinstance($item, $(python::import("collections.abc", "Mapping"))) and $(quoted(*key)) in $item),
+                    Stand::Row(_) => quote!(isinstance($item, $(kernel("Row")))),
+                };
+                quote!($(project(stand)) if $test else $rest)
+            })))),
         };
-        Some(match (count, alone, placed.required) {
-            (Count::One, true, false) => quote!(None if $parameter is None else $picked),
-            (Count::One, _, _) => picked,
-            (Count::List | Count::Filled, _, true) => quote!([$picked for value in $parameter]),
-            (Count::List | Count::Filled, _, false) => quote!(None if $parameter is None else [$picked for value in $parameter]),
+        Some(match (count, placed.required) {
+            (Count::One, _) => picked,
+            (Count::List | Count::Filled, true) => quote!([$picked for value in $parameter]),
+            (Count::List | Count::Filled, false) => quote!(None if $parameter is None else [$picked for value in $parameter]),
         })
     };
     // The identity this builder makes, which each reference it attaches holds.
-    let own = fields.iter().find_map(|(field, placed, place)| match place {
-        Place::Name(word) => Some(quote!($(accepted(&placed.node, false, field))(f$(quoted(format!("{word}:{{name}}")))))),
-        Place::Argument | Place::Option | Place::Kernel(_) => None,
-    });
+    let own = description::naming(made).map(|(field, placed, word)| quote!($(accepted(&placed.node, false, field))(f$(quoted(format!("{word}:{{name}}"))))));
     // What the builder prints for `field`, which the writer passes as `parameter`: none where it prints that parameter as passed.
     let printed = |field: &str, placed: &Field<'description>, parameter: &str| {
-        let below = keyed.iter().filter_map(|(path, by)| path.split_first().filter(|(first, _)| **first == field).map(|(_, rest)| (rest, *by))).collect::<Vec<_>>();
-        let through = below.chunk_by(|(_, left), (_, right)| left == right).fold(picked(field, placed, parameter), |printed, chunk| {
-            let [(_, by), ..] = chunk else { return printed };
-            let paths = quote!([$(for (path, _) in chunk join (, ) => [$(for step in *path join (, ) => $(quoted(*step)))])]);
+        let through = keyed.iter().filter(|(above, _, _)| *above == field).fold(picked(field, placed, parameter), |printed, (_, by, paths)| {
+            let paths = quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(quoted(*step)))])]);
             Some(quote!($(kernel("keyed"))($(printed.unwrap_or_else(|| quote!($parameter))), $(spelled(by)), $paths)))
         });
         let Some((_, attach)) = attaching.iter().find(|(attached, _)| *attached == field) else { return through };
@@ -344,22 +328,13 @@ fn function<'description>(read: &Description<'description>, module: &str, Builde
         let rows = quote!({key: $(python::import("typing", "cast"))($row, $(kernel("Row"))(row, $reference)) for key, row in $(through.unwrap_or_else(|| quote!($parameter))).items()});
         Some(if placed.required { rows } else { quote!(None if $parameter is None else $rows) })
     };
-    let taken = |field: &str, placed: &Field<'description>| (spelled(field), placed.node.doc, placed.required && !worded, accepted(&placed.node, true, field));
-    let positional = fields
-        .iter()
-        .filter_map(|(field, placed, place)| match place {
-            Place::Name(_) => Some(("name".to_owned(), placed.node.doc, true, quote!(str))),
-            Place::Argument => Some(taken(field, placed)),
-            Place::Option | Place::Kernel(_) => None,
-        })
-        .collect::<Vec<_>>();
-    let options = fields
-        .iter()
-        .filter_map(|(field, placed, place)| match place {
-            Place::Option => Some(taken(field, placed)),
-            Place::Name(_) | Place::Argument | Place::Kernel(_) => None,
-        })
-        .collect::<Vec<_>>();
+    let taken = |(field, placed, place): &&(&str, Field<'description>, Place<'description>)| match place {
+        Place::Name(_) => ("name".to_owned(), placed.node.doc, true, quote!(str)),
+        Place::Argument | Place::Option | Place::Kernel(_) => (spelled(field), placed.node.doc, placed.required && !worded, accepted(&placed.node, true, field)),
+    };
+    let passed = fields.iter().filter(|(_, _, place)| !matches!(place, Place::Kernel(_)));
+    let (positional, options): (Vec<_>, Vec<_>) = passed.partition(|(_, _, place)| !matches!(place, Place::Option));
+    let (positional, options) = (positional.iter().map(taken).collect::<Vec<_>>(), options.iter().map(taken).collect::<Vec<_>>());
     let stated = |(parameter, _, required, ty): &(String, Option<&str>, bool, python::Tokens)| if *required { quote!($parameter: $ty) } else { quote!($parameter: $ty | None = None) };
     let parameters = positional.iter().map(stated).chain(positional.first().map(|_| quote!(/))).chain(options.first().map(|_| quote!(*))).chain(options.iter().map(stated));
     let arguments = iter::chain(&positional, &options)

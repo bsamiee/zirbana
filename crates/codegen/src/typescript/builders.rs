@@ -3,14 +3,13 @@
 use core::{fmt, iter};
 use std::path::{Path, PathBuf};
 
-use genco::fmt::{Config, FmtWriter};
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::AsUpperCamelCase;
 use serde_json::Value;
 
-use crate::description::{self, Bare, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Reference, Shape, Stand, Tag};
+use crate::description::{self, Bare, Builder, CodegenError, Count, Description, Field, Held, Kind, Made, Node, Place, Shape, Stand, Tag};
 
 /// Writes each module of the TypeScript declaring package that exports a builder the description declares, with its path from the package root.
 ///
@@ -35,10 +34,9 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
                     export const $vendor = { $(for builder in builders join (, ) => $(builder.name)) } as const;
                 )
             };
-            let mut source = FmtWriter::new(HEADER.to_owned());
             tokens
-                .format_file(&mut source.as_formatter(&Config::from_lang::<js::JavaScript>()), &js::Config::default())
-                .map(|()| (Path::new("src/generated").join(module).with_extension("ts"), source.into_inner()))
+                .to_file_string()
+                .map(|source| (Path::new("src/generated").join(module).with_extension("ts"), [HEADER, &source].concat()))
                 .map_err(|fmt::Error| CodegenError::Format { module: (*module).to_owned() })
         })
         .collect()
@@ -142,22 +140,16 @@ fn record<'field>(fields: impl IntoIterator<Item = (&'field str, &'field Field<'
 /// path to that map, and a map the builder attaches references to through its `attach`, typed by a parameter that keeps the keys its writer passed, which the
 /// builder's return type states.
 fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, made, keyed, attached: attaching }: &Builder<'_>) -> js::Tokens {
-    let fields = match made {
-        Made::Word(_) => &[][..],
-        Made::Record { tag: _, fields } => fields.as_slice(),
-    };
+    let fields = description::placing(made);
     let kernel = kernel(module);
     // What the builder prints for the field `placed`, which the writer passes as `value`, where it refers to things: the identity field of each thing, or the
     // reference attached to each row, none where it refers to no thing.
     let picked = |placed: &Field<'_>, value: &js::Tokens| {
-        let Reference { held, count } = description::referred(read, &placed.node.shape)?;
-        let project = |stand: &Stand<'_>, item: &js::Tokens, optional: bool| match (stand, optional) {
-            (Stand::Thing(Kind { word: _, shape: _, field, tagged: false }), false) => quote!($item.$(*field)),
-            (Stand::Thing(Kind { word: _, shape: _, field, tagged: false }), true) => quote!($item?.$(*field)),
-            (Stand::Thing(Kind { word: _, shape: _, field, tagged: true }), false) => quote!(Object.values($item)[0].$(*field)),
-            (Stand::Thing(Kind { word: _, shape: _, field, tagged: true }), true) => quote!($item && Object.values($item)[0].$(*field)),
-            (Stand::Row(_), false) => quote!($item[$(&kernel).reference]),
-            (Stand::Row(_), true) => quote!($item?.[$(&kernel).reference]),
+        let (held, count) = description::referred(read, &placed.node.shape)?;
+        let project = |stand: &Stand<'_>, item: &js::Tokens, optional: bool| match stand {
+            Stand::Thing(Kind { word: _, shape: _, field, tagged: false }) => quote!($item$(if optional { ? }).$(*field)),
+            Stand::Thing(Kind { word: _, shape: _, field, tagged: true }) => quote!($(if optional { $item &&$[' '] })Object.values($item)[0].$(*field)),
+            Stand::Row(_) => quote!($item$(if optional { ?. })[$(&kernel).reference]),
         };
         let pick = |item: &js::Tokens, optional: bool| match &held {
             Held::Alone(stand) => project(stand, item, optional),
@@ -169,20 +161,16 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
                 quote!(typeof $item === "object" && $test in $item ? $(project(stand, item, false)) : $rest)
             }),
         };
+        let optional = !placed.required;
         let filled = || quote!([$(pick(&quote!($value[0]), false)), ...$value.slice(1).map((value) => $(pick(&quote!(value), false)))]);
-        let dot = if placed.required { "." } else { "?." };
-        Some(match (count, placed.required) {
-            (Count::One, required) => pick(value, !required),
-            (Count::List, _) => quote!($value$(dot)map((value) => $(pick(&quote!(value), false)))),
-            (Count::Filled, true) => filled(),
-            (Count::Filled, false) => quote!($value && $(filled())),
+        Some(match count {
+            Count::One => pick(value, optional),
+            Count::List => quote!($value$(if optional { ? }).map((value) => $(pick(&quote!(value), false)))),
+            Count::Filled => quote!($(if optional { $value &&$[' '] })$(filled())),
         })
     };
     // The identity this builder makes, which each reference it attaches holds.
-    let own = fields.iter().find_map(|(_, _, place)| match place {
-        Place::Name(word) => Some(quote!($[str]($[const](*word):$(name)))),
-        Place::Argument | Place::Option | Place::Kernel(_) => None,
-    });
+    let own = description::naming(made).map(|(_, _, word)| quote!($[str]($[const](word):$(name))));
     // A field of this builder's record as the writer passes it: an argument, or a key of its options.
     let given = |field: &str| match fields.iter().find(|(placed, _, _)| *placed == field) {
         Some((_, _, Place::Argument)) => quote!($field),
@@ -190,10 +178,8 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
     };
     // What the builder prints for `field`, which the writer passes as `value`: none where it prints that value as passed.
     let printed = |field: &str, placed: &Field<'_>, value: js::Tokens| {
-        let below = keyed.iter().filter_map(|(path, by)| path.split_first().filter(|(first, _)| **first == field).map(|(_, rest)| (rest, *by))).collect::<Vec<_>>();
-        let through = below.chunk_by(|(_, left), (_, right)| left == right).fold(picked(placed, &value), |printed, chunk| {
-            let [(_, by), ..] = chunk else { return printed };
-            Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(by)), [$(for (path, _) in chunk join (, ) => [$(for step in *path join (, ) => $(quoted(*step)))])])))
+        let through = keyed.iter().filter(|(above, _, _)| *above == field).fold(picked(placed, &value), |printed, (_, by, paths)| {
+            Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(by)), [$(for path in paths join (, ) => [$(for step in path join (, ) => $(quoted(*step)))])])))
         });
         let Some((_, attach)) = attaching.iter().find(|(attached, _)| *attached == field) else { return through };
         let reference = quote!({ $(key(attach.identity)): $(own.clone()), $(key(attach.name)): key });
@@ -204,15 +190,15 @@ fn function(read: &Description<'_>, module: &str, Builder { name, doc, shape, ma
     // The type a writer passes for a field of this builder's record.
     let accepted = |field: &str, placed: &Field<'_>| kept(field).map_or_else(|| typed(read, module, &placed.node, true), |kept| quote!($kept));
     let worded = matches!(made, Made::Record { tag: Some(Tag { key: _, word: Some(_) }), fields: _ });
-    let arguments = fields
-        .iter()
-        .filter_map(|(field, placed, place)| match place {
-            Place::Name(_) => Some(("name", placed.node.doc, true, quote!(string))),
-            Place::Argument => Some((*field, placed.node.doc, placed.required && !worded, accepted(field, placed))),
-            Place::Option | Place::Kernel(_) => None,
+    let passed = fields.iter().filter(|(_, _, place)| !matches!(place, Place::Kernel(_)));
+    let (arguments, options): (Vec<_>, Vec<_>) = passed.partition(|(_, _, place)| !matches!(place, Place::Option));
+    let arguments = arguments
+        .into_iter()
+        .map(|(field, placed, place)| match place {
+            Place::Name(_) => ("name", placed.node.doc, true, quote!(string)),
+            Place::Argument | Place::Option | Place::Kernel(_) => (*field, placed.node.doc, placed.required && !worded, accepted(field, placed)),
         })
         .collect::<Vec<_>>();
-    let options = fields.iter().filter(|(_, _, place)| matches!(place, Place::Option)).collect::<Vec<_>>();
     let parameters = arguments.iter().filter_map(|(argument, meaning, _, _)| meaning.map(|text| format!("@param {argument} {text}"))).collect::<Vec<_>>();
     let value = match made {
         Made::Word(word) => quote!($(quoted(*word))),
