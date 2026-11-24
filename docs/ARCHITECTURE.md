@@ -487,7 +487,7 @@ flowchart BT
 - `planner` takes the resources `resolver` gives and live state as values
 - `planner` holds Docker's request bodies through `bollard-stubs`, the models crate `bollard` re-exports, at the exact release `bollard` pins
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client `[R]`
-- `drivers` alone names `bollard`, and a feature of `bollard` that reaches `bollard-stubs` with a crate doing I/O stays off
+- `drivers` alone names `bollard`, beside the trials of `live-tests`
 - `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen` and `document`, which names each crate that owns option types
 - No worker crate uses an engine crate and the reverse, and the `tests` package alone may use both
 

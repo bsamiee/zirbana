@@ -411,7 +411,7 @@ App code touches this product through typed names of its variables, and through 
 
 ```typescript
 // apps/portfolio/src/server.ts
-import { resources } from '../zirbana/resources.ts';
+import { resources } from './zirbana/resources.ts';
 
 const { db, logLevel } = resources();
 db.url;                    // string
@@ -430,11 +430,12 @@ db.poolURL;                // compile error
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
 - Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, which holds a `.gitignore` of `*`
 - Each file exports `resources()`, one record per `needs` key and setting read at its call, and `fixtures`, each key's declared part value
-- TypeScript apps import `zirbana/resources.ts` by its relative path
-- C# apps compile `zirbana/Zirbana.g.cs` through the SDK's default glob and reference no package of this product for it
+- TypeScript apps import `zirbana/resources.ts` from the folder their `tsconfig.json` names as `rootDir`, or from their own folder where it names none
+- C# apps compile `zirbana/Zirbana.g.cs` beside their `dotnet` source's project file through the SDK's default glob, with no package of this product
 - .NET configuration reads each name as one flat key (`builder.Configuration["ZIRBANA_DB_URL"]`), since only `__` forms a section
-- Rust apps declare `mod zirbana;` over `src/zirbana/mod.rs`
-- Python apps import `<package>.zirbana`, a folder `zirbana` inside their package
+- Rust apps declare `mod zirbana;` in the root file of their `rust` source's binary, over `zirbana/mod.rs` beside that file
+- `zirbana/mod.rs` opens with `#![allow(dead_code)]`, and a field a program leaves unread fails no build under `-D warnings`
+- Python apps import `<package>.zirbana`, a folder inside the package their `pyproject.toml` names, under `src/` or at their folder's root
 - Names the declaration lacks, another app's or a misspelling, are refused at their access in any program, and no builder holds a type parameter for them
 - Each app's file is written from the document alone, so an app in another language than its definition reads it the same way
 - Each file is stale from an edit of its app's declaration until the next command
@@ -450,7 +451,7 @@ A worker is background work of any program, and it is built from one import. The
 ```typescript
 // apps/portfolio/src/work.ts
 import { memory, queue, run, schedule, stream, worker } from '@zirbana/worker';
-import { resources } from '../zirbana/resources.ts';
+import { resources } from './zirbana/resources.ts';
 
 const r = resources();
 const uploads = queue<Upload>(r.uploads);
@@ -471,7 +472,7 @@ Sending work is part of that library, from any process:
 ```typescript
 // apps/portfolio/src/server.ts
 import { queue, send } from '@zirbana/worker';
-import { resources } from '../zirbana/resources.ts';
+import { resources } from './zirbana/resources.ts';
 
 const uploads = queue<Upload>(resources().uploads);
 await send(uploads, { id: '<id>' }, { key: '<id>', delay: '10s' });
@@ -559,7 +560,7 @@ A test of an app asks by a key of that app's `needs`, in that app's language:
 
 ```typescript
 import { fixture } from 'zirbana/test';
-import { fixtures } from '../zirbana/resources.ts';
+import { fixtures } from './zirbana/resources.ts';
 
 await using db = await fixture(fixtures.db);
 await using own = await fixture(fixtures.db, { instance: 'own' });

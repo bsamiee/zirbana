@@ -283,7 +283,7 @@ fn main() -> Result<(), zirbana::Unset> {
 
 - Folder name `zirbana` without a dot, since the .NET SDK excludes dot folders from compilation (trial 03.7[04])
 - TypeScript reaches the file by a relative `.ts` import, so no `include`, `paths`, or `types` setting decides whether it is read, and a consumer states no `rootDir` of `src` (trial 03.2[19])
-- Python's file sits inside the app's package, where row [94] still names its place; the `ingest.zirbana` above is that row's open answer, not a trial
+- Python's file sits inside the app's package, as `zirbana/__init__.py`, which section 11.2 tried under a src layout and a flat layout
 - A consumer's own CI step that checks or tests before any command of this product runs a command first, as Encore's `encore gen wrappers` does for its ignored files (mech 06.5[07])
 
 ## [07]-[REFUSED]

@@ -44,7 +44,7 @@ The five default policies, with counts over those 29 tools:
 |  [01]   | Build local `HEAD`, warn, and drop uncommitted edits                                                 | Kamal                                                                                                                                 |    1    |
 |  [02]   | Build `HEAD`, and refuse a tree with uncommitted work                                                | werf                                                                                                                                  |    1    |
 |  [03]   | Build a pushed commit on a server, with no source sent from a laptop                                 | Heroku `git push`, Dokku, Render, Coolify, Dokploy, Encore Cloud, Waypoint, buildx Git URL                                            |    8    |
-|  [04]   | Working tree minus `.dockerignore` or the tool's own ignore file, with Git not consulted for content | Fly, Heroku container, Copilot, SAM, azd, SST, Porter, Skaffold, Tilt, DevSpace, Okteto, Compose, buildx local, Vercel, Netlify local |   15    |
+|  [04]   | Working tree minus `.dockerignore` or the tool's own ignore file, with Git not consulted for content | Fly, Heroku container, Copilot, SAM, azd, SST, Porter, Skaffold, Tilt, DevSpace, Okteto, Compose, buildx local, Vercel, Netlify local |    15   |
 |  [05]   | Working tree filtered by Git's rules or listing                                                      | Railway, Shuttle, gcloud, Garden                                                                                                      |    4    |
 
 Layers over those defaults:
@@ -528,7 +528,7 @@ Counts by what decides a rebuild, where one platform can sit in several rows:
 
 | [INDEX] | [APPROACH]                                                         | [PLATFORMS]                                                                                                                   | [COUNT] |
 | :-----: | :----------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :-----: |
-|  [01]   | Path lists kept by hand                                            | Netlify, Cloudflare, Render, Railway, Cloud Build, Amplify, Azure, Coolify, Dokploy, GitHub Actions with `dorny/paths-filter` |   10    |
+|  [01]   | Path lists kept by hand                                            | Netlify, Cloudflare, Render, Railway, Cloud Build, Amplify, Azure, Coolify, Dokploy, GitHub Actions with `dorny/paths-filter` |    10   |
 |  [02]   | A workspace tool: detect it, run its build, or ask it what changed | Vercel, Netlify, Amplify, Nixpacks, Railpack, Encore                                                                          |    6    |
 |  [03]   | The whole repository as context, with a tool's cache               | Vercel, Railpack, Dagger, DigitalOcean                                                                                        |    4    |
 |  [04]   | A graph the platform narrows itself                                | Vercel alone, on Turborepo's package graph                                                                                    |    1    |
@@ -674,3 +674,40 @@ What a stray untracked file costs, in tests:
 - A snapshot of a whole tree read, hashed, and stored a 500 MB file that no build used: 5.7 s, and `.git` grew from 2.2 MB to 509 MB, with a snapshot ref then holding it
 - A status from a copied index ran in 0.16 to 0.24 s on 68,607 files, as section 10 records
 - Reasoned and not run: a size limit of 1 MiB stops a new 2 MB font or wasm file and passes a 900 KB `.env.production`
+
+## [17]-[BUILD_ROUTE]
+
+Which route an image build takes with no session. Run on 2026-11-24 on Colima with Docker 29.5.2 and its embedded BuildKit v0.30.0, with `bollard` 0.21.1 at features `http` and `pipe` alone, and with buildx v0.39.0. The trial stays as a case of `live-tests`, `live-tests/tests/image_builds_without_session.rs`, over `zirbana_drivers::docker::built`.
+
+Docker's `/build` under BuildKit (`version=2`) with no session, one case per row:
+
+| [INDEX] | [CASE]                                        | [RESULT]                                                                          |
+| :-----: | :-------------------------------------------- | :-------------------------------------------------------------------------------- |
+|  [01]   | Not quiet                                     | Decode error, no image: `bollard` without `buildkit` decodes no BuildKit progress |
+|  [02]   | Quiet (`q=true`), Dockerfile as body          | Builds                                                                            |
+|  [03]   | Quiet, `RUN --mount=type=cache`               | Reads and writes cache mount                                                      |
+|  [04]   | Quiet, `nocache=true`                         | Empties its cache mounts for later builds too                                     |
+|  [05]   | Quiet, `ADD` of Git URL with ref and checksum | Builds from Git context, refuses wrong checksum                                   |
+|  [06]   | Quiet, `RUN --mount=type=secret`              | Refused with `no active sessions`                                                 |
+|  [07]   | Quiet, two platforms in one request           | Refused                                                                           |
+|  [08]   | Quiet, registry cache export                  | No parameter exists, and one sent is ignored                                      |
+|  [09]   | Quiet, `FROM` Docker Hub image not in store   | Refused with `no active sessions`, builds after pull through `create_image`       |
+
+- With `bollard` 0.21.1 at features `http` and `pipe` alone, `planner`'s dependency graph holds 27 crates, none doing I/O
+- Container plans sit in `planner` over `bollard-stubs`, as `DESIGN.md` decision [276] states
+- Quiet builds send no response headers until they end, one timeout bounds a whole build, and no progress shows
+- Refused quiet builds reach `bollard` as a decode error without Docker's own words
+- Classic builder (`version=1`) refuses every mount
+- `bollard`'s `buildkit_providerless` feature does not compile without `time` or `chrono`, and `deny.toml` refuses both
+- With `time` added in a scratch crate, `buildkit_providerless` pulled through its session and failed on a secret with `only one connection allowed`
+- `docker buildx` v0.39.0, driven as a helper program, served a build secret, two platforms as one index, and a registry cache with `mode=max`
+- Secret values enter no `RUN` cache key
+
+Untried, each a case for a later trial:
+- `rewrite-timestamp`, and `SOURCE_DATE_EPOCH` as a build argument
+- `cachefrom` import with no session
+- Linux daemon outside Colima, and Docker 29.10 with BuildKit 0.35
+- Daemon cancelling a build when a timeout drops its client
+- Base image from a private registry
+- `buildx` against a machine over SSH, and its 62 to 65 MiB cost to the engine
+- `bollard`'s unreleased `build_image_with_session_providers`
