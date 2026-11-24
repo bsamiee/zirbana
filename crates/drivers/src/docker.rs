@@ -20,6 +20,8 @@ use zirbana_planner::docker::network;
 use zirbana_resolver::Os;
 use zirbana_types::Name;
 
+pub mod probe;
+
 /// What Docker refuses the engine, or fails at.
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {

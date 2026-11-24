@@ -10,6 +10,7 @@ mod document;
 mod environments;
 mod local;
 mod metrics;
+mod probe;
 mod resolver;
 mod session;
 mod supervisor;

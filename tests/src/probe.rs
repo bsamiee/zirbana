@@ -17,9 +17,10 @@
 //!   `resolver.rs`, so no such container reaches `helper`
 //! - A daemon's probe at `127.0.0.1` through `hyper` (decision [225]), the driver's own
 //! - The fetch of the helper's image, its create, the wait sent before its start, its removal when the probed container exits (decision [410]), and
-//!   the pass rule over each port kind of `research/ready-probes.md` section 02 row [20]: live cases of `live-tests/tests/ready_gates_apply.rs`
+//!   the pass rule over each port kind of `research/ready-probes.md` section 02 row [20]: live cases of `live-tests/tests/ready_holds_until_the_probe_passes.rs`
 
 use core::error::Error;
+use core::num::NonZero;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
@@ -29,7 +30,7 @@ use rstest::rstest;
 use zirbana_document::{Container, Document, DocumentError, decoded};
 use zirbana_planner::probe::helper;
 use zirbana_resolver::{Keep, Os, resolved};
-use zirbana_types::Ready;
+use zirbana_types::{HttpProbe, Ready};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -206,6 +207,18 @@ fn notify_takes_no_helper() -> Result<(), Box<dyn Error>> {
     let resolved = container(&document)?;
     let notify = Container { keep: Keep { ready: Some(Ready::Notify), ..resolved.keep }, ..resolved };
     assert_eq!(helper(&document.backend, &notify), None, "DESIGN 08.2[04]: `notify` is systemd's word, and no helper hears it");
+    Ok(())
+}
+
+#[test]
+fn http_probe_naming_no_port_asks_the_port_of_its_container() -> Result<(), Box<dyn Error>> {
+    // `resolved` refuses a `{ http }` that names no port on any container, so the row sets one on a resolved container by hand.
+    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
+    let resolved = container(&document)?;
+    let asking = Container { port: NonZero::new(8080), keep: Keep { ready: Some(Ready::Http(HttpProbe { http: "/health".parse()?, .. })), ..resolved.keep }, ..resolved };
+    let helper = helper(&document.backend, &asking).ok_or("no helper for `{ http: '/health' }`")?;
+    // DESIGN [224]: the `port` of its container.
+    assert_eq!(split(&helper)?, (beside("tools"), "curl".to_owned(), http("60"), "http://127.0.0.1:8080/health".to_owned()), "helper of `{{ http: '/health' }}` on port 8080");
     Ok(())
 }
 
