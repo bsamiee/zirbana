@@ -214,7 +214,6 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
 // --- [ACCEPTED]
 
 #[rstest]
-#[case::node(r#"{"node":{"folder":"./apps/portfolio"}}"#, Source::Base(Base::Node(Package { folder: "./apps/portfolio".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })))]
 #[case::node_with_no_cache_folder(
     r#"{"node":{"folder":"./apps/portfolio","cache":[]}}"#,
     Source::Base(Base::Node(Package { folder: "./apps/portfolio".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }))
@@ -265,10 +264,14 @@ fn stated_source_decodes_as_written(#[case] source: &str, #[case] want: Source) 
 }
 
 #[test]
-fn image_by_digest_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
+fn image_by_digest_decodes_as_written() -> Result<(), String> {
     let reference = format!("<registry>/legacy@sha256:{DIGEST}");
-    let want = Source::Image(Image { reference: Reference::try_new(reference.as_str())? });
-    assert_eq!(stated_sources(&format!(r#"{{"image":{{"reference":"{reference}"}}}}"#))?, vec![want], "`SHAPE.md` section 03.3: an image by digest");
+    let sources = stated_sources(&format!(r#"{{"image":{{"reference":"{reference}"}}}}"#))?;
+    let got = sources.iter().map(|source| match source {
+        Source::Image(Image { reference: decoded }) => Some(decoded.as_ref()),
+        Source::Base(_) | Source::Files(_) => None,
+    });
+    assert_eq!(got.collect::<Vec<_>>(), vec![Some(reference.as_str())], "`SHAPE.md` section 03.3: an image by digest, its reference as written");
     Ok(())
 }
 
@@ -293,7 +296,11 @@ fn reference_holding_a_digest_is_kept_unchanged(#[case] name: &str) -> Result<()
 #[case::digit_outside_hexadecimal("legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0g")]
 #[case::another_algorithm("legacy@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
 #[case::placeholder_digest("legacy@sha256:<digest>")]
-fn reference_without_a_digest_is_refused_as_written(#[case] reference: &str) {
+#[case::marker_in_capitals("legacy@SHA256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+#[case::name_of_a_space(" @sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+#[case::name_holding_a_tab("leg\tacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+#[case::name_holding_an_at_sign("legacy@1.4@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+fn reference_outside_the_rule_is_refused_as_written(#[case] reference: &str) {
     assert_eq!(Reference::try_new(reference).map(|_| ()), Err(Refusal::Value { rule: Rule::Reference, found: reference.to_owned() }), "reference: {reference:?}");
 }
 
@@ -339,6 +346,10 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
     r#"{"postgres":{"structure":"./sql"}}"#,
     Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: Vec::new() }) })
 )]
+#[case::structure_of_its_folder_field_alone(
+    r#"{"postgres":{"structure":{"folder":"./sql"}}}"#,
+    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: Vec::new() }) })
+)]
 #[case::structure_allowing_hazards(
     r#"{"postgres":{"structure":{"folder":"./sql","allow":["<hazard>","<other>"]}}}"#,
     Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: vec!["<hazard>".to_owned(), "<other>".to_owned()] }) })
@@ -375,6 +386,7 @@ fn stated_setting_decodes_as_written(#[case] setting: &str, #[case] want: Settin
 #[case::lowest_port(r#"{"port":1}"#, Process { port: NonZero::new(1), ..PROCESS })]
 #[case::highest_port(r#"{"port":65535}"#, Process { port: NonZero::new(65_535), ..PROCESS })]
 #[case::one_replica(r#"{"replicas":1}"#, Process { replicas: NonZero::new(1), ..PROCESS })]
+#[case::three_replicas(r#"{"replicas":3}"#, Process { replicas: NonZero::new(3), ..PROCESS })]
 #[case::kept(r#"{"keep":{"restart":"never"}}"#, Process { keep: Some(Keep { restart: Some(Restart::Never), ..KEEP }), ..PROCESS })]
 fn stated_process_decodes_as_written(#[case] process: &str, #[case] want: Process) {
     assert_eq!(stated_processes(&format!(r#"{{"web":{process}}}"#)), Ok(vec![want]), "process: {process}");
@@ -393,7 +405,6 @@ fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn
 #[case::lower_camel("logLevel")]
 #[case::upper_camel("LogLevel")]
 #[case::digits_after_a_letter("db2")]
-#[case::longer_than_a_name_may_be("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl")]
 fn key_of_a_letter_then_letters_and_digits_is_kept_unchanged(#[case] key: &str) -> Result<(), Refusal> {
     assert_eq!(Key::try_new(key)?.as_ref(), key, "decision [104]: a letter, then letters and digits");
     Ok(())
@@ -402,7 +413,7 @@ fn key_of_a_letter_then_letters_and_digits_is_kept_unchanged(#[case] key: &str) 
 #[test]
 fn key_of_a_thousand_and_one_characters_is_kept_unchanged() -> Result<(), Refusal> {
     let key = format!("k{}", "a1".repeat(500));
-    assert_eq!((key.len(), Key::try_new(key.as_str())?.as_ref()), (1001, key.as_str()), "decision: a key has no length limit");
+    assert_eq!(Key::try_new(key.as_str())?.as_ref(), key, "decision: a key has no length limit");
     Ok(())
 }
 
@@ -416,13 +427,16 @@ fn key_of_a_thousand_and_one_characters_is_kept_unchanged() -> Result<(), Refusa
 #[case::dot_inside("db.url")]
 #[case::space_before(" db")]
 #[case::space_after("db ")]
+#[case::tab_inside("db\tUrl")]
+#[case::line_feed_inside("db\nUrl")]
+#[case::delete_inside("db\u{7f}Url")]
 fn key_outside_the_rule_is_refused_as_written(#[case] key: &str) {
     assert_eq!(Key::try_new(key).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }), "key: {key:?}");
 }
 
 #[test]
 fn identity_of_an_app_reads_its_kind_and_name() -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!("app:portfolio".parse::<Id<{ Kind::App }>>()?, Id { name: Name::try_new("portfolio")? }, "decision [100]: `app:` and the app's name");
+    assert_eq!("app:portfolio".parse::<Id<{ Kind::App }>>()?.name.as_ref(), "portfolio", "decision [100]: `app:` and the app's name, as written");
     Ok(())
 }
 
@@ -447,6 +461,7 @@ fn identity_of_another_kind_or_none_is_refused_as_written(#[case] id: &str) {
 #[case::identity_with_no_name(r#"[{"id":"app:","source":{"node":{"folder":"./apps/portfolio"}}}]"#, "apps[0].id")]
 #[case::app_naming_a_machine(r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"machine":"machine:web"}]"#, "apps[0].machine")]
 #[case::second_app_at_its_index(r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}}},{"id":"app:docs","source":{}}]"#, "apps[1].source")]
+#[case::app_as_a_list(r#"[["app:portfolio",{"node":{"folder":"./apps/portfolio"}},{},{},{}]]"#, "apps[0]")]
 fn refused_app_is_named_by_its_path(#[case] apps: &str, #[case] path: &str) {
     assert_eq!(fault(apps).map(|_| ()), Err(path.to_owned()), "apps: {apps}");
 }
@@ -454,11 +469,29 @@ fn refused_app_is_named_by_its_path(#[case] apps: &str, #[case] path: &str) {
 #[rstest]
 #[case::no_form("{}", "apps[0].source")]
 #[case::form_outside_its_words(r#"{"java":{"folder":"./apps/portfolio"}}"#, "apps[0].source")]
+#[case::form_in_capitals(r#"{"Node":{"folder":"./apps/portfolio"}}"#, "apps[0].source")]
+#[case::form_as_a_bare_word(r#""node""#, "apps[0].source")]
+#[case::form_as_a_number("0", "apps[0].source")]
 #[case::two_forms(r#"{"node":{"folder":"./apps/portfolio"},"python":{"folder":"./apps/portfolio"}}"#, "apps[0].source")]
 #[case::node_without_folder(r#"{"node":{}}"#, "apps[0].source.node")]
 #[case::python_without_folder(r#"{"python":{"build":["make"]}}"#, "apps[0].source.python")]
-#[case::dotnet_naming_a_folder(r#"{"dotnet":{"folder":"./apps/api"}}"#, "apps[0].source.dotnet.folder")]
+#[case::dotnet_without_project(r#"{"dotnet":{}}"#, "apps[0].source.dotnet")]
+#[case::dotnet_naming_a_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj","folder":"./apps/api"}}"#, "apps[0].source.dotnet.folder")]
 #[case::rust_without_folder(r#"{"rust":{"bin":"tiler"}}"#, "apps[0].source.rust")]
+#[case::install_of_rust(r#"{"rust":{"folder":"./apps/tiler","install":["cargo","fetch"]}}"#, "apps[0].source.rust.install")]
+#[case::build_of_dotnet_of_no_word(r#"{"dotnet":{"project":"./apps/api/Api.csproj","build":[]}}"#, "apps[0].source.dotnet.build")]
+#[case::build_of_rust_of_no_word(r#"{"rust":{"folder":"./apps/tiler","build":[]}}"#, "apps[0].source.rust.build")]
+#[case::build_of_dotnet_as_one_text(r#"{"dotnet":{"project":"./apps/api/Api.csproj","build":"dotnet publish"}}"#, "apps[0].source.dotnet.build")]
+#[case::build_of_rust_as_one_text(r#"{"rust":{"folder":"./apps/tiler","build":"cargo build"}}"#, "apps[0].source.rust.build")]
+#[case::variable_of_dotnet_naming_no_key(r#"{"dotnet":{"project":"./apps/api/Api.csproj","env":{"API_URL":"api-url"}}}"#, "apps[0].source.dotnet.env.API_URL")]
+#[case::variable_of_rust_naming_no_key(r#"{"rust":{"folder":"./apps/tiler","env":{"API_URL":"api-url"}}}"#, "apps[0].source.rust.env.API_URL")]
+#[case::node_as_a_list(r#"{"node":["./apps/portfolio",null,[],{}]}"#, "apps[0].source.node")]
+#[case::python_as_a_list(r#"{"python":["./apps/ingest",null,[],{}]}"#, "apps[0].source.python")]
+#[case::dotnet_as_a_list(r#"{"dotnet":["./apps/api/Api.csproj",null,[],{}]}"#, "apps[0].source.dotnet")]
+#[case::rust_as_a_list(r#"{"rust":["./apps/tiler",null,null,[],{}]}"#, "apps[0].source.rust")]
+#[case::files_as_a_list(r#"{"files":["dist",null]}"#, "apps[0].source.files")]
+#[case::image_as_a_list(r#"{"image":["legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]}"#, "apps[0].source.image")]
+#[case::base_files_builds_from_as_a_list(r#"{"files":{"folder":"dist","from":{"node":["./apps/docs",null,[],{}]}}}"#, "apps[0].source.files.from.node")]
 #[case::files_without_folder(r#"{"files":{"from":{"node":{"folder":"./apps/docs"}}}}"#, "apps[0].source.files")]
 #[case::image_without_reference(r#"{"image":{}}"#, "apps[0].source.image")]
 #[case::binary_of_node(r#"{"node":{"folder":"./apps/portfolio","bin":"portfolio"}}"#, "apps[0].source.node.bin")]
@@ -488,6 +521,14 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[rstest]
 #[case::needs_as_a_list(r#"["bucket"]"#, "apps[0].needs")]
 #[case::request_outside_its_words(r#"{"db":"database"}"#, "apps[0].needs.db")]
+#[case::request_in_capitals(r#"{"db":"Cache"}"#, "apps[0].needs.db")]
+#[case::request_of_a_boolean(r#"{"db":true}"#, "apps[0].needs.db")]
+#[case::part_outside_its_words(r#"{"db":{"database":{}}}"#, "apps[0].needs.db")]
+#[case::cache_holding_fields(r#"{"db":{"cache":{}}}"#, "apps[0].needs.db")]
+#[case::stream_holding_fields(r#"{"db":{"stream":{}}}"#, "apps[0].needs.db")]
+#[case::postgres_as_a_list(r#"{"db":{"postgres":[[],null]}}"#, "apps[0].needs.db.postgres")]
+#[case::shared_queue_as_a_list(r#"{"uploads":{"queue":["uploads"]}}"#, "apps[0].needs.uploads.queue")]
+#[case::shared_queue_with_a_field_it_does_not_hold(r#"{"uploads":{"queue":{"name":"uploads","port":5432}}}"#, "apps[0].needs.uploads.queue.port")]
 #[case::key_with_a_hyphen(r#"{"db-main":{"postgres":{}}}"#, "apps[0].needs.db-main")]
 #[case::key_with_a_leading_digit(r#"{"2db":"cache"}"#, "apps[0].needs.2db")]
 #[case::extensions_as_one_text(r#"{"db":{"postgres":{"extensions":"vector"}}}"#, "apps[0].needs.db.postgres.extensions")]
@@ -510,7 +551,9 @@ fn refused_request_is_named_by_its_path(#[case] needs: &str, #[case] path: &str)
 #[rstest]
 #[case::default_without_its_word(r#"{"logLevel":"info"}"#, "apps[0].settings.logLevel")]
 #[case::setting_outside_its_words(r#"{"logLevel":{"value":"info"}}"#, "apps[0].settings.logLevel")]
-#[case::setting_without_default(r#"{"logLevel":"setting"}"#, "apps[0].settings.logLevel.setting")]
+#[case::setting_without_default(r#"{"logLevel":"setting"}"#, "apps[0].settings.logLevel")]
+#[case::secret_in_capitals(r#"{"logLevel":"Secret"}"#, "apps[0].settings.logLevel")]
+#[case::secret_holding_a_value(r#"{"logLevel":{"secret":null}}"#, "apps[0].settings.logLevel")]
 #[case::default_of_a_number(r#"{"logLevel":{"setting":3}}"#, "apps[0].settings.logLevel.setting")]
 #[case::default_of_null(r#"{"logLevel":{"setting":null}}"#, "apps[0].settings.logLevel.setting")]
 #[case::key_with_an_underscore(r#"{"log_level":{"setting":"info"}}"#, "apps[0].settings.log_level")]
@@ -527,6 +570,9 @@ fn refused_setting_is_named_by_its_path(#[case] settings: &str, #[case] path: &s
 #[case::no_replicas(r#"{"work":{"replicas":0}}"#, "apps[0].processes.work.replicas")]
 #[case::negative_replicas(r#"{"work":{"replicas":-1}}"#, "apps[0].processes.work.replicas")]
 #[case::fraction_of_a_replica(r#"{"work":{"replicas":1.5}}"#, "apps[0].processes.work.replicas")]
+#[case::replicas_as_text(r#"{"work":{"replicas":"3"}}"#, "apps[0].processes.work.replicas")]
+#[case::process_as_a_list(r#"{"web":[null,3000,1,null]}"#, "apps[0].processes.web")]
+#[case::keep_as_a_list(r#"{"web":{"keep":[null,"always",null,null,null]}}"#, "apps[0].processes.web.keep")]
 #[case::process_on_a_machine(r#"{"web":{"on":"machine:web"}}"#, "apps[0].processes.web.on")]
 #[case::process_with_a_lifetime(r#"{"web":{"lifetime":"stable"}}"#, "apps[0].processes.web.lifetime")]
 #[case::keep_outside_its_words(r#"{"web":{"keep":{"restart":"on_failure"}}}"#, "apps[0].processes.web.keep.restart")]
@@ -547,13 +593,17 @@ fn one_app_identity_declared_twice_is_refused_by_its_kind_and_name() -> Result<(
 }
 
 #[rstest]
-#[case::under_one_key(r#"{"uploads":{"queue":{"name":"uploads"}}}"#, r#"{"uploads":{"queue":{"name":"uploads"}}}"#)]
-#[case::under_two_keys(r#"{"uploads":{"queue":{"name":"uploads"}}}"#, r#"{"inbox":{"queue":{"name":"uploads"}}}"#)]
-fn one_shared_request_in_two_apps_is_kept(#[case] first: &str, #[case] second: &str) -> Result<(), Box<dyn core::error::Error>> {
+#[case::under_one_key("uploads")]
+#[case::under_two_keys("inbox")]
+fn one_shared_request_in_two_apps_is_kept_under_each_key(#[case] second: &str) -> Result<(), Box<dyn core::error::Error>> {
     let apps = format!(
-        r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{first}}},{{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{second}}}]"#
+        r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{{"queue":{{"name":"uploads"}}}}}}}},
+            {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"{second}":{{"queue":{{"name":"uploads"}}}}}}}}]"#
     );
-    assert_eq!(broken(&apps)?, None, "`SHAPE.md` section 03.3: a second app shares a named request by passing that same value: {apps}");
+    let uploads = || Name::try_new("uploads").map(|name| Request::Shared(Queue { name }));
+    let want = vec![BTreeMap::from([(Key::try_new("uploads")?, uploads()?)]), BTreeMap::from([(Key::try_new(second)?, uploads()?)])];
+    let got = with_apps(&apps)?.apps.into_iter().map(|app| app.needs).collect::<Vec<_>>();
+    assert_eq!(got, want, "`SHAPE.md` section 03.3: a second app shares a named request by passing that same value: {apps}");
     Ok(())
 }
 
@@ -563,7 +613,11 @@ fn one_shared_request_in_two_apps_is_kept(#[case] first: &str, #[case] second: &
 #[case::setting_and_pooled_url_of_a_database(r#"{"db":{"postgres":{}}}"#, r#"{"dbPoolUrl":{"setting":"<url>"}}"#, "ZIRBANA_DB_POOL_URL", ["db", "dbPoolUrl"])]
 #[case::setting_and_name_of_a_queue(r#"{"jobs":"queue"}"#, r#"{"jobsName":{"setting":"jobs"}}"#, "ZIRBANA_JOBS_NAME", ["jobs", "jobsName"])]
 #[case::setting_and_url_of_a_shared_queue_by_its_key(r#"{"uploads":{"queue":{"name":"inbox"}}}"#, r#"{"uploadsUrl":{"setting":"<url>"}}"#, "ZIRBANA_UPLOADS_URL", ["uploads", "uploadsUrl"])]
+#[case::setting_and_store_of_a_shared_queue(r#"{"uploads":{"queue":{"name":"inbox"}}}"#, r#"{"uploadsStore":{"setting":"postgres"}}"#, "ZIRBANA_UPLOADS_STORE", ["uploads", "uploadsStore"])]
+#[case::setting_and_name_of_a_shared_queue(r#"{"uploads":{"queue":{"name":"inbox"}}}"#, r#"{"uploadsName":{"setting":"inbox"}}"#, "ZIRBANA_UPLOADS_NAME", ["uploads", "uploadsName"])]
 #[case::setting_and_store_of_a_stream(r#"{"events":"stream"}"#, r#"{"eventsStore":{"setting":"valkey"}}"#, "ZIRBANA_EVENTS_STORE", ["events", "eventsStore"])]
+#[case::setting_and_url_of_a_stream(r#"{"events":"stream"}"#, r#"{"eventsUrl":{"setting":"<url>"}}"#, "ZIRBANA_EVENTS_URL", ["events", "eventsUrl"])]
+#[case::setting_and_name_of_a_stream(r#"{"events":"stream"}"#, r#"{"eventsName":{"setting":"events"}}"#, "ZIRBANA_EVENTS_NAME", ["events", "eventsName"])]
 #[case::setting_and_bucket_of_a_bucket(r#"{"files":"bucket"}"#, r#"{"filesBucket":{"setting":"files"}}"#, "ZIRBANA_FILES_BUCKET", ["files", "filesBucket"])]
 #[case::two_settings_apart_by_one_word_boundary("{}", r#"{"logLevel":{"setting":"info"},"LogLevel":{"setting":"warn"}}"#, "ZIRBANA_LOG_LEVEL", ["LogLevel", "logLevel"])]
 #[case::pooled_url_of_a_database_and_url_of_a_queue(r#"{"db":{"postgres":{}},"dbPool":"queue"}"#, "{}", "ZIRBANA_DB_POOL_URL", ["db", "dbPool"])]
@@ -580,6 +634,7 @@ fn keys_of_one_app_that_yield_one_variable_are_refused_by_it(#[case] needs: &str
 #[case::password_a_queue_does_not_give(r#"{"db":"queue"}"#, r#"{"dbPassword":"secret"}"#)]
 #[case::pool_without_its_url(r#"{"db":{"postgres":{}}}"#, r#"{"dbPool":{"setting":"8"}}"#)]
 #[case::shared_queue_whose_name_is_not_its_key(r#"{"inbox":{"queue":{"name":"uploads"}}}"#, r#"{"uploadsUrl":{"setting":"<url>"}}"#)]
+#[case::need_and_setting_apart_by_case(r#"{"db":{"postgres":{}}}"#, r#"{"Db":{"setting":"main"}}"#)]
 fn keys_of_one_app_that_yield_distinct_variables_are_kept(#[case] needs: &str, #[case] settings: &str) -> Result<(), Box<dyn core::error::Error>> {
     let apps = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
     assert_eq!(broken(&apps)?, None, "apps: {apps}");
@@ -596,13 +651,15 @@ fn key_under_both_needs_and_settings_is_refused_by_app_and_key(#[case] needs: &s
     Ok(())
 }
 
-#[test]
-fn keys_of_two_apps_that_yield_one_variable_are_kept() -> Result<(), Box<dyn core::error::Error>> {
-    let apps = r#"[
-        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{}}}},
-        {"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"settings":{"dbUrl":{"setting":"<url>"}}}
-    ]"#;
-    assert_eq!(broken(apps)?, None, "`SHAPE.md` section 03.6: the namespace of variables is one app's");
+#[rstest]
+#[case::one_variable("dbUrl")]
+#[case::one_key("db")]
+fn keys_of_two_apps_that_yield_one_variable_or_share_a_key_are_kept(#[case] setting: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let apps = format!(
+        r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}}}}}},
+            {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"settings":{{"{setting}":{{"setting":"<url>"}}}}}}]"#
+    );
+    assert_eq!(broken(&apps)?, None, "`DESIGN.md` section 05: the namespace of variables and of accessor fields is one app's: {apps}");
     Ok(())
 }
 
@@ -627,16 +684,23 @@ fn every_key_that_yields_one_variable_is_named_in_its_one_refusal() -> Result<()
 }
 
 #[rstest]
-#[case::of_node(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#, "{}")]
-#[case::of_python(r#"{"python":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#, "{}")]
-#[case::of_dotnet(r#"{"dotnet":{"project":"./apps/portfolio/Portfolio.csproj","env":{"API_URL":"apiUrl"}}}"#, "{}")]
-#[case::of_rust(r#"{"rust":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#, "{}")]
-#[case::of_the_base_files_builds_from(r#"{"files":{"folder":"dist","from":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#, "{}")]
-#[case::beside_a_setting_of_another_case(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#, r#"{"ApiUrl":{"setting":"<url>"}}"#)]
-fn variable_naming_a_setting_its_app_does_not_hold_is_refused(#[case] source: &str, #[case] settings: &str) -> Result<(), Box<dyn core::error::Error>> {
+#[case::of_node(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#)]
+#[case::of_python(r#"{"python":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#)]
+#[case::of_dotnet(r#"{"dotnet":{"project":"./apps/portfolio/Portfolio.csproj","env":{"API_URL":"apiUrl"}}}"#)]
+#[case::of_rust(r#"{"rust":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#)]
+#[case::of_node_files_builds_from(r#"{"files":{"folder":"dist","from":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#)]
+#[case::of_python_files_builds_from(r#"{"files":{"folder":"dist","from":{"python":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#)]
+#[case::of_dotnet_files_builds_from(r#"{"files":{"folder":"dist","from":{"dotnet":{"project":"./apps/portfolio/Portfolio.csproj","env":{"API_URL":"apiUrl"}}}}}"#)]
+#[case::of_rust_files_builds_from(r#"{"files":{"folder":"dist","from":{"rust":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#)]
+fn variable_naming_no_plain_setting_of_its_app_is_refused(
+    #[case] source: &str,
+    #[values(("{}", Unbaked::Unset), (r#"{"ApiUrl":{"setting":"<url>"}}"#, Unbaked::Unset), (r#"{"apiUrl":"secret"}"#, Unbaked::Secret))] settings: (&str, Unbaked),
+) -> Result<(), Box<dyn core::error::Error>> {
+    let (settings, reason) = settings;
     let apps = format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{settings}}}]"#);
-    let want = Refusal::Env { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Unset };
-    assert_eq!(broken(&apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: `env` maps a variable to a setting of that app: {apps}");
+    let (app, setting) = (Id { name: Name::try_new("portfolio")? }, Key::try_new("apiUrl")?);
+    let want = Refusal::Env { app, variable: "API_URL".to_owned(), setting, reason };
+    assert_eq!(broken(&apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: `env` names a plain setting of that app, a secret refused by name: {apps}");
     Ok(())
 }
 
@@ -661,21 +725,10 @@ fn variable_naming_a_setting_of_another_app_is_refused() -> Result<(), Box<dyn c
 
 #[rstest]
 #[case::of_node(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#)]
-#[case::of_python(r#"{"python":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#)]
-#[case::of_the_base_files_builds_from(r#"{"files":{"folder":"dist","from":{"rust":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#)]
-fn variable_naming_a_secret_is_refused(#[case] source: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let apps = format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{{"apiUrl":"secret"}}}}]"#);
-    let want = Refusal::Env { app: Id { name: Name::try_new("portfolio")? }, variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Secret };
-    assert_eq!(broken(&apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: a secret is refused in a build's `env`, by name: {apps}");
-    Ok(())
-}
-
-#[rstest]
-#[case::of_node(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}"#)]
 #[case::of_dotnet(r#"{"dotnet":{"project":"./apps/portfolio/Portfolio.csproj","env":{"API_URL":"apiUrl"}}}"#)]
 #[case::of_the_base_files_builds_from(r#"{"files":{"folder":"dist","from":{"python":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}}}"#)]
-fn variable_naming_a_plain_setting_of_its_app_is_kept(#[case] source: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let apps = format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{{"apiUrl":{{"setting":"<url>"}}}}}}]"#);
+fn variable_naming_a_plain_setting_of_its_app_is_kept(#[case] source: &str, #[values("<url>", "")] default: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let apps = format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{{"apiUrl":{{"setting":"{default}"}}}}}}]"#);
     assert_eq!(broken(&apps)?, None, "apps: {apps}");
     Ok(())
 }
@@ -684,16 +737,23 @@ fn variable_naming_a_plain_setting_of_its_app_is_kept(#[case] source: &str) -> R
 fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Box<dyn core::error::Error>> {
     let apps = r#"[
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
-        {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
-        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey"}}},
-         "needs":{"db":{"postgres":{}}},"settings":{"dbUrl":{"setting":"<url>"},"stripeKey":"secret"}}
+        {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
+        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","SITE_URL":"siteUrl","STRIPE_KEY":"stripeKey"}}},
+         "needs":{"db":{"postgres":{}}},"settings":{"db":{"setting":"main"},"dbUrl":{"setting":"<url>"},"stripeKey":"secret"}},
+        {"id":"app:tiler","source":{"rust":{"folder":"./apps/tiler","env":{"TILE_SIZE":"tileSize"}}}}
     ]"#;
-    let app = Id { name: Name::try_new("portfolio")? };
+    let (portfolio, tiler) = (Id { name: Name::try_new("portfolio")? }, Id { name: Name::try_new("tiler")? });
+    let unset = |app: &Id<{ Kind::App }>, variable: &str, setting: &str| -> Result<Refusal, Refusal> {
+        Ok(Refusal::Env { app: app.clone(), variable: variable.to_owned(), setting: Key::try_new(setting)?, reason: Unbaked::Unset })
+    };
     let want = [
         Refusal::Repeated { kind: Kind::App, name: Name::try_new("docs")? },
-        Refusal::Variable { app: app.clone(), variable: "ZIRBANA_DB_URL".to_owned(), keys: BTreeSet::from([Key::try_new("db")?, Key::try_new("dbUrl")?]) },
-        Refusal::Env { app: app.clone(), variable: "API_URL".to_owned(), setting: Key::try_new("apiUrl")?, reason: Unbaked::Unset },
-        Refusal::Env { app, variable: "STRIPE_KEY".to_owned(), setting: Key::try_new("stripeKey")?, reason: Unbaked::Secret },
+        Refusal::Both { app: portfolio.clone(), key: Key::try_new("db")? },
+        Refusal::Variable { app: portfolio.clone(), variable: "ZIRBANA_DB_URL".to_owned(), keys: BTreeSet::from([Key::try_new("db")?, Key::try_new("dbUrl")?]) },
+        unset(&portfolio, "API_URL", "apiUrl")?,
+        unset(&portfolio, "SITE_URL", "siteUrl")?,
+        Refusal::Env { app: portfolio.clone(), variable: "STRIPE_KEY".to_owned(), setting: Key::try_new("stripeKey")?, reason: Unbaked::Secret },
+        unset(&tiler, "TILE_SIZE", "tileSize")?,
     ];
     let got = broken(apps)?.map_or_default(Vec::from);
     assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each rule broken, in any order: got {got:?}");
@@ -709,9 +769,10 @@ proptest! {
         prop_assert_eq!(Key::try_new(key.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(key));
     }
 
-    /// Every text holding one ASCII character that is neither a letter nor a digit is refused as written, wherever it sits.
+    /// Every text holding one printable ASCII character that is neither a letter nor a digit is refused as written, at its start or after a key's
+    /// valid opening, so no other rule refuses it first.
     #[test]
-    fn every_text_with_a_mark_or_a_space_is_refused_as_a_key(head in "[A-Za-z]?[A-Za-z0-9]{0,8}", mark in r"[ -/:-@\[-`{-~]", tail in "[A-Za-z0-9]{0,8}") {
+    fn every_text_with_a_mark_or_a_space_is_refused_as_a_key(head in "(?:[A-Za-z][A-Za-z0-9]{0,8})?", mark in r"[ -/:-@\[-`{-~]", tail in "[A-Za-z0-9]{0,8}") {
         let key = format!("{head}{mark}{tail}");
         prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key }));
     }

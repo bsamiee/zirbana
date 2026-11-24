@@ -1,11 +1,12 @@
 //! PostgreSQL, the member of the relational database category, by the options of a request of its database.
 
+use core::marker::PhantomData;
+
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, MapAccess};
+use serde::de::{self, MapAccess, Visitor as _};
 use serde_with::serde_as;
-use zirbana_types::{Formed, Forms};
+use zirbana_types::{Formed, Forms, Object};
 
 /// A request of a PostgreSQL database.
 #[serde_as]
@@ -46,6 +47,6 @@ impl<'de> Forms<'de> for Structure {
 
     fn entries<A>(map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
-        Self::deserialize(MapAccessDeserializer::new(map))
+        Object(PhantomData).visit_map(map)
     }
 }

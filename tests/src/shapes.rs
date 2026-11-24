@@ -155,6 +155,12 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
 #[case::no_open_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":0}}]}"#, "local.daemons[0].limits.files")]
 #[case::logs_of_no_size(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"0 MB"}}]}"#, "local.daemons[0].logs.max")]
+#[case::docker_as_a_list(r#"{"docker":[4,null,null]}"#, "local.docker")]
+#[case::container_as_a_list(r#"{"containers":[["container:search","<image>",null,{},null,null]]}"#, "local.containers[0]")]
+#[case::keep_of_a_container_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","keep":[null,"always",null,null,null]}]}"#, "local.containers[0].keep")]
+#[case::daemon_as_a_list(r#"{"daemons":[["daemon:sync",["sync"],null,null,{},null,null,null,[],null,null]]}"#, "local.daemons[0]")]
+#[case::limits_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":[null,2,null]}]}"#, "local.daemons[0].limits")]
+#[case::logs_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":[null]}]}"#, "local.daemons[0].logs")]
 fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
     assert_eq!(fault(fields).map(|_| ()), Err(path.to_owned()), "local: {fields}");
 }
@@ -175,6 +181,7 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::signal_with_its_prefix(r#"{"stop":{"signal":"SIGTERM"}}"#, "local.daemons[0].keep.stop.signal")]
 #[case::signal_in_lowercase(r#"{"stop":{"signal":"term"}}"#, "local.daemons[0].keep.stop.signal")]
 #[case::field_keep_does_not_hold(r#"{"backoff":"10s"}"#, "local.daemons[0].keep.backoff")]
+#[case::keep_as_a_list(r#"[null,"always",null,null,null]"#, "local.daemons[0].keep")]
 fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) {
     assert_eq!(kept(keep), Err(path.to_owned()), "keep: {keep}");
 }

@@ -1,10 +1,12 @@
-//! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields.
+//! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields; and a record of
+//! named fields, read from an object alone.
 
 use core::fmt;
 use core::marker::PhantomData;
 
-use serde::Deserializer;
-use serde::de::{self, MapAccess, Unexpected, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, DeserializeSeed, MapAccess, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_with::DeserializeAs;
 
 /// A value written as a bare word or as one key holding its fields, read with the path of each field kept.
@@ -51,5 +53,44 @@ where T: Forms<'de>
     fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
     where D: Deserializer<'de> {
         deserializer.deserialize_any(Self(PhantomData))
+    }
+}
+
+/// Reads a record of named fields from an object alone, as its schema states it, where a derived record takes a list of its fields in order too.
+///
+/// It is the field conversion of each field that holds a record, and the seed of each record a form's entries hold.
+#[derive(Debug)]
+pub struct Object<T>(pub PhantomData<T>);
+
+impl<'de, T> Visitor<'de> for Object<T>
+where T: Deserialize<'de>
+{
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("an object of named fields") }
+
+    fn visit_map<A>(self, map: A) -> Result<T, A::Error>
+    where A: MapAccess<'de> {
+        T::deserialize(MapAccessDeserializer::new(map))
+    }
+}
+
+impl<'de, T> DeserializeSeed<'de> for Object<T>
+where T: Deserialize<'de>
+{
+    type Value = T;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<T, D::Error>
+    where D: Deserializer<'de> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, T> DeserializeAs<'de, T> for Object<T>
+where T: Deserialize<'de>
+{
+    fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
+    where D: Deserializer<'de> {
+        deserializer.deserialize_map(Self(PhantomData))
     }
 }

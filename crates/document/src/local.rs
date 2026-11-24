@@ -7,20 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::{MapPreventDuplicates, serde_as};
-use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Restart, Size};
+use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Object, Refusal, Restart, Size};
 
 use crate::document::repeated;
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Local {
     /// Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.
+    #[serde_as(deserialize_as = "Option<Object<Docker>>")]
     pub docker: Option<Docker>,
     /// Containers this computer runs.
+    #[serde_as(deserialize_as = "Vec<Object<Container>>")]
     #[serde(default)]
     pub containers: Vec<Container>,
     /// Programs the supervisor of this computer runs directly.
+    #[serde_as(deserialize_as = "Vec<Object<Daemon>>")]
     #[serde(default)]
     pub daemons: Vec<Daemon>,
 }
@@ -66,6 +70,7 @@ pub struct Container {
     /// When it stops existing.
     pub lifetime: Option<Lifetime>,
     /// How it is kept running.
+    #[serde_as(deserialize_as = "Option<Object<Keep>>")]
     pub keep: Option<Keep>,
 }
 
@@ -94,13 +99,16 @@ pub struct Daemon {
     /// User it runs as, under system scope.
     pub user: Option<String>,
     /// Resources it may hold.
+    #[serde_as(deserialize_as = "Option<Object<Limits>>")]
     pub limits: Option<Limits>,
     /// Daemons it starts after.
     #[serde(default)]
     pub after: Vec<Id<{ Kind::Daemon }>>,
     /// Its output.
+    #[serde_as(deserialize_as = "Option<Object<Logs>>")]
     pub logs: Option<Logs>,
     /// How it is kept running.
+    #[serde_as(deserialize_as = "Option<Object<Keep>>")]
     pub keep: Option<Keep>,
 }
 

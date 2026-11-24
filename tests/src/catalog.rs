@@ -1,8 +1,10 @@
-//! The catalog's first members as data, and the resolver over the `needs` of each app: one derived instance per category and member in `local`, each holding one share per request,
-//! or every refusal a request forces.
+//! The catalog's first members as data, and the resolver over the `needs` of each app: one derived instance per category and member in
+//! `local`, each holding one share per request, or every refusal a request forces.
 //!
-//! Golden documents of this slice sit under `tests/ahead/catalog/fixtures`, since they have no definition and every folder of `tests/fixtures` holds one.
+//! Golden documents of this slice sit under `tests/ahead/catalog/fixtures`, since they have no definition and every folder of
+//! `tests/fixtures` holds one.
 
+use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::collection::{btree_map, vec as list};
@@ -29,7 +31,8 @@ fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
     refusals
 }
 
-/// What planning a document's text gives on a system: the resources it resolves to, or every refusal of its rules across fields or of its resolving, in one order.
+/// What planning a document's text gives on a system: the resources it resolves to, or every refusal of its rules across fields or of its resolving,
+/// in one order.
 fn planned(text: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
     match decoded(text.replace("<version>", ENGINE).as_bytes()) {
         Ok(document) => Ok(resolved(&document, system).map_err(ordered)),
@@ -37,6 +40,9 @@ fn planned(text: &str, system: System) -> Result<Result<Resources, Vec<Refusal>>
         Err(shape @ DocumentError::Shape(_)) => Err(shape),
     }
 }
+
+/// What a test returns: nothing, or the first fault of its own arrangement.
+type Outcome = Result<(), Box<dyn Error>>;
 
 /// One derived instance as these tests read it: its category, member, and shares.
 type Seen = (Category, Member, Vec<Share>);
@@ -60,7 +66,10 @@ fn sorted(seen: Vec<Seen>) -> Vec<Seen> {
 }
 
 /// What the resolver derives in `local` for a document of these apps, on a system.
-fn derived(apps: &[String], system: System) -> Result<Result<Vec<Seen>, Vec<Refusal>>, DocumentError> { planned(&document(apps), system).map(instances) }
+fn derived(apps: &[String], system: System) -> Result<Result<Vec<Seen>, Vec<Refusal>>, DocumentError> {
+    let derived = planned(&document(apps), system)?;
+    Ok(instances(derived))
+}
 
 /// An instance in `local` of this category and member, holding these shares.
 fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Seen {
@@ -68,6 +77,9 @@ fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = 
     shares.sort();
     (category, member, shares)
 }
+
+/// The instance of PostgreSQL in `local`, holding these shares: every database and queue sits on it (DESIGN [109]).
+fn postgres(shares: impl IntoIterator<Item = Share>) -> Seen { machine(Category::RelationalDatabase, Member::Postgres, shares) }
 
 /// Identity of an unnamed request: its app and its key (SHAPE 03.3).
 fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? }) }
@@ -85,8 +97,9 @@ fn longest() -> String { "p".repeat(63) }
 
 // --- [CATALOG]
 
-/// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl` yields `ZIRBANA_MAIN_POOL_URL`.
-const PROPERTIES: [(&str, &str); 10] = [
+/// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
+/// yields `ZIRBANA_MAIN_POOL_URL`.
+const PROPERTIES: [(&str, &str); 15] = [
     ("HOST", "Host"),
     ("PORT", "Port"),
     ("USER", "User"),
@@ -96,21 +109,27 @@ const PROPERTIES: [(&str, &str); 10] = [
     ("POOL_URL", "PoolUrl"),
     ("STORE", "Store"),
     ("NAME", "Name"),
+    ("ENDPOINT", "Endpoint"),
+    ("REGION", "Region"),
     ("BUCKET", "Bucket"),
+    ("ACCESS_KEY_ID", "AccessKeyId"),
+    ("SECRET_ACCESS_KEY", "SecretAccessKey"),
+    ("PREFIX", "Prefix"),
 ];
 
-/// DESIGN 05: each category has one fixed property vocabulary, so a request under `main` yields `ZIRBANA_MAIN_<PROPERTY>` for each property of its category's and for no other,
-/// and a setting beside it that yields one of those variables is refused by both keys. A cache's vocabulary is empty: DESIGN 06.4 names none of its address, credential, and prefix.
+/// DESIGN 05 and decision [333]: each category has one fixed property vocabulary, so a request under `main` yields `ZIRBANA_MAIN_<PROPERTY>`
+/// for each property of its category's and for no other, and a setting beside it that yields one of those variables is refused by both keys.
 #[rstest]
 #[case::relational_database(r#"{"postgres":{}}"#, &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"])]
-#[case::object_storage(r#""bucket""#, &["BUCKET"])]
-#[case::cache(r#""cache""#, &[])]
+#[case::object_storage(r#""bucket""#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"])]
+#[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
 #[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
 #[case::stream(r#""stream""#, &["STORE", "URL", "NAME"])]
-fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
+fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Outcome {
     let settings = PROPERTIES.iter().map(|(_, word)| format!(r#""main{word}":{{"setting":"<value>"}}"#)).collect::<Vec<_>>().join(",");
-    let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"main":{request}}},"settings":{{{settings}}}}}"#)]);
+    let fields = format!(r#""needs":{{"main":{request}}},"settings":{{{settings}}}"#);
+    let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},{fields}}}"#)]);
     let want = PROPERTIES.iter().filter(|(property, _)| vocabulary.contains(property)).map(|(property, word)| -> Result<Refusal, Refusal> {
         Ok(Refusal::Variable {
             app: Id { name: Name::try_new("portfolio")? },
@@ -131,17 +150,22 @@ fn unnamed_request_is_identified_by_its_app_and_key() -> Result<(), Refusal> {
 // --- [GOLDEN]
 
 #[rstest]
-fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [database("portfolio", "db", &[])?])];
-    assert_eq!(planned(include_str!("../ahead/catalog/fixtures/needs-bare/document.json"), system).map(instances)?, Ok(want), "the bare golden document on {system:?}");
+fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let want = vec![postgres([database("portfolio", "db", &[])?])];
+    let derived = planned(include_str!("../ahead/catalog/fixtures/needs-bare/document.json"), system)?;
+    assert_eq!(instances(derived), Ok(want), "the bare golden document on {system:?}");
     Ok(())
 }
 
 #[rstest]
-fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let resources = planned(include_str!("../ahead/catalog/fixtures/needs-full/document.json"), system)?.map_err(|refusals| format!("refused: {refusals:?}"))?;
+fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let planned = planned(include_str!("../ahead/catalog/fixtures/needs-full/document.json"), system)?;
+    let resources = planned.map_err(|refusals| format!("refused: {refusals:?}"))?;
     let containers = resources.containers.iter().map(|container| container.id.name.as_ref().to_owned()).collect::<Vec<_>>();
-    assert_eq!((containers, resources.daemons.len()), (vec!["search".to_owned()], 0), "`local` keeps its container beside derived instances on {system:?}");
+    let held = (containers, resources.daemons.len());
+    assert_eq!(held, (vec!["search".to_owned()], 0), "`local` keeps its container beside derived instances on {system:?}");
+    let buckets = [Share::Bucket { owner: private("portfolio", "files")? }, Share::Bucket { owner: private("resize", "thumbs")? }];
+    let prefixes = [Share::Prefix { owner: private("portfolio", "cache")? }, Share::Prefix { owner: private("resize", "cache")? }];
     let want = sorted(vec![
         machine(
             Category::RelationalDatabase,
@@ -153,16 +177,16 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
                 Share::Queue { owner: backend("uploads")? },
             ],
         ),
-        machine(Category::ObjectStorage, Member::Seaweedfs, [Share::Bucket { owner: private("portfolio", "files")? }, Share::Bucket { owner: private("resize", "thumbs")? }]),
-        machine(Category::Cache, Member::Valkey, [Share::Prefix { owner: private("portfolio", "cache")? }, Share::Prefix { owner: private("resize", "cache")? }]),
+        machine(Category::ObjectStorage, Member::Seaweedfs, buckets),
+        machine(Category::Cache, Member::Valkey, prefixes),
         machine(Category::Stream, Member::Valkey, [Share::Stream { owner: private("portfolio", "events")? }]),
     ]);
     assert_eq!(instances(Ok(resources)), Ok(want), "the full golden document on {system:?}");
     Ok(())
 }
 
-/// DESIGN 06.2[04]: each member pins its image by digest, PostgreSQL's official image at tag `19` (DESIGN 06.6[02]), and Valkey's and SeaweedFS's own images at the releases
-/// research read, each digest as `research/postgres-19.md` section [08] and `research/parts.md` record it.
+/// DESIGN 06.2[04]: each member pins its image by digest, PostgreSQL's official image at tag `19` (DESIGN 06.6[02]), and Valkey's and SeaweedFS's own
+/// images at the releases research read, each digest as `research/postgres-19.md` section [08] and `research/parts.md` record it.
 #[rstest]
 #[case::postgres(Member::Postgres, "postgres:19@sha256:e99b3320", "1f4ca0")]
 #[case::valkey(Member::Valkey, "valkey/valkey:9.2.0@sha256:1c2b25b0", "84056")]
@@ -180,8 +204,8 @@ fn member_runs_its_image_pinned_by_digest(#[case] member: Member, #[case] named:
 #[rstest]
 #[case::no_apps(r#"{"schema":"<version>","backend":"studio"}"#)]
 #[case::apps_of_no_app(r#"{"schema":"<version>","backend":"studio","apps":[]}"#)]
-#[case::app_without_needs(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}}}]}"#)]
-#[case::needs_of_no_key(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{}}]}"#)]
+#[case::app_without_needs(&document(&[r#"{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}}}"#.to_owned()]))]
+#[case::needs_of_no_key(&document(&[app("portfolio", "{}")]))]
 #[case::settings_and_processes_alone(
     r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
         "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#
@@ -194,28 +218,45 @@ fn document_requesting_no_share_derives_no_instance(#[case] text: &str, #[values
 
 // --- [ACCEPTED]
 
-/// DESIGN 06.1: each request takes its category's default member, and DESIGN [109] places a queue's share on PostgreSQL, whose category is the relational database.
+/// DESIGN 06.1: each request takes its category's default member, and DESIGN [109] places a queue's share on PostgreSQL, whose category is the
+/// relational database.
 #[rstest]
 #[case::database(r#"{"db":{"postgres":{}}}"#, Category::RelationalDatabase, Member::Postgres, || database("portfolio", "db", &[]))]
 #[case::bucket(r#"{"files":"bucket"}"#, Category::ObjectStorage, Member::Seaweedfs, || Ok(Share::Bucket { owner: private("portfolio", "files")? }))]
 #[case::cache(r#"{"cache":"cache"}"#, Category::Cache, Member::Valkey, || Ok(Share::Prefix { owner: private("portfolio", "cache")? }))]
 #[case::stream(r#"{"events":"stream"}"#, Category::Stream, Member::Valkey, || Ok(Share::Stream { owner: private("portfolio", "events")? }))]
-#[case::private_queue(r#"{"jobs":"queue"}"#, Category::RelationalDatabase, Member::Postgres, || Ok(Share::Queue { owner: private("portfolio", "jobs")? }))]
-#[case::shared_queue(r#"{"inbox":{"queue":{"name":"uploads"}}}"#, Category::RelationalDatabase, Member::Postgres, || Ok(Share::Queue { owner: backend("uploads")? }))]
+#[case::private_queue(
+    r#"{"jobs":"queue"}"#,
+    Category::RelationalDatabase,
+    Member::Postgres,
+    || Ok(Share::Queue { owner: private("portfolio", "jobs")? })
+)]
+#[case::shared_queue(
+    r#"{"inbox":{"queue":{"name":"uploads"}}}"#,
+    Category::RelationalDatabase,
+    Member::Postgres,
+    || Ok(Share::Queue { owner: backend("uploads")? })
+)]
 fn request_alone_derives_one_instance_of_its_member_holding_its_share(
     #[case] needs: &str,
     #[case] category: Category,
     #[case] member: Member,
     #[case] share: fn() -> Result<Share, Refusal>,
     #[values(System::Mac, System::Linux)] system: System,
-) -> Result<(), Box<dyn core::error::Error>> {
+) -> Outcome {
     assert_eq!(derived(&[app("portfolio", needs)], system)?, Ok(vec![machine(category, member, [share()?])]), "needs: {needs} on {system:?}");
     Ok(())
 }
 
-/// DESIGN [109]: a derived instance is one per category and member, so a request of one category from a second app takes a second share of the first app's instance.
+/// DESIGN [109]: a derived instance is one per category and member, so a request of one category from a second app takes a second share of the first
+/// app's instance.
 #[rstest]
-#[case::database(r#"{"postgres":{}}"#, Category::RelationalDatabase, Member::Postgres, |owner| Share::Database { owner, extensions: BTreeSet::new() })]
+#[case::database(
+    r#"{"postgres":{}}"#,
+    Category::RelationalDatabase,
+    Member::Postgres,
+    |owner| Share::Database { owner, extensions: BTreeSet::new() }
+)]
 #[case::bucket(r#""bucket""#, Category::ObjectStorage, Member::Seaweedfs, |owner| Share::Bucket { owner })]
 #[case::cache(r#""cache""#, Category::Cache, Member::Valkey, |owner| Share::Prefix { owner })]
 #[case::stream(r#""stream""#, Category::Stream, Member::Valkey, |owner| Share::Stream { owner })]
@@ -226,7 +267,7 @@ fn one_key_in_two_apps_takes_two_shares_of_one_instance(
     #[case] member: Member,
     #[case] share: fn(Owner) -> Share,
     #[values(System::Mac, System::Linux)] system: System,
-) -> Result<(), Box<dyn core::error::Error>> {
+) -> Outcome {
     let apps = [app("portfolio", &format!(r#"{{"main":{request}}}"#)), app("resize", &format!(r#"{{"main":{request}}}"#))];
     let want = vec![machine(category, member, [share(private("portfolio", "main")?), share(private("resize", "main")?)])];
     assert_eq!(derived(&apps, system)?, Ok(want), "request: {request} under `main` of two apps on {system:?}");
@@ -234,9 +275,9 @@ fn one_key_in_two_apps_takes_two_shares_of_one_instance(
 }
 
 #[rstest]
-fn two_keys_of_one_category_in_one_app_take_two_shares_of_one_instance(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
+fn two_keys_of_one_category_in_one_app_take_two_shares_of_one_instance(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let apps = [app("portfolio", r#"{"db":{"postgres":{}},"analytics":{"postgres":{}}}"#)];
-    let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [database("portfolio", "db", &[])?, database("portfolio", "analytics", &[])?])];
+    let want = vec![postgres([database("portfolio", "db", &[])?, database("portfolio", "analytics", &[])?])];
     assert_eq!(derived(&apps, system)?, Ok(want), "two databases of one app on {system:?}");
     Ok(())
 }
@@ -245,12 +286,8 @@ fn two_keys_of_one_category_in_one_app_take_two_shares_of_one_instance(#[values(
 #[rstest]
 #[case::of_one_app(&[app("portfolio", r#"{"db":{"postgres":{}},"jobs":"queue"}"#)], "portfolio")]
 #[case::of_two_apps(&[app("portfolio", r#"{"db":{"postgres":{}}}"#), app("resize", r#"{"jobs":"queue"}"#)], "resize")]
-fn database_and_queue_are_two_shares_of_one_postgres_instance(
-    #[case] apps: &[String],
-    #[case] queued: &str,
-    #[values(System::Mac, System::Linux)] system: System,
-) -> Result<(), Box<dyn core::error::Error>> {
-    let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [database("portfolio", "db", &[])?, Share::Queue { owner: private(queued, "jobs")? }])];
+fn database_and_queue_are_two_shares_of_one_postgres_instance(#[case] apps: &[String], #[case] queued: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let want = vec![postgres([database("portfolio", "db", &[])?, Share::Queue { owner: private(queued, "jobs")? }])];
     assert_eq!(derived(apps, system)?, Ok(want), "apps: {apps:?} on {system:?}");
     Ok(())
 }
@@ -259,7 +296,7 @@ fn database_and_queue_are_two_shares_of_one_postgres_instance(
 #[rstest]
 #[case::of_one_app(&[app("portfolio", r#"{"cache":"cache","events":"stream"}"#)], "portfolio")]
 #[case::of_two_apps(&[app("portfolio", r#"{"cache":"cache"}"#), app("resize", r#"{"events":"stream"}"#)], "resize")]
-fn cache_and_stream_are_two_valkey_instances(#[case] apps: &[String], #[case] streaming: &str, #[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
+fn cache_and_stream_are_two_valkey_instances(#[case] apps: &[String], #[case] streaming: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let want = sorted(vec![
         machine(Category::Cache, Member::Valkey, [Share::Prefix { owner: private("portfolio", "cache")? }]),
         machine(Category::Stream, Member::Valkey, [Share::Stream { owner: private(streaming, "events")? }]),
@@ -272,27 +309,29 @@ fn cache_and_stream_are_two_valkey_instances(#[case] apps: &[String], #[case] st
 #[rstest]
 #[case::under_one_key("uploads", "uploads")]
 #[case::under_two_keys("uploads", "inbox")]
-fn named_queue_passed_by_two_apps_is_one_share(#[case] first: &str, #[case] second: &str, #[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let apps = [app("portfolio", &format!(r#"{{"{first}":{{"queue":{{"name":"uploads"}}}}}}"#)), app("resize", &format!(r#"{{"{second}":{{"queue":{{"name":"uploads"}}}}}}"#))];
-    let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [Share::Queue { owner: backend("uploads")? }])];
+fn named_queue_passed_by_two_apps_is_one_share(#[case] first: &str, #[case] second: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let named = |key: &str| format!(r#"{{"{key}":{{"queue":{{"name":"uploads"}}}}}}"#);
+    let apps = [app("portfolio", &named(first)), app("resize", &named(second))];
+    let want = vec![postgres([Share::Queue { owner: backend("uploads")? }])];
     assert_eq!(derived(&apps, system)?, Ok(want), "apps: {apps:?} on {system:?}");
     Ok(())
 }
 
 /// SHAPE 03.3: an unnamed request is private to its app under `<app>.<key>`, apart from a named request of the same word.
 #[rstest]
-fn private_queue_and_named_queue_of_one_word_are_two_shares(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
+fn private_queue_and_named_queue_of_one_word_are_two_shares(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let apps = [app("portfolio", r#"{"uploads":"queue"}"#), app("resize", r#"{"jobs":{"queue":{"name":"uploads"}}}"#)];
-    let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [Share::Queue { owner: private("portfolio", "uploads")? }, Share::Queue { owner: backend("uploads")? }])];
+    let want = vec![postgres([Share::Queue { owner: private("portfolio", "uploads")? }, Share::Queue { owner: backend("uploads")? }])];
     assert_eq!(derived(&apps, system)?, Ok(want), "apps: {apps:?} on {system:?}");
     Ok(())
 }
 
 /// DESIGN 06.6: a shared instance installs the union of its apps' lists, and each database creates its own.
 #[rstest]
-fn each_database_keeps_its_own_extensions_on_one_instance(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
-    let apps = [app("portfolio", r#"{"db":{"postgres":{"extensions":["vector"]}}}"#), app("resize", r#"{"db":{"postgres":{"extensions":["postgis","vector"]}}}"#)];
-    let want = vec![machine(Category::RelationalDatabase, Member::Postgres, [database("portfolio", "db", &["vector"])?, database("resize", "db", &["postgis", "vector"])?])];
+fn each_database_keeps_its_own_extensions_on_one_instance(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let (portfolio, resize) = (r#"{"db":{"postgres":{"extensions":["vector"]}}}"#, r#"{"db":{"postgres":{"extensions":["postgis","vector"]}}}"#);
+    let apps = [app("portfolio", portfolio), app("resize", resize)];
+    let want = vec![postgres([database("portfolio", "db", &["vector"])?, database("resize", "db", &["postgis", "vector"])?])];
     assert_eq!(derived(&apps, system)?, Ok(want), "apps: {apps:?} on {system:?}");
     Ok(())
 }
@@ -302,26 +341,29 @@ fn each_database_keeps_its_own_extensions_on_one_instance(#[values(System::Mac, 
 fn extension_confirmed_for_postgres_nineteen_is_kept_by_its_database(
     #[values("vector", "postgis", "pg_cron", "pg_partman")] extension: &str,
     #[values(System::Mac, System::Linux)] system: System,
-) -> Result<(), Box<dyn core::error::Error>> {
+) -> Outcome {
     let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":["{extension}"]}}}}}}"#))];
-    assert_eq!(derived(&apps, system)?, Ok(vec![machine(Category::RelationalDatabase, Member::Postgres, [database("portfolio", "db", &[extension])?])]), "{extension} on {system:?}");
+    assert_eq!(derived(&apps, system)?, Ok(vec![postgres([database("portfolio", "db", &[extension])?])]), "{extension} on {system:?}");
     Ok(())
 }
 
 /// DESIGN [111]: a named queue's name derives from its shared name alone, so the length of an app's name decides nothing for it.
 #[test]
-fn named_queue_of_an_app_of_the_longest_name_is_kept() -> Result<(), Box<dyn core::error::Error>> {
+fn named_queue_of_an_app_of_the_longest_name_is_kept() -> Outcome {
     let apps = [app(&longest(), r#"{"inbox":{"queue":{"name":"uploads"}}}"#)];
-    assert_eq!(derived(&apps, System::Linux)?, Ok(vec![machine(Category::RelationalDatabase, Member::Postgres, [Share::Queue { owner: backend("uploads")? }])]), "apps: {apps:?}");
+    assert_eq!(derived(&apps, System::Linux)?, Ok(vec![postgres([Share::Queue { owner: backend("uploads")? }])]), "apps: {apps:?}");
     Ok(())
 }
 
 /// DESIGN [111]: pgmq accepts a queue name of 47 characters and PostgreSQL keeps an identifier of 63, so a name at its member's limit is kept.
 #[rstest]
-#[case::named_queue_at_the_limit(&format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)), || Ok(Share::Queue { owner: backend(&"u".repeat(47))? }))]
+#[case::named_queue_at_the_limit(
+    &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)),
+    || Ok(Share::Queue { owner: backend(&"u".repeat(47))? })
+)]
 #[case::database_at_the_limit(&format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(53)), || database("portfolio", &"d".repeat(53), &[]))]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[case] share: fn() -> Result<Share, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(derived(&[app("portfolio", needs)], System::Linux)?, Ok(vec![machine(Category::RelationalDatabase, Member::Postgres, [share()?])]), "needs: {needs}");
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[case] share: fn() -> Result<Share, Refusal>) -> Outcome {
+    assert_eq!(derived(&[app("portfolio", needs)], System::Linux)?, Ok(vec![postgres([share()?])]), "needs: {needs}");
     Ok(())
 }
 
@@ -333,11 +375,7 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[cas
 #[case::pg_search(r#"["pg_search"]"#, &["pg_search"])]
 #[case::beside_one_confirmed(r#"["vector","timescaledb"]"#, &["timescaledb"])]
 #[case::both(r#"["pg_search","timescaledb"]"#, &["pg_search", "timescaledb"])]
-fn extension_postgres_nineteen_cannot_install_is_refused_by_name(
-    #[case] extensions: &str,
-    #[case] refused: &[&str],
-    #[values(System::Mac, System::Linux)] system: System,
-) -> Result<(), Box<dyn core::error::Error>> {
+fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str], #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))];
     let owner = private("portfolio", "db")?;
     let want = refused.iter().map(|extension| Refusal::Extension { owner: owner.clone(), extension: (*extension).to_owned() });
@@ -345,14 +383,29 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(
     Ok(())
 }
 
-/// DESIGN [111]: PostgreSQL cuts an identifier at 63 bytes, pgmq refuses a queue name over 47 characters, and a name past its member's limit is refused by name.
-/// A derived name holds its key or its shared name whole, so each row sits past the limit whatever joins the app's name and the key.
+/// DESIGN [111]: PostgreSQL cuts an identifier at 63 bytes, pgmq refuses a queue name over 47 characters, and a name past its member's limit is
+/// refused by name. A derived name holds its key or its shared name whole, so each row sits past the limit whatever joins the app's name and the key.
 #[rstest]
-#[case::database_of_a_key_past_the_limit("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(64)), || private("portfolio", &"d".repeat(64)), 63)]
+#[case::database_of_a_key_past_the_limit(
+    "portfolio",
+    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(64)),
+    || private("portfolio", &"d".repeat(64)),
+    63
+)]
 #[case::database_of_an_app_of_the_longest_name(&longest(), r#"{"db":{"postgres":{}}}"#, || private(&longest(), "db"), 63)]
-#[case::private_queue_of_a_key_past_the_limit("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(48)), || private("portfolio", &"q".repeat(48)), 47)]
+#[case::private_queue_of_a_key_past_the_limit(
+    "portfolio",
+    &format!(r#"{{"{}":"queue"}}"#, "q".repeat(48)),
+    || private("portfolio", &"q".repeat(48)),
+    47
+)]
 #[case::private_queue_of_an_app_of_the_longest_name(&longest(), r#"{"jobs":"queue"}"#, || private(&longest(), "jobs"), 47)]
-#[case::named_queue_one_past_the_limit("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(48)), || backend(&"u".repeat(48)), 47)]
+#[case::named_queue_one_past_the_limit(
+    "portfolio",
+    &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(48)),
+    || backend(&"u".repeat(48)),
+    47
+)]
 #[case::named_queue_of_the_longest_name("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, longest()), || backend(&longest()), 47)]
 fn share_whose_name_runs_past_its_members_limit_is_refused_by_its_owner(
     #[case] name: &str,
@@ -360,13 +413,14 @@ fn share_whose_name_runs_past_its_members_limit_is_refused_by_its_owner(
     #[case] owner: fn() -> Result<Owner, Refusal>,
     #[case] limit: usize,
     #[values(System::Mac, System::Linux)] system: System,
-) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(derived(&[app(name, needs)], system)?, Err(vec![Refusal::Share { owner: owner()?, limit }]), "app `{name}`, needs: {needs} on {system:?}");
+) -> Outcome {
+    let want = vec![Refusal::Share { owner: owner()?, limit }];
+    assert_eq!(derived(&[app(name, needs)], system)?, Err(want), "app `{name}`, needs: {needs} on {system:?}");
     Ok(())
 }
 
 #[test]
-fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Result<(), Box<dyn core::error::Error>> {
+fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Outcome {
     let name = "u".repeat(48);
     let needs = format!(r#"{{"inbox":{{"queue":{{"name":"{name}"}}}}}}"#);
     let apps = [app("portfolio", &needs), app("resize", &needs), app("ingest", &needs)];
@@ -375,12 +429,12 @@ fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Res
 }
 
 #[rstest]
-fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, System::Linux)] system: System) -> Result<(), Box<dyn core::error::Error>> {
+fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let (queue, named, database) = ("q".repeat(48), "u".repeat(48), "d".repeat(64));
-    let apps = [
-        app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{queue}":"queue","inbox":{{"queue":{{"name":"{named}"}}}}}}"#)),
-        app("resize", &format!(r#"{{"db":{{"postgres":{{"extensions":["pg_search"]}}}},"{database}":{{"postgres":{{}}}},"inbox":{{"queue":{{"name":"{named}"}}}}}}"#)),
-    ];
+    let inbox = format!(r#""inbox":{{"queue":{{"name":"{named}"}}}}"#);
+    let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{queue}":"queue",{inbox}}}"#);
+    let resize = format!(r#"{{"db":{{"postgres":{{"extensions":["pg_search"]}}}},"{database}":{{"postgres":{{}}}},{inbox}}}"#);
+    let apps = [app("portfolio", &portfolio), app("resize", &resize)];
     let want = [
         Refusal::Extension { owner: private("portfolio", "db")?, extension: "timescaledb".to_owned() },
         Refusal::Extension { owner: private("resize", "db")?, extension: "pg_search".to_owned() },
@@ -449,7 +503,8 @@ fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Shar
 
 /// The instances a model derives for these apps: one per category and member that some request lands on, holding each distinct share once.
 fn modelled(apps: &[BTreeMap<&'static str, Need>]) -> Result<Vec<Seen>, Refusal> {
-    let landed = APPS.iter().zip(apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key))).collect::<Result<Vec<_>, _>>()?;
+    let landed = APPS.iter().zip(apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key)));
+    let landed = landed.collect::<Result<Vec<_>, _>>()?;
     let by = landed.into_iter().fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
         by.entry(at).or_default().insert(share);
         by
@@ -458,8 +513,8 @@ fn modelled(apps: &[BTreeMap<&'static str, Need>]) -> Result<Vec<Seen>, Refusal>
 }
 
 proptest! {
-    /// Every document of apps whose requests the resolver accepts derives, on a Mac and on Linux alike, one instance per category and member its requests land on,
-    /// holding one share per unnamed request and one per named request however many apps pass it.
+    /// Every document of apps whose requests the resolver accepts derives, on a Mac and on Linux alike, one instance per category and member its
+    /// requests land on, holding one share per unnamed request and one per named request however many apps pass it.
     #[test]
     fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
         apps in list(

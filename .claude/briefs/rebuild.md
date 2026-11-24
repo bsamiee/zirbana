@@ -19,7 +19,7 @@ Limits:
 - Every input the target handled before, it handles after. A dropped case is a regression
 - No lint is lowered, no `allow` is written, no check is narrowed
 - No move, split, rename, alias, or extracted helper stands in for a reduction
-- No compression stands in for one either: a line past 150 columns, a function past about 60 lines, or a denser chain in place of a declaration is growth
+- No compression stands in for one either: a wider line, a function past about 60 lines, or a denser chain in place of a declaration is growth, and the formatter's width of 200 is the one width
 - A stage's output is a type of its own where its guarantees differ from its input's, with no option that is always present
 - You reopen no decision `docs/STANDARD.md` or `docs/DESIGN.md` records without a new fact from a spec line, a crate source line, or a run
 

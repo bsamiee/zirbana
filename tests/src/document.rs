@@ -1,15 +1,16 @@
-//! Documents: what `types` decodes into its model, and what it refuses by field.
+//! Documents: what `document` decodes into its model, and what it refuses by field.
 
 use rstest::rstest;
-use zirbana_document::{DocumentError, Schema, decoded};
-use zirbana_types::{Name, Refusal, Rule};
+use zirbana_document::{Document, DocumentError, Schema, decoded};
+use zirbana_types::{Kind, Name, Refusal, Rule};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
 #[test]
-fn smallest_document_decodes_to_its_backend_name() -> Result<(), DocumentError> {
-    let document = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#).as_bytes())?;
-    assert_eq!(document.backend.as_ref(), "tools", "the backend name its definition stated");
+fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box<dyn core::error::Error>> {
+    let document = decoded(format!("{{\"schema\":\"{ENGINE}\",\"backend\":\"tools\"}} \n\t").as_bytes())?;
+    let want = Document { schema: Schema, backend: Name::try_new("tools")?, local: None, apps: Vec::new() };
+    assert_eq!(document, want, "the smallest document, JSON whitespace after it");
     Ok(())
 }
 
@@ -68,10 +69,30 @@ fn refused_name_is_printed_as_its_refusal_alone() {
 #[case::missing_backend(r#"{"schema":"ENGINE"}"#, ".")]
 #[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
 #[case::input_after_the_document(r#"{"schema":"ENGINE","backend":"tools"} 1"#, ".")]
+#[case::document_as_a_list(r#"["ENGINE","tools",null,[]]"#, ".")]
+#[case::local_as_a_list(r#"{"schema":"ENGINE","backend":"tools","local":[null,[],[]]}"#, "local")]
 fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) {
     let refused = decoded(document.replace("ENGINE", ENGINE).as_bytes()).map(|_| ()).map_err(|error| match error {
         DocumentError::Shape(source) => Some(source.path().to_string()),
         DocumentError::Rules(_) => None,
     });
     assert_eq!(refused, Err(Some(path.to_owned())), "document: {document}");
+}
+
+#[test]
+fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(), Box<dyn core::error::Error>> {
+    let document = format!(
+        r#"{{"schema":"{ENGINE}","backend":"tools",
+            "local":{{"containers":[{{"id":"container:proxy","image":"<old>"}},{{"id":"container:proxy","image":"<new>"}}]}},
+            "apps":[{{"id":"app:portal","source":{{"files":{{"folder":"public"}}}}}},{{"id":"app:portal","source":{{"files":{{"folder":"manual"}}}}}}]}}"#
+    );
+    let (proxy, portal) = (Name::try_new("proxy")?, Name::try_new("portal")?);
+    let want = [Refusal::Repeated { kind: Kind::Container, name: proxy }, Refusal::Repeated { kind: Kind::App, name: portal }];
+    let got = match decoded(document.as_bytes()) {
+        Err(DocumentError::Rules(refusals)) => Vec::from(refusals),
+        Ok(_) => Vec::new(),
+        Err(DocumentError::Shape(source)) => return Err(source.into()),
+    };
+    assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each subject, in any order: got {got:?}");
+    Ok(())
 }

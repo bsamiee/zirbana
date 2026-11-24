@@ -1,7 +1,8 @@
 //! One folder per category, one file per member until its second form; bases.
 //!
-//! A category states the instance its shares sit on, the limit of a share's name, and its property vocabulary, and a member its image pin and options, each as data
-//! the resolver and the document read. A member's folder and file enter with its first options or form, and its pin sits in one pin file an updater bumps.
+//! A category states the instance its shares sit on, the limit of a share's name, and its property vocabulary, and a member its image pin
+//! and options, each as data the resolver and the document read. A member's folder and file enter with its first options or form, and its
+//! pin sits in one pin file an updater bumps.
 
 mod bases;
 mod relational_database;
@@ -41,17 +42,19 @@ pub struct Interface {
 /// What each category states:
 /// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
 /// - PostgreSQL cuts an identifier past 63 bytes, and pgmq refuses a queue name past 47 characters
-/// - A relational database gives a direct and a pooled URL beside its parts, a queue and a stream their store, URL, and name (DESIGN 05)
+/// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
+    const DATABASE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"];
+    const BUCKET: &[&str] = &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"];
+    const CACHE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"];
     const QUEUE: &[&str] = &["STORE", "URL", "NAME"];
     match category {
-        Category::RelationalDatabase =>
-            Interface { instance: (Category::RelationalDatabase, Member::Postgres), limit: Some(63), properties: &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"] },
-        Category::ObjectStorage => Interface { instance: (Category::ObjectStorage, Member::Seaweedfs), limit: None, properties: &["BUCKET"] },
-        Category::Cache => Interface { instance: (Category::Cache, Member::Valkey), limit: None, properties: &[] },
+        Category::RelationalDatabase => Interface { instance: (category, Member::Postgres), limit: Some(63), properties: DATABASE },
+        Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: None, properties: BUCKET },
+        Category::Cache => Interface { instance: (category, Member::Valkey), limit: None, properties: CACHE },
         Category::Queue => Interface { instance: (Category::RelationalDatabase, Member::Postgres), limit: Some(47), properties: QUEUE },
-        Category::Stream => Interface { instance: (Category::Stream, Member::Valkey), limit: None, properties: QUEUE },
+        Category::Stream => Interface { instance: (category, Member::Valkey), limit: None, properties: QUEUE },
     }
 }
 

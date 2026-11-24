@@ -5,20 +5,21 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
-use zirbana_types::{Command, Key};
+use zirbana_types::{Command, Key, Object};
 
 /// A project folder on a named base, which the engine builds by its package manager's own recipe.
+#[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Base {
     /// A package folder of a pnpm workspace.
-    Node(Package),
+    Node(#[serde_as(deserialize_as = "Object<Package>")] Package),
     /// A project folder of a uv workspace.
-    Python(Package),
+    Python(#[serde_as(deserialize_as = "Object<Package>")] Package),
     /// A .NET project file.
-    Dotnet(Dotnet),
+    Dotnet(#[serde_as(deserialize_as = "Object<Dotnet>")] Dotnet),
     /// A crate folder of a Cargo workspace.
-    Rust(Crate),
+    Rust(#[serde_as(deserialize_as = "Object<Crate>")] Crate),
 }
 
 /// A package or project folder of a Node or Python workspace, and how its build departs from its base's own.

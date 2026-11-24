@@ -2,17 +2,18 @@
 //!
 //! A value with forms is tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields.
 
+use core::marker::PhantomData;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use heck::ToShoutySnakeCase as _;
+use heck::AsShoutySnakeCase;
 use nutype::nutype;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
-use zirbana_types::{Formed, Forms, Id, Keep, Key, Kind, Name, Refusal, Rule, Unbaked};
+use zirbana_types::{Formed, Forms, Id, Keep, Key, Kind, Name, Object, Refusal, Rule, Unbaked};
 
 use crate::document::repeated;
 
@@ -34,12 +35,12 @@ pub struct App {
     #[schemars(with = "BTreeMap<String, Request>")]
     pub needs: BTreeMap<Key, Request>,
     /// Each setting this app reads, under its key.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<DisplayFromStr, Formed<Setting>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Setting>")]
     pub settings: BTreeMap<Key, Setting>,
     /// Each process this app runs, by its name.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<DisplayFromStr, Object<Process>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Process>")]
     pub processes: BTreeMap<Name, Process>,
@@ -67,13 +68,16 @@ pub struct Image {
     pub reference: Reference,
 }
 
-/// An image named by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits.
+/// An image named by digest: a name of printable ASCII holding no space and no `@`, then `@sha256:` and 64 lowercase hexadecimal digits.
 #[nutype(validate(with = pinned, error = Refusal), derive(Debug, PartialEq, Eq, AsRef, Deserialize))]
 pub struct Reference(String);
 
+/// Whether `reference` names an image by digest: Docker's grammar narrows the name further, and a placeholder such as `<registry>` passes.
 fn pinned(reference: &str) -> Result<(), Refusal> {
-    match reference.rsplit_once("@sha256:") {
-        Some((name, digest)) if !name.is_empty() && digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) => Ok(()),
+    let named = |name: &str| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'@');
+    let hexadecimal = |digest: &str| digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    match reference.split_once("@sha256:") {
+        Some((name, digest)) if named(name) && hexadecimal(digest) => Ok(()),
         Some(_) | None => Err(Refusal::Value { rule: Rule::Reference, found: reference.to_owned() }),
     }
 }
@@ -107,17 +111,18 @@ pub struct Queue {
 }
 
 /// A setting an app reads: a plain value with its default, or a secret the secret store holds.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, PartialEq, Eq, JsonSchema)]
+#[schemars(rename_all = "lowercase")]
 pub enum Setting {
     /// A plain value, with its default.
-    #[serde(rename = "setting")]
+    #[schemars(rename = "setting")]
     Plain(String),
     /// A value never written in code.
     Secret,
 }
 
 /// A process of an app, as its writer departs from one copy with no port.
+#[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Process {
@@ -128,6 +133,7 @@ pub struct Process {
     /// How many copies run.
     pub replicas: Option<NonZero<u16>>,
     /// How it is kept running.
+    #[serde_as(deserialize_as = "Option<Object<Keep>>")]
     pub keep: Option<Keep>,
 }
 
@@ -154,6 +160,14 @@ enum Part {
     Queue,
 }
 
+/// Word of each form of a setting, bare or as the key of its one entry.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SettingForm {
+    Setting,
+    Secret,
+}
+
 impl<'de> Forms<'de> for Source {
     const EXPECTED: &'static str = "a source: one key of `node`, `python`, `dotnet`, `rust`, `files`, or `image`";
 
@@ -161,12 +175,12 @@ impl<'de> Forms<'de> for Source {
     where A: MapAccess<'de> {
         let form = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
         match SourceForm::deserialize(form.into_deserializer())? {
-            SourceForm::Node => map.next_value().map(Base::Node).map(Self::Base),
-            SourceForm::Python => map.next_value().map(Base::Python).map(Self::Base),
-            SourceForm::Dotnet => map.next_value().map(Base::Dotnet).map(Self::Base),
-            SourceForm::Rust => map.next_value().map(Base::Rust).map(Self::Base),
-            SourceForm::Files => map.next_value().map(Self::Files),
-            SourceForm::Image => map.next_value().map(Self::Image),
+            SourceForm::Node => map.next_value_seed(Object(PhantomData)).map(Base::Node).map(Self::Base),
+            SourceForm::Python => map.next_value_seed(Object(PhantomData)).map(Base::Python).map(Self::Base),
+            SourceForm::Dotnet => map.next_value_seed(Object(PhantomData)).map(Base::Dotnet).map(Self::Base),
+            SourceForm::Rust => map.next_value_seed(Object(PhantomData)).map(Base::Rust).map(Self::Base),
+            SourceForm::Files => map.next_value_seed(Object(PhantomData)).map(Self::Files),
+            SourceForm::Image => map.next_value_seed(Object(PhantomData)).map(Self::Image),
         }
     }
 }
@@ -189,9 +203,43 @@ impl<'de> Forms<'de> for Request {
     where A: MapAccess<'de> {
         let part = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
         match Part::deserialize(part.into_deserializer())? {
-            Part::Postgres => map.next_value().map(Self::Postgres),
-            Part::Queue => map.next_value().map(Self::Shared),
+            Part::Postgres => map.next_value_seed(Object(PhantomData)).map(Self::Postgres),
+            Part::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Shared),
             Part::Bucket | Part::Cache | Part::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+        }
+    }
+}
+
+/// The category of the part a request shares, whose interface states the variables the request yields and the instance its share sits on.
+impl From<&Request> for Category {
+    fn from(value: &Request) -> Self {
+        match value {
+            Request::Postgres(_) => Self::RelationalDatabase,
+            Request::Bucket => Self::ObjectStorage,
+            Request::Cache => Self::Cache,
+            Request::Stream => Self::Stream,
+            Request::Queue | Request::Shared(_) => Self::Queue,
+        }
+    }
+}
+
+impl<'de> Forms<'de> for Setting {
+    const EXPECTED: &'static str = "a setting: `secret`, or one key of `setting` holding its default";
+
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: de::Error {
+        match SettingForm::deserialize(word.into_deserializer())? {
+            SettingForm::Secret => Ok(Self::Secret),
+            SettingForm::Setting => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
+        }
+    }
+
+    fn entries<A>(mut map: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        let form = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
+        match SettingForm::deserialize(form.into_deserializer())? {
+            SettingForm::Setting => map.next_value().map(Self::Plain),
+            SettingForm::Secret => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
 }
@@ -200,23 +248,20 @@ impl<'de> Forms<'de> for Request {
 /// a key under both `needs` and `settings`, and a variable of a build that names no plain setting of its app.
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let refused = apps.iter().flat_map(|app| {
-        let named = |key: &Key| format!("ZIRBANA_{}", key.as_ref().to_shouty_snake_case());
+        let named = |key: &Key| format!("ZIRBANA_{}", AsShoutySnakeCase(key.as_ref()));
         let needs = app.needs.iter().flat_map(|(key, request)| {
-            let category = match request {
-                Request::Postgres(_) => Category::RelationalDatabase,
-                Request::Bucket => Category::ObjectStorage,
-                Request::Cache => Category::Cache,
-                Request::Stream => Category::Stream,
-                Request::Queue | Request::Shared(_) => Category::Queue,
-            };
             let need = named(key);
-            interface(category).properties.iter().map(move |property| (format!("{need}_{property}"), key))
+            interface(Category::from(request)).properties.iter().map(move |property| (format!("{need}_{property}"), key))
         });
-        let variables = needs.chain(app.settings.keys().map(|key| (named(key), key))).fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut variables, (name, key)| {
+        let yielded = needs.chain(app.settings.keys().map(|key| (named(key), key)));
+        let variables = yielded.fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut variables, (name, key)| {
             variables.entry(name).or_default().insert(key);
             variables
         });
-        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1).map(|(variable, keys)| Refusal::Variable { app: app.id.clone(), variable, keys: keys.into_iter().cloned().collect() });
+        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1).map(|(variable, keys)| {
+            let keys = keys.into_iter().cloned().collect();
+            Refusal::Variable { app: app.id.clone(), variable, keys }
+        });
         let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(|key| Refusal::Both { app: app.id.clone(), key: key.clone() });
         let built = match &app.source {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),

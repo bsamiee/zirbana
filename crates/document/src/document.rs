@@ -5,14 +5,17 @@
 //! its builder makes, or `fill` with the kernel value it takes; on an identity shape, `kind` with the word that opens it.
 
 use core::fmt;
+use core::marker::PhantomData;
 use std::collections::BTreeSet;
 
 use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::de::DeserializeSeed as _;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
-use zirbana_types::{Id, Kind, Name, Refusal, Rule};
+use serde_with::serde_as;
+use zirbana_types::{Id, Kind, Name, Object, Refusal, Rule};
 
 use crate::{App, Local, app, local};
 
@@ -32,6 +35,7 @@ impl TryFrom<String> for Schema {
 }
 
 /// One backend as its definition printed it, holding what its writer stated and nothing else.
+#[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "backend", "module": "zirbana", "positional": ["backend"] } }))]
@@ -43,8 +47,10 @@ pub struct Document {
     #[schemars(with = "String")]
     pub backend: Name,
     /// This computer, an environment every backend has whether or not it is stated.
+    #[serde_as(deserialize_as = "Option<Object<Local>>")]
     pub local: Option<Local>,
     /// Apps of the backend, each of which every environment runs unless it narrows its apps.
+    #[serde_as(deserialize_as = "Vec<Object<App>>")]
     #[serde(default)]
     pub apps: Vec<App>,
 }
@@ -71,8 +77,10 @@ pub enum DocumentError {
 /// or else every rule across fields the document breaks.
 pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let (mut json, mut track) = (Deserializer::from_slice(text), Track::new());
-    let document =
-        Document::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|decoded| json.end().map(|()| decoded)).map_err(|source| Error::new(track.path(), source))?;
+    let document = Object::<Document>(PhantomData)
+        .deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
+        .and_then(|decoded| json.end().map(|()| decoded))
+        .map_err(|source| Error::new(track.path(), source))?;
     let rules = document.local.iter().flat_map(local::broken).chain(app::broken(&document.apps)).collect();
     NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
 }
