@@ -10,6 +10,7 @@ croner.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_with.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

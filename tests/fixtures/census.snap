@@ -200,10 +200,10 @@ expression: members
     "public": 50
   },
   "zirbana-worker": {
-    "dependencies": 8,
+    "dependencies": 9,
     "files": 6,
-    "lines": 1121,
-    "wide_lines": 59,
+    "lines": 1163,
+    "wide_lines": 49,
     "structs": 6,
     "enums": 7,
     "variants": 20,

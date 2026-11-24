@@ -64,10 +64,10 @@ fn handler_answer_outside_its_forms_is_refused_at_its_path(#[case] message: &str
 }
 
 #[rstest]
-#[case::cancel_by_shutdown(Poll::Cancel { id: "9007199254740993", reason: Reason::Shutdown }, include_str!("messages/cancel-by-shutdown.json"))]
-#[case::cancel_by_timeout(Poll::Cancel { id: "1732406400000-0", reason: Reason::Timeout }, include_str!("messages/cancel-by-timeout.json"))]
+#[case::cancel_by_shutdown(Poll::Cancel { id: "9007199254740993".to_owned(), reason: Reason::Shutdown }, include_str!("messages/cancel-by-shutdown.json"))]
+#[case::cancel_by_timeout(Poll::Cancel { id: "1732406400000-0".to_owned(), reason: Reason::Timeout }, include_str!("messages/cancel-by-timeout.json"))]
 #[case::shutdown(Poll::Shutdown, include_str!("messages/shutdown.json"))]
-fn poll_result_encodes_as_its_golden_message(#[case] poll: Poll<&str>, #[case] message: &str) -> Result<(), Box<dyn Error>> {
+fn poll_result_encodes_as_its_golden_message(#[case] poll: Poll, #[case] message: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(serde_json::to_value(&poll)?, decoded::<Value>(message)?, "message: {message}");
     Ok(())
 }

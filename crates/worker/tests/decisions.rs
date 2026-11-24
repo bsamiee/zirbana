@@ -10,7 +10,8 @@ use jiff::tz::Offset;
 use proptest::prelude::{ProptestConfig, Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::test_runner::FileFailurePersistence;
 use rstest::rstest;
-use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
+use serde_json::{Value, json};
+use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
 
 #[rstest]
 #[case::first_failure(1, Duration::from_secs(300), Duration::from_secs(1))]
@@ -175,19 +176,26 @@ fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case
 }
 
 #[rstest]
-#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], &[Poll::Shutdown])]
-#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], &[Poll::Shutdown])]
-#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], &[Poll::Shutdown])]
-#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], &[])]
-#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], &[])]
+#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], json!(["shutdown"]))]
+#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], json!(["shutdown"]))]
+#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], json!(["shutdown"]))]
+#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], json!([]))]
+#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], json!([]))]
 #[case::work_running_as_its_grace_ends(
     Duration::from_secs(30),
     Duration::from_secs(30),
     &["18", "17"],
-    &[Poll::Cancel { id: "18", reason: Reason::Shutdown }, Poll::Cancel { id: "17", reason: Reason::Shutdown }, Poll::Shutdown],
+    json!([{ "cancel": { "id": "18", "reason": "shutdown" } }, { "cancel": { "id": "17", "reason": "shutdown" } }, "shutdown"]),
 )]
-#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], &[Poll::Cancel { id: "17", reason: Reason::Shutdown }, Poll::Shutdown])]
-#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], &[Poll::Cancel { id: "17", reason: Reason::Shutdown }, Poll::Shutdown])]
-fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_ends_last(#[case] grace: Duration, #[case] elapsed: Duration, #[case] running: &[&str], #[case] want: &[Poll<&str>]) {
-    assert_eq!(shutdown(grace, elapsed, running.iter().copied()).collect::<Vec<_>>(), want, "{running:?} at {elapsed:?} of {grace:?}");
+#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], json!([{ "cancel": { "id": "17", "reason": "shutdown" } }, "shutdown"]))]
+#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], json!([{ "cancel": { "id": "17", "reason": "shutdown" } }, "shutdown"]))]
+fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_ends_last(
+    #[case] grace: Duration,
+    #[case] elapsed: Duration,
+    #[case] running: &[&str],
+    #[case] want: Value,
+) -> Result<(), serde_json::Error> {
+    let got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
+    assert_eq!(serde_json::to_value(got)?, want, "{running:?} at {elapsed:?} of {grace:?}");
+    Ok(())
 }

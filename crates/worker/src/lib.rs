@@ -5,6 +5,6 @@ mod decisions;
 mod memory;
 
 pub use croner::{CronError, Direction};
-pub use decisions::{Cron, Envelope, LEASE, Message, Next, Outcome, Poll, Reason, Retry, WorkerError, next, renewals, shutdown, slot};
+pub use decisions::{Cron, Envelope, Message, Next, Outcome, Poll, Reason, Retry, WorkerError, next, renewals, shutdown, slot};
 pub use jiff::Timestamp;
 pub use memory::Memory;

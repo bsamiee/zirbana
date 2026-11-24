@@ -39,7 +39,7 @@ enum Seen {
 }
 
 /// The poll result as a binding reads it.
-fn seen(poll: Option<Poll<String>>) -> Result<Option<Seen>, serde_json::Error> {
+fn seen(poll: Option<Poll>) -> Result<Option<Seen>, serde_json::Error> {
     poll.map(|poll| match poll {
         Poll::Work(envelope) => Ok(Seen::Work { id: envelope.id, attempt: envelope.attempt.get(), payload: serde_json::to_value(&envelope.payload)? }),
         Poll::Cancel { id, reason } => Ok(Seen::Cancel { id, reason }),
@@ -58,12 +58,16 @@ const SECOND: NonZero<u32> = NonZero::new(2).unwrap();
 
 // --- [MESSAGES]
 
+/// The `traceparent` header the golden messages carry.
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
 #[rstest]
-#[case::bare(include_str!("messages/send-bare.json"), None, None)]
-#[case::full(include_str!("messages/send-full.json"), Some("<id>"), Some(Duration::from_secs(10)))]
-fn send_message_decodes_from_its_golden_message(#[case] message: &str, #[case] key: Option<&str>, #[case] delay: Option<Duration>) -> Result<(), Box<dyn Error>> {
+#[case::bare(include_str!("messages/send-bare.json"), None, None, &[])]
+#[case::full(include_str!("messages/send-full.json"), Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
+fn send_message_decodes_from_its_golden_message(#[case] message: &str, #[case] key: Option<&str>, #[case] delay: Option<Duration>, #[case] headers: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
     let got = decoded::<Message>(message)?;
-    assert_eq!((serde_json::to_value(&got.payload)?, got.key.as_deref(), got.delay), (json!({ "id": "<id>" }), key, delay), "message: {message}");
+    let want = (json!({ "id": "<id>" }), key, delay, headers.iter().map(|&(name, text)| (name.to_owned(), text.to_owned())).collect());
+    assert_eq!((serde_json::to_value(&got.payload)?, got.key.as_deref(), got.delay, got.headers), want, "message: {message}");
     Ok(())
 }
 
@@ -87,6 +91,8 @@ fn send_delay_reads_as_jiff_reads_a_document_time(#[case] text: &str, #[case] wa
 #[case::delay_as_a_number(r#"{"payload":{},"delay":10}"#, "delay")]
 #[case::key_as_a_number(r#"{"payload":{},"key":5}"#, "key")]
 #[case::field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, "after")]
+#[case::header_as_a_number(r#"{"payload":{},"headers":{"traceparent":1}}"#, "headers.traceparent")]
+#[case::header_named_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, "headers")]
 #[case::no_payload(r#"{"key":"<id>"}"#, ".")]
 fn send_message_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &str) {
     let got = decoded::<Message>(message);
@@ -95,11 +101,11 @@ fn send_message_outside_its_form_is_refused_at_its_field(#[case] message: &str, 
 
 #[test]
 fn work_encodes_as_its_golden_message() -> Result<(), Box<dyn Error>> {
-    let work: Poll<&str> = Poll::Work(Envelope {
+    let work = Poll::Work(Envelope {
         id: "9007199254740993".to_owned(),
         attempt: SECOND,
         enqueued: at(0, 0),
-        headers: BTreeMap::from([("traceparent".to_owned(), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned())]),
+        headers: BTreeMap::from([("traceparent".to_owned(), TRACEPARENT.to_owned())]),
         payload: decoded(r#"{"id":"<id>"}"#)?,
     });
     assert_eq!(serde_json::to_value(&work)?, decoded::<Value>(include_str!("messages/work.json"))?);
@@ -279,6 +285,19 @@ proptest! {
         let id = queue.send(decoded(&json!({ "payload": &payload }).to_string())?, at(0, 0));
         prop_assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id, attempt: 1, payload }));
     }
+}
+
+#[test]
+fn headers_a_send_carries_reach_its_work_and_its_dead_envelope() -> Result<(), Box<dyn Error>> {
+    let mut queue = Memory::new(Retry::default(), None);
+    let id = queue.send(decoded(&json!({ "payload": {}, "headers": { "traceparent": TRACEPARENT, "tenant": "<tenant>" } }).to_string())?, at(0, 0));
+    let want = BTreeMap::from([("tenant".to_owned(), "<tenant>".to_owned()), ("traceparent".to_owned(), TRACEPARENT.to_owned())]);
+    let got = queue.poll(at(0, 0));
+    assert!(matches!(&got, Some(Poll::Work(envelope)) if envelope.id == id && envelope.headers == want), "work of {want:?}: {got:?}");
+    queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(1, 0));
+    let dead = queue.dead().map(|envelope| (envelope.id.as_str(), &envelope.headers)).collect::<Vec<_>>();
+    assert_eq!(dead, [(id.as_str(), &want)], "the dead envelope of a failed send");
+    Ok(())
 }
 
 // --- [LEASE]

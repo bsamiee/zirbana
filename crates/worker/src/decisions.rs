@@ -1,6 +1,8 @@
-//! Decisions: what follows each outcome, the retry delay, the renewals of a lease, the slots of a cron expression, and the order of shutdown; no I/O, no clock, no async runtime.
+//! Decisions: what follows each outcome, the retry delay, the renewals of a lease, the slots of a cron expression,
+//! and the order of shutdown; no I/O, no clock, no async runtime.
 //!
-//! A message a decision reads or returns is one JSON value tagged as a value with forms is: a bare word for a form with no field, else one key holding its fields.
+//! A message a decision reads or returns is one JSON value tagged as a value with forms is:
+//! a bare word for a form with no field, else one key holding its fields.
 
 use core::iter;
 use core::num::NonZero;
@@ -15,9 +17,10 @@ use jiff::{Span, SpanRelativeTo, Timestamp};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
+use serde_with::{MapPreventDuplicates, serde_as};
 
 /// What a worker states as `retry`, each field at the value a worker that states none takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Retry {
     /// Deliveries a piece of work takes before it goes to its dead place, every delivery counted.
     pub attempts: NonZero<u32> = const { NonZero::new(5).unwrap() },
@@ -42,6 +45,7 @@ pub enum Outcome {
 }
 
 /// A payload a binding sends into a queue.
+#[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
@@ -52,6 +56,10 @@ pub struct Message {
     /// How long the message stays hidden after its send.
     #[serde(default, deserialize_with = "duration")]
     pub delay: Option<Duration>,
+    /// Text by name its language's layer fills, `traceparent` of its current span among them, that reaches the work's envelope.
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 /// One piece of work a poll hands out: the store's own row and its payload.
@@ -81,13 +89,13 @@ pub enum Next {
 }
 
 /// What a poll returns to a binding.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Poll<Id> {
+pub enum Poll {
     /// One piece of work for a handler.
     Work(Envelope),
-    /// The running work of one id is cancelled, for its reason.
-    Cancel { id: Id, reason: Reason },
+    /// The running work of one id, the text its envelope holds, is cancelled for its reason.
+    Cancel { id: String, reason: Reason },
     /// The worker hands out nothing more, the last result a poll returns.
     Shutdown,
 }
@@ -103,7 +111,7 @@ pub enum Reason {
 }
 
 /// A lease's length, which each renewal extends it by from the instant of that renewal.
-pub const LEASE: Duration = Duration::from_secs(30);
+pub(crate) const LEASE: Duration = Duration::from_secs(30);
 
 /// A cron expression of five fields and no seconds field, read in UTC, that names at least one slot.
 #[derive(Debug, Clone)]
@@ -125,13 +133,15 @@ pub enum WorkerError {
     SlotRange { expression: String, at: Timestamp, source: jiff::Error },
 }
 
-/// What follows `outcome` at `attempt`, the store's read count of the work. A retry the handler states no delay for waits one second at a first attempt, doubling with each attempt, never above `cap`.
+/// What follows `outcome` at `attempt`, the store's read count of the work.
+///
+/// A retry the handler states no delay for waits one second at a first attempt, doubling with each attempt, never above `cap`.
 #[must_use]
 pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
+    let backoff = 2_u64.checked_pow(attempt.get() - 1).map_or(retry.cap, |seconds| Duration::from_secs(seconds).min(retry.cap));
     match outcome {
         Outcome::Completed => Next::Removed,
-        Outcome::Retry { delay } if attempt < retry.attempts =>
-            Next::Delayed(delay.unwrap_or_else(|| 2_u64.checked_pow(attempt.get() - 1).map_or(retry.cap, |seconds| Duration::from_secs(seconds).min(retry.cap)))),
+        Outcome::Retry { delay } if attempt < retry.attempts => Next::Delayed(delay.unwrap_or(backoff)),
         Outcome::Retry { delay: _ } | Outcome::Failed => Next::Dead,
     }
 }
@@ -145,8 +155,7 @@ pub fn renewals(timeout: Option<Duration>) -> impl Iterator<Item = Duration> {
 /// What polls return in order, `elapsed` into a shutdown of `grace`, while the work of `running` runs.
 ///
 /// Nothing is returned while work runs inside the grace, then a cancel of each by shutdown, and a shutdown last, at once where nothing runs.
-pub fn shutdown<I>(grace: Duration, elapsed: Duration, running: I) -> impl Iterator<Item = Poll<I::Item>>
-where I: IntoIterator {
+pub fn shutdown(grace: Duration, elapsed: Duration, running: impl IntoIterator<Item = String>) -> impl Iterator<Item = Poll> {
     let mut running = running.into_iter().peekable();
     let ended = elapsed >= grace || running.peek().is_none();
     ended.then(|| running.map(|id| Poll::Cancel { id, reason: Reason::Shutdown }).chain(iter::once(Poll::Shutdown))).into_iter().flatten()
@@ -167,11 +176,6 @@ pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Result<Timestam
     }
     .map_err(|source| WorkerError::Slot { expression: String::from(&*cron.expression), at, source })?;
     found.with().year(found.year() + shift).build().and_then(|slot| Offset::UTC.to_timestamp(slot)).map_err(range)
-}
-
-impl PartialEq for Envelope {
-    /// Equal where every field is, a payload by its text.
-    fn eq(&self, other: &Self) -> bool { (&self.id, self.attempt, self.enqueued, &self.headers, self.payload.get()) == (&other.id, other.attempt, other.enqueued, &other.headers, other.payload.get()) }
 }
 
 impl FromStr for Cron {
