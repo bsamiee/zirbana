@@ -195,3 +195,5 @@ A cell names the lane's standing for that phase: open, landed, or blank, and `gi
 |  [32]   | PGDG holds pg_partman 5.5.0, whose background worker fails on 19.0, so the PostgreSQL image builds 5.5.1 from source until PGDG holds it                     | Phase [06], with trial [12]              |
 |  [33]   | Python's builders pass a positional reference through unchanged and type an optional positional as required, where TypeScript's now do neither               | Next rebuild of `codegen`                |
 |  [34]   | Crate `document` does not exist yet: the document type, `decoded`, and the app shapes sit in `types`, and move once the passes that hold `types` land        | Phase [03], before its environment slice |
+|  [35]   | pg_cron 1.6.8 holds a connection that blocks `CREATE DATABASE … TEMPLATE` on its database under 19, which a fixture's template copy would meet               | Phase [06], if pg_cron ever enters       |
+|  [36]   | The envelope holds `traceparent` in its headers, and the send message states no headers                                                                      | Phase [W3], with each language's span    |
