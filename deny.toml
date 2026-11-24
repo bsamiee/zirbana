@@ -47,6 +47,7 @@ deny                          = [
     { crate = "time", reason = "jiff holds time" },
     { crate = "simd-json", reason = "serde_json holds JSON" },
     { crate = "sonic-rs", reason = "serde_json holds JSON" },
+    { crate = "xml-rs", reason = "quick-xml holds XML" },
     { crate = "serde_json_canonicalizer", reason = "It casts every integer to f64, and serde_jcs holds RFC 8785" },
     { crate = "newtype-uuid", reason = "An identity is `Id<KIND>` of zirbana-types, and newtype-uuid wraps a UUID alone" },
     { crate = "backon", reason = "A retry schedule is a closed form in zirbana-worker, and backon steps through an f32 factor" },

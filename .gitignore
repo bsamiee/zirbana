@@ -9,3 +9,7 @@ __pycache__/
 .claude/worktrees/
 /packages/javascript/*/dist/
 *.tsbuildinfo
+
+# Build output a .NET tool restores beside the trial material
+live-tests/tests/engine_binary_arrives/nuget/obj/
+live-tests/tests/engine_binary_arrives/nuget/bin/

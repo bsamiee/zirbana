@@ -88,6 +88,10 @@ hex       = { version = "0.4.3", default-features = false, features = ["alloc"] 
 serde_jcs = { version = "0.4.0", default-features = false }                      # RFC 8785 bytes of a create body, refusing an integer a double changes
 sha2      = { version = "0.11.1", default-features = false }                     # SHA-256 of those bytes
 
+# --- [PROPERTY_LISTS]
+
+quick-xml = { version = "0.42.0", default-features = false } # Property lists of launchd through its writer and its escaping of text, as `plutil` writes them, in place of `plist`, which requires `time`
+
 # --- [ASYNC]
 
 futures = { version = "0.3.34", default-features = false }  # Combinators over the streams a Docker call answers
