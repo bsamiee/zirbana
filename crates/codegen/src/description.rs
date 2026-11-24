@@ -18,8 +18,10 @@ pub enum CodegenError {
     },
     #[error("field `{field}` of builder `{builder}` {fault}")]
     Field { builder: String, field: String, fault: Fault },
-    #[error("builder `{builder}` makes a shape that is neither a record nor a word")]
-    Unbuilt { builder: String },
+    #[error("builder `{builder}` {fault}")]
+    Unbuilt { builder: String, fault: Unbuilt },
+    #[error("module `{module}` declares builder `{builder}` twice")]
+    Repeat { module: String, builder: String },
     #[error("the description declares kind `{kind}`, and no builder makes a thing of that kind")]
     Kind { kind: String },
     #[error("could not format the generated source of module `{module}`")]
@@ -41,6 +43,17 @@ pub enum Fault {
     /// It is marked as the identity of what the builder makes, and its shape holds no kind.
     #[display("is marked as an identity, and its shape holds no kind")]
     Kindless,
+}
+
+/// Why a builder makes nothing a generator writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Unbuilt {
+    /// It makes a shape that is neither a record nor a word.
+    #[display("makes a shape that is neither a record nor a word")]
+    Shape,
+    /// It makes a word and a record of one tag, and its record holds other than one field it takes by position.
+    #[display("makes a word and a record of one tag, and its record holds other than one field it takes by position")]
+    Word,
 }
 
 /// A node of the description that holds no shape a generator reads.
@@ -214,7 +227,15 @@ pub(crate) enum Made<'description> {
     /// A form that takes no field, as its word.
     Word(&'description str),
     /// A record of each placed field, the arguments first in call order, under the tag of a form with fields where it is one.
-    Record { tag: Option<&'description str>, fields: Vec<(&'description str, Field<'description>, Place<'description>)> },
+    Record { tag: Option<Tag<'description>>, fields: Vec<(&'description str, Field<'description>, Place<'description>)> },
+}
+
+/// The one key a form with fields is tagged by.
+#[derive(Debug)]
+pub(crate) struct Tag<'description> {
+    pub(crate) key: &'description str,
+    /// Whether its union holds that key as a form with no field too, which the builder returns where its one argument is absent.
+    pub(crate) word: bool,
 }
 
 /// One builder, its text borrowed from the description.
@@ -247,14 +268,32 @@ pub(crate) enum Count {
     Filled,
 }
 
-/// The kind of thing a field of this shape refers to, and how many it holds: none where it refers to no thing.
-pub(crate) fn referred<'read>(read: &'read Description<'_>, shape: &Shape<'_>) -> Option<(&'read Kind<'read>, Count)> {
-    let (identity, count) = match shape {
-        Shape::Named(identity) => (identity, Count::One),
-        Shape::List { item, filled } if let Shape::Named(identity) = &item.shape => (identity, if *filled { Count::Filled } else { Count::List }),
-        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) => return None,
+/// What a field that refers to things of one kind holds.
+pub(crate) struct Reference<'read> {
+    pub(crate) kind: &'read Kind<'read>,
+    pub(crate) count: Count,
+    /// Whether each value is that thing alone, or a member of a union beside values a builder writes whole.
+    pub(crate) alone: bool,
+}
+
+/// What a field of this shape refers to: none where it refers to no thing.
+pub(crate) fn referred<'read>(read: &'read Description<'_>, shape: &Shape<'_>) -> Option<Reference<'read>> {
+    let held = |inner: &Shape<'_>| match inner {
+        Shape::Named(identity) => read.identities.get(*identity).map(|kind| (kind, true)),
+        Shape::Union(members) => members
+            .iter()
+            .find_map(|member| match &member.shape {
+                Shape::Named(identity) => read.identities.get(*identity),
+                Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) => None,
+            })
+            .map(|kind| (kind, false)),
+        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) => None,
     };
-    read.identities.get(*identity).map(|kind| (kind, count))
+    match shape {
+        Shape::List { item, filled } => held(&item.shape).map(|(kind, alone)| Reference { kind, count: if *filled { Count::Filled } else { Count::List }, alone }),
+        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) =>
+            held(shape).map(|(kind, alone)| Reference { kind, count: Count::One, alone }),
+    }
 }
 
 /// The description as each generator reads it.
@@ -280,9 +319,16 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
         })
         .collect::<BTreeMap<_, _>>();
     // Places each field of the shape `node` holds as builder `name` declares it: the fields it takes by position first, then each key of its options and each kernel value.
-    // A form of a union, a `variant`, whose one key holds a record, inline or named, is tagged by that key, and its builder places that record's fields.
-    let built = &|shape: &'description str, node: &Node<'description>, variant: bool, name: &'description str, positional: &[&'description str]| -> Result<Builder<'description>, CodegenError> {
+    // A form of a `union`, empty for a node that is none, whose one key holds a record, inline or named, is tagged by that key, and its builder places that record's fields.
+    // Where the union holds that key as a word too, the builder returns the word where it is given none of the one field it takes by position, and no other field.
+    let built = &|shape: &'description str,
+                  node: &Node<'description>,
+                  union: &[Node<'description>],
+                  name: &'description str,
+                  positional: &[&'description str]|
+     -> Result<Builder<'description>, CodegenError> {
         let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
+        let variant = !union.is_empty();
         let (tag, mut rest) = match &node.shape {
             Shape::Word(word) => return Ok(Builder { name, doc: node.doc, shape, made: Made::Word(word) }),
             Shape::Record(fields) => match fields.first_key_value() {
@@ -300,9 +346,15 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
                 Some(_) | None => (None, fields.clone()),
             },
             Shape::Null | Shape::Text | Shape::Count | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) =>
-                return Err(CodegenError::Unbuilt { builder: name.to_owned() }),
+                return Err(CodegenError::Unbuilt { builder: name.to_owned(), fault: Unbuilt::Shape }),
         };
+        let tag = tag.map(|key| Tag { key, word: union.iter().any(|member| matches!(member.shape, Shape::Word(word) if word == key)) });
         let arguments = positional.iter().map(|wanted| rest.remove_entry(wanted).map(|entry| (true, entry)).ok_or_else(|| refused(wanted, Fault::Absent))).collect::<Result<Vec<_>, _>>()?;
+        if let Some(Tag { key: _, word: true }) = tag
+            && !(arguments.len() == 1 && rest.is_empty())
+        {
+            return Err(CodegenError::Unbuilt { builder: name.to_owned(), fault: Unbuilt::Word });
+        }
         let fields = iter::chain(arguments, rest.into_iter().map(|entry| (false, entry)))
             .map(|(argument, (field, placed))| {
                 let place = match (argument, &placed.node.role) {
@@ -329,8 +381,8 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
                 Shape::Union(variants) => variants.as_slice(),
                 Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
             };
-            iter::once((node, false)).chain(variants.iter().map(|variant| (variant, true))).filter_map(move |(node, variant)| match &node.role {
-                Some(Role::Builder { name, module, positional }) => Some(built(shape, node, variant, name, positional).map(|builder| (*module, builder))),
+            iter::once((node, &[][..])).chain(variants.iter().map(move |variant| (variant, variants))).filter_map(move |(node, union)| match &node.role {
+                Some(Role::Builder { name, module, positional }) => Some(built(shape, node, union, name, positional).map(|builder| (*module, builder))),
                 Some(Role::Fill(_) | Role::Identity | Role::Kind(_)) | None => None,
             })
         })
@@ -355,10 +407,14 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let homes = builders.iter().rev().map(|(module, builder)| (builder.shape, *module)).collect::<BTreeMap<_, _>>();
     let first = builders.iter().map(|(module, _)| *module).min();
-    let modules = builders.into_iter().fold(BTreeMap::<_, Vec<_>>::new(), |mut modules, (module, builder)| {
-        modules.entry(module).or_default().push(builder);
-        modules
-    });
+    let modules = builders.into_iter().try_fold(BTreeMap::<_, Vec<Builder<'_>>>::new(), |mut modules, (module, builder)| {
+        let held = modules.entry(module).or_default();
+        if held.iter().any(|other| other.name == builder.name) {
+            return Err(CodegenError::Repeat { module: module.to_owned(), builder: builder.name.to_owned() });
+        }
+        held.push(builder);
+        Ok(modules)
+    })?;
     let shapes = shapes.into_iter().filter(|(name, _)| !identities.contains_key(name)).filter_map(|(name, node)| homes.get(name).copied().or(first).map(|module| (name, (module, node)))).collect();
     Ok(Description { shapes, modules, identities })
 }

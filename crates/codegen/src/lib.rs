@@ -7,4 +7,4 @@ pub mod python;
 mod rust;
 pub mod typescript;
 
-pub use description::{CodegenError, Fault};
+pub use description::{CodegenError, Fault, Unbuilt};

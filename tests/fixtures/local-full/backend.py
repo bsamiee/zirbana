@@ -1,6 +1,6 @@
 from zirbana import backend, container, daemon, emit, expiring, file
 
-net = daemon("net", command=("net",))
+net = daemon("net", command=["net"])
 
 emit(
     backend(
@@ -10,7 +10,7 @@ emit(
                 container(
                     "search",
                     image="<image>",
-                    command=("search", "--serve"),
+                    command=["search", "--serve"],
                     env={"LOG": "warn"},
                     lifetime=expiring("2d", renew="activity"),
                     keep={"start": "boot", "restart": "always", "attempts": "unlimited", "ready": {"tcp": 7700, "within": "30s"}, "stop": {"signal": "INT", "within": "1m"}},
@@ -19,7 +19,7 @@ emit(
             "daemons": [
                 daemon(
                     "sync",
-                    command=("/opt/sync/sync", "--watch"),
+                    command=["/opt/sync/sync", "--watch"],
                     binary=file("./bin/sync"),
                     scope="system",
                     env={"LOG": "warn"},

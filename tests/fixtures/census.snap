@@ -42,14 +42,14 @@ expression: members
   "zirbana-codegen": {
     "dependencies": 9,
     "files": 14,
-    "lines": 3155,
-    "structs": 8,
-    "enums": 11,
-    "variants": 74,
+    "lines": 3877,
+    "structs": 10,
+    "enums": 12,
+    "variants": 77,
     "traits": 0,
     "aliases": 0,
-    "functions": 50,
-    "public": 9
+    "functions": 66,
+    "public": 10
   },
   "zirbana-document": {
     "dependencies": 11,

@@ -63,7 +63,7 @@ class BinaryFile(TypedDict):
 class Container(TypedDict):
     """A Docker container for any purpose, with a lifetime."""
 
-    command: NotRequired[tuple[str, *tuple[str, ...]] | None]
+    command: NotRequired[Sequence[str] | None]
     """Program and arguments it runs in place of its image's own."""
     env: NotRequired[Mapping[str, str] | None]
     """Each variable its image reads, with its value."""
@@ -81,7 +81,7 @@ class Crate(TypedDict):
 
     bin: NotRequired[str | None]
     """Binary the image runs."""
-    build: NotRequired[tuple[str, *tuple[str, ...]] | None]
+    build: NotRequired[Sequence[str] | None]
     """Argument list run after the fetch, in place of building the binary."""
     cache: NotRequired[Sequence[str] | None]
     """Folders kept between builds."""
@@ -97,7 +97,7 @@ class Daemon(TypedDict):
     """Daemons it starts after."""
     binary: NotRequired[Binary | None]
     """Where its program comes from."""
-    command: tuple[str, *tuple[str, ...]]
+    command: Sequence[str]
     """Program and its arguments."""
     cwd: NotRequired[str | None]
     """Folder it runs in."""
@@ -144,7 +144,7 @@ class Document(TypedDict):
 class Dotnet(TypedDict):
     """A .NET project file, and how its build departs from `dotnet publish`."""
 
-    build: NotRequired[tuple[str, *tuple[str, ...]] | None]
+    build: NotRequired[Sequence[str] | None]
     """Argument list run after the restore, in place of `dotnet publish`."""
     cache: NotRequired[Sequence[str] | None]
     """Folders kept between builds."""
@@ -162,7 +162,7 @@ Held fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar 
 class ExecProbe(TypedDict):
     """Ready once a command exits with success."""
 
-    exec: tuple[str, *tuple[str, ...]]
+    exec: Sequence[str]
     """Command that succeeds."""
     within: NotRequired[Duration | None]
     """How long a start may take to succeed."""
@@ -244,7 +244,7 @@ class Logs(TypedDict):
 class Package(TypedDict):
     """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
 
-    build: NotRequired[tuple[str, *tuple[str, ...]] | None]
+    build: NotRequired[Sequence[str] | None]
     """Argument list run after the install at the workspace root, in place of the base's own build."""
     cache: NotRequired[Sequence[str] | None]
     """Folders kept between builds."""
@@ -374,7 +374,7 @@ def file(file: str, /) -> Binary:
     """A file the engine uploads, by its path."""
     return {"file": file}
 
-def container(name: str, /, *, command: tuple[str, *tuple[str, ...]] | None = None, env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None) -> Container:
+def container(name: str, /, *, command: Sequence[str] | None = None, env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None) -> Container:
     """A Docker container for any purpose, with a lifetime.
 
     Args:
@@ -387,7 +387,7 @@ def container(name: str, /, *, command: tuple[str, *tuple[str, ...]] | None = No
     """
     return {"id": ContainerId(f"container:{name}"), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime}
 
-def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: tuple[str, *tuple[str, ...]], cwd: str | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None = None, user: str | None = None) -> Daemon:
+def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: str | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None = None, user: str | None = None) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
 
     Args:

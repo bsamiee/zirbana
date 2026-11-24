@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/generated/zirbana.d.ts",
       "default": "./dist/generated/zirbana.js"
+    },
+    "./*": {
+      "types": "./dist/generated/zirbana/*.d.ts",
+      "default": "./dist/generated/zirbana/*.js"
     }
   }
 }

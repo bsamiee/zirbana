@@ -60,7 +60,9 @@ fn each_module_holds_its_shapes_and_builders_with_positional_fields_in_call_orde
         "from zirbana._generated.hetzner import Server\n",
         "import zirbana._kernel as _kernel\n",
         "\n",
-        "__all__ = [\"Document\", \"backend\"]\n",
+        "import zirbana._generated.hetzner as hetzner\n",
+        "\n",
+        "__all__ = [\"Document\", \"backend\", \"hetzner\"]\n",
         "\n",
         "class Document(TypedDict):\n",
         "    \"\"\"One backend as its definition printed it.\n",
@@ -124,7 +126,7 @@ fn each_module_holds_its_shapes_and_builders_with_positional_fields_in_call_orde
         modules(&description)?,
         vec![(PathBuf::from("python/zirbana/_generated/__init__.py"), zirbana), (PathBuf::from("python/zirbana/_generated/hetzner.py"), hetzner)],
         "`backend` and its shape in the package's own module, importing `Server` from `hetzner`, whose positional fields are in call order and not in key order, \
-         and the kernel's `version` read through its module, which a parameter named `version` cannot hide"
+         the kernel's `version` read through its module, which a parameter named `version` cannot hide, and `hetzner` re-exported by the root"
     );
     Ok(())
 }
@@ -187,11 +189,11 @@ fn builder_takes_the_name_of_its_identity_and_a_reference_takes_the_value_it_ref
         "\n",
         "    after: NotRequired[Sequence[DaemonId] | None]\n",
         "    \"\"\"Daemons it starts after.\"\"\"\n",
-        "    command: tuple[str, *tuple[str, ...]]\n",
+        "    command: Sequence[str]\n",
         "    \"\"\"Program and its arguments.\"\"\"\n",
         "    id: DaemonId\n",
         "    \"\"\"Identity of this daemon.\"\"\"\n",
-        "    peers: tuple[ContainerId, *tuple[ContainerId, ...]]\n",
+        "    peers: Sequence[ContainerId]\n",
         "    \"\"\"Containers it serves, at least one.\"\"\"\n",
         "    watch: NotRequired[ContainerId | None]\n",
         "    \"\"\"Container it watches.\"\"\"\n",
@@ -211,8 +213,7 @@ fn builder_takes_the_name_of_its_identity_and_a_reference_takes_the_value_it_ref
         "    \"\"\"\n",
         "    return {\"id\": ContainerId(f\"container:{name}\"), \"image\": image}\n",
         "\n",
-        "def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, command: tuple[str, *tuple[str, ...]], ",
-        "peers: tuple[Container, *tuple[Container, ...]], watch: Container | None = None) -> Daemon:\n",
+        "def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, command: Sequence[str], peers: Sequence[Container], watch: Container | None = None) -> Daemon:\n",
         "    \"\"\"A program its host's supervisor runs.\n",
         "\n",
         "    Args:\n",
@@ -223,7 +224,7 @@ fn builder_takes_the_name_of_its_identity_and_a_reference_takes_the_value_it_ref
         "        watch: Container it watches.\n",
         "    \"\"\"\n",
         "    return {\"id\": DaemonId(f\"daemon:{name}\"), \"after\": None if after is None else [value[\"id\"] for value in after], \"command\": command, ",
-        "\"peers\": (peers[0][\"id\"], *(value[\"id\"] for value in peers[1:])), \"watch\": None if watch is None else watch[\"id\"]}\n",
+        "\"peers\": [value[\"id\"] for value in peers], \"watch\": None if watch is None else watch[\"id\"]}\n",
         "\n",
         "def backend(backend: str, /) -> Document:\n",
         "    \"\"\"One backend.\n",
@@ -237,7 +238,8 @@ fn builder_takes_the_name_of_its_identity_and_a_reference_takes_the_value_it_ref
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("python/zirbana/_generated/__init__.py"), zirbana)],
-        "an identity a `NewType` of its kind printed `<kind>:<name>`, and a reference, alone, in a list, or in a list of at least one, typed as the thing it refers to and printed as its identity"
+        "an identity a `NewType` of its kind printed `<kind>:<name>`, a list of at least one a sequence as every other list, and a reference, alone, in a list, \
+         or in a list of at least one, typed as the thing it refers to and printed as its identity"
     );
     Ok(())
 }
@@ -1075,7 +1077,10 @@ fn builder_of_a_shape_another_module_exports_imports_its_identity_from_there() -
         "\n",
         "from typing import TypedDict\n",
         "\n",
-        "__all__ = [\"Document\", \"backend\"]\n",
+        "import zirbana._generated.digitalocean as digitalocean\n",
+        "import zirbana._generated.hetzner as hetzner\n",
+        "\n",
+        "__all__ = [\"Document\", \"backend\", \"digitalocean\", \"hetzner\"]\n",
         "\n",
         "class Document(TypedDict):\n",
         "    \"\"\"One backend.\"\"\"\n",
@@ -1154,7 +1159,271 @@ fn builder_of_a_shape_another_module_exports_imports_its_identity_from_there() -
             (PathBuf::from("python/zirbana/_generated/digitalocean.py"), digitalocean),
             (PathBuf::from("python/zirbana/_generated/hetzner.py"), hetzner),
         ],
-        "`MachineId` and `Machine` held by `hetzner`, whose builder makes `Machine` first, and imported by `digitalocean`, whose builder makes it too"
+        "`MachineId` and `Machine` held by `hetzner`, whose builder makes `Machine` first, and imported by `digitalocean`, whose builder makes it too, and both vendors re-exported by the root"
+    );
+    Ok(())
+}
+
+#[test]
+fn vendor_module_is_re_exported_by_the_root_and_reads_the_root_through_its_module() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({ "capacity": { "$ref": "#/$defs/Capacity" }, "network": { "$ref": "#/$defs/Network" } }),
+        &json!([]),
+        &json!({
+            "Capacity": {
+                "oneOf": [{
+                    "additionalProperties": false,
+                    "properties": { "hetzner.server": { "$ref": "#/$defs/HetznerServer" } },
+                    "required": ["hetzner.server"],
+                    "type": "object",
+                    "x-zirbana": { "builder": { "name": "server", "module": "zirbana/hetzner", "positional": ["size"] } },
+                }],
+            },
+            "HetznerServer": {
+                "additionalProperties": false,
+                "properties": { "region": { "type": "string" }, "size": { "type": "string" } },
+                "required": ["size"],
+                "type": "object",
+            },
+            "Network": {
+                "oneOf": [{ "const": "tailscale.tailnet", "type": "string", "x-zirbana": { "builder": { "name": "tailnet", "module": "zirbana/tailscale", "positional": [] } } }],
+            },
+        }),
+    );
+    let zirbana = [
+        HEADER,
+        "\n",
+        "from typing import NotRequired, TypedDict\n",
+        "from zirbana._generated.hetzner import Capacity\n",
+        "from zirbana._generated.tailscale import Network\n",
+        "\n",
+        "import zirbana._generated.hetzner as hetzner\n",
+        "import zirbana._generated.tailscale as tailscale\n",
+        "\n",
+        "__all__ = [\"Document\", \"HetznerServer\", \"backend\", \"hetzner\", \"tailscale\"]\n",
+        "\n",
+        "class Document(TypedDict):\n",
+        "    \"\"\"One backend.\"\"\"\n",
+        "\n",
+        "    capacity: NotRequired[Capacity | None]\n",
+        "    network: NotRequired[Network | None]\n",
+        "\n",
+        "class HetznerServer(TypedDict):\n",
+        "    region: NotRequired[str | None]\n",
+        "    size: str\n",
+        "\n",
+        "def backend(*, capacity: Capacity | None = None, network: Network | None = None) -> Document:\n",
+        "    \"\"\"One backend.\"\"\"\n",
+        "    return {\"capacity\": capacity, \"network\": network}\n",
+    ]
+    .concat();
+    let hetzner = [
+        HEADER,
+        "\n",
+        "from typing import TypedDict\n",
+        "import zirbana._generated as _generated\n",
+        "\n",
+        "__all__ = [\"Capacity\", \"CapacityHetznerServer\", \"server\"]\n",
+        "\n",
+        "type Capacity = CapacityHetznerServer\n",
+        "\n",
+        "CapacityHetznerServer = TypedDict(\"CapacityHetznerServer\", {\"hetzner.server\": \"_generated.HetznerServer\"})\n",
+        "\n",
+        "def server(size: str, /, *, region: str | None = None) -> Capacity:\n",
+        "    return {\"hetzner.server\": {\"size\": size, \"region\": region}}\n",
+    ]
+    .concat();
+    let tailscale = [
+        HEADER,
+        "\n",
+        "from typing import Literal\n",
+        "\n",
+        "__all__ = [\"Network\", \"tailnet\"]\n",
+        "\n",
+        "type Network = Literal[\"tailscale.tailnet\"]\n",
+        "\n",
+        "def tailnet() -> Network:\n",
+        "    return \"tailscale.tailnet\"\n",
+    ]
+    .concat();
+    assert_eq!(
+        modules(&description)?,
+        vec![
+            (PathBuf::from("python/zirbana/_generated/__init__.py"), zirbana),
+            (PathBuf::from("python/zirbana/_generated/hetzner.py"), hetzner),
+            (PathBuf::from("python/zirbana/_generated/tailscale.py"), tailscale),
+        ],
+        "each vendor module bound under its vendor's name and listed in the root's `__all__`, `hetzner.server` and `tailscale.tailnet` tagged by module and name, \
+         and `HetznerServer`, which the root holds, read through the root module so no import of a vendor waits on a root still being run"
+    );
+    Ok(())
+}
+
+#[test]
+fn builder_of_a_word_and_a_record_of_one_tag_returns_the_word_where_its_one_argument_is_absent() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({ "store": { "$ref": "#/$defs/Store" } }),
+        &json!([]),
+        &json!({
+            "Store": {
+                "description": "Where state sits.",
+                "oneOf": [
+                    { "const": "cloudflare.r2", "description": "A bucket per share.", "type": "string" },
+                    {
+                        "additionalProperties": false,
+                        "description": "A bucket of R2.",
+                        "properties": { "cloudflare.r2": { "$ref": "#/$defs/R2" } },
+                        "required": ["cloudflare.r2"],
+                        "type": "object",
+                        "x-zirbana": { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": ["bucket"] } },
+                    },
+                    { "const": "cloudflare.d1", "type": "string" },
+                ],
+            },
+            "R2": { "additionalProperties": false, "properties": { "bucket": { "description": "Bucket.", "type": "string" } }, "required": ["bucket"], "type": "object" },
+        }),
+    );
+    let cloudflare = [
+        HEADER,
+        "\n",
+        "from typing import Literal, TypedDict\n",
+        "import zirbana._generated as _generated\n",
+        "\n",
+        "__all__ = [\"Store\", \"StoreCloudflareR2\", \"r2\"]\n",
+        "\n",
+        "type Store = Literal[\"cloudflare.r2\"] | StoreCloudflareR2 | Literal[\"cloudflare.d1\"]\n",
+        "\"\"\"Where state sits.\"\"\"\n",
+        "\n",
+        "StoreCloudflareR2 = TypedDict(\"StoreCloudflareR2\", {\"cloudflare.r2\": \"_generated.R2\"})\n",
+        "\"\"\"A bucket of R2.\"\"\"\n",
+        "\n",
+        "def r2(bucket: str | None = None, /) -> Store:\n",
+        "    \"\"\"A bucket of R2.\n",
+        "\n",
+        "    Args:\n",
+        "        bucket: Bucket.\n",
+        "    \"\"\"\n",
+        "    return \"cloudflare.r2\" if bucket is None else {\"cloudflare.r2\": {\"bucket\": bucket}}\n",
+    ]
+    .concat();
+    let built = modules(&description)?;
+    assert_eq!(
+        built.get(1),
+        Some(&(PathBuf::from("python/zirbana/_generated/cloudflare.py"), cloudflare)),
+        "one builder `r2` whose bucket defaults to `None`, returning the word of its tag without it and its tag holding the bucket with it"
+    );
+    Ok(())
+}
+
+#[test]
+fn known_names_beside_any_text_are_their_literals_or_text() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({
+            "location": { "anyOf": [{ "$ref": "#/$defs/Location" }, { "type": "string" }] },
+            "region": { "anyOf": [{ "enum": ["fsn1", "nbg1"], "type": "string" }, { "type": "string" }] },
+            "size": { "anyOf": [{ "const": "cx22", "type": "string" }, { "const": "cx32", "type": "string" }, { "type": "string" }] },
+        }),
+        &json!([]),
+        &json!({ "Location": { "enum": ["weur", "wnam"], "type": "string" } }),
+    );
+    let built = modules(&description)?;
+    let document = built.first().and_then(|(_, text)| text.split_once("class Document(TypedDict):\n")).map(|(_, rest)| rest.split("\n\n").take(2).collect::<Vec<_>>().join("\n\n"));
+    assert_eq!(
+        document,
+        Some(
+            [
+                "    \"\"\"One backend.\"\"\"\n",
+                "\n",
+                "    location: NotRequired[Location | str | None]\n",
+                "    region: NotRequired[Literal[\"fsn1\", \"nbg1\"] | str | None]\n",
+                "    size: NotRequired[Literal[\"cx22\", \"cx32\"] | str | None]",
+            ]
+            .concat()
+        ),
+        "known words, alone, as a set, or named, and any text beside them"
+    );
+    Ok(())
+}
+
+#[test]
+fn files_takes_its_base_second_and_prints_it_as_from() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({ "source": { "$ref": "#/$defs/Source" } }),
+        &json!([]),
+        &json!({
+            "Base": {
+                "oneOf": [{
+                    "properties": { "node": { "type": "object", "properties": { "folder": { "type": "string" } }, "required": ["folder"] } },
+                    "required": ["node"],
+                    "type": "object",
+                    "x-zirbana": { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } },
+                }],
+            },
+            "Files": {
+                "additionalProperties": false,
+                "properties": { "folder": { "type": "string" }, "from": { "anyOf": [{ "$ref": "#/$defs/Base" }, { "type": "null" }] } },
+                "required": ["folder"],
+                "type": "object",
+            },
+            "Source": {
+                "oneOf": [{
+                    "properties": { "files": { "$ref": "#/$defs/Files" } },
+                    "required": ["files"],
+                    "type": "object",
+                    "x-zirbana": { "builder": { "name": "files", "module": "zirbana", "positional": ["folder", "from"] } },
+                }],
+            },
+        }),
+    );
+    let built = modules(&description)?;
+    let files = built.first().and_then(|(_, text)| text.split("\n\n").find(|item| item.starts_with("def files"))).map(str::to_owned);
+    assert_eq!(
+        files,
+        Some("def files(folder: str, from_: Base | None = None, /) -> Source:\n    return {\"files\": {\"folder\": folder, \"from\": from_}}\n".to_owned()),
+        "the base second by position, which no keyword names, and printed under `from`"
+    );
+    Ok(())
+}
+
+#[test]
+fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_values_printed_whole() -> Result<(), CodegenError> {
+    let description = rooted(
+        &json!({ "backend": { "type": "string" } }),
+        &json!(["backend"]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": { "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" } },
+                "required": ["id"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Instance": {
+                "type": "object",
+                "properties": {
+                    "serves": { "type": "array", "items": { "anyOf": [{ "$ref": "#/$defs/Id_app" }, { "$ref": "#/$defs/Request" }] } },
+                    "spare": { "anyOf": [{ "$ref": "#/$defs/Id_app" }, { "$ref": "#/$defs/Request" }, { "type": "null" }] },
+                },
+                "required": ["serves"],
+                "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["serves"] } },
+            },
+            "Request": { "oneOf": [{ "const": "bucket", "type": "string" }, { "type": "object", "properties": { "queue": { "type": "string" } }, "required": ["queue"] }] },
+        }),
+    );
+    let built = modules(&description)?;
+    let instance = built.first().and_then(|(_, text)| text.split("\n\n").find(|item| item.starts_with("def instance"))).map(str::to_owned);
+    assert_eq!(
+        instance,
+        Some(
+            [
+                "def instance(serves: Sequence[App | Request], /, *, spare: App | Request | None = None) -> Instance:\n",
+                "    return {\"serves\": [cast(AppId | Request, value[\"id\"] if isinstance(value, Mapping) and \"id\" in value else value) for value in serves], ",
+                "\"spare\": cast(AppId | Request | None, spare[\"id\"] if isinstance(spare, Mapping) and \"id\" in spare else spare)}\n",
+            ]
+            .concat()
+        ),
+        "an app taken as its value and printed as its identity, and a request beside it taken and printed whole, in a list and alone, \
+         each cast to what the document holds, since ty narrows no union of records by a key"
     );
     Ok(())
 }
