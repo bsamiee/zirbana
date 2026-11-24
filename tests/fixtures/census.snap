@@ -74,18 +74,18 @@ expression: members
     "public": 66
   },
   "zirbana-drivers": {
-    "dependencies": 2,
-    "files": 1,
-    "lines": 4,
+    "dependencies": 4,
+    "files": 2,
+    "lines": 27,
     "wide_lines": 0,
     "structs": 0,
     "enums": 0,
     "variants": 0,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
+    "functions": 1,
     "long_functions": 0,
-    "public": 0
+    "public": 2
   },
   "zirbana-executor": {
     "dependencies": 2,
@@ -102,16 +102,16 @@ expression: members
     "public": 0
   },
   "zirbana-live-tests": {
-    "dependencies": 6,
-    "files": 2,
-    "lines": 414,
-    "wide_lines": 14,
+    "dependencies": 11,
+    "files": 3,
+    "lines": 544,
+    "wide_lines": 23,
     "structs": 10,
     "enums": 3,
     "variants": 7,
     "traits": 0,
     "aliases": 0,
-    "functions": 15,
+    "functions": 21,
     "long_functions": 1,
     "public": 0
   },

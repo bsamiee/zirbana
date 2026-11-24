@@ -360,7 +360,7 @@ const { db, logLevel } = resources();
 
 Builder surface each form needs in the generated `zirbana.ts`, counted against today's (section 02):
 
-| [INDEX] | [ITEM]                                | [TODAY] | [DECIDED_FORM]                                                        | [RECOMMENDED]        |
+| [INDEX] | [ITEM]                                | [TODAY] | [DECIDED_FORM]                                                        |    [RECOMMENDED]     |
 | :-----: | :------------------------------------ | :-----: | :-------------------------------------------------------------------- | :------------------: |
 |  [01]   | Type parameters on `app`              |    0    | 2, `const` not needed (trial 03.1[07])                                |          0           |
 |  [02]   | Return type of `app`                  |  `App`  | `App` without `needs`, `settings`, plus both                          |        `App`         |
@@ -400,11 +400,123 @@ Trials of open rows [73], [94], and [96] to [98], run on 2026-11-24 for the nati
 - Roslyn's `LoadedProject` watches the project file and the creation or removal of `.cs`, `.cshtml`, and `.razor` files under the project folder alone
 - Rows [01], [03], [04], [08], and [09] bear on one file per app, and open rows [73] and [94] hold what they leave open
 
-## [11]-[UNVERIFIED]
+## [11]-[SOURCE_ROOT]
 
-- Unverified: live completion in C# Dev Kit or Rider over `zirbana/Zirbana.g.cs` and in rust-analyzer over `src/zirbana/mod.rs`, where builds and `rust-analyzer diagnostics` resolved both as ordinary source; settled by typing `r.` in each editor over the scratch projects
-- Unverified: whether a Python package `src/<package>/zirbana/` beside a `.gitignore` of `*` resolves under ty, Pyright, and `uv run` as the module of trial 03.7[13] did; settled by that folder in the scratch project of `others.sh`
+Where each app's file sits so that a consumer's own build settings keep working, tried on 2026-11-24 after the owner chose candidate 2, with the versions of section 01. Trial 03.2[19] found that a TypeScript app stating `rootDir: "src"` cannot import a `.ts` file beside `src`. Each TypeScript form below is one app with `"strict": true, "rootDir": "src", "outDir": "dist", "rewriteRelativeImportExtensions": true` and `include: ["src"]`, built by `tsc -p` and run as `node dist/server.js` and as `node src/server.ts`. Scripts `r1.sh`, `r2.sh`, `r3.sh`, and `r-langs.sh` beside those of section 03 rerun each trial.
+
+### [11.1]-[TYPESCRIPT_FORMS]
+
+| [INDEX] | [FORM]                                                        | [TSC_EMIT]                          | [DIST_RUNS]            | [SOURCE_RUNS]                    | [WRONG_NAME] | [COMPLETES] | [FRESH_CLONE]                  |
+| :-----: | :------------------------------------------------------------ | :---------------------------------- | :--------------------- | :------------------------------- | :----------- | :---------- | :----------------------------- |
+|  [01]   | `src/zirbana/resources.ts`, imported `./zirbana/resources.ts` | Exit 0, `dist/zirbana/resources.js` | Yes                    | Yes                              | TS2339       | `port url`  | TS2307; Node refuses           |
+|  [02]   | Beside `src`, tsconfig unchanged                              | TS6059                              | Not built              | Yes                              | Not reached  | Not reached | TS2307                         |
+|  [03]   | Beside `src`, `rootDirs: ["src", "zirbana"]`                  | TS6059 under either specifier       | Not built              | `./resources.ts` refused by Node | Not reached  | Not reached | Not reached                    |
+|  [04]   | Beside `src`, `paths` to `#zirbana`                           | TS6059                              | Not built              | `ERR_PACKAGE_IMPORT_NOT_DEFINED` | Not reached  | Not reached | Not reached                    |
+|  [05]   | Beside `src`, `package.json` `imports` of `#zirbana`          | TS6059                              | Not built              | Yes                              | Not reached  | Not reached | Not reached                    |
+|  [06]   | Beside `src`, a reference to `zirbana/tsconfig.json`          | `tsc -b` exit 0; `tsc -p` TS6305    | Yes                    | Yes                              | TS2339       | `port url`  | TS6053 on the reference itself |
+|  [07]   | Beside `src`, `resources.js` and `resources.d.ts`             | Exit 0, `dist/server.js` alone      | Yes                    | Yes                              | TS2339       | `port url`  | TS2307; Node refuses           |
+|  [08]   | Row [07] inside `src`                                         | Exit 0, `dist/server.js` alone      | `ERR_MODULE_NOT_FOUND` | Yes                              | TS2339       | `port url`  | TS2307                         |
+
+- Row [06] needs, in the consumer's `tsconfig.json`, `"references": [{ "path": "./zirbana" }]`, a build by `tsc -b`, and an ignore line for the root's `tsconfig.tsbuildinfo`; the engine writes `{ "compilerOptions": { "strict": true, "composite": true }, "include": ["resources.ts"] }`, and an `outDir` of `.` there excludes its own input (TS18003)
+- Row [07] type-checks under `strict` alone, since a `.js` specifier needs no `allowImportingTsExtensions`, and esbuild and rolldown each bundle the pair; a `.d.ts` rewritten with a new member was read by the next `tsc` run
+- Row [07] resolves from `dist` only where `dist` mirrors `src` at its depth: `outDir: "build/js"` and `rootDir: "."` (emitting `dist/src/server.js`) each end in `ERR_MODULE_NOT_FOUND` for `<out>/../zirbana/resources.js`
+- Row [08] fails at run time since `tsc` copies no `.js` file into `outDir`
+- `git status` listed no file of the engine's folder in any row, from its `.gitignore` of `*`
+
+What the engine can read for an app's TypeScript source root:
+
+| [INDEX] | [SOURCE]                                     | [STATED_ROOTDIR] | [INCLUDE_ONLY]     | [ENTRY_AT_ROOT]    | [MONOREPO_PACKAGE]              | [EXACT]                   |
+| :-----: | :------------------------------------------- | :--------------- | :----------------- | :----------------- | :------------------------------ | :------------------------ |
+|  [01]   | Process `entry` in the document              | `dist/server.js` | Output, not source | Output, not source | Output, not source              | No: it names built output |
+|  [02]   | `rootDir` that `tsc --showConfig` resolves   | `./src`          | None               | None               | `./src`, through `${configDir}` | Where stated              |
+|  [03]   | `include` that `tsc --showConfig` resolves   | `["src"]`        | `["src", "test"]`  | None               | `["src"]`                       | No: a list, or none       |
+|  [04]   | A field the writer states in the declaration | Its value        | Its value          | Its value          | Its value                       | Yes, at a field's cost    |
+
+- `tsc` refuses `outDir` with no `rootDir` whenever every source sits below the configuration's folder (TS5011 "The common source directory of 'tsconfig.json' is './src'"), so an app that emits from `src` with TypeScript 7 always states `rootDir`
+- An app with no `rootDir` is one that emits nothing or whose sources start at its own folder, and a file at `<app>/zirbana/resources.ts` passed both: an entry at the app's root with `outDir: "dist"` emitted `dist/server.js` and `dist/zirbana/resources.js` and ran from both places, and a `noEmit` app over `include: ["src", "test"]` ran from source
+- `tsc --showConfig` in a folder with no `tsconfig.json` reads one from a folder above it, so the engine reads the app folder's own file and no ancestor's
+
+### [11.2]-[OTHER_LANGUAGES]
+
+| [INDEX] | [LANGUAGE] | [CASE]                                                                                  | [RESULT]                                                                                |
+| :-----: | :--------- | :-------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------- |
+|  [01]   | C#         | Project file at `api/src/Api/Api.csproj`, file at `api/src/Api/zirbana/`                | Builds and runs                                                                         |
+|  [02]   | C#         | Same project, file at `api/zirbana/`, above the project folder                          | CS0103 on `Resources`                                                                   |
+|  [03]   | C#         | Project file at the app's folder, sources under `src/`, file at `zirbana/`              | Builds                                                                                  |
+|  [04]   | Rust       | Binary root at `bin/tiler.rs` (`[[bin]] path`), file at `src/zirbana/mod.rs`            | E0583: `mod zirbana;` looks for `bin/zirbana.rs` or `bin/zirbana/mod.rs`                |
+|  [05]   | Rust       | File at `bin/zirbana/mod.rs`, opening with `#![allow(dead_code)]`, under `-D warnings`  | Builds                                                                                  |
+|  [06]   | Rust       | Same file without that line                                                             | "function `unread` is never used", `-D dead-code` implied by `-D warnings`              |
+|  [07]   | Rust       | `cargo metadata --no-deps`                                                              | `targets[].src_path` names `bin/tiler.rs`                                               |
+|  [08]   | Python     | `uv init --app --package` (src layout, `uv_build`), `src/ingest/zirbana/__init__.py`    | ty and Pyright refuse a misspelled field; `uv run python -m ingest.main` runs           |
+|  [09]   | Python     | Flat layout under hatchling, `ingest/zirbana/__init__.py`                               | Same as row [08]                                                                        |
+|  [10]   | Python     | `uv build --wheel` of rows [08] and [09]                                                | Each wheel holds `ingest/zirbana/__init__.py`: neither backend reads `.gitignore` there |
+|  [11]   | Python     | Script `src/ingest/script.py` running `import zirbana`, the declaring package installed | Imports the engine's folder: `sys.path[0]` is the package's folder                      |
+|  [12]   | Python     | `import zirbana` run from the app's folder, and `python -m ingest.<module>`             | Imports the declaring package                                                           |
+|  [13]   | Python     | Fresh clone of row [08]                                                                 | ty `import-not-found` on `ingest.zirbana`                                               |
+
+- Rows [08] to [13] ran on CPython 3.15.2 with the declaring package installed as an editable development dependency, and Git ignored the folder's files in each layout
+- Row [11] holds only for a file run by its path from inside the package, where any module named `zirbana` beside it shadows the installed one
+
+### [11.3]-[PLACE]
+
+Where each app's file sits, and what the engine reads to find that place:
+
+| [INDEX] | [LANGUAGE] | [FILE]                                                                                          | [ENGINE_READS]                                                                    |
+| :-----: | :--------- | :---------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------- |
+|  [01]   | TypeScript | `<rootDir>/zirbana/resources.ts`, or `<app>/zirbana/resources.ts` where no `rootDir` is stated  | `rootDir` of the app folder's `tsconfig.json`, through its `extends` chain        |
+|  [02]   | C#         | `zirbana/Zirbana.g.cs` in the folder of the project file                                        | The project file the `dotnet` source names in the document                        |
+|  [03]   | Rust       | `zirbana/mod.rs` in the folder of the binary's root file, `src/` by default                     | `src_path` of the binary the `rust` source names, from `cargo metadata --no-deps` |
+|  [04]   | Python     | `zirbana/__init__.py` inside the package of `[project].name`, under `src/` or at the app's root | `pyproject.toml`, and `[tool.uv.build-backend] module-root` where stated          |
+
+- TypeScript row [01] is form [01] of section 11.1, which passed every case; form [07] needs no knowledge of the source root and fails where `dist` does not mirror `src`
+- An app built by a bundler or run from source alone takes row [01]'s second place, where any place inside the app's folder resolved
+- The Rust file opens with `#![allow(dead_code)]` (section 11.2 rows [05], [06])
+- Python's place under `uv init --app --no-package`, which writes no package (section 10 row [06]), was not tried, and a folder `zirbana` at that app's root would shadow the declaring package for every run from the app's folder
+
+Refused forms, each with its run: section 11.1 rows [02] to [05] (TS6059 under each tsconfig setting), row [06] (`tsc -p` fails TS6305, every build fails TS6053 before the first command, and the consumer writes a reference and builds with `tsc -b`), row [08] (`dist` lacks the file), the document's process `entry` as the source root (it names output), and `include` as the source root (a list, or none).
+
+Replacement text under section 11.3, beside section 08's:
+- `SHAPE.md` line 414: `import { resources } from './zirbana/resources.ts';`, for an app whose `tsconfig.json` states `rootDir: "src"`, as its `entry: 'dist/server.js'` implies; lines 453, 474, and 562 take the same path
+- `SHAPE.md` line 433: `- TypeScript apps import \`zirbana/resources.ts\` from the folder their \`tsconfig.json\` names as \`rootDir\`, or from the app's folder where it names none`
+- `SHAPE.md` line 434: `- C# apps compile \`zirbana/Zirbana.g.cs\` beside the project file their \`dotnet\` source names, through the SDK's default glob, and reference no package of this product for it`
+- `SHAPE.md` line 436: `- Rust apps declare \`mod zirbana;\` in the root file of the binary their \`rust\` source names, over \`zirbana/mod.rs\` beside that file, which opens with \`#![allow(dead_code)]\``
+- `SHAPE.md` line 437: `- Python apps import \`<package>.zirbana\`, a folder inside the package their \`pyproject.toml\` names, under \`src/\` or at the app's root`
+- `DESIGN.md` decision [344]: `Each command that starts from the definition writes, for each app, one file in its base's language into a folder \`zirbana\` holding a \`.gitignore\` of \`*\`, which app code imports: \`<rootDir>/zirbana/resources.ts\` for \`node\`, where \`rootDir\` is what the app's \`tsconfig.json\` states and the app's folder where it states none; \`zirbana/Zirbana.g.cs\` beside the project file for \`dotnet\`; \`zirbana/mod.rs\` beside the binary's root file for \`rust\`; and \`zirbana/init.py\` inside the app's package for \`python\`` | `A file inside \`rootDir\` is emitted to \`outDir\` with the app's own code, a file beside it fails TS6059, and each other place is the one its compiler or importer reads (accessor-shapes research, 2026-11-24)`
+- `DESIGN.md` decision [346]: `C# app code reads \`zirbana/Zirbana.g.cs\` in the folder of the project file the \`dotnet\` source names, which the SDK's default compile glob takes in, and an app with no workers references nothing of this product`
+- `DESIGN.md` decision [347]: `Rust app code declares \`mod zirbana;\` in the root file of its binary, over \`zirbana/mod.rs\` beside that file, which the engine finds by \`cargo metadata\` and opens with \`#![allow(dead_code)]\`, and no \`build.rs\` or build crate exists for it`
+- `DESIGN.md` decision [345] stands as written
+
+Open rows these runs settle: [118], by section 11.2 rows [05] and [06]; [94], for the src and flat layouts by rows [08] to [13], leaving the layout with no package. Row [119] stays open: the language server completed over each TypeScript placement in one request, and no long-running editor read a rewrite.
+
+### [11.4]-[PRECEDENT]
+
+Where five generators write the file TypeScript app code imports, read at their newest tags on 2026-11-24 by a research agent from source; the documentation sites, with no tags, at their `main` commit:
+
+| [INDEX] | [TOOL]                  | [DEFAULT_OUTPUT]                                   | [IN_SRC]           | [IMPORTED_BY]                | [GIT]                    | [ROOTDIR]                                          |
+| :-----: | :---------------------- | :------------------------------------------------- | :----------------- | :--------------------------- | :----------------------- | :------------------------------------------------- |
+|  [01]   | Prisma 7.10.1           | `<source dir>/generated/prisma`, `output` required | Where `src` exists | Relative path                | `prisma init` ignores it | Reads tsconfig `rootDir` first                     |
+|  [02]   | Drizzle Kit 1.0.0-rc.6  | `./drizzle/schema.ts`, `relations.ts`              | No                 | Relative path                | No advice                | None                                               |
+|  [03]   | GraphQL Codegen 8.0.0   | `src/gql/` from `codegen init`, else none          | Yes                | Relative path                | No advice                | None                                               |
+|  [04]   | TanStack Router 1.169.0 | `./src/routeTree.gen.ts`                           | Yes                | Relative path                | Commit it                | None                                               |
+|  [05]   | Wasp 0.26.1             | `.wasp/out/sdk/wasp`, and `.wasp/out/types/app`    | No                 | Package name, npm workspaces | `.wasp/` ignored         | Template states none, adds the folder to `include` |
+
+Sources of each row:
+- [01]: no `output` throws "An output path is required for the \`prisma-client\` generator" (`prisma/orm@7.10.1:packages/client-generator-ts/src/generator.ts:13-25`); `prisma init` picks the source folder as tsconfig `rootDir`, then `baseUrl`, then `rootDirs[0]`, then the first of `src`, `lib`, `app` that exists, then the project's root (`packages/cli/src/utils/client-output-path.ts:24-54`, called at `packages/cli/src/Init.ts:594`), and appends `/<client path>` to `.gitignore` (`Init.ts:657-661`)
+- [01]: Prisma moved output out of `node_modules` since tools assume a package manager alone changes that folder, which cost TypeScript server restarts, a Next.js monorepo plugin, and Docker `COPY` steps, and in v7 the client is "treated like regular application code" (`prisma/web@54f63d8821:apps/blog/content/blog/why-prisma-orm-generates-code-into-node-modules-and-why-it-ll-change/index.mdx:84-92, 100-102`)
+- [02]: `out` defaults to `drizzle` and `pull` writes `schema.ts` and `relations.ts` there (`drizzle-team/drizzle-orm@v1.0.0-rc.6:drizzle-kit/src/cli/validations/common.ts:189`, `drizzle-kit/src/cli/commands/pull-postgres.ts:114-117`)
+- [03]: the output is the required key of `generates` (`dotansimha/graphql-code-generator@@graphql-codegen/cli@8.0.0:packages/graphql-codegen-cli/src/codegen.ts:145-150`), and `codegen init` proposes `src/gql/` (`packages/graphql-codegen-cli/src/init/questions.ts:172-183`)
+- [04]: `generatedRouteTree` defaults to `./src/routeTree.gen.ts` (`TanStack/router@@tanstack/router-plugin@1.169.0:packages/router-generator/src/config.ts:28, 50`), and the FAQ answers "Should I commit my \`routeTree.gen.ts\` file into git? Yes!" (`docs/router/faq.md:21-25`)
+- [05]: workspaces `[".wasp/out/*", ".wasp/out/sdk/wasp"]` (`wasp-lang/wasp@v0.26.1:waspc/data/Cli/starters/minimal/package.json:4-7`), and `tsconfig.src.json` with `outDir: ".wasp/out/user"` and `include: ["src", ".wasp/out/types/app"]` (`waspc/data/Cli/starters/skeleton/tsconfig.src.json:15, 18`)
+
+- Three of the five write inside `src` by default, and Prisma alone finds that folder by reading the app's `tsconfig.json`, the rule section 11.3 row [01] states
+- No tool writes a file beside `src` and keeps a stated `rootDir: "src"`: Drizzle's and Wasp's files sit outside `src`, and Wasp's template states no `rootDir`
+
+## [12]-[UNVERIFIED]
+
+- Unverified: live completion in C# Dev Kit or Rider over `zirbana/Zirbana.g.cs` and in rust-analyzer over `zirbana/mod.rs`, where builds and `rust-analyzer diagnostics` resolved both as ordinary source; settled by typing `r.` in each editor over the scratch projects
 - Unverified: how an editor's TypeScript server picks up a rewritten `zirbana/resources.ts` without a restart, where `tsc` read each rewrite; settled by rewriting the file with the project open in an editor
+- Unverified: a build that reads a `tsconfig.json` other than the app folder's own (`tsc -p tsconfig.build.json` stating a `rootDir` the editor's file lacks); settled by that pair of files under section 11.3's rule
+- Unverified: the Python file's place in an app `uv init --app --no-package` writes; settled by that layout in `r-langs.sh`
 - Unverified: start time differences under one millisecond's resolution, since the shared machine gave standard deviations of 12 ms to 44 ms; settled by `hyperfine` on an idle machine
 - Unverified: the generator lines each writer costs in Rust with `genco`, where only a 35-line JavaScript stand-in was measured; settled by writing the TypeScript writer in `crates/codegen`
 - Unverified: a writer-named `env` map (peers 12[04]), not run

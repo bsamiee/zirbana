@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 zirbana-types.workspace = true
 zirbana-store.workspace = true
+bollard.workspace = true
+futures.workspace = true
 
 [lints]
 workspace = true

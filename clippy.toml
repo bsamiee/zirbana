@@ -174,7 +174,7 @@ disallowed-methods          = [
     { path = "plist::from_reader_ascii", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "plist::from_reader_xml", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "plist::from_value", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "tokio::task::block_in_place", replacement = "tokio::task::spawn_blocking", reason = "Stalls futures joined in calling task, panics on current-thread runtime" },
+    { path = "tokio::task::block_in_place", allow-invalid = true, replacement = "tokio::task::spawn_blocking", reason = "Stalls futures joined in calling task, panics on current-thread runtime" },
     { path = "futures_util::future::try_join", replacement = "futures_util::future::join", reason = "Drops other results on first error" },
     { path = "futures_util::future::try_join3", replacement = "futures_util::future::join3", reason = "Drops other results on first error" },
     { path = "futures_util::future::try_join4", replacement = "futures_util::future::join4", reason = "Drops other results on first error" },

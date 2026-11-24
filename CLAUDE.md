@@ -34,6 +34,7 @@ Research files by phase:
 - Test first: a golden document or a live test fails, then the smallest code passes it
 - Before a crate of the ledger (`docs/STANDARD.md` section 03) is first used, read its source at the pinned release under `~/.cargo/registry/src`, and call its member in place of writing one
 - No `allow` attribute, no wrapper that only forwards, no type ahead of its consumer, no placeholder file or stub module
+- A doc comment names no index in square brackets, since rustdoc reads `[01]` as a link and `cargo doc` of the gate fails on it
 - A default that needs no context is the stated type's own, and a stage declares only the fields it decides, carrying every other field unchanged
 - A structural change to the repository needs proof from named Rust projects, read from their source, before it is proposed
 - Newest only: each crate, tool, and setting is at its newest release, a prerelease included, and nothing is written for an older one
