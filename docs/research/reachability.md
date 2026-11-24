@@ -19,29 +19,29 @@ This file records facts and decides nothing: no row picks an arrangement, closes
 
 Spec lines a way of reaching a part or a container must keep:
 
-| [INDEX] | [PROMISE]                                                                                                        | [SOURCE]              |
-| :-----: | :--------------------------------------------------------------------------------------------------------------- | :-------------------- |
-|  [01]   | One declaration runs unchanged on a Mac and on Linux, with no configuration per computer                         | BRIEF:53, 180         |
-|  [02]   | Nothing an agent does needs knowledge of keys, addresses, or paths; acts take a name                             | BRIEF:27, SHAPE:364   |
-|  [03]   | A consuming repository holds no per-computer setting and no `.env` file                                          | SHAPE:742, 381        |
-|  [04]   | Connection values reach a process as `ZIRBANA_<KEY>_<PROPERTY>`, `HOST` and `PORT` among a `postgres` request's  | SHAPE:405, 409        |
-|  [05]   | Any language reads those variables with no library                                                               | SHAPE:410             |
-|  [06]   | `up` starts parts in Docker and runs apps through `exec` on this computer with no image                          | SHAPE:382, 713-717    |
-|  [07]   | `exec <app>` runs a command on this computer with that app's connection values set                               | SHAPE:381             |
-|  [08]   | A fixture is the declared part, from the same image, for one scope; a killed test leaves nothing                 | SHAPE:540, 547        |
-|  [09]   | Containers on one machine reach an instance over TCP with SCRAM on a Docker network                              | DESIGN:373, 406       |
-|  [10]   | Containers on two machines reach each other at the private network address, which the baseline binds             | DESIGN:525            |
-|  [11]   | Parts are not exposed on a public address, so cross-machine placement without a private network is refused       | DESIGN:526, 1201      |
-|  [12]   | The engine derives each endpoint, and a feature one guest system lacks fails planning with that system named     | DESIGN:497, 498       |
-|  [13]   | One container declaration runs unchanged on Linux, under Colima, and on a deployed machine                       | DESIGN:499            |
-|  [14]   | One SSH connection per machine carries everything the engine does there                                          | DESIGN:521            |
-|  [15]   | `ready` is a start gate at apply, and `{ http }` and `{ tcp }` are probed by the engine from outside a container | DESIGN:634, 641, 1204 |
-|  [16]   | No continuous liveness probe: the engine is no resident watcher                                                  | DESIGN:644            |
-|  [17]   | A release starts beside the old with no published port, gates on health, switches the route, drains, stops       | DESIGN:889-894        |
-|  [18]   | Stop-first applies to a process that holds a host port                                                           | DESIGN:897            |
-|  [19]   | A sandbox takes a part or an image, returns connection values, runs here unless `on` names a machine             | DESIGN:977-979        |
-|  [20]   | Readiness is a `ready` value a member states, one start gate for a part and a container                          | DESIGN:1264           |
-|  [21]   | `{ tcp }` is "Ready once a port accepts a connection", and `{ http }` holds a path with an optional port         | `keep.rs:92-122`      |
+| [INDEX] | [PROMISE]                                                                                                        | [SOURCE]                  |
+| :-----: | :--------------------------------------------------------------------------------------------------------------- | :------------------------ |
+|  [01]   | One declaration runs unchanged on a Mac and on Linux, with no configuration per computer                         | BRIEF:53, 180             |
+|  [02]   | Nothing an agent does needs knowledge of keys, addresses, or paths; acts take a name                             | BRIEF:27, SHAPE:364       |
+|  [03]   | A consuming repository holds no per-computer setting and no `.env` file                                          | SHAPE:742, 381            |
+|  [04]   | Connection values reach a process as `ZIRBANA_<KEY>_<PROPERTY>`, `HOST` and `PORT` among a `postgres` request's  | SHAPE:405, 409            |
+|  [05]   | Any language reads those variables with no library                                                               | SHAPE:410                 |
+|  [06]   | `up` starts parts in Docker and runs apps through `exec` on this computer with no image                          | SHAPE:382, 713-717        |
+|  [07]   | `exec <app>` runs a command on this computer with that app's connection values set                               | SHAPE:381                 |
+|  [08]   | A fixture is the declared part, from the same image, for one scope; a killed test leaves nothing                 | SHAPE:540, 547            |
+|  [09]   | Containers on one machine reach an instance over TCP with SCRAM on a Docker network                              | DESIGN 06.6 [04]          |
+|  [10]   | Containers on two machines reach each other at the private network address, which the baseline binds             | DESIGN 07.2               |
+|  [11]   | Parts are not exposed on a public address, so cross-machine placement without a private network is refused       | DESIGN 07.2, 16 [44]      |
+|  [12]   | The engine derives each endpoint, and a feature one guest system lacks fails planning with that system named     | DESIGN 07.1               |
+|  [13]   | One container declaration runs unchanged on Linux, under Colima, and on a deployed machine                       | DESIGN 07.1               |
+|  [14]   | One SSH connection per machine carries everything the engine does there                                          | DESIGN 07.2               |
+|  [15]   | `ready` is a start gate at apply, and `{ http }` and `{ tcp }` are probed by the engine from outside a container | DESIGN 08.2 [04], 16 [47] |
+|  [16]   | No continuous liveness probe: the engine is no resident watcher                                                  | DESIGN 08.2               |
+|  [17]   | A release starts beside the old with no published port, gates on health, switches the route, drains, stops       | DESIGN 09.3               |
+|  [18]   | Stop-first applies to a process that holds a host port                                                           | DESIGN 09.3               |
+|  [19]   | A sandbox takes a part or an image, returns connection values, runs here unless `on` names a machine             | DESIGN 11                 |
+|  [20]   | Readiness is a `ready` value a member states, one start gate for a part and a container                          | DESIGN 16 [107]           |
+|  [21]   | `{ tcp }` is "Ready once a port accepts a connection", and `{ http }` holds a path with an optional port         | `keep.rs:140`, `:165-173` |
 
 ## [02]-[TRIALS]
 
@@ -190,8 +190,8 @@ A test calls `await using db = await fixture(postgres())` and `await fixture(fix
 |  [05]   | Any, `instance: 'own'`          | A container the test stops or cuts off      | Disconnecting a network removes its published port (02 [25])                                 |
 
 - A run spread over test processes holds one server per run, so every process reaches one address (SHAPE:544, parts.md 09 [10])
-- The session process starts and removes fixtures (DESIGN:1010), and a fixture's readiness is decided before `fixture` returns
-- Two test runs at once, from two repositories or two terminals, each start a server (DESIGN:1025)
+- The session process starts and removes fixtures (DESIGN 12), and a fixture's readiness is decided before `fixture` returns
+- Two test runs at once, from two repositories or two terminals, each start a server (DESIGN 12 [03])
 
 ### [05.3]-[CONTAINER_WITHOUT_SHELL]
 
@@ -208,8 +208,8 @@ A test calls `await using db = await fixture(postgres())` and `await fixture(fix
 `daemon('exporter', { command: ['exporter'], binary: file('./bin/exporter'), keep: { restart: 'always', ready: { http: ':9100/metrics', within: '30s' } } })` (SHAPE:254-255).
 
 - A daemon runs under launchd or systemd on the host, outside Docker (SHAPE:268), so the probe goes to `127.0.0.1:9100` of that host
-- In `local` the engine runs on that host; on a machine the probe crosses the one SSH connection as a `direct-tcpip` channel to `127.0.0.1:9100` there (03 [16], [17], DESIGN:521)
-- A daemon probe states its port in the value (`keep.rs:113-122`); `{ http: '/health' }` on a daemon names no port, and a daemon has no port field (SHAPE:270-271)
+- In `local` the engine runs on that host; on a machine the probe crosses the one SSH connection as a `direct-tcpip` channel to `127.0.0.1:9100` there (03 [16], [17], DESIGN 07.2)
+- A daemon probe states its port in the value (`keep.rs:165-173`); `{ http: '/health' }` on a daemon names no port, and a daemon has no port field (SHAPE:270-271)
 - Colima plays no part, since a daemon of `local` on a Mac runs on macOS
 
 ### [05.5]-[RELEASE_ON_A_MACHINE]
@@ -220,32 +220,32 @@ An app release on machine `web` behind Traefik, gated on health, with `instance(
 | :-----: | :----------------------- | :---------------------------------------- | :-------------------------------------------------------------------------------------------- |
 |  [01]   | Engine on a laptop or CI | New release, before the switch            | Through the SSH connection: a channel to the container address, a helper, or a published port |
 |  [02]   | Traefik on `web`         | Each release                              | Container address on a shared network, as `kamal-proxy` reaches its target (04.3 [08])        |
-|  [03]   | App container on `web`   | PostgreSQL on `box`                       | `box`'s private network address and a port published there (DESIGN:525)                       |
+|  [03]   | App container on `web`   | PostgreSQL on `box`                       | `box`'s private network address and a port published there (DESIGN 07.2)                      |
 |  [04]   | Containers on `box`      | PostgreSQL on `box`                       | Network alias                                                                                 |
 |  [05]   | Engine                   | PostgreSQL on `box`, for share procedures | Through `box`'s SSH connection                                                                |
 
-- The new release starts beside the old with no published port (DESIGN:890), and a release holding a host port stops first (DESIGN:897), so a probe through a fixed published port turns every gated release into stop-first
-- Traefik starts a new server healthy and checks it on a ticker (04.3 [10]), so Traefik's own check gates no switch; `kamal-proxy` holds traffic off a target until its check passes, and DESIGN:889 names `kamal-proxy`'s order
+- The new release starts beside the old with no published port (DESIGN 09.3), and a release holding a host port stops first (DESIGN 09.3), so a probe through a fixed published port turns every gated release into stop-first
+- Traefik starts a new server healthy and checks it on a ticker (04.3 [10]), so Traefik's own check gates no switch; `kamal-proxy` holds traffic off a target until its check passes, and DESIGN 09.3 names `kamal-proxy`'s order
 - A port published on `0.0.0.0` on `box` bypasses ufw (03 [15]), and one bound to the tailnet address exists only while that address does (section 09)
 
 ### [05.6]-[SANDBOX]
 
 `zirbana sandbox postgres` and `await sandbox(postgres(), { lifetime: expiring('2d') })`, on this computer and with `on` naming a machine (SHAPE:376, 386-390).
 
-- The caller reads returned connection values from this computer (DESIGN:977), so on this computer they need a host-reachable address: a published loopback port on a Mac (02 [01])
-- With `on: box` the caller sits on another computer than the container: `box`'s loopback is closed to it, a private network address needs the caller on that network, and a public address is what DESIGN:1201 refuses for parts
+- The caller reads returned connection values from this computer (DESIGN 11), so on this computer they need a host-reachable address: a published loopback port on a Mac (02 [01])
+- With `on: box` the caller sits on another computer than the container: `box`'s loopback is closed to it, a private network address needs the caller on that network, and a public address is what DESIGN 16 [44] refuses for parts
 - A sandbox needs no definition (SHAPE:379), so no `account.network` names a private network for it, and a machine is named only through a backend's state
-- An SSH forward that reaches `box`'s loopback lasts as long as a process holds it, and the engine is no resident watcher (DESIGN:644)
-- An expiring sandbox renews on `connect`, `exec`, and `logs` (DESIGN:993), each an act through the engine
+- An SSH forward that reaches `box`'s loopback lasts as long as a process holds it, and the engine is no resident watcher (DESIGN 08.2)
+- An expiring sandbox renews on `connect`, `exec`, and `logs` (DESIGN 11), each an act through the engine
 
 ### [05.7]-[CLUSTER]
 
 The rows above under `scheduling: 'cluster'` (SHAPE:300-306):
-- An app process and a container are workloads, and readiness is a startup and a readiness probe the kubelet sends from its node to the pod address (DESIGN:634, 04.3 [11]), with no published port and no shell in the image
+- An app process and a container are workloads, and readiness is a startup and a readiness probe the kubelet sends from its node to the pod address (04.3 [11], DESIGN 08.2 [04]), with no published port and no shell in the image
 - In-cluster consumers reach a part by its Service name, as Aspire's Kubernetes publisher renders `<name>-service` (`microsoft/aspire@v17.0.0:src/Aspire.Hosting.Kubernetes/Extensions/HelmExtensions.cs:73-74`)
-- A daemon stays a systemd unit on its node (DESIGN:578), so case [05.4] holds unchanged
-- `ephemeral` and `expiring` are refused (DESIGN:580), so a sandbox lands on no cluster node; `up` and fixtures run on this computer alone
-- The engine reaches the cluster through the Kubernetes API (ARCH:118), and waits on a rollout's progress (DESIGN:642)
+- A daemon stays a systemd unit on its node (DESIGN 07.4), so case [05.4] holds unchanged
+- `ephemeral` and `expiring` are refused (DESIGN 07.4), so a sandbox lands on no cluster node; `up` and fixtures run on this computer alone
+- The engine reaches the cluster through the Kubernetes API (ARCH:118), and waits on a rollout's progress (DESIGN 08.2)
 
 ## [06]-[CANDIDATES]
 
@@ -262,10 +262,10 @@ The engine publishes each part port on `127.0.0.1` at a random port, and host pr
 |  [03]   | Computers | One mechanism on a Mac and Linux (02 [06], [02]); `localhost` in place of `127.0.0.1` reaches the Mac through client fallback alone (02 [20])        |
 |  [04]   | At once   | Random ports never collide (02 [18]); a fixed port fails on Docker (02 [10]) and, on a Mac, hides behind a Mac process in silence (02 [11], 03 [09]) |
 |  [05]   | Observed  | A port that differs per run and per computer, which no spec line forbids for a value                                                                 |
-|  [06]   | 05.1      | Serves the app process; random ports change at each `up`, since a development part is a new container over a kept volume (DESIGN:966)                |
+|  [06]   | 05.1      | Serves the app process; random ports change at each `up`, since a development part is a new container over a kept volume (DESIGN 11 [06])            |
 |  [07]   | 05.2      | Serves the test process, as every peer of 04.1 does                                                                                                  |
 |  [08]   | 05.3      | Needs a port the container row lacks and a `0.0.0.0` bind inside; `{ tcp }` passes with nothing listening (02 [13], [14])                            |
-|  [09]   | 05.5      | Turns a gated release into stop-first under a fixed port (DESIGN:897); a random port publishes on the machine's loopback, reached through SSH        |
+|  [09]   | 05.5      | Turns a gated release into stop-first under a fixed port (DESIGN 09.3); a random port publishes on the machine's loopback, reached through SSH       |
 |  [10]   | 05.6      | Serves a sandbox on this computer; on a machine its loopback is closed to the caller                                                                 |
 |  [11]   | 05.7      | No port is published in a cluster                                                                                                                    |
 
@@ -297,9 +297,9 @@ A short-lived container started with `--network container:<id>` probes `127.0.0.
 
 A Docker `HEALTHCHECK` or `--health-cmd` runs a client inside the image, as Compose, DDEV, and Supabase's other services wait on (04.3 [04], [07]).
 
-- Writes `{ exec }` today (`keep.rs:102-110`); `{ http }` and `{ tcp }` need a client in the image
-- Behaves the same everywhere Docker runs; DESIGN:634 already maps `{ exec }` to a Docker health check
-- Breaks: 05.3 by construction, since the image holds no client (DESIGN:1204); Supabase gave it up for PostgreSQL because `docker exec` fails in nested or sandboxed Docker (04.3 [05])
+- Writes `{ exec }` today (`keep.rs:151-161`); `{ http }` and `{ tcp }` need a client in the image
+- Behaves the same everywhere Docker runs; DESIGN 08.2 [04] already maps `{ exec }` to a Docker health check
+- Breaks: 05.3 by construction, since the image holds no client (DESIGN 16 [47]); Supabase gave it up for PostgreSQL because `docker exec` fails in nested or sandboxed Docker (04.3 [05])
 
 ### [06.5]-[ROUTE_INTO_THE_GUEST]
 
@@ -307,7 +307,7 @@ The Mac reaches container addresses as Linux does: by `--network-address` and a 
 
 - A route needs `--network-address`, which takes root and slows the start (03 [04]), and a bridge in `nat` mode drops routed traffic to an unpublished port (03 [11])
 - An SSH channel needs no root and no publish: `ssh -W <container address>:<port>` reached a container and refused an idle port (02 [05], [17])
-- The SSH channel is the mechanism the engine already holds for a machine (DESIGN:521, 03 [16]), with Lima's key and port in place of a machine's
+- The SSH channel is the mechanism the engine already holds for a machine (03 [16], DESIGN 07.2), with Lima's key and port in place of a machine's
 - Values: a channel serves the engine alone; a host process takes no SSH channel, so 05.1, 05.2, and 05.6 still need a published port or a forward the engine holds open
 - On Linux the host reaches container addresses with neither (02 [02]), except under rootless Docker (03 [14])
 - Breaks: host processes on a Mac unless the engine holds a forward for a whole session; a value that is a container address differs between a Mac and Linux
@@ -325,20 +325,20 @@ The proxy member checks each target, and the engine reads its result.
 
 What the specs leave unstated. Gaps [04], [05], and [13] of `research/parts.md` section 09 and gap [16] of `research/this-computer.md` section 11 stay open and are not repeated:
 
-| [INDEX] | [GAP]                                                                                                                   | [TOUCHED_AT]                          |
-| :-----: | :---------------------------------------------------------------------------------------------------------------------- | :------------------------------------ |
-|  [01]   | Which port `{ http: '/health' }` and `{ tcp }` reach on a container whose row holds no port                             | SHAPE:257, `keep.rs:113-122`          |
-|  [02]   | Which port `{ http: '/health' }` reaches on a daemon, which has no port field                                           | SHAPE:255, 270                        |
-|  [03]   | How an app process learns its own `port`, and what two apps with one port do under one `up`                             | SHAPE:178, 382, 405-409               |
-|  [04]   | Whether `HOST` is `127.0.0.1` or `localhost` for a host process                                                         | SHAPE:405, section 02 [20]            |
-|  [05]   | How a declared container of `local` reaches an app run by `exec`, where Linux needs `host-gateway` and a `0.0.0.0` bind | SHAPE:277, 382, section 02 [23], [24] |
-|  [06]   | Where a sandbox on a machine is reached from, with no definition and no private network                                 | SHAPE:379, 390, DESIGN:977, 1201      |
-|  [07]   | Whether a host port of a development part stays one value across `up` runs, as Aspire keeps a persistent container's    | DESIGN:966, section 04.2 [02]         |
-|  [08]   | Whether `{ tcp }` means a forwarder accepted or the container's own socket did                                          | DESIGN:634, section 02 [13]-[15]      |
-|  [09]   | What gates a release under Traefik, which starts a server healthy                                                       | DESIGN:889-891, section 04.3 [10]     |
-|  [10]   | Which address a part on `box` is published on for `web`: the tailnet address or `0.0.0.0`                               | DESIGN:525, section 03 [15]           |
-|  [11]   | Whether the engine on a Mac opens SSH channels through Lima, whose key and port Colima holds                            | DESIGN:479, section 02 [05]           |
-|  [12]   | Whether rootless Docker on a Linux developer computer is supported, where container addresses are closed to the host    | STANDARD:189, section 03 [14]         |
+| [INDEX] | [GAP]                                                                                                                   | [TOUCHED_AT]                           |
+| :-----: | :---------------------------------------------------------------------------------------------------------------------- | :------------------------------------- |
+|  [01]   | Which port `{ http: '/health' }` and `{ tcp }` reach on a container whose row holds no port                             | SHAPE:257, `keep.rs:165-173`           |
+|  [02]   | Which port `{ http: '/health' }` reaches on a daemon, which has no port field                                           | SHAPE:255, 270                         |
+|  [03]   | How an app process learns its own `port`, and what two apps with one port do under one `up`                             | SHAPE:178, 382, 405-409                |
+|  [04]   | Whether `HOST` is `127.0.0.1` or `localhost` for a host process                                                         | SHAPE:405, section 02 [20]             |
+|  [05]   | How a declared container of `local` reaches an app run by `exec`, where Linux needs `host-gateway` and a `0.0.0.0` bind | SHAPE:277, 382, section 02 [23], [24]  |
+|  [06]   | Where a sandbox on a machine is reached from, with no definition and no private network                                 | SHAPE:379, 390, DESIGN 11, 16 [44]     |
+|  [07]   | Whether a host port of a development part stays one value across `up` runs, as Aspire keeps a persistent container's    | DESIGN 11 [06], section 04.2 [02]      |
+|  [08]   | Whether `{ tcp }` means a forwarder accepted or the container's own socket did                                          | DESIGN 08.2 [04], section 02 [13]-[15] |
+|  [09]   | What gates a release under Traefik, which starts a server healthy                                                       | DESIGN 09.3, section 04.3 [10]         |
+|  [10]   | Which address a part on `box` is published on for `web`: the tailnet address or `0.0.0.0`                               | DESIGN 07.2, section 03 [15]           |
+|  [11]   | Whether the engine on a Mac opens SSH channels through Lima, whose key and port Colima holds                            | DESIGN 07.1, section 02 [05]           |
+|  [12]   | Whether rootless Docker on a Linux developer computer is supported, where container addresses are closed to the host    | STANDARD:189, section 03 [14]          |
 
 ## [08]-[CONTRADICTIONS]
 
@@ -346,10 +346,10 @@ Each row quotes both sides.
 
 | [INDEX] | [SUBJECT]           | [SPEC_SAYS]                                                                                  | [SOURCE_SHOWS]                                                                                                                                                                     | [SPEC_LINE]                |
 | :-----: | :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------- |
-|  [01]   | Probe from outside  | "`{ http }` and `{ tcp }` are probed by the engine from outside a container"                 | From a Mac, outside is a published port, where a connect succeeds with nothing listening (02 [13]); a namespace helper reaches a shell-less image from outside the image (02 [04]) | DESIGN:641, 1204           |
-|  [02]   | Release order       | The release sequence "is kamal-proxy's": gate on health, then switch                         | Traefik, the default member, starts every server healthy and checks it on a ticker (04.3 [10])                                                                                     | DESIGN:889, 291            |
+|  [01]   | Probe from outside  | "`{ http }` and `{ tcp }` are probed by the engine from outside a container"                 | From a Mac, outside is a published port, where a connect succeeds with nothing listening (02 [13]); a namespace helper reaches a shell-less image from outside the image (02 [04]) | DESIGN 08.2, 16 [47]       |
+|  [02]   | Release order       | The release sequence "is kamal-proxy's": gate on health, then switch                         | Traefik, the default member, starts every server healthy and checks it on a ticker (04.3 [10])                                                                                     | DESIGN 09.3, 06.3          |
 |  [03]   | Colima forwards     | "Colima forwards published ports alone"                                                      | True of host processes; an SSH channel through Lima's sshd reaches a container address, and a container reaches the Mac's loopback by `host.docker.internal` (02 [05], [23])       | STANDARD:190               |
-|  [04]   | Unchanged on Colima | "One container declaration runs unchanged on Linux, under Colima, and on a deployed machine" | A port published on all interfaces opens on the Mac's LAN under Colima (02 [07]), and a fixed port held by a Mac process loses in silence (02 [11])                                | DESIGN:499                 |
+|  [04]   | Unchanged on Colima | "One container declaration runs unchanged on Linux, under Colima, and on a deployed machine" | A port published on all interfaces opens on the Mac's LAN under Colima (02 [07]), and a fixed port held by a Mac process loses in silence (02 [11])                                | DESIGN 07.1                |
 |  [05]   | Colima's folder     | `$COLIMA_HOME` where it exists, else `~/.colima`                                             | `~/.colima` where it exists, else `$XDG_CONFIG_HOME/colima` when set (03 [08])                                                                                                     | `this-computer.md` 05 [09] |
 
 ## [09]-[UNVERIFIED]

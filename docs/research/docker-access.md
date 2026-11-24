@@ -12,17 +12,17 @@ Peers were read at their newest tags by research agents, and the doc pages of Ra
 
 ## [01]-[LINES_AT_ISSUE]
 
-| [INDEX] | [LINE]         | [SAYS]                                                                                                             |
-| :-----: | :------------- | :----------------------------------------------------------------------------------------------------------------- |
-|  [01]   | BRIEF:251      | On a Linux developer computer with no Docker the engine installs it with Docker's own script, asking for sudo once |
-|  [02]   | DESIGN:483     | Same, as a rule of section 07.1                                                                                    |
-|  [03]   | DESIGN:514     | Docker reaches a machine by the convenience script at a pinned version, as Kamal, Coolify, Dokploy, and Uncloud do |
-|  [04]   | DESIGN:522     | `ssh({ host, user })` requires a user with passwordless sudo, since the baseline writes system units               |
-|  [05]   | DESIGN:474     | The Linux endpoint is `unix:///var/run/docker.sock`                                                                |
-|  [06]   | SHAPE:264, 267 | Docker works on Linux with no `local` row, and the `user` of `ssh` holds passwordless sudo                         |
-|  [07]   | STANDARD:189   | Open row [22]: the script adds no user to the `docker` group, so "sudo once" does not reach the socket             |
-|  [08]   | DESIGN:518     | One reverse proxy instance holds a machine's ports 80 and 443                                                      |
-|  [09]   | DESIGN:676     | A daemon's `limits` hold `memory` and `cpus`, and section 07.1 row [04] gives containers limits by default         |
+| [INDEX] | [LINE]           | [SAYS]                                                                                                             |
+| :-----: | :--------------- | :----------------------------------------------------------------------------------------------------------------- |
+|  [01]   | BRIEF:251        | On a Linux developer computer with no Docker the engine installs it with Docker's own script, asking for sudo once |
+|  [02]   | DESIGN 07.1      | Same, as a rule of section 07.1                                                                                    |
+|  [03]   | DESIGN 07.2      | Docker reaches a machine by the convenience script at a pinned version, as Kamal, Coolify, Dokploy, and Uncloud do |
+|  [04]   | DESIGN 07.2      | `ssh({ host, user })` requires a user with passwordless sudo, since the baseline writes system units               |
+|  [05]   | DESIGN 07.1 [01] | The Linux endpoint is `unix:///var/run/docker.sock`                                                                |
+|  [06]   | SHAPE:264, 267   | Docker works on Linux with no `local` row, and the `user` of `ssh` holds passwordless sudo                         |
+|  [07]   | STANDARD:189     | Open row [22]: the script adds no user to the `docker` group, so "sudo once" does not reach the socket             |
+|  [08]   | DESIGN 07.2      | One reverse proxy instance holds a machine's ports 80 and 443                                                      |
+|  [09]   | DESIGN 08.3 [07] | A daemon's `limits` hold `memory` and `cpus`, and section 07.1 row [04] gives containers limits by default         |
 
 ## [02]-[TRIALS]
 
@@ -268,16 +268,16 @@ What a person, a CI runner, and a team meet under each arrangement, and what thi
 
 ## [10]-[CONTRADICTIONS]
 
-| [INDEX] | [SUBJECT]              | [SPEC_SAYS]                                                                                       | [SOURCE_SHOWS]                                                                                                                       | [SPEC_LINE]                 | [SOURCE_LINE]                                        |
-| :-----: | :--------------------- | :------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------- | :-------------------------- | :--------------------------------------------------- |
-|  [01]   | Supported Linux        | Developer computers run "macOS on Apple silicon or Linux", and the script installs Docker on them | The script installs on nine distribution families and exits "Unsupported distribution" on any other                                  | BRIEF:158, 251, DESIGN:1200 | `install.sh:509-562`, `:807-813`                     |
-|  [02]   | Pinned version         | "at a pinned version"                                                                             | The pin holds at install alone: the script leaves Docker's repository and no hold, so a system upgrade raises it                     | BRIEF:251, DESIGN:483, 514  | `install.sh:601-612`, T1                             |
-|  [03]   | Sudo once              | "asking for sudo once"                                                                            | The script's commands share one sudo timestamp, and access then needs a group or socket owner and a new session                      | BRIEF:251, DESIGN:483       | Sections 03.1, 03.2                                  |
-|  [04]   | Linux endpoint         | `unix:///var/run/docker.sock` on Linux                                                            | Rootless sits at `$XDG_RUNTIME_DIR/docker.sock`, Docker Desktop at `~/.docker/desktop/docker.sock`, Colima under its home            | DESIGN:474                  | Sections 04.2, 05.2                                  |
-|  [05]   | Same on every computer | "One container declaration runs unchanged on Linux, under Colima, and on a deployed machine"      | A rootless daemon refuses ports under 1024, discards cpuset and io limits with a warning, and hides client addresses under `builtin` | DESIGN:499, BRIEF:54        | Section 04.3 rows [01], [04], [05], [10]             |
-|  [06]   | Colima's ports         | Colima runs the Mac's guest, and a declaration runs unchanged                                     | Colima on Linux created a `-p 80` container with no host listener                                                                    | DESIGN:479, 499             | T9                                                   |
-|  [07]   | Docker's VM note       | None in the specs; Docker's page says a VM "may" need a restart                                   | A new SSH login applied the group with no restart                                                                                    | None                        | `docs engine/install/linux-postinstall.md:64-65`, T2 |
-|  [08]   | Lingering              | Docker's pages write `sudo loginctl enable-linger`                                                | systemd's polkit default lets a user enable its own lingering, and it ran without sudo                                               | None                        | `systemd org.freedesktop.login1.policy:127-133`, T6  |
+| [INDEX] | [SUBJECT]              | [SPEC_SAYS]                                                                                       | [SOURCE_SHOWS]                                                                                                                       | [SPEC_LINE]                    | [SOURCE_LINE]                                        |
+| :-----: | :--------------------- | :------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------- | :----------------------------- | :--------------------------------------------------- |
+|  [01]   | Supported Linux        | Developer computers run "macOS on Apple silicon or Linux", and the script installs Docker on them | The script installs on nine distribution families and exits "Unsupported distribution" on any other                                  | BRIEF:158, 251, DESIGN 16 [43] | `install.sh:509-562`, `:807-813`                     |
+|  [02]   | Pinned version         | "at a pinned version"                                                                             | The pin holds at install alone: the script leaves Docker's repository and no hold, so a system upgrade raises it                     | BRIEF:251, DESIGN 07.1, 07.2   | `install.sh:601-612`, T1                             |
+|  [03]   | Sudo once              | "asking for sudo once"                                                                            | The script's commands share one sudo timestamp, and access then needs a group or socket owner and a new session                      | BRIEF:251, DESIGN 07.1         | Sections 03.1, 03.2                                  |
+|  [04]   | Linux endpoint         | `unix:///var/run/docker.sock` on Linux                                                            | Rootless sits at `$XDG_RUNTIME_DIR/docker.sock`, Docker Desktop at `~/.docker/desktop/docker.sock`, Colima under its home            | DESIGN 07.1 [01]               | Sections 04.2, 05.2                                  |
+|  [05]   | Same on every computer | "One container declaration runs unchanged on Linux, under Colima, and on a deployed machine"      | A rootless daemon refuses ports under 1024, discards cpuset and io limits with a warning, and hides client addresses under `builtin` | DESIGN 07.1, BRIEF:54          | Section 04.3 rows [01], [04], [05], [10]             |
+|  [06]   | Colima's ports         | Colima runs the Mac's guest, and a declaration runs unchanged                                     | Colima on Linux created a `-p 80` container with no host listener                                                                    | DESIGN 07.1                    | T9                                                   |
+|  [07]   | Docker's VM note       | None in the specs; Docker's page says a VM "may" need a restart                                   | A new SSH login applied the group with no restart                                                                                    | None                           | `docs engine/install/linux-postinstall.md:64-65`, T2 |
+|  [08]   | Lingering              | Docker's pages write `sudo loginctl enable-linger`                                                | systemd's polkit default lets a user enable its own lingering, and it ran without sudo                                               | None                           | `systemd org.freedesktop.login1.policy:127-133`, T6  |
 
 ## [11]-[UNVERIFIED]
 

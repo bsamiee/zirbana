@@ -177,25 +177,25 @@ A static probe program the engine places in the container, run by exec or as a `
 |  [09]   | Member       | `Mount` of `MountType::IMAGE`, then `create_exec` and `start_exec`, or `HealthConfig` with a `CMD` test                                |
 |  [10]   | Repository   | A static probe program for each architecture, and the image or file that holds it                                                      |
 
-- The engine's own binary is a static Linux build that a machine already holds (`DESIGN:527`), so it can be the probe program on a machine
+- The engine's own binary is a static Linux build that a machine already holds (`DESIGN 07.2`), so it can be the probe program on a machine
 - Unverified: whether a probe that reads nothing but a socket stays under 1 MB when built from this workspace, settled by `cargo build --profile dist` of a probe target and `ls -l`
 
 ### [04.5]-[PUBLISHED_LOOPBACK_PORT]
 
 A port of the container published on `127.0.0.1` at a host port Docker picks, probed from the engine.
 
-| [INDEX] | [ROW]        | [FACT]                                                                                                                                                    |
-| :-----: | :----------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Mac          | Works for `{ http }` once Lima's forward appears (trial [05]); Lima finds the port by a poll of `/proc/net/tcp` every 3 s or by eBPF events               |
-|  [02]   | Linux        | Works from the computer itself (section 03 [15])                                                                                                          |
-|  [03]   | Machine      | Reaches the machine's loopback alone, so the engine needs a forward over SSH to it, as section 04.6                                                       |
-|  [04]   | Cluster      | No                                                                                                                                                        |
-|  [05]   | Image        | Nothing                                                                                                                                                   |
-|  [06]   | Container    | A port binding, so the config hash; a release starts "with no published port" (`DESIGN:890`), and stop-first applies to a host port holder (`DESIGN:897`) |
-|  [07]   | Per probe    | One connection from the engine; 70 to 85 ms from forward to HTTP 200 in trial [05]                                                                        |
-|  [08]   | `within`     | The engine's own deadline                                                                                                                                 |
-|  [09]   | Failed probe | `{ tcp }` gives no signal: `docker-proxy` accepts with nothing listening (trials [02], [03]); HTTP sees an empty reply                                    |
-|  [10]   | Member       | `HostConfig::port_bindings`, the port read back from `inspect_container`, and the engine's own client                                                     |
+| [INDEX] | [ROW]        | [FACT]                                                                                                                                                      |
+| :-----: | :----------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Mac          | Works for `{ http }` once Lima's forward appears (trial [05]); Lima finds the port by a poll of `/proc/net/tcp` every 3 s or by eBPF events                 |
+|  [02]   | Linux        | Works from the computer itself (section 03 [15])                                                                                                            |
+|  [03]   | Machine      | Reaches the machine's loopback alone, so the engine needs a forward over SSH to it, as section 04.6                                                         |
+|  [04]   | Cluster      | No                                                                                                                                                          |
+|  [05]   | Image        | Nothing                                                                                                                                                     |
+|  [06]   | Container    | A port binding, so the config hash; a release starts "with no published port" (`DESIGN 09.3`), and stop-first applies to a host port holder (`DESIGN 09.3`) |
+|  [07]   | Per probe    | One connection from the engine; 70 to 85 ms from forward to HTTP 200 in trial [05]                                                                          |
+|  [08]   | `within`     | The engine's own deadline                                                                                                                                   |
+|  [09]   | Failed probe | `{ tcp }` gives no signal: `docker-proxy` accepts with nothing listening (trials [02], [03]); HTTP sees an empty reply                                      |
+|  [10]   | Member       | `HostConfig::port_bindings`, the port read back from `inspect_container`, and the engine's own client                                                       |
 
 - Lima's guest agent polls on a 3 second tick and adds an eBPF ticker where it can (`lima cmd/lima-guestagent/daemon_linux.go:57`, `:98-106`, `pkg/guestagent/guestagent_linux.go:51-54`)
 - Lima 2.3.0 forwards by gRPC unless `LIMA_SSH_PORT_FORWARDER` is true (`lima pkg/hostagent/hostagent.go:1053-1066`), and Colima sets it true unless `portForwarder` is `grpc` (`colima environment/vm/lima/lima.go:389-394`, `cmd/start.go:200`)
@@ -209,7 +209,7 @@ A connection from the engine into the Docker host's own network namespace, where
 | :-----: | :----------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 |  [01]   | Mac          | A `direct-tcpip` channel over Lima's SSH server reaches a container address (trial [14]); a route from the Mac does not, by section 05                         |
 |  [02]   | Linux        | A plain connection to the container address; rootless Docker excepted (section 05 [08])                                                                        |
-|  [03]   | Machine      | A `direct-tcpip` channel over the engine's one SSH connection (`DESIGN:521`) to the container address, from the machine's own namespace                        |
+|  [03]   | Machine      | A `direct-tcpip` channel over the engine's one SSH connection (`DESIGN 07.2`) to the container address, from the machine's own namespace                       |
 |  [04]   | Cluster      | No: the kubelet probes the pod address from its node (section 04.8)                                                                                            |
 |  [05]   | Image        | Nothing                                                                                                                                                        |
 |  [06]   | Container    | None                                                                                                                                                           |
@@ -321,10 +321,10 @@ Each row quotes both sides:
 
 | [INDEX] | [SUBJECT]               | [SPEC_SAYS]                                                                                                                   | [SOURCE_SHOWS]                                                                                             | [SPEC_LINE]                     | [SOURCE_LINE]                                                              |
 | :-----: | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- | :------------------------------ | :------------------------------------------------------------------------- |
-|  [01]   | Reason of decision [47] | "probed by the engine from outside a container, since a health check runs inside an image that can hold no client"            | An image mount places a client in any image unchanged, and a `CMD` health check runs it there              | DESIGN:641, 1204                | `moby api/types/mount/mount.go:22-23`, trials [12], [13]                   |
+|  [01]   | Reason of decision [47] | "probed by the engine from outside a container, since a health check runs inside an image that can hold no client"            | An image mount places a client in any image unchanged, and a `CMD` health check runs it there              | DESIGN 08.2, 16 [47]            | `moby api/types/mount/mount.go:22-23`, trials [12], [13]                   |
 |  [02]   | No probe from outside   | "Colima forwards published ports alone, so a probe from outside cannot reach `{ http }` or `{ tcp }` of a container on a Mac" | A `direct-tcpip` channel over Lima's SSH server reaches a container address with no published port         | STANDARD:190                    | Trial [14]                                                                 |
-|  [03]   | `{ tcp }` from outside  | "`{ http }` and `{ tcp }` are probed by the engine" in the Docker column                                                      | Through a published port a TCP connect succeeds with nothing listening, since `docker-proxy` accepts first | DESIGN:634                      | `moby cmd/docker-proxy/tcp_proxy_linux.go:28-31`, `:67`, trials [02], [03] |
-|  [04]   | Kamal and health        | "Docker does not restart an unhealthy container: Kamal and Coolify each act on container health themselves"                   | Kamal reads Docker health only for a role with no proxy; a proxied role gates on kamal-proxy's HTTP check  | DESIGN:608                      | `kamal lib/kamal/cli/app/boot.rb:53-59`                                    |
+|  [03]   | `{ tcp }` from outside  | "`{ http }` and `{ tcp }` are probed by the engine" in the Docker column                                                      | Through a published port a TCP connect succeeds with nothing listening, since `docker-proxy` accepts first | DESIGN 08.2 [04]                | `moby cmd/docker-proxy/tcp_proxy_linux.go:28-31`, `:67`, trials [02], [03] |
+|  [04]   | Kamal and health        | "Docker does not restart an unhealthy container: Kamal and Coolify each act on container health themselves"                   | Kamal reads Docker health only for a role with no proxy; a proxied role gates on kamal-proxy's HTTP check  | DESIGN 08.1                     | `kamal lib/kamal/cli/app/boot.rb:53-59`                                    |
 |  [05]   | Unverified row settled  | "Unverified: whether the host reaches a container's address or an unpublished port under Colima's defaults"                   | Neither is reached from the Mac                                                                            | `research/this-computer.md:549` | Trial [01], `research/parts.md` section 08                                 |
 
 ## [08]-[UNVERIFIED]
