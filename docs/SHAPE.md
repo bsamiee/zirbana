@@ -102,6 +102,7 @@ export default backend('<name>', {
 - `machine` takes a value its vendor's module produces, and a plan or a region completes from known names and accepts any string
 - A machine a project already owns takes `ssh({ host, user })` in that place, as section 03.4 draws
 - A second machine is one more `machine(...)` line, and a hundred are a hundred lines of one form
+- A name a writer chooses is a letter, then lowercase letters, digits, and inner hyphens, 63 characters at most, since it becomes a host name, a unit name, and a label
 - `network` of `account` names the private network machines join, and it is optional: with none, machines are reached at their public address
 - `secrets` of `account` names the secret store, where secret values, each vendor's credential, the root key of stored state, and the key of an owned machine live
 - A vendor's credential is held under its provider's own variable name (`HCLOUD_TOKEN`), and no field of `account` repeats it
@@ -594,7 +595,8 @@ Document each of them produces, in part:
 - Each declaring package follows its language's naming, and no field needs a reserved word
 - Every builder of every declaring package is generated from one set of types, so a field, a default, or a closed set of words cannot differ between languages
 - An option that only some forms support says so in its builder's doc comment, and a plan refuses it by name under a form that lacks it
-- A document carries the version of its schema
+- A document carries the version of its schema, the release that printed it, and the engine refuses any release but its own
+- A refused document names the path of the field at fault
 - Rust declaring comes fourth, after these three
 
 ### [07.2]-[APP_CODE]

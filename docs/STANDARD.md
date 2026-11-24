@@ -21,7 +21,8 @@ One command runs every check, and a change lands only when it passes: `mise run 
 - No `allow` attribute exists: a lint that is wrong for one site takes `expect` with its reason, and one wrong for the repository leaves `Cargo.toml` with its reason
 - A rule with no check is no rule: a new rule arrives as a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
 - The census is a snapshot under `insta`: a change that adds a type, a variant, or a `pub` marker changes that file, and a review reads the change as a number
-- A census change is accepted with `cargo insta accept` in the commit that causes it, never apart from it
+- A census change is written by running the census test under `INSTA_UPDATE=always` in the commit that causes it, never apart from it, and no pending snapshot is left on disk
+- A second version of one crate fails `cargo deny`, and an older release a dependency's macros pin is one `skip` row with its reason
 
 ## [02]-[CODE]
 
@@ -49,13 +50,13 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 | [INDEX] | [CONCERN]                              | [OWNER]                                  | [STANDING]                                                   |
 | :-----: | :------------------------------------- | :--------------------------------------- | :----------------------------------------------------------- |
 |  [01]   | Errors                                 | `thiserror`                              | In use                                                       |
-|  [02]   | Wire encode and decode                 | `serde`                                  | In use                                                       |
-|  [03]   | Snapshots: golden documents, census    | `insta`                                  | In use                                                       |
+|   [02]  | Wire encode and decode, with field paths| `serde`, `serde_json`, `serde_path_to_error`| In use                                                       |
+|   [03]  | Snapshots, and cases as rows           | `insta`, `rstest`                        | In use                                                       |
 |  [04]   | Rust source as a syntax tree           | `syn`                                    | In use, in tests                                             |
 |  [05]   | Workspace members as Cargo resolves    | `cargo_metadata`                         | In use, in tests                                             |
 |  [06]   | File calls, and walks under ignore files | `fs-err`, `ignore`                     | In use, in tests                                             |
-|  [07]   | Operator impls of records              | `derive_more`                            | In use, in tests                                             |
-|  [08]   | Checked names and identifiers          | `nutype`, `newtype-uuid`                 | Named, phase 1                                               |
+|   [07]  | Operator impls and words of a fieldless enum| `derive_more`                            | In use                                                       |
+|   [08]  | Checked names and identifiers          | `nutype`, `newtype-uuid`                 | `nutype` in use, `newtype-uuid` named, phase 3               |
 |  [09]   | Time, durations, cron, sizes           | `jiff`, `croner`, `bytesize`             | Named, phase 1                                               |
 |  [10]   | Schema of the interface description    | `schemars`                               | Named, phase 2                                               |
 |  [11]   | Arguments and exit status              | `clap`, `sysexits`                       | Named, phase 1                                               |
@@ -127,9 +128,9 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 | [INDEX] | [PHASE]              | [BUILDS]                                                                                              | [FRONT] | [REBUILD] | [DEEPEN] |
 | :-----: | :------------------- | :---------------------------------------------------------------------------------------------------- | :------ | :-------- | :------- |
 |  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                   | Landed  |           |          |
-|  [01]   | Kernel               | Names, ids, references, the refusal, the document envelope, the entry point, check of one document    | Open    |           |          |
-|  [02]   | Description          | `zirbana.schema.json`, the TypeScript kernel and builders, emit, Python builders on the same goldens  |         |           |          |
-|  [03]   | Shapes               | Four slices, sketch to types to golden document: container and daemon, app, environment, vendors      |         |           |          |
+|   [01]  | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                  | Landed  |           |          |
+|   [02]  | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens| Open    |           |          |
+|   [03]  | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors|         |           |          |
 |  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                              |         |           |          |
 |  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                        |         |           |          |
 |  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                              |         |           |          |

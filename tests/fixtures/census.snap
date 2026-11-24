@@ -137,27 +137,27 @@ expression: members
   },
   "zirbana-tests": {
     "dependencies": 0,
-    "files": 2,
-    "lines": 134,
+    "files": 3,
+    "lines": 201,
     "structs": 2,
     "enums": 1,
     "variants": 4,
     "traits": 0,
     "aliases": 0,
-    "functions": 11,
+    "functions": 17,
     "public": 0
   },
   "zirbana-types": {
-    "dependencies": 0,
-    "files": 1,
-    "lines": 1,
-    "structs": 0,
-    "enums": 0,
-    "variants": 0,
+    "dependencies": 6,
+    "files": 2,
+    "lines": 79,
+    "structs": 4,
+    "enums": 1,
+    "variants": 2,
     "traits": 0,
     "aliases": 0,
-    "functions": 0,
-    "public": 0
+    "functions": 3,
+    "public": 11
   },
   "zirbana-worker": {
     "dependencies": 0,

@@ -9,6 +9,10 @@ unmaintained = "workspace"
 
 [bans]
 multiple-versions      = "deny"
+skip                   = [ # One row per older release a dependency's macros still pin, each leaving when its owner moves
+    { crate = "syn@2", reason = "Derive macros of serde, thiserror, and nutype parse with it, beside the syn 3 the census reads" },
+    { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
+]
 wildcards              = "deny"
 allow-wildcard-paths   = true
 workspace-dependencies = { unused = "allow" }

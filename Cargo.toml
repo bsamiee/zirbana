@@ -33,11 +33,17 @@ thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["add"] } # Operator impls of records that add field by field
+derive_more = { version = "2.1.1", default-features = false, features = ["add", "display"] } # Operator impls of records that add field by field, and the words of a fieldless enum
 
 # --- [SERIALIZATION]
 
-serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] } # Wire encode and decode of every document shape
+serde               = { version = "1.0.229", default-features = false, features = ["derive", "std"] } # Wire encode and decode of every document shape
+serde_json          = { version = "1.0.154", default-features = false, features = ["std"] }           # JSON, the one form a document takes
+serde_path_to_error = { version = "0.1.20", default-features = false }                                # The field path of each decode failure
+
+# --- [NEWTYPES]
+
+nutype = { version = "0.8.0", default-features = false, features = ["serde", "std"] } # Checked values whose constructor is their one way in
 
 # --- [FILES]
 
@@ -51,7 +57,8 @@ syn            = { version = "3.0.10", default-features = false, features = ["fu
 
 # --- [TESTING]
 
-insta = { version = "1.49.0", default-features = false, features = ["json"] } # Golden documents and the census as committed snapshots
+insta  = { version = "1.49.0", default-features = false, features = ["json"] } # Golden documents and the census as committed snapshots
+rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
 
 # --- [LINTS] ----------------------------------------------------------------------------
 
