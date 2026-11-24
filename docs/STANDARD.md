@@ -65,7 +65,7 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [11]   | Arguments and exit status                                | `clap`, `sysexits`                                     | In use                                                                                   |
 |  [12]   | Variable names from keys                                 | `heck`                                                 | Named, phase 3                                                                           |
 |  [13]   | Generated cases                                          | `proptest`                                             | In use                                                                                   |
-|  [14]   | Docker Engine API                                        | `bollard`                                              | Named, phase 5                                                                           |
+|  [14]   | Docker Engine API                                        | `bollard`                                              | Named, phase 5: 0.21.1 sends no API version, fixed on its unreleased main branch         |
 |  [15]   | Hashed bytes of a Docker object                          | `serde_jcs`                                            | Named, phase 5, with trial [02]: `serde_json_canonicalizer` casts every integer to `f64` |
 |  [16]   | Property lists of launchd                                | `plist`, through `serde`                               | Named, phase 5: it requires `time`, which the bans refuse                                |
 |  [17]   | Session process on a Unix socket                         | `jsonrpsee-types` over a `tokio-util` codec            | Named, phase 5: `jsonrpsee` has no Unix socket transport                                 |
@@ -85,6 +85,7 @@ One external crate owns each concern. A row is in use once a manifest names it, 
 |  [31]   | Lists of at least one item, and joined refusals          | `nonempty-collections`, `validated`                    | In use                                                                                   |
 |  [32]   | Field conversions, and maps that refuse a repeated key   | `serde_with`                                           | Named: `env` maps keep the last of a repeated key today                                  |
 |  [33]   | Temporary folders, and running the built binary in tests | `tempfile`, `assert_cmd`                               | Named                                                                                    |
+|  [34]   | Digest of hashed bytes                                   | `sha2`                                                 | Named, phase 5                                                                           |
 
 - Every row of `[workspace.dependencies]` states `default-features = false` and each feature a member reads
 - One crate per concern: a second HTTP client, TLS stack, time crate, or JSON crate is refused in `deny.toml` when its first owner enters

@@ -244,7 +244,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [36]   | The repository is `github.com/bsamiee/zirbana`, private, and it holds no license file                                                                                            | Owner, 2026-11-14                |
 |  [37]   | Every category names its default member, a bare request is always valid, and no default waits on a measurement                                                                   | Owner, 2026-11-14                |
 |  [38]   | Defaults are PostgreSQL, SQLite, DuckDB, ClickHouse, Valkey, SeaweedFS for object storage, pgmq on PostgreSQL for a queue, and Valkey streams for a stream                       | Builder review, 2026-11-14       |
-|  [39]   | The catalog can name a prerelease of a part that stores data, and PostgreSQL's default major is 19, released on 2026-11-19                                                      | Owner, 2026-11-14                |
+|  [39]   | The catalog can name a prerelease of a part that stores data, and PostgreSQL's default major is 19, released on 2026-11-19                                                       | Owner, 2026-11-14                |
 |  [40]   | `Zirbana` on NuGet is one library package that carries the engine, and no .NET tool package exists                                                                               | Owner, 2026-11-14                |
 |  [41]   | A declaring package is a hand-written kernel and builders generated from annotated Rust types, committed and checked in CI, with no general client generator                     | Owner, 2026-11-14                |
 |  [42]   | `rust` is an app base in the first build                                                                                                                                         | Owner, 2026-11-14                |
@@ -313,9 +313,10 @@ Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.m
 |  [16]   | `research/worker-contract.md`       | Each promise of the worker library, and what each named crate provides    | Reference, 2026-11-24       |
 |  [17]   | `research/resolver.md`              | What the catalog and the resolver must build, read from the specs         | Reference, 2026-11-24       |
 |  [18]   | `research/crates.md`                | Which crate owns each concern at its newest release, and what it replaces | Reference, 2026-11-24       |
-|  [19]   | `research/iac-tools.md`             | Tools the engine could stand on                                           | Reference, verdict replaced |
-|  [20]   | `research/rasm-audit.md`            | One real project with the problems of section 03                          | Record                      |
-|  [21]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                   | Record, replaced by this    |
-|  [22]   | `research/ORIGIN.md`                | Owner's words that started this work                                      | Record, binds nothing       |
+|  [19]   | `research/this-computer.md`         | What phase 05 must build, read from the specs and each program's source   | Reference, 2026-11-24       |
+|  [20]   | `research/iac-tools.md`             | Tools the engine could stand on                                           | Reference, verdict replaced |
+|  [21]   | `research/rasm-audit.md`            | One real project with the problems of section 03                          | Record                      |
+|  [22]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                   | Record, replaced by this    |
+|  [23]   | `research/ORIGIN.md`                | Owner's words that started this work                                      | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

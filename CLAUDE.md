@@ -19,8 +19,8 @@ Research files by phase:
 | :-----: | :------------------------ | :----------------------------------------------- |
 |  [01]   | [03] Shapes               | `shapes.md`                                      |
 |  [02]   | [04] Catalog and resolver | `resolver.md`                                    |
-|  [03]   | [05] This computer        | `builder-review.md`, `engine-and-sdk.md`         |
-|  [04]   | [06] Parts                | `postgres-19.md`                                 |
+|  [03]   | [05] This computer        | `this-computer.md`                               |
+|  [04]   | [06] Parts                | `parts.md`, `postgres-19.md`                     |
 |  [05]   | [07] One machine          | `build-input.md`                                 |
 |  [06]   | [W1] to [W3] Worker       | `worker-contract.md`, `packaging-and-workers.md` |
 |  [07]   | Crate choice, any phase   | `crates.md`, `versions.md`                       |
