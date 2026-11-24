@@ -2,6 +2,7 @@
 
 from typing import Literal, overload
 import zirbana._generated as _generated
+import zirbana._kernel as _kernel
 
 __all__ = ["b2"]
 
@@ -21,4 +22,4 @@ def b2(bucket: str | None = None, /) -> Literal["backblaze.b2"] | _generated.Buc
     Args:
         bucket: Name of the bucket.
     """
-    return "backblaze.b2" if bucket is None else {"backblaze.b2": {"bucket": bucket}}
+    return _kernel.written("backblaze.b2" if bucket is None else {"backblaze.b2": {"bucket": bucket}})

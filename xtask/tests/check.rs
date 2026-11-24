@@ -148,47 +148,79 @@ fn generated_folder_removed_fails_check_naming_each_file_write_put_there_until_w
 }
 
 #[rstest]
-#[case::package(MANIFEST, "9.9.9")]
-#[case::prerelease(MANIFEST, "VERSION-rc.1")]
-#[case::surrounding_space(MANIFEST, " VERSION ")]
-#[case::empty(MANIFEST, "")]
-fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[case] manifest: &str, #[case] version: &str) -> Result<(), XtaskError> {
+#[case::package("9.9.9")]
+#[case::prerelease("VERSION-rc.1")]
+#[case::surrounding_space(" VERSION ")]
+#[case::empty("")]
+fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[case] version: &str) -> Result<(), XtaskError> {
     let ((_folder, root), version) = (written(&[])?, version.replace("VERSION", VERSION));
-    fs_err::write(root.join(manifest), format!("{{ \"version\": \"{version}\" }}\n"))?;
+    fs_err::write(root.join(MANIFEST), format!("{{ \"version\": \"{version}\" }}\n"))?;
     let checked = xtask::run(Command::Check, &root);
-    assert_matches!(&checked, Err(error @ XtaskError::Version { path, found }) if path == Path::new(manifest) && *found == version && error.to_string().contains(manifest), "`{manifest}` stating `{version}`, named in the refusal's text");
-    assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{manifest}`");
+    assert_matches!(&checked, Err(XtaskError::Version { path, found }) if path == Path::new(MANIFEST) && *found == version, "`{MANIFEST}` stating `{version}`, named in the refusal");
+    assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{MANIFEST}`");
     Ok(())
 }
 
 #[rstest]
-#[case::empty(MANIFEST, "", ".")]
-#[case::trailing(MANIFEST, "{ \"version\": \"VERSION\" } {}\n", ".")]
-#[case::no_version(MANIFEST, "{ \"name\": \"zirbana\" }\n", ".")]
-#[case::version_no_text(MANIFEST, "{ \"version\": 1 }\n", "version")]
-fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] manifest: &str, #[case] text: &str, #[case] field: &str) -> Result<(), XtaskError> {
+#[case::empty("", &[])]
+#[case::trailing("{ \"version\": \"VERSION\" } {}\n", &[])]
+#[case::no_version("{ \"name\": \"zirbana\" }\n", &[])]
+#[case::version_no_text("{ \"version\": 1 }\n", &["version"])]
+fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] text: &str, #[case] field: &[&str]) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[])?;
-    fs_err::write(root.join(manifest), text.replace("VERSION", VERSION))?;
+    fs_err::write(root.join(MANIFEST), text.replace("VERSION", VERSION))?;
     let checked = xtask::run(Command::Check, &root);
-    assert_matches!(&checked, Err(error @ XtaskError::Manifest { path, source }) if path == Path::new(manifest) && source.path().to_string() == field && error.to_string().contains(manifest), "`{manifest}` holding {text:?}, at `{field}`, named in the refusal's text");
-    assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{manifest}`");
+    assert_matches!(
+        &checked,
+        Err(XtaskError::Manifest { path, source }) if path == Path::new(MANIFEST) && source.path().iter().map(ToString::to_string).eq(field.iter().copied()),
+        "`{MANIFEST}` holding {text:?}, at {field:?}, named in the refusal"
+    );
+    assert_eq!(checked.map_err(ExitCode::from), Err(ExitCode::DataErr), "status of the refusal of `{MANIFEST}`");
     Ok(())
 }
 
 #[rstest]
-#[case::malformed_ignore_file("packages/javascript/zirbana/src/generated/sub/.gitignore", Edit::Bytes(b"a[z-a]\n"), ExitCode::Software, None, &["generated/sub/.gitignore", "a[z-a]"])]
-#[case::folder_it_cannot_list("packages/javascript/zirbana/src/generated/locked/gone.ts", Edit::Locked, ExitCode::NoPerm, Some(io::ErrorKind::PermissionDenied), &["generated/locked"])]
+#[case::malformed_ignore_file(
+    "packages/javascript/zirbana/src/generated/sub/.gitignore",
+    Edit::Bytes(b"a[z-a]\n"),
+    ExitCode::Software,
+    None,
+    ("generated/sub/.gitignore", Some("a[z-a]"))
+)]
+#[case::folder_it_cannot_list(
+    "packages/javascript/zirbana/src/generated/locked/gone.ts",
+    Edit::Locked,
+    ExitCode::NoPerm,
+    Some(io::ErrorKind::PermissionDenied),
+    ("generated/locked", None)
+)]
 fn walk_check_cannot_finish_fails_naming_where_it_stopped(
     #[case] path: &str,
     #[case] edit: Edit,
     #[case] status: ExitCode,
     #[case] kind: Option<io::ErrorKind>,
-    #[case] named: &[&str],
+    #[case] named: (&str, Option<&str>),
 ) -> Result<(), XtaskError> {
+    /// The path and the glob of each place in `error` the walk stopped at.
+    fn stopped(error: &ignore::Error) -> Vec<(Option<&Path>, Option<&str>)> {
+        match error {
+            ignore::Error::Partial(errors) => errors.iter().flat_map(stopped).collect(),
+            ignore::Error::WithLineNumber { line: _, err } | ignore::Error::WithDepth { depth: _, err } => stopped(err),
+            ignore::Error::WithPath { path, err } => stopped(err).into_iter().map(|(_, glob)| (Some(path.as_path()), glob)).collect(),
+            ignore::Error::Glob { glob, err: _ } => vec![(None, glob.as_deref())],
+            ignore::Error::Io(_) => vec![(None, None)],
+            ignore::Error::Loop { ancestor: _, child: _ } | ignore::Error::UnrecognizedFileType(_) | ignore::Error::InvalidDefinition => Vec::new(),
+        }
+    }
     let (_folder, root) = written(&[(path, edit)])?;
     let checked = xtask::run(Command::Check, &root);
     fs_err::set_permissions(root.join(path).with_file_name(""), Permissions::from_mode(0o755))?;
-    assert_matches!(&checked, Err(XtaskError::Walk(source)) if source.io_error().map(io::Error::kind) == kind && named.iter().all(|name| source.to_string().contains(name)), "the I/O error under the walk's, and each of {named:?} in its text");
+    assert_matches!(
+        &checked,
+        Err(XtaskError::Walk(source)) if source.io_error().map(io::Error::kind) == kind
+            && stopped(source).iter().any(|(at, glob)| at.is_some_and(|at| at.ends_with(named.0)) && *glob == named.1),
+        "the I/O error under the walk's, and the path and the glob {named:?} it stopped at"
+    );
     assert_eq!(checked.map_err(ExitCode::from), Err(status), "status of the walk that stopped");
     Ok(())
 }

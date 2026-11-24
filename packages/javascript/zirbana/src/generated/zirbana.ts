@@ -550,7 +550,7 @@ export function app<Processes extends { readonly [key: string]: Process } = {}>(
     /** Each setting this app reads, under its key. */
     readonly settings?: { readonly [key: string]: Setting };
 } = {}): Omit<App, "processes"> & { readonly processes: { readonly [Key in keyof Processes]: Processes[Key] & { readonly [_kernel.reference]: ProcessReference } } } {
-    return { ...options, id: `app:${name}`, source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), processes: _kernel.attach(options.processes, (key): ProcessReference => ({ app: `app:${name}`, process: key })) };
+    return _kernel.written({ ...options, id: `app:${name}`, source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), processes: _kernel.attach(options.processes, (key): ProcessReference => ({ app: `app:${name}`, process: key })) });
 }
 
 /**
@@ -568,7 +568,7 @@ export function node(folder: string, options: {
 } = {}): {
     readonly node: Package;
 } {
-    return { node: { ...options, folder: folder } };
+    return _kernel.written({ node: { ...options, folder: folder } });
 }
 
 /**
@@ -586,7 +586,7 @@ export function python(folder: string, options: {
 } = {}): {
     readonly python: Package;
 } {
-    return { python: { ...options, folder: folder } };
+    return _kernel.written({ python: { ...options, folder: folder } });
 }
 
 /**
@@ -604,7 +604,7 @@ export function dotnet(project: string, options: {
 } = {}): {
     readonly dotnet: Dotnet;
 } {
-    return { dotnet: { ...options, project: project } };
+    return _kernel.written({ dotnet: { ...options, project: project } });
 }
 
 /**
@@ -624,14 +624,14 @@ export function rust(folder: string, options: {
 } = {}): {
     readonly rust: Crate;
 } {
-    return { rust: { ...options, folder: folder } };
+    return _kernel.written({ rust: { ...options, folder: folder } });
 }
 
 /** A file the engine uploads, by its path. */
 export function file(file: string): {
     readonly file: string;
 } {
-    return { file: file };
+    return _kernel.written({ file: file });
 }
 
 /** A machine a project owns, reached over SSH. */
@@ -643,7 +643,7 @@ export function ssh(options: {
 }): {
     readonly ssh: Ssh;
 } {
-    return { ssh: { ...options } };
+    return _kernel.written({ ssh: { ...options } });
 }
 
 /**
@@ -667,7 +667,7 @@ export function container(name: string, options: {
     /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 }): Container {
-    return { ...options, id: `container:${name}`, on: options.on?.id };
+    return _kernel.written({ ...options, id: `container:${name}`, on: options.on?.id });
 }
 
 /**
@@ -699,7 +699,7 @@ export function daemon(name: string, options: {
     /** User it runs as, under system scope. */
     readonly user?: string;
 }): Daemon {
-    return { ...options, id: `daemon:${name}`, after: options.after?.map((value) => value.id), on: options.on?.id };
+    return _kernel.written({ ...options, id: `daemon:${name}`, after: options.after?.map((value) => value.id), on: options.on?.id });
 }
 
 /**
@@ -717,7 +717,7 @@ export function backend(backend: string, options: {
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
 } = {}): Document {
-    return { ...options, backend: backend, schema: _kernel.version };
+    return _kernel.written({ ...options, backend: backend, schema: _kernel.version });
 }
 
 /**
@@ -757,7 +757,7 @@ export function environment(name: string, options: {
     /** Values of an app's settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
 } = {}): Environment {
-    return { ...options, id: `environment:${name}`, apps: options.apps && [options.apps[0].id, ...options.apps.slice(1).map((value) => value.id)], on: options.on?.id, servers: options.servers && [options.servers[0].id, ...options.servers.slice(1).map((value) => value.id)] };
+    return _kernel.written({ ...options, id: `environment:${name}`, apps: options.apps && [options.apps[0].id, ...options.apps.slice(1).map((value) => value.id)], on: options.on?.id, servers: options.servers && [options.servers[0].id, ...options.servers.slice(1).map((value) => value.id)] });
 }
 
 /**
@@ -780,7 +780,7 @@ export function instance(part: typeof postgres | typeof bucket | typeof cache | 
         readonly queue: Queue;
     } | App>];
 } = {}): Instance {
-    return { ...options, part: part === postgres ? "postgres" : part === bucket ? "bucket" : part === cache ? "cache" : "stream", id: `instance:${name}`, on: options.on?.id, serves: options.serves && [typeof options.serves[0] === "object" && "id" in options.serves[0] ? options.serves[0].id : options.serves[0], ...options.serves.slice(1).map((value) => typeof value === "object" && "id" in value ? value.id : value)] };
+    return _kernel.written({ ...options, part: part === postgres ? "postgres" : part === bucket ? "bucket" : part === cache ? "cache" : "stream", id: `instance:${name}`, on: options.on?.id, serves: options.serves && [typeof options.serves[0] === "object" && "id" in options.serves[0] ? options.serves[0].id : options.serves[0], ...options.serves.slice(1).map((value) => typeof value === "object" && "id" in value ? value.id : value)] });
 }
 
 /** Removed when it stops, or when its session's last connection closes. */
@@ -804,7 +804,7 @@ export function expiring(time: Duration, options: {
         readonly time: Duration;
     };
 } {
-    return { expiring: { ...options, time: time } };
+    return _kernel.written({ expiring: { ...options, time: time } });
 }
 
 /** Removed by a stated act of a person alone. */
@@ -819,7 +819,7 @@ export function stable(): "stable" {
  * @param capacity What it runs on.
  */
 export function machine(name: string, capacity: Capacity): Machine {
-    return { id: `machine:${name}`, capacity: capacity };
+    return _kernel.written({ id: `machine:${name}`, capacity: capacity });
 }
 
 /** The member `rustfs`, for object storage. */
@@ -834,7 +834,7 @@ export function rustfs(): "rustfs" {
  * @param machine Machine of its environment it runs on.
  */
 export function place(process: Process & { readonly [_kernel.reference]: ProcessReference }, machine: Machine): Place {
-    return { process: process[_kernel.reference], machine: machine.id };
+    return _kernel.written({ process: process[_kernel.reference], machine: machine.id });
 }
 
 /** A PostgreSQL database. */
@@ -846,7 +846,7 @@ export function postgres(options: {
 } = {}): {
     readonly postgres: Postgres;
 } {
-    return { postgres: { ...options } };
+    return _kernel.written({ postgres: { ...options } });
 }
 
 /** A bucket of object storage. */
@@ -893,7 +893,7 @@ export function queue(name?: string | {
     readonly queue: Queue;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
-    return name === undefined && options.retention === undefined ? "queue" : { queue: { ...options, name: name } };
+    return _kernel.written(name === undefined && options.retention === undefined ? "queue" : { queue: { ...options, name: name } });
 }
 
 /**
@@ -908,7 +908,7 @@ export function route(zone: Zone, target: Process & { readonly [_kernel.referenc
     /** Labels under the zone it answers: the zone's apex unless stated. */
     readonly subdomain?: string;
 } = {}): Route {
-    return { ...options, zone: Object.values(zone)[0].id, target: typeof target === "object" && _kernel.reference in target ? target[_kernel.reference] : typeof target === "object" && "id" in target ? target.id : target };
+    return _kernel.written({ ...options, zone: Object.values(zone)[0].id, target: typeof target === "object" && _kernel.reference in target ? target[_kernel.reference] : typeof target === "object" && "id" in target ? target.id : target });
 }
 
 /**
@@ -918,14 +918,14 @@ export function route(zone: Zone, target: Process & { readonly [_kernel.referenc
  * @param values Text of each plain setting it sets, by the setting's key.
  */
 export function set(app: App, values: { readonly [key: string]: string }): Set {
-    return { app: app.id, values: values };
+    return _kernel.written({ app: app.id, values: values });
 }
 
 /** A plain value, with its default. */
 export function setting(setting: string): {
     readonly setting: string;
 } {
-    return { setting: setting };
+    return _kernel.written({ setting: setting });
 }
 
 /** A value never written in code. */
@@ -942,7 +942,7 @@ export function secret(): "secret" {
 export function files(folder: string, from?: Base): {
     readonly files: Files;
 } {
-    return { files: { folder: folder, from: from } };
+    return _kernel.written({ files: { folder: folder, from: from } });
 }
 
 /**
@@ -953,5 +953,5 @@ export function files(folder: string, from?: Base): {
 export function image(reference: string): {
     readonly image: Image;
 } {
-    return { image: { reference: reference } };
+    return _kernel.written({ image: { reference: reference } });
 }

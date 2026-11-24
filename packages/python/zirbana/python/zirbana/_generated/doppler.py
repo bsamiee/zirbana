@@ -2,6 +2,7 @@
 
 from typing import TypedDict
 import zirbana._generated as _generated
+import zirbana._kernel as _kernel
 
 __all__ = ["Secrets", "SecretsDopplerProject", "project"]
 
@@ -18,4 +19,4 @@ def project(name: str, /) -> SecretsDopplerProject:
     Args:
         name: Slug Doppler gives the project, held as written for Doppler to refuse.
     """
-    return {"doppler.project": {"name": name}}
+    return _kernel.written({"doppler.project": {"name": name}})

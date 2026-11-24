@@ -33,3 +33,6 @@ zirbana-types.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-shear]
+ignored = ["proc-macro2"] # Read by no code, named for the `span-locations` feature the metrics test reads through `syn`

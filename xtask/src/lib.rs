@@ -1,5 +1,7 @@
 //! Codegen and checks that need the Rust types: the interface description, the source generated from it, and the version each package states.
 
+#![feature(iterator_try_collect)]
+
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -72,7 +74,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
     let generated = packages
         .into_iter()
         .map(|(package, generator)| generator(description.as_value()).map(|modules| modules.into_iter().map(|(path, text)| (Path::new(package).join(path), text)).collect::<Vec<_>>()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .try_collect::<Vec<_>>()?;
     let folders = generated
         .iter()
         .filter_map(|modules| modules.iter().filter_map(|(path, _)| path.parent()).reduce(|left, right| left.ancestors().find(|ancestor| right.starts_with(ancestor)).unwrap_or(left)))
@@ -90,7 +92,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
             Ok(_) => None,
             Err(source) => Some(Err(source.clone())),
         })
-        .collect::<Result<BTreeSet<_>, _>>()?;
+        .try_collect::<BTreeSet<_>>()?;
     let mut schema = serde_json::to_string_pretty(&description)?;
     schema.push('\n');
     let wanted = iter::once((PathBuf::from("zirbana.schema.json"), schema)).chain(generated.into_iter().flatten()).collect::<BTreeMap<_, _>>();
@@ -119,7 +121,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
                     Err(source) => Some(Err(source)),
                 })
                 .chain(walked.into_iter().map(Ok))
-                .collect::<io::Result<Vec<_>>>()?;
+                .try_collect::<Vec<_>>()?;
             NEVec::try_from_vec(stale).map_or(Ok(()), |paths| Err(XtaskError::Stale { paths }))
         }
     }

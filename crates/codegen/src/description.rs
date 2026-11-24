@@ -60,6 +60,9 @@ pub enum Fault {
     /// It is marked to take a builder of a named shape uncalled, and a word it holds is no word or tag of a builder of that shape.
     #[display("is marked to take a builder uncalled, and a word it holds no builder of that shape makes")]
     Uncalled,
+    /// The builder takes it by position, and its key names no JavaScript parameter: a word strict JavaScript reserves, or no identifier.
+    #[display("is taken by position, and its key names no JavaScript parameter")]
+    Unspelled,
 }
 
 /// Why a builder makes nothing a generator writes.
@@ -73,7 +76,8 @@ pub enum Unbuilt {
     Word,
 }
 
-/// A node of the description that holds no shape a generator reads.
+/// A node of the description that holds no shape a generator reads, or a word, a key, or a kind holding a control character, which genco 0.20.1 escapes
+/// wrongly in both languages.
 #[derive(Debug, thiserror::Error)]
 #[error("holds no shape a generator reads")]
 struct Untyped;
@@ -209,6 +213,14 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
     type Error = Untyped;
 
     fn try_from(Raw { doc, role, mut types, word, words, reference, variants, items, min_items, properties, required, additional_properties }: Raw<'description>) -> Result<Self, Untyped> {
+        let kind = match role {
+            Some(Role::Kind(kind)) => Some(kind),
+            Some(Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_)) | None => None,
+        };
+        let quoted = iter::chain(word, kind).chain(words.iter().flatten().copied()).chain(properties.iter().flat_map(BTreeMap::keys).copied());
+        if quoted.into_iter().any(|text| text.contains(char::is_control)) {
+            return Err(Untyped);
+        }
         let typed = !types.is_empty();
         types.retain(|json| *json != Json::Null);
         let shape = match (reference, word, words, variants, &types, items, properties, additional_properties) {
@@ -389,6 +401,9 @@ pub(crate) fn uncalled<'read, 'description>(read: &'read Description<'descriptio
     Some(words(read, node).into_iter().filter_map(|word| builders.clone().find(|(_, builder)| makes(builder, word)).map(|(module, builder)| (word, module, builder))).collect())
 }
 
+/// Whether `name` is a JavaScript identifier of ASCII alone, which a key or a member access writes bare.
+pub(crate) fn identifier(name: &str) -> bool { !name.is_empty() && name.bytes().enumerate().all(|position| matches!(position, (_, b'_' | b'$' | b'a'..=b'z' | b'A'..=b'Z') | (1.., b'0'..=b'9'))) }
+
 /// The fields a builder places, in call order: none where it makes a word.
 pub(crate) fn placing<'made, 'description>(made: &'made Made<'description>) -> &'made [(&'description str, Field<'description>, ParameterKind<'description>)] {
     match made {
@@ -403,6 +418,19 @@ pub(crate) fn naming<'made, 'description>(made: &'made Made<'description>) -> Op
         ParameterKind::Name(word) => Some((*field, placed, *word)),
         ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => None,
     })
+}
+
+/// The fields a writer passes a builder, in call order: those it takes by position, then the keys of its options.
+pub(crate) fn passed<'made, 'description>(made: &'made Made<'description>) -> [Vec<&'made (&'description str, Field<'description>, ParameterKind<'description>)>; 2] {
+    placing(made).iter().filter(|(_, _, place)| !matches!(place, ParameterKind::Kernel(_))).partition::<Vec<_>, _>(|(_, _, place)| !matches!(place, ParameterKind::Option)).into()
+}
+
+/// The word a builder returns where its one argument and every option are absent, with that word's doc: none where it returns none.
+pub(crate) const fn said<'description>(made: &Made<'description>) -> Option<(&'description str, Option<&'description str>)> {
+    match made {
+        Made::Record { tag: Some(Tag { key, word: Some(said) }), fields: _ } => Some((*key, said.doc)),
+        Made::Word(_) | Made::Record { tag: Some(Tag { key: _, word: None }) | None, fields: _ } => None,
+    }
 }
 
 /// Whether a builder that places `fields` may return a word where its argument and options are absent: it takes one argument, then options alone.
@@ -508,6 +536,60 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
             })
         }
         let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
+        // Whether a word is reserved in a module's strict JavaScript, or is `arguments` or `eval`, which strict code names no parameter.
+        let reserved = |word: &str| {
+            matches!(
+                word,
+                "arguments"
+                    | "await"
+                    | "break"
+                    | "case"
+                    | "catch"
+                    | "class"
+                    | "const"
+                    | "continue"
+                    | "debugger"
+                    | "default"
+                    | "delete"
+                    | "do"
+                    | "else"
+                    | "enum"
+                    | "eval"
+                    | "export"
+                    | "extends"
+                    | "false"
+                    | "finally"
+                    | "for"
+                    | "function"
+                    | "if"
+                    | "implements"
+                    | "import"
+                    | "in"
+                    | "instanceof"
+                    | "interface"
+                    | "let"
+                    | "new"
+                    | "null"
+                    | "package"
+                    | "private"
+                    | "protected"
+                    | "public"
+                    | "return"
+                    | "static"
+                    | "super"
+                    | "switch"
+                    | "this"
+                    | "throw"
+                    | "true"
+                    | "try"
+                    | "typeof"
+                    | "var"
+                    | "void"
+                    | "while"
+                    | "with"
+                    | "yield"
+            )
+        };
         if let Shape::Word(word) = node.shape {
             return Ok((Builder { name, doc: node.doc, shape, form: None, made: Made::Word(word), keyed: vec![], attached: vec![] }, vec![], vec![]));
         }
@@ -531,6 +613,9 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
                     (false, Some(Role::Identity)) => Err(refused(field, Fault::Unnamed)),
                     (true, Some(Role::Fill(_))) => Err(refused(field, Fault::Filled)),
                     (false, Some(Role::Fill(fill))) => Ok(ParameterKind::Kernel(*fill)),
+                    (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_) | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_)) | None)
+                        if !identifier(field) || reserved(field) =>
+                        Err(refused(field, Fault::Unspelled)),
                     (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_) | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_)) | None) => Ok(ParameterKind::Argument),
                     (false, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind(_) | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_)) | None) => Ok(ParameterKind::Option),
                 };

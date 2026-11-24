@@ -1,17 +1,22 @@
 """The kernel of the declaring package, written by hand: the release every document states, `emit`, which prints the one document of a definition, and what builders read."""
 
 lazy import json
-from collections.abc import Mapping, Sequence
-from functools import reduce
+import os
+import sys
+from collections.abc import Iterator, Mapping, Sequence
+from functools import cache, reduce
 from importlib import metadata
 from typing import cast
 
 lazy from zirbana._generated import Document
 
-__all__ = ["Row", "emit", "keyed", "version"]
+__all__ = ["Row", "emit", "keyed", "version", "written"]
 
 version = metadata.version("zirbana")
 """Release of this package, which every document it prints states as its schema."""
+
+_written: dict[int, tuple[object, str, int]] = {}
+"""Each record a builder returned, by its `id`, held so no other value takes that `id`, with the file and line of the call that built it."""
 
 
 class Row[R](dict[str, object]):
@@ -27,8 +32,25 @@ class Row[R](dict[str, object]):
 
 
 def emit(document: Document, /) -> None:
-    """Prints `document` on stdout as JSON, leaving out each field a builder holds as `None` since its writer did not state it."""
-    print(json.dumps(_stated(document)))
+    """Writes `document` as JSON to descriptor 0, the pipe the engine reads, leaving out each field a builder holds as `None` since its writer did not state it.
+
+    The definition's own prints keep stdout. Where the engine names a descriptor in `ZIRBANA_WRITTEN`, the file and line each record of `document` was built at
+    goes there first, by its path, beside the document and never inside it.
+    """
+    if (descriptor := os.environ.get("ZIRBANA_WRITTEN")) is not None:
+        relative = cache(os.path.relpath)
+        with open(int(descriptor), "w") as sites:
+            json.dump([(path, relative(file), line) for path, file, line in _placed(document, ())], sites)
+    with open(0, "w", closefd=False) as printed:
+        json.dump(_stated(document), printed)
+
+
+def written[V](value: V, /) -> V:
+    """`value`, recorded where it is a record with the file and line of the call to the builder that returns it, two frames above this one."""
+    if isinstance(value, dict):
+        frame = sys._getframe(2)
+        _written[id(value)] = (value, frame.f_code.co_filename, frame.f_lineno)
+    return value
 
 
 def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str]], /) -> V:
@@ -53,6 +75,20 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
                 return held
 
     return cast(V, reduce(at, paths, value))
+
+
+def _placed(value: object, path: tuple[str | int, ...], /) -> Iterator[tuple[tuple[str | int, ...], str, int]]:
+    if (site := _written.get(id(value))) is not None and site[0] is value:
+        yield (path, *site[1:])
+    match value:
+        case Mapping():
+            for key, item in value.items():
+                yield from _placed(item, (*path, key))
+        case [*items]:
+            for index, item in enumerate(items):
+                yield from _placed(item, (*path, index))
+        case _:
+            pass
 
 
 def _stated(value: object, /) -> object:

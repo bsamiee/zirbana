@@ -78,7 +78,7 @@ pub(crate) fn run(Options { json, host }: Options) -> Result<(), EngineError> {
 /// The document the definition in this directory prints, and `local` as the resolver gives it on this computer, its refusals refusing the document.
 pub(crate) fn defined() -> Result<(Document, Resources), EngineError> {
     let (_, document) = emitted()?;
-    let resources = resolved(&document, SYSTEM).map_err(|refusals| EngineError::Refused(DocumentError::Rules(refusals)))?;
+    let resources = resolved(&document, SYSTEM).map_err(|refusals| EngineError::Refused { source: DocumentError::Rules(refusals), written: None })?;
     Ok((document, resources))
 }
 
@@ -132,7 +132,7 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
 /// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, from the files and jobs it holds
 /// (decision 235).
 pub(crate) async fn changes(host: &Host, backend: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
-    let local = Name::try_new("local").map_err(|refusal| EngineError::Refused(DocumentError::Rules(NEVec::new(refusal))))?;
+    let local = Name::try_new("local").map_err(|refusal| EngineError::Refused { source: DocumentError::Rules(NEVec::new(refusal)), written: None })?;
     let (held, loaded) = supervisor::observed(SYSTEM, &host.home, backend, &local, &daemons).await?;
     zirbana_planner::supervisor::planned(SYSTEM, backend, &local, &host.home, &daemons, &held, &loaded).map_err(|source| EngineError::Io { operation: Operation::Render, source })
 }

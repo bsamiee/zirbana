@@ -235,7 +235,8 @@ How a definition runs, with no host for any language inside the engine:
 |  [03]   | C#         | `dotnet backend.cs plan` | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it holds |
 |  [04]   | Any        | `zirbana logs <name>`    | The same: a command that starts from a definition emits again                |
 
-- A definition is a program that prints one document, and the engine reads that document from its output
+- A definition is a program that writes one document, and the engine reads that document from a pipe of its own, so what a definition prints never reaches it
+- Beside the document a definition writes, on the descriptor `ZIRBANA_WRITTEN` names, a map from a document path to the file and line of the writer's source that wrote it, and a refusal of a path names the nearest one that map holds (`DESIGN.md` decision [451]); a runtime that writes no map gets the refusal's sentence alone
 - For TypeScript the engine imports `backend.ts` in Node and prints its default export as JSON, and a TypeScript definition calls no `emit`
 - The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, an unreadable one 77, a folder in its place 74, Node not startable 69, a definition that fails or exports no default 78, a refused document 65
 - A reader that closes stdout early ends any command as a success, and any other failed write exits by its `io::Error`

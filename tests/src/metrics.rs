@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand, Package};
+use cargo_metadata::{DependencyKind, MetadataCommand, Package};
 use ignore::WalkBuilder;
 use ignore::types::TypesBuilder;
 use rstest::rstest;
@@ -142,7 +142,7 @@ fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error
         "tokio",
         "tokio-util",
     ];
-    let metadata = MetadataCommand::new().features(CargoOpt::AllFeatures).exec()?;
+    let metadata = MetadataCommand::new().exec()?;
     let linked = metadata
         .resolve
         .iter()

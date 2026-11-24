@@ -9,6 +9,14 @@ export const { version } = manifest;
 export const reference: unique symbol = Symbol('reference');
 
 /**
+ * `value`, holding where the builder that returns it was called under a symbol each runtime names alike, which `JSON.stringify` leaves out and a copy by
+ * spread keeps. The engine's loader reads the frame that called the builder off it, to name the line of the writer's source a refused value was written on.
+ */
+export function written<Value>(value: Value): Value {
+    return typeof value === 'object' && value !== null ? Object.assign(value, { [Symbol.for('zirbana.written')]: new Error() }) : value;
+}
+
+/**
  * Each row of `rows` copied with the reference `of` makes of its key attached under `reference`, so one row passed to two builders carries each one's,
  * under the keys `rows` holds. It is absent where `rows` is, as the document leaves it out, so a row read off a builder given none fails where it is read.
  */

@@ -2,6 +2,7 @@
 
 #![feature(deref_patterns, iterator_try_collect, try_blocks)]
 
+use core::assert_matches;
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -60,7 +61,7 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_logs_and_warnings_
         r#"export default { schema: "<version>", local: { daemons: [{ command: ["exporter"], id: "daemon:exporter" }] }, backend: "tools" };"#,
     );
     let root = folder(&[("package.json", "{}"), ("backend.ts", definition)])?;
-    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).env_remove("NODE_NO_WARNINGS").env_remove("NODE_REDIRECT_WARNINGS").output()?;
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let mut written = stderr.lines().filter(|line| !line.starts_with("(Use `node --trace-warnings ")).collect::<Vec<_>>();
     written.sort_unstable();
@@ -69,9 +70,10 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_logs_and_warnings_
         (Ok(ExitCode::Ok), format!(r#"{{"schema":"{VERSION}","local":{{"daemons":[{{"command":["exporter"],"id":"daemon:exporter"}}]}},"backend":"tools"}}"#).into()),
         "status, and the default export alone on stdout, in the key order `JSON.stringify` wrote, which neither sorted keys nor the fields of `Document` follow"
     );
-    assert!(
-        matches!(&written, [warning, "logging parts", "streaming parts", "writing parts"] if warning.ends_with(") Warning: unpinned parts")),
-        "the definition's own writes to stdout through `console`, its stream, and its descriptor, its warning, and no other line: {stderr}"
+    assert_matches!(
+        &written,
+        [warning, "logging parts", "streaming parts", "writing parts"] if warning.ends_with(") Warning: unpinned parts"),
+        "the definition's own writes to stdout through `console`, its stream, and its descriptor, its warning, and no other line"
     );
     Ok(())
 }
@@ -129,6 +131,7 @@ fn document_past_the_pipe_buffer_prints_whole_after_its_definition_read_stdin() 
     ExitCode::Config,
     &["a logs end", "definition broke after its logs", FAILED]
 )]
+#[case::failing_beside_a_timer_it_left_running(&[("backend.ts", r#"setInterval(() => {}, 1000); throw new Error("broke beside its timer");"#)], ExitCode::Config, &["broke beside its timer", FAILED])]
 #[case::failing_with_an_error_past_the_pipe_buffer(&[("backend.ts", r#"throw new Error(`${"a".repeat(1 << 17)} broke at its end`);"#)], ExitCode::Config, &["a broke at its end", FAILED])]
 #[case::failing_after_a_document_it_refuses(&[("backend.ts", r#"export default { schema: "<version>", backend: "Tools" }; process.exitCode = 3;"#)], ExitCode::Config, &[FAILED, "exit status: 3"])]
 #[case::killed_by_a_signal(&[("backend.ts", r#"process.kill(process.pid, "SIGKILL");"#)], ExitCode::Config, &[FAILED, "signal"])]
@@ -150,6 +153,44 @@ fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&s
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout: {stderr}");
     assert_eq!(named.iter().copied().filter(|part| stderr.contains(part)).collect::<Vec<_>>(), named, "the parts stderr names: {stderr}");
+    Ok(())
+}
+
+#[rstest]
+#[case::field_of_a_record_a_builder_returned(
+    concat!(
+        "import { backend, daemon } from \"zirbana\";\n",
+        "const first = daemon(\"first\", { command: [\"first\"] });\n",
+        "const second = daemon(\"Second\", { command: [\"second\"] });\n",
+        "export default backend(\"tools\", { local: { daemons: [first, second] } });\n",
+    ),
+    Some("refuses, written at backend.ts:3: local.daemons[1].id: "),
+)]
+#[case::field_the_writer_passed_beside_records_of_builders(
+    concat!(
+        "import { backend, daemon } from \"zirbana\";\n",
+        "const first = daemon(\"first\", { command: [\"first\"] });\n",
+        "export default backend(\"tools\", { local: { daemons: [first, { id: \"daemon:Second\", command: [\"second\"] }] } });\n",
+    ),
+    Some("refuses, written at backend.ts:3: local.daemons[1].id: "),
+)]
+#[case::field_of_no_record_a_builder_returned(REFUSED, None)]
+#[case::rule_across_records_of_builders(
+    concat!(
+        "import { backend, daemon } from \"zirbana\";\n",
+        "export default backend(\"tools\", { local: { daemons: [daemon(\"api\", { command: [\"a\"] }), daemon(\"api\", { command: [\"b\"] })] } });\n",
+    ),
+    None,
+)]
+fn refused_document_names_the_line_its_nearest_record_was_built_at_where_a_builder_returned_one(#[case] definition: &str, #[case] written: Option<&str>) -> io::Result<()> {
+    let root = folder(&[("backend.ts", definition)])?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        (ExitCode::try_from(output.status), output.stdout.as_slice(), written.is_none_or(|written| stderr.contains(written)), stderr.contains("written at")),
+        (Ok(ExitCode::DataErr), b"".as_slice(), true, written.is_some()),
+        "status, an empty stdout, and the file and line beside the refused path where a builder built the record nearest it, and none elsewhere: {stderr}"
+    );
     Ok(())
 }
 

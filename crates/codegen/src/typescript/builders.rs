@@ -56,10 +56,7 @@ fn comment<'line>(lines: impl IntoIterator<Item = &'line str>) -> js::Tokens {
 }
 
 /// A key of an object type or value: bare where it is an identifier, else quoted.
-fn key(name: &str) -> js::Tokens {
-    let bare = name.bytes().enumerate().all(|position| matches!(position, (_, b'_' | b'$' | b'a'..=b'z' | b'A'..=b'Z') | (1.., b'0'..=b'9'))) && !name.is_empty();
-    if bare { quote!($name) } else { quote!($(quoted(name))) }
-}
+fn key(name: &str) -> js::Tokens { if description::identifier(name) { quote!($name) } else { quote!($(quoted(name))) } }
 
 /// The type of the values `node` admits, as a document holds them, or as a writer passes them where `referred`: there an identity, alone, as the item of a list,
 /// or as a member of a union, takes the value of the thing it names. Text beside known words is `string & {}`, which an editor completes no word over.
@@ -191,10 +188,12 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
     };
     // The identity this builder makes, which each reference it attaches holds.
     let own = description::naming(made).map(|(_, _, word)| quote!($[str]($[const](word):$(name))));
+    // A key of the options a writer passes, read as a member where it is an identifier.
+    let option = |field: &str| if description::identifier(field) { quote!(options.$field) } else { quote!(options[$(quoted(field))]) };
     // A field of this builder's record as the writer passes it: an argument, or a key of its options.
     let given = |field: &str| match fields.iter().find(|(placed, _, _)| *placed == field) {
         Some((_, _, ParameterKind::Argument)) => quote!($field),
-        Some((_, _, ParameterKind::Name(_) | ParameterKind::Option | ParameterKind::Kernel(_))) | None => quote!(options.$field),
+        Some((_, _, ParameterKind::Name(_) | ParameterKind::Option | ParameterKind::Kernel(_))) | None => option(field),
     };
     // What the builder prints for `field`, which the writer passes as `value`: none where it prints that value as passed.
     let printed = |field: &str, placed: &Field<'_>, value: js::Tokens| {
@@ -213,12 +212,8 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
         (None, Some(builders)) => quote!($(for (_, home, other) in builders join ($[' ']|$[' ']) => typeof $(builder(home, other.name)))),
         (None, None) => typed(read, module, &placed.node, true),
     };
-    let unit = match made {
-        Made::Record { tag: Some(Tag { key, word: Some(said) }), fields: _ } => Some((*key, said.doc)),
-        Made::Word(_) | Made::Record { tag: Some(Tag { key: _, word: None }) | None, fields: _ } => None,
-    };
-    let passed = fields.iter().filter(|(_, _, place)| !matches!(place, ParameterKind::Kernel(_)));
-    let (arguments, options): (Vec<_>, Vec<_>) = passed.partition(|(_, _, place)| !matches!(place, ParameterKind::Option));
+    let unit = description::said(made);
+    let [arguments, options] = description::passed(made);
     let arguments = arguments
         .into_iter()
         .map(|(field, placed, place)| match place {
@@ -233,18 +228,19 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
             let entries = fields.iter().filter_map(|(field, placed, place)| match place {
                 ParameterKind::Name(_) => Some(quote!($(key(field)): $(own.clone()))),
                 ParameterKind::Argument => Some(quote!($(key(field)): $(printed(field, placed, quote!($(*field))).unwrap_or_else(|| quote!($(*field)))))),
-                ParameterKind::Option => printed(field, placed, quote!(options.$(*field))).map(|value| quote!($(key(field)): $value)),
+                ParameterKind::Option => printed(field, placed, option(field)).map(|value| quote!($(key(field)): $value)),
                 ParameterKind::Kernel(fill) => Some(quote!($(key(field)): $(&kernel).$(fill.to_string()))),
             });
             let record = quote!({ $(for entry in iter::chain(options.first().map(|_| quote!(...options)), entries) join (, ) => $entry) });
-            match (tag, arguments.first()) {
+            let tagged = match (tag, arguments.first()) {
                 (Some(Tag { key: tag, word: Some(_) }), Some((argument, _, _, _))) => {
-                    let absent = iter::once(quote!($(*argument))).chain(options.iter().map(|(field, _, _)| quote!(options.$(*field))));
+                    let absent = iter::once(quote!($(*argument))).chain(options.iter().map(|(field, _, _)| option(field)));
                     quote!($(for value in absent join ($[' ']&&$[' ']) => $value === undefined) ? $(quoted(*tag)) : { $(key(tag)): $record })
                 }
                 (Some(Tag { key: tag, word: _ }), _) => quote!({ $(key(tag)): $record }),
                 (None, _) => record,
-            }
+            };
+            quote!($(&kernel).written($tagged))
         }
     };
     let options = options.first().map(|_| {

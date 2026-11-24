@@ -2,8 +2,11 @@
 
 #![feature(error_reporter, exit_status_error, try_blocks)]
 
+use core::fmt;
+use core::num::NonZero;
 use std::error::Report;
 use std::io::{self, ErrorKind, Write as _};
+use std::path::PathBuf;
 use std::process::ExitStatusError;
 
 use clap::Parser;
@@ -64,8 +67,10 @@ enum EngineError {
     Failed(#[from] ExitStatusError),
     #[error("definition `{DEFINITION}` printed no document: it has no default export, or one JSON cannot hold")]
     Unprinted,
-    #[error("the definition printed a document this engine refuses")]
-    Refused(#[from] zirbana_document::DocumentError),
+    /// A refused document, with the file and line of the writer's source where the builder of the nearest record holding the refused field was called,
+    /// where the definition's run wrote one.
+    #[error("the definition printed a document this engine refuses{}", fmt::from_fn(|out| written.iter().try_for_each(|(file, line)| write!(out, ", written at {}:{line}", file.display()))))]
+    Refused { source: zirbana_document::DocumentError, written: Option<(PathBuf, NonZero<u32>)> },
     #[error(transparent)]
     Session(#[from] commands::session::SessionError),
     #[error(transparent)]
@@ -120,7 +125,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Io { operation: Operation::Start(_), source: _ } => Self::Unavailable,
             EngineError::Io { operation: Operation::Render, source: _ } | EngineError::Deadline(_) | EngineError::Encode(_) => Self::Software,
             EngineError::Failed(_) | EngineError::Unprinted => Self::Config,
-            EngineError::Refused(_) => Self::DataErr,
+            EngineError::Refused { source: _, written: _ } => Self::DataErr,
             EngineError::Session(error) => error.into(),
             EngineError::Tend(error) => error.into(),
             EngineError::Memory(_) => Self::OsErr,

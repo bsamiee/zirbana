@@ -2,6 +2,7 @@
 
 from typing import TypedDict
 import zirbana._generated as _generated
+import zirbana._kernel as _kernel
 
 __all__ = ["Repository", "RepositoryGithubRepository", "repository"]
 
@@ -19,4 +20,4 @@ def repository(*, merge: _generated.GithubMerge | None = None, visibility: _gene
         merge: The one method a pull request merges by.
         visibility: Who can see it.
     """
-    return {"github.repository": {"merge": merge, "visibility": visibility}}
+    return _kernel.written({"github.repository": {"merge": merge, "visibility": visibility}})

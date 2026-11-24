@@ -1,10 +1,12 @@
-"""Each fixture folder's definition, run as Python, prints its golden document alone, `emit` prints what a writer states, and ty passes the package and every definition and refuses a wrong declaration."""
+"""Each fixture folder's definition, run as Python, writes its golden document alone to descriptor 0 whatever it prints, `emit` writes what a writer states and where each record of it was built, and ty passes the package and every definition and refuses a wrong declaration."""
 
 import json
+import os
 import subprocess
 import sys
 import tomllib
 from collections import UserList
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import MappingProxyType
 
@@ -19,15 +21,68 @@ RELEASE = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package
 FOLDERS = sorted(folder for folder in FIXTURES.iterdir() if folder.is_dir())
 
 
+def _defined(folder: Path, *, sites: bool = False) -> tuple[int, str, str, object, object]:
+    """Runs `backend.py` of `folder` as the engine runs it, descriptor 0 a pipe the document reaches, and where `sites`, a second pipe `ZIRBANA_WRITTEN` names: its status, stdout, stderr, the document, and the sites, `None` where none was asked."""
+    (document, printing), (placed, placing) = os.pipe(), os.pipe()
+    environment = {**os.environ, "ZIRBANA_WRITTEN": str(placing)} if sites else {**os.environ}
+    with subprocess.Popen((sys.executable, "backend.py"), cwd=folder, stdin=printing, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment, pass_fds=(placing,)) as run:
+        os.close(printing)
+        os.close(placing)
+        with os.fdopen(placed) as written, os.fdopen(document) as printed:
+            site_text, document_text = written.read(), printed.read()
+        stdout, stderr = run.communicate()
+    return run.returncode, stdout, stderr, json.loads(document_text), json.loads(site_text) if sites else None
+
+
+@pytest.fixture
+def emitted() -> Iterator[Callable[[], object]]:
+    """Descriptor 0 as a pipe for `emit` in this process, and a reader of the document it holds once descriptor 0 is restored."""
+    (read, write), kept = os.pipe(), os.dup(0)
+    os.dup2(write, 0)
+    os.close(write)
+
+    def document() -> object:
+        os.dup2(kept, 0)
+        with os.fdopen(read) as printed:
+            return json.loads(printed.read())
+
+    yield document
+    os.dup2(kept, 0)
+    os.close(kept)
+
+
 def _checked(*paths: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run((sys.executable, "-m", "ty", "check", "--error-on-warning", "--output-format", "concise", *map(str, paths)), cwd=PACKAGE, capture_output=True, text=True, check=False)
 
 
 @pytest.mark.parametrize("folder", FOLDERS, ids=lambda folder: folder.name)
 def test_fixture_definition_prints_its_golden_document_alone(folder: Path) -> None:
-    run = subprocess.run((sys.executable, "backend.py"), cwd=folder, capture_output=True, text=True, check=False)
-    assert (run.returncode, run.stderr) == (0, ""), f"exit status and stderr of `{folder.name}/backend.py`"
-    assert json.loads(run.stdout) == json.loads((folder / "document.json").read_text().replace("<version>", RELEASE)), f"stdout of `{folder.name}/backend.py` as its golden document"
+    status, stdout, stderr, document, _ = _defined(folder)
+    assert (status, stdout, stderr) == (0, "", ""), f"exit status, stdout, and stderr of `{folder.name}/backend.py`"
+    assert document == json.loads((folder / "document.json").read_text().replace("<version>", RELEASE)), f"descriptor 0 of `{folder.name}/backend.py` as its golden document"
+
+
+def test_definition_that_prints_before_it_emits_keeps_its_prints_on_stdout_and_its_document_whole(tmp_path: Path) -> None:
+    (tmp_path / "backend.py").write_text('from zirbana import backend, emit\nprint("logging parts")\nprint("{")\nemit(backend("tools"))\nprint("done")\n')
+    assert _defined(tmp_path) == (0, "logging parts\n{\ndone\n", "", {"schema": RELEASE, "backend": "tools"}, None), "status, the prints alone on stdout, and the document alone on descriptor 0"
+
+
+def test_emit_writes_where_each_record_a_builder_returned_was_built_by_its_path_beside_the_document(tmp_path: Path) -> None:
+    definition = [
+        "from zirbana import backend, container, daemon, emit, ephemeral",
+        'first = daemon("first", command=("first",))',
+        'cache = container("cache", image="<image>", lifetime=ephemeral())',
+        'emit(backend("tools", local={"containers": [cache], "daemons": [first, daemon("second", command=("second",), after=[first])]}))',
+    ]
+    (tmp_path / "backend.py").write_text("\n".join(definition) + "\n")
+    status, _, stderr, document, sites = _defined(tmp_path, sites=True)
+    assert (status, stderr, document["local"]["daemons"][1]["after"]) == (0, "", ["daemon:first"]), "status, stderr, and a document of its own"
+    assert sites == [
+        [[], "backend.py", 4],
+        [["local", "containers", 0], "backend.py", 3],
+        [["local", "daemons", 0], "backend.py", 2],
+        [["local", "daemons", 1], "backend.py", 4],
+    ], "each record a builder returned, by its path, at the line of the call that built it, a word and a record no builder returned holding none"
 
 
 def test_package_and_every_definition_pass_ty() -> None:
@@ -36,7 +91,7 @@ def test_package_and_every_definition_pass_ty() -> None:
     assert checked.returncode == 0, f"{checked.stdout}{checked.stderr}"
 
 
-def test_emit_prints_any_sequence_and_mapping_and_leaves_out_none_alone(capsys: pytest.CaptureFixture[str]) -> None:
+def test_emit_prints_any_sequence_and_mapping_and_leaves_out_none_alone(emitted: Callable[[], object], capsys: pytest.CaptureFixture[str]) -> None:
     first = daemon("first", command=("first",), env={})
     keep = MappingProxyType({"attempts": 0, "restart": None})
     emit(
@@ -48,9 +103,8 @@ def test_emit_prints_any_sequence_and_mapping_and_leaves_out_none_alone(capsys: 
             },
         )
     )
-    printed = capsys.readouterr()
-    assert printed.err == "", "nothing on stderr"
-    assert json.loads(printed.out) == {
+    assert capsys.readouterr() == ("", ""), "nothing on stdout or stderr"
+    assert emitted() == {
         "schema": RELEASE,
         "backend": "tools",
         "local": {
@@ -60,12 +114,11 @@ def test_emit_prints_any_sequence_and_mapping_and_leaves_out_none_alone(capsys: 
     }
 
 
-def test_app_on_files_and_each_lifetime_word_print_what_a_writer_states(capsys: pytest.CaptureFixture[str]) -> None:
+def test_app_on_files_and_each_lifetime_word_print_what_a_writer_states(emitted: Callable[[], object], capsys: pytest.CaptureFixture[str]) -> None:
     source = files("dist", {"node": {"folder": "./apps/docs"}})
     emit(backend("tools", apps=[app("docs", source, needs={"files": "bucket"})], local={"containers": [container("scratch", image="<image>", lifetime=ephemeral()), container("kept", image="<image>", lifetime=stable())]}))
-    printed = capsys.readouterr()
-    assert printed.err == "", "nothing on stderr"
-    assert json.loads(printed.out) == {
+    assert capsys.readouterr() == ("", ""), "nothing on stdout or stderr"
+    assert emitted() == {
         "schema": RELEASE,
         "backend": "tools",
         "apps": [{"id": "app:docs", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/docs"}}}}, "needs": {"files": "bucket"}}],

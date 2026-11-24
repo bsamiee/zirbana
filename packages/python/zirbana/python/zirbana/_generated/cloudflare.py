@@ -2,6 +2,7 @@
 
 from typing import Literal, NewType, TypedDict, overload
 import zirbana._generated as _generated
+import zirbana._kernel as _kernel
 
 __all__ = ["Zone", "ZoneCloudflareZone", "ZoneId", "r2", "zone"]
 
@@ -30,7 +31,7 @@ def r2(bucket: str | None = None, /) -> Literal["cloudflare.r2"] | _generated.Bu
     Args:
         bucket: Name of the bucket.
     """
-    return "cloudflare.r2" if bucket is None else {"cloudflare.r2": {"bucket": bucket}}
+    return _kernel.written("cloudflare.r2" if bucket is None else {"cloudflare.r2": {"bucket": bucket}})
 
 def zone(name: str, /) -> ZoneCloudflareZone:
     """A zone of Cloudflare.
@@ -38,4 +39,4 @@ def zone(name: str, /) -> ZoneCloudflareZone:
     Args:
         name: Identity of this zone: `zone:` and its domain.
     """
-    return {"cloudflare.zone": {"id": ZoneId(f"zone:{name}")}}
+    return _kernel.written({"cloudflare.zone": {"id": ZoneId(f"zone:{name}")}})

@@ -355,10 +355,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
         let rows = quote!({key: $(python::import("typing", "cast"))($row, $(kernel("Row"))(row, $reference)) for key, row in $(through.unwrap_or_else(|| quote!($parameter))).items()});
         Some(if placed.required { rows } else { quote!(None if $parameter is None else $rows) })
     };
-    let unit = match made {
-        Made::Record { tag: Some(Tag { key, word: Some(said) }), fields: _ } => Some((*key, said.doc)),
-        Made::Word(_) | Made::Record { tag: Some(Tag { key: _, word: None }) | None, fields: _ } => None,
-    };
+    let unit = description::said(made);
     let taken = |(field, placed, place): &&(&str, Field<'description>, ParameterKind<'description>)| match place {
         ParameterKind::Name(_) => ("name".to_owned(), placed.node.doc, true, quote!(str)),
         ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => {
@@ -372,9 +369,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
             (spelled(field), placed.node.doc, placed.required && unit.is_none(), ty)
         }
     };
-    let passed = fields.iter().filter(|(_, _, place)| !matches!(place, ParameterKind::Kernel(_)));
-    let (positional, options): (Vec<_>, Vec<_>) = passed.partition(|(_, _, place)| !matches!(place, ParameterKind::Option));
-    let (positional, options) = (positional.iter().map(taken).collect::<Vec<_>>(), options.iter().map(taken).collect::<Vec<_>>());
+    let [positional, options] = description::passed(made).map(|passed| passed.iter().map(taken).collect::<Vec<_>>());
     let stated = |(parameter, _, required, ty): &(String, Option<&str>, bool, python::Tokens)| if *required { quote!($parameter: $ty) } else { quote!($parameter: $ty | None = None) };
     let keywords = iter::chain(options.first().map(|_| quote!(*)), options.iter().map(stated)).collect::<Vec<_>>();
     let parameters = positional.iter().map(stated).chain(positional.first().map(|_| quote!(/))).chain(keywords.iter().cloned());
@@ -399,14 +394,15 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
                 quote!($(quoted(*field)): $value)
             });
             let record = quote!({$(for entry in entries join (, ) => $entry)});
-            match (tag, positional.first()) {
+            let tagged = match (tag, positional.first()) {
                 (Some(Tag { key: tag, word: Some(_) }), Some(_)) => {
                     let absent = iter::chain(&positional, &options).map(|(parameter, _, _, _)| quote!($parameter is None));
                     quote!($(quoted(*tag)) if $(for test in absent join ($[' ']and$[' ']) => $test) else {$(quoted(*tag)): $record})
                 }
                 (Some(Tag { key: tag, word: _ }), _) => quote!({$(quoted(*tag)): $record}),
                 (None, _) => record,
-            }
+            };
+            quote!($(kernel("written"))($tagged))
         }
     };
     let returns = returned(built);

@@ -612,7 +612,7 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = N
         processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
-    return {"id": AppId(f"app:{name}"), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), "needs": needs, "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(f"app:{name}"), "process": key})) for key, row in processes.items()}, "settings": settings}
+    return _kernel.written({"id": AppId(f"app:{name}"), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), "needs": needs, "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(f"app:{name}"), "process": key})) for key, row in processes.items()}, "settings": settings})
 
 def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseNode:
     """A package folder of a pnpm workspace.
@@ -623,7 +623,7 @@ def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[
         cache: Folders kept between builds.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return {"node": {"folder": folder, "build": build, "cache": cache, "env": env}}
+    return _kernel.written({"node": {"folder": folder, "build": build, "cache": cache, "env": env}})
 
 def python(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BasePython:
     """A project folder of a uv workspace.
@@ -634,7 +634,7 @@ def python(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequenc
         cache: Folders kept between builds.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return {"python": {"folder": folder, "build": build, "cache": cache, "env": env}}
+    return _kernel.written({"python": {"folder": folder, "build": build, "cache": cache, "env": env}})
 
 def dotnet(project: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
     """A .NET project file.
@@ -645,7 +645,7 @@ def dotnet(project: str, /, *, build: Sequence[str] | None = None, cache: Sequen
         cache: Folders kept between builds.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return {"dotnet": {"project": project, "build": build, "cache": cache, "env": env}}
+    return _kernel.written({"dotnet": {"project": project, "build": build, "cache": cache, "env": env}})
 
 def rust(folder: str, /, *, bin: str | None = None, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
@@ -657,11 +657,11 @@ def rust(folder: str, /, *, bin: str | None = None, build: Sequence[str] | None 
         cache: Folders kept between builds.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return {"rust": {"folder": folder, "bin": bin, "build": build, "cache": cache, "env": env}}
+    return _kernel.written({"rust": {"folder": folder, "bin": bin, "build": build, "cache": cache, "env": env}})
 
 def file(file: str, /) -> BinaryFile:
     """A file the engine uploads, by its path."""
-    return {"file": file}
+    return _kernel.written({"file": file})
 
 def ssh(*, host: str, user: str | None = None) -> CapacitySsh:
     """A machine a project owns, reached over SSH.
@@ -670,7 +670,7 @@ def ssh(*, host: str, user: str | None = None) -> CapacitySsh:
         host: Its IP address or host name.
         user: User it is reached as: `root` unless stated.
     """
-    return {"ssh": {"host": host, "user": user}}
+    return _kernel.written({"ssh": {"host": host, "user": user}})
 
 def container(name: str, /, *, command: Sequence[str] | None = None, env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None, on: Machine | None = None, port: int | None = None) -> Container:
     """A Docker container for any purpose, with a lifetime.
@@ -685,7 +685,7 @@ def container(name: str, /, *, command: Sequence[str] | None = None, env: Mappin
         on: Machine of its environment it runs on, where it runs on its environment's own otherwise.
         port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
     """
-    return {"id": ContainerId(f"container:{name}"), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime, "on": None if on is None else on["id"], "port": port}
+    return _kernel.written({"id": ContainerId(f"container:{name}"), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime, "on": None if on is None else on["id"], "port": port})
 
 def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: str | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, on: Machine | None = None, scope: Scope | None = None, user: str | None = None) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
@@ -704,7 +704,7 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope.
     """
-    return {"id": DaemonId(f"daemon:{name}"), "after": None if after is None else [value["id"] for value in after], "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "on": None if on is None else on["id"], "scope": scope, "user": user}
+    return _kernel.written({"id": DaemonId(f"daemon:{name}"), "after": None if after is None else [value["id"] for value in after], "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "on": None if on is None else on["id"], "scope": scope, "user": user})
 
 def backend(backend: str, /, *, account: Account | None = None, apps: Sequence[App] | None = None, environments: Sequence[Environment] | None = None, local: Local | None = None) -> Document:
     """One backend as its definition printed it, holding what its writer stated and nothing else.
@@ -716,7 +716,7 @@ def backend(backend: str, /, *, account: Account | None = None, apps: Sequence[A
         environments: Environments of the backend beside `local`.
         local: This computer, an environment every backend has whether or not it is stated.
     """
-    return {"backend": backend, "account": account, "apps": apps, "environments": environments, "local": local, "schema": _kernel.version}
+    return _kernel.written({"backend": backend, "account": account, "apps": apps, "environments": environments, "local": local, "schema": _kernel.version})
 
 def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Bucket | None = None, containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, hosting: Hosting | None = None, instances: Sequence[Instance] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, on: Machine | None = None, place: Sequence[Place] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, servers: Sequence[Machine] | None = None, settings: Sequence[Set] | None = None) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.
@@ -739,7 +739,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Buck
         servers: Machines that run a cluster's control plane: its one machine unless stated.
         settings: Values of an app's settings here, one row per app.
     """
-    return {"id": EnvironmentId(f"environment:{name}"), "apps": None if apps is None else [value["id"] for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "hosting": hosting, "instances": instances, "machines": machines, "members": members, "on": None if on is None else on["id"], "place": place, "routes": routes, "scheduling": scheduling, "servers": None if servers is None else [value["id"] for value in servers], "settings": settings}
+    return _kernel.written({"id": EnvironmentId(f"environment:{name}"), "apps": None if apps is None else [value["id"] for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "hosting": hosting, "instances": instances, "machines": machines, "members": members, "on": None if on is None else on["id"], "place": place, "routes": routes, "scheduling": scheduling, "servers": None if servers is None else [value["id"] for value in servers], "settings": settings})
 
 def instance(part: Callable[..., RequestPostgres] | Callable[..., Literal["bucket"]] | Callable[..., Literal["cache"]] | Callable[..., Literal["stream"]], name: str, /, *, keep: Keep | None = None, major: int | None = None, on: Machine | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
     """An instance a writer names, for a part that needs its own values or its own machine.
@@ -752,7 +752,7 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., Literal["bucke
         on: Machine of its environment it runs on, where it runs on its environment's own otherwise.
         serves: Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.
     """
-    return {"part": "postgres" if part is postgres else "bucket" if part is bucket else "cache" if part is cache else "stream", "id": InstanceId(f"instance:{name}"), "keep": keep, "major": major, "on": None if on is None else on["id"], "serves": None if serves is None else [cast(InstanceServesItemQueue | AppId, value["id"] if isinstance(value, Mapping) and "id" in value else value) for value in serves]}
+    return _kernel.written({"part": "postgres" if part is postgres else "bucket" if part is bucket else "cache" if part is cache else "stream", "id": InstanceId(f"instance:{name}"), "keep": keep, "major": major, "on": None if on is None else on["id"], "serves": None if serves is None else [cast(InstanceServesItemQueue | AppId, value["id"] if isinstance(value, Mapping) and "id" in value else value) for value in serves]})
 
 def ephemeral() -> Literal["ephemeral"]:
     """Removed when it stops, or when its session's last connection closes."""
@@ -765,7 +765,7 @@ def expiring(time: Duration, /, *, renew: Renew | None = None) -> LifetimeExpiri
         time: Time until it is removed.
         renew: What renews that time.
     """
-    return {"expiring": {"time": time, "renew": renew}}
+    return _kernel.written({"expiring": {"time": time, "renew": renew}})
 
 def stable() -> Literal["stable"]:
     """Removed by a stated act of a person alone."""
@@ -778,7 +778,7 @@ def machine(name: str, capacity: Capacity, /) -> Machine:
         name: Identity of this machine: `machine:` and the name its writer chose.
         capacity: What it runs on.
     """
-    return {"id": MachineId(f"machine:{name}"), "capacity": capacity}
+    return _kernel.written({"id": MachineId(f"machine:{name}"), "capacity": capacity})
 
 def rustfs() -> Literal["rustfs"]:
     """The member `rustfs`, for object storage."""
@@ -791,7 +791,7 @@ def place(process: Process, machine: Machine, /) -> Place:
         process: The process, by its app and its name.
         machine: Machine of its environment it runs on.
     """
-    return {"process": cast(_kernel.Row[ProcessReference], process).reference, "machine": machine["id"]}
+    return _kernel.written({"process": cast(_kernel.Row[ProcessReference], process).reference, "machine": machine["id"]})
 
 def postgres(*, extensions: Sequence[str] | None = None, structure: str | Structure | None = None) -> RequestPostgres:
     """A PostgreSQL database.
@@ -800,7 +800,7 @@ def postgres(*, extensions: Sequence[str] | None = None, structure: str | Struct
         extensions: Extensions the database installs.
         structure: Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
     """
-    return {"postgres": {"extensions": extensions, "structure": structure}}
+    return _kernel.written({"postgres": {"extensions": extensions, "structure": structure}})
 
 def bucket() -> Literal["bucket"]:
     """A bucket of object storage."""
@@ -835,7 +835,7 @@ def queue(name: str | None = None, /, *, retention: Duration | None = None) -> L
         name: Name of the queue, under which the backend owns it.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
-    return "queue" if name is None and retention is None else {"queue": {"name": name, "retention": retention}}
+    return _kernel.written("queue" if name is None and retention is None else {"queue": {"name": name, "retention": retention}})
 
 def route(zone: cloudflare.Zone, target: Process | Container, /, *, path: str | None = None, subdomain: str | None = None) -> Route:
     """A host name and path under a zone of the account that reach a process or a container.
@@ -846,7 +846,7 @@ def route(zone: cloudflare.Zone, target: Process | Container, /, *, path: str | 
         path: Path from `/` it answers under: every path unless stated.
         subdomain: Labels under the zone it answers: the zone's apex unless stated.
     """
-    return {"zone": cast(Mapping[str, cloudflare.ZoneId], next(iter(zone.values())))["id"], "target": cast(ProcessReference | ContainerId, cast(_kernel.Row[ProcessReference], target).reference if isinstance(target, _kernel.Row) else target["id"] if isinstance(target, Mapping) and "id" in target else target), "path": path, "subdomain": subdomain}
+    return _kernel.written({"zone": cast(Mapping[str, cloudflare.ZoneId], next(iter(zone.values())))["id"], "target": cast(ProcessReference | ContainerId, cast(_kernel.Row[ProcessReference], target).reference if isinstance(target, _kernel.Row) else target["id"] if isinstance(target, Mapping) and "id" in target else target), "path": path, "subdomain": subdomain})
 
 def set(app: App, values: Mapping[str, str], /) -> Set:
     """Values of one app's settings in an environment.
@@ -855,11 +855,11 @@ def set(app: App, values: Mapping[str, str], /) -> Set:
         app: The app whose settings it sets.
         values: Text of each plain setting it sets, by the setting's key.
     """
-    return {"app": app["id"], "values": values}
+    return _kernel.written({"app": app["id"], "values": values})
 
 def setting(setting: str, /) -> SettingSetting:
     """A plain value, with its default."""
-    return {"setting": setting}
+    return _kernel.written({"setting": setting})
 
 def secret() -> Literal["secret"]:
     """A value never written in code."""
@@ -872,7 +872,7 @@ def files(folder: str, from_: Base | None = None, /) -> SourceFiles:
         folder: Folder served, from the repository's root, or inside the output of `from`.
         from_: Base whose build writes the folder.
     """
-    return {"files": {"folder": folder, "from": from_}}
+    return _kernel.written({"files": {"folder": folder, "from": from_}})
 
 def image(reference: str, /) -> SourceImage:
     """An image built by a consumer's own means.
@@ -880,4 +880,4 @@ def image(reference: str, /) -> SourceImage:
     Args:
         reference: The image, named by digest.
     """
-    return {"image": {"reference": reference}}
+    return _kernel.written({"image": {"reference": reference}})
