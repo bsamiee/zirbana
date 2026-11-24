@@ -33,7 +33,8 @@ Research files by phase:
 - `mise run gate` passes before a change is called done, and a census change is accepted in the commit that causes it
 - Test first: a golden document or a live test fails, then the smallest code passes it
 - Before a crate of the ledger (`docs/STANDARD.md` section 03) is first used, read its source at the pinned release under `~/.cargo/registry/src`, and call its member in place of writing one
-- No `allow` attribute, no wrapper that only forwards, no type ahead of its consumer
+- No `allow` attribute, no wrapper that only forwards, no type ahead of its consumer, no placeholder file or stub module
+- A stage's output is a type of its own where its guarantees differ from its input's, with no option that is always present
 - A structural change to the repository needs proof from named Rust projects, read from their source, before it is proposed
 - Newest only: each crate, tool, and setting is at its newest release, a prerelease included, and nothing is written for an older one
 - Work delegated to another agent is reviewed line by line against the standard by the session that delegated it, and its claims are checked against the gate
@@ -52,17 +53,18 @@ Three groups work at once, each agent fresh and on one scoped task, and each tas
 |  [02]   | Behind   | Three to five Opus agents, five `agy` runs, two or three `codex` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
 |  [03]   | Research | Two or three Opus agents                                              | Research tasks: newest facts for open and coming phases                     |
 
-| [INDEX] | [TASK]   | [ROLE]             | [RUN_BY] | [DOES]                                                                                   | [BRIEF]                      |
-| :-----: | :------- | :----------------- | :------- | :--------------------------------------------------------------------------------------- | :--------------------------- |
-|  [01]   | Front    | Landing            | Opus     | Builds one slice test-first                                                              | `.claude/briefs/front.md`    |
-|  [02]   | Ahead    | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built       | `.claude/briefs/ahead.md`    |
-|  [03]   | Rebuild  | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                          | `.claude/briefs/rebuild.md`  |
-|  [04]   | Review   | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`               | `.claude/briefs/review.md`   |
-|  [05]   | Tests    | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break                   | `.claude/briefs/tests.md`    |
-|  [06]   | Land     | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                                  | `.claude/briefs/land.md`     |
-|  [07]   | Prose    | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing                | `.claude/briefs/prose.md`    |
-|  [08]   | Research | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`              | `.claude/briefs/research.md` |
-|  [09]   | Attack   | Auditor            | `codex`  | Breaks code in a private copy of one commit and reports each fault its tests let through | `.claude/briefs/attack.md`   |
+| [INDEX] | [TASK]   | [ROLE]             | [RUN_BY] | [DOES]                                                                                                    | [BRIEF]                      |
+| :-----: | :------- | :----------------- | :------- | :-------------------------------------------------------------------------------------------------------- | :--------------------------- |
+|  [01]   | Front    | Landing            | Opus     | Builds one slice test-first                                                                               | `.claude/briefs/front.md`    |
+|  [02]   | Ahead    | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built                        | `.claude/briefs/ahead.md`    |
+|  [03]   | Rebuild  | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                                           | `.claude/briefs/rebuild.md`  |
+|  [04]   | Review   | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`                                | `.claude/briefs/review.md`   |
+|  [05]   | Tests    | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break                                    | `.claude/briefs/tests.md`    |
+|  [06]   | Land     | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                                                   | `.claude/briefs/land.md`     |
+|  [07]   | Prose    | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing                                 | `.claude/briefs/prose.md`    |
+|  [08]   | Research | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`                               | `.claude/briefs/research.md` |
+|  [09]   | Attack   | Auditor            | `codex`  | Breaks code in a private copy of one commit and reports each fault its tests let through                  | `.claude/briefs/attack.md`   |
+|  [10]   | Trial    | Landing            | Opus     | Runs one trial of `docs/ARCHITECTURE.md` section 09 on real systems, as a case of `live-tests` that stays | `.claude/briefs/trial.md`    |
 
 Dispatch:
 - Briefs go out unchanged with their target appended: files, a report path, or a slice with its decisions
@@ -81,12 +83,15 @@ Phases:
 - The directing session accepts drafted decisions into `docs/DESIGN.md`, and brings the owner only a choice that changes what a consumer writes or sees, with its research
 - A step starts only when its inputs are settled: no inventory of a phase whose predecessor's shape is still open, and no tests on an undecided gap
 - Front tasks of a prepared phase start the moment its predecessor's types are committed
+- A drafted decision enters `docs/DESIGN.md` where it changes what a consumer writes or sees or what two crates agree on, and a value a golden file fixes is recorded by that file alone
+- A trial of `docs/ARCHITECTURE.md` section 09 runs as a task of its own before the slice that rests on it
 
 Behind:
 - Passes remove, rebuild, and deepen: hand-written code a crate provides, text standing for a kind, and each type no consumer reads go
 - No pass adds a type, a public item, or a line without a capability of the specs it gives
 - Files fresh from a front task take one rebuild by an Opus agent that did not write them
-- Rebuilt files take review and landing passes for as long as a slot is free, and no file is finished
+- Rebuilt files take review and landing passes while a pass still lands a fault or a reduction, and a file a pass leaves unchanged waits until it changes
+- A pass is judged by the faults it found, and a wider line, a longer function, or a denser chain in place of a declaration is growth
 - Tests take the same passes: a test that cannot fail is deleted, and expected values come from specs
 - Land tasks explore nothing again: each finding is applied, bettered by a stronger form, or refused with a fact
 

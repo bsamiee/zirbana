@@ -15,6 +15,7 @@ What to find, most important first:
 5. Depth the target lacks: a capability the specs promise, a refusal that names no subject, an input class it mishandles, a capability one crate feature gives
 6. Cost: an allocation, copy, clone, second pass, or buffer another form avoids, and compile-time cost (a feature, a derive, a generic) that buys nothing
 7. The target's tests: each tautological, vacuous, weak, echo, coupled, or change-detector test by the names of `skills/test/SKILL.md`, each case missing at a limit, and each test to delete
+8. Compression and loose types: a function past about 60 lines, a line past 150 columns, a chain a reader must unpick to follow, and a stage that returns its input's type with each option filled where a type of its own would state the guarantee
 
 Rules:
 - Nothing is settled because it exists. Review what the file should be, not what an earlier pass kept

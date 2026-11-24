@@ -19,6 +19,8 @@ Limits:
 - Every input the target handled before, it handles after. A dropped case is a regression
 - No lint is lowered, no `allow` is written, no check is narrowed
 - No move, split, rename, alias, or extracted helper stands in for a reduction
+- No compression stands in for one either: a line past 150 columns, a function past about 60 lines, or a denser chain in place of a declaration is growth
+- A stage's output is a type of its own where its guarantees differ from its input's, with no option that is always present
 - You reopen no decision `docs/STANDARD.md` or `docs/DESIGN.md` records without a new fact from a spec line, a crate source line, or a run
 
 Tests follow the code. A test the rebuild breaks is rewritten to the new shape or deleted, a test that cannot fail is deleted, and each test you keep or write is seen red under one applied break, which you then undo.
