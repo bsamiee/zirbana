@@ -1,14 +1,16 @@
-//! Tests of the workspace as one package: golden documents under `fixtures`, and the census of every crate.
+//! Tests of the workspace as one package: golden documents under `fixtures`, and the metrics of every crate.
 #![cfg(test)]
 #![feature(default_field_values)]
 
 mod apps;
 mod catalog;
+mod colima;
 mod docker;
 mod document;
 mod environments;
 mod local;
 mod metrics;
 mod resolver;
+mod session;
 mod supervisor;
 mod vendors;

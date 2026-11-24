@@ -28,7 +28,7 @@ deny                          = [
     { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
     { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
     { crate = "zirbana-document", wrappers = ["zirbana", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "xtask"] },
-    { crate = "zirbana-resolver", wrappers = ["zirbana", "zirbana-planner", "zirbana-tests"] },
+    { crate = "zirbana-resolver", wrappers = ["zirbana", "zirbana-drivers", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana", "zirbana-executor", "zirbana-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana", "zirbana-tests"] },
     { crate = "zirbana-store", wrappers = ["zirbana", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
@@ -54,6 +54,9 @@ deny                          = [
     { crate = "service-manager", reason = "It runs on the local host alone, loads through the legacy `launchctl load`, and reads no drift" },
     { crate = "git2", reason = "It runs no external filter, so a large-file-storage path stores wrongly" },
     { crate = "openssl-sys", reason = "rustls is the one TLS stack" },
+    { crate = "reqwest", reason = "hyper is the one HTTP client" },
+    { crate = "ureq", reason = "hyper is the one HTTP client" },
+    { crate = "isahc", reason = "hyper is the one HTTP client" },
 ]
 
 # --- [LICENSES] -------------------------------------------------------------------------

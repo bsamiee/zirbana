@@ -1,3 +1,5 @@
+nextest-version = { required = "0.9.152" } # The release the gate runs, refusing an older runner that would misread a key below
+
 [profile.default]
 fail-fast      = false
 failure-output = "immediate-final" # Each failure prints again after the last test, where a reader of the run's tail finds it

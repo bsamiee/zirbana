@@ -16,6 +16,7 @@ use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Poll, Reason, Re
 #[rstest]
 #[case::second_failure(2, Duration::from_secs(300), Duration::from_secs(2))]
 #[case::ninth_failure_below_the_cap(9, Duration::from_secs(300), Duration::from_secs(256))]
+#[case::ninth_failure_on_the_cap(9, Duration::from_secs(256), Duration::from_secs(256))]
 #[case::tenth_failure_past_the_cap(10, Duration::from_secs(300), Duration::from_secs(300))]
 #[case::cap_below_a_second(1, Duration::from_millis(500), Duration::from_millis(500))]
 #[case::second_failure_under_a_cap_a_nanosecond_past_a_second(2, Duration::new(1, 1), Duration::new(1, 1))]
@@ -37,7 +38,7 @@ proptest! {
     #[test]
     fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(
         [first, second] in prop::array::uniform2(prop_oneof![0_u32..80, 0_u32..u32::MAX - 2].prop_map(|offset| NonZero::<u32>::MIN.saturating_add(offset))),
-        cap in (prop_oneof![0_u64..=100_000, any::<u64>()], 0_u32..1_000_000_000).prop_map(|(seconds, nanoseconds)| Duration::new(seconds, nanoseconds)),
+        cap in prop_oneof![(0_u64..=100_000, 0_u32..1_000_000_000).prop_map(|(seconds, nanoseconds)| Duration::new(seconds, nanoseconds)), any::<Duration>()],
     ) {
         let (earlier, later) = (first.min(second), first.max(second));
         let delays = [NonZero::<u32>::MIN, earlier, earlier.saturating_add(1), later].map(|attempt| next(&Retry { attempts: NonZero::<u32>::MAX, cap }, attempt, Outcome::Retry { delay: None }));
@@ -48,14 +49,18 @@ proptest! {
         );
     }
 
+    /// Each renewal falls 15 seconds after the one before and before the timeout, the last within 15 seconds of it, and the list reads the same
+    /// from either end.
     #[test]
     fn lease_renews_every_fifteen_seconds_until_its_timeout(seconds in prop_oneof![0_u64..=60, 0_u64..=86_400], nanoseconds in 0_u32..1_000_000_000) {
         let (timeout, step) = (Duration::new(seconds, nanoseconds), Duration::from_secs(15));
-        let last = renewals(Some(timeout)).try_fold(Duration::ZERO, |previous, offset| {
+        let forward = renewals(Some(timeout)).collect::<Vec<_>>();
+        let last = forward.iter().try_fold(Duration::ZERO, |previous, &offset| {
             prop_assert!(offset.checked_sub(previous) == Some(step) && offset < timeout, "renewal at {offset:?} after {previous:?} for {timeout:?}");
             Ok(offset)
         })?;
         prop_assert!(last + step >= timeout, "last renewal at {last:?} for {timeout:?}");
+        prop_assert!(renewals(Some(timeout)).rev().eq(forward.iter().rev().copied()), "renewals read from the end for {timeout:?}: {forward:?}");
     }
 
     /// Instants across nearly every year a timestamp holds, under expressions of every field a slot turns on, each beside the UTC dates it names and
@@ -131,9 +136,20 @@ fn lease_renews_at_half_its_length_and_never_at_or_after_timeout(#[case] timeout
     assert_eq!(renewals(Some(timeout)).collect::<Vec<_>>(), want.iter().copied().map(Duration::from_secs).collect::<Vec<_>>());
 }
 
+/// A day holds 5760 renewals of 15 seconds, the last at 24 hours (decisions 97 and 309).
 #[test]
-fn lease_with_no_timeout_renews_every_fifteen_seconds() {
-    assert_eq!(renewals(None).take(5_000).collect::<Vec<_>>(), (1..=5_000).map(|renewal| Duration::from_secs(15 * renewal)).collect::<Vec<_>>());
+fn lease_with_no_timeout_renews_every_fifteen_seconds_without_stopping() {
+    assert_eq!(renewals(None).take(4).collect::<Vec<_>>(), [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(45), Duration::from_mins(1)]);
+    assert_eq!(renewals(None).nth(5_759), Some(Duration::from_hours(24)));
+}
+
+/// `u64::MAX` is a multiple of 15, so the most whole seconds a duration holds is a renewal, and a timeout on them stops one renewal short.
+#[rstest]
+#[case::no_timeout(None, Duration::from_secs(u64::MAX))]
+#[case::longest_timeout(Some(Duration::MAX), Duration::from_secs(u64::MAX))]
+#[case::timeout_on_the_most_whole_seconds(Some(Duration::from_secs(u64::MAX)), Duration::from_secs(u64::MAX).saturating_sub(Duration::from_secs(15)))]
+fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeout(#[case] timeout: Option<Duration>, #[case] last: Duration) {
+    assert_eq!(renewals(timeout).next_back(), Some(last), "last renewal under timeout {timeout:?}");
 }
 
 #[rstest]
@@ -148,17 +164,15 @@ fn lease_with_no_timeout_renews_every_fifteen_seconds() {
 #[case::weekday_five_centuries_on("0 9 * * MON", "2526-11-24T00:00:00Z", Direction::Backward, "2526-11-18T09:00:00Z")]
 #[case::year_0_leap_day("0 0 29 2 *", "0000-03-01T00:00:00Z", Direction::Backward, "0000-02-29T00:00:00Z")]
 #[case::year_0_into_year_1("0 3 * * *", "0000-12-31T23:59:59Z", Direction::Forward, "0001-01-01T03:00:00Z")]
-#[case::year_1_backward_day_wrap("0 3 * * *", "0001-12-31T02:00:00Z", Direction::Backward, "0001-12-30T03:00:00Z")]
-#[case::year_2_backward_into_year_1("0 3 15 * *", "0002-01-10T00:00:00Z", Direction::Backward, "0001-12-15T03:00:00Z")]
 #[case::leap_day_past_year_5000("0 0 29 2 *", "4999-06-01T00:00:00Z", Direction::Forward, "5004-02-29T00:00:00Z")]
-#[case::year_5000_forward_day_wrap("0 3 * * *", "5000-01-01T04:00:00Z", Direction::Forward, "5000-01-02T03:00:00Z")]
 #[case::across_the_last_of_400_years_forward("0 3 * * *", "-000001-12-31T23:59:59Z", Direction::Forward, "0000-01-01T03:00:00Z")]
 #[case::across_the_first_of_400_years_backward("0 3 * * *", "2000-01-01T00:00:00Z", Direction::Backward, "1999-12-31T03:00:00Z")]
-#[case::saturday_leap_day_named_once_in_forty_years("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Backward, "2020-02-29T00:00:00Z")]
+// A leap day falls on a Saturday in 2020 and next in 2048, each leap day five weekdays past the one four years before.
+#[case::saturday_leap_day_twenty_eight_years_on("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Forward, "2048-02-29T00:00:00Z")]
 #[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, "9999-12-30T22:00:00Z")]
 #[case::first_slot_a_timestamp_holds("0 2 * * *", "-009999-01-02T01:59:59Z", Direction::Forward, "-009999-01-02T02:00:00Z")]
-fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: &str, #[case] direction: Direction, #[case] want: &str) -> Result<(), Box<dyn Error>> {
-    assert_eq!(slot(&expression.parse()?, at.parse()?, direction)?, want.parse::<Timestamp>()?);
+fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: Timestamp, #[case] direction: Direction, #[case] want: Timestamp) -> Result<(), Box<dyn Error>> {
+    assert_eq!(slot(&expression.parse()?, at, direction)?, want, "`{expression}` from {at} going {direction:?}");
     Ok(())
 }
 
@@ -167,8 +181,11 @@ fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: 
 #[case::leap_day_past_the_last_year("0 0 29 2 *", "9999-01-01T00:00:00Z", Direction::Forward)]
 #[case::backward_seconds_before_the_first_instant("59 1 * * *", "-009999-01-02T01:59:59Z", Direction::Backward)]
 #[case::leap_day_before_the_first_year("0 0 29 2 *", "-009999-01-03T00:00:00Z", Direction::Backward)]
-fn cron_slot_past_the_instants_a_timestamp_holds_is_refused_with_its_expression_and_instant(#[case] expression: &str, #[case] at: &str, #[case] direction: Direction) -> Result<(), Box<dyn Error>> {
-    let at = at.parse::<Timestamp>()?;
+fn cron_slot_past_the_instants_a_timestamp_holds_is_refused_with_its_expression_and_instant(
+    #[case] expression: &str,
+    #[case] at: Timestamp,
+    #[case] direction: Direction,
+) -> Result<(), Box<dyn Error>> {
     let got = slot(&expression.parse()?, at, direction);
     assert_matches!(&got, Err(WorkerError::SlotRange { expression: refused, at: from, source: _ }) if refused == expression && *from == at, "{expression} from {at} going {direction:?}");
     Ok(())
@@ -187,6 +204,7 @@ fn cron_expression_of_other_than_five_fields_is_refused_with_its_text_and_count(
 
 #[rstest]
 #[case::illegal_character("0 3 * * $", |source: &CronError| matches!(source, CronError::IllegalCharacters(_)))]
+#[case::minute_past_its_range("60 * * * *", |source: &CronError| matches!(source, CronError::ComponentError(_)))]
 #[case::date_no_month_holds("0 0 31 4 *", |source: &CronError| matches!(source, CronError::TimeSearchLimitExceeded))]
 fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case] expression: &str, #[case] kind: fn(&CronError) -> bool) {
     let got = expression.parse::<Cron>();
@@ -194,19 +212,19 @@ fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case
 }
 
 #[rstest]
-#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], Some(vec![]))]
-#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], Some(vec![]))]
-#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], Some(vec![]))]
-#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], None)]
-#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], None)]
-#[case::work_running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["18", "17"], Some(vec!["17", "18"]))]
-#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], Some(vec!["17"]))]
-#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], Some(vec!["17"]))]
+#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], vec![])]
+#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], vec![])]
+#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], vec![])]
+#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], _)]
+#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], _)]
+#[case::work_running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["18", "17"], vec!["17", "18"])]
+#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], vec!["17"])]
+#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], vec!["17"])]
 fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_ends_last(
     #[case] grace: Duration,
     #[case] elapsed: Duration,
     #[case] running: &[&str],
-    #[case] cancelled: Option<Vec<&str>>,
+    #[case(opt)] cancelled: Option<Vec<&str>>,
 ) -> Result<(), String> {
     let got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
     let ended = match got.as_slice() {

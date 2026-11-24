@@ -9,15 +9,13 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::error::Category;
-use serde_json::{Deserializer, Value, json};
-use serde_path_to_error::Track;
+use serde_json::{Deserializer, Value};
 use zirbana_worker::{Envelope, Message, Outcome, Poll, Reason, Timestamp};
 
-/// `message` decoded as `T`, a refusal naming the path of the field it refuses, or the root for input after the message.
+/// `message` decoded as `T`, a refusal naming the path of the field it refuses.
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'message> {
-    let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
-    T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| serde_path_to_error::Error::new(track.path(), source))
+    serde_path_to_error::deserialize(&mut Deserializer::from_str(message))
 }
 
 /// The `traceparent` header the golden messages carry.
@@ -33,40 +31,63 @@ fn handler_answer_decodes_from_its_golden_message(#[case] message: &str, #[case]
     Ok(())
 }
 
+/// A payload is any JSON value, kept as the text its writer sent, since the core never reads it (decision 114).
 #[rstest]
-#[case::bare(include_str!("messages/send-bare.json"), None, None, &[])]
-#[case::full(include_str!("messages/send-full.json"), Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
-fn send_decodes_from_its_golden_message(#[case] message: &str, #[case] key: Option<&str>, #[case] delay: Option<Duration>, #[case] headers: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+#[case::bare_golden(include_str!("messages/send-bare.json"), r#"{ "id": "<id>" }"#, None, None, &[])]
+#[case::full_golden(include_str!("messages/send-full.json"), r#"{ "id": "<id>" }"#, Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
+#[case::payload_of_null(r#"{"payload":null}"#, "null", None, None, &[])]
+#[case::payload_of_text(r#"{"payload":"hello"}"#, r#""hello""#, None, None, &[])]
+// 2^53 + 1 is past what a double holds exactly, and `1.00` reads as the number 1.
+#[case::payload_of_numbers_a_double_would_change(r#"{"payload":[9007199254740993,1.00]}"#, "[9007199254740993,1.00]", None, None, &[])]
+#[case::key_of_null(r#"{"payload":{},"key":null}"#, "{}", None, None, &[])]
+#[case::key_of_no_text(r#"{"payload":{},"key":""}"#, "{}", Some(""), None, &[])]
+#[case::headers_of_no_entry(r#"{"payload":{},"headers":{}}"#, "{}", None, None, &[])]
+#[case::headers_out_of_order(r#"{"payload":{},"headers":{"b":"2","a":"1"}}"#, "{}", None, None, &[("a", "1"), ("b", "2")])]
+fn send_decodes_into_its_payload_key_delay_and_headers(
+    #[case] message: &str,
+    #[case] payload: &str,
+    #[case] key: Option<&str>,
+    #[case] delay: Option<Duration>,
+    #[case] headers: &[(&str, &str)],
+) -> Result<(), Box<dyn Error>> {
     let got = decoded::<Message>(message)?;
-    let want = (json!({ "id": "<id>" }), key, delay, headers.iter().map(|&(name, text)| (name.to_owned(), text.to_owned())).collect());
-    assert_eq!((serde_json::to_value(&got.payload)?, got.key.as_deref(), got.delay, got.headers), want, "message: {message}");
+    let want = (payload, key, delay, headers.iter().map(|&(name, text)| (name.to_owned(), text.to_owned())).collect());
+    assert_eq!((got.payload.get(), got.key.as_deref(), got.delay, got.headers), want, "message: {message}");
     Ok(())
 }
 
 #[rstest]
-#[case::iso_8601(r#""PT10S""#, Some(Duration::from_secs(10)))]
-#[case::units_together(r#""1h 30m""#, Some(Duration::from_mins(90)))]
-#[case::one_nanosecond(r#""1ns""#, Some(Duration::from_nanos(1)))]
-#[case::days_of_24_hours(r#""2d""#, Some(Duration::from_hours(48)))]
-#[case::null("null", None)]
-fn delay_of_a_retry_or_a_send_reads_a_document_time_or_null(#[case] delay: &str, #[case] want: Option<Duration>) -> Result<(), Box<dyn Error>> {
+#[case::iso_8601(r#""PT10S""#, Duration::from_secs(10))]
+#[case::units_together(r#""1h 30m""#, Duration::from_mins(90))]
+#[case::one_nanosecond(r#""1ns""#, Duration::from_nanos(1))]
+#[case::days_of_24_hours(r#""2d""#, Duration::from_hours(48))]
+#[case::weeks_of_seven_such_days(r#""1w""#, Duration::from_hours(168))]
+#[case::null("null", _)]
+fn delay_of_a_retry_or_a_send_reads_a_document_time_or_null(#[case] delay: &str, #[case(opt)] want: Option<Duration>) -> Result<(), Box<dyn Error>> {
     let retry = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":{delay}}}}}"#))?;
     let send = decoded::<Message>(&format!(r#"{{"payload":{{}},"delay":{delay}}}"#))?;
     assert_eq!((retry, send.delay), (Outcome::Retry { delay: want }, want), "delay: {delay}");
     Ok(())
 }
 
+/// A time is text jiff reads, above zero, and holds no month or year (decisions 102 and 119).
 #[rstest]
-#[case::zero("0s", "not above zero")]
-#[case::a_nanosecond_below_zero("-1ns", "not above zero")]
-#[case::in_the_past("10s ago", "not above zero")]
-#[case::months("1mo", "no fixed length")]
-fn delay_of_a_retry_or_a_send_not_above_zero_or_of_no_fixed_length_is_refused_at_its_field_with_its_reason(#[case] text: &str, #[case] reason: &str) {
-    let retry = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":"{text}"}}}}"#)).err();
-    let send = decoded::<Message>(&format!(r#"{{"payload":{{}},"delay":"{text}"}}"#)).err();
-    for (got, path) in [(retry, "retry.delay"), (send, "delay")] {
-        assert_matches!(&got, Some(error) if error.path().to_string() == path && error.inner().classify() == Category::Data && error.inner().to_string().contains(reason), "{path}: {text}");
-    }
+#[case::zero(r#""0s""#)]
+#[case::zero_in_iso_8601(r#""PT0S""#)]
+#[case::a_nanosecond_below_zero(r#""-1ns""#)]
+#[case::below_zero_in_iso_8601(r#""-PT10S""#)]
+#[case::in_the_past(r#""10s ago""#)]
+#[case::months(r#""1mo""#)]
+#[case::months_in_iso_8601(r#""P1M""#)]
+#[case::years(r#""1y""#)]
+#[case::number("10")]
+#[case::text_with_no_unit(r#""10""#)]
+#[case::no_text(r#""""#)]
+fn delay_of_a_retry_or_a_send_outside_a_time_above_zero_is_refused_at_its_field(#[case] delay: &str) {
+    let retry = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":{delay}}}}}"#));
+    let send = decoded::<Message>(&format!(r#"{{"payload":{{}},"delay":{delay}}}"#));
+    assert_matches!(&retry, Err(error) if error.path().to_string() == "retry.delay" && error.inner().classify() == Category::Data, "retry.delay: {delay}");
+    assert_matches!(&send, Err(error) if error.path().to_string() == "delay" && error.inner().classify() == Category::Data, "delay: {delay}");
 }
 
 #[rstest]
@@ -75,21 +96,21 @@ fn delay_of_a_retry_or_a_send_not_above_zero_or_of_no_fixed_length_is_refused_at
 #[case::word_of_another_case(r#""COMPLETED""#, ".", Category::Data)]
 #[case::bare_word_for_a_form_with_fields(r#""retry""#, "retry", Category::Data)]
 #[case::object_for_a_form_with_no_field(r#"{"completed":{}}"#, "completed", Category::Data)]
+#[case::text_for_the_fields_of_a_form(r#"{"retry":"10s"}"#, "retry", Category::Data)]
+#[case::field_named_twice(r#"{"retry":{"delay":"10s","delay":"20s"}}"#, "retry", Category::Data)]
 #[case::two_forms_in_one_object(r#"{"retry":{},"failed":{}}"#, ".", Category::Syntax)]
 #[case::object_of_no_form("{}", ".", Category::Syntax)]
-#[case::delay_as_a_number(r#"{"retry":{"delay":10}}"#, "retry.delay", Category::Data)]
-#[case::delay_with_no_unit(r#"{"retry":{"delay":"10"}}"#, "retry.delay", Category::Data)]
-#[case::delay_of_no_text(r#"{"retry":{"delay":""}}"#, "retry.delay", Category::Data)]
+#[case::number_for_a_form("5", ".", Category::Syntax)]
 fn handler_answer_outside_its_forms_is_refused_at_its_path(#[case] message: &str, #[case] path: &str, #[case] category: Category) {
     let got = decoded::<Outcome>(message);
     assert_matches!(&got, Err(error) if error.path().to_string() == path && error.inner().classify() == category, "message: {message}");
 }
 
 #[rstest]
-#[case::delay_with_no_unit(r#"{"payload":{},"delay":"10"}"#, "delay")]
-#[case::delay_as_a_number(r#"{"payload":{},"delay":10}"#, "delay")]
 #[case::key_as_a_number(r#"{"payload":{},"key":5}"#, "key")]
 #[case::field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, "after")]
+#[case::field_named_twice(r#"{"payload":{},"key":"a","key":"b"}"#, ".")]
+#[case::headers_of_null(r#"{"payload":{},"headers":null}"#, "headers")]
 #[case::header_as_a_number(r#"{"payload":{},"headers":{"traceparent":1}}"#, "headers.traceparent")]
 #[case::header_named_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, "headers")]
 #[case::no_payload(r#"{"key":"<id>"}"#, ".")]
@@ -108,6 +129,22 @@ fn work_encodes_as_its_golden_message() -> Result<(), Box<dyn Error>> {
         payload: decoded(r#"{"id":"<id>"}"#)?,
     });
     assert_eq!(serde_json::to_value(&work)?, decoded::<Value>(include_str!("messages/work.json"))?);
+    Ok(())
+}
+
+/// An envelope writes its payload as the text it holds, every header map, an empty one too, and its enqueued instant to the nanosecond
+/// (decisions 114 and 115).
+#[test]
+fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanosecond() -> Result<(), Box<dyn Error>> {
+    let work = Poll::Work(Envelope {
+        id: "1732406400000-0".to_owned(),
+        attempt: NonZero::<u32>::MIN,
+        enqueued: Timestamp::constant(1_795_489_200, 123_456_789),
+        headers: BTreeMap::new(),
+        payload: decoded("[9007199254740993,1.00]")?,
+    });
+    let want = r#"{"work":{"id":"1732406400000-0","attempt":1,"enqueued":"2026-11-24T03:00:00.123456789Z","headers":{},"payload":[9007199254740993,1.00]}}"#;
+    assert_eq!(serde_json::to_string(&work)?, want);
     Ok(())
 }
 

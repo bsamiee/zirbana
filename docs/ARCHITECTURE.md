@@ -476,6 +476,7 @@ flowchart BT
     drivers["drivers"] --> types
     drivers --> store
     drivers --> planner
+    drivers --> resolver
     codegen["codegen"] --> types
     zirbana["zirbana, the binary"] --> resolver
     zirbana --> executor

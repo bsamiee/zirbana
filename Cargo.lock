@@ -1986,6 +1986,11 @@ version = "0.0.0"
 dependencies = [
  "bollard",
  "futures",
+ "hyper",
+ "hyper-util",
+ "thiserror",
+ "tokio",
+ "zirbana-resolver",
 ]
 
 [[package]]
@@ -2003,6 +2008,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "zirbana-drivers",
+ "zirbana-resolver",
 ]
 
 [[package]]
@@ -2013,8 +2019,10 @@ dependencies = [
  "hex",
  "jiff 1.0.2",
  "quick-xml",
+ "serde",
  "serde_jcs",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "thiserror",
  "zirbana-document",

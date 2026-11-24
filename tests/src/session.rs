@@ -35,7 +35,7 @@ const STARTED: Timestamp = Timestamp::constant(1_795_521_600, 0);
 const RUNNER: &str = "8368f8b86037745d32d78f86ec1cc98e008cbf6f03f2e6dcac3e8ce20df3b01c";
 
 /// An instant this many milliseconds after `STARTED`.
-fn after(milliseconds: i64) -> Timestamp { STARTED.saturating_add(SignedDuration::from_millis(milliseconds)) }
+fn after(milliseconds: i64) -> Timestamp { STARTED + SignedDuration::from_millis(milliseconds) }
 
 /// A set of labels.
 fn labels(items: &[&str]) -> BTreeSet<String> { items.iter().map(|item| (*item).to_owned()).collect() }

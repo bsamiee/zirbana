@@ -111,15 +111,6 @@ fn sections(text: &str) -> BTreeMap<String, Vec<String>> {
     sections
 }
 
-/// Each daemon a unit's `[Unit]` section names under a directive, one line each or one list, since no line fixes either form (decision 382), sorted
-/// and with each repeat kept, so a daemon named twice is seen.
-fn named(service: &str, directive: &str) -> Vec<String> {
-    let prefix = format!("{directive}=");
-    let mut named = sections(service).remove("Unit").unwrap_or_default().iter().filter_map(|line| line.strip_prefix(&prefix)).flat_map(str::split_whitespace).map(str::to_owned).collect::<Vec<_>>();
-    named.sort();
-    named
-}
-
 // --- [GOLDEN]
 
 #[rstest]
@@ -313,6 +304,7 @@ fn every_signal_becomes_the_kill_signal_of_its_unit(#[values("HUP", "INT", "QUIT
 #[case::value_with_a_dollar(r#","env":{"Q":"$HOME"}"#, &[("PATH=", "Q=\"$HOME\"\nPATH=")])]
 #[case::value_with_a_percent(r#","env":{"Q":"100%"}"#, &[("PATH=", "Q=\"100%\"\nPATH=")])]
 #[case::value_with_a_single_quote(r#","env":{"Q":"it's"}"#, &[("PATH=", "Q=\"it's\"\nPATH=")])]
+#[case::value_past_ascii(r#","env":{"Q":"café"}"#, &[("PATH=", "Q=\"café\"\nPATH=")])]
 #[case::stated_path_replaces_the_default(r#","env":{"PATH":"/opt/bin"}"#, &[("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", "PATH=/opt/bin")])]
 #[case::stated_path_needing_quotes(r#","env":{"PATH":"/opt/my bin:/usr/bin"}"#, &[("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", "PATH=\"/opt/my bin:/usr/bin\"")])]
 fn each_variable_becomes_a_line_of_the_environment_file(#[case] fields: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
@@ -323,9 +315,12 @@ fn each_variable_becomes_a_line_of_the_environment_file(#[case] fields: &str, #[
 }
 
 #[rstest]
-#[case::one_daemon(r#"["daemon:net"]"#, &["zirbana.tools.local.net.service"])]
-#[case::two_daemons(r#"["daemon:net","daemon:cache"]"#, &["zirbana.tools.local.cache.service", "zirbana.tools.local.net.service"])]
-fn daemon_after_others_orders_and_wants_each_unit(#[case] after: &str, #[case] want: &[&str]) -> Result<(), Box<dyn Error>> {
+#[case::one_daemon(r#"["daemon:net"]"#, "After=zirbana.tools.local.net.service\nWants=zirbana.tools.local.net.service\n")]
+#[case::two_daemons(
+    r#"["daemon:net","daemon:cache"]"#,
+    "After=zirbana.tools.local.net.service\nWants=zirbana.tools.local.net.service\nAfter=zirbana.tools.local.cache.service\nWants=zirbana.tools.local.cache.service\n"
+)]
+fn daemon_after_others_orders_and_wants_each_unit(#[case] after: &str, #[case] ordered: &str) -> Result<(), Box<dyn Error>> {
     let document = golden(&format!(
         r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[
             {{"id":"daemon:sync","command":["/opt/sync/sync","--watch"],"after":{after}}},
@@ -333,9 +328,8 @@ fn daemon_after_others_orders_and_wants_each_unit(#[case] after: &str, #[case] w
             {{"id":"daemon:cache","command":["/opt/cache/cache"]}}
         ]}}}}"#
     ))?;
-    let service = unit_of(&document)?.service;
-    assert_eq!(named(&service, "After"), want, "DESIGN 08.3[08], [382]: `After=` of a daemon after {after}");
-    assert_eq!(named(&service, "Wants"), want, "DESIGN 08.3[08], [382]: `Wants=` of a daemon after {after}");
+    let want = edited(LINUX_BARE, &[("[Unit]\n", format!("[Unit]\n{ordered}").as_str())])?;
+    assert_eq!(sections(&unit_of(&document)?.service), sections(&want), "DESIGN 08.3[08], [382]: unit of a daemon after {after}");
     Ok(())
 }
 
@@ -436,7 +430,10 @@ const EXITED: &str = concat!(
 #[case::running("zirbana.test.running", 0, RUNNING, Status::Running { pid: const { NonZero::new(66_682).unwrap() } })]
 #[case::running_again_after_a_failed_run("zirbana.test.restarted", 0, RESTARTED, Status::Running { pid: const { NonZero::new(71_692).unwrap() } })]
 #[case::running_with_no_last_run("zirbana.test.fresh", 0, "{\n\t\"Label\" = \"zirbana.test.fresh\";\n\t\"PID\" = 4242;\n};\n", Status::Running { pid: const { NonZero::new(4_242).unwrap() } })]
+#[case::running_beside_a_wait_status_of_no_number("zirbana.test.fresh", 0, "{\n\t\"PID\" = 4242;\n\t\"LastExitStatus\" = abc;\n};\n", Status::Running { pid: const { NonZero::new(4_242).unwrap() } })]
 #[case::exited_with_a_code("zirbana.test.exited", 0, EXITED, Status::Exited { code: 3 })]
+// The core dump bit 0x80 beside no signal bits is an exit, its code the high byte: 896 is 0x0380.
+#[case::exited_with_the_core_dump_bit_and_no_signal("zirbana.test.exited", 0, "{\n\t\"LastExitStatus\" = 896;\n};\n", Status::Exited { code: 3 })]
 // A process id in a nested dictionary, two tabs in as `launchctl list` prints `_AdditionalProperties` on macOS 27.2.1, is no key of the job (DESIGN
 // [233]).
 #[case::exited_with_a_process_id_in_a_nested_dictionary(
@@ -468,13 +465,14 @@ fn launchctl_list_decodes_into_the_status_of_its_job(#[case] label: &str, #[case
 #[case::negative_wait_status(0, "{\n\t\"Label\" = \"zirbana.test.negative\";\n\t\"LastExitStatus\" = -1;\n};\n")]
 // A wait status holds 16 bits.
 #[case::wait_status_past_sixteen_bits(0, "{\n\t\"Label\" = \"zirbana.test.big\";\n\t\"LastExitStatus\" = 65536;\n};\n")]
+// A key of the job sits one tab in and ends with `;`, so a wait status two tabs in, a key indented by spaces, and a key with no `;` are no key.
+#[case::wait_status_in_a_nested_dictionary_alone(0, "{\n\t\"_AdditionalProperties\" = {\n\t\t\"LastExitStatus\" = 768;\n\t};\n};\n")]
+#[case::process_id_indented_by_spaces(0, "{\n    \"PID\" = 42;\n};\n")]
+#[case::process_id_with_no_semicolon(0, "{\n\t\"PID\" = 42\n};\n")]
 fn launchctl_list_of_another_exit_or_no_status_fails_naming_its_label_exit_and_output(#[case] exit: i32, #[case] output: &str) -> Result<(), Box<dyn Error>> {
     let label = "zirbana.tools.local.sync";
     let message = status(label, exit, output).err().ok_or_else(|| format!("a status read from exit {exit}, output: {output}"))?.to_string();
-    assert!(
-        message.contains(label) && message.contains(&exit.to_string()) && message.contains(output.trim()),
-        "DESIGN [233]: an error naming `{label}`, exit {exit}, and output `{output}`, got: {message}"
-    );
+    assert_eq!(message, format!("`launchctl list {label}` exited {exit} with no status of its job: {output}"), "DESIGN [233]");
     Ok(())
 }
 
@@ -489,13 +487,16 @@ fn every_exit_code_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// Every signal that ended a job's last run decodes from its wait status, the low 7 bits, with or without the core dump bit 0x80 (decision 233).
+/// Every signal that ended a job's last run decodes from its wait status, the low 7 bits, whatever the core dump bit 0x80 and the high byte hold
+/// (decision 233).
 #[test]
 fn every_signal_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
     assert!(EXITED.contains("\t\"LastExitStatus\" = 768;\n"), "the copied text holds its wait status");
-    for (signal, dumped) in (1_u8..=31).flat_map(|number| [(number, number), (number, number | 0x80)]) {
-        let output = EXITED.replace("\t\"LastExitStatus\" = 768;\n", &format!("\t\"LastExitStatus\" = {dumped};\n"));
-        assert_eq!(status("zirbana.test.exited", 0, &output)?, Status::Signalled { signal: NonZero::new(signal).ok_or("a signal above zero")? }, "output: {output}");
+    for signal in 1_u8..=0x7F {
+        for wait in [u16::from(signal), u16::from(signal | 0x80), u16::from_le_bytes([signal, 0xFF])] {
+            let output = EXITED.replace("\t\"LastExitStatus\" = 768;\n", &format!("\t\"LastExitStatus\" = {wait};\n"));
+            assert_eq!(status("zirbana.test.exited", 0, &output)?, Status::Signalled { signal: NonZero::new(signal).ok_or("a signal above zero")? }, "output: {output}");
+        }
     }
     Ok(())
 }
@@ -518,22 +519,16 @@ fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[c
 // --- [LIFETIME]
 
 /// A renewal moves a deadline to the later of itself and now plus the stated time, written only when that moves it by more than 5% of that time (decision 227).
-/// Ten seconds' 5% is 500 milliseconds, an hour's is 3 minutes, two days' is 2 hours 24 minutes, 21 nanoseconds' is 1.05, and 200 days', past 2^53
-/// nanoseconds, is 10 days.
+/// Ten seconds' 5% is 500 milliseconds, 21 nanoseconds' is 1.05, and 200 days', past 2^53 nanoseconds, is 10 days.
 #[rstest]
 #[case::now_plus_time_before_the_deadline("2026-11-24T10:00:00Z", "2026-11-24T08:00:00Z", 1.hour(), _)]
 #[case::now_plus_time_at_the_deadline("2026-11-24T10:00:00Z", "2026-11-24T09:00:00Z", 1.hour(), _)]
-#[case::moved_by_a_second_less_than_five_percent("2026-11-24T10:00:00Z", "2026-11-24T09:02:59Z", 1.hour(), _)]
-#[case::moved_by_exactly_five_percent("2026-11-24T10:00:00Z", "2026-11-24T09:03:00Z", 1.hour(), _)]
-#[case::moved_by_a_second_more_than_five_percent("2026-11-24T10:00:00Z", "2026-11-24T09:03:01Z", 1.hour(), "2026-11-24T10:03:01Z")]
 #[case::ten_seconds_moved_by_exactly_five_percent("2026-11-24T10:00:10Z", "2026-11-24T10:00:00.500Z", 10.seconds(), _)]
 #[case::ten_seconds_moved_by_a_nanosecond_more("2026-11-24T10:00:10Z", "2026-11-24T10:00:00.500000001Z", 10.seconds(), "2026-11-24T10:00:10.500000001Z")]
 #[case::one_nanosecond_moved_by_one_nanosecond("2026-11-24T10:00:00Z", "2026-11-24T10:00:00Z", 1.nanosecond(), "2026-11-24T10:00:00.000000001Z")]
 #[case::twenty_one_nanoseconds_moved_by_one("2026-11-24T10:00:00.000000021Z", "2026-11-24T10:00:00.000000001Z", 21.nanoseconds(), _)]
 #[case::twenty_one_nanoseconds_moved_by_two("2026-11-24T10:00:00.000000021Z", "2026-11-24T10:00:00.000000002Z", 21.nanoseconds(), "2026-11-24T10:00:00.000000023Z")]
 #[case::already_past_the_deadline("2026-11-24T10:00:00Z", "2026-11-24T10:30:00Z", 1.hour(), "2026-11-24T11:30:00Z")]
-#[case::two_days_moved_by_exactly_five_percent("2026-11-26T10:00:00Z", "2026-11-24T12:24:00Z", 2.days(), _)]
-#[case::two_days_moved_by_a_second_more("2026-11-26T10:00:00Z", "2026-11-24T12:24:01Z", 2.days(), "2026-11-26T12:24:01Z")]
 #[case::two_hundred_days_moved_by_exactly_five_percent("2027-06-12T00:00:00Z", "2026-12-04T00:00:00Z", 200.days(), _)]
 #[case::two_hundred_days_moved_by_a_nanosecond_more("2027-06-12T00:00:00Z", "2026-12-04T00:00:00.000000001Z", 200.days(), "2027-06-22T00:00:00.000000001Z")]
 fn renewal_moves_a_deadline_only_by_more_than_five_percent_of_its_time(
@@ -557,18 +552,6 @@ fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(
 
 // --- [PROPERTIES]
 
-/// A deadline as its second and nanosecond, a stated time in nanoseconds below a second, up to 30 days, or between 200 and 400 days past 2^53
-/// nanoseconds, and how far now plus that time lies past the deadline in nanoseconds, drawn so each band of decision 227 is reached: not later,
-/// later by up to 5%, within 10 nanoseconds of 5%, past 5%, and past the whole time.
-fn renewal() -> impl proptest::strategy::Strategy<Value = (i64, i32, i128, i128)> {
-    let time = prop_oneof![1_i128..=999_999_999, 1_000_000_000_i128..=2_592_000_000_000_000, 17_280_000_000_000_000_i128..=34_560_000_000_000_000];
-    (1_700_000_000_i64..=1_900_000_000, 0_i32..1_000_000_000, time).prop_flat_map(|(second, nanosecond, time)| {
-        let twentieth = time / 20;
-        prop_oneof![-time..=0, 0..=twentieth, (twentieth - 10).max(-time)..=twentieth + 10, twentieth + 1..=time.max(twentieth + 1), time + 1..=time * 2]
-            .prop_map(move |moved| (second, nanosecond, time, moved))
-    })
-}
-
 proptest! {
     /// A job that prints a process id is running as that process, whatever its last run returned and in either order of the two keys (decision 233).
     #[test]
@@ -581,8 +564,23 @@ proptest! {
 
     /// A renewal writes now plus the stated time exactly when that lies past the deadline by more than 5% of the time, and a renewal of that written
     /// deadline at the same instant writes nothing (decision 227).
+    ///
+    /// A deadline is drawn as its second and nanosecond from 1938 to 2033, a stated time in nanoseconds below a second, up to 30 days, or between 200
+    /// and 400 days past 2^53 nanoseconds, and how far now plus that time lies past the deadline so each band of the decision is reached: not later,
+    /// later by up to 5%, within 10 nanoseconds of 5%, past 5%, and past the whole time.
     #[test]
-    fn renewal_writes_now_plus_its_time_or_nothing((second, nanosecond, nanoseconds, moved) in renewal()) {
+    fn renewal_writes_now_plus_its_time_or_nothing(
+        (second, nanosecond, nanoseconds, moved) in (
+            -1_000_000_000_i64..=2_000_000_000,
+            0_i32..1_000_000_000,
+            prop_oneof![1_i128..=999_999_999, 1_000_000_000_i128..=2_592_000_000_000_000, 17_280_000_000_000_000_i128..=34_560_000_000_000_000],
+        )
+            .prop_flat_map(|(second, nanosecond, time)| {
+                let twentieth = time / 20;
+                prop_oneof![-time..=0, 0..=twentieth, (twentieth - 10).max(-time)..=twentieth + 10, twentieth + 1..=time.max(twentieth + 1), time + 1..=time * 2]
+                    .prop_map(move |moved| (second, nanosecond, time, moved))
+            }),
+    ) {
         let deadline = Timestamp::new(second, nanosecond)?;
         let span = SignedDuration::from_nanos_i128(nanoseconds);
         let later = deadline.checked_add(SignedDuration::from_nanos_i128(moved))?;

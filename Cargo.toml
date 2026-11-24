@@ -78,8 +78,13 @@ syn            = { version = "3.0.10", default-features = false, features = ["fu
 
 # --- [DOCKER]
 
-bollard       = { version = "=0.21.1", default-features = false, features = ["http", "pipe"] } # Docker Engine API over a Unix socket, `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
-bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }                   # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
+bollard       = { version = "=0.21.1", default-features = false }           # Docker Engine API through a custom transport, which needs no feature, and `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
+bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false } # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
+
+# --- [HTTP]
+
+hyper      = { version = "1.13.0", default-features = false, features = ["client", "http1"] } # HTTP/1 over one stream per request, the Docker transport's own connection
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }           # A tokio stream read and written as hyper's I/O
 
 # --- [HASH]
 

@@ -7,11 +7,12 @@
 //! - `start(docker: &zirbana_document::Docker, processors: NonZero<usize>, memory: NonZero<u64>, home: &Path) -> Invocation`: the `colima start`
 //!   of the guest `docker` of `local` sizes, on a Mac of `processors` processors and `memory` bytes whose user's home is `home`, as
 //!   `thread::available_parallelism` and `sysinfo`'s `total_memory` give them to the driver
-//! - `Invocation { arguments: Vec<String>, environment: BTreeMap<String, PathBuf> }`, deriving `Debug` and `PartialEq`: the arguments after the
+//! - `Invocation { arguments: Vec<String>, environment: BTreeMap<String, PathBuf> }`, deriving `Debug`: the arguments after the
 //!   program, `start` first, and the variables the engine's folder gives the command
-//! - `guest(docker: &zirbana_document::Docker, status: Option<&str>) -> Result<Guest, serde_json::Error>`: what the guest needs, from the text
-//!   `colima status --json --profile zirbana` printed, or `None` where it reported no running guest, decoding `cpu` and `memory` alone
-//! - `Guest::{Start, Unchanged, Restart}`, fieldless, deriving `Debug`, `Clone`, `Copy`, and `PartialEq`
+//! - `guest(docker: &zirbana_document::Docker, status: Option<&str>) -> Result<Guest, serde_path_to_error::Error<serde_json::Error>>`: what the
+//!   guest needs, from the text `colima status --json --profile zirbana` printed, or `None` where it reported no running guest, decoding `cpu`
+//!   and `memory` alone
+//! - `Guest::{Start, Unchanged, Restart}`, fieldless, deriving `Debug`, `PartialEq`, and `Eq`
 //!
 //! Arguments are compared whole as Colima reads them: `start`, then each flag with the value after it in one order, since no line orders a command's
 //! flags, `--activate=false` one argument since a boolean flag reads no value after it, and the value of `--memory` as the number it states, since
@@ -120,7 +121,7 @@ fn status(cpu: u16, memory: u64, disk: u64) -> String {
 #[case::no_local_row(r#"{"schema":"<version>","backend":"tools"}"#)]
 #[case::local_with_no_docker(include_str!("../fixtures/local-bare/document.json"))]
 fn guest_with_no_stated_size_takes_every_processor_and_half_the_memory_of_its_mac(#[case] document: &str) -> Result<(), Box<dyn Error>> {
-    let docker = golden(document)?.local.map(|local| local.docker).unwrap_or_default();
+    let docker = golden(document)?.local.map_or_default(|local| local.docker);
     // DESIGN [207] and SHAPE 03.4: a Mac of 14 processors and 36 GiB, with no `local` row or no `docker` in it.
     assert_eq!(read(&started(&docker, 14, 36)?.arguments)?, sized("14", "18"), "document: {document}");
     Ok(())
@@ -192,6 +193,7 @@ fn guest_that_does_not_run_is_started(#[case] fields: &str) -> Result<(), Box<dy
 #[case::more_memory_stated(r#""cpus":4,"memory":"8GiB""#, 4, 6 * GIB, 100 * GIB, Guest::Restart)]
 // Bytes, never GiB rounded (`phase-05-plan.md` 04.4[04]): a guest one byte short of 6 GiB differs.
 #[case::memory_a_byte_short(r#""memory":"6GiB""#, 4, 6_442_450_943, 100 * GIB, Guest::Restart)]
+#[case::memory_within_the_same_gibibyte(r#""memory":"6.5GiB""#, 4, 6 * GIB, 100 * GIB, Guest::Restart)]
 #[case::processors_stated_alone_differ(r#""cpus":6"#, 4, 6 * GIB, 100 * GIB, Guest::Restart)]
 #[case::memory_stated_alone_differs(r#""memory":"8GiB""#, 4, 6 * GIB, 100 * GIB, Guest::Restart)]
 // DESIGN [426]: Colima ran `'6GB'` as 5722 MiB and reported 5999951872 bytes (`research/this-computer.md` 05[21]).
