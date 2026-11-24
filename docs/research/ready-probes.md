@@ -35,29 +35,39 @@ Short names of each source, at its newest release on 2026-11-24:
 
 What ran on this computer, with containers removed after:
 
-| [INDEX] | [TRIAL]                                                                 | [RESULT]                                                                                                  |
-| :-----: | :---------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
-|  [01]   | `nc -z` from the Mac to a `traefik/whoami` bridge address, port 80      | Failed: the Mac reaches no container address                                                              |
-|  [02]   | `busybox sleep` published on `127.0.0.1::8080`, nothing listening       | `nc -z` from the Mac succeeded, `curl` got "Empty reply from server" (exit 52)                            |
-|  [03]   | Same port from the guest's loopback, then the bridge address            | Loopback accepted, bridge address refused: `docker-proxy` holds the published port and accepts            |
-|  [04]   | Bridge address of `whoami` from the guest, as a Linux host reaches it   | TCP open and HTTP 200                                                                                     |
-|  [05]   | `whoami` published on `127.0.0.1::80`, polled from the Mac              | Host forward answered 183 to 353 ms after `docker run` returned, HTTP 200 70 to 85 ms later               |
-|  [06]   | `curlimages/curl` container on the default bridge, to the address       | HTTP 200, 348 to 408 ms per probe with create, start, and removal                                         |
-|  [07]   | `curlimages/curl` with `--network container:<whoami>` to `127.0.0.1:80` | HTTP 200, 199 to 292 ms per probe; port 8080 of the silent container refused (exit 7)                     |
-|  [08]   | `docker exec` of `sh` in `whoami`                                       | "exec: \"sh\": executable file not found in $PATH"                                                        |
-|  [09]   | Static `busybox` (from `busybox:musl`) copied by `docker cp`, then exec | `wget` 146 to 391 ms and `nc -z` 127 ms per probe from the Mac; a closed port exits 1                     |
-|  [10]   | `docker cp` into a container with a read-only root file system          | "container rootfs is marked read-only"                                                                    |
-|  [11]   | `--health-cmd` with an exec list on `whoami`                            | Stored as `CMD-SHELL`, every run "stat /bin/sh: no such file or directory"                                |
-|  [12]   | `busybox:musl` as an image mount at `/.zp`, health check `CMD` `wget`   | Healthy at the first run, 0.5 s after start with `StartInterval` 0.5 s; the run took 52 ms                |
-|  [13]   | Same mount with `ReadonlyRootfs`, user 65534, health check `nc -z`      | Healthy, a 38 ms run, and one `health_status: healthy` event; Docker 29.5.2 warned "experimental feature" |
-|  [14]   | `ssh -F <lima>/ssh.config -W 172.17.0.3:80 lima-colima`, HTTP over it   | HTTP 200, 46 to 83 ms over Lima's open control connection, 305 to 510 ms with a new connection            |
-|  [15]   | Same to the silent container's port 8080                                | "Stdio forwarding request failed: Session open refused by peer"                                           |
-|  [16]   | `cat /proc/<pid>/net/tcp6` of `whoami` as the guest's user, uid 501     | Readable (mode 0444, owner root); one row with state `0A` (listen) on port `0050`                         |
-|  [17]   | `sudo nsenter -t <pid> -n curl http://127.0.0.1:80/` in the guest       | HTTP 200                                                                                                  |
+| [INDEX] | [TRIAL]                                                                                                            | [RESULT]                                                                                                                                                                                                             |
+| :-----: | :----------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `nc -z` from the Mac to a `traefik/whoami` bridge address, port 80                                                 | Failed: the Mac reaches no container address                                                                                                                                                                         |
+|  [02]   | `busybox sleep` published on `127.0.0.1::8080`, nothing listening                                                  | `nc -z` from the Mac succeeded, `curl` got "Empty reply from server" (exit 52)                                                                                                                                       |
+|  [03]   | Same port from the guest's loopback, then the bridge address                                                       | Loopback accepted, bridge address refused: `docker-proxy` holds the published port and accepts                                                                                                                       |
+|  [04]   | Bridge address of `whoami` from the guest, as a Linux host reaches it                                              | TCP open and HTTP 200                                                                                                                                                                                                |
+|  [05]   | `whoami` published on `127.0.0.1::80`, polled from the Mac                                                         | Host forward answered 183 to 353 ms after `docker run` returned, HTTP 200 70 to 85 ms later                                                                                                                          |
+|  [06]   | `curlimages/curl` container on the default bridge, to the address                                                  | HTTP 200, 348 to 408 ms per probe with create, start, and removal                                                                                                                                                    |
+|  [07]   | `curlimages/curl` with `--network container:<whoami>` to `127.0.0.1:80`                                            | HTTP 200, 199 to 292 ms per probe; port 8080 of the silent container refused (exit 7)                                                                                                                                |
+|  [08]   | `docker exec` of `sh` in `whoami`                                                                                  | "exec: \"sh\": executable file not found in $PATH"                                                                                                                                                                   |
+|  [09]   | Static `busybox` (from `busybox:musl`) copied by `docker cp`, then exec                                            | `wget` 146 to 391 ms and `nc -z` 127 ms per probe from the Mac; a closed port exits 1                                                                                                                                |
+|  [10]   | `docker cp` into a container with a read-only root file system                                                     | "container rootfs is marked read-only"                                                                                                                                                                               |
+|  [11]   | `--health-cmd` with an exec list on `whoami`                                                                       | Stored as `CMD-SHELL`, every run "stat /bin/sh: no such file or directory"                                                                                                                                           |
+|  [12]   | `busybox:musl` as an image mount at `/.zp`, health check `CMD` `wget`                                              | Healthy at the first run, 0.5 s after start with `StartInterval` 0.5 s; the run took 52 ms                                                                                                                           |
+|  [13]   | Same mount with `ReadonlyRootfs`, user 65534, health check `nc -z`                                                 | Healthy, a 38 ms run, and one `health_status: healthy` event; Docker 29.5.2 warned "experimental feature"                                                                                                            |
+|  [14]   | `ssh -F <lima>/ssh.config -W 172.17.0.3:80 lima-colima`, HTTP over it                                              | HTTP 200, 46 to 83 ms over Lima's open control connection, 305 to 510 ms with a new connection                                                                                                                       |
+|  [15]   | Same to the silent container's port 8080                                                                           | "Stdio forwarding request failed: Session open refused by peer"                                                                                                                                                      |
+|  [16]   | `cat /proc/<pid>/net/tcp6` of `whoami` as the guest's user, uid 501                                                | Readable (mode 0444, owner root); one row with state `0A` (listen) on port `0050`                                                                                                                                    |
+|  [17]   | `sudo nsenter -t <pid> -n curl http://127.0.0.1:80/` in the guest                                                  | HTTP 200                                                                                                                                                                                                             |
+|  [18]   | `curl --retry 6 --retry-connrefused --retry-max-time 6 telnet://127.0.0.1:80` in the namespace of `traefik/whoami` | Exit 28 after 7.4 s with connect time `0.000140` and 3 retries, and the same with `--retry-all-errors`: curl counts the timeout by which `telnet://` passes as transient                                             |
+|  [19]   | Same with `-T /dev/null`                                                                                           | Exit 28 after 1.2 s: an open port still holds the transfer                                                                                                                                                           |
+|  [20]   | `until nc -z -w 1 127.0.0.1 <port>` bounded by its own `date +%s`, in BusyBox `sh` of the pinned `curlimages/curl` | Open port 0.1 s, a port that accepts and closes 0.1 s, one opened 3 s late 3.2 s, all exit 0; nothing listening exit 1 after 6.1 s; a reset port exit 0                                                              |
+|  [21]   | BusyBox `timeout 6 sh -c '<loop>'` as a container's command                                                        | Ran past 180 s until removed: `timeout` runs the loop as PID 1, which ignores `SIGTERM`                                                                                                                              |
+|  [22]   | `curl telnet://` against a port that accepts and closes, and one that resets after accepting                       | Exit 0 with connect time `0.000071`, and exit 56 `Recv failure: Connection reset by peer` with `0.000066`                                                                                                            |
+|  [23]   | `curl --write-out '%{time_connect}' telnet://` to a server that greets, with no `--output`                         | Greeting lands on standard output before the connect time, and `--output /dev/null` leaves the connect time alone                                                                                                    |
+|  [24]   | `curl http://127.0.0.1:80<path>` to `whoami`, paths holding `[`, `]`, `{`, `}`                                     | Without `--globoff`, `/a{b,c}` and `/a[1-2]` sent a request per expansion and `/x[y]`, `/x[`, `/x{`, `/q?a[0]=1` exited 3; with it each path was one request, `{` and `}` percent-encoded and `[` and `]` as written |
+|  [25]   | `--retry-max-time` of `0.5`, `2.5`, `0`, `0.0001`, and `0.001` against a refused port                              | 1 retry in 1.1 s, 3 in 3.1 s, no limit, no limit past 236 s, and a stop after 1.1 s: curl reads decimals to the millisecond and less as none                                                                         |
+|  [26]   | `--retry 2147483648` with `--retry-max-time 2`                                                                     | Accepted, and stopped after 2 retries: the count bounds nothing once the time is stated                                                                                                                              |
 
 Contents of images that a catalog member or a consumer can run (`run`, `command -v` through `sh`):
 - `postgres:19-trixie` and `valkey/valkey:9.2.0` hold `sh` and `bash`, and neither `curl`, `wget`, nor `nc`
 - `chrislusf/seaweedfs:4.55` holds `sh`, `curl`, `wget`, and `nc`
+- `curlimages/curl` at the pin of decision [223] is curl 8.23.0 on Alpine 3.24.3 with BusyBox 1.37.0, user `curl_user` (uid 100), entrypoint `/entrypoint.sh`, and holds `sh`, `nc` with `-z`, `date`, `sleep`, and `timeout`
 - `traefik/whoami`, `gcr.io/distroless/static-debian13:nonroot`, and `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled` start no `sh`
 
 ## [03]-[DOCKER]
@@ -141,18 +151,18 @@ A short-lived container on the probed container's Docker network that makes the 
 
 A container started with `network_mode: container:<id>` that probes `127.0.0.1`.
 
-| [INDEX] | [ROW]        | [FACT]                                                                                       |
-| :-----: | :----------- | :------------------------------------------------------------------------------------------- |
-|  [01]   | Mac, Linux   | Works with no route and no published port, for a shell-less image too (trial [07])           |
-|  [02]   | Machine      | Works the same through the forwarded Docker socket                                           |
-|  [03]   | Cluster      | No Docker; an ephemeral container of a pod shares its namespace                              |
-|  [04]   | Image        | Nothing of the probed image; a probe image on each daemon                                    |
-|  [05]   | Container    | None, and it works for a container on any network, `none` included, while it runs            |
-|  [06]   | Per probe    | 199 to 292 ms in trial [07]                                                                  |
-|  [07]   | `within`     | The engine's own deadline over repeated runs                                                 |
-|  [08]   | Failed probe | Exit code: `curl` exit 7 for a refused port, 22 for an HTTP status of 400 or above with `-f` |
-|  [09]   | Member       | `create_container` with `HostConfig::network_mode` `container:<id>`, then as section 04.2    |
-|  [10]   | Repository   | As section 04.2                                                                              |
+| [INDEX] | [ROW]        | [FACT]                                                                                                                              |
+| :-----: | :----------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Mac, Linux   | Works with no route and no published port, for a shell-less image too (trial [07])                                                  |
+|  [02]   | Machine      | Works the same through the forwarded Docker socket                                                                                  |
+|  [03]   | Cluster      | No Docker; an ephemeral container of a pod shares its namespace                                                                     |
+|  [04]   | Image        | Nothing of the probed image; a probe image on each daemon                                                                           |
+|  [05]   | Container    | None, and it works for a container on any network, `none` included, while it runs                                                   |
+|  [06]   | Per probe    | 199 to 292 ms in trial [07]                                                                                                         |
+|  [07]   | `within`     | The engine's own deadline over repeated runs                                                                                        |
+|  [08]   | Failed probe | Exit code: `curl` exit 7 for a refused port, 22 for an HTTP status of 400 or above with `-f`, and `nc -z` exit 1 for a refused port |
+|  [09]   | Member       | `create_container` with `HostConfig::network_mode` `container:<id>`, then as section 04.2                                           |
+|  [10]   | Repository   | As section 04.2                                                                                                                     |
 
 ### [04.4]-[PROBE_PROGRAM_IN_THE_CONTAINER]
 

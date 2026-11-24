@@ -537,6 +537,13 @@ Docker driver:
 - `bollard` 0.21.1 covers containers, health, events, logs, stats, networks, volumes, images, and exec with `default-features = false` and `pipe`, in 67 lockfile entries and no second version alone
 - Its models follow Engine API 1.53, the daemon of 29.10.0 serves 1.57 and accepts 1.40 and above, and `negotiate_version` moves only down
 - `build_image` panics with no body, and its body is an archive
+- `testcontainers` 0.28.0 turns on `bollard`'s `buildkit_providerless` and `time` (`testcontainers/Cargo.toml:20`), which `deny.toml` refuses, and `testcontainers-modules` 0.15.0 brings a second `bollard`
+
+HTTPS fetch, from a scratch binary over `hyper` 1.13.0, `hyper-util` 0.1.21, `hyper-rustls` 0.27.10 at `http1`, `native-tokio`, and `aws-lc-rs`, and `tokio` 1.54.1, built with `cargo build --release --target <musl target>` and `rust-lld` as linker on this Mac:
+- `aws-lc-sys` 0.47.0, under `aws-lc-rs` 1.19.0, needs a C compiler for the target: with none, both musl targets fail on `failed to find tool "aarch64-linux-musl-gcc"` and `"x86_64-linux-musl-gcc"`, and Apple clang fails on `'stdlib.h' file not found`, since a Mac holds no musl headers
+- Zig 0.17.1 as `CC_<target>` builds both, through a wrapper per target that drops Rust's `--target=` for `-target <arch>-linux-musl`, which zig parses, and passes `-fno-sanitize=undefined`, since zig turns on UBSan for files aws-lc builds at `-O0` and `rust-lld` then fails on `__ubsan_handle_type_mismatch_v1`; `AR_<target>` is `zig ar`
+- Both binaries fetched over HTTPS in `gcr.io/distroless/static-debian13:nonroot`, the amd64 one under emulation, at 3.7 MB and 5.0 MB stripped, and `cargo deny check` passed the graph
+- `rustls-graviola` 0.4.0 over `graviola` 0.4.5 builds both targets with no C compiler and passes `cargo deny`, and its amd64 binary panics on a CPU without `adx`, `aes`, `avx`, `avx2`, `bmi1`, and `pclmulqdq` (`graviola-0.4.5/src/low/x86_64/cpu.rs:229`)
 
 Colima:
 - Colima's newest release is v0.10.3 of 2026-06-04, the release `DESIGN.md` cites

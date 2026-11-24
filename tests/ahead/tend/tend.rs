@@ -1,8 +1,8 @@
 //! What one sweep of `tend` removes, from every object the driver listed by label, the deadline files and engine copies it read, the sockets that
 //! answered, and one instant, with no definition read, no socket opened, and no Docker.
 //!
-//! Written ahead of its code from `DESIGN.md` sections 08.5 and 11, decisions [212], [223], [226], [241], [248], and [252] of its section 16, and
-//! `research/phase-05-plan.md` section 03 row [09] and section 04.9. The interface these tests call:
+//! Written ahead of its code from `DESIGN.md` sections 08.5 and 11, decisions [212], [223], [226], [241], [248], [252], and [432] of its section
+//! 16, and `research/phase-05-plan.md` section 03 row [09] and section 04.9. The interface these tests call:
 //! - `zirbana_planner::tend::Observed { containers: Vec<ContainerSummary>, networks: Vec<Network>, volumes: Vec<Volume>, deadlines:
 //!   BTreeMap<String, Record>, answered: BTreeSet<String>, copies: BTreeSet<String>, named: BTreeSet<String> }`, deriving `Debug` and `Default`:
 //!   the objects of `bollard_stubs::models` as Docker lists them, each deadline file by its container's name with no `/`, each engine version whose
@@ -16,11 +16,12 @@
 //!
 //! What a sweep removes (decision [252], the plan's 04.9), each decided by one field of one object:
 //! - A container labelled `zirbana.lifetime=expiring`, of any project (the plan's 04.9 row [03]), whose deadline is past `now`: the deadline of its
-//!   file where one is held, and its `zirbana.deadline` label otherwise (section 11), a deadline at `now` itself being no past
+//!   file where one is held, and its `zirbana.deadline` label otherwise (section 11), a deadline at `now` itself being no past, and one with no
+//!   file and no label that reads as an RFC 3339 instant taken as past (decision [432])
 //! - A container, network, or volume labelled `zirbana.session` whose `zirbana.engine` names a version absent from `answered`: a socket refused or
 //!   unanswered within one second (the plan's 04.9 row [01]), which the driver tries
 //! - A container labelled `zirbana.project=probe` (decision [223]) created before the previous sweep, 15 minutes before `now` (the plan's 04.9 row
-//!   [02]), a helper created at that instant itself staying
+//!   [02]), a helper created at that instant itself staying, compared in whole seconds, as `ContainerSummary::created` counts them
 //! - An own copy whose version no job names (decision [241])
 //! - Nothing else
 //!
@@ -28,7 +29,6 @@
 //! anonymous volumes (the plan's 04.7 row [04]), and the second half of trial [03].
 //!
 //! Left open by the specs and the accepted picks, and tested nowhere here:
-//! - An expiring container with no `zirbana.deadline` label and no file, or a label that is no RFC 3339 instant
 //! - A deadline file earlier than its container's label, which no renewal writes
 //! - Removal of the deadline file of a removed container, and of a file whose container is gone
 //! - An object labelled `zirbana.session` with no `zirbana.engine` label
@@ -129,6 +129,15 @@ fn removing(containers: &[&str]) -> Sweep { Sweep { containers: set(containers),
     },
     removing(&["expiring"])
 )]
+// A loss fails toward removal (section 11, DESIGN [432]): no label and no file, or a label that reads as no instant, is past.
+#[case::no_label_and_no_file(
+    Observed {
+        containers: vec![container("expiring", "zirbana.tools.local.search", &[("zirbana.project", "tools.local"), ("zirbana.lifetime", "expiring")], YEAR_AGO)],
+        ..Observed::default()
+    },
+    removing(&["expiring"])
+)]
+#[case::label_unreadable_and_no_file(Observed { containers: vec![expiring("soon")], ..Observed::default() }, removing(&["expiring"]))]
 // The lifetime decides alone: a stable container's past deadline label removes nothing (the plan's 04.9[03]).
 #[case::stable_with_a_past_deadline_label(
     Observed {

@@ -1,41 +1,34 @@
 //! The pure half of Colima on a Mac: the arguments and the folders of the `colima start` that runs the engine's guest, and whether a guest that runs
 //! is left, restarted for a stated size, or started, with no program fetched, no command run, and no variable read.
 //!
-//! Written ahead of its code from `DESIGN.md` section 07.1, decisions [125], [205] to [208], and [210] of its section 16, the `docker` field of
-//! `local` in `SHAPE.md` section 03.4, `research/this-computer.md` section 05, and the picks of `research/phase-05-plan.md` section 04.4 rows [03]
-//! and [04], with the probe of its section 05.2 row [08]. The interface these tests call, in `zirbana_planner::colima`:
+//! Written ahead of its code from `DESIGN.md` section 07.1, decisions [125], [205] to [208], [210], [426], and [427] of its section 16, the `docker`
+//! field of `local` in `SHAPE.md` section 03.4, `research/this-computer.md` section 05, and the picks of `research/phase-05-plan.md` section 04.4
+//! rows [03], [04], and [08] to [12], with the probe of its section 05.2 row [08]. The interface these tests call, in `zirbana_planner::colima`:
 //! - `start(docker: &zirbana_document::Docker, processors: NonZero<usize>, memory: NonZero<u64>, home: &Path) -> Invocation`: the `colima start`
 //!   of the guest `docker` of `local` sizes, on a Mac of `processors` processors and `memory` bytes whose user's home is `home`, as
 //!   `thread::available_parallelism` and `sysinfo`'s `total_memory` give them to the driver
 //! - `Invocation { arguments: Vec<String>, environment: BTreeMap<String, PathBuf> }`, deriving `Debug` and `PartialEq`: the arguments after the
 //!   program, `start` first, and the variables the engine's folder gives the command
-//! - `guest(docker: &zirbana_document::Docker, status: Option<&str>) -> Result<Guest, _>`: what the guest needs, from the text
-//!   `colima status --json --profile zirbana` printed, or `None` where it reported no running guest
+//! - `guest(docker: &zirbana_document::Docker, status: Option<&str>) -> Result<Guest, serde_json::Error>`: what the guest needs, from the text
+//!   `colima status --json --profile zirbana` printed, or `None` where it reported no running guest, decoding `cpu` and `memory` alone
 //! - `Guest::{Start, Unchanged, Restart}`, fieldless, deriving `Debug`, `Clone`, `Copy`, and `PartialEq`
-//! - Each error implements `core::error::Error`
 //!
 //! Arguments are compared whole as Colima reads them: `start`, then each flag with the value after it in one order, since no line orders a command's
 //! flags, `--activate=false` one argument since a boolean flag reads no value after it, and the value of `--memory` as the number it states, since
-//! Colima reads a float of GiB (`colima cmd/start.go:189`).
+//! Colima reads a float of GiB (`colima cmd/start.go:189`). A memory reaches `--memory` as its bytes rounded down to a whole MiB, in GiB with every
+//! digit that needs, and a status is compared with those rounded bytes (decision [426]).
 //!
 //! The driver reads a guest that is not running from the status command itself: on this Mac under Colima 0.10.3, `colima status --json` of a
 //! profile with no running guest exited 1 and wrote `level=fatal msg="colima [profile=<profile>] is not running"` to standard error, which the driver
 //! passes as `None`.
 //!
 //! Owed elsewhere, and tested nowhere here:
-//! - The agent `zirbana.colima` of `start: 'login'` (decision [209]), a property list of `planner::supervisor`
+//! - The agent `zirbana.colima` of `start: 'login'` (decision [209]), a property list of `planner::supervisor` whose `ProgramArguments` are
+//!   `<home>/.zirbana/bin/colima`, the `arguments` of `start`, and `--foreground`
+//! - A guest whose Docker refuses the engine's API version, planned as a replacement (decision [429]), which the transport's refusal decides
 //! - The fetch of `colima`, `lima`, and `docker` at their pins, the folders created before the first call, the lock of `colima/start.lock`, and the
 //!   `PATH` holding the engine's `bin/` first (decision [206], section 04.4 rows [01], [02], [05]): the driver's, since the rest of that `PATH` is
 //!   the caller's variable
-//!
-//! Left open by the specs and the picks, and tested nowhere here:
-//! - Half a Mac's memory, or a stated `memory`, that is no whole count of GiB, and how `--memory` writes it
-//! - A stated `memory` in decimal units (`'6GB'`), which no float of GiB reaches byte for byte, so the guest Colima starts reports another count of
-//!   bytes, and decision [210] restarts it on every command
-//! - A stated `cpus` past the Mac's processors, or a `memory` past its memory, refused or passed to Colima
-//! - Whether `start: 'login'` changes the arguments of a first start, since the agent of decision [209] runs `colima start` with no size
-//! - Whether `--runtime docker` is stated, Colima's own default
-//! - A status the planner cannot read, missing `cpu` or `memory`, or holding other text
 
 use core::error::Error;
 use core::num::NonZero;
@@ -91,10 +84,18 @@ fn read(arguments: &[String]) -> Result<(String, Flags), Box<dyn Error>> {
 }
 
 /// The arguments of a start of the guest at these processors and GiB, read as Colima reads them (decisions [206] and [207], `phase-05-plan.md`
-/// 04.4[03]): profile `zirbana`, no Docker context made current, Colima's 100 GiB disk, the `vz` type, and no mount.
+/// 04.4[03]): profile `zirbana`, no Docker context made current, Colima's 100 GiB disk, the `vz` type, the `docker` runtime, and no mount.
 fn sized(cpus: &str, gib: &str) -> (String, Flags) {
-    let pairs =
-        [("--profile", Some("zirbana")), ("--activate=false", None), ("--cpus", Some(cpus)), ("--memory", Some(gib)), ("--disk", Some("100")), ("--vm-type", Some("vz")), ("--mount", Some("none"))];
+    let pairs = [
+        ("--profile", Some("zirbana")),
+        ("--activate=false", None),
+        ("--cpus", Some(cpus)),
+        ("--memory", Some(gib)),
+        ("--disk", Some("100")),
+        ("--vm-type", Some("vz")),
+        ("--runtime", Some("docker")),
+        ("--mount", Some("none")),
+    ];
     let mut flags = pairs.map(|(flag, value)| (flag.to_owned(), value.map(str::to_owned))).to_vec();
     flags.sort();
     ("start".to_owned(), flags)
@@ -130,6 +131,8 @@ fn guest_with_no_stated_size_takes_every_processor_and_half_the_memory_of_its_ma
 #[case::sixteen_gibibytes(16, "8")]
 #[case::sixty_four_gibibytes(64, "32")]
 #[case::one_hundred_twenty_eight_gibibytes(128, "64")]
+// DESIGN [426]: 4.5 GiB is a whole count of MiB, written with every digit it needs.
+#[case::an_odd_mac(9, "4.5")]
 fn half_the_memory_of_each_mac_reaches_colima_in_gibibytes(#[case] gib: u64, #[case] half: &str) -> Result<(), Box<dyn Error>> {
     // DESIGN [207] and `phase-05-plan.md` 04.4[03]: half the Mac's memory as GiB.
     assert_eq!(read(&started(&Docker::default(), 8, gib)?.arguments)?, sized("8", half), "a Mac of 8 processors and {gib} GiB");
@@ -142,6 +145,10 @@ fn half_the_memory_of_each_mac_reaches_colima_in_gibibytes(#[case] gib: u64, #[c
 #[case::memory_alone(r#""memory":"8GiB""#, "14", "8")]
 #[case::memory_as_a_count_of_bytes(r#""memory":"8589934592""#, "14", "8")]
 #[case::both(r#""cpus":4,"memory":"8GiB""#, "4", "8")]
+// DESIGN [426]: 6e9 bytes are 5722 MiB rounded down, 5722/1024 GiB.
+#[case::memory_in_decimal_units(r#""memory":"6GB""#, "14", "5.587890625")]
+// DESIGN [426]: 6 GiB and 56 bytes round down to 6144 MiB.
+#[case::memory_of_a_fraction_of_a_mebibyte(r#""memory":"6442451000""#, "14", "6")]
 fn stated_size_replaces_the_size_of_its_mac(#[case] fields: &str, #[case] cpus: &str, #[case] gib: &str) -> Result<(), Box<dyn Error>> {
     // DESIGN [207]: each of `cpus` and `memory` replaces its own default alone, on a Mac of 14 processors and 36 GiB.
     assert_eq!(read(&started(&docker(fields)?, 14, 36)?.arguments)?, sized(cpus, gib), "docker: {{{fields}}}");
@@ -187,11 +194,24 @@ fn guest_that_does_not_run_is_started(#[case] fields: &str) -> Result<(), Box<dy
 #[case::memory_a_byte_short(r#""memory":"6GiB""#, 4, 6_442_450_943, 100 * GIB, Guest::Restart)]
 #[case::processors_stated_alone_differ(r#""cpus":6"#, 4, 6 * GIB, 100 * GIB, Guest::Restart)]
 #[case::memory_stated_alone_differs(r#""memory":"8GiB""#, 4, 6 * GIB, 100 * GIB, Guest::Restart)]
+// DESIGN [426]: Colima ran `'6GB'` as 5722 MiB and reported 5999951872 bytes (`research/this-computer.md` 05[21]).
+#[case::memory_in_decimal_units_as_colima_ran_it(r#""memory":"6GB""#, 4, 5_999_951_872, 100 * GIB, Guest::Unchanged)]
+// `--memory 6.5` reported 6979321856 bytes (`research/this-computer.md` 05[21]).
+#[case::half_a_gibibyte(r#""memory":"6.5GiB""#, 4, 6_979_321_856, 100 * GIB, Guest::Unchanged)]
 fn running_guest_is_restarted_for_each_stated_size_it_lacks(#[case] fields: &str, #[case] cpu: u16, #[case] memory: u64, #[case] disk: u64, #[case] want: Guest) -> Result<(), Box<dyn Error>> {
     let printed = status(cpu, memory, disk);
     // DESIGN [210]: a stated `cpus` or `memory` that differs from what `colima status --json` reports is a restart.
     assert_eq!(guest(&docker(fields)?, Some(&printed))?, want, "docker: {{{fields}}}, status: {printed}");
     Ok(())
+}
+
+#[rstest]
+#[case::no_field("{}")]
+#[case::memory_missing(&status(4, 6 * GIB, 100 * GIB).replace(r#","memory":6442450944"#, ""))]
+#[case::other_text(r#"level=fatal msg="colima [profile=zirbana] is not running""#)]
+fn status_the_planner_cannot_read_fails(#[case] printed: &str) {
+    // `phase-05-plan.md` 04.4[12]: a status missing `cpu` or `memory`, or no JSON, fails as `serde_json` decodes it.
+    assert!(guest(&Docker::default(), Some(printed)).is_err(), "status: {printed}");
 }
 
 // --- [PROPERTIES]

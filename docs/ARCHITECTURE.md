@@ -247,7 +247,7 @@ How a definition runs, with no host for any language inside the engine:
 - That process listens on a Unix socket in the engine's folder
 - A declaring package starts an engine child, `zirbana session attach`, which holds the connection and speaks the same form over its stdio
 - That process is keyed by engine version, counts connections per session label, removes by label after the last closes, and exits when idle
-- Module `session` of the binary is that process, and Testcontainers' Ryuk and Aspire's detached orchestrator are its precedent `[B]`
+- Commands `session serve` and `session attach` of the binary are that process, over the label and counts of `planner::session`, and Testcontainers' Ryuk and Aspire's detached orchestrator are its precedent `[B]`
 - Engine serves its operations to agents as MCP tools, each request alone
 - Revision 2026-07-28 of the Model Context Protocol is stateless: no `initialize` handshake, `server/discover` required, and logs to stderr `[V]`
 - Node strips types from a project's own files and refuses files under `node_modules`, and a declaring package is published as JavaScript with type declarations
@@ -384,7 +384,7 @@ zirbana
 │   ├── document        # the document type, its slots over catalog and providers, and decode
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
 │   ├── codegen         # per language: builders of a declaring package, code an app reads
-│   ├── zirbana         # the binary: src/commands, then check, session, mcp, and lifetimes as each gains code
+│   ├── zirbana         # the binary: src/commands, then check, mcp, and lifetimes as each gains code
 │   ├── worker          # poll and complete on serialized messages, stores, decisions, the Rust API; published
 │   └── worker-c        # the C interface over worker
 ├── packages
@@ -468,9 +468,11 @@ flowchart BT
     planner --> resolver
     executor["executor"] --> types
     executor --> planner
+    executor --> drivers
     store["store"] --> types
     drivers["drivers"] --> types
     drivers --> store
+    drivers --> planner
     codegen["codegen"] --> types
     zirbana["zirbana, the binary"] --> resolver
     zirbana --> executor
@@ -489,8 +491,9 @@ flowchart BT
 - `planner` holds Docker's request bodies through `bollard-stubs`, the models crate `bollard` re-exports, at the exact release `bollard` pins
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client `[R]`
 - `drivers` alone names `bollard`, beside the trials of `live-tests`
+- `executor` hands each change of the plan to `drivers` as the planner's own value, whose Docker bodies are `bollard`'s models by re-export, and `drivers` turns it into its calls
 - `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen` and `document`, which names each crate that owns option types
-- No worker crate uses an engine crate and the reverse, the `tests` package alone may use both, and no package uses both a worker crate and `drivers`
+- No worker crate uses an engine crate and the reverse, the `tests` package may use both, and `live-tests` alone uses a worker crate and `drivers`, so a store is tested on real Docker
 
 ### [06.4]-[RULES]
 
