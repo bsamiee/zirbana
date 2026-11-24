@@ -4,6 +4,7 @@ pnpm = "12.23.0"
 python = "3.15.2"
 uv = "0.13.9"
 dotnet = "11.0.100"
+zig = "0.17.1" # C compiler of each musl build, which aws-lc-sys needs
 
 [env]
 _.path = ["{{env.HOME}}/.cargo/bin"] # rustup's own cargo ahead of mise's shim, which fails inside the Git checkout of the lint library and reads no `rust-toolchain.toml`

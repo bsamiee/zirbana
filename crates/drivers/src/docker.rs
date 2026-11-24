@@ -28,6 +28,7 @@ use zirbana_types::Name;
 use self::probe::{Unready, ready};
 
 pub mod deadline;
+pub mod install;
 pub mod probe;
 
 /// What Docker refuses the engine, or fails at.
