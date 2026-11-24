@@ -86,7 +86,7 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
         (Field::Attempts, &[Launchd], |keep| matches!(keep.attempts, Attempts::Count(_))),
         (Field::Ready, &[Docker, Launchd], |keep| matches!(keep.ready, Some(Ready::Notify))),
         (Field::Ready, &[Docker, Launchd, Systemd], |keep| matches!(&keep.ready, Some(Ready::Http(probe)) if probe.http.port.is_none())),
-        (Field::Within, &[Docker], |keep| matches!(&keep.ready, Some(Ready::Exec(ExecProbe { exec: _, within: Some(within) })) if within.as_ref().as_nanos() >= 1 << 53)),
+        (Field::Within, &[Docker], |keep| matches!(&keep.ready, Some(Ready::Exec(ExecProbe { exec: _, within })) if within.as_ref().as_nanos() >= 1 << 53)),
         (Field::Signal, &[Launchd], |keep| keep.stop.signal.is_some_and(|signal| signal != Signal::Term)),
     ];
     // Each field of a daemon that its supervisor refuses by more than `keep`, by DESIGN 08.2 and 08.3: launchd decides boot by the scope, and

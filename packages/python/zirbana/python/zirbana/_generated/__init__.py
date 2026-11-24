@@ -165,7 +165,7 @@ class ExecProbe(TypedDict):
     exec: Sequence[str]
     """Command that succeeds."""
     within: NotRequired[Duration | None]
-    """How long a start may take to succeed."""
+    """How long a start may take to succeed: 60 seconds unless stated."""
 
 type _FilesFolder = str
 type _FilesFrom = Base
@@ -181,7 +181,7 @@ class HttpProbe(TypedDict):
     http: Http
     """Where the request goes."""
     within: NotRequired[Duration | None]
-    """How long a start may take to answer."""
+    """How long a start may take to answer: 60 seconds unless stated."""
 
 class Image(TypedDict):
     """An image a consumer builds by its own means, the one escape from the bases."""
@@ -358,7 +358,7 @@ class TcpProbe(TypedDict):
     tcp: int
     """Port that accepts."""
     within: NotRequired[Duration | None]
-    """How long a start may take to accept."""
+    """How long a start may take to accept: 60 seconds unless stated."""
 
 def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.

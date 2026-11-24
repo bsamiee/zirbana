@@ -495,15 +495,8 @@
           "minItems": 1
         },
         "within": {
-          "description": "How long a start may take to succeed.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Duration"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "How long a start may take to succeed: 60 seconds unless stated.",
+          "$ref": "#/$defs/Duration"
         }
       },
       "additionalProperties": false,
@@ -549,15 +542,8 @@
           "$ref": "#/$defs/Http"
         },
         "within": {
-          "description": "How long a start may take to answer.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Duration"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "How long a start may take to answer: 60 seconds unless stated.",
+          "$ref": "#/$defs/Duration"
         }
       },
       "additionalProperties": false,
@@ -1250,15 +1236,8 @@
           "minimum": 1
         },
         "within": {
-          "description": "How long a start may take to accept.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Duration"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "How long a start may take to accept: 60 seconds unless stated.",
+          "$ref": "#/$defs/Duration"
         }
       },
       "additionalProperties": false,

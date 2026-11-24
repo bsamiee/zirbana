@@ -139,7 +139,7 @@ export type Duration = string;
 export type ExecProbe = {
     /** Command that succeeds. */
     readonly exec: readonly [string, ...ReadonlyArray<string>];
-    /** How long a start may take to succeed. */
+    /** How long a start may take to succeed: 60 seconds unless stated. */
     readonly within?: Duration;
 };
 
@@ -158,7 +158,7 @@ export type Http = string;
 export type HttpProbe = {
     /** Where the request goes. */
     readonly http: Http;
-    /** How long a start may take to answer. */
+    /** How long a start may take to answer: 60 seconds unless stated. */
     readonly within?: Duration;
 };
 
@@ -316,7 +316,7 @@ export type Structure = {
 export type TcpProbe = {
     /** Port that accepts. */
     readonly tcp: number;
-    /** How long a start may take to accept. */
+    /** How long a start may take to accept: 60 seconds unless stated. */
     readonly within?: Duration;
 };
 

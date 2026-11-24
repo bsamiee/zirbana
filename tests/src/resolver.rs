@@ -120,7 +120,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
             start: Start::Boot,
             restart: Restart::Always,
             attempts: Attempts::Unlimited,
-            ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Some(Duration::try_from(30.seconds())?) })),
+            ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(30.seconds())? })),
             stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(1.minute())? },
         },
     };
@@ -193,20 +193,20 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 )]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":7700}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: None })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, .. })), ..kept })
 )]
 #[case::ready_on_a_request_to_a_stated_port(
     r#","keep":{"ready":{"http":":7700/health"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: None })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, .. })), ..kept })
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["true"]}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: None })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], .. })), ..kept })
 )]
 #[case::ready_on_a_command_within_a_time(
     r#","keep":{"ready":{"exec":["true"],"within":"30s"}}"#,
     |kept: Keep| {
-        let within = Some(Duration::try_from(30.seconds())?);
+        let within = Duration::try_from(30.seconds())?;
         Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within })), ..kept })
     }
 )]
@@ -218,17 +218,17 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 #[case::ready_on_a_command_within_the_last_nanosecond_docker_counts(
     r#","keep":{"ready":{"exec":["true"],"within":"9007199254740991ns"}}"#,
     |kept: Keep| {
-        let within = Some(Duration::try_from(9_007_199_254_740_991_i64.nanoseconds())?);
+        let within = Duration::try_from(9_007_199_254_740_991_i64.nanoseconds())?;
         Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within })), ..kept })
     }
 )]
 #[case::ready_on_a_command_within_104_days(
     r#","keep":{"ready":{"exec":["true"],"within":"104d"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: Some(Duration::try_from(104.days())?) })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: Duration::try_from(104.days())? })), ..kept })
 )]
 #[case::ready_on_a_port_past_what_docker_counts(
     r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Some(Duration::try_from(105.days())?) })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(105.days())? })), ..kept })
 )]
 fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
     #[case] fields: &str,
@@ -352,28 +352,28 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":9100}}"#,
     |kept: Resolved| {
-        let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: None });
+        let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, .. });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_request_to_a_stated_port(
     r#","keep":{"ready":{"http":":9100/metrics"}}"#,
     |kept: Resolved| {
-        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: None });
+        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, .. });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["sync","--check"]}}"#,
     |kept: Resolved| {
-        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: None });
+        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], .. });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_command_past_what_docker_counts(
     r#","keep":{"ready":{"exec":["sync","--check"],"within":"105d"}}"#,
     |kept: Resolved| {
-        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: Some(Duration::try_from(105.days())?) });
+        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: Duration::try_from(105.days())? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
@@ -581,8 +581,8 @@ proptest! {
         attempts in option::of(prop_oneof![Just(Attempts::Unlimited), any::<NonZero<u32>>().prop_map(Attempts::Count)]),
         ready in option::of(select(vec![
             (r#""notify""#, Ready::Notify),
-            (r#"{"tcp":5432}"#, Ready::Tcp(TcpProbe { tcp: const { NonZero::new(5432).unwrap() }, within: None })),
-            (r#"{"exec":["true"]}"#, Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: None })),
+            (r#"{"tcp":5432}"#, Ready::Tcp(TcpProbe { tcp: const { NonZero::new(5432).unwrap() }, .. })),
+            (r#"{"exec":["true"]}"#, Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], .. })),
         ])),
         signal in option::of(select(&[
             ("HUP", Signal::Hup), ("INT", Signal::Int), ("QUIT", Signal::Quit), ("KILL", Signal::Kill),

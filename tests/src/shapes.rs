@@ -68,7 +68,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                 lifetime: Lifetime::Stable,
                 keep: Keep {
                     restart: Some(Restart::Always),
-                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, within: None })),
+                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, .. })),
                     ..Keep::default()
                 },
             }],
@@ -85,7 +85,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                 logs: Logs::default(),
                 keep: Keep {
                     restart: Some(Restart::Always),
-                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Some(Duration::try_from(30.seconds())?) })),
+                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Duration::try_from(30.seconds())? })),
                     ..Keep::default()
                 },
             }],
@@ -216,6 +216,7 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::attempts_of_null(r#"{"attempts":null}"#, "local.daemons[0].keep.attempts")]
 #[case::stop_of_null(r#"{"stop":null}"#, "local.daemons[0].keep.stop")]
 #[case::stop_time_of_null(r#"{"stop":{"within":null}}"#, "local.daemons[0].keep.stop.within")]
+#[case::probe_time_of_null(r#"{"ready":{"tcp":5432,"within":null}}"#, "local.daemons[0].keep.ready.within")]
 fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) {
     assert_eq!(kept(keep), Err(path.to_owned()), "keep: {keep}");
 }
@@ -224,15 +225,28 @@ fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &st
 #[case::unlimited_attempts(r#"{"attempts":"unlimited"}"#, Keep { attempts: Attempts::Unlimited, ..Keep::default() })]
 #[case::count_of_attempts(r#"{"attempts":3}"#, Keep { attempts: Attempts::Count(const { NonZero::new(3).unwrap() }), ..Keep::default() })]
 #[case::ready_on_notice(r#"{"ready":"notify"}"#, Keep { ready: Some(Ready::Notify), ..Keep::default() })]
-#[case::ready_on_the_highest_port(r#"{"ready":{"tcp":65535}}"#, Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: NonZero::<u16>::MAX, within: None })), ..Keep::default() })]
+#[case::ready_on_the_highest_port(r#"{"ready":{"tcp":65535}}"#, Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: NonZero::<u16>::MAX, .. })), ..Keep::default() })]
 #[case::ready_on_a_command(
     r#"{"ready":{"exec":["pg_isready","-q"]}}"#,
-    Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "-q".to_owned()], within: None })), ..Keep::default() }
+    Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "-q".to_owned()], .. })), ..Keep::default() }
 )]
 #[case::stop_by_signal(r#"{"stop":{"signal":"INT"}}"#, Keep { stop: Stop { signal: Some(Signal::Int), ..Stop::default() }, ..Keep::default() })]
 #[case::manual_start_and_no_restart(r#"{"start":"manual","restart":"never"}"#, Keep { start: Some(Start::Manual), restart: Some(Restart::Never), ..Keep::default() })]
 fn stated_keep_decodes_as_written(#[case] keep: &str, #[case] want: Keep) {
     assert_eq!(kept(keep), Ok(Some(want)), "keep: {keep}");
+}
+
+#[rstest]
+#[case::http(r#"{"ready":{"http":"/health"}}"#)]
+#[case::tcp(r#"{"ready":{"tcp":5432}}"#)]
+#[case::exec(r#"{"ready":{"exec":["true"]}}"#)]
+fn probe_stating_no_time_waits_sixty_seconds(#[case] keep: &str) -> Result<(), String> {
+    let within = kept(keep)?.and_then(|keep| keep.ready).and_then(|ready| match ready {
+        Ready::Http(HttpProbe { http: _, within }) | Ready::Tcp(TcpProbe { tcp: _, within }) | Ready::Exec(ExecProbe { exec: _, within }) => Some(*within.as_ref()),
+        Ready::Notify => None,
+    });
+    assert_eq!(within, Some(SignedDuration::from_mins(1)), "decision 222: a probe with no `within` waits 60 seconds, keep: {keep}");
+    Ok(())
 }
 
 #[rstest]
@@ -326,8 +340,8 @@ fn size_refused_is_named_as_written(#[case] text: &str) {
 fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] port: Option<u16>, #[case] path: &str) -> Result<(), String> {
     let ready = kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#))?.and_then(|keep| keep.ready);
     let read = match &ready {
-        Some(Ready::Http(HttpProbe { http, within: None })) => Some((http.port.map(NonZero::get), http.path.as_ref())),
-        Some(Ready::Notify | Ready::Tcp(_) | Ready::Exec(_) | Ready::Http(HttpProbe { http: _, within: Some(_) })) | None => None,
+        Some(Ready::Http(HttpProbe { http, within: _ })) => Some((http.port.map(NonZero::get), http.path.as_ref())),
+        Some(Ready::Notify | Ready::Tcp(_) | Ready::Exec(_)) | None => None,
     };
     assert_eq!(read, Some((port, path)), "http: {text}");
     Ok(())

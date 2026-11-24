@@ -133,7 +133,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                             start: Some(Start::Manual),
                             restart: Some(Restart::OnFailure),
                             attempts: Attempts::Count(const { NonZero::new(3).unwrap() }),
-                            ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(3000), path: HttpPath::try_new("/health")? }, within: Some(Duration::try_from(30.seconds())?) })),
+                            ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(3000), path: HttpPath::try_new("/health")? }, within: Duration::try_from(30.seconds())? })),
                             stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(20.seconds())? },
                         },
                     },

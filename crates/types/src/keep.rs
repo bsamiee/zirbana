@@ -95,16 +95,16 @@ pub enum Ready {
 
 /// Fields of a probe as a writer states them, one of `http`, `tcp`, and `exec` beside an optional `within`, a probe key that holds null refused at
 /// its path.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Probe {
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     http: Option<Http>,
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     tcp: Option<NonZero<u16>>,
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     exec: Option<Command>,
-    within: Option<Duration>,
+    within: Duration = waited(),
 }
 
 impl<'de> Forms<'de> for Ready {
@@ -132,8 +132,9 @@ impl<'de> Forms<'de> for Ready {
 pub struct HttpProbe {
     /// Where the request goes.
     pub http: Http,
-    /// How long a start may take to answer.
-    pub within: Option<Duration>,
+    /// How long a start may take to answer: 60 seconds unless stated.
+    #[schemars(default = "waited")]
+    pub within: Duration = waited(),
 }
 
 /// Ready once a port accepts a connection.
@@ -142,8 +143,9 @@ pub struct HttpProbe {
 pub struct TcpProbe {
     /// Port that accepts.
     pub tcp: NonZero<u16>,
-    /// How long a start may take to accept.
-    pub within: Option<Duration>,
+    /// How long a start may take to accept: 60 seconds unless stated.
+    #[schemars(default = "waited")]
+    pub within: Duration = waited(),
 }
 
 /// Ready once a command exits with success.
@@ -153,9 +155,12 @@ pub struct ExecProbe {
     /// Command that succeeds.
     #[schemars(with = "Vec<String>", length(min = 1))]
     pub exec: Command,
-    /// How long a start may take to succeed.
-    pub within: Option<Duration>,
+    /// How long a start may take to succeed: 60 seconds unless stated.
+    #[schemars(default = "waited")]
+    pub within: Duration = waited(),
 }
+
+const fn waited() -> Duration { Duration(SignedDuration::from_secs(60)) }
 
 /// Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
@@ -210,8 +215,9 @@ pub struct Stop {
 }
 
 /// A signal that asks a program to stop, by its name without `SIG`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "UPPERCASE")]
+#[display(rename_all = "UPPERCASE")]
 pub enum Signal {
     Hup,
     Int,
@@ -224,14 +230,16 @@ pub enum Signal {
 }
 
 /// When a container stops existing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema, derive_more::Display)]
 #[schemars(rename_all = "lowercase", deny_unknown_fields)]
+#[display(rename_all = "lowercase")]
 pub enum Lifetime {
     /// Removed when it stops, or when its session's last connection closes.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "ephemeral", "module": "zirbana", "positional": [] } }))]
     Ephemeral,
     /// Removed once a time passes, which a stated condition renews.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "expiring", "module": "zirbana", "positional": ["time"] } }))]
+    #[display("expiring")]
     Expiring {
         /// Time until it is removed.
         time: Duration,
@@ -285,8 +293,9 @@ impl<'de> Deserialize<'de> for Lifetime {
 }
 
 /// What renews an expiring container's time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum Renew {
     /// An act through the engine, or traffic of the container.
     Activity,

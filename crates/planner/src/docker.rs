@@ -13,7 +13,7 @@ use bollard_stubs::models::{
 use sha2::{Digest as _, Sha256};
 use zirbana_document::Container;
 use zirbana_resolver::{Keep, System};
-use zirbana_types::{Attempts, ExecProbe, Lifetime, Name, Ready, Renew, Restart, Signal, Stop};
+use zirbana_types::{Attempts, ExecProbe, Lifetime, Name, Ready, Restart, Stop};
 
 const PROJECT: &str = "zirbana.project";
 const CONFIG_HASH: &str = "zirbana.config-hash";
@@ -51,10 +51,10 @@ pub enum Change {
 pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, digest: &str) -> Result<Wanted, serde_json::Error> {
     let Container { id, image, command, env, lifetime, keep: Keep { start: _, restart, attempts, ready, stop: Stop { signal, within: stop } } } = container;
     let (project, network) = (project(backend), network(backend).name);
-    let (word, renew, auto_remove) = match lifetime {
-        Lifetime::Ephemeral => ("ephemeral", None, Some(true)),
-        Lifetime::Expiring { time: _, renew } => ("expiring", renew.map(|Renew::Activity| "activity"), None),
-        Lifetime::Stable => ("stable", None, None),
+    let (renew, auto_remove) = match lifetime {
+        Lifetime::Ephemeral => (None, Some(true)),
+        Lifetime::Expiring { time: _, renew } => (*renew, None),
+        Lifetime::Stable => (None, None),
     };
     // Docker counts a health check's times in nanoseconds, and an `i64` past them saturates, which the canonicalizer refuses as past 2^53.
     let healthcheck = match ready {
@@ -63,7 +63,7 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, diges
             interval: Some(30_000_000_000),
             timeout: Some(5_000_000_000),
             retries: Some(3),
-            start_period: Some(within.map_or(60_000_000_000, |within| within.as_ref().as_secs().saturating_mul(1_000_000_000).saturating_add(i64::from(within.as_ref().subsec_nanos())))),
+            start_period: Some(within.as_ref().as_secs().saturating_mul(1_000_000_000).saturating_add(i64::from(within.as_ref().subsec_nanos()))),
             start_interval: Some(1_000_000_000),
         }),
         Some(Ready::Notify | Ready::Http(_) | Ready::Tcp(_)) | None => None,
@@ -73,19 +73,8 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, diges
         env: (!env.is_empty()).then(|| env.iter().map(|(key, value)| format!("{key}={value}")).collect()),
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()),
         healthcheck,
-        stop_signal: signal.map(|signal| {
-            match signal {
-                Signal::Hup => "SIGHUP",
-                Signal::Int => "SIGINT",
-                Signal::Quit => "SIGQUIT",
-                Signal::Kill => "SIGKILL",
-                Signal::Usr1 => "SIGUSR1",
-                Signal::Usr2 => "SIGUSR2",
-                Signal::Term => "SIGTERM",
-                Signal::Winch => "SIGWINCH",
-            }
-            .to_owned()
-        }),
+        // `SIG` and the stated name (decision 378).
+        stop_signal: signal.map(|signal| format!("SIG{signal}")),
         // Whole seconds, rounded up (decision 220).
         stop_timeout: Some(stop.as_ref().as_secs().saturating_add(i64::from(stop.as_ref().subsec_nanos() > 0))),
         networking_config: Some(NetworkingConfig {
@@ -116,8 +105,8 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, diges
         ..ContainerCreateBody::default()
     };
     let name = format!("zirbana.{project}.{}", id.name);
-    let labels = [(PROJECT, project), ("zirbana.name", id.to_string()), (CONFIG_HASH, config_hash(&body)?), (IMAGE, digest.to_owned()), (LIFETIME, word.to_owned())];
-    let labels = iter::chain(labels, renew.map(|renew| (RENEW, renew.to_owned()))).map(|(key, value)| (key.to_owned(), value)).collect();
+    let labels = [(PROJECT, project), ("zirbana.name", id.to_string()), (CONFIG_HASH, config_hash(&body)?), (IMAGE, digest.to_owned()), (LIFETIME, lifetime.to_string())];
+    let labels = iter::chain(labels, renew.map(|renew| (RENEW, renew.to_string()))).map(|(key, value)| (key.to_owned(), value)).collect();
     Ok(Wanted { name, body: ContainerCreateBody { labels: Some(labels), ..body } })
 }
 
