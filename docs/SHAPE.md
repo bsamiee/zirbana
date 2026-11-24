@@ -166,7 +166,7 @@ environment('production', {
 
 ```typescript
 // apps/portfolio/app.ts
-import { app, bucket, cache, node, postgres, queue, secret, setting, stream } from 'zirbana';
+import { app, bucket, cache, kv, node, postgres, queue, secret, setting, stream } from 'zirbana';
 
 export const uploads = queue('uploads', { retention: '7d' });
 
@@ -174,7 +174,7 @@ export const portfolio = app('portfolio', node('./apps/portfolio'), {
     needs: {
         db: postgres({ extensions: ['vector'], structure: './sql' }),
         files: bucket({ public: true, cors: ['https://<domain>'], expire: '30d', versions: true }),
-        cache: cache(), events: stream({ retention: '3d' }), jobs: queue(), uploads,
+        cache: cache(), sessions: kv(), events: stream({ retention: '3d' }), jobs: queue(), uploads,
     },
     settings: { logLevel: setting('info'), stripeKey: secret() },
     processes: {
@@ -223,6 +223,8 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `cors` lists the origins a browser sends from, `expire` is a time in whole days after which an object is deleted, and `versions: true` keeps each version of an object
 - Fields a hosting form cannot honor are refused at planning by name, as `versions` is under R2
 - `retention` of a `stream` request states how long its entries are kept, 7 days by default, and a worker that falls further behind loses what it did not read
+- `kv()` requests key-value data that is kept and never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
+- `kv()` shares and the backend's streams hold one memory limit, past which writes of both are refused
 - `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
 - `replicas` of a process row is how many copies run, with a default of one
 - A process with no `port` receives the same connection values and no route
@@ -395,6 +397,8 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect` start from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `sandbox` and a bare `fixture(postgres())` need no definition
 - Each command that starts from the definition writes the file each app reads, which Git ignores
+- `plan` and `apply` take `local` where no environment is named, and `apply` takes `--parallel <n>` as the count of changes it makes at once, the computer's processors where unstated
+- Every command logs warnings to standard error, `-v` adds information, `-vv` debugging, `-q` silences it, and `ZIRBANA_LOG` holds filter directives that replace that level
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `exec` starts the parts its app needs for the command's life where no `up` holds them
 - `up` starts the parts the apps need and runs no app: a person runs each app through `exec` with its own command, and images are built at apply
@@ -437,7 +441,7 @@ db.poolURL;                // compile error
 - Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, `backend` for Rust, which holds a `.gitignore` of `*`
 - Each file exports `resources()`, one record per `needs` key and setting read at its call, and `fixtures`, each key's declared part value
 - TypeScript apps import `zirbana/resources.ts` from the folder their `tsconfig.json` names as `rootDir`, or from their own folder where it names none
-- C# apps compile `zirbana/Zirbana.g.cs` beside their `dotnet` source's project file through the SDK's default glob, with no package of this product
+- C# apps compile `zirbana/Zirbana.g.cs` beside their `dotnet` source's project file through the SDK's default glob, with no package of this product, its `public` types in the app's root namespace, which the file's own `global using` brings into every file of the app
 - .NET configuration reads each name as one flat key (`builder.Configuration["ZIRBANA_DB_URL"]`), since only `__` forms a section
 - Rust apps declare `mod backend;` in the root file of their `rust` source's binary, over `backend/mod.rs` beside that file, so `zirbana` names the crate of fixtures alone
 - `backend/mod.rs` opens with `#![allow(dead_code)]`, and a field a program leaves unread fails no build under `-D warnings`
@@ -572,9 +576,26 @@ await using db = await fixture(fixtures.db);
 await using own = await fixture(fixtures.db, { instance: 'own' });
 ```
 
+C#, in a test project that references the app's project:
+
+```csharp
+namespace Api.Tests;
+
+[TestClass]
+public sealed class DbTests
+{
+    [TestMethod]
+    public async Task HoldsVectors()
+    {
+        await using var db = await Fixture(Fixtures.Db);
+    }
+}
+```
+
 - A fixture is the same part value an app declares, started from the same image, for the length of one scope
 - The engine starts and removes it, and no second container library enters a project
 - Fixtures by key are the declared part value, plain data: `fixtures.<key>` of the app's file, in every language
+- C# tests sit in `namespace <App>.Tests;` and read `Fixtures` of their app's file with no `using`
 - `fixture` and the engine that starts it arrive with `zirbana` as a development dependency, in every language
 - A `postgres` fixture is by default a fresh database per test on one server per test run, made from a template
 - `instance: 'own'` gives a test a container of its own for that scope, for a test that stops a server or cuts its network
