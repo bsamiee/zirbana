@@ -94,7 +94,7 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
                 $['\n']
                 $(for item in items join ($['\n']) => $item)
             };
-            tokens.to_file_string().map(|source| (file, format!("{HEADER}\n\n{source}"))).map_err(|core::fmt::Error| CodegenError::Format)
+            tokens.to_file_string().map(|source| (file, format!("{HEADER}\n\n{source}"))).map_err(|core::fmt::Error| CodegenError::Format { module: (*module).to_owned() })
         })
         .collect()
 }

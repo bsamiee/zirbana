@@ -40,15 +40,15 @@ expression: members
     "public": 12
   },
   "zirbana-codegen": {
-    "dependencies": 8,
+    "dependencies": 9,
     "files": 14,
-    "lines": 2044,
+    "lines": 2357,
     "structs": 8,
-    "enums": 12,
-    "variants": 76,
+    "enums": 11,
+    "variants": 74,
     "traits": 0,
     "aliases": 0,
-    "functions": 40,
+    "functions": 42,
     "public": 9
   },
   "zirbana-drivers": {

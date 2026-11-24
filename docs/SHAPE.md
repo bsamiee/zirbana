@@ -467,7 +467,7 @@ Fields of a worker:
 - A queue's SQL is installed by the engine in a backend, and by the library's own `install` call in a program with no backend
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and no schema crosses languages
 - `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue states how long finished and dead work is kept
-- With the default store, sending is one SQL function (`pgmq.send`), and a process can send without the library, inside its own transaction
+- With the default store, sending is one SQL function, `pgmq.send`, or this product's own where a `key` is stated, and a process can send without the library, inside its own transaction
 - `timeout` is cooperative: it reaches a handler as its language's own cancellation, lease renewal stops when it passes, and the old handler can still be running
 - A handler completes its work, asks for a retry after a delay, or fails it without retry
 - Planned and undrawn: priority, bulk send, redrive of dead work, and a cron time zone with catch-up

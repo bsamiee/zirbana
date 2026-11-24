@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
+use serde_with::{OneOrMany, serde_as};
 
 /// Each way the description fails to become builders.
 #[derive(Debug, thiserror::Error)]
@@ -19,10 +20,10 @@ pub enum CodegenError {
     Field { builder: String, field: String, fault: Fault },
     #[error("builder `{builder}` makes a shape that is neither a record nor a word")]
     Unbuilt { builder: String },
-    #[error("a field refers to kind `{kind}`, and no builder makes a thing of that kind")]
+    #[error("the description declares kind `{kind}`, and no builder makes a thing of that kind")]
     Kind { kind: String },
-    #[error("could not format the generated source")]
-    Format,
+    #[error("could not format the generated source of module `{module}`")]
+    Format { module: String },
 }
 
 /// What is wrong with where one field of a builder takes its value from.
@@ -55,15 +56,17 @@ struct Root<'description> {
     shapes: BTreeMap<&'description str, Node<'description>>,
 }
 
-/// One node of the description as JSON Schema writes it, before it is read.
+/// One node of the description as JSON Schema writes it, before it is read: `type` is one JSON type, or several of which one is `null`.
+#[serde_as]
 #[derive(Debug, Deserialize)]
 struct Raw<'description> {
     #[serde(borrow, rename = "description")]
     doc: Option<&'description str>,
     #[serde(borrow, rename = "x-zirbana")]
     role: Option<Role<'description>>,
-    #[serde(rename = "type")]
-    types: Option<Types>,
+    #[serde_as(as = "OneOrMany<_>")]
+    #[serde(rename = "type", default)]
+    types: Vec<Json>,
     #[serde(borrow, rename = "const")]
     word: Option<&'description str>,
     #[serde(borrow, rename = "enum")]
@@ -82,14 +85,6 @@ struct Raw<'description> {
     required: Vec<&'description str>,
     #[serde(borrow, rename = "additionalProperties")]
     rest: Option<Rest<'description>>,
-}
-
-/// `type` of a node: one JSON type, or several of which one is `null`.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Types {
-    One(Json),
-    Many(Vec<Json>),
 }
 
 /// A JSON type a generator reads.
@@ -177,14 +172,9 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
     type Error = Untyped;
 
     fn try_from(Raw { doc, role, types, word, words, reference, variants, items, least, properties, required, rest }: Raw<'description>) -> Result<Self, Untyped> {
-        let types = match types {
-            Some(Types::One(json)) => vec![json],
-            Some(Types::Many(types)) => types,
-            None => Vec::new(),
-        };
         let kinds = types.iter().copied().filter(|json| *json != Json::Null).collect::<Vec<_>>();
-        let shape = match (reference.and_then(|reference| reference.strip_prefix("#/$defs/")), word, words, variants, kinds.as_slice(), items, properties, rest) {
-            (Some(name), ..) => Shape::Named(name),
+        let shape = match (reference, word, words, variants, kinds, items, properties, rest) {
+            (Some(reference), ..) => reference.strip_prefix("#/$defs/").map(Shape::Named).ok_or(Untyped)?,
             (None, Some(word), ..) => Shape::Word(word),
             (None, None, Some(words), ..) => Shape::Union(words.into_iter().map(Shape::Word).map(|shape| Self { doc: None, role: None, shape }).collect()),
             (None, None, None, Some(variants), ..) => match <[_; 1]>::try_from(variants.into_iter().filter(|variant| !matches!(variant.shape, Shape::Null)).collect::<Vec<_>>()) {
@@ -195,7 +185,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             (None, None, None, None, [], ..) if !types.is_empty() => Shape::Null,
             (None, None, None, None, [Json::String], ..) => Shape::Text,
             (None, None, None, None, [Json::Integer], ..) => Shape::Count,
-            (None, None, None, None, [Json::Array], Some(item), ..) => Shape::List { item, filled: least > 0 },
+            (None, None, None, None, [Json::Array], Some(item), ..) if least <= 1 => Shape::List { item, filled: least == 1 },
             (None, None, None, None, [Json::Object], _, Some(properties), None | Some(Rest::Closed(false))) =>
                 Shape::Record(properties.into_iter().map(|(name, node)| (name, Field { required: required.contains(&name), node })).collect()),
             (None, None, None, None, [Json::Object], _, None, Some(Rest::Each(item))) => Shape::Map(item),
@@ -290,15 +280,22 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
         })
         .collect::<BTreeMap<_, _>>();
     // Places each field of the shape `node` holds as builder `name` declares it: the fields it takes by position first, then each key of its options and each kernel value.
-    let built = &|shape: &'description str, node: &Node<'description>, name: &'description str, positional: &[&'description str]| -> Result<Builder<'description>, CodegenError> {
+    // A form of a union, a `variant`, whose one key holds a record, inline or named, is tagged by that key, and its builder places that record's fields.
+    let built = &|shape: &'description str, node: &Node<'description>, variant: bool, name: &'description str, positional: &[&'description str]| -> Result<Builder<'description>, CodegenError> {
         let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
         let (tag, mut rest) = match &node.shape {
             Shape::Word(word) => return Ok(Builder { name, doc: node.doc, shape, made: Made::Word(word) }),
             Shape::Record(fields) => match fields.first_key_value() {
                 Some((tag, field))
-                    if fields.len() == 1
-                        && *tag == name
+                    if variant
+                        && fields.len() == 1
                         && let Shape::Record(inner) = &field.node.shape =>
+                    (Some(*tag), inner.clone()),
+                Some((tag, field))
+                    if variant
+                        && fields.len() == 1
+                        && let Shape::Named(target) = &field.node.shape
+                        && let Some(Node { doc: _, role: _, shape: Shape::Record(inner) }) = shapes.get(target) =>
                     (Some(*tag), inner.clone()),
                 Some(_) | None => (None, fields.clone()),
             },
@@ -332,8 +329,8 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
                 Shape::Union(variants) => variants.as_slice(),
                 Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
             };
-            iter::once(node).chain(variants).filter_map(move |node| match &node.role {
-                Some(Role::Builder { name, module, positional }) => Some(built(shape, node, name, positional).map(|builder| (*module, builder))),
+            iter::once((node, false)).chain(variants.iter().map(|variant| (variant, true))).filter_map(move |(node, variant)| match &node.role {
+                Some(Role::Builder { name, module, positional }) => Some(built(shape, node, variant, name, positional).map(|builder| (*module, builder))),
                 Some(Role::Fill(_) | Role::Identity | Role::Kind(_)) | None => None,
             })
         })
