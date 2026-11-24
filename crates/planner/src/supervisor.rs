@@ -1,8 +1,8 @@
 //! Each daemon of `local` under the supervisor of its host, and the files and lifetimes the engine keeps on a host.
 //!
 //! The bytes of a daemon's launchd property list and the text of its systemd unit, the status each supervisor printed of a job, the plan of a host's
-//! daemons against the files and status a driver read (decision 235), where the engine keeps each of its own files, and the renewal of an expiring
-//! container's deadline.
+//! daemons against the files and status a driver read (decision 235), where the engine keeps each of its own files, the files of the `tend` timer,
+//! and the renewal of an expiring container's deadline.
 
 use core::iter;
 use core::num::{NonZero, ParseIntError};
@@ -19,6 +19,7 @@ use zirbana_resolver::{Keep, Os};
 use zirbana_types::{Attempts, Duration, Name, Ready, Refusal, Restart, Size, Start, Stop};
 
 use crate::docker::TIME;
+use crate::tend::MINUTES;
 
 /// A daemon's service unit, and the environment file it names.
 #[derive(Debug)]
@@ -106,6 +107,8 @@ pub enum Own<'name> {
     Engine { version: &'name str },
     /// The renewed deadline of an expiring container, by Docker's name for it (decision 226).
     Deadline { name: &'name str },
+    /// The socket the session process of this engine version listens on (decision 242).
+    Session { version: &'name str },
 }
 
 /// The deadline file of an expiring container: its deadline, and the bytes it had received when a sweep last wrote it (decision 226).
@@ -128,35 +131,8 @@ pub enum RenewalError {
 /// in byte order of its keys (decision 230).
 ///
 /// Where the daemon states none it holds the `PATH` of decision 232, the engine's folder as its folder, and no user (decision 391), and `command`
-/// is written as given. A user's job loads in each of its domains, `gui/<uid>` and `user/<uid>`, by the session types `Aqua` and `Background`,
-/// and a system's job by `System`, since launchd refuses a job whose list names another domain's session.
+/// is written as given, and the job loads in each domain of its scope.
 pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<Vec<u8>> {
-    /// One value of a property list.
-    enum Value<'job> {
-        String(&'job str),
-        Integer(i64),
-        Bool(bool),
-        Array(Vec<Self>),
-        Dict(BTreeMap<&'job str, Self>),
-    }
-    fn written<W>(writer: &mut Writer<W>, value: &Value<'_>) -> io::Result<()>
-    where W: io::Write {
-        // `plutil` writes `&`, `<`, and `>` as entities and every other character as it is, where quick-xml's `partial_escape` writes `\r` as `&#13;`.
-        let text = |text: &str| BytesText::from_escaped(text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
-        match value {
-            Value::String(string) => writer.create_element("string").write_text_content(text(string))?,
-            Value::Integer(integer) => writer.create_element("integer").write_text_content(BytesText::from_escaped(integer.to_string()))?,
-            Value::Bool(flag) => writer.create_element(flag.to_string()).write_empty()?,
-            Value::Array(items) => writer.create_element("array").write_inner_content(|writer| items.iter().try_for_each(|item| written(writer, item)))?,
-            Value::Dict(entries) => writer.create_element("dict").write_inner_content(|writer| {
-                entries.iter().try_for_each(|(key, entry)| {
-                    writer.create_element("key").write_text_content(text(key))?;
-                    written(writer, entry)
-                })
-            })?,
-        };
-        Ok(())
-    }
     let Daemon {
         id: _,
         command,
@@ -186,19 +162,7 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, S
             },
         ),
         ("Label", Some(Value::String(&name))),
-        (
-            "LimitLoadToSessionType",
-            Some(Value::Array(
-                match scope {
-                    Scope::User => ["Aqua", "Background"].as_slice(),
-                    Scope::System => ["System"].as_slice(),
-                }
-                .iter()
-                .copied()
-                .map(Value::String)
-                .collect(),
-            )),
-        ),
+        ("LimitLoadToSessionType", Some(sessions(*scope))),
         ("ProgramArguments", Some(Value::Array(iter::once(command.program.as_ref()).chain(command.arguments.iter().map(String::as_str)).map(Value::String).collect()))),
         ("RunAtLoad", Some(Value::Bool(true))),
         ("SoftResourceLimits", files()),
@@ -207,17 +171,7 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, S
         ("UserName", user.as_deref().map(Value::String)),
         ("WorkingDirectory", Some(Value::String(&folder))),
     ];
-    let mut header = Writer::new_with_indent(Vec::new(), b'\t', 1);
-    header.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-    header.write_event(Event::DocType(BytesText::from_escaped(r#"plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd""#)))?;
-    header.write_event(Event::Start(BytesStart::new("plist").with_attributes([("version", "1.0")])))?;
-    // `plutil` writes the root dictionary at the margin under `plist`, so a second writer starts its indentation afresh.
-    let mut writer = Writer::new_with_indent(header.into_inner(), b'\t', 1);
-    writer.write_indent()?;
-    written(&mut writer, &Value::Dict(job.into_iter().filter_map(|(key, value)| Some((key, value?))).collect()))?;
-    writer.write_event(Event::End(BytesEnd::new("plist")))?;
-    writer.write_indent()?;
-    Ok(writer.into_inner())
+    plist(job.into_iter().filter_map(|(key, value)| Some((key, value?))).collect())
 }
 
 /// The unit of a daemon and its environment file.
@@ -250,10 +204,6 @@ pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, ho
     let limited = match attempts {
         Attempts::Unlimited => "StartLimitIntervalSec=0".to_owned(),
         Attempts::Count(count) => format!("StartLimitBurst={count}\nStartLimitIntervalSec=infinity"),
-    };
-    // Text bare where it holds `A-Z a-z 0-9 _ . / : @ + , = -` alone, else in double quotes with `\` and `"` escaped (decision 384).
-    let quoted = |text: &str| {
-        if text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=-".contains(&byte)) { text.to_owned() } else { format!(r#""{}""#, text.replace('\\', r"\\").replace('"', r#"\""#)) }
     };
     // Every argument doubles `$` and `%`, which systemd expands in a command line alone, and an empty one is quoted, else it would be none. The
     // program doubles `%` alone, since systemd expands specifiers in the path it runs and no variable.
@@ -416,7 +366,35 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Own::Upload { name, file } => folder.join(format!("daemons/{name}/{file}")),
         Own::Engine { version } => folder.join(format!("engine/{version}/zirbana")),
         Own::Deadline { name } => folder.join(format!("deadlines/{name}")),
+        Own::Session { version } => folder.join(format!("session/{version}.sock")),
     }
+}
+
+/// Every file of the `tend` timer of a host under a scope, by path, with its bytes (section 08.5, decisions 250 and 251).
+///
+/// Each runs the engine's own copy of `version` with `tend` (decision 241) every 15 minutes: on a Mac the job `zirbana.tend` at those minutes of
+/// each hour, loading in each domain of its scope as a daemon's property list does, and on Linux the timer `zirbana.tend.timer`, which catches up
+/// a run missed while the host was off, and the service `zirbana.tend.service` it starts, which runs once per start.
+pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    const NAME: &str = "zirbana.tend";
+    let (folder, copy) = (folder(os, scope, home), kept(scope, home, Own::Engine { version }));
+    Ok(match os {
+        Os::Macos => {
+            let program = copy.display().to_string();
+            let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute", Value::Integer(minute))])));
+            let job = BTreeMap::from([
+                ("Label", Value::String(NAME)),
+                ("LimitLoadToSessionType", sessions(scope)),
+                ("ProgramArguments", Value::Array(vec![Value::String(&program), Value::String("tend")])),
+                ("StartCalendarInterval", Value::Array(minutes.collect())),
+            ]);
+            BTreeMap::from([(folder.join(format!("{NAME}.plist")), plist(job)?)])
+        }
+        Os::Linux => BTreeMap::from([
+            (folder.join(format!("{NAME}.timer")), format!("[Timer]\nOnCalendar=*:0/{MINUTES}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n").into_bytes()),
+            (folder.join(format!("{NAME}.service")), format!("[Service]\nType=oneshot\nExecStart={} tend\n", quoted(&copy.display().to_string()).replace('%', "%%")).into_bytes()),
+        ]),
+    })
 }
 
 /// A deadline renewed at an instant: now plus the stated time, where that moves it later by more than 5% of the time, and none otherwise
@@ -460,6 +438,64 @@ fn placed(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home
     let name = named(backend, environment, &daemon.id.name);
     let log = kept(daemon.scope, home, Own::Log { name: &name }).display().to_string();
     [name, log, daemon.cwd.clone().unwrap_or_else(|| kept(daemon.scope, home, Own::Folder).display().to_string())]
+}
+
+/// One value of a property list.
+enum Value<'job> {
+    String(&'job str),
+    Integer(i64),
+    Bool(bool),
+    Array(Vec<Self>),
+    Dict(BTreeMap<&'job str, Self>),
+}
+
+/// A property list of one job's keys, as `plutil -convert xml1` writes it: the XML declaration, Apple's doctype, and tab indentation, the root
+/// dictionary at the margin (decision 230).
+fn plist(job: BTreeMap<&str, Value<'_>>) -> io::Result<Vec<u8>> {
+    fn written<W>(writer: &mut Writer<W>, value: &Value<'_>) -> io::Result<()>
+    where W: io::Write {
+        // `plutil` writes `&`, `<`, and `>` as entities and every other character as it is, where quick-xml's `partial_escape` writes `\r` as `&#13;`.
+        let text = |text: &str| BytesText::from_escaped(text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+        match value {
+            Value::String(string) => writer.create_element("string").write_text_content(text(string))?,
+            Value::Integer(integer) => writer.create_element("integer").write_text_content(BytesText::from_escaped(integer.to_string()))?,
+            Value::Bool(flag) => writer.create_element(flag.to_string()).write_empty()?,
+            Value::Array(items) => writer.create_element("array").write_inner_content(|writer| items.iter().try_for_each(|item| written(writer, item)))?,
+            Value::Dict(entries) => writer.create_element("dict").write_inner_content(|writer| {
+                entries.iter().try_for_each(|(key, entry)| {
+                    writer.create_element("key").write_text_content(text(key))?;
+                    written(writer, entry)
+                })
+            })?,
+        };
+        Ok(())
+    }
+    let mut header = Writer::new_with_indent(Vec::new(), b'\t', 1);
+    header.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
+    header.write_event(Event::DocType(BytesText::from_escaped(r#"plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd""#)))?;
+    header.write_event(Event::Start(BytesStart::new("plist").with_attributes([("version", "1.0")])))?;
+    // `plutil` writes the root dictionary at the margin under `plist`, so a second writer starts its indentation afresh.
+    let mut writer = Writer::new_with_indent(header.into_inner(), b'\t', 1);
+    writer.write_indent()?;
+    written(&mut writer, &Value::Dict(job))?;
+    writer.write_event(Event::End(BytesEnd::new("plist")))?;
+    writer.write_indent()?;
+    Ok(writer.into_inner())
+}
+
+/// The session types of a scope's launchd domains: `Aqua` and `Background` for a user's `gui/<uid>` and `user/<uid>`, and `System` for the system,
+/// since launchd refuses a job whose list names another domain's session.
+fn sessions(scope: Scope) -> Value<'static> {
+    let types = match scope {
+        Scope::User => ["Aqua", "Background"].as_slice(),
+        Scope::System => ["System"].as_slice(),
+    };
+    Value::Array(types.iter().copied().map(Value::String).collect())
+}
+
+/// Text of a unit bare where it holds `A-Z a-z 0-9 _ . / : @ + , = -` alone, else in double quotes with `\` and `"` escaped (decision 384).
+fn quoted(text: &str) -> String {
+    if text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=-".contains(&byte)) { text.to_owned() } else { format!(r#""{}""#, text.replace('\\', r"\\").replace('"', r#"\""#)) }
 }
 
 /// A daemon's variables by name, with the supervisor's `PATH` where it states none (decision 232).

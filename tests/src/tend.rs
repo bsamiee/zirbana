@@ -1,18 +1,15 @@
-//! What one sweep of `tend` removes, from every object the driver listed by label, the deadline files and engine copies it read, the sockets that
-//! answered, and one instant, with no definition read, no socket opened, and no Docker.
+//! What one sweep of `tend` renews and removes, from every object the driver listed by label, the deadline files, sockets, and engine copies it
+//! read, and one instant, with no definition read, no socket opened, and no Docker.
 //!
-//! Written ahead of its code from `DESIGN.md` sections 08.5 and 11, decisions [212], [223], [226], [241], [248], [252], and [432] of its section
-//! 16, and `research/phase-05-plan.md` section 03 row [09] and section 04.9. The interface these tests call:
-//! - `zirbana_planner::tend::Observed { containers: Vec<ContainerSummary>, networks: Vec<Network>, volumes: Vec<Volume>, deadlines:
-//!   BTreeMap<String, Record>, answered: BTreeSet<String>, copies: BTreeSet<String>, named: BTreeSet<String> }`, deriving `Debug` and `Default`:
-//!   the objects of `bollard_stubs::models` as Docker lists them, each deadline file by its container's name with no `/`, each engine version whose
-//!   session socket answered, each version of the engine's own copies on the host, and each version a job names
-//! - `zirbana_planner::tend::Sweep { containers: BTreeSet<String>, networks: BTreeSet<String>, volumes: BTreeSet<String>, copies: BTreeSet<String> }`,
-//!   deriving `Debug`, `Default`, `PartialEq`, and `Eq`: the ids of containers and networks, the names of volumes, and the versions of own copies a
-//!   sweep removes, which a driver removes in the order of decision [248], containers, then networks, then volumes
-//! - `zirbana_planner::tend::swept(observed: &Observed, now: Timestamp) -> Sweep`
-//! - `zirbana_planner::supervisor::Record { deadline: Timestamp, received: u64 }`, the deadline file of `tests/ahead/lifetimes/lifetimes.rs`
-//! - `Own::Deadline { name }` returns to `Own` with the lifetimes slice, `kept` placing it at `deadlines/<name>` of the engine's folder
+//! Written from `DESIGN.md` sections 08.5 and 11, decisions [212], [223], [226], [228], [241], [248], [250], [252], and [432] of its section 16,
+//! and `research/phase-05-plan.md` section 03 row [09] and section 04.9. The interface these tests call, in `zirbana_planner::tend`:
+//! - `Observed { containers, networks, volumes, deadlines, answered, copies, named }`: the objects of `bollard_stubs::models` as Docker lists
+//!   them, each deadline file by its container's name with no `/`, each engine version whose session socket answered, each version of the
+//!   engine's own copies on the host, and each version a job names
+//! - `Sweep { containers, networks, volumes, copies }`: the ids of containers and networks, the names of volumes, and the versions of own copies
+//!   a sweep removes, which a driver removes in the order of decision [248], containers, then networks, then volumes
+//! - `swept(observed, now) -> Sweep`
+//! - `renewing(containers)`: each listed container traffic renews (decision [228]), with Docker's name for it and its label's deadline
 //!
 //! What a sweep removes (decision [252], the plan's 04.9), each decided by one field of one object:
 //! - A container labelled `zirbana.lifetime=expiring`, of any project (the plan's 04.9 row [03]), whose deadline is past `now`: the deadline of its
@@ -20,30 +17,28 @@
 //!   file and no label that reads as an RFC 3339 instant taken as past (decision [432])
 //! - A container, network, or volume labelled `zirbana.session` whose `zirbana.engine` names a version absent from `answered`: a socket refused or
 //!   unanswered within one second (the plan's 04.9 row [01]), which the driver tries
-//! - A container labelled `zirbana.project=probe` (decision [223]) created before the previous sweep, 15 minutes before `now` (the plan's 04.9 row
-//!   [02]), a helper created at that instant itself staying, compared in whole seconds, as `ContainerSummary::created` counts them
+//! - A container labelled `zirbana.project=probe` (decision [223]) created before the previous sweep, 15 minutes before `now` (decision [250], the
+//!   plan's 04.9 row [02]), a helper created at that instant itself staying, compared in whole seconds, as `ContainerSummary::created` counts them
 //! - An own copy whose version no job names (decision [241])
 //! - Nothing else
 //!
-//! Owed to the driver and to `live-tests`: the listing by label (decision [229]), trying each socket, reading each file, removal by force with
-//! anonymous volumes (the plan's 04.7 row [04]), and the second half of trial [03].
+//! Owed to the driver and to `live-tests`: the listing by label (decision [229]), trying each socket, reading each file, the renewal of decision
+//! [228] itself, removal by force with anonymous volumes (the plan's 04.7 row [04]), and the second half of trial [03].
 //!
 //! Left open by the specs and the accepted picks, and tested nowhere here:
 //! - A deadline file earlier than its container's label, which no renewal writes
 //! - Removal of the deadline file of a removed container, and of a file whose container is gone
 //! - An object labelled `zirbana.session` with no `zirbana.engine` label
-//! - Rotation of daemon logs past `logs.max` (decision [236]), and the timer files of decisions [250] and [251], which this suite does not reach
+//! - Rotation of daemon logs past `logs.max` (decision [236]) and the removal of a removed daemon's logs, since `tend` reads no definition and no
+//!   decision states where it reads a daemon's limit or which logs a removed daemon left
 
-use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
 
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
-use zirbana_document::Scope;
-use zirbana_planner::supervisor::{Own, Record, kept};
-use zirbana_planner::tend::{Observed, Sweep, swept};
+use zirbana_planner::supervisor::Record;
+use zirbana_planner::tend::{Observed, Sweep, renewing, swept};
 
 /// 2026-11-24T12:00:00Z, the instant of every sweep, as seconds since the epoch.
 const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
@@ -173,6 +168,13 @@ fn object_of_a_session_whose_socket_does_not_answer_is_removed(#[case] answered:
     assert_eq!(swept(&observed, NOW), want, "DESIGN [248], [252]: an engine 1.4.2 container, network, and volume, answered {answered:?}");
 }
 
+// The session label decides (DESIGN [252]): a container that names an engine and holds no session is no session's.
+#[test]
+fn object_naming_an_engine_with_no_session_label_is_left() {
+    let observed = Observed { containers: vec![container("project", "zirbana.tools.local.web", &[("zirbana.project", "tools.local"), ("zirbana.engine", "1.4.2")], YEAR_AGO)], ..Observed::default() };
+    assert_eq!(swept(&observed, NOW), Sweep::default(), "DESIGN [252]: engine 1.4.2 named, no socket answered, no `zirbana.session`");
+}
+
 #[test]
 fn objects_of_two_engines_are_removed_by_the_socket_of_each() {
     let pairs = |version: &'static str| [("zirbana.session", "tools.local"), ("zirbana.engine", version)];
@@ -246,10 +248,30 @@ fn sweep_of_nothing_removes_nothing() {
     assert_eq!(swept(&Observed::default(), NOW), Sweep::default(), "no object listed");
 }
 
-// --- [OWN_FILES]
+// --- [RENEWAL]
 
-#[test]
-fn engine_keeps_a_renewed_deadline_on_a_machine_under_its_system_folder() {
-    let at = kept(Scope::System, Path::new("/home/dev"), Own::Deadline { name: "zirbana.tools.home.search" });
-    assert_eq!(at, PathBuf::from("/var/lib/zirbana/deadlines/zirbana.tools.home.search"), "DESIGN [205], [226]");
+/// The labels of an expiring container of `tools.local` named `search`, with these beside them.
+fn renewable(pairs: &[(&str, &str)]) -> ContainerSummary {
+    let base = [("zirbana.project", "tools.local"), ("zirbana.lifetime", "expiring")];
+    container("search", "zirbana.tools.local.search", &[base.as_slice(), pairs].concat(), YEAR_AGO)
+}
+
+/// Traffic renews an expiring container whose `renew` is stated, from its label's deadline where no file is held (decisions [212], [228]).
+#[rstest]
+// 2026-11-24T11:00:00Z.
+#[case::renewed_by_activity(renewable(&[("zirbana.renew", "activity"), ("zirbana.time", "1h"), ("zirbana.deadline", "2026-11-24T11:00:00Z")]), Some(1_795_518_000))]
+// An expiring container that states no `renew` takes no renewal, and no file a first sweep would write (DESIGN 11).
+#[case::no_renew_stated(renewable(&[("zirbana.deadline", "2026-11-24T11:00:00Z")]), None)]
+// A deadline label that reads as no instant gives no deadline to record, and a sweep removes the container (DESIGN [432]).
+#[case::deadline_unreadable(renewable(&[("zirbana.renew", "activity"), ("zirbana.time", "1h"), ("zirbana.deadline", "soon")]), None)]
+#[case::deadline_absent(renewable(&[("zirbana.renew", "activity"), ("zirbana.time", "1h")]), None)]
+// A stable container renews nothing, whatever its labels hold.
+#[case::stable(
+    container("stable", "zirbana.tools.local.web", &[("zirbana.lifetime", "stable"), ("zirbana.renew", "activity"), ("zirbana.deadline", "2026-11-24T11:00:00Z")], YEAR_AGO),
+    None
+)]
+fn container_renewed_by_activity_is_renewed_from_its_label(#[case] container: ContainerSummary, #[case] want: Option<i64>) {
+    let renewed = renewing(core::slice::from_ref(&container)).map(|(_, name, deadline)| (name.to_owned(), deadline.as_second())).collect::<Vec<_>>();
+    let want = want.map(|second| ("zirbana.tools.local.search".to_owned(), second)).into_iter().collect::<Vec<_>>();
+    assert_eq!(renewed, want, "DESIGN [212], [228], [432]: labels {:?}", container.labels);
 }

@@ -9,7 +9,9 @@
 use core::iter;
 use core::time::Duration;
 use std::ffi::{OsStr, OsString};
+use std::fs::Permissions;
 use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -33,25 +35,23 @@ enum Platform {
 /// Every platform the engine is built for, each packed into every case.
 const PLATFORMS: [Platform; 3] = [Platform::MacArm64, Platform::LinuxArm64, Platform::LinuxX64];
 
-/// What one platform's engine is called by Rust, npm, and `NuGet`, the linker that builds it here, and the arguments maturin tags its wheel by.
+/// What one platform's engine is called by Rust, npm, and `NuGet`, and the arguments maturin tags its wheel by.
 #[derive(Debug, Clone, Copy)]
 struct Facts {
     target: &'static str,
-    linker: Option<&'static str>,
     os: &'static str,
     cpu: &'static str,
     rid: &'static str,
     wheel: &'static [&'static str],
 }
 
-/// One static musl binary serves glibc and musl alike, so its wheel takes the tag of each, and Rust's own `lld` links it on a Mac.
+/// One static musl binary serves glibc and musl alike, so its wheel takes the tag of each.
 const fn facts(platform: Platform) -> Facts {
     const STATIC: &[&str] = &["--compatibility", "manylinux2014", "musllinux_1_2"];
-    const LLD: Option<&str> = Some("rust-lld");
     match platform {
-        Platform::MacArm64 => Facts { target: "aarch64-apple-darwin", linker: None, os: "darwin", cpu: "arm64", rid: "osx-arm64", wheel: &[] },
-        Platform::LinuxArm64 => Facts { target: "aarch64-unknown-linux-musl", linker: LLD, os: "linux", cpu: "arm64", rid: "linux-arm64", wheel: STATIC },
-        Platform::LinuxX64 => Facts { target: "x86_64-unknown-linux-musl", linker: LLD, os: "linux", cpu: "x64", rid: "linux-x64", wheel: STATIC },
+        Platform::MacArm64 => Facts { target: "aarch64-apple-darwin", os: "darwin", cpu: "arm64", rid: "osx-arm64", wheel: &[] },
+        Platform::LinuxArm64 => Facts { target: "aarch64-unknown-linux-musl", os: "linux", cpu: "arm64", rid: "linux-arm64", wheel: STATIC },
+        Platform::LinuxX64 => Facts { target: "x86_64-unknown-linux-musl", os: "linux", cpu: "x64", rid: "linux-x64", wheel: STATIC },
     }
 }
 
@@ -197,7 +197,10 @@ fn material(file: &str) -> io::Result<String> {
 /// Builds the engine of every platform, packs it for npm, `PyPI`, and `NuGet`, and writes each manager's clean project beside the packed files.
 ///
 /// One Cargo run builds every engine under the `dist` profile with maturin's own default `MACOSX_DEPLOYMENT_TARGET`, so the wheel's build
-/// reuses it in place of compiling again. A local registry's document of each per-platform npm package names its tarball by path alone.
+/// reuses it in place of compiling again. Rust's own `lld` links each musl engine on this Mac, and zig compiles the C of `aws-lc-sys` for it
+/// through wrappers that drop Rust's `--target=` for zig's own spelling and turn off the undefined-behavior checks zig adds, as the cases
+/// `docker_installs_on_linux` and `systemd_keeps_a_unit` build (`docs/research/crates.md` section 10.10). A local registry's document of each
+/// per-platform npm package names its tarball by path alone.
 fn packed(case: Platform) -> io::Result<Trial> {
     const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
     const PYPI_LIMIT: u64 = 100_000_000; // "By default, PyPI limits the size of individual files to 100.0 MB", docs.pypi.org storage limits
@@ -216,9 +219,19 @@ fn packed(case: Platform) -> io::Result<Trial> {
     ["home", "tmp", "packed", "wheels", "feed"].into_iter().try_for_each(|name| fs_err::create_dir_all(root.join(name)))?;
     let here = Place::Here { root, path: &path };
     let written = |file: &Path, text: &str| file.parent().map_or(Ok(()), fs_err::create_dir_all).and_then(|()| fs_err::write(file, text));
+    let musl = |platform: Facts| platform.target.strip_suffix("-unknown-linux-musl").map(|arch| (arch, root.join("zig").join(platform.target)));
+    PLATFORMS.into_iter().map(facts).filter_map(musl).try_for_each(|(arch, zig)| {
+        let cc =
+            format!("#!/bin/sh\nfor word; do shift; case \"$word\" in --target=*) ;; *) set -- \"$@\" \"$word\" ;; esac; done\nexec zig cc -target {arch}-linux-musl -fno-sanitize=undefined \"$@\"\n");
+        [("cc", cc.as_str()), ("ar", "#!/bin/sh\nexec zig ar \"$@\"\n")]
+            .into_iter()
+            .try_for_each(|(name, text)| written(&zig.join(name), text).and_then(|()| fs_err::set_permissions(zig.join(name), Permissions::from_mode(0o755))))
+    })?;
     let linked = |command: &mut Command, platform: Facts| {
-        if let Some(linker) = platform.linker {
-            command.env(format!("CARGO_TARGET_{}_LINKER", platform.target.to_uppercase().replace('-', "_")), linker);
+        if let Some((_, zig)) = musl(platform) {
+            let target = platform.target.replace('-', "_");
+            command.env(format!("CARGO_TARGET_{}_LINKER", target.to_uppercase()), "rust-lld");
+            command.env(format!("CC_{target}"), zig.join("cc")).env(format!("AR_{target}"), zig.join("ar"));
         }
     };
     let engine = |platform: Facts| root.join("engines").join(platform.target).join("zirbana");

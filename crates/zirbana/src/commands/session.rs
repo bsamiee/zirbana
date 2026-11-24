@@ -32,10 +32,12 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{self, Instant};
 use tokio_util::codec::{Framed, FramedRead, FramedWrite, LinesCodec, LinesCodecError};
+use zirbana_document::Scope;
 use zirbana_drivers::docker::removal::removed;
 use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::session::{Counts, label};
+use zirbana_planner::supervisor::{Own, kept};
 use zirbana_resolver::Os;
 
 /// The longest line either side reads, one JSON-RPC message (decision 242).
@@ -54,11 +56,11 @@ pub(crate) enum Session {
     Attach(Home),
 }
 
-/// The home whose `.zirbana` folder holds the socket, the lock, and the log.
+/// The home whose `.zirbana` folder holds the socket, the lock, and the log, and the files `tend` reads.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Home {
     #[arg(long, env = "HOME", hide = true)]
-    home: PathBuf,
+    pub(crate) home: PathBuf,
 }
 
 /// Parameters of `hold`.
@@ -136,11 +138,7 @@ impl From<SessionError> for ExitCode {
 }
 
 /// The engine's folder under a home, and the socket of this engine's version in it (decisions 205 and 242).
-fn located(Home { home }: Home) -> (PathBuf, PathBuf) {
-    let folder = home.join(".zirbana");
-    let socket = folder.join(format!("session/{}.sock", env!("CARGO_PKG_VERSION")));
-    (folder, socket)
-}
+fn located(Home { home }: Home) -> (PathBuf, PathBuf) { (kept(Scope::User, &home, Own::Folder), kept(Scope::User, &home, Own::Session { version: env!("CARGO_PKG_VERSION") })) }
 
 /// A runtime on this thread alone, since one task serves every connection and one relays a hold.
 fn runtime() -> Result<Runtime, SessionError> { Builder::new_current_thread().enable_all().build().map_err(|source| SessionError::Io { step: Step::Runtime, source }) }

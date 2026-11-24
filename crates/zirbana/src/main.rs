@@ -7,7 +7,13 @@ use std::io::{self, ErrorKind, Write as _};
 use std::process::ExitStatusError;
 
 use clap::Parser;
+use nonempty_collections::NEVec;
 use sysexits::ExitCode;
+use zirbana_drivers::docker::DriverError;
+use zirbana_drivers::docker::colima::GuestError;
+use zirbana_drivers::docker::install::AccessError;
+use zirbana_drivers::supervisor::JobError;
+use zirbana_planner::docker::HeldError;
 
 mod commands;
 
@@ -17,9 +23,15 @@ mod commands;
 enum Command {
     /// Prints the document the definition in this directory produces
     Emit,
+    /// Prints what an apply of `local` would change on this computer, and changes nothing
+    Plan(commands::plan::Options),
+    /// Makes `local` on this computer match the definition in this directory, printing its plan first
+    Apply(commands::plan::Host),
     /// The process that removes a test run's fixtures once its last connection closes, and the hold a test process keeps on it
     #[command(subcommand)]
     Session(commands::session::Session),
+    /// Sweeps this computer once: renews expiring containers by traffic, and removes what expired, what a dead session left, old probe helpers, and unnamed own copies
+    Tend(commands::session::Home),
 }
 
 /// The definition in the directory a command runs in.
@@ -32,8 +44,16 @@ enum Operation {
     Read,
     #[display("start {_0}")]
     Start(&'static str),
-    #[display("print the document")]
-    Print,
+    #[display("print {_0}")]
+    Print(&'static str),
+    #[display("count this computer's processors")]
+    Count,
+    #[display("write a daemon's property list")]
+    Render,
+    #[display("lock `colima/start.lock` of the engine's folder")]
+    Lock,
+    #[display("run again under group `docker`")]
+    Regroup,
 }
 
 /// Each way a command of the engine fails, and through `sysexits::ExitCode` the status it exits with.
@@ -49,16 +69,76 @@ enum EngineError {
     Refused(#[from] zirbana_document::DocumentError),
     #[error(transparent)]
     Session(#[from] commands::session::SessionError),
+    #[error(transparent)]
+    Tend(#[from] commands::tend::TendError),
+    #[error("could not read this computer's memory")]
+    Memory(#[source] Option<sysinfo::Error>),
+    #[error("Colima printed a status of the engine's guest that the engine cannot read")]
+    Status(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Guest(#[from] GuestError),
+    #[error(transparent)]
+    Access(#[from] AccessError),
+    #[error(transparent)]
+    Docker(#[from] DriverError),
+    #[error(transparent)]
+    Job(#[from] JobError),
+    #[error("{}", lines(_0))]
+    Held(NEVec<HeldError>),
+    #[error("{}", lines(_0))]
+    Applied(NEVec<DriverError>),
+    #[error("could not give an expiring container its deadline")]
+    Deadline(#[from] jiff::Error),
+    #[error("could not write a value as JSON")]
+    Encode(#[from] serde_json::Error),
+}
+
+/// Each failure of a list on a line of its own.
+fn lines<T>(failures: &NEVec<T>) -> String
+where T: ToString {
+    failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
 }
 
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
+        // The status of a failure of Docker or of a container on it.
+        let docker = |error: &DriverError| match error {
+            DriverError::Outdated { message: _ } | DriverError::Registry { image: _, source: _ } | DriverError::Unready { name: _, reason: _ } | DriverError::Docker(_) => Self::Unavailable,
+            DriverError::Moved { image: _, digest: _ } => Self::TempFail,
+            DriverError::Unanswered { subject: _ } => Self::Protocol,
+            DriverError::Record { file: _, source } => source.kind().into(),
+            DriverError::Renewal(_) => Self::DataErr,
+        };
         match value {
-            EngineError::Io { operation: Operation::Read | Operation::Print, source } => source.into(),
+            EngineError::Io { operation: Operation::Read | Operation::Print(_) | Operation::Count | Operation::Lock | Operation::Regroup, source } => source.into(),
             EngineError::Io { operation: Operation::Start(_), source: _ } => Self::Unavailable,
+            EngineError::Io { operation: Operation::Render, source: _ } | EngineError::Deadline(_) | EngineError::Encode(_) => Self::Software,
             EngineError::Failed(_) | EngineError::Unprinted => Self::Config,
             EngineError::Refused(_) => Self::DataErr,
             EngineError::Session(error) => error.into(),
+            EngineError::Tend(error) => error.into(),
+            EngineError::Memory(_) => Self::OsErr,
+            EngineError::Status(_) => Self::Protocol,
+            EngineError::Guest(error) => match error {
+                GuestError::Unpinned { program: _ } => Self::Software,
+                GuestError::Path(_) => Self::Config,
+                GuestError::Fetch(_) | GuestError::Ended { command: _, status: _ } => Self::Unavailable,
+                GuestError::Docker(error) => docker(&error),
+                GuestError::Io(source) => source.into(),
+            },
+            EngineError::Access(error) => match error {
+                AccessError::Nameless { uid: _ } => Self::NoUser,
+                AccessError::Fetch(_) | AccessError::Ended { command: _, status: _ } | AccessError::Unreached { socket: _, source: _ } => Self::Unavailable,
+                AccessError::Io(source) => source.into(),
+            },
+            EngineError::Docker(error) => docker(&error),
+            EngineError::Applied(errors) => docker(errors.first()),
+            EngineError::Job(error) => match error {
+                JobError::Run { command: _, source } | JobError::File(source) => source.into(),
+                JobError::Failed { command: _, output: _ } => Self::Unavailable,
+                JobError::Status(_) => Self::Protocol,
+            },
+            EngineError::Held(_) => Self::CantCreat,
         }
     }
 }
@@ -66,11 +146,24 @@ impl From<EngineError> for ExitCode {
 /// A write to stdout whose reader closed its end before the write, as a write no one needed.
 fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
+/// Prints what a command gives on stdout, where a reader that closed its end needed none of it.
+fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
+    let mut stdout = io::stdout().lock();
+    unread(try {
+        stdout.write_all(bytes)?;
+        stdout.flush()?
+    })
+    .map_err(|source| EngineError::Io { operation: Operation::Print(what), source })
+}
+
 fn main() -> ExitCode {
     match Command::try_parse().map(|command| match command {
         Command::Emit => commands::emit::run(),
+        Command::Plan(options) => commands::plan::run(options),
+        Command::Apply(host) => commands::apply::run(&host),
         Command::Session(commands::session::Session::Serve(home)) => Ok(commands::session::serve(home)?),
         Command::Session(commands::session::Session::Attach(home)) => Ok(commands::session::attach(home)?),
+        Command::Tend(home) => Ok(commands::tend::tend(home)?),
     }) {
         Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),
         Err(error) => unread(error.print()).map(|()| ExitCode::Ok),

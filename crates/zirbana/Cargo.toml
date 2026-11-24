@@ -8,13 +8,17 @@ publish = false
 [dependencies]
 zirbana-document.workspace = true
 zirbana-drivers.workspace = true
+zirbana-executor.workspace = true
 zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
+zirbana-types.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 derive_more.workspace = true
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
+jiff.workspace = true
 jsonrpsee-types.workspace = true
+nonempty-collections.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

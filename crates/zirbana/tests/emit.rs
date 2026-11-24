@@ -1,6 +1,6 @@
 //! `zirbana emit`, run as the built binary: the document a definition prints on stdout, and each failure told apart by exit status and stderr.
 
-#![feature(iterator_try_collect, try_blocks)]
+#![feature(deref_patterns, iterator_try_collect, try_blocks)]
 
 use std::fs::Permissions;
 use std::io;
@@ -41,14 +41,14 @@ fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> 
         .map(|case| -> io::Result<_> {
             let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&case).output()?;
             let golden = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", VERSION))?;
-            let printed = serde_json::from_slice::<Value>(&output.stdout).map_err(|error| error.to_string());
-            Ok(((case.clone(), ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), printed), (case, Ok(ExitCode::Ok), String::new(), Ok(golden))))
+            let printed = serde_json::from_slice::<Value>(&output.stdout).ok();
+            Ok(((case.clone(), ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), printed), (case, Ok(ExitCode::Ok), String::new(), Some(golden))))
         })
         .try_collect::<Vec<_>>()?
         .into_iter()
         .unzip();
     assert!(!want.is_empty(), "a case folder under {}", fixtures.display());
-    assert_eq!(got, want, "each case: its folder, the exit status, an empty stderr, and stdout as one JSON document and nothing after it");
+    assert_eq!(got, want, "each case: its folder, the exit status, an empty stderr, and stdout as one JSON document and nothing after it, `None` where it is none");
     Ok(())
 }
 
@@ -70,7 +70,7 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_logs_and_warnings_
         "status, and the default export alone on stdout, in the key order `JSON.stringify` wrote, which neither sorted keys nor the fields of `Document` follow"
     );
     assert!(
-        matches!(written.as_slice(), [warning, "logging parts", "streaming parts", "writing parts"] if warning.ends_with(") Warning: unpinned parts")),
+        matches!(&written, [warning, "logging parts", "streaming parts", "writing parts"] if warning.ends_with(") Warning: unpinned parts")),
         "the definition's own writes to stdout through `console`, its stream, and its descriptor, its warning, and no other line: {stderr}"
     );
     Ok(())
@@ -124,6 +124,12 @@ fn document_past_the_pipe_buffer_prints_whole_after_its_definition_read_stdin() 
 
 #[rstest]
 #[case::failing_definition(&[("backend.ts", r#"throw new Error("definition broke: no machines");"#)], ExitCode::Config, &["definition broke: no machines", FAILED])]
+#[case::failing_after_logs_past_the_pipe_buffer(
+    &[("backend.ts", r#"console.log(`${"a".repeat(1 << 17)} logs end`); throw new Error("definition broke after its logs");"#)],
+    ExitCode::Config,
+    &["a logs end", "definition broke after its logs", FAILED]
+)]
+#[case::failing_with_an_error_past_the_pipe_buffer(&[("backend.ts", r#"throw new Error(`${"a".repeat(1 << 17)} broke at its end`);"#)], ExitCode::Config, &["a broke at its end", FAILED])]
 #[case::failing_after_a_document_it_refuses(&[("backend.ts", r#"export default { schema: "<version>", backend: "Tools" }; process.exitCode = 3;"#)], ExitCode::Config, &[FAILED, "exit status: 3"])]
 #[case::killed_by_a_signal(&[("backend.ts", r#"process.kill(process.pid, "SIGKILL");"#)], ExitCode::Config, &[FAILED, "signal"])]
 #[case::empty_under_a_typeless_package(&[("package.json", "{}"), ("backend.ts", "")], ExitCode::Config, &[UNPRINTED])]

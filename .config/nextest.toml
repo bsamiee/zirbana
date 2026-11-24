@@ -9,7 +9,7 @@ slow-timeout   = { period = "60s", terminate-after = 3 }
 
 [[profile.default.overrides]]
 filter         = "binary_id(zirbana-live-tests::engine_binary_arrives)"
-slow-timeout   = { period = "120s", terminate-after = 5 } # Trial [01] took 61 s with each engine built from nothing and the Linux image's layers already pulled, and ten minutes leave room to pull them
+slow-timeout   = { period = "120s", terminate-after = 10 } # Trial [01] took 415 to 441 s with each engine and the C of `aws-lc-sys` built from nothing under a load average near 110, where it took 120 to 133 s before the engine named `drivers`, and twenty minutes leave room to pull the Linux image's layers
 success-output = "immediate" # The trial writes each manager's install and start times and each packed file's size beside its registry's limit, the measurements it reports
 
 [[profile.default.overrides]]
@@ -30,3 +30,15 @@ success-output = "immediate"                               # The case writes the
 filter         = "binary_id(zirbana-live-tests::systemd_keeps_a_unit)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution builds this file for musl Linux, then its image, and runs seven cases inside, and twenty minutes leave room for a build from nothing
 success-output = "immediate"                               # The case writes each distribution's systemd release and what the cases inside it printed
+
+[[profile.default.overrides]]
+filter         = "binary_id(zirbana-live-tests::local_runs_unchanged)"
+slow-timeout   = { period = "120s", terminate-after = 5 } # Two applies start a Colima guest under a home of their own and fetch its three programs, which took about 70 s for the guest alone
+success-output = "immediate"                               # The case writes each command's output and time, the plan text it reports
+
+[[profile.default.overrides]]
+filter     = "binary_id(zirbana-live-tests::tend_sweeps_this_computer) | binary_id(zirbana-live-tests::session_outlives_its_caller)"
+test-group = "sweep"
+
+[test-groups]
+sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, and both cases of trial [03] hold their runner's one label, so none of them overlaps another

@@ -117,7 +117,7 @@ pub async fn prepared(invocation: &Invocation, folder: &Path) -> Result<(), Gues
 pub async fn carried(guest: Guest, invocation: Invocation, folder: &Path, path: &OsStr) -> Result<(), GuestError> {
     let Invocation { arguments, environment } = invocation;
     for step in steps(guest, arguments) {
-        let status = colima(&environment, folder, path)?.args(&step).status().await?;
+        let status = colima(&environment, folder, path)?.args(&step).stdout(io::stderr()).status().await?;
         status.success().ok_or_else(|| GuestError::Ended { command: step.join(" "), status })?;
     }
     Ok(())

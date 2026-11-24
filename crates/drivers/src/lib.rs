@@ -3,3 +3,4 @@
 pub mod docker;
 pub mod fetch;
 pub mod supervisor;
+pub mod tend;

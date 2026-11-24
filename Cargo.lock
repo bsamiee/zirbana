@@ -2475,7 +2475,9 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
+ "jiff 1.0.2",
  "jsonrpsee-types",
+ "nonempty-collections",
  "rstest",
  "rustix",
  "serde",
@@ -2489,8 +2491,10 @@ dependencies = [
  "tokio-util",
  "zirbana-document",
  "zirbana-drivers",
+ "zirbana-executor",
  "zirbana-planner",
  "zirbana-resolver",
+ "zirbana-types",
 ]
 
 [[package]]
@@ -2550,6 +2554,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "jiff 1.0.2",
+ "nonempty-collections",
  "rustix",
  "serde_json",
  "serde_path_to_error",
@@ -2604,6 +2609,7 @@ name = "zirbana-planner"
 version = "0.0.0"
 dependencies = [
  "bollard-stubs",
+ "derive_more",
  "hex",
  "jiff 1.0.2",
  "nonempty-collections",

@@ -22,10 +22,10 @@ use crate::probe::helper;
 pub(crate) const PROJECT: &str = "zirbana.project";
 const CONFIG_HASH: &str = "zirbana.config-hash";
 const IMAGE: &str = "zirbana.image";
-const LIFETIME: &str = "zirbana.lifetime";
-const RENEW: &str = "zirbana.renew";
+pub(crate) const LIFETIME: &str = "zirbana.lifetime";
+pub(crate) const RENEW: &str = "zirbana.renew";
 pub(crate) const TIME: &str = "zirbana.time";
-const DEADLINE: &str = "zirbana.deadline";
+pub(crate) const DEADLINE: &str = "zirbana.deadline";
 
 /// One container as the driver creates it.
 #[derive(Debug, Clone, PartialEq)]
