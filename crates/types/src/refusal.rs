@@ -2,7 +2,8 @@
 
 use core::fmt;
 use core::num::NonZero;
-use std::collections::BTreeSet;
+
+use nonempty_collections::NEBTreeSet;
 
 use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, ZoneId};
 
@@ -16,7 +17,7 @@ pub enum Refusal {
     #[error("{subject} is stated more than once, by {}", fmt::from_fn(|formatter| {
         by.iter().enumerate().try_for_each(|(index, one)| write!(formatter, "{}{one}", if index == 0 { "" } else { ", " }))
     }))]
-    Duplicate { subject: Subject, by: BTreeSet<Subject> },
+    Duplicate { subject: Subject, by: NEBTreeSet<Subject> },
     /// A subject that names another its scope does not hold, the scope boxed so that no variant outgrows the error a decode returns.
     #[error("{subject} names {names}, which {within} does not hold")]
     Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
@@ -110,6 +111,8 @@ pub enum Field {
     Env(Key),
     #[display("`{_0}` in `extensions`")]
     Extension(String),
+    #[display("`{_0}` in `command`")]
+    Program(String),
     #[display("a name")]
     Name,
     #[display("a `repository`")]
@@ -195,6 +198,8 @@ pub enum By {
     Routed,
     #[display("left out, where it is a second instance of its member")]
     Second,
+    #[display("where `binary` uploads a file of another name")]
+    Upload,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
@@ -217,6 +222,10 @@ pub enum Rule {
     Size,
     #[display("a span of time above zero, with no month or year")]
     Duration,
+    #[display("a span of whole days above zero, with no month or year")]
+    Days,
+    #[display("an origin: `*`, or a scheme, `://`, and a host, with an optional `:<port>` after it")]
+    Origin,
     #[display("a key: a letter, then letters and digits")]
     Key,
     #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]

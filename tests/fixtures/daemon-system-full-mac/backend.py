@@ -13,7 +13,7 @@ emit(
                     cwd="/srv/sync",
                     user="backup",
                     limits={"files": 4096},
-                    logs={"max": "100 MB"},
+                    logs={"maxSize": "100 MB"},
                     keep={"start": "boot", "restart": "always", "attempts": "unlimited", "ready": {"tcp": 9100, "within": "30s"}, "stop": {"signal": "TERM", "within": "45s"}},
                 )
             ]

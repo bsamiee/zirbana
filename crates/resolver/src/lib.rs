@@ -10,11 +10,11 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::{NEBTreeSet, NEVec, nev};
 use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface, major};
 use zirbana_document::{App, Bucket, Container, Daemon, Document, Environment, Hosting, Part, Queue, Request, Route, Scheduling, Scope, Serve, Target, Zone};
 use zirbana_types::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_types::{Attempts, By, Field, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Signal, Start, Stop, Subject, Supervisor};
+use zirbana_types::{Attempts, By, Field, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Signal, Start, Subject, Supervisor, grouped};
 
 /// Operating system of this computer, which decides the supervisor of its daemons.
 #[derive(Debug, Clone, Copy)]
@@ -36,15 +36,7 @@ pub struct Resources<On = Option<Id<{ Kind::Machine }>>, P = Member> {
 }
 
 /// How a container, a daemon, an instance, or an app process is kept: its start and restart by what is kept, and what it states of the rest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Keep {
-    pub start: Start,
-    pub restart: Restart,
-    pub attempts: Attempts,
-    /// Probe or word that makes it ready, where none makes it ready once started.
-    pub ready: Option<Ready>,
-    pub stop: Stop,
-}
+pub type Keep = zirbana_types::Keep<Start, Restart>;
 
 /// A running part, one per category and member the requests of the apps derive where no writer states one, holding each share placed on it.
 ///
@@ -127,11 +119,8 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
         .apps
         .iter()
         .flat_map(|app| app.processes.iter().filter_map(|(name, process)| Some((process.port?, Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })))));
-    let ported = ported.fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut ported, (port, process)| {
-        ported.entry(port).or_default().insert(process);
-        ported
-    });
-    let collided = ported.into_iter().filter(|(_, by)| by.len() > 1).map(|(port, by)| Refusal::Duplicate { subject: Subject::Port(port), by });
+    let collided = grouped::<_, _, BTreeSet<_>>(ported.map(|(port, process)| (port, [process]))).into_iter();
+    let collided = collided.filter_map(|(port, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject: Subject::Port(port), by }));
     refused.extend(iter::chain(requested, collided));
     NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances }), Err)
 }
@@ -248,7 +237,7 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         let by = iter::once(within.clone()).chain(routing).collect::<BTreeSet<_>>();
         (by.len() > 1 || derived.iter().filter(|other| Subject::from(*other) == Subject::from(route)).nth(1).is_some()).then(|| (record(route), by))
     });
-    let clashes = clashes.collect::<BTreeMap<_, _>>().into_iter().map(|(subject, by)| Refusal::Duplicate { subject, by });
+    let clashes = clashes.collect::<BTreeMap<_, _>>().into_iter().filter_map(|(subject, by)| NEBTreeSet::try_from_set(by).map(|by| Refusal::Duplicate { subject, by }));
     let routes = environment.routes.iter().cloned().chain(derived).collect::<Vec<_>>();
     // Each process of each app that runs here, the implied `web` of an app of no processes among them (decision 372), on the machines its place
     // rows name or on its environment's own, kept as an app process is (DESIGN 08.2 kept thing 06), and a routed one on two machines refused
@@ -301,9 +290,7 @@ const fn membered(stated: zirbana_document::Member) -> (Category, Member) {
 }
 
 /// `keep` as stated, its start and restart left out at the kept thing's own.
-fn keep(stated: zirbana_types::Keep, start: Start, restart: Restart) -> Keep {
-    Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), attempts: stated.attempts, ready: stated.ready, stop: stated.stop }
-}
+fn keep(stated: zirbana_types::Keep, start: Start, restart: Restart) -> Keep { Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated } }
 
 /// Each field of a kept thing's `keep` that its supervisor refuses, read beside the `port` of its row, by DESIGN 08.2: Docker takes a count of
 /// attempts under `on-failure` alone (`research/this-computer.md` 04.04) and counts a health check's time in nanoseconds a create body holds below
@@ -421,7 +408,7 @@ fn landed<'environment>(
         match &taking {
             [_, _, ..] => {
                 let by = taking.iter().map(|instance| Subject::from(&instance.id)).collect();
-                refused.push(Refusal::Duplicate { subject: Subject::Owner(share.owner), by });
+                refused.extend(NEBTreeSet::try_from_set(by).map(|by| Refusal::Duplicate { subject: Subject::Owner(share.owner), by }));
             }
             chosen => {
                 let chosen = chosen.first().copied().or_else(|| of.clone().find(|instance| instance.serves.is_none()));
@@ -444,8 +431,8 @@ fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTreeSet<(Cate
                 let owner = Owner::App { app: app.id.clone(), key: key.clone() };
                 let (kind, owner, role) = match request {
                     Request::Postgres(postgres) => (ShareKind::Database { extensions: postgres.extensions.iter().cloned().collect() }, owner, None),
-                    Request::Bucket => (ShareKind::Bucket, owner, None),
-                    Request::Cache => (ShareKind::Prefix, owner, None),
+                    Request::Bucket(_) => (ShareKind::Bucket, owner, None),
+                    Request::Cache | Request::Kv => (ShareKind::Prefix, owner, None),
                     Request::Stream => (ShareKind::Stream, owner, None),
                     Request::Queue(Queue { name: None, retention: _ }) => (ShareKind::Queue, owner, None),
                     Request::Queue(Queue { name: Some(name), retention: _ }) => (ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner)),

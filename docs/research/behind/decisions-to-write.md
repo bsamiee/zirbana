@@ -15,3 +15,15 @@ From the measurement of Docker Hub's pull limit on 2026-11-24, with its facts in
 - The engine's own pulls carry no credentials: a pull through the Engine API counts against the daemon's address, 100 an hour, where a full run of the live cases pulls about 6 with every image held and about 16 with none, and a pull by digest of a held image counts nothing
 - Docker Hub's window, measured: an exhausted anonymous address read 0 until 21 minutes after the 429 and 100 again at 31, so the window is about an hour, which settles the unverified row of `research/image-distribution.md` section 08
 - A quiet `/build` with no session fails with `no active sessions` where its base image is not held, so the base is pulled first: for slice S1 of the plan
+
+## [06]-[SHAPES]
+
+From the rebuild of `types`, `document`, and `providers`, with its tests in `tests/src/document.rs`, `local.rs`, `apps.rs`, `environments.rs`, and `vendors.rs`:
+
+- `DESIGN.md` section 08.3 row [09] and decision [236]: a log limit is `logs: { maxSize }`, and `max` is refused as an unknown field
+- Amend decision [386]: a resolved container or daemon is the document's type with each field the resolver decides as its type parameter: `keep` as `Keep<Start, Restart>`, a daemon's `scope`, and the machine each lands on
+- A request `bucket` is written `{ "bucket": { ... } }` in a document, as `postgres` is under decision [101], since it takes fields under decision [464], and a document that writes the word alone is refused
+- An account's five slots decode as serde's derived externally tagged enums, so a form refused in a slot is refused at the form's own path (`capacity.ssh`), one segment past the slot
+- A duplicate names at least one other subject, held as a nonempty set
+- A daemon's unqualified program that differs from its uploaded file's name is refused at checking, with the program and `binary` named (decision [383])
+- An entry repeated within one instance's `serves` is refused once

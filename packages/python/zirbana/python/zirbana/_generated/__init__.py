@@ -10,7 +10,7 @@ import zirbana._generated.hetzner as hetzner
 import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityHetznerServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "HetznerServer", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestPostgres", "RequestQueue", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "hetzner", "image", "instance", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
+__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityHetznerServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "HetznerServer", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "hetzner", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -188,6 +188,9 @@ class Daemon(TypedDict):
     """Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine."""
     user: NotRequired[str | None]
     """User it runs as, under system scope."""
+
+type Days = str
+"""A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467)."""
 
 class Docker(TypedDict):
     """Docker of this computer, as a writer departs from the engine's own choices."""
@@ -410,7 +413,7 @@ class Local(TypedDict):
 class Logs(TypedDict):
     """Output of a daemon, written to a file `tend` rotates."""
 
-    max: NotRequired[Size | None]
+    maxSize: NotRequired[Size | None]
     """Size at which the file rotates: 50 MB unless stated."""
 
 class Machine(TypedDict):
@@ -423,6 +426,20 @@ class Machine(TypedDict):
 
 type Member = Literal["rustfs"]
 """A member of the catalog that serves its category in place of the category's default."""
+
+class Objects(TypedDict):
+    """How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
+    (decision 464).
+    """
+
+    cors: NotRequired[Sequence[str] | None]
+    """Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466)."""
+    expire: NotRequired[Days | None]
+    """Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467)."""
+    public: NotRequired[bool | None]
+    """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465)."""
+    versions: NotRequired[bool | None]
+    """Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468)."""
 
 class Package(TypedDict):
     """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
@@ -489,13 +506,18 @@ type Ready = Literal["notify"] | HttpProbe | TcpProbe | ExecProbe
 type Renew = Literal["activity"]
 """What renews an expiring container's time."""
 
-type Request = RequestPostgres | Literal["bucket", "cache", "stream"] | RequestQueue | Literal["queue"]
+type Request = RequestPostgres | RequestBucket | Literal["cache", "kv", "stream"] | RequestQueue | Literal["queue"]
 """A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend."""
 
 class RequestPostgres(TypedDict):
     """A PostgreSQL database."""
 
     postgres: Postgres
+
+class RequestBucket(TypedDict):
+    """A bucket of object storage, with how its objects are served and kept."""
+
+    bucket: Objects
 
 class RequestQueue(TypedDict):
     """A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise."""
@@ -741,7 +763,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Buck
     """
     return _kernel.written({"id": EnvironmentId(f"environment:{name}"), "apps": None if apps is None else [value["id"] for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "hosting": hosting, "instances": instances, "machines": machines, "members": members, "on": None if on is None else on["id"], "place": place, "routes": routes, "scheduling": scheduling, "servers": None if servers is None else [value["id"] for value in servers], "settings": settings})
 
-def instance(part: Callable[..., RequestPostgres] | Callable[..., Literal["bucket"]] | Callable[..., Literal["cache"]] | Callable[..., Literal["stream"]], name: str, /, *, keep: Keep | None = None, major: int | None = None, on: Machine | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
+def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["stream"]], name: str, /, *, keep: Keep | None = None, major: int | None = None, on: Machine | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
     """An instance a writer names, for a part that needs its own values or its own machine.
 
     Args:
@@ -802,13 +824,24 @@ def postgres(*, extensions: Sequence[str] | None = None, structure: str | Struct
     """
     return _kernel.written({"postgres": {"extensions": extensions, "structure": structure}})
 
-def bucket() -> Literal["bucket"]:
-    """A bucket of object storage."""
-    return "bucket"
+def bucket(*, cors: Sequence[str] | None = None, expire: Days | None = None, public: bool | None = None, versions: bool | None = None) -> RequestBucket:
+    """A bucket of object storage, with how its objects are served and kept.
+
+    Args:
+        cors: Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466).
+        expire: Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467).
+        public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465).
+        versions: Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).
+    """
+    return _kernel.written({"bucket": {"cors": cors, "expire": expire, "public": public, "versions": versions}})
 
 def cache() -> Literal["cache"]:
     """A cache."""
     return "cache"
+
+def kv() -> Literal["kv"]:
+    """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
+    return "kv"
 
 def stream() -> Literal["stream"]:
     """A stream."""

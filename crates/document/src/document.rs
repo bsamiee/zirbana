@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 use core::str::FromStr;
 use std::collections::BTreeSet;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEBTreeSet, NEVec};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeSeed as _;
@@ -28,11 +28,7 @@ pub struct Schema;
 impl FromStr for Schema {
     type Err = Refusal;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        /// Release of the engine, the one schema it reads.
-        const VERSION: &str = env!("CARGO_PKG_VERSION");
-        (s == VERSION).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() })
-    }
+    fn from_str(s: &str) -> Result<Self, Self::Err> { (s == env!("CARGO_PKG_VERSION")).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() }) }
 }
 
 /// One backend as its definition printed it, holding what its writer stated and nothing else.
@@ -49,18 +45,20 @@ pub struct Document {
     pub backend: Name,
     /// What the backend holds at its vendors.
     #[serde_as(deserialize_as = "Option<Object<Account>>")]
-    pub account: Option<Account>,
+    #[serde(default)]
+    pub account: Option<Account> = None,
     /// This computer, an environment every backend has whether or not it is stated.
     #[serde_as(deserialize_as = "Option<Object<Local>>")]
-    pub local: Option<Local>,
+    #[serde(default)]
+    pub local: Option<Local> = None,
     /// Apps of the backend, each of which every environment runs unless it narrows its apps.
     #[serde_as(deserialize_as = "Vec<Object<App>>")]
     #[serde(default)]
-    pub apps: Vec<App>,
+    pub apps: Vec<App> = Vec::new(),
     /// Environments of the backend beside `local`.
     #[serde_as(deserialize_as = "Vec<Object<Environment>>")]
     #[serde(default)]
-    pub environments: Vec<Environment>,
+    pub environments: Vec<Environment> = Vec::new(),
 }
 
 /// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.
@@ -78,17 +76,28 @@ pub enum DocumentError {
     Rules(NEVec<Refusal>),
 }
 
+/// Decodes one JSON object of `T`, a list in its place and input after it refused, each failure at its field.
+///
+/// # Errors
+/// The path of the first field refused, or the root for a missing key and for input after the object.
+pub fn read<T>(bytes: &[u8]) -> Result<T, Error<serde_json::Error>>
+where T: for<'de> Deserialize<'de> {
+    let (mut json, mut track) = (Deserializer::from_slice(bytes), Track::new());
+    let read = try {
+        let value = Object::<T>(PhantomData).deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))?;
+        json.end()?;
+        value
+    };
+    read.map_err(|source| Error::new(track.path(), source))
+}
+
 /// Decodes one document, or names the field that refused.
 ///
 /// # Errors
 /// The error holds the path of the first field the shape refuses, or the root for a missing key and for input after the document,
 /// or else every rule across fields the document breaks.
 pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
-    let (mut json, mut track) = (Deserializer::from_slice(text), Track::new());
-    let document = Object::<Document>(PhantomData)
-        .deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
-        .and_then(|decoded| json.end().map(|()| decoded))
-        .map_err(|source| Error::new(track.path(), source))?;
+    let document = read::<Document>(text)?;
     let vendors = account::broken(document.account.as_ref(), &document.environments);
     let local = document.local.iter().flat_map(|local| environment::kept(Subject::Local, &[], &local.containers, &local.daemons));
     let rules = app::broken(&document.apps).chain(vendors).chain(local).chain(environment::broken(&document)).collect();
@@ -101,6 +110,6 @@ where
     T: Ord + Clone,
     Subject: From<T>,
 {
-    let (mut seen, mut refused, by) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::from([by]));
-    ids.filter(move |id| !seen.insert(id.clone()) && refused.insert(id.clone())).map(move |id| Refusal::Duplicate { subject: Subject::from(id), by: by.clone() })
+    let (mut seen, mut refused) = (BTreeSet::new(), BTreeSet::new());
+    ids.filter(move |id| !seen.insert(id.clone()) && refused.insert(id.clone())).map(move |id| Refusal::Duplicate { subject: Subject::from(id), by: NEBTreeSet::new(by.clone()) })
 }

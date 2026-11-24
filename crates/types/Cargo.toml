@@ -2,7 +2,7 @@
 name = "zirbana-types"
 version.workspace = true
 edition.workspace = true
-description = "Names, identities, keep, lifetimes, measures, refusals, and the traits of procedures"
+description = "Names, identities, keep, lifetimes, measures, refusals, and the forms a document's values decode by"
 publish = false
 
 [dependencies]

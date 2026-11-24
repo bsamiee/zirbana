@@ -7,8 +7,10 @@
             "source": { "node": { "folder": "./apps/portfolio", "build": ["pnpm", "run", "bundle"], "cache": [".cache"], "env": { "API_URL": "apiUrl" } } },
             "needs": {
                 "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
-                "files": "bucket",
+                "files": { "bucket": {} },
+                "media": { "bucket": { "public": true, "cors": ["https://example.com", "http://localhost:3000"], "expire": "30d", "versions": true } },
                 "cache": "cache",
+                "sessions": "kv",
                 "events": "stream",
                 "jobs": "queue",
                 "uploads": { "queue": { "name": "uploads" } }

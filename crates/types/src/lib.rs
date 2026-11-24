@@ -1,5 +1,7 @@
-//! Names, identities, keep, lifetimes, measures, refusals, and the traits of procedures.
+//! Names, identities, keep, lifetimes, measures, refusals, and the forms a document's values decode by.
 #![feature(adt_const_params, default_field_values, deref_patterns)]
+
+use std::collections::BTreeMap;
 
 mod identity;
 mod keep;
@@ -7,8 +9,22 @@ mod measure;
 mod refusal;
 mod tagged;
 
-pub use identity::{Domain, Host, Id, Key, Kind, Name, Owner, ProcessReference, ZoneId};
+pub use identity::{Domain, Host, Id, Key, Kind, Name, Origin, Owner, ProcessReference, ZoneId};
 pub use keep::{Attempts, Command, ExecProbe, Http, HttpPath, HttpProbe, Keep, Lifetime, Ready, Renew, Restart, Signal, Start, Stop, TcpProbe};
-pub use measure::{Duration, Size};
+pub use measure::{Days, Duration, Size};
 pub use refusal::{By, Field, Refusal, Row, Rule, Subject, Supervisor};
 pub use tagged::{ExternallyTagged, Object, Tagged, Word};
+
+/// Each key with every value paired with it, the keys in order, since order that reaches a plan or a refusal comes from an ordered map.
+#[must_use]
+pub fn grouped<K, V, C>(pairs: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, C>
+where
+    K: Ord,
+    V: IntoIterator,
+    C: Default + Extend<V::Item>,
+{
+    pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
+        groups.entry(key).or_default().extend(values);
+        groups
+    })
+}

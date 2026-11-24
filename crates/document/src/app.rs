@@ -7,6 +7,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsShoutySnakeCase;
+use nonempty_collections::{NEBTreeSet, NEVec, NonEmptyIterator as _};
 use nutype::nutype;
 use schemars::{JsonSchema, Schema};
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
-use zirbana_types::{By, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Owner, Refusal, Rule, Subject, Tagged};
+use zirbana_types::{By, Days, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Origin, Owner, Refusal, Rule, Subject, Tagged, grouped};
 
 use crate::document::duplicates;
 
@@ -34,17 +35,17 @@ pub struct App {
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, ExternallyTagged<Request>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Request>")]
-    pub needs: BTreeMap<Key, Request>,
+    pub needs: BTreeMap<Key, Request> = BTreeMap::new(),
     /// Each setting this app reads, under its key.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, ExternallyTagged<Setting>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Setting>")]
-    pub settings: BTreeMap<Key, Setting>,
+    pub settings: BTreeMap<Key, Setting> = BTreeMap::new(),
     /// Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Object<Process>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Process>", extend("x-zirbana" = { "attach": "ProcessReference" }))]
-    pub processes: BTreeMap<Name, Process>,
+    pub processes: BTreeMap<Name, Process> = BTreeMap::new(),
 }
 
 /// What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest.
@@ -94,12 +95,15 @@ pub enum Request {
     /// A PostgreSQL database.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "postgres", "module": "zirbana", "positional": [] } }))]
     Postgres(Postgres),
-    /// A bucket of object storage.
+    /// A bucket of object storage, with how its objects are served and kept.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "bucket", "module": "zirbana", "positional": [] } }))]
-    Bucket,
+    Bucket(Objects),
     /// A cache.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "cache", "module": "zirbana", "positional": [] } }))]
     Cache,
+    /// Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it.
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "kv", "module": "zirbana", "positional": [] } }))]
+    Kv,
     /// A stream.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "stream", "module": "zirbana", "positional": [] } }))]
     Stream,
@@ -116,13 +120,29 @@ fn worded(schema: &mut Schema) {
     }
 }
 
+/// How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
+/// (decision 464).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Objects {
+    /// Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465).
+    pub public: bool = false,
+    /// Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466).
+    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
+    pub cors: Option<NEVec<Origin>> = None,
+    /// Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467).
+    pub expire: Option<Days> = None,
+    /// Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).
+    pub versions: bool = false,
+}
+
 /// A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise.
 #[derive(Debug, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(default, deny_unknown_fields)]
 pub struct Queue {
     /// Name of the queue, under which the backend owns it.
     #[schemars(with = "Option<String>")]
-    pub name: Option<Name>,
+    pub name: Option<Name> = None,
     /// How long finished and dead work is kept: 7 days unless stated.
     pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
 }
@@ -165,15 +185,15 @@ pub enum Setting {
 #[serde(deny_unknown_fields)]
 pub struct Process {
     /// File of app code inside the built app that it runs.
-    pub entry: Option<String>,
+    pub entry: Option<String> = None,
     /// Port it listens on, which a route reaches.
-    pub port: Option<NonZero<u16>>,
+    pub port: Option<NonZero<u16>> = None,
     /// How many copies run.
-    pub replicas: Option<NonZero<u16>>,
+    pub replicas: Option<NonZero<u16>> = None,
     /// How it is kept running.
     #[serde_as(deserialize_as = "Object<Keep>")]
     #[serde(default)]
-    pub keep: Keep,
+    pub keep: Keep = Keep { start: None, restart: None, .. },
 }
 
 /// Word of each form of a source, the key of its one entry.
@@ -195,6 +215,7 @@ enum RequestTag {
     Postgres,
     Bucket,
     Cache,
+    Kv,
     Stream,
     Queue,
 }
@@ -225,16 +246,16 @@ impl<'de> Tagged<'de> for Source {
 }
 
 impl<'de> Tagged<'de> for Request {
-    const EXPECTED: &'static str = "a request: `bucket`, `cache`, `stream`, or `queue`, or one key of `postgres` or `queue` holding its fields";
+    const EXPECTED: &'static str = "a request: `cache`, `kv`, `stream`, or `queue`, or one key of `postgres`, `bucket`, or `queue` holding its fields";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
         match RequestTag::deserialize(word.into_deserializer())? {
-            RequestTag::Bucket => Ok(Self::Bucket),
             RequestTag::Cache => Ok(Self::Cache),
+            RequestTag::Kv => Ok(Self::Kv),
             RequestTag::Stream => Ok(Self::Stream),
             RequestTag::Queue => Ok(Self::Queue(Queue::default())),
-            RequestTag::Postgres => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
+            RequestTag::Postgres | RequestTag::Bucket => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
 
@@ -244,7 +265,8 @@ impl<'de> Tagged<'de> for Request {
         match RequestTag::deserialize(part.into_deserializer())? {
             RequestTag::Postgres => map.next_value_seed(Object(PhantomData)).map(Self::Postgres),
             RequestTag::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Queue),
-            RequestTag::Bucket | RequestTag::Cache | RequestTag::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+            RequestTag::Bucket => map.next_value_seed(Object(PhantomData)).map(Self::Bucket),
+            RequestTag::Cache | RequestTag::Kv | RequestTag::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
 }
@@ -254,8 +276,9 @@ impl From<&Request> for Category {
     fn from(value: &Request) -> Self {
         match value {
             Request::Postgres(_) => Self::RelationalDatabase,
-            Request::Bucket => Self::ObjectStorage,
+            Request::Bucket(_) => Self::ObjectStorage,
             Request::Cache => Self::Cache,
+            Request::Kv => Self::KeyValue,
             Request::Stream => Self::Stream,
             Request::Queue(_) => Self::Queue,
         }
@@ -297,22 +320,13 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             interface(Category::from(request)).properties.iter().map(move |property| (format!("{need}_{property}"), key))
         });
         let yielded = needs.chain(app.settings.keys().map(|key| (named(key), key)));
-        let variables = yielded.fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut variables, (name, key)| {
-            variables.entry(name).or_default().insert(key);
-            variables
-        });
-        let shared = variables.into_iter().filter(|(_, keys)| keys.len() > 1);
-        let shared = shared.map(move |(name, keys)| Refusal::Duplicate { subject: variable(name), by: keys.into_iter().map(owner).collect() });
-        let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Duplicate { subject: owner(key), by: BTreeSet::from([thing()]) });
-        // Keys equal but for case, whose shares take one spelling in lower case (decisions [271] and [272]), each named by the first of them.
-        let cased = app.needs.keys().chain(app.settings.keys()).fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut cased, key| {
-            cased.entry(key.as_ref().to_ascii_lowercase()).or_default().insert(key);
-            cased
-        });
-        let cased = cased.into_values().filter(|keys| keys.len() > 1).filter_map(move |keys| {
-            let by = keys.iter().copied().map(owner).collect();
-            keys.first().map(|first| Refusal::Duplicate { subject: owner(first), by })
-        });
+        let shared = grouped::<_, _, BTreeSet<_>>(yielded.map(|(name, key)| (name, [owner(key)])))
+            .into_iter()
+            .filter_map(move |(name, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject: variable(name), by }));
+        let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Duplicate { subject: owner(key), by: NEBTreeSet::new(thing()) });
+        // Keys equal but for case, whose shares take one spelling in lower case (decisions 271 and 272), each named by the first of them.
+        let cased = grouped::<_, _, BTreeSet<_>>(app.needs.keys().chain(app.settings.keys()).map(|key| (key.as_ref().to_ascii_lowercase(), [owner(key)]))).into_values();
+        let cased = cased.filter_map(|by| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject: by.nonempty_iter().min().clone(), by }));
         let built = match &app.source {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),
             Source::Files(Files { folder: _, from: None }) | Source::Image(_) => None,
@@ -333,14 +347,13 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let queues = apps.iter().flat_map(|app| {
         app.needs.iter().filter_map(move |(key, request)| match request {
             Request::Queue(Queue { name: Some(name), retention }) => Some((name, (retention, Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))),
-            Request::Queue(Queue { name: None, retention: _ }) | Request::Postgres(_) | Request::Bucket | Request::Cache | Request::Stream => None,
+            Request::Queue(Queue { name: None, retention: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream => None,
         })
     });
-    let queues = queues.fold(BTreeMap::<_, Vec<_>>::new(), |mut queues, (name, stated)| {
-        queues.entry(name).or_default().push(stated);
-        queues
+    let retained = grouped::<_, _, Vec<_>>(queues.map(|(name, stated)| (name, [stated]))).into_iter().filter_map(|(name, stated)| {
+        let retained = stated.first().is_some_and(|(first, _)| stated.iter().any(|(retention, _)| retention != first));
+        let by = NEBTreeSet::try_from_set(stated.into_iter().map(|(_, owner)| owner).collect())?;
+        retained.then(|| Refusal::Duplicate { subject: Subject::Owner(Owner::Backend { name: name.clone() }), by })
     });
-    let retained = queues.into_iter().filter(|(_, stated)| stated.first().is_some_and(|(first, _)| stated.iter().any(|(retention, _)| retention != first)));
-    let retained = retained.map(|(name, stated)| Refusal::Duplicate { subject: Subject::Owner(Owner::Backend { name: name.clone() }), by: stated.into_iter().map(|(_, owner)| owner).collect() });
     duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(refused).chain(retained)
 }

@@ -5,7 +5,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member};
 use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, Limits, Logs, Program, Route, Scope, Target};
@@ -183,7 +183,7 @@ fn production_golden_self_hosted_places_every_part_and_process() -> Outcome {
         user: None,
         limits: Limits::default(),
         after: BTreeSet::new(),
-        logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
+        logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Boot, ready: Some(Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: Duration::try_from(30.seconds())? })), ..always()? },
         on: on_box.clone(),
     };
@@ -254,7 +254,7 @@ fn thing_an_environment_of_no_machine_would_place_is_refused_by_name(#[case] app
 /// Decision 166: a database a derived instance holds names its instance by its request, and a bucket at a vendor's form needs no machine.
 #[test]
 fn derived_instance_of_no_machine_is_refused_by_its_requests_and_a_vendors_needs_none() -> Outcome {
-    let apps = portfolio(r#","needs":{"db":{"postgres":{}},"files":"bucket"},"processes":{"work":{}}"#);
+    let apps = portfolio(r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}}},"processes":{"work":{}}"#);
     let text = document("", &apps, r#","forms":["backblaze.b2"]"#);
     let db = Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? });
     let want = [unhonored(db, Field::Machines, By::NoMachine), unhonored(Subject::Process(process("portfolio", "work")?), Field::Machines, By::NoMachine)];
@@ -280,7 +280,7 @@ fn daemon_of_an_environment_runs_under_the_systems_supervisor_unless_it_states_i
         user: None,
         limits: Limits::default(),
         after: BTreeSet::new(),
-        logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
+        logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: kept(start, Restart::OnFailure)?,
         on: Id { name: Name::try_new("web")? },
     };
@@ -382,7 +382,7 @@ fn parts_and_processes_on_two_machines_need_the_accounts_network(#[case] network
 #[case::cloudflare_by_forms_against_self_hosting("", r#","hosting":"self","forms":["cloudflare.r2"]"#, Member::Seaweedfs, Some(zirbana_document::Form::Cloudflare))]
 #[case::rustfs_by_members("", r#","members":["rustfs"]"#, Member::Rustfs, None)]
 fn bucket_takes_the_form_and_member_its_environment_gives(#[case] zones: &str, #[case] fields: &str, #[case] member: Member, #[case] vendor: Option<zirbana_document::Form>) -> Outcome {
-    let text = document(zones, &portfolio(r#","needs":{"files":"bucket"}"#), &format!("{ONE}{fields}"));
+    let text = document(zones, &portfolio(r#","needs":{"files":{"bucket":{}}}"#), &format!("{ONE}{fields}"));
     let form = vendor.map_or_else(|| Ok::<_, Refusal>(Form::Machine { member, on: Id { name: Name::try_new("web")? }, keep: always()? }), |vendor| Ok(Form::Vendor(vendor)))?;
     let files = Share { owner: Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "files".parse()? }, kind: ShareKind::Bucket };
     let instances = planned(&text)?
@@ -397,8 +397,8 @@ fn bucket_takes_the_form_and_member_its_environment_gives(#[case] zones: &str, #
 #[case::queue_on_a_database_no_vendor_offers("", "", r#""jobs":"queue""#, "jobs", By::NoVendor)]
 #[case::cache_no_vendor_offers("", "", r#""sessions":"cache""#, "sessions", By::NoVendor)]
 #[case::stream_no_vendor_offers("", "", r#""events":"stream""#, "events", By::NoVendor)]
-#[case::bucket_two_vendors_offer(ZONE, "", r#""files":"bucket""#, "files", By::Vendors)]
-#[case::bucket_beside_a_backup_of_another_vendor("", r#","backup":{"cloudflare.r2":{"bucket":"studio-backup"}}"#, r#""files":"bucket""#, "files", By::Vendors)]
+#[case::bucket_two_vendors_offer(ZONE, "", r#""files":{"bucket":{}}"#, "files", By::Vendors)]
+#[case::bucket_beside_a_backup_of_another_vendor("", r#","backup":{"cloudflare.r2":{"bucket":"studio-backup"}}"#, r#""files":{"bucket":{}}"#, "files", By::Vendors)]
 fn category_under_vendor_hosting_with_no_one_vendor_is_refused_by_its_request(#[case] zones: &str, #[case] backup: &str, #[case] needs: &str, #[case] key: &str, #[case] by: By) -> Outcome {
     let text = document(zones, &portfolio(&format!(r#","needs":{{{needs}}},"processes":{{"work":{{}}}}"#)), &format!(r#"{ONE},"hosting":"vendor"{backup}"#));
     let owner = Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: key.parse()? });
@@ -414,7 +414,7 @@ fn category_under_vendor_hosting_with_no_one_vendor_is_refused_by_its_request(#[
 fn vendor_a_second_environment_names_is_one_of_the_backends(#[case] staging: &str, #[case] refused: bool) -> Outcome {
     // The environment `staging` closes the fields of `production`, on a machine of its own, since a machine is in one environment.
     let fields = format!(r#"{ONE},"hosting":"vendor"}},{{"id":"environment:staging","machines":[{{"id":"machine:stage","capacity":{{"ssh":{{"host":"203.0.113.9"}}}}}}]{staging}"#);
-    let text = document("", &portfolio(r#","needs":{"files":"bucket"}"#), &fields);
+    let text = document("", &portfolio(r#","needs":{"files":{"bucket":{}}}"#), &fields);
     let owner = Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "files".parse()? });
     let want = if refused { vec![unhonored(owner, Field::Hosting, By::Vendors)] } else { Vec::new() };
     assert_planned_refuses(&text, &want, staging);
@@ -538,7 +538,7 @@ fn share_two_instances_take_alike_is_refused_and_a_named_queue_goes_where_it_is_
         let got = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.placed.id, instance.shares)).collect::<Vec<_>>());
         assert_eq!(got, Ok(held), "instances: {instances}");
     } else {
-        let both = BTreeSet::from([thing(Kind::Instance, "one")?, thing(Kind::Instance, "two")?]);
+        let both = nebts![thing(Kind::Instance, "one")?, thing(Kind::Instance, "two")?];
         let want = [Refusal::Duplicate { subject: Subject::Owner(db), by: both.clone() }, Refusal::Duplicate { subject: Subject::Owner(uploads), by: both }];
         assert_planned_refuses(&text, &want, instances);
     }
@@ -564,7 +564,7 @@ fn derived_route_at_an_address_routed_twice_is_refused_by_its_environments(#[cas
     let text = document(ZONE, &apps, &fields);
     let apex = Subject::from(Row::Route { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: None, path: None });
     let by = by.iter().map(|name| thing(Kind::Environment, name)).collect::<Result<BTreeSet<_>, _>>()?;
-    let want = if by.is_empty() { Vec::new() } else { vec![Refusal::Duplicate { subject: apex, by }] };
+    let want = NEBTreeSet::try_from_set(by).map(|by| Refusal::Duplicate { subject: apex, by }).into_iter().collect::<Vec<_>>();
     assert_planned_refuses(&text, &want, &fields);
     Ok(())
 }

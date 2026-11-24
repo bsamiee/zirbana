@@ -11,7 +11,6 @@ use ignore::WalkBuilder;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
-use serde_path_to_error::Track;
 use zirbana_codegen::{CodegenError, python, typescript};
 use zirbana_document::Document;
 
@@ -108,10 +107,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
         Command::Check => {
             let manifest = "packages/javascript/zirbana/package.json";
             let stated = fs_err::read_to_string(root.join(manifest))?;
-            let (mut json, mut track) = (serde_json::Deserializer::from_str(&stated), Track::new());
-            let Manifest { version } = Manifest::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
-                .and_then(|decoded| json.end().map(|()| decoded))
-                .map_err(|source| XtaskError::Manifest { path: PathBuf::from(manifest), source: serde_path_to_error::Error::new(track.path(), source) })?;
+            let Manifest { version } = zirbana_document::read(stated.as_bytes()).map_err(|source| XtaskError::Manifest { path: PathBuf::from(manifest), source })?;
             (version == VERSION).ok_or_else(|| XtaskError::Version { path: PathBuf::from(manifest), found: version })?;
             let stale = wanted
                 .into_iter()

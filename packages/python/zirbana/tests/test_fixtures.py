@@ -7,12 +7,13 @@ import sys
 import tomllib
 from collections import UserList
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
-from zirbana import app, backend, container, daemon, emit, ephemeral, files, stable
+from zirbana import app, backend, bucket, container, daemon, emit, ephemeral, files, stable
 
 ROOT = Path(__file__).resolve().parents[4]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -28,9 +29,11 @@ def _defined(folder: Path, *, sites: bool = False) -> tuple[int, str, str, objec
     with subprocess.Popen((sys.executable, "backend.py"), cwd=folder, stdin=printing, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment, pass_fds=(placing,)) as run:
         os.close(printing)
         os.close(placing)
-        with os.fdopen(placed) as written, os.fdopen(document) as printed:
-            site_text, document_text = written.read(), printed.read()
-        stdout, stderr = run.communicate()
+        # Both pipes and both streams are read at once: a definition blocks on whichever fills first, and macOS gives a pipe 512 bytes under load.
+        with os.fdopen(placed) as written, os.fdopen(document) as printed, ThreadPoolExecutor(max_workers=2) as readers:
+            mapped, stated = readers.submit(written.read), readers.submit(printed.read)
+            stdout, stderr = run.communicate()
+            site_text, document_text = mapped.result(), stated.result()
     return run.returncode, stdout, stderr, json.loads(document_text), json.loads(site_text) if sites else None
 
 
@@ -116,12 +119,12 @@ def test_emit_prints_any_sequence_and_mapping_and_leaves_out_none_alone(emitted:
 
 def test_app_on_files_and_each_lifetime_word_print_what_a_writer_states(emitted: Callable[[], object], capsys: pytest.CaptureFixture[str]) -> None:
     source = files("dist", {"node": {"folder": "./apps/docs"}})
-    emit(backend("tools", apps=[app("docs", source, needs={"files": "bucket"})], local={"containers": [container("scratch", image="<image>", lifetime=ephemeral()), container("kept", image="<image>", lifetime=stable())]}))
+    emit(backend("tools", apps=[app("docs", source, needs={"files": bucket()})], local={"containers": [container("scratch", image="<image>", lifetime=ephemeral()), container("kept", image="<image>", lifetime=stable())]}))
     assert capsys.readouterr() == ("", ""), "nothing on stdout or stderr"
     assert emitted() == {
         "schema": RELEASE,
         "backend": "tools",
-        "apps": [{"id": "app:docs", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/docs"}}}}, "needs": {"files": "bucket"}}],
+        "apps": [{"id": "app:docs", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/docs"}}}}, "needs": {"files": {"bucket": {}}}}],
         "local": {"containers": [{"id": "container:scratch", "image": "<image>", "lifetime": "ephemeral"}, {"id": "container:kept", "image": "<image>", "lifetime": "stable"}]},
     }
 

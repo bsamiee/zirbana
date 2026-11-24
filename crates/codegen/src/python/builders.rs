@@ -108,7 +108,7 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
             Shape::Union(members) => members.iter().flat_map(|member| classes(read, module, member, &variant(name, member), true)).collect(),
             Shape::List { item, non_empty: _ } => classes(read, module, item, &format!("{name}Item"), false),
             Shape::Map(item) => classes(read, module, item, &format!("{name}Value"), false),
-            Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::Named(_) => Vec::new(),
+            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Named(_) => Vec::new(),
         }
     }
     let read = description::read(description)?;
@@ -122,13 +122,14 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
             let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).flat_map(|(name, (_, node))| {
                 let alias = match &node.shape {
                     Shape::Record(_) => None,
-                    Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => Some((
-                        (*name).to_owned(),
-                        quote! {
-                            type $(*name) = $(typed(&read, module, Some(module), node, false, name))
-                            $(docstring(node.doc.into_iter().flat_map(str::lines)))
-                        },
-                    )),
+                    Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) =>
+                        Some((
+                            (*name).to_owned(),
+                            quote! {
+                                type $(*name) = $(typed(&read, module, Some(module), node, false, name))
+                                $(docstring(node.doc.into_iter().flat_map(str::lines)))
+                            },
+                        )),
                 };
                 iter::chain(alias, classes(&read, module, node, name, false))
             });
@@ -190,7 +191,7 @@ fn child(name: &str, tagged: bool, key: &str) -> String { if tagged { format!("{
 fn variant(name: &str, member: &Node<'_>) -> String {
     match &member.shape {
         Shape::Record(fields) => format!("{name}{}", fmt::from_fn(|out| fields.keys().try_for_each(|key| write!(out, "{}", AsUpperCamelCase(key))))),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => name.to_owned(),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Union(_) | Shape::Named(_) => name.to_owned(),
     }
 }
 
@@ -219,6 +220,7 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
         Shape::Null => quote!(None),
         Shape::String => quote!(str),
         Shape::Integer => quote!(int),
+        Shape::Boolean => quote!(bool),
         Shape::Word(word) => quote!($(python::import("typing", "Literal"))[$(quoted(*word))]),
         Shape::List { item, non_empty: _ } => quote!($(python::import("collections.abc", "Sequence"))[$(inner(item, referred, "Item"))]),
         Shape::Map(item) => {
@@ -233,7 +235,7 @@ fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>
         Shape::Union(members) => {
             let spoken = |member: &Node<'description>| match &member.shape {
                 Shape::Word(word) => Some(*word),
-                Shape::Null | Shape::String | Shape::Integer | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
+                Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
             };
             // Runs of words join, and every other member stands alone.
             let members = members.chunk_by(|left, right| spoken(left).is_some() && spoken(right).is_some()).map(|chunk| match chunk {
@@ -273,7 +275,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
     // tag holds.
     let members = read.shapes.get(shape).map_or(&[][..], |(_, node)| match &node.shape {
         Shape::Union(members) => members.as_slice(),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
     });
     let (owner, context) = members
         .iter()
@@ -283,14 +285,23 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
                     && let Some(field) = keys.get(tag) =>
                 Some(match &field.node.shape {
                     Shape::Named(target) => (home(read, target), (*target).to_owned()),
-                    Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) =>
+                    Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) =>
                         (home(read, shape), child(&variant(shape, member), true, tag)),
                 }),
             (Made::Record { tag: None, fields: _ }, Shape::Record(keys)) if keys.len() == fields.len() && fields.iter().all(|(field, _, _)| keys.contains_key(field)) =>
                 Some((home(read, shape), variant(shape, member))),
             (
                 Made::Word(_) | Made::Record { tag: _, fields: _ },
-                Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_),
+                Shape::Null
+                | Shape::String
+                | Shape::Integer
+                | Shape::Boolean
+                | Shape::Word(_)
+                | Shape::List { item: _, non_empty: _ }
+                | Shape::Map(_)
+                | Shape::Record(_)
+                | Shape::Union(_)
+                | Shape::Named(_),
             ) => None,
         })
         .unwrap_or_else(|| (home(read, shape), (*shape).to_owned()));
@@ -311,7 +322,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
         let (held, count) = description::referred(read, &placed.node.shape)?;
         let (each, suffix) = match &placed.node.shape {
             Shape::List { item, non_empty: _ } => (&**item, "Item"),
-            Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => (&placed.node, ""),
+            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => (&placed.node, ""),
         };
         let identity = typed(read, module, owner, each, false, &format!("{}{suffix}", child(&context, false, field)));
         let (item, optional) = match count {

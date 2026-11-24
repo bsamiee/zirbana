@@ -147,6 +147,9 @@ export type Daemon = {
     readonly user?: string;
 };
 
+/** A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467). */
+export type Days = string;
+
 /** Docker of this computer, as a writer departs from the engine's own choices. */
 export type Docker = {
     /** Processors of the Linux guest of a Mac. */
@@ -368,7 +371,7 @@ export type Local = {
 /** Output of a daemon, written to a file `tend` rotates. */
 export type Logs = {
     /** Size at which the file rotates: 50 MB unless stated. */
-    readonly max?: Size;
+    readonly maxSize?: Size;
 };
 
 /** A machine of an environment, and what it runs on. */
@@ -381,6 +384,21 @@ export type Machine = {
 
 /** A member of the catalog that serves its category in place of the category's default. */
 export type Member = "rustfs";
+
+/**
+ * How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
+ * (decision 464).
+ */
+export type Objects = {
+    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466). */
+    readonly cors?: readonly [string, ...ReadonlyArray<string>];
+    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467). */
+    readonly expire?: Days;
+    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465). */
+    readonly public?: boolean;
+    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468). */
+    readonly versions?: boolean;
+};
 
 /** A package or project folder of a Node or Python workspace, and how its build departs from its base's own. */
 export type Package = {
@@ -450,7 +468,9 @@ export type Renew = "activity";
 /** A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend. */
 export type Request = {
     readonly postgres: Postgres;
-} | "bucket" | "cache" | "stream" | {
+} | {
+    readonly bucket: Objects;
+} | "cache" | "kv" | "stream" | {
     readonly queue: Queue;
 } | "queue";
 
@@ -849,14 +869,30 @@ export function postgres(options: {
     return _kernel.written({ postgres: { ...options } });
 }
 
-/** A bucket of object storage. */
-export function bucket(): "bucket" {
-    return "bucket";
+/** A bucket of object storage, with how its objects are served and kept. */
+export function bucket(options: {
+    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466). */
+    readonly cors?: readonly [string, ...ReadonlyArray<string>];
+    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467). */
+    readonly expire?: Days;
+    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465). */
+    readonly public?: boolean;
+    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468). */
+    readonly versions?: boolean;
+} = {}): {
+    readonly bucket: Objects;
+} {
+    return _kernel.written({ bucket: { ...options } });
 }
 
 /** A cache. */
 export function cache(): "cache" {
     return "cache";
+}
+
+/** Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it. */
+export function kv(): "kv" {
+    return "kv";
 }
 
 /** A stream. */

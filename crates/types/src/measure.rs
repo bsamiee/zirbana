@@ -43,6 +43,24 @@ impl Duration {
     pub fn seconds(self) -> i64 { self.0.as_secs().saturating_add(i64::from(self.0.subsec_nanos() > 0)) }
 }
 
+/// A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(try_from = "Span")]
+#[schemars(with = "String")]
+pub struct Days(pub NonZero<u64>);
+
+impl TryFrom<Span> for Days {
+    type Error = Refusal;
+
+    fn try_from(value: Span) -> Result<Self, Self::Error> {
+        let refused = || Refusal::Value { rule: Rule::Days, found: format!("{value:#}") };
+        match value.to_duration(SpanRelativeTo::days_are_24_hours()) {
+            Ok(length) if length.is_positive() && length.subsec_nanos() == 0 && length.as_secs() % 86_400 == 0 => NonZero::new(length.as_secs().unsigned_abs() / 86_400).map(Self).ok_or_else(refused),
+            Ok(_) | Err(_) => Err(refused()),
+        }
+    }
+}
+
 /// A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String")]

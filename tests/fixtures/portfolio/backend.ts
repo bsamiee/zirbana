@@ -1,4 +1,4 @@
-import { app, backend, bucket, cache, node, postgres, queue, secret, setting, stream } from 'zirbana';
+import { app, backend, bucket, cache, kv, node, postgres, queue, secret, setting, stream } from 'zirbana';
 
 const uploads = queue('uploads');
 const apiUrl = setting('<url>');
@@ -9,7 +9,9 @@ export default backend('studio', {
             needs: {
                 db: postgres({ extensions: ['vector'], structure: { folder: './sql', allow: ['<hazard>'] } }),
                 files: bucket(),
+                media: bucket({ public: true, cors: ['https://example.com', 'http://localhost:3000'], expire: '30d', versions: true }),
                 cache: cache(),
+                sessions: kv(),
                 events: stream(),
                 jobs: queue(),
                 uploads,

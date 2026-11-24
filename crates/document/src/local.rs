@@ -14,21 +14,18 @@ use zirbana_types::{Command, ExternallyTagged, Id, Keep, Kind, Lifetime, Object,
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct Local {
     /// Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.
     #[serde_as(deserialize_as = "Object<Docker>")]
-    #[serde(default)]
-    pub docker: Docker,
+    pub docker: Docker = Docker { .. },
     /// Containers this computer runs.
     #[serde_as(deserialize_as = "Vec<Object<Container>>")]
-    #[serde(default)]
-    pub containers: Vec<Container>,
+    pub containers: Vec<Container> = Vec::new(),
     /// Programs the supervisor of this computer runs directly.
     #[serde_as(deserialize_as = "Vec<Object<Daemon>>")]
-    #[serde(default)]
-    pub daemons: Vec<Daemon>,
+    pub daemons: Vec<Daemon> = Vec::new(),
 }
 
 /// Docker of this computer, as a writer departs from the engine's own choices.
@@ -37,12 +34,12 @@ pub struct Local {
 #[serde(deny_unknown_fields)]
 pub struct Docker {
     /// Processors of the Linux guest of a Mac.
-    pub cpus: Option<NonZero<u16>>,
+    pub cpus: Option<NonZero<u16>> = None,
     /// Memory of the Linux guest of a Mac.
-    pub memory: Option<Size>,
+    pub memory: Option<Size> = None,
     /// When Docker starts, where the engine starts it on first use otherwise.
     #[serde_as(deserialize_as = "Option<Word<DockerStart>>")]
-    pub start: Option<DockerStart>,
+    pub start: Option<DockerStart> = None,
 }
 
 /// When Docker of this computer starts, as a writer departs from its start on first use.
@@ -60,6 +57,7 @@ pub enum DockerStart {
 #[schemars(rename = "Container", bound = "K: JsonSchema + Default, O: JsonSchema + Default")]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } }))]
 // `K` and `O` are its `keep` and its machine as a stage holds them: as stated, or as the resolver decides them (decision 386).
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, and the tests of decode construct every one")]
 pub struct Container<K = Keep, O = Option<Id<{ Kind::Machine }>>> {
     /// Identity of this container: `container:` and the name its writer chose.
     #[schemars(extend("x-zirbana" = "identity"))]
@@ -68,20 +66,20 @@ pub struct Container<K = Keep, O = Option<Id<{ Kind::Machine }>>> {
     pub image: String,
     /// Arguments that replace its image's command, run through its image's entrypoint.
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
-    pub command: Option<Command>,
+    pub command: Option<Command> = None,
     /// Each variable its image reads, with its value.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String> = BTreeMap::new(),
     /// When it stops existing.
     #[serde(default)]
-    pub lifetime: Lifetime,
+    pub lifetime: Lifetime = Lifetime::Stable,
     /// How it is kept running.
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
     pub keep: K,
     /// Port it listens on, which a route to it and a `ready` probe naming no port reach.
-    pub port: Option<NonZero<u16>>,
+    pub port: Option<NonZero<u16>> = None,
     /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
     #[serde(default)]
     pub on: O,
@@ -94,6 +92,7 @@ pub struct Container<K = Keep, O = Option<Id<{ Kind::Machine }>>> {
 #[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Default, Option<Word<Scope>>: serde_with::DeserializeAs<'de, S>, O: Deserialize<'de> + Default"))]
 #[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default, O: JsonSchema + Default")]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "daemon", "module": "zirbana", "positional": ["id"] } }))]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, and the tests of decode construct every one")]
 pub struct Daemon<K = Keep, S = Option<Scope>, O = Option<Id<{ Kind::Machine }>>> {
     /// Identity of this daemon: `daemon:` and the name its writer chose.
     #[schemars(extend("x-zirbana" = "identity"))]
@@ -104,7 +103,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = Option<Id<{ Kind::Machine }>>
     /// Where its program comes from.
     #[serde_as(deserialize_as = "ExternallyTagged<Binary>")]
     #[serde(default)]
-    pub binary: Binary,
+    pub binary: Binary = Binary::Present,
     /// Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
     #[serde_as(deserialize_as = "Option<Word<Scope>>")]
     #[serde(default)]
@@ -112,23 +111,23 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = Option<Id<{ Kind::Machine }>>
     /// Each variable it reads, with its value.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String> = BTreeMap::new(),
     /// Folder it runs in.
-    pub cwd: Option<String>,
+    pub cwd: Option<String> = None,
     /// User it runs as, under system scope.
-    pub user: Option<String>,
+    pub user: Option<String> = None,
     /// Resources it may hold.
     #[serde_as(deserialize_as = "Object<Limits>")]
     #[serde(default)]
-    pub limits: Limits,
+    pub limits: Limits = Limits { .. },
     /// Daemons it starts after.
     #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
     #[serde(default)]
-    pub after: BTreeSet<Id<{ Kind::Daemon }>>,
+    pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
     /// Its output.
     #[serde_as(deserialize_as = "Object<Logs>")]
     #[serde(default)]
-    pub logs: Logs,
+    pub logs: Logs = Logs { .. },
     /// How it is kept running.
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
@@ -186,8 +185,7 @@ impl<'de> Visitor<'de> for Line {
     fn visit_seq<A>(self, mut seq: A) -> Result<CommandLine, A::Error>
     where A: SeqAccess<'de> {
         let program = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
-        let arguments = iter::from_fn(|| seq.next_element().transpose()).collect::<Result<_, _>>()?;
-        Ok(CommandLine { program, arguments })
+        Ok(CommandLine { program, arguments: iter::from_fn(|| seq.next_element().transpose()).try_collect()? })
     }
 }
 
@@ -246,11 +244,11 @@ pub enum Scope {
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Memory it may hold.
-    pub memory: Option<Size>,
+    pub memory: Option<Size> = None,
     /// Processors it may use.
-    pub cpus: Option<NonZero<u16>>,
+    pub cpus: Option<NonZero<u16>> = None,
     /// Files it may hold open.
-    pub files: Option<NonZero<u32>>,
+    pub files: Option<NonZero<u32>> = None,
 }
 
 /// Output of a daemon, written to a file `tend` rotates.
@@ -258,5 +256,6 @@ pub struct Limits {
 #[serde(default, deny_unknown_fields)]
 pub struct Logs {
     /// Size at which the file rotates: 50 MB unless stated.
-    pub max: Size = Size(NonZero::new(50_000_000).unwrap()),
+    #[serde(rename = "maxSize")]
+    pub max_size: Size = Size(NonZero::new(50_000_000).unwrap()),
 }

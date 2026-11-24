@@ -6,7 +6,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::{NEVec, nebts, nev};
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
@@ -101,7 +101,7 @@ fn kept_sync() -> Result<Resolved, Refusal> {
         user: None,
         limits: Limits::default(),
         after: BTreeSet::new(),
-        logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
+        logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
         on: None,
     })
@@ -147,7 +147,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         user: Some("sync".to_owned()),
         limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
-        logs: Logs { max: Size(const { NonZero::new(100_000_000).unwrap() }) },
+        logs: Logs { max_size: Size(const { NonZero::new(100_000_000).unwrap() }) },
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
         on: None,
     };
@@ -418,8 +418,8 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
 )]
 #[case::logs_of_no_field(r#","logs":{}"#)]
 #[case::logs_at_a_stated_size(
-    r#","logs":{"max":"1GiB"}"#,
-    |kept: Resolved| Ok(Daemon { logs: Logs { max: Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() }) }, ..kept })
+    r#","logs":{"maxSize":"1GiB"}"#,
+    |kept: Resolved| Ok(Daemon { logs: Logs { max_size: Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() }) }, ..kept })
 )]
 fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[case] fields: &str,
@@ -585,7 +585,7 @@ fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[cas
     );
     let document = golden(&format!(r#"{{"schema":"<version>","backend":"tools","apps":{apps}}}"#))?;
     let process = |app: &str, name: &str| -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id { name: Name::try_new(app)? }, process: Name::try_new(name)? })) };
-    let by = BTreeSet::from([process("portfolio", "web")?, process("api", "web")?]);
+    let by = nebts![process("portfolio", "web")?, process("api", "web")?];
     let want = if refused { Err(nev![Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by }]) } else { Ok(only(Vec::new(), Vec::new())) };
     assert_eq!(sorted(resolved(&document, system)), want, "api on {api}, on {system:?}");
     Ok(())

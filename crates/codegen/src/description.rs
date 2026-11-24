@@ -128,6 +128,7 @@ enum Json {
     Null,
     String,
     Integer,
+    Boolean,
     Array,
     Object,
 }
@@ -184,6 +185,7 @@ pub(crate) enum Shape<'description> {
     Null,
     String,
     Integer,
+    Boolean,
     /// One word of a closed set.
     Word(&'description str),
     List {
@@ -236,6 +238,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             (None, None, None, None, [], ..) if typed => Shape::Null,
             (None, None, None, None, [Json::String], ..) => Shape::String,
             (None, None, None, None, [Json::Integer], ..) => Shape::Integer,
+            (None, None, None, None, [Json::Boolean], ..) => Shape::Boolean,
             (None, None, None, None, [Json::Array], Some(item), ..) if min_items <= 1 => Shape::List { item, non_empty: min_items == 1 },
             (None, None, None, None, [Json::Object], _, Some(properties), None | Some(AdditionalProperties::Closed(false))) =>
                 Shape::Record(properties.into_iter().map(|(name, node)| (name, Field { required: required.contains(&name), node })).collect()),
@@ -350,18 +353,19 @@ pub(crate) enum Held<'read> {
 pub(crate) fn referred<'read>(read: &'read Description<'_>, shape: &Shape<'_>) -> Option<(Held<'read>, Count)> {
     let stand = |member: &Shape<'_>| match member {
         Shape::Named(name) => read.attached.get_key_value(*name).map(|(reference, _)| Stand::Row(reference)).or_else(|| read.identities.get(*name).map(Stand::Thing)),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) => None,
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) => None,
     };
     let (each, count) = match shape {
         Shape::List { item, non_empty } => (&item.shape, if *non_empty { Count::NonEmpty } else { Count::List }),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => (shape, Count::One),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => (shape, Count::One),
     };
     let held = match each {
         Shape::Union(members) => {
             let (rows, things): (Vec<_>, Vec<_>) = members.iter().filter_map(|member| stand(&member.shape)).partition(|stand| matches!(stand, Stand::Row(_)));
             Some(iter::chain(rows, things).collect::<Vec<_>>()).filter(|stands| !stands.is_empty()).map(Held::Among)
         }
-        Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => stand(each).map(Held::Alone),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) =>
+            stand(each).map(Held::Alone),
     };
     held.map(|held| (held, count))
 }
@@ -384,7 +388,7 @@ fn words<'description>(read: &Description<'description>, node: &Node<'descriptio
         Shape::Word(word) => vec![*word],
         Shape::Union(members) => members.iter().flat_map(|member| words(read, member)).collect(),
         Shape::Named(name) => read.shapes.get(name).map_or_else(Vec::new, |(_, named)| words(read, named)),
-        Shape::Null | Shape::String | Shape::Integer | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => Vec::new(),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => Vec::new(),
     }
 }
 
@@ -524,7 +528,7 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
                         && let Some(target) = shapes.get(name) =>
                     marks(shapes, None, target, false, path, crossed, &[named, &[*name]].concat()),
                 Shape::List { item, non_empty: _ } | Shape::Map(item) => marks(shapes, None, item, false, None, crossed, named),
-                Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::Named(_) => Vec::new(),
+                Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Named(_) => Vec::new(),
             };
             iter::chain(marked, below).collect()
         }
@@ -532,7 +536,7 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
         fn values<'shape, 'description>(record: &'shape Fields<'description>, by: &str) -> Option<&'shape Node<'description>> {
             record.get(by).and_then(|field| match &field.node.shape {
                 Shape::Map(item) => Some(&**item),
-                Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
+                Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
             })
         }
         let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
@@ -688,7 +692,7 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
         .flat_map(|(shape, node)| {
             let variants = match &node.shape {
                 Shape::Union(variants) => variants.as_slice(),
-                Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
+                Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
             };
             iter::once((node, &[][..])).chain(variants.iter().map(move |variant| (variant, variants))).filter_map(move |(node, union)| match &node.role {
                 Some(Role::Builder { name, module, positional }) => Some(built(named, kinds, shape, node, union, name, positional).map(|built| (*module, built))),

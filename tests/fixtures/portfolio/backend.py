@@ -1,4 +1,4 @@
-from zirbana import app, backend, bucket, cache, emit, node, postgres, queue, secret, setting, stream
+from zirbana import app, backend, bucket, cache, emit, kv, node, postgres, queue, secret, setting, stream
 
 uploads = queue("uploads")
 api_url = setting("<url>")
@@ -13,7 +13,9 @@ emit(
                 needs={
                     "db": postgres(extensions=["vector"], structure={"folder": "./sql", "allow": ["<hazard>"]}),
                     "files": bucket(),
+                    "media": bucket(public=True, cors=["https://example.com", "http://localhost:3000"], expire="30d", versions=True),
                     "cache": cache(),
+                    "sessions": kv(),
                     "events": stream(),
                     "jobs": queue(),
                     "uploads": uploads,

@@ -1,7 +1,8 @@
 //! Names a writer chooses, and the identity a document gives each thing it declares.
 
 use core::marker::ConstParamTy;
-use core::net::{AddrParseError, IpAddr};
+use core::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr};
+use core::num::NonZero;
 use core::str::FromStr;
 
 use nutype::nutype;
@@ -36,7 +37,7 @@ fn dotted(text: &str) -> bool { text.len() <= 253 && text.split('.').all(|label|
 #[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Domain(String);
 
-fn domained(domain: &str) -> Result<(), Refusal> { dotted(domain).then_some(()).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
+fn domained(domain: &str) -> Result<(), Refusal> { dotted(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
 
 /// Where an owned machine is reached: an IP address, or a host name by the domain label rule (decision 186).
 #[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
@@ -48,6 +49,26 @@ fn hosted(host: &str) -> Result<(), Refusal> {
         Err(AddrParseError { .. }) if dotted(host) => Ok(()),
         Err(AddrParseError { .. }) => Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }),
     }
+}
+
+/// Where a browser's request comes from, as a bucket's `cors` lists it: `*`, or a scheme, `://`, and a host with an optional `:<port>`, an IPv6
+/// address in brackets (decision 466).
+#[nutype(validate(with = originated, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
+pub struct Origin(String);
+
+fn originated(origin: &str) -> Result<(), Refusal> {
+    let scheme = |scheme: &str| matches!(scheme.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', rest @ ..] if rest.iter().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte)));
+    let host = |host: &str| match (host.strip_prefix('[').and_then(|address| address.strip_suffix(']')), host.parse::<Ipv4Addr>()) {
+        (Some(address), Ok(_) | Err(AddrParseError { .. })) => address.parse::<Ipv6Addr>().is_ok(),
+        (None, Ok(_)) => true,
+        (None, Err(AddrParseError { .. })) => dotted(host),
+    };
+    let port = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<NonZero<u16>>().is_ok();
+    let located = |rest: &str| match rest.rsplit_once(':') {
+        Some((named, digits)) if port(digits) => host(named),
+        Some(_) | None => host(rest),
+    };
+    (origin == "*" || origin.split_once("://").is_some_and(|(named, rest)| scheme(named) && located(rest))).ok_or_else(|| Refusal::Value { rule: Rule::Origin, found: origin.to_owned() })
 }
 
 /// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor.

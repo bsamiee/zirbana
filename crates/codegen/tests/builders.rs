@@ -2234,7 +2234,7 @@ fn kind_no_builder_makes_is_refused_by_its_kind(#[values(TYPESCRIPT, PYTHON)] ru
 #[case::role_no_generator_reads(rooted(&json!({ "schema": { "description": "Release.", "type": "string", "x-zirbana": "default" } }), &json!([]), &json!({})), &["properties", "schema", "x-zirbana"])]
 #[case::field_of_no_type(rooted(&json!({ "backend": { "description": "Name." } }), &json!(["backend"]), &json!({})), &["properties", "backend"])]
 #[case::named_shape_of_no_type(rooted(&json!({}), &json!([]), &json!({ "Server": { "description": "One server.", "properties": {} } })), &["$defs", "Server"])]
-#[case::type_no_generator_reads(rooted(&json!({ "backend": { "description": "Name.", "type": "boolean" } }), &json!(["backend"]), &json!({})), &["properties", "backend", "type"])]
+#[case::type_no_generator_reads(rooted(&json!({ "backend": { "description": "Name.", "type": "number" } }), &json!(["backend"]), &json!({})), &["properties", "backend", "type"])]
 #[case::two_types_neither_null(rooted(&json!({ "both": { "description": "Two types.", "type": ["string", "integer"] } }), &json!([]), &json!({})), &["properties", "both"])]
 #[case::reference_outside_the_description(
     rooted(&json!({ "server": { "$ref": "#/definitions/Server", "description": "One server." } }), &json!([]), &json!({ "Server": { "type": "object", "properties": {} } })),

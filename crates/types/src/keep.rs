@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
-use serde_with::{DeserializeAs as _, DeserializeFromStr, serde_as};
+use serde_with::{DeserializeAs, DeserializeFromStr, serde_as};
 
 use crate::{Duration, ExternallyTagged, Object, Refusal, Rule, Tagged, Word};
 
@@ -24,23 +24,26 @@ pub type Command = NEVec<String>;
 /// How a daemon, a container, or an app process is kept.
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct Keep {
+#[serde(default, deny_unknown_fields, bound(deserialize = "S: Default, R: Default, Option<Word<Start>>: DeserializeAs<'de, S>, Option<Word<Restart>>: DeserializeAs<'de, R>"))]
+#[schemars(rename = "Keep", bound = "S: JsonSchema + Default, R: JsonSchema + Default")]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, and the tests of decode construct every one")]
+// `S` and `R` are its `start` and `restart` as a stage holds them: as stated, or as the resolver decides them by what is kept (decision 386).
+pub struct Keep<S = Option<Start>, R = Option<Restart>> {
     /// When it starts.
     #[serde_as(deserialize_as = "Option<Word<Start>>")]
-    pub start: Option<Start>,
+    pub start: S,
     /// Whether it starts again after it exits.
     #[serde_as(deserialize_as = "Option<Word<Restart>>")]
-    pub restart: Option<Restart>,
+    pub restart: R,
     /// How many starts its supervisor tries.
     #[serde_as(deserialize_as = "Word<Attempts>")]
-    pub attempts: Attempts,
+    pub attempts: Attempts = Attempts::Unlimited,
     /// When a started thing counts as ready, where none makes it ready once started.
     #[serde_as(deserialize_as = "Option<ExternallyTagged<Ready>>")]
-    pub ready: Option<Ready>,
+    pub ready: Option<Ready> = None,
     /// How it is stopped.
     #[serde_as(deserialize_as = "Object<Stop>")]
-    pub stop: Stop,
+    pub stop: Stop = Stop { .. },
 }
 
 /// When a kept thing starts.
@@ -179,10 +182,12 @@ impl FromStr for Http {
         let refused = || Refusal::Value { rule: Rule::Http, found: s.to_owned() };
         let (port, path) = match s.strip_prefix(':').map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len()))) {
             None => (None, s),
-            Some((digits, path)) => match (digits.bytes().all(|byte| byte.is_ascii_digit()), digits.parse::<NonZero<u16>>()) {
-                (true, Ok(port)) => (Some(port), path),
-                (false, Ok(_)) | (true | false, Err(_)) => return Err(refused()),
-            },
+            // `u16` reads a leading `+` as a sign, which no port holds.
+            Some((digits, path))
+                if digits.bytes().all(|byte| byte.is_ascii_digit())
+                    && let Ok(port) = digits.parse() =>
+                (Some(port), path),
+            Some(_) => return Err(refused()),
         };
         // The path's own refusal names the path alone, where the probe's names all it states.
         match HttpPath::try_new(path) {
@@ -197,9 +202,7 @@ impl FromStr for Http {
 pub struct HttpPath(String);
 
 fn routed(path: &str) -> Result<(), Refusal> {
-    (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control()))
-        .then_some(())
-        .ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
+    (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control())).ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
 }
 
 /// How a kept thing is stopped.
@@ -209,7 +212,7 @@ fn routed(path: &str) -> Result<(), Refusal> {
 pub struct Stop {
     /// Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated.
     #[serde_as(deserialize_as = "Option<Word<Signal>>")]
-    pub signal: Option<Signal>,
+    pub signal: Option<Signal> = None,
     /// How long it may take to exit before it is killed: 10 seconds unless stated.
     pub within: Duration = Duration(SignedDuration::from_secs(10)),
 }

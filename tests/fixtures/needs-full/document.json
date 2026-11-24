@@ -8,7 +8,7 @@
             "source": { "node": { "folder": "./apps/portfolio" } },
             "needs": {
                 "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
-                "files": "bucket",
+                "files": { "bucket": {} },
                 "cache": "cache",
                 "events": "stream",
                 "jobs": "queue",
@@ -20,7 +20,7 @@
             "source": { "node": { "folder": "./apps/resize" } },
             "needs": {
                 "db": { "postgres": { "extensions": ["postgis", "pg_partman"] } },
-                "thumbs": "bucket",
+                "thumbs": { "bucket": {} },
                 "cache": "cache",
                 "inbox": { "queue": { "name": "uploads" } }
             }

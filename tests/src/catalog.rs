@@ -6,7 +6,7 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::{NEVec, nebts, nev};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
@@ -74,7 +74,8 @@ const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
 /// for each property of its category's and for no other, and a setting beside it that yields one of those variables is refused by both keys.
 #[rstest]
 #[case::relational_database(r#"{"postgres":{}}"#, &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"])]
-#[case::object_storage(r#""bucket""#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"])]
+#[case::key_value(r#""kv""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
+#[case::object_storage(r#"{"bucket":{}}"#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"])]
 #[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
 #[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
@@ -105,7 +106,7 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
     let want = PROPERTIES.iter().filter(|(property, _)| vocabulary.contains(property)).map(|(property, word)| -> Result<Refusal, Refusal> {
         Ok(Refusal::Duplicate {
             subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: format!("ZIRBANA_MAIN_{property}") },
-            by: [Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)].into(),
+            by: nebts![Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)],
         })
     });
     assert_refusals(&text, checked, &want.collect::<Result<Vec<_>, _>>()?, request);
@@ -221,7 +222,7 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
 )]
 #[case::bucket(
     "portfolio",
-    &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(53)),
+    &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(53)),
     || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share { owner: private("portfolio", &"f".repeat(53))?, kind: ShareKind::Bucket }]))
 )]
 #[case::named_queue_request(&"p".repeat(57), INBOX, || Ok(postgres([Share { owner: backend("uploads")?, kind: ShareKind::Queue }])))]
@@ -258,7 +259,7 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensi
 /// Decisions 111, 273, and 327: a name one character past its member's limit is refused by its owner, an app's name and its `.` counted.
 #[rstest]
 #[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), || private("portfolio", &"d".repeat(48)), 57)]
-#[case::bucket("portfolio", &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
+#[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
 #[case::private_queue("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(38)), || private("portfolio", &"q".repeat(38)), 47)]
 #[case::named_queue("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(48)), || backend(&"u".repeat(48)), 47)]
 #[case::named_queue_request(&"p".repeat(58), INBOX, || private(&"p".repeat(58), "inbox"), 63)]
@@ -329,7 +330,7 @@ fn need() -> impl Strategy<Value = Need> {
 fn written(need: &Need) -> String {
     match need {
         Need::Postgres(extensions) => format!(r#"{{"postgres":{{"extensions":{}}}}}"#, serde_json::Value::from(extensions.clone())),
-        Need::Bucket => r#""bucket""#.to_owned(),
+        Need::Bucket => r#"{"bucket":{}}"#.to_owned(),
         Need::Cache => r#""cache""#.to_owned(),
         Need::Stream => r#""stream""#.to_owned(),
         Need::Queue => r#""queue""#.to_owned(),

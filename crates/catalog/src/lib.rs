@@ -18,6 +18,8 @@ pub enum Category {
     RelationalDatabase,
     ObjectStorage,
     Cache,
+    /// Key-value data kept and never evicted, whose share sits on the stream instance (decision 484).
+    KeyValue,
     Queue,
     Stream,
 }
@@ -58,6 +60,7 @@ pub const fn interface(category: Category) -> Interface {
         Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache => ((category, Member::Valkey), None, CACHE),
+        Category::KeyValue => ((Category::Stream, Member::Valkey), None, CACHE),
         Category::Queue => ((Category::RelationalDatabase, Member::Postgres), Some(47), QUEUE),
         Category::Stream => ((category, Member::Valkey), None, QUEUE),
     };

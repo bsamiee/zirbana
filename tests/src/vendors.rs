@@ -3,8 +3,8 @@
 //! with no secret store.
 
 use core::iter;
-use std::collections::BTreeSet;
 
+use nonempty_collections::nebts;
 use proptest::collection::vec;
 use proptest::strategy::Strategy as _;
 use proptest::{prop_assert_eq, proptest};
@@ -82,11 +82,11 @@ fn in_backup(bucket: &str) -> (String, &'static [&'static str]) { (in_environmen
 #[test]
 fn vendor_values_of_their_required_fields_alone_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let account = Account {
-        repository: None,
         zones: vec![Zone::Cloudflare(cloudflare::Zone { id: "zone:example.com".parse()? })],
         network: Some(Network::Tailscale),
         secrets: Some(Secrets::Doppler(doppler::Project { name: "studio".to_owned() })),
         store: Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-state".to_owned() })),
+        ..
     };
     let environments = vec![(
         vec![Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: None })],
@@ -129,8 +129,7 @@ fn backend_stating_no_account_decodes_with_none() -> Result<(), DocumentError> {
 
 #[test]
 fn account_stating_no_field_decodes_with_none_of_them() -> Result<(), DocumentError> {
-    let want = Account { repository: None, zones: Vec::new(), network: None, secrets: None, store: None };
-    assert_eq!(golden(&with_account("{}"))?.account, Some(want), "decision [179]: every field of `account` is optional");
+    assert_eq!(golden(&with_account("{}"))?.account, Some(Account { .. }), "decision [179]: every field of `account` is optional");
     Ok(())
 }
 
@@ -226,7 +225,7 @@ fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[
 }
 
 #[rstest]
-#[case::repository_as_its_builders_text(r#""github.repository""#)]
+#[case::repository_as_its_builders_text(r#""github.repository""#, &["github.repository"])]
 #[case::no_form("{}")]
 #[case::tag_of_its_builder_alone(r#"{"repository":{}}"#)]
 #[case::tag_of_its_vendor_alone(r#"{"github":{}}"#)]
@@ -258,7 +257,7 @@ fn refused_repository_is_named_by_its_path(#[case] repository: &str, #[case(defa
 #[case::zones_as_one_zone(r#"{"cloudflare.zone":{"id":"zone:example.com"}}"#)]
 #[case::zones_as_null("null")]
 #[case::zone_as_its_identity_alone(r#"["zone:example.com"]"#, &["[0]"])]
-#[case::zone_as_its_builders_text(r#"["cloudflare.zone"]"#, &["[0]"])]
+#[case::zone_as_its_builders_text(r#"["cloudflare.zone"]"#, &["[0]", "cloudflare.zone"])]
 #[case::no_form("[{}]", &["[0]"])]
 #[case::two_forms(r#"[{"cloudflare.zone":{"id":"zone:example.com"},"backblaze.b2":{"bucket":"studio-state"}}]"#, &["[0]"])]
 #[case::tag_of_its_builder_alone(r#"[{"zone":{"id":"zone:example.com"}}]"#, &["[0]"])]
@@ -289,7 +288,7 @@ fn refused_network_is_named_by_its_slot(#[case] network: &str) { assert_refused_
 
 #[rstest]
 #[case::project_without_name(r#"{"doppler.project":{}}"#, &["doppler.project"])]
-#[case::project_as_its_builders_text(r#""doppler.project""#)]
+#[case::project_as_its_builders_text(r#""doppler.project""#, &["doppler.project"])]
 #[case::no_form("{}")]
 #[case::two_forms(r#"{"doppler.project":{"name":"studio"},"backblaze.b2":{"bucket":"studio-state"}}"#)]
 #[case::project_tagged_by_its_builder_alone(r#"{"project":{"name":"studio"}}"#)]
@@ -304,8 +303,8 @@ fn refused_secret_store_is_named_by_its_path(#[case] secrets: &str, #[case(defau
 }
 
 #[rstest]
-#[case::backblaze_as_its_text(r#""backblaze.b2""#)]
-#[case::cloudflare_as_its_text(r#""cloudflare.r2""#)]
+#[case::backblaze_as_its_text(r#""backblaze.b2""#, &["backblaze.b2"])]
+#[case::cloudflare_as_its_text(r#""cloudflare.r2""#, &["cloudflare.r2"])]
 #[case::backblaze_without_bucket(r#"{"backblaze.b2":{}}"#, &["backblaze.b2"])]
 #[case::cloudflare_without_bucket(r#"{"cloudflare.r2":{}}"#, &["cloudflare.r2"])]
 #[case::bucket_as_a_number(r#"{"backblaze.b2":{"bucket":7}}"#, &["backblaze.b2", "bucket"])]
@@ -327,7 +326,7 @@ fn refused_store_and_backup_are_each_named_by_their_path(#[case] bucket: &str, #
 #[rstest]
 #[case::plan_absent(r#"{"hetzner.server":{"region":"<region>"}}"#, &["hetzner.server"])]
 #[case::no_field(r#"{"hetzner.server":{}}"#, &["hetzner.server"])]
-#[case::server_as_its_builders_text(r#""hetzner.server""#)]
+#[case::server_as_its_builders_text(r#""hetzner.server""#, &["hetzner.server"])]
 #[case::tag_of_its_builder_alone(r#"{"server":{"size":"<plan>"}}"#)]
 #[case::tag_of_its_vendor_alone(r#"{"hetzner":{"size":"<plan>"}}"#)]
 #[case::module_and_builder_nested(r#"{"hetzner":{"server":{"size":"<plan>"}}}"#)]
@@ -396,7 +395,7 @@ fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] 
 #[case::three_times(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
 #[case::twice_around_another(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.org"}},{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
 fn domain_stated_more_than_once_in_zones_is_refused_once_by_the_account(#[case] zones: &str) -> Result<(), Refusal> {
-    let want = Refusal::Duplicate { subject: Subject::Zone("zone:example.com".parse()?), by: BTreeSet::from([Subject::Account]) };
+    let want = Refusal::Duplicate { subject: Subject::Zone("zone:example.com".parse()?), by: nebts![Subject::Account] };
     assert_refusals(&in_account("zones", zones), checked, &[want], "decision [370]: zones");
     Ok(())
 }

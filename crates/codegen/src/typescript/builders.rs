@@ -67,13 +67,14 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
             Shape::Word(_) => true,
             Shape::Union(members) => members.iter().all(|member| known(read, member)),
             Shape::Named(name) => read.shapes.get(name).is_some_and(|(_, named)| known(read, named)),
-            Shape::Null | Shape::String | Shape::Integer | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => false,
+            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => false,
         }
     }
     match &node.shape {
         Shape::Null => quote!(null),
         Shape::String => quote!(string),
         Shape::Integer => quote!(number),
+        Shape::Boolean => quote!(boolean),
         Shape::Word(word) => quote!($(quoted(*word))),
         Shape::List { item, non_empty } => match (typed(read, module, item, referred), non_empty) {
             (item, false) => quote!(ReadonlyArray<$item>),
@@ -92,8 +93,16 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
             let open = members.iter().any(|member| known(read, member));
             let members = members.iter().map(|member| match member.shape {
                 Shape::String if open => quote!((string & {})),
-                Shape::Null | Shape::String | Shape::Integer | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) =>
-                    typed(read, module, member, referred),
+                Shape::Null
+                | Shape::String
+                | Shape::Integer
+                | Shape::Boolean
+                | Shape::Word(_)
+                | Shape::List { item: _, non_empty: _ }
+                | Shape::Map(_)
+                | Shape::Record(_)
+                | Shape::Union(_)
+                | Shape::Named(_) => typed(read, module, member, referred),
             });
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }

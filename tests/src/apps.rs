@@ -2,17 +2,17 @@
 
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use jiff::ToSpan as _;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::{NEVec, nebts, nev};
 use proptest::collection::vec;
 use proptest::sample::select;
 use proptest::{prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
-use zirbana_document::{App, Document, DocumentError, Image, Process, Queue, Reference, Request, Schema, Setting, Source};
-use zirbana_types::{Attempts, By, Duration, Field, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
+use zirbana_document::{App, Document, DocumentError, Image, Objects, Process, Queue, Reference, Request, Schema, Setting, Source};
+use zirbana_types::{Attempts, By, Days, Duration, Field, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Origin, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden};
 
@@ -45,9 +45,6 @@ fn stated_processes(processes: &str) -> Result<Vec<Process>, DocumentError> {
     golden(&portfolio(&format!(r#""processes":{processes}"#))).map(|document| document.apps.into_iter().flat_map(|app| app.processes.into_values()).collect())
 }
 
-/// A process row that states nothing, for rows to state one field over.
-const PROCESS: Process = Process { entry: None, port: None, replicas: None, keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, .. } } };
-
 /// `portfolio`'s key `key`, as a refusal names it.
 fn owner(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
 
@@ -58,16 +55,12 @@ fn app_of_identity_and_source_alone_decodes_as_written() -> Result<(), Box<dyn c
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
-        account: None,
-        environments: Vec::new(),
-        local: None,
         apps: vec![App {
             id: Id { name: Name::try_new("portfolio")? },
             source: Source::Base(Base::Node(Package { folder: "./apps/portfolio".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() })),
-            needs: BTreeMap::new(),
-            settings: BTreeMap::new(),
-            processes: BTreeMap::new(),
+            ..
         }],
+        ..
     };
     assert_eq!(golden(include_str!("../fixtures/app/document.json"))?, want, "rule [08] of `SHAPE.md` section 02: identity and source alone");
     Ok(())
@@ -78,9 +71,6 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
-        account: None,
-        environments: Vec::new(),
-        local: None,
         apps: vec![App {
             id: Id { name: Name::try_new("portfolio")? },
             source: Source::Base(Base::Node(Package {
@@ -94,8 +84,13 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                     Key::try_new("db")?,
                     Request::Postgres(Postgres { extensions: vec!["vector".to_owned()], structure: Some(Structure { folder: "./sql".to_owned(), allow: vec!["<hazard>".to_owned()] }) }),
                 ),
-                (Key::try_new("files")?, Request::Bucket),
+                (Key::try_new("files")?, Request::Bucket(Objects { .. })),
+                (
+                    Key::try_new("media")?,
+                    Request::Bucket(Objects { public: true, cors: Some(nev!["https://example.com".parse()?, "http://localhost:3000".parse()?]), expire: NonZero::new(30).map(Days), versions: true }),
+                ),
                 (Key::try_new("cache")?, Request::Cache),
+                (Key::try_new("sessions")?, Request::Kv),
                 (Key::try_new("events")?, Request::Stream),
                 (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: Duration::try_from(7.days())? })),
                 (Key::try_new("uploads")?, Request::Queue(Queue { name: Some(Name::try_new("uploads")?), retention: Duration::try_from(7.days())? })),
@@ -121,9 +116,10 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                         },
                     },
                 ),
-                (Name::try_new("work")?, Process { entry: Some("dist/work.js".to_owned()), replicas: NonZero::new(2), ..PROCESS }),
+                (Name::try_new("work")?, Process { entry: Some("dist/work.js".to_owned()), replicas: NonZero::new(2), .. }),
             ]),
         }],
+        ..
     };
     assert_eq!(golden(include_str!("../fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
     Ok(())
@@ -136,11 +132,11 @@ fn queues_with_and_without_a_retention_decode_as_written() -> Result<(), Box<dyn
     let needs = |entries: Vec<(&str, Request)>| entries.into_iter().map(|(key, request)| Key::try_new(key).map(|key| (key, request))).collect::<Result<BTreeMap<_, _>, _>>();
     let app = |name: &str, requests: BTreeMap<Key, Request>| -> Result<App, Refusal> {
         let source = Source::Base(Base::Node(Package { folder: format!("./apps/{name}"), build: None, cache: Vec::new(), env: BTreeMap::new() }));
-        Ok(App { id: Id { name: Name::try_new(name)? }, source, needs: requests, settings: BTreeMap::new(), processes: BTreeMap::new() })
+        Ok(App { id: Id { name: Name::try_new(name)? }, source, needs: requests, .. })
     };
     let portfolio = needs(vec![("jobs", queue(None, day)?), ("mail", queue(None, week)?), ("uploads", queue(Some("uploads"), month)?)])?;
     let resize = needs(vec![("inbox", queue(Some("uploads"), month)?), ("thumbs", queue(Some("thumbs"), week)?)])?;
-    let want = Document { schema: Schema, backend: Name::try_new("studio")?, account: None, local: None, apps: vec![app("portfolio", portfolio)?, app("resize", resize)?], environments: Vec::new() };
+    let want = Document { schema: Schema, backend: Name::try_new("studio")?, apps: vec![app("portfolio", portfolio)?, app("resize", resize)?], .. };
     assert_eq!(
         golden(include_str!("../fixtures/queue-retention/document.json"))?,
         want,
@@ -155,7 +151,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
     let env = |variable: &str, key: &str| Key::try_new(key).map(|key| BTreeMap::from([(variable.to_owned(), key)]));
     let app = |name: &str, source: Source, setting: Option<(&str, &str)>| -> Result<App, Refusal> {
         let settings = setting.into_iter().map(|(key, default)| Key::try_new(key).map(|key| (key, Setting::Plain(default.to_owned())))).collect::<Result<_, _>>()?;
-        Ok(App { id: Id { name: Name::try_new(name)? }, source, needs: BTreeMap::new(), settings, processes: BTreeMap::new() })
+        Ok(App { id: Id { name: Name::try_new(name)? }, source, settings, .. })
     };
     let ingest = Package { folder: "./apps/ingest".to_owned(), build: words(&["uv", "run", "compile"]), cache: vec![".cache/compile".to_owned()], env: env("INGEST_MODE", "mode")? };
     let api = Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: words(&["dotnet", "publish", "-c", "Release"]), cache: vec!["obj".to_owned()], env: env("API_NAME", "name")? };
@@ -170,9 +166,6 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
     let want = Document {
         schema: Schema,
         backend: Name::try_new("studio")?,
-        account: None,
-        environments: Vec::new(),
-        local: None,
         apps: vec![
             app("ingest", Source::Base(Base::Python(ingest)), Some(("mode", "batch")))?,
             app("api", Source::Base(Base::Dotnet(api)), Some(("name", "api")))?,
@@ -180,6 +173,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
             app("docs", Source::Files(Files { folder: "dist".to_owned(), from: Some(Base::Node(docs)) }), Some(("siteUrl", "<url>")))?,
             app("legacy", Source::Image(Image { reference: Reference::try_new(format!("<registry>/legacy@sha256:{DIGEST}"))? }), None)?,
         ],
+        ..
     };
     assert_eq!(golden(include_str!("../fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
     Ok(())
@@ -274,7 +268,7 @@ fn empty_apps_decodes_as_apps_left_out() -> Result<(), DocumentError> {
 }
 
 #[rstest]
-#[case::needs(r#"{"db":"cache","db":"bucket"}"#, "{}", "{}", "apps[0].needs")]
+#[case::needs(r#"{"db":"cache","db":"stream"}"#, "{}", "{}", "apps[0].needs")]
 #[case::settings("{}", r#"{"logLevel":{"setting":"info"},"logLevel":"secret"}"#, "{}", "apps[0].settings")]
 #[case::processes("{}", "{}", r#"{"web":{"port":3000},"web":{}}"#, "apps[0].processes")]
 fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] needs: &str, #[case] settings: &str, #[case] processes: &str, #[case] path: &str) {
@@ -310,12 +304,54 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
     r#"{"postgres":{"structure":{"folder":"./sql","allow":["<hazard>","<other>"]}}}"#,
     Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: vec!["<hazard>".to_owned(), "<other>".to_owned()] }) })
 )]
-#[case::bucket(r#""bucket""#, Request::Bucket)]
+#[case::bucket_of_no_option(r#"{"bucket":{}}"#, Request::Bucket(Objects { .. }))]
+#[case::public_bucket(r#"{"bucket":{"public":true}}"#, Request::Bucket(Objects { public: true, .. }))]
+#[case::bucket_kept_a_day(r#"{"bucket":{"expire":"1d"}}"#, Request::Bucket(Objects { expire: Some(Days(NonZero::<u64>::MIN)), .. }))]
+#[case::bucket_kept_in_hours_of_whole_days(r#"{"bucket":{"expire":"48h","versions":false}}"#, Request::Bucket(Objects { expire: NonZero::new(2).map(Days), .. }))]
+#[case::bucket_for_any_origin(r#"{"bucket":{"cors":["*"]}}"#, Request::Bucket(Objects { cors: Some(nev![Origin::try_new("*".to_owned())?]), .. }))]
 #[case::cache(r#""cache""#, Request::Cache)]
+#[case::kept_key_value(r#""kv""#, Request::Kv)]
 #[case::stream(r#""stream""#, Request::Stream)]
-fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Request) -> Result<(), DocumentError> {
+fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Request) -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(stated_requests(&format!(r#"{{"db":{request}}}"#))?, [want], "request: {request}");
     Ok(())
+}
+
+#[rstest]
+#[case::any("*")]
+#[case::secure_host("https://example.com")]
+#[case::host_and_port("http://localhost:3000")]
+#[case::highest_port("http://app.example.com:65535")]
+#[case::address_of_four_parts("http://203.0.113.7:8080")]
+#[case::address_of_six_in_brackets("http://[2001:db8::1]:8080")]
+#[case::scheme_of_an_extension("chrome-extension://abcdef")]
+fn origin_by_the_rule_is_kept_as_written(#[case] origin: &str) -> Result<(), Refusal> {
+    assert_eq!(origin.parse::<Origin>()?.as_ref(), origin, "decision [466]: `*`, or a scheme, `://`, and a host with an optional port");
+    Ok(())
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::host_alone("example.com")]
+#[case::star_inside("https://*.example.com")]
+#[case::path_after_the_host("https://example.com/")]
+#[case::port_zero("http://localhost:0")]
+#[case::port_past_the_highest("http://localhost:65536")]
+#[case::port_with_a_sign("http://localhost:+80")]
+#[case::address_of_six_without_brackets("http://2001:db8::1")]
+#[case::scheme_from_a_digit("1http://example.com")]
+#[case::no_host("https://")]
+fn origin_outside_the_rule_is_refused_as_written(#[case] origin: &str) {
+    assert_eq!(origin.parse::<Origin>().map(|_| ()), Err(Refusal::Value { rule: Rule::Origin, found: origin.to_owned() }), "decision [466]: {origin:?}");
+}
+
+#[rstest]
+#[case::hours_of_no_whole_day(36.hours(), "36h")]
+#[case::a_day_and_a_nanosecond(1.day().nanoseconds(1), "1d 1ns")]
+#[case::no_time(0.days(), "0s")]
+#[case::a_day_ago((-1).days(), "1d ago")]
+fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Span, #[case] canonical: &str) {
+    assert_eq!(Days::try_from(span), Err(Refusal::Value { rule: Rule::Days, found: canonical.to_owned() }), "decision [467]: {canonical}");
 }
 
 /// A queue's retention, 7 days where unstated (decisions 99 and 340), on a queue its app alone holds where it states no name, and the backend's under its name.
@@ -341,14 +377,14 @@ fn stated_setting_decodes_as_written(#[case] setting: &str, #[case] want: Settin
 }
 
 #[rstest]
-#[case::stating_nothing("{}", PROCESS)]
-#[case::entry(r#"{"entry":"dist/server.js"}"#, Process { entry: Some("dist/server.js".to_owned()), ..PROCESS })]
-#[case::lowest_port(r#"{"port":1}"#, Process { port: NonZero::new(1), ..PROCESS })]
-#[case::highest_port(r#"{"port":65535}"#, Process { port: NonZero::new(65_535), ..PROCESS })]
-#[case::one_replica(r#"{"replicas":1}"#, Process { replicas: NonZero::new(1), ..PROCESS })]
-#[case::three_replicas(r#"{"replicas":3}"#, Process { replicas: NonZero::new(3), ..PROCESS })]
-#[case::most_replicas(r#"{"replicas":65535}"#, Process { replicas: Some(NonZero::<u16>::MAX), ..PROCESS })]
-#[case::kept(r#"{"keep":{"restart":"never"}}"#, Process { keep: Keep { restart: Some(Restart::Never), ..PROCESS.keep }, ..PROCESS })]
+#[case::stating_nothing("{}", Process { .. })]
+#[case::entry(r#"{"entry":"dist/server.js"}"#, Process { entry: Some("dist/server.js".to_owned()), .. })]
+#[case::lowest_port(r#"{"port":1}"#, Process { port: NonZero::new(1), .. })]
+#[case::highest_port(r#"{"port":65535}"#, Process { port: NonZero::new(65_535), .. })]
+#[case::one_replica(r#"{"replicas":1}"#, Process { replicas: NonZero::new(1), .. })]
+#[case::three_replicas(r#"{"replicas":3}"#, Process { replicas: NonZero::new(3), .. })]
+#[case::most_replicas(r#"{"replicas":65535}"#, Process { replicas: Some(NonZero::<u16>::MAX), .. })]
+#[case::kept(r#"{"keep":{"restart":"never"}}"#, Process { keep: Keep { restart: Some(Restart::Never), ..Keep::default() }, .. })]
 fn stated_process_decodes_as_written(#[case] process: &str, #[case] want: Process) -> Result<(), DocumentError> {
     assert_eq!(stated_processes(&format!(r#"{{"web":{process}}}"#))?, [want], "process: {process}");
     Ok(())
@@ -456,12 +492,14 @@ fn refused_app_is_named_by_its_path(#[case] apps: &str, #[case] path: &str) { as
 fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str) { assert_refused_at(source, stated_sources, path, "source"); }
 
 #[rstest]
-#[case::needs_as_a_list(r#"["bucket"]"#, "apps[0].needs")]
+#[case::needs_as_a_list(r#"["cache"]"#, "apps[0].needs")]
 #[case::request_outside_its_words(r#"{"db":"database"}"#, "apps[0].needs.db")]
 #[case::request_of_a_boolean(r#"{"db":true}"#, "apps[0].needs.db")]
 #[case::part_outside_its_words(r#"{"db":{"database":{}}}"#, "apps[0].needs.db")]
 #[case::cache_holding_fields(r#"{"db":{"cache":{}}}"#, "apps[0].needs.db")]
 #[case::stream_holding_fields(r#"{"db":{"stream":{}}}"#, "apps[0].needs.db")]
+#[case::kv_holding_fields(r#"{"sessions":{"kv":{}}}"#, "apps[0].needs.sessions")]
+#[case::kv_capitalized(r#"{"sessions":"KV"}"#, "apps[0].needs.sessions")]
 #[case::postgres_as_a_list(r#"{"db":{"postgres":[[],null]}}"#, "apps[0].needs.db.postgres")]
 #[case::shared_queue_as_a_list(r#"{"uploads":{"queue":["uploads"]}}"#, "apps[0].needs.uploads.queue")]
 #[case::shared_queue_with_a_field_it_does_not_hold(r#"{"uploads":{"queue":{"name":"uploads","port":5432}}}"#, "apps[0].needs.uploads.queue.port")]
@@ -476,7 +514,22 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::request_with_a_port(r#"{"db":{"postgres":{"port":5432}}}"#, "apps[0].needs.db.postgres.port")]
 #[case::shared_queue_with_a_refused_name(r#"{"uploads":{"queue":{"name":"Uploads"}}}"#, "apps[0].needs.uploads.queue.name")]
 #[case::postgres_as_a_bare_word(r#"{"db":"postgres"}"#, "apps[0].needs.db")]
-#[case::bucket_holding_fields(r#"{"files":{"bucket":{}}}"#, "apps[0].needs.files")]
+// A bucket takes options (decision 464), so it is a record as `postgres` is, and a bare word where no form takes no field (decision 101).
+#[case::bucket_as_a_bare_word(r#"{"files":"bucket"}"#, "apps[0].needs.files")]
+#[case::bucket_with_a_field_it_does_not_hold(r#"{"files":{"bucket":{"region":"eu"}}}"#, "apps[0].needs.files.bucket.region")]
+#[case::bucket_as_a_list(r#"{"files":{"bucket":[true]}}"#, "apps[0].needs.files.bucket")]
+#[case::public_as_text(r#"{"files":{"bucket":{"public":"yes"}}}"#, "apps[0].needs.files.bucket.public")]
+#[case::versions_of_null(r#"{"files":{"bucket":{"versions":null}}}"#, "apps[0].needs.files.bucket.versions")]
+#[case::cors_of_no_origin(r#"{"files":{"bucket":{"cors":[]}}}"#, "apps[0].needs.files.bucket.cors")]
+#[case::cors_as_one_origin(r#"{"files":{"bucket":{"cors":"*"}}}"#, "apps[0].needs.files.bucket.cors")]
+#[case::origin_with_no_scheme(r#"{"files":{"bucket":{"cors":["*","example.com"]}}}"#, "apps[0].needs.files.bucket.cors[1]")]
+#[case::origin_with_a_path(r#"{"files":{"bucket":{"cors":["https://example.com/app"]}}}"#, "apps[0].needs.files.bucket.cors[0]")]
+#[case::origin_of_port_zero(r#"{"files":{"bucket":{"cors":["http://localhost:0"]}}}"#, "apps[0].needs.files.bucket.cors[0]")]
+#[case::expire_of_no_whole_days(r#"{"files":{"bucket":{"expire":"36h"}}}"#, "apps[0].needs.files.bucket.expire")]
+#[case::expire_of_a_day_and_a_second(r#"{"files":{"bucket":{"expire":"1d 1s"}}}"#, "apps[0].needs.files.bucket.expire")]
+#[case::expire_of_zero(r#"{"files":{"bucket":{"expire":"0d"}}}"#, "apps[0].needs.files.bucket.expire")]
+#[case::expire_in_months(r#"{"files":{"bucket":{"expire":"1mo"}}}"#, "apps[0].needs.files.bucket.expire")]
+#[case::expire_as_a_count_of_days(r#"{"files":{"bucket":{"expire":30}}}"#, "apps[0].needs.files.bucket.expire")]
 #[case::queue_holding_neither_name_nor_retention(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
 #[case::retention_of_zero(r#"{"jobs":{"queue":{"retention":"0s"}}}"#, "apps[0].needs.jobs.queue.retention")]
 #[case::retention_in_months(r#"{"uploads":{"queue":{"name":"uploads","retention":"1mo"}}}"#, "apps[0].needs.uploads.queue.retention")]
@@ -530,7 +583,7 @@ fn refused_process_is_named_by_its_path(#[case] processes: &str, #[case] path: &
 fn one_app_identity_declared_twice_is_refused_by_its_kind_and_name() -> Result<(), Refusal> {
     let text =
         document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}}}},{{"id":"app:portfolio","source":{{"image":{{"reference":"legacy@sha256:{DIGEST}"}}}}}}]"#));
-    let want = Refusal::Duplicate { subject: Subject::Thing { kind: Kind::App, name: Name::try_new("portfolio")? }, by: BTreeSet::from([Subject::Backend]) };
+    let want = Refusal::Duplicate { subject: Subject::Thing { kind: Kind::App, name: Name::try_new("portfolio")? }, by: nebts![Subject::Backend] };
     assert_refusals(&text, checked, &[want], "each refusal by its subjects");
     Ok(())
 }
@@ -561,11 +614,13 @@ fn uploads_in_three_apps(fields: [&str; 3]) -> String {
     ))
 }
 
-#[test]
-fn one_named_queue_stated_with_two_retentions_is_refused_by_each_key_that_states_it() -> Result<(), Refusal> {
-    let text = uploads_in_three_apps([r#","retention":"7d""#, r#","retention":"3d""#, ""]);
+#[rstest]
+#[case::second_differs([r#","retention":"7d""#, r#","retention":"3d""#, ""])]
+#[case::last_differs([r#","retention":"7d""#, "", r#","retention":"3d""#])]
+fn one_named_queue_stated_with_two_retentions_is_refused_by_each_key_that_states_it(#[case] fields: [&str; 3]) -> Result<(), Refusal> {
+    let text = uploads_in_three_apps(fields);
     let key = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? })) };
-    let by = BTreeSet::from([key("portfolio", "uploads")?, key("resize", "inbox")?, key("docs", "outbox")?]);
+    let by = nebts![key("portfolio", "uploads")?, key("resize", "inbox")?, key("docs", "outbox")?];
     let want = Refusal::Duplicate { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), by };
     assert_refusals(&text, checked, &[want], "`SHAPE.md` section 03.3: one name declared twice with different options fails at check");
     Ok(())
@@ -586,7 +641,8 @@ fn one_named_queue_stated_with_one_retention_is_kept(#[case] fields: [&str; 3]) 
 #[case::pooled_url_of_a_database_and_url_of_a_queue(r#"{"db":{"postgres":{}},"dbPool":"queue"}"#, "{}", "ZIRBANA_DB_POOL_URL", ["db", "dbPool"])]
 fn keys_of_one_app_that_yield_one_variable_are_refused_by_it(#[case] needs: &str, #[case] settings: &str, #[case] variable: &str, #[case] keys: [&str; 2]) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
-    let by = keys.into_iter().map(owner).collect::<Result<BTreeSet<_>, _>>()?;
+    let [one, two] = keys;
+    let by = nebts![owner(one)?, owner(two)?];
     let want = Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable.to_owned() }, by };
     assert_refusals(&text, checked, &[want], "each refusal by its subjects");
     Ok(())
@@ -602,20 +658,21 @@ fn keys_of_one_app_that_yield_distinct_variables_are_kept(#[case] needs: &str, #
 
 #[rstest]
 #[case::need_and_setting(r#"{"db":{"postgres":{}}}"#, r#"{"Db":{"setting":"main"}}"#, "Db", ["Db", "db"])]
-#[case::two_needs_of_two_categories(r#"{"DB":"bucket","Db":"cache"}"#, "{}", "DB", ["DB", "Db"])]
+#[case::two_needs_of_two_categories(r#"{"DB":{"bucket":{}},"Db":"cache"}"#, "{}", "DB", ["DB", "Db"])]
 fn keys_of_one_app_equal_but_for_case_are_refused_by_the_first_of_them(#[case] needs: &str, #[case] settings: &str, #[case] first: &str, #[case] keys: [&str; 2]) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
-    let want = Refusal::Duplicate { subject: owner(first)?, by: keys.into_iter().map(owner).collect::<Result<_, _>>()? };
+    let [one, two] = keys;
+    let want = Refusal::Duplicate { subject: owner(first)?, by: nebts![owner(one)?, owner(two)?] };
     assert_refusals(&text, checked, &[want], "decisions [271] and [272]: their shares would take one spelling, so both keys are named");
     Ok(())
 }
 
 #[rstest]
 #[case::database_and_setting(r#"{"db":{"postgres":{}}}"#, r#"{"db":{"setting":"main"}}"#, "db")]
-#[case::queue_and_secret(r#"{"jobs":"queue","files":"bucket"}"#, r#"{"jobs":"secret","logLevel":{"setting":"info"}}"#, "jobs")]
+#[case::queue_and_secret(r#"{"jobs":"queue","files":{"bucket":{}}}"#, r#"{"jobs":"secret","logLevel":{"setting":"info"}}"#, "jobs")]
 fn key_under_both_needs_and_settings_is_refused_by_app_and_key(#[case] needs: &str, #[case] settings: &str, #[case] key: &str) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
-    let want = Refusal::Duplicate { subject: owner(key)?, by: BTreeSet::from([Subject::Thing { kind: Kind::App, name: Name::try_new("portfolio")? }]) };
+    let want = Refusal::Duplicate { subject: owner(key)?, by: nebts![Subject::Thing { kind: Kind::App, name: Name::try_new("portfolio")? }] };
     assert_refusals(&text, checked, &[want], "decision: one accessor field holds a need or a setting, never both");
     Ok(())
 }
@@ -634,9 +691,9 @@ fn keys_of_two_apps_that_yield_one_variable_or_share_a_key_are_kept(#[case] sett
 #[test]
 fn two_keys_of_one_category_are_refused_for_each_variable_they_share() -> Result<(), Refusal> {
     let refused = |variable: &str| -> Result<Refusal, Refusal> {
-        Ok(Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable.to_owned() }, by: BTreeSet::from([owner("Jobs")?, owner("jobs")?]) })
+        Ok(Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable.to_owned() }, by: nebts![owner("Jobs")?, owner("jobs")?] })
     };
-    let cased = Refusal::Duplicate { subject: owner("Jobs")?, by: BTreeSet::from([owner("Jobs")?, owner("jobs")?]) };
+    let cased = Refusal::Duplicate { subject: owner("Jobs")?, by: nebts![owner("Jobs")?, owner("jobs")?] };
     let want = [refused("ZIRBANA_JOBS_STORE")?, refused("ZIRBANA_JOBS_URL")?, refused("ZIRBANA_JOBS_NAME")?, cased];
     let text = portfolio(r#""needs":{"jobs":"queue","Jobs":"queue"}"#);
     assert_refusals(&text, checked, &want, "`DESIGN.md` section 05: a queue gives `STORE`, `URL`, and `NAME`, and decision [272] refuses the two keys, in any order");
@@ -646,7 +703,7 @@ fn two_keys_of_one_category_are_refused_for_each_variable_they_share() -> Result
 #[test]
 fn every_key_that_yields_one_variable_is_named_in_its_one_refusal() -> Result<(), Refusal> {
     let text = portfolio(r#""needs":{"db":{"postgres":{}},"dbPool":"queue"},"settings":{"dbPoolUrl":{"setting":"<url>"}}"#);
-    let by = BTreeSet::from([owner("db")?, owner("dbPool")?, owner("dbPoolUrl")?]);
+    let by = nebts![owner("db")?, owner("dbPool")?, owner("dbPoolUrl")?];
     let want = Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: "ZIRBANA_DB_POOL_URL".to_owned() }, by };
     assert_refusals(&text, checked, &[want], "each refusal by its subjects");
     Ok(())
@@ -729,9 +786,9 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
     };
     let portfolio = Id { name: Name::try_new("portfolio")? };
     let want = [
-        Refusal::Duplicate { subject: Subject::Thing { kind: Kind::App, name: Name::try_new("docs")? }, by: BTreeSet::from([Subject::Backend]) },
-        Refusal::Duplicate { subject: owner("db")?, by: BTreeSet::from([Subject::Thing { kind: Kind::App, name: portfolio.name.clone() }]) },
-        Refusal::Duplicate { subject: Subject::Variable { app: portfolio.clone(), name: "ZIRBANA_DB_URL".to_owned() }, by: BTreeSet::from([owner("db")?, owner("dbUrl")?]) },
+        Refusal::Duplicate { subject: Subject::Thing { kind: Kind::App, name: Name::try_new("docs")? }, by: nebts![Subject::Backend] },
+        Refusal::Duplicate { subject: owner("db")?, by: nebts![Subject::Thing { kind: Kind::App, name: portfolio.name.clone() }] },
+        Refusal::Duplicate { subject: Subject::Variable { app: portfolio.clone(), name: "ZIRBANA_DB_URL".to_owned() }, by: nebts![owner("db")?, owner("dbUrl")?] },
         unset("portfolio", "API_URL", "apiUrl")?,
         unset("portfolio", "SITE_URL", "siteUrl")?,
         Refusal::Unhonored { subject: Subject::Variable { app: portfolio, name: "STRIPE_KEY".to_owned() }, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret },
@@ -787,7 +844,7 @@ proptest! {
         let (key, variable) = (words.concat(), format!("ZIRBANA_{}_{property}", words.join("_").to_ascii_uppercase()));
         let setting = format!("{key}{word}");
         let text = portfolio(&format!(r#""needs":{{"{key}":{{"postgres":{{}}}}}},"settings":{{"{setting}":{{"setting":"<value>"}}}}"#));
-        let by = BTreeSet::from([owner(&key)?, owner(&setting)?]);
+        let by = nebts![owner(&key)?, owner(&setting)?];
         let want = Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable }, by };
         assert_refusals(&text, checked, &[want], "each refusal by its subjects");
     }

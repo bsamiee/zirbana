@@ -24,14 +24,8 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     let id = container.id.as_deref().ok_or_else(unanswered)?;
     let stats = docker.stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await?.ok_or_else(unanswered)?;
     // A record's failure names its field, and text after the record is refused.
-    let decoded = |bytes: &[u8]| -> io::Result<Record> {
-        let mut json = serde_json::Deserializer::from_slice(bytes);
-        let record = serde_path_to_error::deserialize(&mut json).map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
-        json.end()?;
-        Ok(record)
-    };
     let held = match fs_err::tokio::read(file).await {
-        Ok(bytes) => Some(decoded(&bytes).map_err(failed)?),
+        Ok(bytes) => Some(zirbana_document::read(&bytes).map_err(|source| failed(io::Error::new(io::ErrorKind::InvalidData, source)))?),
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
         Err(source) => return Err(failed(source)),
     };

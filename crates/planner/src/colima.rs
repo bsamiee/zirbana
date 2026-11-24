@@ -3,15 +3,12 @@
 //! The `colima start` that runs the guest at the size `docker` of `local` states, what a guest needs from what the driver saw of it, the commands
 //! of `colima` that carry that out, and the file a program's pin names for an architecture.
 
-use core::marker::PhantomData;
 use core::num::NonZero;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde::de::DeserializeSeed as _;
-use serde_path_to_error::Track;
 use zirbana_document::{Docker, Scope};
-use zirbana_types::{Object, Size};
+use zirbana_types::Size;
 
 use crate::supervisor::{Own, kept};
 
@@ -85,11 +82,7 @@ pub fn guest(docker: &Docker, observed: &Observed) -> Result<Guest, serde_path_t
         Observed::Outdated => Ok(Guest::Replace),
         Observed::Running(status) => {
             let Docker { cpus, memory, start: _ } = docker;
-            let (mut json, mut track) = (serde_json::Deserializer::from_slice(status), Track::new());
-            let Reported { cpu, memory: reported } = Object::<Reported>(PhantomData)
-                .deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
-                .and_then(|decoded| json.end().map(|()| decoded))
-                .map_err(|source| serde_path_to_error::Error::new(track.path(), source))?;
+            let Reported { cpu, memory: reported } = zirbana_document::read(status)?;
             let differs = cpus.is_some_and(|cpus| cpus.get() != cpu) || memory.is_some_and(|Size(bytes)| mebibytes(bytes.get()) << 20 != reported);
             Ok(if differs { Guest::Restart } else { Guest::Unchanged })
         }

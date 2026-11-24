@@ -253,7 +253,7 @@ fn golden_document_renders_its_golden_unit_and_environment_file(#[case] document
 )]
 #[case::stated_path_replaces_the_default(r#","env":{"PATH":"/opt/bin"}"#, &[("<string>/usr/bin:/bin:/usr/sbin:/sbin</string>", "<string>/opt/bin</string>")])]
 #[case::folder_stated_with_markup(r#","cwd":"/srv/a&b<c>""#, &[("<string>/Users/dev/.zirbana</string>", "<string>/srv/a&amp;b&lt;c&gt;</string>")])]
-#[case::logs_at_a_stated_size(r#","logs":{"max":"1GiB"}"#, &[])]
+#[case::logs_at_a_stated_size(r#","logs":{"maxSize":"1GiB"}"#, &[])]
 fn each_daemon_field_becomes_its_launchd_key(#[case] fields: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Failure> {
     assert_eq!(plist_of(&sync(fields)?)?, edited(MAC_BARE, edits)?, "property list of the daemon `sync` with fields: {fields}");
     Ok(())
@@ -325,7 +325,7 @@ fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home
 #[case::folder_stated(r#","cwd":"/srv/sync""#, &[("WorkingDirectory=/home/dev/.zirbana", "WorkingDirectory=/srv/sync")])]
 // systemd expands specifiers in a path, so `%` is doubled, and the rest of the path is written as stated.
 #[case::folder_with_a_percent_and_a_space(r#","cwd":"/srv/100% \"done\"""#, &[("WorkingDirectory=/home/dev/.zirbana", "WorkingDirectory=/srv/100%% \"done\"")])]
-#[case::logs_at_a_stated_size(r#","logs":{"max":"1GiB"}"#, &[])]
+#[case::logs_at_a_stated_size(r#","logs":{"maxSize":"1GiB"}"#, &[])]
 fn each_daemon_field_becomes_its_systemd_directive(#[case] fields: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Failure> {
     let [service, environment] = unit_of(&sync(fields)?)?;
     assert_eq!(sections(&service), sections(&edited(LINUX_BARE, edits)?), "unit of the daemon `sync` with fields: {fields}");

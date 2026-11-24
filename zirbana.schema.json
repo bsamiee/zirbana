@@ -684,6 +684,10 @@
         }
       }
     },
+    "Days": {
+      "description": "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467).",
+      "type": "string"
+    },
     "Docker": {
       "description": "Docker of this computer, as a writer departs from the engine's own choices.",
       "type": "object",
@@ -1458,7 +1462,7 @@
       "description": "Output of a daemon, written to a file `tend` rotates.",
       "type": "object",
       "properties": {
-        "max": {
+        "maxSize": {
           "description": "Size at which the file rotates: 50 MB unless stated.",
           "$ref": "#/$defs/Size"
         }
@@ -1528,6 +1532,45 @@
           }
         }
       ]
+    },
+    "Objects": {
+      "description": "How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it\n(decision 464).",
+      "type": "object",
+      "properties": {
+        "cors": {
+          "description": "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "expire": {
+          "description": "Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Days"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "public": {
+          "description": "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465).",
+          "type": "boolean",
+          "default": false
+        },
+        "versions": {
+          "description": "Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
     },
     "Package": {
       "description": "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.",
@@ -1805,9 +1848,17 @@
           }
         },
         {
-          "description": "A bucket of object storage.",
-          "type": "string",
-          "const": "bucket",
+          "description": "A bucket of object storage, with how its objects are served and kept.",
+          "type": "object",
+          "properties": {
+            "bucket": {
+              "$ref": "#/$defs/Objects"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "bucket"
+          ],
           "x-zirbana": {
             "builder": {
               "module": "zirbana",
@@ -1824,6 +1875,18 @@
             "builder": {
               "module": "zirbana",
               "name": "cache",
+              "positional": []
+            }
+          }
+        },
+        {
+          "description": "Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it.",
+          "type": "string",
+          "const": "kv",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "kv",
               "positional": []
             }
           }

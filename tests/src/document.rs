@@ -4,9 +4,8 @@
 //! `assert_refusals` and where a decode is refused through `assert_refused_at`.
 
 use core::fmt::Debug;
-use std::collections::BTreeSet;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
 use serde_path_to_error::Error;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
@@ -49,7 +48,7 @@ pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::
 
 #[test]
 fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box<dyn core::error::Error>> {
-    let want = Document { schema: Schema, backend: Name::try_new("tools")?, account: None, local: None, apps: Vec::new(), environments: Vec::new() };
+    let want = Document { schema: Schema, backend: Name::try_new("tools")?, .. };
     assert_eq!(golden("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")?, want, "the smallest document, JSON whitespace after it");
     Ok(())
 }
@@ -101,19 +100,19 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
 )]
 #[case::value_of_another_schema(|| Ok(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), format!("`9.9.9` is not the schema of this engine, `{VERSION}`"))]
 #[case::repeated_in_local(
-    || Ok(Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([Subject::Local]) }),
+    || Ok(Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: nebts![Subject::Local] }),
     "`container:search` is stated more than once, by `local`"
 )]
 #[case::repeated_in_the_backend(
-    || Ok(Refusal::Duplicate { subject: thing(Kind::App, "portfolio")?, by: BTreeSet::from([Subject::Backend]) }),
+    || Ok(Refusal::Duplicate { subject: thing(Kind::App, "portfolio")?, by: nebts![Subject::Backend] }),
     "`app:portfolio` is stated more than once, by the backend"
 )]
 #[case::repeated_by_the_keys_that_yield_it(
-    || Ok(Refusal::Duplicate { subject: variable("ZIRBANA_DB_URL")?, by: BTreeSet::from([key("dbUrl")?, key("db")?]) }),
+    || Ok(Refusal::Duplicate { subject: variable("ZIRBANA_DB_URL")?, by: nebts![key("dbUrl")?, key("db")?] }),
     "`ZIRBANA_DB_URL` of `app:portfolio` is stated more than once, by `portfolio.db`, `portfolio.dbUrl`"
 )]
 #[case::repeated_key_of_an_app(
-    || Ok(Refusal::Duplicate { subject: key("db")?, by: BTreeSet::from([thing(Kind::App, "portfolio")?]) }),
+    || Ok(Refusal::Duplicate { subject: key("db")?, by: nebts![thing(Kind::App, "portfolio")?] }),
     "`portfolio.db` is stated more than once, by `app:portfolio`"
 )]
 #[case::unresolved_in_local(
@@ -179,10 +178,8 @@ fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(),
     let document = r#"{"schema":"<version>","backend":"tools",
         "local":{"containers":[{"id":"container:proxy","image":"<old>"},{"id":"container:proxy","image":"<new>"}]},
         "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}}]}"#;
-    let want = [
-        Refusal::Duplicate { subject: thing(Kind::Container, "proxy")?, by: BTreeSet::from([Subject::Local]) },
-        Refusal::Duplicate { subject: thing(Kind::App, "portal")?, by: BTreeSet::from([Subject::Backend]) },
-    ];
+    let want =
+        [Refusal::Duplicate { subject: thing(Kind::Container, "proxy")?, by: nebts![Subject::Local] }, Refusal::Duplicate { subject: thing(Kind::App, "portal")?, by: nebts![Subject::Backend] }];
     assert_refusals(document, checked, &want, "each subject, in any order");
     Ok(())
 }

@@ -13,7 +13,7 @@ export default backend('tools', {
                 user: 'backup',
                 limits: { memory: '1GiB', cpus: 2, files: 4096 },
                 after: [net],
-                logs: { max: '100 MB' },
+                logs: { maxSize: '100 MB' },
                 keep: { start: 'boot', restart: 'always', attempts: 5, ready: 'notify', stop: { signal: 'HUP', within: '45s' } },
             }),
             net,
