@@ -2,13 +2,14 @@
 
 #![feature(type_changing_struct_update)]
 
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
 use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface};
 use zirbana_document::{Container, Daemon, Document, Queue, Request, Scope};
 use zirbana_types::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_types::{Attempts, By, ExecProbe, Field, Kind, Lifetime, Owner, Ready, Refusal, Restart, Signal, Start, Stop, Subject, Supervisor};
+use zirbana_types::{Attempts, By, Field, Lifetime, Owner, Ready, Refusal, Restart, Signal, Start, Stop, Subject, Supervisor};
 
 /// Operating system of this computer, which decides the supervisor of its daemons.
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +51,7 @@ pub struct Instance {
 }
 
 /// What one request receives inside an instance, by the share kind of its category.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Share {
     /// A database, creating its own extensions.
     Database {
@@ -74,20 +75,20 @@ pub enum Share {
 
 /// Resolves `local` on this computer, each field left out at its default and each request of an app a share of a derived instance.
 ///
-/// Every refusal is joined: a value a supervisor cannot honor, an extension no instance can install, and a share's name past its member's limit.
+/// Every refusal is joined: a value a supervisor cannot honor, an extension no instance can install, and a name past its limit.
 pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
-    // Each field of `keep` that a supervisor refuses, and the values it refuses, by DESIGN 08.2: Docker takes a count of attempts under
-    // `on-failure` alone (`research/this-computer.md` 04[04]), and counts a health check's time in nanoseconds a create body holds below 2^53
-    // (decision [359]), and no container or daemon states the port of a request that names none (decision [224]).
-    const KEEP: [(Field, &[Supervisor], fn(&Keep) -> bool); 8] = [
-        (Field::Start, &[Docker], |keep| keep.start == Start::Login),
-        (Field::Start, &[Docker], |keep| keep.start == Start::Boot && keep.restart != Restart::Always),
-        (Field::Attempts, &[Docker], |keep| matches!(keep.attempts, Attempts::Count(_)) && keep.restart != Restart::OnFailure),
-        (Field::Attempts, &[Launchd], |keep| matches!(keep.attempts, Attempts::Count(_))),
-        (Field::Ready, &[Docker, Launchd], |keep| matches!(keep.ready, Some(Ready::Notify))),
-        (Field::Ready, &[Docker, Launchd, Systemd], |keep| matches!(&keep.ready, Some(Ready::Http(probe)) if probe.http.port.is_none())),
-        (Field::Within, &[Docker], |keep| matches!(&keep.ready, Some(Ready::Exec(ExecProbe { exec: _, within })) if within.as_ref().as_nanos() >= 1 << 53)),
-        (Field::Signal, &[Launchd], |keep| keep.stop.signal.is_some_and(|signal| signal != Signal::Term)),
+    // Each field of `keep` that a supervisor refuses, read beside the `port` of its row, by DESIGN 08.2: Docker takes a count of attempts under
+    // `on-failure` alone (`research/this-computer.md` 04[04]) and counts a health check's time in nanoseconds a create body holds below 2^53
+    // (decision [359]), and a request that names no port goes to its row's `port`, which no daemon states (decision [224]).
+    const KEEP: [(Field, &[Supervisor], fn(&Keep, Option<NonZero<u16>>) -> bool); 8] = [
+        (Field::Start, &[Docker], |keep, _| keep.start == Start::Login),
+        (Field::Start, &[Docker], |keep, _| keep.start == Start::Boot && keep.restart != Restart::Always),
+        (Field::Attempts, &[Docker], |keep, _| matches!(keep.attempts, Attempts::Count(_)) && keep.restart != Restart::OnFailure),
+        (Field::Attempts, &[Launchd], |keep, _| matches!(keep.attempts, Attempts::Count(_))),
+        (Field::Ready, &[Docker, Launchd], |keep, _| matches!(keep.ready, Some(Ready::Notify))),
+        (Field::Ready, &[Docker, Launchd, Systemd], |keep, port| matches!(&keep.ready, Some(Ready::Http(probe)) if probe.http.port.or(port).is_none())),
+        (Field::Within, &[Docker], |keep, _| matches!(&keep.ready, Some(Ready::Exec(probe)) if probe.within.as_ref().as_nanos() >= 1 << 53)),
+        (Field::Signal, &[Launchd], |keep, _| keep.stop.signal.is_some_and(|signal| signal != Signal::Term)),
     ];
     // Each field of a daemon that its supervisor refuses by more than `keep`, by DESIGN 08.2 and 08.3: launchd decides boot by the scope, and
     // a system's supervisor starts nothing at a login.
@@ -139,33 +140,37 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
             Daemon { keep: kept(stated.keep, start, Restart::OnFailure), scope, ..stated }
         })
         .collect::<Vec<_>>();
-    let supervised = containers.iter().map(|container| (Kind::Container, &container.id.name, Docker, &container.keep, None));
-    let supervised = supervised.chain(daemons.iter().map(|daemon| (Kind::Daemon, &daemon.id.name, supervisor, &daemon.keep, Some(daemon))));
-    let unhonored = supervised.flat_map(|(kind, name, keeper, keep, daemon)| {
-        let fields = KEEP.iter().filter(move |(_, refusing, rule)| refusing.contains(&keeper) && rule(keep)).map(|(field, _, _)| field);
+    let supervised = containers.iter().map(|container| (Subject::from(&container.id), Docker, &container.keep, container.port, None));
+    let supervised = supervised.chain(daemons.iter().map(|daemon| (Subject::from(&daemon.id), supervisor, &daemon.keep, None, Some(daemon))));
+    let unhonored = supervised.flat_map(|(subject, keeper, keep, port, daemon)| {
+        let fields = KEEP.iter().filter(move |(_, refusing, rule)| refusing.contains(&keeper) && rule(keep, port));
         let beyond = DAEMON.iter().filter(move |(_, refusing, rule)| refusing.contains(&keeper) && daemon.is_some_and(rule));
-        let fields = fields.chain(beyond.map(|(field, _, _)| field)).cloned();
-        fields.map(move |field| Refusal::Unhonored { subject: Subject::Thing { kind, name: name.clone() }, field, by: By::Supervisor(keeper) })
+        let fields = fields.map(|(field, _, _)| field).chain(beyond.map(|(field, _, _)| field));
+        fields.map(move |field| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: By::Supervisor(keeper) })
     });
-    // Each request of an app as the category of its share and that share, a named queue once however many apps pass it.
-    let placed = document
+    // Each request of an app as the category of its share and that share, a named queue once however many apps pass it, beside a named queue's
+    // request, whose login role is spelled from its own owner text where a private queue's owner text is its queue's name, which pgmq holds
+    // shorter (decisions [273] and [282]).
+    let (placed, roles) = document
         .apps
         .iter()
         .flat_map(|app| {
             app.needs.iter().map(move |(key, request)| {
                 let owner = Owner::App { app: app.id.clone(), key: key.clone() };
-                let share = match request {
-                    Request::Postgres(postgres) => Share::Database { owner, extensions: postgres.extensions.iter().cloned().collect() },
-                    Request::Bucket => Share::Bucket { owner },
-                    Request::Cache => Share::Prefix { owner },
-                    Request::Stream => Share::Stream { owner },
-                    Request::Queue => Share::Queue { owner },
-                    Request::Shared(Queue { name }) => Share::Queue { owner: Owner::Backend { name: name.clone() } },
+                let (share, role) = match request {
+                    Request::Postgres(postgres) => (Share::Database { owner, extensions: postgres.extensions.iter().cloned().collect() }, None),
+                    Request::Bucket => (Share::Bucket { owner }, None),
+                    Request::Cache => (Share::Prefix { owner }, None),
+                    Request::Stream => (Share::Stream { owner }, None),
+                    Request::Queue => (Share::Queue { owner }, None),
+                    Request::Shared(Queue { name }) => (Share::Queue { owner: Owner::Backend { name: name.clone() } }, Some(owner)),
                 };
-                (Category::from(request), share)
+                ((Category::from(request), share), role)
             })
         })
-        .collect::<BTreeSet<_>>();
+        .unzip::<_, _, BTreeSet<_>, Vec<_>>();
+    let roles = roles.into_iter().flatten().filter(|owner| owner.to_string().len() > MAX_IDENTIFIER_LENGTH);
+    let roles = roles.map(|owner| Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Name, by: By::Limit(MAX_IDENTIFIER_LENGTH) });
     // Each refusal a share forces: an extension PostgreSQL 19 cannot install, and a name past its member's limit.
     let forced = placed.iter().flat_map(|(category, share)| {
         let (owner, extensions) = match share {
@@ -177,15 +182,6 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
         let past = interface(*category).limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
         uninstallable.chain(past).map(|(field, by)| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by })
     });
-    // A named queue's request takes a login role spelled from its own owner text, where a private queue's owner text is its queue's name, which pgmq
-    // holds shorter (decisions [273] and [282]).
-    let roles = document.apps.iter().flat_map(|app| {
-        app.needs.iter().filter_map(move |(key, request)| match request {
-            Request::Shared(_) => Some(Owner::App { app: app.id.clone(), key: key.clone() }).filter(|owner| owner.to_string().len() > MAX_IDENTIFIER_LENGTH),
-            Request::Postgres(_) | Request::Bucket | Request::Cache | Request::Stream | Request::Queue => None,
-        })
-    });
-    let roles = roles.map(|owner| Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Name, by: By::Limit(MAX_IDENTIFIER_LENGTH) });
     NEVec::try_from_vec(unhonored.chain(forced).chain(roles).collect()).map_or(Ok(()), Err)?;
     // One instance per category and member the shares land on, each holding its shares.
     let held = placed.into_iter().fold(BTreeMap::<_, Vec<_>>::new(), |mut held, (category, share)| {

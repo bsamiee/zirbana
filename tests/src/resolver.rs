@@ -274,7 +274,8 @@ fn every_signal_stops_a_container_on_either_system(
 }
 
 /// DESIGN 08.2: Docker refuses `'login'`, `'boot'` under a `restart` other than `'always'`, and `'notify'`, and takes a count of attempts
-/// under `'on-failure'` alone (`research/this-computer.md` 04[04]), and a container states no port for a request that names none (decision [224]).
+/// under `'on-failure'` alone (`research/this-computer.md` 04[04]), and a request that names no port is refused where its container states
+/// none (decision [224]).
 #[rstest]
 #[case::login(r#","keep":{"start":"login"}"#, vec![Field::Start])]
 #[case::login_with_a_count_under_always_by_default(r#","keep":{"start":"login","attempts":3}"#, vec![Field::Start, Field::Attempts])]
@@ -296,6 +297,16 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields
     let refused = |field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) };
     let want = ordered(faults.into_iter().map(refused));
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
+    Ok(())
+}
+
+/// Decision [224]: a request that names no port goes to the `port` its container states, and the probe stays as stated.
+#[rstest]
+fn container_request_that_names_no_port_goes_to_the_port_its_container_states(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+    let (local, kept) = (search(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#), kept_search()?);
+    let ready = Ready::Http(HttpProbe { http: "/health".parse()?, .. });
+    let want = Container { port: NonZero::new(8080), keep: Keep { ready: Some(ready), ..kept.keep }, ..kept };
+    assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
     Ok(())
 }
 
