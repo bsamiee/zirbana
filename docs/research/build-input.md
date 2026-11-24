@@ -329,7 +329,8 @@ gix:
 - No `gix-lfs` exists beyond a placeholder — <https://github.com/GitoxideLabs/gitoxide/blob/main/crate-status.md#gix-lfs>
 - GitButler's `create_wd_tree` takes the tree of `HEAD`, then status, then the clean filter, then the tree editor, and it is marked deprecated with a warning against "soak[ing] up the entire working tree including untracked files" — <https://github.com/gitbutlerapp/gitbutler/blob/master/crates/but-core/src/repo_ext.rs>
 - Cargo lists a package's files through gix's dirwalk — <https://github.com/rust-lang/cargo/blob/master/src/sources/path.rs>
-- UNVERIFIED by one of two readers: the exact gix calls
+- The exact calls at gix 0.91.0, run in trial [26]: `tree_index_status` with no pathspec, then `status().untracked_files(Files).into_index_worktree_iter(pathspecs)`
+- Trial [26] also ran `filter_pipeline(None)` with `worktree_file_to_object`, and `edit_tree(HEAD^{tree})` with `upsert`, `remove`, and `write`
 
 git2:
 - `Repository::set_index` with `Index::add_all` and `write_tree_to` builds a tree from an index in memory — <https://github.com/rust-lang/git2-rs/blob/main/src/repo.rs#L1068>
