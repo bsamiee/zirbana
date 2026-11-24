@@ -371,9 +371,10 @@ fn instance_major_decodes_as_written(#[case] major: u16) -> Result<(), String> {
 #[case::host_name_of_one_label(r#"{"host":"box"}"#, "box")]
 #[case::label_opening_with_a_digit(r#"{"host":"1box.example.com"}"#, "1box.example.com")]
 #[case::user_root_as_stated(r#"{"host":"box","user":"root"}"#, "box", "root")]
-fn owned_machine_decodes_as_written(#[case] ssh: &str, #[case] host: &str, #[case(opt)] user: Option<&str>) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Machine { id: machine("box")?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: user.map(str::to_owned) }) };
-    assert_eq!(stated(&format!(r#""machines":[{{"id":"machine:box","capacity":{{"ssh":{ssh}}}}}]"#))?.machines, vec![want], "decision [186]: ssh {ssh}");
+fn owned_machine_decodes_as_written(#[case] ssh: &str, #[case] host: &str, #[case(opt)] user: Option<&str>) -> Result<(), String> {
+    let machines = stated(&format!(r#""machines":[{{"id":"machine:box","capacity":{{"ssh":{ssh}}}}}]"#))?.machines;
+    let [Machine { id, capacity: Capacity::Ssh(Ssh { host: read, user: as_user }) }] = machines.as_slice() else { return Err(format!("one owned machine, where the environment holds {machines:?}")) };
+    assert_eq!((id.name.as_ref(), read.as_ref(), as_user.as_deref()), ("box", host, user), "decision [186]: each field as written, ssh {ssh}");
     Ok(())
 }
 
@@ -395,9 +396,13 @@ fn instance_part_decodes_from_its_request_word(#[case] word: &str, #[case] want:
 #[case::label_opening_with_a_digit(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"2fa"}"#, "2fa")]
 #[case::root_path(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/"}"#, _, "/")]
 #[case::host_and_path(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"}"#, "www", "/shop")]
-fn route_decodes_with_host_and_path_as_written(#[case] route: &str, #[case(opt)] host: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Route { zone: zone("example.com")?, target: Target::Process(portfolio("web")?), host: host.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()? };
-    assert_eq!(stated(&format!(r#""routes":[{route}]"#))?.routes, vec![want], "decision [176]: route {route}");
+fn route_decodes_with_host_and_path_as_written(#[case] route: &str, #[case(opt)] host: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), String> {
+    let routes = stated(&format!(r#""routes":[{route}]"#))?.routes;
+    let [Route { zone, target: Target::Process(ProcessReference { app, process }), host: read_host, path: read_path }] = routes.as_slice() else {
+        return Err(format!("one route to a process, where {routes:?}"));
+    };
+    let read = (zone.domain.as_ref(), app.name.as_ref(), process.as_ref(), read_host.as_ref().map(AsRef::as_ref), read_path.as_ref().map(AsRef::as_ref));
+    assert_eq!(read, ("example.com", "portfolio", "web", host, path), "decision [176]: each field as written, route {route}");
     Ok(())
 }
 
@@ -435,9 +440,19 @@ fn environment_whose_name_holds_local_decodes_as_written(#[case] name: &str) -> 
     Ok(())
 }
 
+#[test]
+fn environment_named_local_is_refused_by_the_identity_rule() {
+    let id = "environment:local";
+    assert_eq!(
+        id.parse::<Id<{ Kind::Environment }>>(),
+        Err(Refusal::Value { rule: Rule::Identity(Kind::Environment), found: id.to_owned() }),
+        "decision [145]: an identity rule that leaves out `local`"
+    );
+}
+
 #[rstest]
 #[case::label_of_one_letter("a")]
-#[case::labels_of_one_character("a.0")]
+#[case::labels_of_one_character("a.0.b.1.c.2")]
 #[case::label_of_sixty_three(&format!("{}.example", "a".repeat(63)))]
 #[case::second_label_of_sixty_three(&format!("example.{}", "a".repeat(63)))]
 #[case::two_hundred_fifty_three_in_all(&format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)))]
@@ -473,7 +488,9 @@ fn domain_outside_the_rule_is_refused_as_written(#[case] domain: &str) {
 #[case::address_of_four_numbers("203.0.113.7")]
 #[case::address_of_ipv6("2001:db8::7")]
 #[case::address_of_ipv6_holding_four_numbers("::ffff:203.0.113.7")]
+#[case::address_of_ipv6_written_whole("2001:0db8:0000:0000:0000:0000:0000:0007")]
 #[case::host_name("box.example.com")]
+#[case::host_name_of_four_numbers_no_address_holds("999.7.8.9")]
 #[case::host_name_of_one_label("box")]
 #[case::host_name_of_one_letter("a")]
 #[case::inner_hyphens("my-box.example.com")]
@@ -493,6 +510,8 @@ fn host_within_the_rule_is_kept_unchanged(#[case] host: &str) -> Result<(), Refu
 #[case::capital("Box.example.com")]
 #[case::underscore("box_1.example.com")]
 #[case::label_opening_with_a_hyphen("-box.example.com")]
+#[case::last_label_closing_with_a_hyphen("box.example.com-")]
+#[case::space_after("box.example.com ")]
 #[case::empty_label("box..example.com")]
 #[case::trailing_dot("box.example.com.")]
 #[case::label_of_sixty_four(&format!("{}.example", "a".repeat(64)))]
@@ -519,7 +538,9 @@ fn route_path_outside_the_rule_is_refused_as_written(#[case] path: &str) {
 #[rstest]
 #[case::environments_as_a_map(r#"{"production":{}}"#, "environments")]
 #[case::environment_without_identity(r#"[{"hosting":"self"}]"#, "environments[0]")]
+#[case::environment_as_a_list(r#"[["environment:production",[],null,null,null,null,[],[],null,[],null,[],[],[],[],[]]]"#, "environments[0]")]
 #[case::identity_of_another_kind(r#"[{"id":"machine:production"}]"#, "environments[0].id")]
+#[case::identity_of_a_kind_no_document_declares(r#"[{"id":"region:production"}]"#, "environments[0].id")]
 #[case::identity_without_its_kind(r#"[{"id":"production"}]"#, "environments[0].id")]
 #[case::identity_with_a_refused_name(r#"[{"id":"environment:Production"}]"#, "environments[0].id")]
 #[case::environment_named_local(r#"[{"id":"environment:production"},{"id":"environment:local"}]"#, "environments[1].id")]
@@ -532,8 +553,11 @@ fn refused_environment_is_named_by_its_path(#[case] environments: &str, #[case] 
 #[case::field_an_environment_does_not_hold(r#""region":"fsn1""#, "environments[0].region")]
 #[case::hosting_outside_its_words(r#""hosting":"hosted""#, "environments[0].hosting")]
 #[case::hosting_capitalized(r#""hosting":"Self""#, "environments[0].hosting")]
+#[case::hosting_as_a_tagged_word(r#""hosting":{"self":null}"#, "environments[0].hosting")]
+#[case::hosting_as_the_index_of_its_word(r#""hosting":0"#, "environments[0].hosting")]
 #[case::scheduling_outside_its_words(r#""scheduling":"kubernetes""#, "environments[0].scheduling")]
 #[case::scheduling_capitalized(r#""scheduling":"Machine""#, "environments[0].scheduling")]
+#[case::scheduling_as_a_tagged_word(r#""scheduling":{"machine":null}"#, "environments[0].scheduling")]
 #[case::machine_by_identity_alone(r#""machines":["machine:web"]"#, "environments[0].machines[0]")]
 #[case::on_holding_a_whole_machine(r#""machines":[@web],"on":@web"#, "environments[0].on")]
 #[case::on_of_another_kind(r#""machines":[@web],"on":"container:web""#, "environments[0].on")]
@@ -552,6 +576,7 @@ fn refused_environment_field_is_named_by_its_path(#[case] fields: &str, #[case] 
 
 #[rstest]
 #[case::without_capacity(r#"{"id":"machine:web"}"#, "")]
+#[case::as_a_list(r#"["machine:web",{"ssh":{"host":"203.0.113.7"}}]"#, "")]
 #[case::without_identity(r#"{"capacity":{"ssh":{"host":"203.0.113.7"}}}"#, "")]
 #[case::identity_of_another_kind(r#"{"id":"environment:web","capacity":{"ssh":{"host":"203.0.113.7"}}}"#, ".id")]
 #[case::identity_with_a_refused_name(r#"{"id":"machine:Web","capacity":{"ssh":{"host":"203.0.113.7"}}}"#, ".id")]
@@ -562,6 +587,7 @@ fn refused_environment_field_is_named_by_its_path(#[case] fields: &str, #[case] 
 #[case::capacity_of_two_forms(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"},"hetzner.server":{"size":"<plan>"}}}"#, ".capacity")]
 #[case::ssh_as_a_bare_word(r#"{"id":"machine:web","capacity":"ssh"}"#, ".capacity")]
 #[case::ssh_without_host(r#"{"id":"machine:web","capacity":{"ssh":{"user":"deploy"}}}"#, ".capacity.ssh")]
+#[case::ssh_as_a_list(r#"{"id":"machine:web","capacity":{"ssh":["203.0.113.7",null]}}"#, ".capacity.ssh")]
 #[case::ssh_with_a_port(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","port":22}}}"#, ".capacity.ssh.port")]
 #[case::ssh_with_a_key(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","key":"~/.ssh/id_ed25519"}}}"#, ".capacity.ssh.key")]
 #[case::host_with_a_port(r#"{"id":"machine:web","capacity":{"ssh":{"host":"box.example.com:22"}}}"#, ".capacity.ssh.host")]
@@ -574,6 +600,7 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[rstest]
 #[case::without_part(r#"{"id":"instance:main"}"#, "")]
 #[case::without_identity(r#"{"part":"postgres"}"#, "")]
+#[case::as_a_list(r#"["postgres","instance:main",null,null,null,{}]"#, "")]
 #[case::part_of_a_member(r#"{"part":"valkey","id":"instance:main"}"#, ".part")]
 #[case::part_of_a_queue(r#"{"part":"queue","id":"instance:main"}"#, ".part")]
 #[case::part_of_a_called_request(r#"{"part":{"postgres":{}},"id":"instance:main"}"#, ".part")]
@@ -582,6 +609,7 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::identity_without_its_kind(r#"{"part":"postgres","id":"main"}"#, ".id")]
 #[case::lifetime_of_an_instance(r#"{"part":"postgres","id":"instance:main","lifetime":"ephemeral"}"#, ".lifetime")]
 #[case::major_zero(r#"{"part":"postgres","id":"instance:main","major":0}"#, ".major")]
+#[case::major_past_the_highest(r#"{"part":"postgres","id":"instance:main","major":65536}"#, ".major")]
 #[case::major_negative(r#"{"part":"postgres","id":"instance:main","major":-19}"#, ".major")]
 #[case::major_of_a_fraction(r#"{"part":"postgres","id":"instance:main","major":19.1}"#, ".major")]
 #[case::major_as_text(r#"{"part":"postgres","id":"instance:main","major":"19"}"#, ".major")]
@@ -591,11 +619,15 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::serves_a_container(r#"{"part":"postgres","id":"instance:main","serves":["container:search"]}"#, ".serves[0]")]
 #[case::serves_an_unnamed_request(r#"{"part":"postgres","id":"instance:main","serves":["queue"]}"#, ".serves[0]")]
 #[case::serves_a_number(r#"{"part":"postgres","id":"instance:main","serves":[42]}"#, ".serves[0]")]
+#[case::serves_an_object_of_no_key(r#"{"part":"postgres","id":"instance:main","serves":[{}]}"#, ".serves[0]")]
 #[case::serves_a_queue_holding_no_name(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{}}]}"#, ".serves[0].queue")]
+#[case::serves_a_queue_as_a_list(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":["uploads"]}]}"#, ".serves[0].queue")]
 #[case::serves_a_queue_with_a_refused_name(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"Uploads"}}]}"#, ".serves[0].queue.name")]
 #[case::serves_a_queue_with_a_field_it_does_not_hold(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads","port":5432}}]}"#, ".serves[0].queue.port")]
 #[case::serves_a_request_other_than_a_queue(r#"{"part":"postgres","id":"instance:main","serves":[{"postgres":{}}]}"#, ".serves[0]")]
+#[case::serves_a_queue_and_a_second_key(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads"},"postgres":{}}]}"#, ".serves[0]")]
 #[case::keep_outside_its_words(r#"{"part":"postgres","id":"instance:main","keep":{"restart":"sometimes"}}"#, ".keep.restart")]
+#[case::keep_as_a_list(r#"{"part":"postgres","id":"instance:main","keep":[]}"#, ".keep")]
 #[case::field_an_instance_does_not_hold(r#"{"part":"postgres","id":"instance:main","port":5432}"#, ".port")]
 fn refused_instance_is_named_by_its_path(#[case] instance: &str, #[case] path: &str) {
     assert_eq!(
@@ -606,7 +638,10 @@ fn refused_instance_is_named_by_its_path(#[case] instance: &str, #[case] path: &
 }
 
 #[rstest]
+#[case::as_a_list(r#"[{"app":"app:portfolio","process":"work"},"machine:web"]"#, "")]
 #[case::process_as_text(r#"{"process":"portfolio.work","machine":"machine:web"}"#, ".process")]
+#[case::process_as_a_list(r#"{"process":["app:portfolio","work"],"machine":"machine:web"}"#, ".process")]
+#[case::process_by_name_in_place_of_process(r#"{"process":{"app":"app:portfolio","name":"work"},"machine":"machine:web"}"#, ".process.name")]
 #[case::process_without_its_app(r#"{"process":{"process":"work"},"machine":"machine:web"}"#, ".process")]
 #[case::process_without_its_name(r#"{"process":{"app":"app:portfolio"},"machine":"machine:web"}"#, ".process")]
 #[case::process_of_an_app_of_another_kind(r#"{"process":{"app":"container:portfolio","process":"work"},"machine":"machine:web"}"#, ".process.app")]
@@ -624,6 +659,7 @@ fn refused_place_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str)
 #[rstest]
 #[case::without_zone(r#"{"target":{"app":"app:portfolio","process":"web"}}"#, "")]
 #[case::without_target(r#"{"zone":"zone:example.com"}"#, "")]
+#[case::as_a_list(r#"["zone:example.com",{"app":"app:portfolio","process":"web"},null,null]"#, "")]
 #[case::zone_without_its_kind(r#"{"zone":"example.com","target":{"app":"app:portfolio","process":"web"}}"#, ".zone")]
 #[case::zone_with_a_refused_domain(r#"{"zone":"zone:Example.com","target":{"app":"app:portfolio","process":"web"}}"#, ".zone")]
 #[case::zone_held_whole(r#"{"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"target":{"app":"app:portfolio","process":"web"}}"#, ".zone")]
@@ -633,6 +669,7 @@ fn refused_place_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str)
 #[case::target_process_without_its_app(r#"{"zone":"zone:example.com","target":{"process":"web"}}"#, ".target")]
 #[case::target_process_with_a_refused_name(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"Web"}}"#, ".target.process")]
 #[case::target_process_of_an_app_of_another_kind(r#"{"zone":"zone:example.com","target":{"app":"daemon:portfolio","process":"web"}}"#, ".target.app")]
+#[case::target_process_with_a_field_it_does_not_hold(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web","port":3000}}"#, ".target.port")]
 #[case::host_capitalized(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"WWW"}"#, ".host")]
 #[case::path_without_slash(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"shop"}"#, ".path")]
 #[case::path_empty(r#"{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":""}"#, ".path")]
@@ -647,6 +684,7 @@ fn refused_route_is_named_by_its_path(#[case] route: &str, #[case] path: &str) {
 #[rstest]
 #[case::without_values(r#"{"app":"app:portfolio"}"#, "")]
 #[case::without_app(r#"{"values":{"logLevel":"warn"}}"#, "")]
+#[case::as_a_list(r#"["app:portfolio",{"logLevel":"warn"}]"#, "")]
 #[case::app_of_another_kind(r#"{"app":"machine:portfolio","values":{"logLevel":"warn"}}"#, ".app")]
 #[case::values_as_a_list(r#"{"app":"app:portfolio","values":["warn"]}"#, ".values")]
 #[case::value_of_a_number(r#"{"app":"app:portfolio","values":{"logLevel":3}}"#, ".values.logLevel")]
@@ -694,7 +732,6 @@ fn field_local_does_not_keep_is_refused_at_its_path(#[case] local: &str, #[case]
 #[case::environment_twice(r#"[{"id":"environment:production"},{"id":"environment:production"}]"#, Kind::Environment, "production")]
 #[case::environment_three_times(r#"[{"id":"environment:production"},{"id":"environment:production"},{"id":"environment:production"}]"#, Kind::Environment, "production")]
 #[case::machine_twice_in_one_list(r#"[{"id":"environment:production","machines":[@web,@web]}]"#, Kind::Machine, "web")]
-#[case::machine_in_two_environments(r#"[{"id":"environment:production","machines":[@web]},{"id":"environment:staging","machines":[@web]}]"#, Kind::Machine, "web")]
 #[case::machine_of_one_name_and_two_capacities_in_two_environments(
     r#"[{"id":"environment:production","machines":[@web]},{"id":"environment:staging","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.99"}}}]}]"#,
     Kind::Machine,
@@ -829,9 +866,10 @@ fn machine_and_instance_named_local_are_kept() -> Result<(), Box<dyn core::error
 
 #[test]
 fn place_row_naming_a_machine_outside_its_environment_is_refused_by_its_fields() -> Result<(), Box<dyn core::error::Error>> {
-    let fields = r#""machines":[@web],"place":[{"process":{"app":"app:portfolio","process":"work"},"machine":"machine:far"}]"#;
+    let fields =
+        r#""machines":[@web],"place":[{"process":{"app":"app:portfolio","process":"web"},"machine":"machine:web"},{"process":{"app":"app:portfolio","process":"work"},"machine":"machine:far"}]"#;
     let want = unresolved(Subject::from(Row::Place { process: portfolio("work")?, machine: machine("far")? }), thing(Kind::Machine, "far")?, in_production()?);
-    assert_eq!(broken(&production(fields))?, Some(nev![want]), "decisions [146] and [158]: a row by the fields that make it: production {fields}");
+    assert_eq!(broken(&production(fields))?, Some(nev![want]), "decisions [146] and [158]: a row by the fields that make it, past a row on its machine: production {fields}");
     Ok(())
 }
 
@@ -872,11 +910,11 @@ fn rule_of_a_scheduling_reads_only_what_its_writer_stated(#[case] fields: &str) 
 }
 
 #[rstest]
-#[case::in_apps(r#""apps":["app:shop"]"#, Kind::Environment, "production")]
-#[case::in_serves(r#""instances":[{"part":"postgres","id":"instance:jobs","serves":["app:shop"]}]"#, Kind::Instance, "jobs")]
+#[case::in_apps(r#""apps":["app:portfolio","app:shop"]"#, Kind::Environment, "production")]
+#[case::in_serves(r#""instances":[{"part":"postgres","id":"instance:jobs","serves":["app:portfolio","app:shop"]}]"#, Kind::Instance, "jobs")]
 fn app_the_backend_does_not_declare_is_refused_by_what_names_it(#[case] fields: &str, #[case] kind: Kind, #[case] name: &str) -> Result<(), Box<dyn core::error::Error>> {
     let want = unresolved(thing(kind, name)?, thing(Kind::App, "shop")?, Subject::Backend);
-    assert_eq!(broken(&production(fields))?, Some(nev![want]), "decision [160]: production {fields}");
+    assert_eq!(broken(&production(fields))?, Some(nev![want]), "decision [160]: listed after an app the backend declares: production {fields}");
     Ok(())
 }
 
@@ -927,9 +965,10 @@ fn place_row_of_an_app_the_backend_does_not_declare_is_refused_by_its_fields() -
 #[case::process_its_app_does_not_declare("portfolio", "cron")]
 #[case::implied_web_of_an_app_of_no_processes("docs", "web")]
 fn place_row_of_a_process_its_app_does_not_declare_is_refused_by_its_fields(#[case] app_name: &str, #[case] name: &str) -> Result<(), Box<dyn core::error::Error>> {
-    let fields = format!(r#""machines":[@web],"place":[{{"process":{{"app":"app:{app_name}","process":"{name}"}},"machine":"machine:web"}}]"#);
+    let first = r#"{"process":{"app":"app:portfolio","process":"work"},"machine":"machine:web"}"#;
+    let fields = format!(r#""machines":[@web],"place":[{first},{{"process":{{"app":"app:{app_name}","process":"{name}"}},"machine":"machine:web"}}]"#);
     let want = unresolved(Subject::from(Row::Place { process: process(app_name, name)?, machine: machine("web")? }), Subject::Process(process(app_name, name)?), thing(Kind::App, app_name)?);
-    assert_eq!(broken(&production(&fields))?, Some(nev![want]), "decisions [146], [160], and [372]: production {fields}");
+    assert_eq!(broken(&production(&fields))?, Some(nev![want]), "decisions [146], [160], and [372]: past a row of a declared process: production {fields}");
     Ok(())
 }
 
@@ -1015,7 +1054,9 @@ fn route_to_a_target_of_no_port_is_refused_by_its_address(#[case] route: &str, #
 
 #[rstest]
 #[case::process_with_a_port(r#""routes":[{"zone":"zone:example.org","target":{"app":"app:portfolio","process":"web"}}]"#)]
-#[case::container_with_a_port(r#""containers":[{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search"}]"#)]
+#[case::container_with_a_port_listed_second(
+    r#""containers":[{"id":"container:index","image":"<image>"},{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search"}]"#
+)]
 fn route_to_a_port_of_its_environment_under_a_zone_of_the_account_is_kept(#[case] fields: &str) -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(broken(&production(fields))?, None, "decisions [161] and [196]: production {fields}");
     Ok(())
@@ -1061,14 +1102,35 @@ fn two_routes_apart_in_one_of_zone_host_and_path_are_kept(#[case] first: &str, #
     Ok(())
 }
 
-#[test]
-fn one_zone_and_host_routed_from_two_environments_is_refused_once_by_both() -> Result<(), Box<dyn core::error::Error>> {
-    let environments = r#"[
-        {"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"}]},
-        {"id":"environment:staging","containers":[{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search","host":"www"}]}
-    ]"#;
-    let want = Refusal::Duplicate { subject: address("example.com", Some("www"), None)?, by: BTreeSet::from([in_production()?, thing(Kind::Environment, "staging")?]) };
+#[rstest]
+#[case::host_of_two_environments(
+    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www","path":"/shop"}]},
+        {"id":"environment:staging","containers":[{"id":"container:search","image":"<image>","port":7700}],"routes":[{"zone":"zone:example.com","target":"container:search","host":"www"}]}]"#,
+    Some("www"),
+    &["production", "staging"]
+)]
+#[case::apex_of_three_environments_past_a_route_of_another_host(
+    r#"[{"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"shop"},
+                                                 {"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/docs"}]},
+        {"id":"environment:staging","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"path":"/stage"}]},
+        {"id":"environment:preview","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"}}]}]"#,
+    None,
+    &["production", "staging", "preview"]
+)]
+fn one_zone_and_host_routed_from_several_environments_is_refused_once_by_each(#[case] environments: &str, #[case] host: Option<&str>, #[case] by: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
+    let by = by.iter().map(|name| thing(Kind::Environment, name)).collect::<Result<BTreeSet<_>, _>>()?;
+    let want = Refusal::Duplicate { subject: address("example.com", host, None)?, by };
     assert_eq!(broken(environments)?, Some(nev![want]), "decision [161]: one DNS record whatever the paths, the address its zone and host: {environments}");
+    Ok(())
+}
+
+#[test]
+fn one_host_under_two_zones_routed_from_two_environments_is_kept() -> Result<(), Box<dyn core::error::Error>> {
+    let environments = r#"[
+        {"id":"environment:production","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"},"host":"www"}]},
+        {"id":"environment:staging","routes":[{"zone":"zone:example.org","target":{"app":"app:portfolio","process":"web"},"host":"www"}]}
+    ]"#;
+    assert_eq!(broken(environments)?, None, "decision [161]: a DNS record is its zone and its host: {environments}");
     Ok(())
 }
 
@@ -1092,7 +1154,7 @@ fn set_row_naming_a_secret_is_refused_by_that_row() -> Result<(), Box<dyn core::
 }
 
 #[rstest]
-#[case::twice(r#"[{"app":"app:portfolio","values":{"logLevel":"warn"}},{"app":"app:portfolio","values":{"logLevel":"error"}}]"#)]
+#[case::twice_the_first_of_no_value(r#"[{"app":"app:portfolio","values":{}},{"app":"app:portfolio","values":{"logLevel":"error"}}]"#)]
 #[case::three_times(r#"[{"app":"app:portfolio","values":{"logLevel":"warn"}},{"app":"app:portfolio","values":{"logLevel":"error"}},{"app":"app:portfolio","values":{}}]"#)]
 fn second_set_row_of_one_app_is_refused_once_by_its_environment(#[case] settings: &str) -> Result<(), Box<dyn core::error::Error>> {
     let want = Refusal::Duplicate { subject: Subject::from(Row::Set { app: app("portfolio")? }), by: BTreeSet::from([in_production()?]) };
@@ -1101,11 +1163,15 @@ fn second_set_row_of_one_app_is_refused_once_by_its_environment(#[case] settings
 }
 
 #[rstest]
-#[case::plain_setting(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn"}}]"#)]
-#[case::plain_setting_of_empty_text(r#""settings":[{"app":"app:portfolio","values":{"logLevel":""}}]"#)]
-#[case::no_value(r#""settings":[{"app":"app:portfolio","values":{}}]"#)]
-fn set_row_of_a_plain_setting_of_its_app_is_kept(#[case] fields: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(broken(&production(fields))?, None, "decisions [152] and [373]: production {fields}");
+#[case::plain_setting(r#"{"logLevel":"warn"}"#, "warn")]
+#[case::plain_setting_of_empty_text(r#"{"logLevel":""}"#, "")]
+#[case::plain_setting_of_text_within_whitespace(r#"{"logLevel":"  WARN \t"}"#, "  WARN \t")]
+#[case::no_value("{}")]
+fn set_row_of_a_plain_setting_of_its_app_is_kept_with_its_text_as_written(#[case] values: &str, #[case(opt)] text: Option<&str>) -> Result<(), String> {
+    let settings = stated(&format!(r#""settings":[{{"app":"app:portfolio","values":{values}}}]"#))?.settings;
+    let [Set { app, values: held }] = settings.as_slice() else { return Err(format!("one set row, where {settings:?}")) };
+    let read = held.iter().map(|(key, value)| (key.as_ref(), value.as_str())).collect::<Vec<_>>();
+    assert_eq!((app.name.as_ref(), read), ("portfolio", text.map(|written| ("logLevel", written)).into_iter().collect()), "decisions [152] and [373]: text by its key, values {values}");
     Ok(())
 }
 
@@ -1121,8 +1187,9 @@ fn set_rows_of_one_app_in_two_environments_are_kept() -> Result<(), Box<dyn core
 
 #[test]
 fn environment_with_machines_and_no_account_is_refused_by_environment_and_machine() -> Result<(), Box<dyn core::error::Error>> {
+    let environments = r#"[{"id":"environment:preview"},{"id":"environment:production","machines":[@web]}]"#;
     let want = [Refusal::Unhonored { subject: in_production()?, field: Field::Machines, by: By::NoStore }, without_secrets(thing(Kind::Machine, "web")?, Field::Capacity)];
-    assert_refusals(broken_under(None, None, &production(r#""machines":[@web]"#))?, &want, "decision [162]: no store, and no secret store for an owned machine's key, in any order");
+    assert_refusals(broken_under(None, None, environments)?, &want, "decision [162]: no store, and no secret store for an owned machine's key, past an environment of none, in any order");
     Ok(())
 }
 
@@ -1189,27 +1256,36 @@ fn daemon_after_a_daemon_of_its_own_environment_is_kept() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn daemons_of_an_environment_after_each_other_are_refused_each() -> Result<(), Box<dyn core::error::Error>> {
-    let fields = r#""daemons":[{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]}]"#;
-    let want = [Refusal::Cycle { daemon: Id { name: Name::try_new("a")? } }, Refusal::Cycle { daemon: Id { name: Name::try_new("b")? } }];
-    assert_refusals(broken(&production(fields))?, &want, "`DESIGN.md` section 08.3, in a named environment, in any order");
+fn daemons_of_an_environment_around_a_ring_of_five_are_refused_each_beside_an_undeclared_one() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#""daemons":[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:vpn"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]},
+        {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"],"after":["daemon:e"]},{"id":"daemon:e","command":["e"],"after":["daemon:a"]}]"#;
+    let mut want = ["a", "b", "c", "d", "e"].into_iter().map(|name| Name::try_new(name).map(|name| Refusal::Cycle { daemon: Id { name } })).collect::<Result<Vec<_>, _>>()?;
+    want.push(unresolved(thing(Kind::Daemon, "a")?, thing(Kind::Daemon, "vpn")?, in_production()?));
+    assert_refusals(broken(&production(fields))?, &want, "`DESIGN.md` section 08.3, in a named environment, each daemon on the ring and the one it lacks, in any order");
     Ok(())
 }
 
+/// Each rule is broken past the first row or key that could break it: a second route names both a zone the account lacks and an app the backend
+/// does not declare, and a second set row holds a secret and a key its app lacks beside a plain setting.
 #[test]
 fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), Box<dyn core::error::Error>> {
     let environments = r#"[
         {"id":"environment:production","machines":[@web],"on":"machine:far",
          "containers":[{"id":"container:search","image":"<image>"},{"id":"container:search","image":"<image>"}],
-         "routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"work"}}],
-         "settings":[{"app":"app:portfolio","values":{"stripeKey":"sk_live"}}]},
+         "routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"work"}},
+                   {"zone":"zone:example.net","host":"api","path":"/docs","target":{"app":"app:shop","process":"web"}}],
+         "settings":[{"app":"app:docs","values":{}},{"app":"app:portfolio","values":{"logLevel":"warn","stripeKey":"sk_live","theme":"dark"}}]},
         {"id":"environment:staging","machines":[@box],"on":"machine:far"}
     ]"#;
+    let (route, set) = (address("example.net", Some("api"), Some("/docs"))?, Subject::from(Row::Set { app: app("portfolio")? }));
     let want = [
         unresolved(in_production()?, thing(Kind::Machine, "far")?, in_production()?),
         Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: BTreeSet::from([in_production()?]) },
         Refusal::Unhonored { subject: address("example.com", None, None)?, field: Field::Target, by: By::Port },
-        Refusal::Unhonored { subject: Subject::from(Row::Set { app: app("portfolio")? }), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret },
+        unresolved(route.clone(), Subject::Zone(zone("example.net")?), Subject::Account),
+        unresolved(route, thing(Kind::App, "shop")?, Subject::Backend),
+        Refusal::Unhonored { subject: set.clone(), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret },
+        unresolved(set, Subject::Owner(Owner::App { app: app("portfolio")?, key: Key::try_new("theme")? }), thing(Kind::App, "portfolio")?),
         unresolved(thing(Kind::Environment, "staging")?, thing(Kind::Machine, "far")?, thing(Kind::Environment, "staging")?),
     ];
     assert_refusals(broken(environments)?, &want, "each rule broken, in each environment, in any order");
@@ -1240,6 +1316,10 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), B
 #[case::machines_with_no_store(
     || Ok(Refusal::Unhonored { subject: in_production()?, field: Field::Machines, by: By::NoStore }),
     "`environment:production` holds `machines`, with no `store` in the account to hold its state"
+)]
+#[case::owned_machine_with_no_secret_store(
+    || Ok(without_secrets(thing(Kind::Machine, "web")?, Field::Capacity)),
+    "`machine:web` holds a `capacity`, with no `secrets` in the account to hold its credential"
 )]
 #[case::route_to_a_target_of_no_port(
     || Ok(Refusal::Unhonored { subject: address("example.com", Some("search"), Some("/search"))?, field: Field::Target, by: By::Port }),
@@ -1283,12 +1363,13 @@ proptest! {
         prop_assert_eq!(Host::try_new(domain.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(domain));
     }
 
-    /// Every label holding a character that is no lowercase letter, digit, or hyphen, first or last, makes its domain refused as written.
+    /// Every label holding a character that is no lowercase letter, digit, or hyphen, first or last, makes its domain and its host refused as written.
     #[test]
-    fn every_label_holding_a_mark_outside_the_rule_is_refused_as_a_domain(head in "[a-z0-9]{0,8}", mark in r"[ -,/:-@A-Z\[-`{-~üé]", tail in "[a-z0-9]{0,8}", first in any::<bool>()) {
+    fn every_label_holding_a_mark_outside_the_rule_is_refused_as_a_domain_and_a_host(head in "[a-z0-9]{0,8}", mark in r"[ -,/:-@A-Z\[-`{-~üé]", tail in "[a-z0-9]{0,8}", first in any::<bool>()) {
         let label = format!("{head}{mark}{tail}");
         let domain = if first { format!("{label}.example") } else { format!("example.{label}") };
-        prop_assert_eq!(Domain::try_new(domain.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Domain, found: domain }));
+        prop_assert_eq!(Domain::try_new(domain.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Domain, found: domain.clone() }));
+        prop_assert_eq!(Host::try_new(domain.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Host, found: domain }));
     }
 
     /// Every IPv4 or IPv6 address, as Rust writes it, is a host of an owned machine, kept as written.
