@@ -109,7 +109,7 @@ Drivers make resources real. Each one reads a live system and changes it, and `p
 - Driver [06] is one client for everything, since `bollard`'s own SSH route starts the system `ssh` program `[B]`
 - The engine hands Docker's socket to `bollard` as a custom transport over a local Unix or a `russh` stream, naming the API version on each path
 - Driver [03] writes property lists and units itself: the `service-manager` crate runs on the local host alone, uses the legacy `launchctl load`, and reads no drift `[B]`
-- Driver [03] writes property lists through `quick-xml`'s writer, since `plist` requires `time`
+- `planner` gives the bytes of each property list and unit, property lists through `quick-xml`'s writer since `plist` requires `time`, and driver [03] writes the files
 - Driver [03] writes the `tend` timer and the backup timer of each stateful instance
 - Driver [01] builds an image from a multi-stage Dockerfile the engine generates in memory and sends through Docker's build API, and no consumer writes a build file
 - Driver [07] reads a working tree and writes its snapshot as one Git tree object, limited by pathspecs to the paths builds need, and it touches no index, branch, or stash of a user `[I]`
