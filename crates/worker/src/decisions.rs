@@ -147,9 +147,13 @@ pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
 }
 
 /// Offsets from a handler's start at which its lease is renewed, every half lease, each before its `timeout` where one is stated.
-pub fn renewals(timeout: Option<Duration>) -> impl Iterator<Item = Duration> {
-    let half = LEASE / 2;
-    iter::successors(Some(half), move |offset| offset.checked_add(half)).take_while(move |offset| timeout.is_none_or(|timeout| *offset < timeout))
+///
+/// Half of the 30-second lease is whole seconds, so the renewals are counted and never stepped: each multiple of it up to the whole seconds
+/// a nanosecond before `timeout`, the last read from the end at once.
+pub fn renewals(timeout: Option<Duration>) -> impl DoubleEndedIterator<Item = Duration> {
+    let half = const { LEASE.as_secs() / 2 };
+    let before = timeout.map_or(Duration::MAX, |timeout| timeout.saturating_sub(Duration::from_nanos(1)));
+    (1..=before.as_secs() / half).map(move |renewal| Duration::from_secs(renewal * half))
 }
 
 /// What polls return in order, `elapsed` into a shutdown of `grace`, while the work of `running` runs.

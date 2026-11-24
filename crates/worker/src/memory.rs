@@ -3,6 +3,7 @@
 //! Each call takes the clock as the value its caller passes, and nothing here reads a clock or starts a task.
 
 use core::num::NonZero;
+use core::ops::Bound;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
@@ -77,7 +78,8 @@ impl Memory {
 
     /// What a binding receives at `now`, nothing while none is due.
     ///
-    /// A cancel of work whose `timeout` ended comes first, then under shutdown what its order returns, else visible work in the order of send.
+    /// A cancel of work whose `timeout` ended comes first, then under shutdown what its order returns, else visible work in the order of send,
+    /// where work a read carries past its attempts goes to the dead place and the next due work is handed out in its stead.
     pub fn poll(&mut self, now: Timestamp) -> Option<Poll> {
         // The one comparison of a timeout, a delay, and a lease: `length` has passed from `from`
         let passed = |from: Timestamp, length: Duration| {
@@ -91,7 +93,7 @@ impl Memory {
             })
         });
         if let Some((id, queued, since, timeout)) = lapsed {
-            queued.state = State::Waiting { from: since, length: renewals(Some(timeout)).last().unwrap_or_default().saturating_add(LEASE) };
+            queued.state = State::Waiting { from: since, length: renewals(Some(timeout)).next_back().unwrap_or_default().saturating_add(LEASE) };
             return Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout });
         }
         match self.stopping {
@@ -110,19 +112,29 @@ impl Memory {
                 return result;
             }
         }
-        let visible = self.queued.iter_mut().filter(|(_, queued)| matches!(queued.state, State::Waiting { from, length } if passed(from, length)));
-        let (id, due) = visible.min_by_key(|(_, queued)| queued.sent)?;
-        let attempt = due.read.map_or(NonZero::<u32>::MIN, |read| read.saturating_add(1));
-        (due.read, due.state) = (Some(attempt), State::Running { since: now });
-        let Queued { sent: _, key: _, enqueued, headers, payload, read: _, state: _ } = due;
-        Some(Poll::Work(Envelope { id: id.clone(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() }))
+        loop {
+            let ready = self.queued.iter_mut().filter(|(_, queued)| matches!(queued.state, State::Waiting { from, length } if passed(from, length)));
+            let (id, due) = ready.min_by_key(|(_, queued)| queued.sent)?;
+            let spent = due.read.is_some_and(|read| read >= self.retry.attempts);
+            let attempt = due.read.map_or(NonZero::<u32>::MIN, |read| read.saturating_add(1));
+            (due.read, due.state) = (Some(attempt), State::Running { since: now });
+            if spent {
+                // Decision 390: the read counts, and work it carries past its attempts reaches no handler, ended as a retry with none left
+                let id = id.clone();
+                self.complete(&id, attempt, Outcome::Retry { delay: None }, now);
+                continue;
+            }
+            let Queued { sent: _, key: _, enqueued, headers, payload, read: _, state: _ } = due;
+            return Some(Poll::Work(Envelope { id: id.clone(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() }));
+        }
     }
 
     /// Ends the work of `id` at `attempt` by `outcome` at `now` as `next` decides.
     ///
     /// Changes nothing unless `attempt` is still the newest read of `id`.
     pub fn complete(&mut self, id: &str, attempt: NonZero<u32>, outcome: Outcome, now: Timestamp) {
-        let Some(queued) = self.queued.get_mut(id).filter(|queued| queued.read == Some(attempt)) else {
+        let mut cursor = self.queued.lower_bound_mut(Bound::Included(id));
+        let Some((_, queued)) = cursor.peek_next().filter(|(held, queued)| held.as_str() == id && queued.read == Some(attempt)) else {
             return;
         };
         let ended = match next(&self.retry, attempt, outcome) {
@@ -132,18 +144,18 @@ impl Memory {
             }
             ended @ (Next::Removed | Next::Dead) => ended,
         };
-        if let Some((id, Queued { sent: _, key, enqueued, headers, payload, read: _, state: _ })) = self.queued.remove_entry(id) {
+        if let Some((held, Queued { sent: _, key, enqueued, headers, payload, read: _, state: _ })) = cursor.remove_next() {
             if let Some(key) = key {
                 self.keys.remove(&key);
             }
             if ended == Next::Dead {
-                self.dead.push(Envelope { id, attempt, enqueued, headers, payload });
+                self.dead.push(Envelope { id: held, attempt, enqueued, headers, payload });
             }
         }
     }
 
-    /// Starts a shutdown at `now` whose running work has `grace` to finish, after which no poll hands out work.
-    pub const fn shutdown(&mut self, grace: Duration, now: Timestamp) { self.stopping = Some(Stopping::Grace { began: now, grace }); }
+    /// Starts a shutdown at `now` whose running work has `grace` to finish, after which no poll hands out work, unless one started before.
+    pub fn shutdown(&mut self, grace: Duration, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace }); }
 
     /// The work of the dead place, each envelope at the attempt it died on.
     pub fn dead(&self) -> impl Iterator<Item = &Envelope> { self.dead.iter() }

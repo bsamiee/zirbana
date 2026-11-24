@@ -18,6 +18,7 @@ use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Poll, Reason, Re
 #[case::ninth_failure_below_the_cap(9, Duration::from_secs(300), Duration::from_secs(256))]
 #[case::tenth_failure_past_the_cap(10, Duration::from_secs(300), Duration::from_secs(300))]
 #[case::cap_below_a_second(1, Duration::from_millis(500), Duration::from_millis(500))]
+#[case::second_failure_under_a_cap_a_nanosecond_past_a_second(2, Duration::new(1, 1), Duration::new(1, 1))]
 #[case::cap_of_nothing(1, Duration::ZERO, Duration::ZERO)]
 #[case::largest_power_of_two_seconds(64, Duration::MAX, Duration::from_secs(9_223_372_036_854_775_808))]
 #[case::first_power_past_every_second(65, Duration::MAX, Duration::MAX)]
@@ -66,6 +67,8 @@ proptest! {
             ("*/15 * * * *", |_| true, (0..24).flat_map(|hour| [0, 15, 30, 45].map(|minute| (hour, minute))).collect()),
             ("0 0 1 JAN *", |date| date.day() == 1 && date.month() == 1, vec![(0, 0)]),
             ("0 9 * * MON", |date| date.weekday() == Weekday::Monday, vec![(9, 0)]),
+            // Both day fields stated: a date either names is a slot, as POSIX `crontab` reads them
+            ("0 0 15 * MON", |date| date.day() == 15 || date.weekday() == Weekday::Monday, vec![(0, 0)]),
             ("30 */2 1-15 * *", |date| date.day() <= 15, (0..24).step_by(2).map(|hour| (hour, 30)).collect()),
             ("0 0 29 2 *", |date| date.day() == 29 && date.month() == 2, vec![(0, 0)]),
         ]),
@@ -151,7 +154,7 @@ fn lease_with_no_timeout_renews_every_fifteen_seconds() {
 #[case::year_5000_forward_day_wrap("0 3 * * *", "5000-01-01T04:00:00Z", Direction::Forward, "5000-01-02T03:00:00Z")]
 #[case::across_the_last_of_400_years_forward("0 3 * * *", "-000001-12-31T23:59:59Z", Direction::Forward, "0000-01-01T03:00:00Z")]
 #[case::across_the_first_of_400_years_backward("0 3 * * *", "2000-01-01T00:00:00Z", Direction::Backward, "1999-12-31T03:00:00Z")]
-#[case::saturday_leap_day_croner_holds_once_in_its_last_forty_years("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Backward, "2020-02-29T00:00:00Z")]
+#[case::saturday_leap_day_named_once_in_forty_years("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Backward, "2020-02-29T00:00:00Z")]
 #[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, "9999-12-30T22:00:00Z")]
 #[case::first_slot_a_timestamp_holds("0 2 * * *", "-009999-01-02T01:59:59Z", Direction::Forward, "-009999-01-02T02:00:00Z")]
 fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: &str, #[case] direction: Direction, #[case] want: &str) -> Result<(), Box<dyn Error>> {
@@ -206,9 +209,9 @@ fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_en
     #[case] cancelled: Option<Vec<&str>>,
 ) -> Result<(), String> {
     let got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
-    let ended = match got.split_last() {
-        None => None,
-        Some((Poll::Shutdown, cancels)) => {
+    let ended = match got.as_slice() {
+        [] => None,
+        [cancels @ .., Poll::Shutdown] => {
             let mut ids = cancels
                 .iter()
                 .map(|poll| match poll {
@@ -219,7 +222,7 @@ fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_en
             ids.sort_unstable();
             Some(ids)
         }
-        Some((last, _)) => return Err(format!("the shutdown last, got {last:?}")),
+        [.., last] => return Err(format!("the shutdown last, got {last:?}")),
     };
     assert_eq!(ended, cancelled, "{running:?} at {elapsed:?} of {grace:?}, cancels in any order");
     Ok(())

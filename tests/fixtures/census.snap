@@ -202,14 +202,14 @@ expression: members
   "zirbana-worker": {
     "dependencies": 9,
     "files": 6,
-    "lines": 1311,
-    "wide_lines": 54,
+    "lines": 1325,
+    "wide_lines": 55,
     "structs": 6,
     "enums": 8,
     "variants": 22,
     "traits": 0,
     "aliases": 0,
-    "functions": 74,
+    "functions": 70,
     "long_functions": 0,
     "public": 35
   },

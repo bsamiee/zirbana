@@ -1,5 +1,5 @@
 //! Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them.
-#![feature(const_convert, const_result_trait_fn, const_trait_impl, default_field_values)]
+#![feature(btree_cursors, const_convert, const_result_trait_fn, const_trait_impl, default_field_values)]
 
 mod decisions;
 mod memory;
