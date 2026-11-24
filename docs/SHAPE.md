@@ -170,7 +170,7 @@ environment('production', {
 // apps/portfolio/app.ts
 import { app, bucket, cache, node, postgres, queue, secret, setting, stream } from 'zirbana';
 
-export const uploads = queue('uploads');
+export const uploads = queue('uploads', { retention: '7d' });
 
 export const portfolio = app('portfolio', node('./apps/portfolio'), {
     needs: {
@@ -350,7 +350,8 @@ environment('production', {
 
 - An app declares each setting it reads: `setting(default)` for a plain value, and `secret()` for one that is never written in code
 - An environment overrides a setting with `set(app, {...})`
-- Secret values sit in the account's secret store, and a plan refuses a missing one by name
+- Secret values sit in the account's secret store, and under `local` in the invoking environment's `ZIRBANA_<SETTING>`
+- Plans refuse a missing secret by name
 - Both reach app code through the accessor of section 05.1, beside connection values
 - A setting that `env` of the app's source names reaches its build, at its value in that environment
 - Settings and `needs` keys share one namespace of variables, and two names that yield one variable fail at check
@@ -390,6 +391,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `sandbox` and a bare `fixture(postgres())` need no definition
 - `up`, `plan`, `apply`, and `generate` write each app's accessor file
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
+- `exec` starts the parts its app needs for the command's life where no `up` holds them
 - `up` starts the parts the apps need and runs no app: a person runs each app through `exec` with its own command, and images are built at apply
 - Two processes that state one `port` are refused under `up`, since each runs on this computer
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
@@ -419,7 +421,9 @@ const { db, files, cache, logLevel, stripeKey } = resources();   // db.url from 
 - A setting reaches it as `ZIRBANA_<SETTING>` (`ZIRBANA_LOG_LEVEL`)
 - A key or a setting name is written in upper case with an underscore at each word boundary (`logLevel` is `LOG_LEVEL`)
 - The prefix keeps every name clear of `PATH`, `HOME`, and an app's own variables
-- Each category has one fixed list of properties that every member of it emits: a `postgres` request gives `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
+- Each category has one fixed list of properties that every member of it emits
+- `postgres` requests give `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
+- `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
 - Any language reads those variables with no library, and the accessor is a typed reading of them
 - The engine writes one accessor per app, in that app's language, taken from its base: `node`, `python`, `dotnet`, `rust`
 - It sits at `apps/<app>/zirbana.gen.<ext>`: `zirbana.gen.ts`, `zirbana_gen.py`, `Zirbana.Gen.cs`, or `zirbana_gen.rs`
@@ -438,12 +442,12 @@ import { memory, queue, run, schedule, stream, worker } from '@zirbana/worker';
 import { resources } from '../zirbana.gen.ts';
 
 const r = resources();
-const uploads = queue<Upload>(r.uploads, { retention: '7d' });
+const uploads = queue<Upload>(r.uploads);
 const jobs = queue<Job>(r.jobs);
 const drafts = memory<Draft>();
 
 const resize = worker('resize', { source: uploads, handle: shrink, timeout: '2m',
-                                  retry: { attempts: 5, backoff: 'exponential', cap: '5m', dead: 'keep' } });
+                                  retry: { attempts: 5, cap: '5m', dead: 'keep' } });
 const audit = worker('audit', { source: stream<Event>(r.events, { from: 'start' }), handle: record });
 const nightly = worker('nightly', { source: schedule('0 3 * * *', { into: jobs }), handle: cleanup });
 const thumbs = worker('thumbs', { source: drafts, handle: draw, concurrency: 4 });
@@ -470,7 +474,7 @@ Fields of a worker:
 |  [02]   | `handle`      | The function that does one piece of work, given that work and a context of its id and attempt |
 |  [03]   | `concurrency` | How many pieces run at once                                                                   |
 |  [04]   | `timeout`     | Time one piece can take, ended through each language's own cancellation                       |
-|  [05]   | `retry`       | `attempts`, `backoff`, `cap` of a delay, and `dead`, the place work goes after its attempts   |
+|  [05]   | `retry`       | `attempts`, `cap` of a delay, and `dead`, the place work goes after its attempts              |
 |  [06]   | Hooks         | Functions called around each piece of work                                                    |
 
 - The worker library is its own package: `@zirbana/worker` on npm, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` on NuGet
@@ -479,7 +483,7 @@ Fields of a worker:
 - `queue(r.uploads)` takes that value, and `queue({ store: 'postgres', url: '<address>', name: 'uploads' })` states it in a program with no backend
 - A queue's SQL is installed by the engine in a backend, and by the library's own `install` call in a program with no backend
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and no schema crosses languages
-- `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue states how long finished and dead work is kept
+- `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue request states how long finished and dead work is kept, 7 days by default
 - With the default store, sending is one SQL function, `pgmq.send`, or this product's own where a `key` is stated, and a process can send without the library, inside its own transaction
 - `timeout` is cooperative: it reaches a handler as its language's own cancellation, lease renewal stops when it passes, and the old handler can still be running
 - A handler completes its work, asks for a retry after a delay, or fails it without retry
