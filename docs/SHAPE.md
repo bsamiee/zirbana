@@ -221,7 +221,8 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `replicas` of a process row is how many copies run, with a default of one
 - A process with no `port` receives the same connection values and no route
 - An app names no machine, vendor, port of a part, or credential
-- Leaving `processes` out declares one `web` process
+- Leaving `processes` out declares one `web` process with no port, and no place row or route can name it
+- Processes that a place row or a route names are stated in `processes`
 
 ### [03.4]-[CONTAINER_AND_DAEMON]
 
@@ -413,17 +414,15 @@ App code touches this product through typed names of its variables, and through 
 import type { Variables } from 'zirbana';
 import type { portfolio } from '../app.ts';
 
-declare global {
-    namespace NodeJS {
-        interface ProcessEnv extends Variables<typeof portfolio> {}
-    }
-}
+export const env = process.env as Variables<typeof portfolio>;
 ```
 
 ```typescript
 // apps/portfolio/src/server.ts
-const url = process.env.ZIRBANA_DB_URL;
-const logLevel = process.env.ZIRBANA_LOG_LEVEL;
+import { env } from './env.ts';
+
+const url = env.ZIRBANA_DB_URL;
+const logLevel = env.ZIRBANA_LOG_LEVEL;
 ```
 
 - Connection values reach a process as environment variables, one per output of a member: `ZIRBANA_<KEY>_<PROPERTY>` (`ZIRBANA_DB_URL`, `ZIRBANA_DB_HOST`, `ZIRBANA_FILES_BUCKET`)
@@ -435,11 +434,13 @@ const logLevel = process.env.ZIRBANA_LOG_LEVEL;
 - `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
 - Any language reads those variables with no library, and each language's own tooling types their names from what an app's declaration requested
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
-- TypeScript apps import their declaration with `import type`, and `Variables` of `zirbana` maps it to each variable name, typed `string`
+- TypeScript apps import their declaration with `import type`, and `Variables` of `zirbana` maps it to each variable name
+- `Variables` types each variable `string`, and a queue's or a stream's `STORE` as its category's member words, which worker `queue` and `stream` take
 - Node erases `import type` when it strips types, so neither the declaration nor `zirbana` is present at run time, and no production package enters
 - Builders take `const` type parameters, so a declaration keeps its key names in its type and prints the same document
-- Names the declaration lacks are `string | undefined`, refused where a `string` is wanted or under `noPropertyAccessFromIndexSignature`
-- TypeScript apps under a definition of another language read a `.d.ts` the engine writes from the document, which Git ignores
+- Names the declaration lacks, another app's or a misspelling, are refused at their access in any program
+- TypeScript apps under a definition of another language import `Variables` from `zirbana.d.ts`, which Git ignores
+- Each command that starts from the definition writes `zirbana.d.ts` from the document at the root of each such app's folder
 - C# apps read `obj/Zirbana.g.cs`, which a build target in the `build` folder of package `Zirbana` writes before each compile
 - C# apps reference `Zirbana` with `PrivateAssets="all" IncludeAssets="build;analyzers"`, and no build or publish output holds its engine binary
 - Rust apps read with `include!` what their `build.rs` writes under `OUT_DIR` through a build crate this repository publishes

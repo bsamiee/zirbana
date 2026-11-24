@@ -111,7 +111,7 @@ Emit(Backend("studio",
     "backend": "studio",
     "account": {
         "repository": { "repository": { "visibility": "private", "merge": "squash" } },
-        "zones": [{ "zone": { "domain": "example.com" } }, { "zone": { "domain": "example.org" } }],
+        "zones": [{ "cloudflare.zone": { "id": "zone:example.com" } }, { "cloudflare.zone": { "id": "zone:example.org" } }],
         "network": "tailnet",
         "secrets": { "project": { "name": "studio" } },
         "store": { "b2": { "bucket": "studio-state" } },
@@ -125,18 +125,18 @@ Emit(Backend("studio",
 }
 ```
 
-| [INDEX] | [VALUE]         | [IMPORT]             | [TS_AND_PY]                          | [CSHARP]               | [TAG]           | [FIELDS]              | [UNLANDED]                                                     |
-| :-----: | :-------------- | :------------------- | :----------------------------------- | :--------------------- | :-------------- | :-------------------- | :------------------------------------------------------------- |
-|  [01]   | Rented machine  | `zirbana/hetzner`    | `hetzner.server`                     | `Hetzner.Server`       | `server`        | `size`, `region`      | Field name `form`, `env` 07[02]; root `machines`, `env` 07[03] |
-|  [02]   | Owned machine   | `zirbana`            | `ssh`                                | `Ssh`                  | `ssh`           | `host`, `user`        | None beyond row [01]                                           |
-|  [03]   | Zone            | `zirbana/cloudflare` | `cloudflare.zone`                    | `Cloudflare.Zone`      | `zone`          | `domain`, by position | Identity of a zone, `env` 03.1[04]                             |
-|  [04]   | Private network | `zirbana/tailscale`  | `tailscale.tailnet`                  | `Tailscale.Tailnet`    | Word `tailnet`  | None                  | What it names, `env` 07[06]                                    |
-|  [05]   | Secret store    | `zirbana/doppler`    | `doppler.project`                    | `Doppler.Project`      | `project`       | `name`, by position   | None                                                           |
-|  [06]   | Store           | `zirbana/backblaze`  | `backblaze.b2`                       | `Backblaze.B2`         | `b2`            | `bucket`, by position | None                                                           |
-|  [07]   | Backup target   | `zirbana/cloudflare` | `cloudflare.r2`                      | `Cloudflare.R2`        | `r2`            | `bucket`, by position | One builder, two shapes, section 03.3                          |
-|  [08]   | Registry        | `zirbana/github`     | `github.registry`                    | `Github.Registry`      | Word `registry` | None                  | No vendor value drawn, `shapes` 07[38]                         |
-|  [09]   | Repository      | `zirbana/github`     | `github.repository`                  | `Github.Repository`    | `repository`    | `visibility`, `merge` | Name of the repository, `env` 07[04]                           |
-|  [10]   | Account         | None                 | Object literal in TS, dict in Python | `new(...)` of a record | None            | Six fields            | No builder: as `local` today, section 01 row [05]              |
+| [INDEX] | [VALUE]         | [IMPORT]             | [TS_AND_PY]                          | [CSHARP]               | [TAG]             | [FIELDS]                              | [UNLANDED]                                                     |
+| :-----: | :-------------- | :------------------- | :----------------------------------- | :--------------------- | :---------------- | :------------------------------------ | :------------------------------------------------------------- |
+|  [01]   | Rented machine  | `zirbana/hetzner`    | `hetzner.server`                     | `Hetzner.Server`       | `server`          | `size`, `region`                      | Field name `form`, `env` 07[02]; root `machines`, `env` 07[03] |
+|  [02]   | Owned machine   | `zirbana`            | `ssh`                                | `Ssh`                  | `ssh`             | `host`, `user`                        | None beyond row [01]                                           |
+|  [03]   | Zone            | `zirbana/cloudflare` | `cloudflare.zone`                    | `Cloudflare.Zone`      | `cloudflare.zone` | `id`, by position, as `zone:<domain>` | Identity of a zone, `env` 03.1[04]                             |
+|  [04]   | Private network | `zirbana/tailscale`  | `tailscale.tailnet`                  | `Tailscale.Tailnet`    | Word `tailnet`    | None                                  | What it names, `env` 07[06]                                    |
+|  [05]   | Secret store    | `zirbana/doppler`    | `doppler.project`                    | `Doppler.Project`      | `project`         | `name`, by position                   | None                                                           |
+|  [06]   | Store           | `zirbana/backblaze`  | `backblaze.b2`                       | `Backblaze.B2`         | `b2`              | `bucket`, by position                 | None                                                           |
+|  [07]   | Backup target   | `zirbana/cloudflare` | `cloudflare.r2`                      | `Cloudflare.R2`        | `r2`              | `bucket`, by position                 | One builder, two shapes, section 03.3                          |
+|  [08]   | Registry        | `zirbana/github`     | `github.registry`                    | `Github.Registry`      | Word `registry`   | None                                  | No vendor value drawn, `shapes` 07[38]                         |
+|  [09]   | Repository      | `zirbana/github`     | `github.repository`                  | `Github.Repository`    | `repository`      | `visibility`, `merge`                 | Name of the repository, `env` 07[04]                           |
+|  [10]   | Account         | None                 | Object literal in TS, dict in Python | `new(...)` of a record | None              | Six fields                            | No builder: as `local` today, section 01 row [05]              |
 
 - `heck`'s upper camel case of `github` is `Github`, the spelling `python/builders.rs:114` and a C# generator would take from the description's word, where the vendor writes GitHub
 - The document says Hetzner nowhere: `server` names Hetzner only while no other vendor's machine builder is named `server` (section 03.2)

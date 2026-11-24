@@ -85,7 +85,7 @@ Emit runs for each command that starts from a definition: `plan`, `apply`, `up`,
 
 ### [02.2]-[DRIVERS]
 
-Drivers make resources real. Each one reads a live system, compares, and changes it:
+Drivers make resources real. Each one reads a live system and changes it, and `planner` compares what it read with what is wanted:
 
 | [INDEX] | [DRIVER]     | [REACHES]                                        | [THROUGH]                                                           | [RECORD_OF_WHAT_EXISTS]             |
 | :-----: | :----------- | :----------------------------------------------- | :------------------------------------------------------------------ | :---------------------------------- |
@@ -100,6 +100,7 @@ Drivers make resources real. Each one reads a live system, compares, and changes
 - Drivers [01] to [03] keep no second copy of reality: a live system is asked what exists, and labels and marked files say what this product owns
 - Docker objects carry a project label, a config-hash label, and an image-digest label, which is Docker Compose's model `[B]`
 - The config hash is taken over RFC 8785 bytes of the create request in place of Compose's Go encoding
+- `planner` builds each create body, takes its config hash, and compares both with the labels driver [01] read, and driver [01] sends that body
 - Driver [04] keeps a record, since no vendor API is certain to say which resources a backend owns, and OpenTofu keeps that record
 - A machine's baseline under `scheduling: 'machine'` is fixed: Docker Engine, Git, the private network join where an account states one, the product's `tend` timer, and daemon units this product writes
 - Driver [02] installs Docker with Docker's own convenience script at a pinned version, and offers no general package or file management
@@ -460,6 +461,7 @@ flowchart BT
     document --> providers
     resolver --> document
     planner["planner"] --> types
+    planner --> resolver
     executor["executor"] --> types
     executor --> planner
     store["store"] --> types
@@ -479,6 +481,10 @@ flowchart BT
 - The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
 - `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` reach no crate that does I/O, directly or through another, which a test of the `tests` package checks over the resolved graph
 - A plan names a procedure as data, and `executor` looks it up
+- `planner` takes the resources `resolver` gives and live state as values
+- `planner` holds Docker's request bodies through `bollard-stubs`, the models crate `bollard` re-exports, at the exact release `bollard` pins
+- `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client `[R]`
+- `drivers` alone names `bollard`, and a feature of `bollard` that reaches `bollard-stubs` with a crate doing I/O stays off
 - `codegen` reads the interface description alone, and `xtask` derives it: `xtask` uses `codegen` and `document`, which names each crate that owns option types
 - No worker crate uses an engine crate and the reverse, and the `tests` package alone may use both
 
