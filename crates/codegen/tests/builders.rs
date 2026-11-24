@@ -1,8 +1,9 @@
 //! The TypeScript builder generator: a file per module, each named shape a type, each builder its arguments in call order and every other field a key of one options object,
-//! and each refusal naming its builder and field, its kind, or its path.
+//! what a builder prints as Node runs it, and each refusal naming its builder and field, its kind, or its path.
 
 use core::assert_matches;
 use std::path::PathBuf;
+use std::process::Command;
 
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -317,9 +318,10 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
                 "properties": {
                     "fallback": { "$ref": "#/$defs/Id_zone", "description": "Zone it falls back to." },
                     "label": { "description": "Label of the route.", "type": "string" },
+                    "release": { "type": "string", "x-zirbana": { "fill": "version" } },
                     "zone": { "$ref": "#/$defs/Id_zone", "description": "Zone it sits on." },
                 },
-                "required": ["zone"],
+                "required": ["release", "zone"],
                 "x-zirbana": { "builder": { "name": "route", "module": "zirbana", "positional": ["zone", "fallback", "label"] } },
             },
             "Spread": {
@@ -344,6 +346,8 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
     let zirbana = [
         HEADER,
         "\n",
+        "import * as _kernel from \"../kernel.ts\";\n",
+        "\n",
         "/** One backend. */\n",
         "export type Document = {\n",
         "    /** Name. */\n",
@@ -356,6 +360,7 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
         "    readonly fallback?: `zone:${string}`;\n",
         "    /** Label of the route. */\n",
         "    readonly label?: string;\n",
+        "    readonly release: string;\n",
         "    /** Zone it sits on. */\n",
         "    readonly zone: `zone:${string}`;\n",
         "};\n",
@@ -391,7 +396,7 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
         " * @param label Label of the route.\n",
         " */\n",
         "export function route(zone: Zone, fallback?: Zone, label?: string): Route {\n",
-        "    return { zone: zone.domain, fallback: fallback?.domain, label: label };\n",
+        "    return { zone: zone.domain, fallback: fallback?.domain, label: label, release: _kernel.version };\n",
         "}\n",
         "\n",
         "/**\n",
@@ -418,7 +423,7 @@ fn positional_reference_takes_the_value_it_refers_to_and_an_optional_positional_
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
         "a reference taken by position, alone, in a list, or in a list of at least one, required or not, typed as the value of its kind and printed as its identity, \
-         and a positional the shape leaves optional marked so"
+         a positional the shape leaves optional marked so, and a kernel value after it, which the writer passes no argument for"
     );
     Ok(())
 }
@@ -726,6 +731,7 @@ fn closed_words_counts_and_records_with_no_builder_are_types_a_writer_states_in_
                 "type": "object",
             },
             "Signal": { "description": "A signal that asks a program to stop.", "enum": ["HUP", "TERM"], "type": "string" },
+            "Stage": { "enum": ["only"], "type": "string" },
         },
     });
     let zirbana = [
@@ -757,6 +763,8 @@ fn closed_words_counts_and_records_with_no_builder_are_types_a_writer_states_in_
         "/** A signal that asks a program to stop. */\n",
         "export type Signal = \"HUP\" | \"TERM\";\n",
         "\n",
+        "export type Stage = \"only\";\n",
+        "\n",
         "/**\n",
         " * One backend.\n",
         " *\n",
@@ -773,7 +781,7 @@ fn closed_words_counts_and_records_with_no_builder_are_types_a_writer_states_in_
     assert_eq!(
         modules(&description)?,
         vec![(PathBuf::from("src/generated/zirbana.ts"), zirbana)],
-        "a closed set of words is a union of its words, a count is a number, a record with no builder is a type of plain fields, and `null` leaves an option wherever it is listed"
+        "a closed set of words is a union of its words, one word included, a count is a number, a record with no builder is a type of plain fields, and `null` leaves an option wherever it is listed"
     );
     Ok(())
 }
@@ -1044,28 +1052,31 @@ fn builder_of_a_word_and_a_record_of_one_tag_returns_the_word_where_its_one_argu
 }
 
 #[rstest]
-#[case::second_field(json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket"]))]
-#[case::no_field_by_position(json!({ "bucket": { "type": "string" } }), json!([]))]
-#[case::identity_by_position(json!({ "bucket": { "$ref": "#/$defs/Id_bucket", "x-zirbana": "identity" } }), json!(["bucket"]))]
-fn builder_of_a_word_and_a_record_holding_other_than_one_argument_is_refused_by_its_name(#[case] properties: Value, #[case] positional: Value) {
-    let description = rooted(
-        &json!({ "store": { "$ref": "#/$defs/Store" } }),
-        &json!([]),
-        &json!({
-            "Store": {
-                "oneOf": [
-                    { "const": "r2", "type": "string" },
-                    {
-                        "properties": { "r2": { "type": "object", "properties": properties, "required": ["bucket"] } },
-                        "required": ["r2"],
-                        "type": "object",
-                        "x-zirbana": { "builder": { "name": "r2", "module": "zirbana", "positional": positional } },
-                    },
-                ],
+#[case::no_field(json!({}), json!([]), json!({}))]
+#[case::kernel_value_alone(json!({ "schema": { "type": "string", "x-zirbana": { "fill": "version" } } }), json!([]), json!({}))]
+#[case::second_field(json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket"]), json!({}))]
+#[case::no_field_by_position(json!({ "bucket": { "type": "string" } }), json!([]), json!({}))]
+#[case::identity_by_position(
+    json!({ "bucket": { "$ref": "#/$defs/Id_bucket", "x-zirbana": "identity" } }),
+    json!(["bucket"]),
+    json!({ "Id_bucket": { "type": "string", "x-zirbana": { "kind": "bucket" } } })
+)]
+fn builder_of_a_word_and_a_record_holding_other_than_one_argument_is_refused_by_its_name(#[case] properties: Value, #[case] positional: Value, #[case] mut shapes: Value) {
+    let store = json!({
+        "oneOf": [
+            { "const": "r2", "type": "string" },
+            {
+                "properties": { "r2": { "type": "object", "properties": properties } },
+                "required": ["r2"],
+                "type": "object",
+                "x-zirbana": { "builder": { "name": "r2", "module": "zirbana", "positional": positional } },
             },
-            "Id_bucket": { "type": "string", "x-zirbana": { "kind": "bucket" } },
-        }),
-    );
+        ],
+    });
+    if let Value::Object(named) = &mut shapes {
+        named.insert("Store".to_owned(), store);
+    }
+    let description = rooted(&json!({ "store": { "$ref": "#/$defs/Store" } }), &json!([]), &shapes);
     assert_matches!(
         modules(&description),
         Err(CodegenError::Unbuilt { builder, fault: Unbuilt::Word }) if builder == "r2",
@@ -1189,7 +1200,8 @@ fn known_names_beside_any_text_keep_their_completion() -> Result<(), CodegenErro
 }
 
 #[test]
-fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_values_printed_whole() -> Result<(), CodegenError> {
+fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_values_printed_whole() -> Result<(), Box<dyn core::error::Error>> {
+    let either = |first: &str, second: &str| json!({ "anyOf": [{ "$ref": format!("#/$defs/{first}") }, { "$ref": format!("#/$defs/{second}") }] });
     let description = rooted(
         &json!({ "backend": { "type": "string" } }),
         &json!(["backend"]),
@@ -1204,31 +1216,60 @@ fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_val
             "Instance": {
                 "type": "object",
                 "properties": {
-                    "serves": { "type": "array", "items": { "anyOf": [{ "$ref": "#/$defs/Id_app" }, { "$ref": "#/$defs/Request" }] } },
+                    "maybe": { "type": "array", "items": either("Request", "Id_app") },
+                    "queues": { "type": "array", "items": either("Id_app", "Request") },
+                    "reserve": { "type": "array", "items": either("Request", "Id_app"), "minItems": 1 },
+                    "serves": { "type": "array", "items": either("Id_app", "Request"), "minItems": 1 },
                     "spare": { "anyOf": [{ "$ref": "#/$defs/Id_app" }, { "$ref": "#/$defs/Request" }, { "type": "null" }] },
+                    "target": either("Request", "Id_app"),
                 },
-                "required": ["serves"],
-                "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["serves"] } },
+                "required": ["queues", "serves", "target"],
+                "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["serves", "target"] } },
             },
             "Request": { "oneOf": [{ "const": "bucket", "type": "string" }, { "type": "object", "properties": { "queue": { "type": "string" } }, "required": ["queue"] }] },
         }),
     );
     let built = modules(&description)?;
-    let instance = built.first().and_then(|(_, text)| text.split("\n\n").find(|item| item.starts_with("export function instance"))).map(|item| item.trim_end().to_owned());
+    let text = built.first().map_or_default(|(_, text)| text.as_str());
+    let signature = text.split("\n\n").find(|item| item.starts_with("export function instance")).and_then(|item| item.split_once("\n    return")).map(|(signature, _)| signature);
     assert_eq!(
-        instance,
+        signature,
         Some(
             [
-                "export function instance(serves: ReadonlyArray<App | Request>, options: {\n",
+                "export function instance(serves: readonly [App | Request, ...ReadonlyArray<App | Request>], target: Request | App, options: {\n",
+                "    readonly maybe?: ReadonlyArray<Request | App>;\n",
+                "    readonly queues: ReadonlyArray<App | Request>;\n",
+                "    readonly reserve?: readonly [Request | App, ...ReadonlyArray<Request | App>];\n",
                 "    readonly spare?: App | Request;\n",
-                "} = {}): Instance {\n",
-                "    return { ...options, serves: serves.map((value) => typeof value === \"object\" && \"id\" in value ? value.id : value), ",
-                "spare: typeof options.spare === \"object\" && \"id\" in options.spare ? options.spare.id : options.spare };\n",
-                "}",
+                "}): Instance {",
             ]
             .concat()
+            .as_str()
         ),
-        "an app taken as its value and printed as its identity, and a request beside it taken and printed whole, in a list and alone"
+        "an app taken as its value beside a request in each union, alone or as the item of a list, of at least one or not, required or not"
+    );
+    let calls = r#"console.log(JSON.stringify([
+        instance([app("front"), "bucket", { queue: "send" }], { queue: "jobs" }, {
+            maybe: ["bucket", app("maybe")], queues: [{ queue: "mail" }, app("mailer")], reserve: [{ queue: "spill" }, app("reserve")], spare: app("spare"),
+        }),
+        instance([{ queue: "only" }], app("target"), { queues: [] }),
+    ]));"#;
+    let output = Command::new("node").args(["--input-type=module-typescript", "--eval", &format!("{text}\n{calls}")]).output()?;
+    assert!(output.status.success(), "Node runs the module: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_slice(&output.stdout))?,
+        json!([
+            {
+                "serves": ["app:front", "bucket", { "queue": "send" }],
+                "target": { "queue": "jobs" },
+                "maybe": ["bucket", "app:maybe"],
+                "queues": [{ "queue": "mail" }, "app:mailer"],
+                "reserve": [{ "queue": "spill" }, "app:reserve"],
+                "spare": "app:spare",
+            },
+            { "serves": [{ "queue": "only" }], "target": "app:target", "queues": [] },
+        ]),
+        "each app printed as its identity and each request as given, in every placement, and each option left out absent"
     );
     Ok(())
 }
@@ -1326,6 +1367,12 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), CodegenError>
     }),
     ("backend", "image", Fault::Order),
 )]
+#[case::identity_after_an_optional_positional(
+    rooted(&json!({ "alias": { "type": "string" }, "id": { "$ref": "#/$defs/Id_backend", "x-zirbana": "identity" } }), &json!(["alias", "id"]), &json!({
+        "Id_backend": { "type": "string", "x-zirbana": { "kind": "backend" } },
+    })),
+    ("backend", "id", Fault::Order),
+)]
 fn misplaced_field_is_refused_naming_builder_and_field(#[case] description: Value, #[case] refusal: (&str, &str, Fault)) {
     assert_matches!(
         modules(&description),
@@ -1389,8 +1436,7 @@ fn kind_no_builder_makes_is_refused_by_its_kind() {
 #[case::list_of_no_item(rooted(&json!({ "list": { "description": "Items.", "type": "array" } }), &json!([]), &json!({})), "properties.list")]
 #[case::list_of_at_least_two(rooted(&json!({ "pair": { "description": "Two names.", "type": "array", "items": { "type": "string" }, "minItems": 2 } }), &json!([]), &json!({})), "properties.pair")]
 #[case::object_of_no_field_and_no_value(rooted(&json!({ "bare": { "description": "Anything.", "type": "object" } }), &json!([]), &json!({})), "properties.bare")]
-#[case::open_record(rooted(&json!({ "open": { "description": "Any key.", "type": "object", "properties": {}, "additionalProperties": true } }), &json!([]), &json!({})), "properties.open")]
-#[case::open_record_with_a_field(
+#[case::open_record(
     rooted(&json!({ "open": { "description": "Any key.", "type": "object", "properties": { "name": { "type": "string" } }, "additionalProperties": true } }), &json!([]), &json!({})),
     "properties.open",
 )]

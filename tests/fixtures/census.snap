@@ -6,14 +6,14 @@ expression: members
   "xtask": {
     "dependencies": 14,
     "files": 3,
-    "lines": 309,
-    "wide_lines": 10,
+    "lines": 415,
+    "wide_lines": 26,
     "structs": 1,
     "enums": 3,
-    "variants": 13,
+    "variants": 14,
     "traits": 0,
     "aliases": 0,
-    "functions": 12,
+    "functions": 20,
     "long_functions": 0,
     "public": 3
   },
@@ -48,15 +48,15 @@ expression: members
   "zirbana-codegen": {
     "dependencies": 9,
     "files": 8,
-    "lines": 3930,
-    "wide_lines": 129,
+    "lines": 3976,
+    "wide_lines": 131,
     "structs": 10,
     "enums": 11,
     "variants": 44,
     "traits": 0,
     "aliases": 0,
     "functions": 69,
-    "long_functions": 23,
+    "long_functions": 24,
     "public": 10
   },
   "zirbana-document": {
