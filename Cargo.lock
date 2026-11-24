@@ -2400,7 +2400,6 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "nonempty-collections",
- "zirbana-drivers",
  "zirbana-planner",
 ]
 
@@ -2489,8 +2488,10 @@ dependencies = [
  "syn 3.0.10",
  "tempfile",
  "thiserror",
+ "tokio",
  "zirbana-catalog",
  "zirbana-document",
+ "zirbana-executor",
  "zirbana-planner",
  "zirbana-providers",
  "zirbana-resolver",

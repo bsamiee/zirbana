@@ -137,6 +137,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(
             error @ (DriverError::Outdated { message: _ }
             | DriverError::Moved { image: _, digest: _ }
+            | DriverError::Registry { image: _, source: _ }
             | DriverError::Unanswered { subject: _ }
             | DriverError::Record { file: _, source: _ }
             | DriverError::Renewal(_)

@@ -9,6 +9,7 @@ mod colima;
 mod docker;
 mod document;
 mod environments;
+mod executor;
 mod local;
 mod metrics;
 mod probe;

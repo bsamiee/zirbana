@@ -37,11 +37,11 @@ await-holding-invalid-types = [
     { path = "std::sync::nonpoison::RwLockWriteGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
     { path = "std::sync::nonpoison::MappedRwLockReadGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
     { path = "std::sync::nonpoison::MappedRwLockWriteGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
-    { path = "tokio::sync::watch::Ref", reason = "Holds channel read lock, sends deadlock across `.await`, clone or copy value out first" },
+    { path = "tokio::sync::watch::Ref", allow-invalid = true, reason = "Holds channel read lock, sends deadlock across `.await`, clone or copy value out first" },
 ]
 disallowed-macros           = [
     { path = "tokio::try_join", allow-invalid = true, reason = "Drops other results on first error, use `tokio::join`" },
-    { path = "futures_util::try_join", reason = "Drops other results on first error, use `futures_util::join`" },
+    { path = "futures_util::try_join", allow-invalid = true, reason = "Drops other results on first error, use `futures_util::join`" },
     { path = "futures_util::pin_mut", reason = "`core` owns the operation, use `core::pin::pin`" },
 ]
 disallowed-methods          = [

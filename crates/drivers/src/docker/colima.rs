@@ -88,6 +88,7 @@ pub async fn observed(invocation: &Invocation, folder: &Path, path: &OsStr) -> R
         Err(DriverError::Outdated { message: _ }) => Ok(Observed::Outdated),
         Err(
             source @ (DriverError::Moved { image: _, digest: _ }
+            | DriverError::Registry { image: _, source: _ }
             | DriverError::Unanswered { subject: _ }
             | DriverError::Unready { name: _, reason: _ }
             | DriverError::Record { file: _, source: _ }

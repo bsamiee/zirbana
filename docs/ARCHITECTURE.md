@@ -471,7 +471,6 @@ flowchart BT
     planner --> resolver
     executor["executor"] --> types
     executor --> planner
-    executor --> drivers
     store["store"] --> types
     drivers["drivers"] --> types
     drivers --> store

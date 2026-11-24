@@ -32,7 +32,7 @@ deny                          = [
     { crate = "zirbana-planner", wrappers = ["zirbana", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-store", wrappers = ["zirbana", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-drivers", wrappers = ["zirbana", "zirbana-executor", "zirbana-live-tests"] },
+    { crate = "zirbana-drivers", wrappers = ["zirbana", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana", "zirbana-tests", "xtask"] },
     { crate = "zirbana-worker", wrappers = ["zirbana-worker-c", "zirbana-worker-napi", "zirbana-worker-py", "zirbana-tests"] },
     { crate = "xtask", wrappers = ["xtask"], reason = "Its library reaches engine crates, which no worker crate may" },

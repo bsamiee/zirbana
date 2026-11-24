@@ -18,7 +18,7 @@ use crate::docker::{PROJECT, name};
 /// retries for `{ http }` over HTTP alone, with the path as written (decisions 408 and 412), and a loop of `BusyBox`'s `nc` for `{ tcp }` (decision
 /// 409). A `{ http }` that names no port asks the port of its container (decision 224).
 #[must_use]
-pub fn helper(backend: &Name, container: &Container<Keep>) -> Option<ContainerCreateBody> {
+pub(crate) fn helper(backend: &Name, container: &Container<Keep>) -> Option<ContainerCreateBody> {
     const PIN: &str = include_str!("probe.pin").trim_ascii_end();
     // The port is `$0` and the seconds `$1`, and the loop bounds itself, since `BusyBox`'s `timeout` runs it as PID 1, which ignores `TERM`.
     const LOOP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";

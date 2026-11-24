@@ -19,7 +19,7 @@ use nonempty_collections::NEVec;
 use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, Scope, decoded};
 use zirbana_drivers::docker::deadline::renewed;
-use zirbana_drivers::docker::{DriverError, digest, observed, reached};
+use zirbana_drivers::docker::{DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, carried, planned, wanted};
 use zirbana_planner::supervisor::{Own, Record, kept};
@@ -88,7 +88,7 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let wanted =
             containers.iter().map(|container| Ok(wanted(&document.backend, container, system, &pulled, carried(&document.backend, container, &held, now)?)?)).collect::<Result<Vec<_>, Unrenewed>>()?;
         let steps = planned(&document.backend, &wanted, &held, &networks, &listed).map_err(Unrenewed::Held)?;
-        applied(&docker, steps, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Applied)
+        applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
     };
     // The `zirbana.deadline` label of the container `search`.
     let labelled = async || {

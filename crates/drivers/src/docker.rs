@@ -44,6 +44,9 @@ pub enum DriverError {
     /// A pull of an image by its tag gave another digest than the plan's, since the tag moved after `plan` read it (decision 217).
     #[error("`{image}` is no longer at {digest}, the digest `plan` read for it")]
     Moved { image: String, digest: String },
+    /// A reference by tag whose registry Docker could not reach or read at `plan`, which breaks no relation of the document (decision 402).
+    #[error("Docker could not read the digest of `{image}` from its registry")]
+    Registry { image: String, source: Error },
     /// Docker's answer lacks a value its API requires: an image's digest from its registry, a container's id, its stats, or a helper's exit.
     #[error("Docker answered of `{subject}` with no value its API requires")]
     Unanswered { subject: String },
@@ -115,11 +118,16 @@ pub async fn observed(docker: &Docker, backend: &Name) -> Result<(Vec<ContainerI
 
 /// The digest an image reference names: its pin's own, or the one the registry resolves its tag to at `plan` (decision 217).
 ///
-/// A reference holds its pin after its one `@`, which no name or tag holds.
+/// A reference holds its pin after its one `@`, which no name or tag holds. A failure of the registry's answer names the reference, and an older
+/// daemon's refusal stays its own.
 pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError> {
     match image.rsplit_once('@') {
         Some((_, digest)) => Ok(digest.to_owned()),
-        None => docker.inspect_registry_image(image, None).await?.descriptor.digest.ok_or_else(|| DriverError::Unanswered { subject: image.to_owned() }),
+        None => match docker.inspect_registry_image(image, None).await {
+            Ok(inspected) => inspected.descriptor.digest.ok_or_else(|| DriverError::Unanswered { subject: image.to_owned() }),
+            Err(Error::DockerResponseServerError { status_code, message }) if outdated(status_code, &message) => Err(DriverError::Outdated { message }),
+            Err(source) => Err(DriverError::Registry { image: image.to_owned(), source }),
+        },
     }
 }
 

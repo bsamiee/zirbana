@@ -21,7 +21,7 @@ use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, decoded};
 use zirbana_drivers::docker::{DriverError, observed, reached};
-use zirbana_planner::docker::{Change, HeldError, Wanted, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Steps, Wanted, network, planned, wanted};
 use zirbana_resolver::{Keep, Os, resolved};
 use zirbana_types::{Name, Refusal};
 
@@ -32,7 +32,7 @@ const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9
 const DIGEST: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 /// The steps of a plan, or each wanted name a container outside the project holds.
-type Planned = Result<[Vec<Change>; 3], NEVec<HeldError>>;
+type Planned = Result<Steps, NEVec<HeldError>>;
 
 /// What a case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
@@ -120,7 +120,7 @@ async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2])
 }
 
 /// The plan of a container the engine created, before any change by hand.
-fn kept(case: &str) -> [Vec<Change>; 3] { [vec![], vec![Change::Unchanged { name: format!("zirbana.zirbana-trial-{case}.local.search") }], vec![]] }
+fn kept(case: &str) -> Steps { Steps { wanted: vec![Change::Unchanged { name: format!("zirbana.zirbana-trial-{case}.local.search") }], ..Steps::default() } }
 
 #[tokio::test]
 async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), Box<dyn Error>> {
@@ -128,7 +128,7 @@ async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), 
     assert_eq!(before, Ok(kept("hand-update")), "the container as the engine creates it is planned unchanged");
     let policy = RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: Some(0) };
     let update = Change::Update { name: "zirbana.zirbana-trial-hand-update.local.search".to_owned(), body: ContainerUpdateBody { restart_policy: Some(policy), ..ContainerUpdateBody::default() } };
-    assert_eq!(after, Ok([vec![], vec![update], vec![]]), "`docker update --restart no` is planned as an update back to `unless-stopped` (DESIGN 08.2[02] and [218])");
+    assert_eq!(after, Ok(Steps { wanted: vec![update], ..Steps::default() }), "`docker update --restart no` is planned as an update back to `unless-stopped` (DESIGN 08.2[02] and [218])");
     Ok(())
 }
 
@@ -137,7 +137,11 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
     let (_, [before, after]) = around("hand-limit", async |search| cli(&["update", "--memory", "64m", "--memory-swap", "64m", &search.name]).await).await?;
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
     let ((_, search), pull) = (search("hand-limit")?, Change::Pull { image: BASE.to_owned(), digest: DIGEST.to_owned() });
-    assert_eq!(after, Ok([vec![pull], vec![Change::Recreate(search)], vec![]]), "DESIGN [218]: a limit Docker holds and no row wants, which no update clears, is planned as a recreate");
+    assert_eq!(
+        after,
+        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], cleared: vec![] }),
+        "DESIGN [218]: a limit Docker holds and no row wants, which no update clears, is planned as a recreate"
+    );
     Ok(())
 }
 
@@ -148,7 +152,7 @@ async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_a
     let ((_, search), pull) = (search("hand-owned")?, Change::Pull { image: BASE.to_owned(), digest: DIGEST.to_owned() });
     assert_eq!(
         after,
-        Ok([vec![pull], vec![Change::Recreate(search)], vec![]]),
+        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], cleared: vec![] }),
         "a container made again by hand lacks the config-hash label, so the wanted body is created again (DESIGN [213] and [218])"
     );
     Ok(())

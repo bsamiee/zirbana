@@ -1,7 +1,8 @@
 //! The Docker transport of phase 05: the engine reaches a daemon over a Unix stream through `bollard`'s custom transport, names API 1.53 and
 //! `Host: api.moby.localhost` on every request over a connection of its own, carries an upgraded call's stream, reports an older daemon's
-//! refusal with the command that installs the release it pins from the script it pins (decisions 200, 202, 203, 395, and 396), and waits at
-//! most 120 seconds for the head of an answer, so a wait on an exit, whose head Docker sends at once, outlasts that limit (decision 397).
+//! refusal with the command that installs the release it pins from the script it pins (decisions 200, 202, 203, 395, and 396), names the
+//! reference whose registry Docker cannot reach (decision 402), and waits at most 120 seconds for the head of an answer, so a wait on an exit,
+//! whose head Docker sends at once, outlasts that limit (decision 397).
 //!
 //! The cases that read a socket of their own answer as a daemon would, and the socket by system and an older daemon's refusal told apart are the
 //! planner's, tested in `tests/src/access.rs`.
@@ -93,6 +94,22 @@ async fn a_registry_that_answers_no_digest_fails_naming_the_reference() -> Resul
         time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, answer.as_bytes()), digest(&docker, "busybox:1.37.0")) }).await.map_err(io::Error::from)?;
     answering?;
     assert_matches!(asked, Err(DriverError::Unanswered { subject }) if subject == "busybox:1.37.0", "decision 217: a tag's digest is the registry's, and an answer with none names the tag");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registry_docker_cannot_reach_fails_naming_the_reference() -> Result<(), Error> {
+    // A registry under `.invalid`, a name no resolver answers (RFC 6761), so Docker asks no host of anyone's.
+    const IMAGE: &str = "zirbana-trial.invalid/busybox:1.37.0";
+    let asked = digest(&reached(&socket().await?)?, IMAGE).await;
+    // Docker 29.5.2 answers status 500 with the resolver's words, which name the address of this computer's resolver.
+    assert_matches!(
+        &asked,
+        Err(DriverError::Registry { image, source: Error::DockerResponseServerError { status_code: 500, message: _ } }) if image == IMAGE,
+        "decision 402: the driver's error names the reference whose registry `plan` cannot reach"
+    );
+    let words = asked.err().map(|refused| refused.to_string());
+    assert_eq!(words.as_deref(), Some("Docker could not read the digest of `zirbana-trial.invalid/busybox:1.37.0` from its registry"), "the reference in the driver's words");
     Ok(())
 }
 

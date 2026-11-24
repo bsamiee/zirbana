@@ -8,7 +8,6 @@ publish = false
 [dependencies]
 futures = { workspace = true, features = ["alloc"] }
 nonempty-collections.workspace = true
-zirbana-drivers.workspace = true
 zirbana-planner.workspace = true
 
 [lints]

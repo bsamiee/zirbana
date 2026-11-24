@@ -4,9 +4,10 @@
 //! Written ahead of its code from `DESIGN.md` section 08.2 row [04] and the lines below it, decisions [47], [211], [212], [213], [221] to [225],
 //! [359], [377], [379], [381], and [408] to [410] of its section 16, and the picks of `research/phase-05-plan.md` section 04.3 rows [01] to [03],
 //! [06], and [08], with the trials of `research/ready-probes.md` section 02 rows [18] to [26]. The interface these tests call, in
-//! `zirbana_planner::probe`, over `bollard_stubs::models`:
-//! - `helper(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>) -> Option<ContainerCreateBody>`: the helper that probes
-//!   one resolved container of `local`, where its `ready` is `{ http }` or `{ tcp }`, and `None` for `{ exec }`, `notify`, and no `ready`
+//! `zirbana_planner::docker`, over `bollard_stubs::models`:
+//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: Os, digest: &str, deadline: Option<Timestamp>)`,
+//!   whose `helper: Option<ContainerCreateBody>` is the helper that probes one resolved container of `local`, where its `ready` is `{ http }` or
+//!   `{ tcp }`, and `None` for `{ exec }`, `notify`, and no `ready`
 //!
 //! A `{ http }` command is compared as curl reads it, its program first, its URL last, and each flag with the value after it in one order, since no
 //! line orders curl's flags, and a `{ tcp }` command is compared whole. A helper passes on exit 0 and fails on any other, which the driver reads from
@@ -14,7 +15,7 @@
 //!
 //! Owed elsewhere, and tested nowhere here:
 //! - A `{ http }` with no port on a container that states none (decision [224]), which `resolved` refuses as `Unhonored` by Docker, tested in
-//!   `resolver.rs`, so no such container reaches `helper`
+//!   `resolver.rs`, so no such container reaches `wanted`
 //! - A daemon's probe at `127.0.0.1` through `hyper` (decision [225]), the driver's own
 //! - The fetch of the helper's image, its create, the wait sent before its start, its removal when the probed container exits (decision [410]), and
 //!   the pass rule over each port kind of `research/ready-probes.md` section 02 row [20]: live cases of `live-tests/tests/ready_holds_until_the_probe_passes.rs`
@@ -27,7 +28,7 @@ use nonempty_collections::NEVec;
 use proptest::prelude::{Strategy as _, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_document::{Container, Document, DocumentError, decoded};
-use zirbana_planner::probe::helper;
+use zirbana_planner::docker::wanted;
 use zirbana_resolver::{Keep, Os, resolved};
 use zirbana_types::{Ready, Refusal};
 
@@ -42,6 +43,8 @@ enum Failure {
     Resolved(NEVec<Refusal>),
     #[error("{0} containers where the document declares one")]
     Containers(usize),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 /// A golden document with `<version>` written as the engine's, decoded.
@@ -54,10 +57,13 @@ fn container(document: &Document) -> Result<Container<Keep>, Failure> {
     Ok(container)
 }
 
+/// The helper the driver wants for a resolved container of a document's backend on Linux, whatever its image's digest.
+fn helper(document: &Document, container: &Container<Keep>) -> Result<Option<ContainerCreateBody>, Failure> { Ok(wanted(&document.backend, container, Os::Linux, "sha256:unread", None)?.helper) }
+
 /// The helper of the one container of a backend's `local`, written as a document writes it.
 fn helped(backend: &str, row: &str) -> Result<Option<ContainerCreateBody>, Failure> {
     let document = decoded(format!(r#"{{"schema":"{VERSION}","backend":"{backend}","local":{{"containers":[{row}]}}}}"#).as_bytes())?;
-    Ok(helper(&document.backend, &container(&document)?))
+    helper(&document, &container(&document)?)
 }
 
 /// The helper of the container `search` of image `<image>` of backend `tools` whose `keep.ready` is this value.
@@ -124,7 +130,7 @@ fn curl(seconds: &str, url: &str) -> (ContainerCreateBody, Option<String>, Flags
 fn tcp_probe_of_the_full_golden_document_is_one_loop_of_nc() -> Result<(), Failure> {
     let document = golden(include_str!("../fixtures/local-full/document.json"))?;
     // DESIGN [409]: the loop of BusyBox's `nc` in the pinned image's `sh`, with the port and the 30 seconds `within` of the golden document states.
-    assert_eq!(helper(&document.backend, &container(&document)?), Some(tcp("7700", "30")), "helper of `{{ tcp: 7700, within: '30s' }}`");
+    assert_eq!(helper(&document, &container(&document)?)?, Some(tcp("7700", "30")), "helper of `{{ tcp: 7700, within: '30s' }}`");
     Ok(())
 }
 
@@ -200,7 +206,7 @@ fn exec_probe_is_a_health_check_and_takes_no_helper() -> Result<(), Failure> {
 fn container_with_no_ready_takes_no_helper() -> Result<(), Failure> {
     let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
     // DESIGN 08.2[04]: ready once started.
-    assert_eq!(helper(&document.backend, &container(&document)?), None, "the bare golden document");
+    assert_eq!(helper(&document, &container(&document)?)?, None, "the bare golden document");
     Ok(())
 }
 
@@ -210,7 +216,7 @@ fn notify_takes_no_helper() -> Result<(), Failure> {
     let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
     let resolved = container(&document)?;
     let notify = Container { keep: Keep { ready: Some(Ready::Notify), ..resolved.keep }, ..resolved };
-    assert_eq!(helper(&document.backend, &notify), None, "DESIGN 08.2[04]: `notify` is systemd's word, and no helper hears it");
+    assert_eq!(helper(&document, &notify)?, None, "DESIGN 08.2[04]: `notify` is systemd's word, and no helper hears it");
     Ok(())
 }
 

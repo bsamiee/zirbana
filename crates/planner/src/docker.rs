@@ -169,20 +169,26 @@ pub fn network(backend: &Name) -> NetworkCreateRequest {
     NetworkCreateRequest { name: format!("zirbana.{project}"), driver: Some("bridge".to_owned()), labels: Some(HashMap::from([(PROJECT.to_owned(), project)])), ..NetworkCreateRequest::default() }
 }
 
-/// The changes that bring what a driver observed of a backend's project to what is wanted, in three steps, each run after the one before it ends
-/// (decisions 213, 218, 219, and 380).
-///
-/// The first pulls each image a create runs, creates the project's network where one wanted container joins it and Docker holds none, and
-/// removes each container of the project that no row wants, which frees its name. The second creates, recreates, or updates each wanted
-/// container, or leaves it as it is. The third removes each network of the project that no wanted container joins, once nothing of the project
-/// is attached to it.
+/// The changes of a plan of `local` in the three steps of decision 399, each run after the one before it ends.
+#[derive(Debug, Default, PartialEq)]
+pub struct Steps {
+    /// Each pull a create runs, the project's network where one wanted container joins it and Docker holds none, and the removal of each container
+    /// of the project that no row wants, which frees its name.
+    pub prepared: Vec<Change>,
+    /// The create, recreate, or update of each wanted container, or that it stays as it is.
+    pub wanted: Vec<Change>,
+    /// The removal of each network of the project that no wanted container joins, once nothing of the project is attached to it.
+    pub cleared: Vec<Change>,
+}
+
+/// The changes that bring what a driver observed of a backend's project to what is wanted (decisions 213, 218, 219, and 380).
 ///
 /// `listed` holds every container Docker holds under a name of the project, labelled or not, and a wanted name one of them holds outside the
 /// project fails the plan, while a container of `observed` outside the project is neither kept nor removed.
 ///
 /// A held container differs by its labels or by a limit no update clears, which recreates it, or by its restart policy, which an update changes in
 /// place. No container of `local` states a resource, so each resource Docker holds past the zero it reports for an unset one is such a limit.
-pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network], listed: &[ContainerSummary]) -> Result<[Vec<Change>; 3], NEVec<HeldError>> {
+pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network], listed: &[ContainerSummary]) -> Result<Steps, NEVec<HeldError>> {
     let (project, network) = (project(backend), network(backend));
     let refused = wanted.iter().filter_map(|wanted| {
         let holder = listed.iter().find(|held| held.names.iter().flatten().any(|name| name.trim_start_matches('/') == wanted.name))?;
@@ -194,7 +200,7 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
     // Each container of the project by its name, in byte order of names (rule 11 of `STANDARD.md` section 02).
     let ours = observed.iter().filter(|held| label(held, PROJECT) == Some(&project));
     let ours = ours.filter_map(|held| Some((named(held)?, held))).collect::<BTreeMap<_, _>>();
-    let kept = wanted.iter().map(|wanted| {
+    let containers = wanted.iter().map(|wanted| {
         let Some(held) = ours.get(wanted.name.as_str()) else { return Change::Create(wanted.clone()) };
         let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME].into_iter().any(|key| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
         let (host, restart_policy) = (held.host_config.as_ref(), wanted.body.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()));
@@ -204,9 +210,9 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
             (false, false) => Change::Update { name: wanted.name.clone(), body: ContainerUpdateBody { restart_policy: restart_policy.cloned(), ..ContainerUpdateBody::default() } },
         }
     });
-    let kept = kept.collect::<Vec<_>>();
+    let containers = containers.collect::<Vec<_>>();
     // One pull per image and digest, in their order (rule 11 of `STANDARD.md` section 02).
-    let pulls = kept.iter().filter_map(|change| match change {
+    let pulls = containers.iter().filter_map(|change| match change {
         Change::Create(made) | Change::Recreate(made) => made.body.image.as_deref().zip(made.body.labels.as_ref()?.get(IMAGE).map(String::as_str)),
         Change::Pull { .. } | Change::CreateNetwork(_) | Change::RemoveNetwork { .. } | Change::Update { .. } | Change::Unchanged { .. } | Change::Remove { .. } => None,
     });
@@ -215,7 +221,7 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
     let (joined, unjoined) = networks.filter_map(|held| held.name.clone()).partition::<Vec<_>, _>(|name| !wanted.is_empty() && *name == network.name);
     let created = (!wanted.is_empty() && joined.is_empty()).then_some(Change::CreateNetwork(network));
     let orphans = ours.into_keys().filter(|name| wanted.iter().all(|row| row.name != *name)).map(|name| Change::Remove { name: name.to_owned() });
-    Ok([pulls.chain(created).chain(orphans).collect(), kept, unjoined.into_iter().map(|name| Change::RemoveNetwork { name }).collect()])
+    Ok(Steps { prepared: pulls.chain(created).chain(orphans).collect(), wanted: containers, cleared: unjoined.into_iter().map(|name| Change::RemoveNetwork { name }).collect() })
 }
 
 /// `<backend>.local`, the project of a backend's `local` (decision 212).
