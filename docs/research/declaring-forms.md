@@ -284,7 +284,7 @@ var portfolio = App("portfolio", Node("./apps/portfolio", build: ["pnpm", "run",
 ```
 
 - `env` of a source holds the key of a setting (`"API_URL": "apiUrl"`, `app.rs:90-94`), where `SHAPE.md` passes the setting value (SHAPE:206): `setting('<url>')` returns `{ setting: '<url>' }`, which holds no key, so a builder cannot print the key from the value it is given
-- A writer who passes text today writes `env: { API_URL: 'apiUrl' }`, which the generated type `{ readonly [key: string]: string }` accepts, and a misspelled key fails at check as `Refusal::Env` with `Unbaked::Unset` (`app.rs:407-414`), not in the editor
+- A writer who passes text today writes `env: { API_URL: 'apiUrl' }`, which the generated type `{ readonly [key: string]: string }` accepts, and a misspelled key fails at check as `Refusal::Unresolved`, naming the key its app's `settings` does not hold (`app.rs:407-414`), not in the editor
 - `uploads` is one value in two apps' `needs`, printed `{ "queue": { "name": "uploads" } }` in each, and a second `queue('uploads')` with other options fails at check (SHAPE:215)
 - Python takes `build` as a tuple and `cache` as a list, since `build` holds at least one item and `cache` may be empty (section 01 row [06])
 - C# states a record with no builder through `new(...)`, and a probe of `ready` needs its variant named (`new HttpProbe(...)`), since `Ready` is a union of a word and three records
