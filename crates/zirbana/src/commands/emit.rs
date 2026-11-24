@@ -12,9 +12,10 @@ use crate::{DEFINITION, EngineError, Operation};
 pub(crate) fn run() -> Result<(), EngineError> {
     const NODE: &str = "node";
     const PRINT: &str = concat!(
-        r#"import { writeSync } from "node:fs"; "#,
+        r#"import { Socket } from "node:net"; "#,
         "const definition = await import(`./${process.argv[1]}`); ",
-        r#"if (definition["module.exports"] !== definition.default) writeSync(0, JSON.stringify(definition.default) ?? "");"#,
+        r#"if (!Object.is(definition["module.exports"], definition.default)) await new Promise((done, failed) => "#,
+        r#"new Socket({ fd: 0, readable: false, writable: true }).on("error", failed).end(JSON.stringify(definition.default) ?? "", done));"#,
     );
     let failed = |operation| move |source| EngineError::Io { operation, source };
     fs_err::File::open(DEFINITION).and_then(|mut file| file.read(&mut [0])).map_err(failed(Operation::Read))?;

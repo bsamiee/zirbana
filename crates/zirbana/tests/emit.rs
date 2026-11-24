@@ -16,8 +16,10 @@ use tempfile::TempDir;
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools" };"#;
 const REFUSED: &str = r#"export default { schema: "<version>", backend: "Tools" };"#;
-/// A document longer than the buffer of stdout, so its write reaches the reader before any flush.
-const LONG_DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools", local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(2048)] }] } };"#;
+/// A document longer than the buffers of stdout and of a pipe, so its write reaches the reader before any flush and fills the pipe before Node
+/// finishes, from a definition whose read of stdin leaves the pipe Node writes the document to non-blocking.
+const LONG_DOCUMENT: &str =
+    r#"process.stdin.isTTY; export default { schema: "<version>", backend: "tools", local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(200000)] }] } };"#;
 const FAILED: &str = "definition `backend.ts` failed: ";
 const UNPRINTED: &str = "definition `backend.ts` printed no document: it has no default export";
 
@@ -77,14 +79,19 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_logs_and_warnings_
 #[test]
 fn definition_changed_between_two_runs_prints_its_new_document() -> io::Result<()> {
     let root = folder(&[("backend.ts", DOCUMENT)])?;
-    let emitted =
-        || Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output().map(|output| (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stdout).into_owned()));
+    let emitted = || {
+        Command::new(env!("CARGO_BIN_EXE_zirbana"))
+            .arg("emit")
+            .current_dir(&root)
+            .output()
+            .map(|output| (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), String::from_utf8_lossy(&output.stdout).into_owned()))
+    };
     let first = emitted()?;
     fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", ENGINE).replace("tools", "shops"))?;
     assert_eq!(
         [first, emitted()?],
-        [(Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#)), (Ok(ExitCode::Ok), format!(r#"{{"schema":"{ENGINE}","backend":"shops"}}"#))],
-        "status and document of each run, the second after its definition changed"
+        [(Ok(ExitCode::Ok), String::new(), format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#)), (Ok(ExitCode::Ok), String::new(), format!(r#"{{"schema":"{ENGINE}","backend":"shops"}}"#))],
+        "status, an empty stderr, and the document of each run, the second after its definition changed"
     );
     Ok(())
 }
@@ -102,6 +109,19 @@ fn typed_definition_importing_another_typescript_file_prints_its_document_when_t
     Ok(())
 }
 
+#[test]
+fn document_past_the_pipe_buffer_prints_whole_after_its_definition_read_stdin() -> io::Result<()> {
+    let root = folder(&[("backend.ts", LONG_DOCUMENT)])?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
+    let document = format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{{"daemons":[{{"id":"daemon:exporter","command":["exporter","{}"]}}]}}}}"#, "a".repeat(200_000));
+    assert_eq!(
+        (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout)),
+        (Ok(ExitCode::Ok), "".into(), document.into()),
+        "status, an empty stderr, and every byte of a document past what one write to a non-blocking pipe takes"
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::failing_definition(&[("backend.ts", r#"throw new Error("definition broke: no machines");"#)], ExitCode::Config, &["definition broke: no machines", FAILED])]
 #[case::failing_after_a_document_it_refuses(&[("backend.ts", r#"export default { schema: "<version>", backend: "Tools" }; process.exitCode = 3;"#)], ExitCode::Config, &[FAILED, "exit status: 3"])]
@@ -109,8 +129,14 @@ fn typed_definition_importing_another_typescript_file_prints_its_document_when_t
 #[case::empty_under_a_typeless_package(&[("package.json", "{}"), ("backend.ts", "")], ExitCode::Config, &[UNPRINTED])]
 #[case::logged_without_default_export(&[("backend.ts", r#"console.log('{"schema":"<version>","backend":"tools"}'); export const part = 1;"#)], ExitCode::Config, &[r#""backend":"tools"}"#, UNPRINTED])]
 #[case::default_export_json_cannot_hold(&[("backend.ts", "export default () => {};")], ExitCode::Config, &[UNPRINTED])]
+#[case::exports_of_a_typeless_package_not_a_number(&[("package.json", "{}"), ("backend.ts", "module.exports = NaN;")], ExitCode::Config, &[UNPRINTED])]
 #[case::default_export_null(&[("backend.ts", "export default null;")], ExitCode::DataErr, &["this engine refuses: "])]
 #[case::refused_document(&[("backend.ts", REFUSED)], ExitCode::DataErr, &["this engine refuses: ", "backend: `Tools`"])]
+#[case::document_breaking_a_rule_across_its_fields(
+    &[("backend.ts", r#"export default { schema: "<version>", backend: "tools", local: { daemons: [{ id: "daemon:api", command: ["a"] }, { id: "daemon:api", command: ["b"] }] } };"#)],
+    ExitCode::DataErr,
+    &["this engine refuses: ", "daemon:api"]
+)]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(&root).output()?;
@@ -200,8 +226,7 @@ fn report_into_a_file_past_its_size_limit_exits_io_err(#[case] command: &str, #[
 
 #[rstest]
 #[case::no_command(&[], &["Usage: zirbana"])]
-#[case::unknown_command(&["frobnicate"], &["frobnicate", "Usage: zirbana"])]
-#[case::mistyped_command(&["emti"], &["emti", "emit"])]
+#[case::mistyped_command(&["emti"], &["emti", "emit", "Usage: zirbana"])]
 #[case::argument_past_the_command(&["emit", "unexpected"], &["unexpected", "Usage: zirbana emit"])]
 fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] arguments: &[&str], #[case] named: &[&str]) -> io::Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).output()?;
