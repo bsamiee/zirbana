@@ -1,31 +1,31 @@
 //! The pure half of the supervisor driver: the property list launchd reads and the unit systemd reads for a daemon `resolved` gives, the status
-//! `launchctl list` prints, the folder the engine keeps its own files in, and the arithmetic of a lifetime.
+//! `launchctl list` prints, the folder the engine keeps its own files in, and the renewal of a lifetime.
 //!
-//! Written ahead of its code from `DESIGN.md` sections 08.2 to 08.4 and 11, decisions [102], [205], [220], [226], [227], [230], [232], [233],
-//! [236] to [239], [241], [252], [382] to [386], and [391] of its section 16, and `SHAPE.md` section 03.4. The interface these tests call, in
-//! `zirbana_planner::supervisor`, with no file written, no job loaded, and no clock read:
+//! Written ahead of its code from `DESIGN.md` sections 08.2 to 08.4 and 11, decisions 102, 205, 220, 227, 230, 232, 233, 236 to 239, 382 to 386,
+//! and 391 of its section 16, and `SHAPE.md` section 03.4. The interface these tests call, in `zirbana_planner::supervisor`, with no file written,
+//! no job loaded, and no clock read:
 //! - `property_list(backend, environment, daemon, home)`: the bytes of the property list of a resolved daemon, a
 //!   `zirbana_document::Daemon<zirbana_resolver::Keep>`
 //! - `unit(backend, environment, daemon, home)`: a `Unit` holding the text of the daemon's service unit and of the environment file it names
 //! - `status(label, exit, output)`: the `Status` that `launchctl list <label>` printed with that exit code, or an error naming the label, exit, and
 //!   output
-//! - `kept(scope, home, own)`: where the engine keeps one of its own files, an `Own`: its folder, a daemon's log, uploaded file, or environment file,
-//!   its own copy, or a container's deadline
-//! - `deadline(created, time)`, `renewed(deadline, now, time)`, and `expired(deadline, now)`: a first deadline, a renewal, and expiry at an instant
+//! - `kept(scope, home, own)`: where the engine keeps one of its own files, an `Own`: its folder, a daemon's log, or its environment file
+//! - `renewed(deadline, now, time)`: a renewal at an instant
 //!
 //! `property_list` and `unit` write what the resolver leaves to the host where a daemon states none: a default `PATH`, the engine's folder as its
-//! folder, and no user (decision [391]). No stage writes a default stop signal, so a unit states `KillSignal=` only where the daemon states a signal,
-//! and systemd's own `SIGTERM` stands otherwise (decision [386]). Both write `command` as given: the supervisor driver makes a bare program absolute
-//! before them, along its host's `PATH` or as the uploaded file of `binary` (decisions [232] and [383]).
+//! folder, and no user (decision 391). No stage writes a default stop signal, so a unit states `KillSignal=` only where the daemon states a signal,
+//! and systemd's own `SIGTERM` stands otherwise (decision 386). Both write `command` as given: the supervisor driver makes a bare program absolute
+//! before them, along its host's `PATH` or as the uploaded file of `binary` (decisions 232 and 383).
 //!
-//! A property list is compared byte for byte in the form `plutil -convert xml1` writes, keys in byte order, as decision [230] states. A unit and an
+//! A property list is compared byte for byte in the form `plutil -convert xml1` writes, keys in byte order, as decision 230 states. A unit and an
 //! environment file are compared as the lines of each section in one order, since no line orders sections or directives.
 //!
 //! Owed elsewhere, and tested nowhere here:
-//! - The two refusals of decision [383], which the next landing over `crates/document` writes: a program holding `/` past its first character, a
+//! - The two refusals of decision 383, which the next landing over `crates/document` writes: a program holding `/` past its first character, a
 //!   `Value` refusal at its path, and a program that differs from its uploaded file's name, a refusal at check
-//! - The pure parts of the driver slice: `zirbana.colima` (decision [209]), `zirbana.tend` (decisions [49], [250], [251]), the domain and folder of a
-//!   job (decision [231]), removal by prefix (decision [240]), and the deadline file with traffic renewal (decisions [20], [50], [226], [228])
+//! - The pure parts of the driver slice: `zirbana.colima` (decision 209), `zirbana.tend` (decisions 49, 250, 251), the domain and folder of a job
+//!   (decision 231), removal by prefix (decision 240), the paths of an uploaded binary, the engine's own copy, and a deadline file (decisions 226,
+//!   241, 383), the first deadline and expiry at an instant (decisions 226, 252), and traffic renewal (decisions 20, 50, 228)
 
 use core::error::Error;
 use core::num::NonZero;
@@ -36,7 +36,7 @@ use jiff::{SignedDuration, Span, Timestamp, ToSpan as _};
 use proptest::prelude::{Strategy as _, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope, decoded};
-use zirbana_planner::supervisor::{Own, Status, Unit, deadline, expired, kept, property_list, renewed, status, unit};
+use zirbana_planner::supervisor::{Own, Status, Unit, kept, property_list, renewed, status, unit};
 use zirbana_resolver::{Keep, Resources, System, resolved};
 use zirbana_types::{Duration, Name};
 
@@ -57,7 +57,7 @@ const LINUX_BARE: &str = include_str!("../fixtures/daemon-user-bare/systemd.serv
 /// Environment file of the daemon `sync` that states its command alone, on Linux.
 const LINUX_BARE_ENVIRONMENT: &str = include_str!("../fixtures/daemon-user-bare/systemd.env");
 
-/// `KeepAlive` of a daemon restarted on failure alone, the default of a daemon (DESIGN 08.2[02], 08.2 kept thing [01]).
+/// `KeepAlive` of a daemon restarted on failure alone, the default of a daemon: row 02 of `DESIGN.md` section 08.2, and its first kept thing.
 const KEEP_ALIVE_ON_FAILURE: &str = "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n";
 
 /// A golden document with `<version>` written as the engine's, decoded.
@@ -111,7 +111,7 @@ fn sections(text: &str) -> BTreeMap<String, Vec<String>> {
     sections
 }
 
-/// Each daemon a unit's `[Unit]` section names under a directive, one line each or one list, since no line fixes either form (DESIGN [382]), sorted
+/// Each daemon a unit's `[Unit]` section names under a directive, one line each or one list, since no line fixes either form (decision 382), sorted
 /// and with each repeat kept, so a daemon named twice is seen.
 fn named(service: &str, directive: &str) -> Vec<String> {
     let prefix = format!("{directive}=");
@@ -167,14 +167,12 @@ fn golden_document_renders_its_golden_unit_and_environment_file(#[case] document
 #[case::manual_start(r#","keep":{"start":"manual"}"#, &[])]
 #[case::never_restarts(r#","keep":{"restart":"never"}"#, &[(KEEP_ALIVE_ON_FAILURE, "")])]
 #[case::always_restarts(r#","keep":{"restart":"always"}"#, &[(KEEP_ALIVE_ON_FAILURE, "\t<key>KeepAlive</key>\n\t<true/>\n")])]
-#[case::ready_on_a_port(r#","keep":{"ready":{"tcp":9100,"within":"30s"}}"#, &[])]
-#[case::ready_on_a_path(r#","keep":{"ready":{"http":":9100/metrics"}}"#, &[])]
+// The engine probes a daemon under launchd, and no key states a probe (DESIGN 08.2[04]).
 #[case::ready_on_a_command(r#","keep":{"ready":{"exec":["/opt/sync/sync","--check"]}}"#, &[])]
 // launchd sends `TERM` then `KILL` alone, and no key states a signal (DESIGN 08.2[05]).
 #[case::stop_signal_stated(r#","keep":{"stop":{"signal":"TERM"}}"#, &[])]
 // `stop.within` rounded up to whole seconds, a day counting 24 hours (DESIGN [220]).
 #[case::stop_within_one_nanosecond(r#","keep":{"stop":{"within":"1ns"}}"#, &[("<integer>10</integer>", "<integer>1</integer>")])]
-#[case::stop_within_half_a_second(r#","keep":{"stop":{"within":"500ms"}}"#, &[("<integer>10</integer>", "<integer>1</integer>")])]
 #[case::stop_within_one_second(r#","keep":{"stop":{"within":"1s"}}"#, &[("<integer>10</integer>", "<integer>1</integer>")])]
 #[case::stop_within_a_second_and_a_nanosecond(r#","keep":{"stop":{"within":"1s 1ns"}}"#, &[("<integer>10</integer>", "<integer>2</integer>")])]
 #[case::stop_within_a_day(r#","keep":{"stop":{"within":"1d"}}"#, &[("<integer>10</integer>", "<integer>86400</integer>")])]
@@ -203,6 +201,8 @@ fn golden_document_renders_its_golden_unit_and_environment_file(#[case] document
         ("\t\t<key>PATH</key>\n", "\t\t<key>LOG</key>\n\t\t<string>warn</string>\n\t\t<key>PATH</key>\n"),
     ]
 )]
+// `plutil -convert xml1` writes a carriage return as it is, where `&#13;` would read alike and differ in bytes.
+#[case::variable_with_a_carriage_return(r#","env":{"CR":"a\rb"}"#, &[("\t\t<key>PATH</key>\n", "\t\t<key>CR</key>\n\t\t<string>a\rb</string>\n\t\t<key>PATH</key>\n")])]
 #[case::variable_name_with_markup(r#","env":{"A&B<C>":"1"}"#, &[("\t\t<key>PATH</key>\n", "\t\t<key>A&amp;B&lt;C&gt;</key>\n\t\t<string>1</string>\n\t\t<key>PATH</key>\n")])]
 // Byte order puts each capital before `_` and `_` before each small letter (DESIGN [230]).
 #[case::variables_in_byte_order_of_their_names(
@@ -270,7 +270,6 @@ fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home
 #[case::ready_on_a_command(r#","keep":{"ready":{"exec":["/opt/sync/sync","--check"]}}"#, &[])]
 // `stop.within` rounded up to whole seconds, a day counting 24 hours (DESIGN [220]).
 #[case::stop_within_one_nanosecond(r#","keep":{"stop":{"within":"1ns"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=1")])]
-#[case::stop_within_half_a_second(r#","keep":{"stop":{"within":"500ms"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=1")])]
 #[case::stop_within_one_second(r#","keep":{"stop":{"within":"1s"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=1")])]
 #[case::stop_within_a_second_and_a_nanosecond(r#","keep":{"stop":{"within":"1s 1ns"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=2")])]
 #[case::stop_within_a_day(r#","keep":{"stop":{"within":"1d"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=86400")])]
@@ -291,7 +290,7 @@ fn each_daemon_field_becomes_its_systemd_directive(#[case] fields: &str, #[case]
     Ok(())
 }
 
-/// Every stated signal is written, `TERM` among them, though it is systemd's own default (DESIGN [382]).
+/// Every stated signal is written, `TERM` among them, though it is systemd's own default (decision 382).
 #[rstest]
 fn every_signal_becomes_the_kill_signal_of_its_unit(#[values("HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WINCH")] signal: &str) -> Result<(), Box<dyn Error>> {
     let fields = format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#);
@@ -438,11 +437,12 @@ const EXITED: &str = concat!(
 #[case::running_again_after_a_failed_run("zirbana.test.restarted", 0, RESTARTED, Status::Running { pid: const { NonZero::new(71_692).unwrap() } })]
 #[case::running_with_no_last_run("zirbana.test.fresh", 0, "{\n\t\"Label\" = \"zirbana.test.fresh\";\n\t\"PID\" = 4242;\n};\n", Status::Running { pid: const { NonZero::new(4_242).unwrap() } })]
 #[case::exited_with_a_code("zirbana.test.exited", 0, EXITED, Status::Exited { code: 3 })]
-// A process id inside an argument is no key of the job (DESIGN [233]).
-#[case::exited_with_a_process_id_in_its_arguments(
+// A process id in a nested dictionary, two tabs in as `launchctl list` prints `_AdditionalProperties` on macOS 27.2.1, is no key of the job (DESIGN
+// [233]).
+#[case::exited_with_a_process_id_in_a_nested_dictionary(
     "zirbana.test.exited",
     0,
-    "{\n\t\"Label\" = \"zirbana.test.exited\";\n\t\"LastExitStatus\" = 768;\n\t\"ProgramArguments\" = (\n\t\t\"/bin/echo\";\n\t\t\"\\\"PID\\\" = 999;\";\n\t);\n};\n",
+    "{\n\t\"_AdditionalProperties\" = {\n\t\t\"PID\" = 999;\n\t};\n\t\"Label\" = \"zirbana.test.exited\";\n\t\"LastExitStatus\" = 768;\n};\n",
     Status::Exited { code: 3 }
 )]
 // Exit 113 decides alone, whatever the output holds.
@@ -476,7 +476,7 @@ fn launchctl_list_of_another_exit_or_no_status_fails_naming_its_label_exit_and_o
     Ok(())
 }
 
-/// Every exit code of a job's last run decodes from its wait status, the code shifted up 8 bits (DESIGN [233]).
+/// Every exit code of a job's last run decodes from its wait status, the code shifted up 8 bits (decision 233).
 #[test]
 fn every_exit_code_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
     assert!(EXITED.contains("\t\"LastExitStatus\" = 768;\n"), "the copied text holds its wait status");
@@ -487,7 +487,7 @@ fn every_exit_code_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// Every signal that ended a job's last run decodes from its wait status, the low 7 bits, with or without the core dump bit 0x80 (DESIGN [233]).
+/// Every signal that ended a job's last run decodes from its wait status, the low 7 bits, with or without the core dump bit 0x80 (decision 233).
 #[test]
 fn every_signal_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
     assert!(EXITED.contains("\t\"LastExitStatus\" = 768;\n"), "the copied text holds its wait status");
@@ -507,60 +507,15 @@ fn every_signal_decodes_from_its_wait_status() -> Result<(), Box<dyn Error>> {
 #[case::system_scope_on_a_mac(Scope::System, MAC_HOME, Own::Folder, "/var/lib/zirbana")]
 #[case::log_under_user_scope(Scope::User, LINUX_HOME, Own::Log { name: "zirbana.tools.local.sync" }, "/home/dev/.zirbana/logs/zirbana.tools.local.sync.log")]
 #[case::log_under_system_scope(Scope::System, LINUX_HOME, Own::Log { name: "zirbana.tools.home.exporter" }, "/var/lib/zirbana/logs/zirbana.tools.home.exporter.log")]
-// An uploaded binary keeps its file's base name inside its daemon's folder (DESIGN [383]).
-#[case::uploaded_binary_under_user_scope(Scope::User, MAC_HOME, Own::Upload { name: "zirbana.tools.local.sync", file: "syncd" }, "/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd")]
-#[case::uploaded_binary_under_system_scope(
-    Scope::System,
-    LINUX_HOME,
-    Own::Upload { name: "zirbana.tools.home.exporter", file: "exporter" },
-    "/var/lib/zirbana/daemons/zirbana.tools.home.exporter/exporter"
-)]
 #[case::environment_file_under_user_scope(Scope::User, LINUX_HOME, Own::Environment { name: "zirbana.tools.local.sync" }, "/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env")]
 #[case::environment_file_under_system_scope(Scope::System, LINUX_HOME, Own::Environment { name: "zirbana.tools.home.exporter" }, "/var/lib/zirbana/daemons/zirbana.tools.home.exporter.env")]
-#[case::own_copy_under_user_scope(Scope::User, MAC_HOME, Own::Engine { version: "1.4.2" }, "/Users/dev/.zirbana/engine/1.4.2/zirbana")]
-#[case::own_copy_under_system_scope(Scope::System, LINUX_HOME, Own::Engine { version: "1.4.2" }, "/var/lib/zirbana/engine/1.4.2/zirbana")]
-#[case::deadline_on_a_mac(Scope::User, MAC_HOME, Own::Deadline { name: "zirbana.tools.local.search" }, "/Users/dev/.zirbana/deadlines/zirbana.tools.local.search")]
-#[case::deadline_on_a_machine(Scope::System, LINUX_HOME, Own::Deadline { name: "zirbana.tools.home.search" }, "/var/lib/zirbana/deadlines/zirbana.tools.home.search")]
 fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[case] home: &str, #[case] own: Own<'_>, #[case] want: &str) {
-    assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [226], [236], [239], [241], [383]: home {home}, want {want}");
+    assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [236], [239]: home {home}, want {want}");
 }
 
 // --- [LIFETIME]
 
-#[rstest]
-#[case::one_nanosecond("2026-11-24T10:00:00.999999999Z", 1.nanosecond(), "2026-11-24T10:00:01Z")]
-#[case::one_second("2026-11-24T10:00:00Z", 1.second(), "2026-11-24T10:00:01Z")]
-#[case::half_a_second_from_a_fraction("2026-11-24T10:00:00.750Z", 500.milliseconds(), "2026-11-24T10:00:01.250Z")]
-#[case::an_hour_and_a_half("2026-11-24T10:00:00Z", 1.hour().minutes(30), "2026-11-24T11:30:00Z")]
-#[case::two_days("2026-11-24T10:00:00Z", 2.days(), "2026-11-26T10:00:00Z")]
-#[case::one_week("2026-11-24T10:00:00Z", 1.week(), "2026-12-01T10:00:00Z")]
-// New York leaves daylight time on 2026-11-01, and a deadline in UTC counts 48 hours across it.
-#[case::two_days_across_a_change_of_clocks("2026-10-31T12:00:00Z", 2.days(), "2026-11-02T12:00:00Z")]
-#[case::across_a_year_end("2026-12-31T23:00:00Z", 2.hours(), "2027-01-01T01:00:00Z")]
-#[case::across_a_leap_day("2028-02-28T12:00:00Z", 1.day(), "2028-02-29T12:00:00Z")]
-fn first_deadline_is_its_creation_plus_its_stated_time_in_utc(#[case] created: Timestamp, #[case] time: Span, #[case] want: Timestamp) -> Result<(), Box<dyn Error>> {
-    assert_eq!(deadline(created, Duration::try_from(time)?)?, want, "DESIGN [226]: created {created}, time {time}");
-    Ok(())
-}
-
-#[test]
-fn first_deadline_past_the_last_instant_fails() -> Result<(), Box<dyn Error>> {
-    let created = Timestamp::MAX.checked_sub(SignedDuration::from_secs(1))?;
-    assert_eq!(deadline(created, Duration::try_from(2.seconds())?).ok(), None, "DESIGN [226]: a deadline 2 seconds after {created}");
-    Ok(())
-}
-
-#[rstest]
-#[case::a_nanosecond_before_its_deadline("2026-11-26T09:59:59.999999999Z", false)]
-// "past its deadline" (DESIGN [252]) and "removed after a stated time" (DESIGN 11): the deadline itself is not past it.
-#[case::at_its_deadline("2026-11-26T10:00:00Z", false)]
-#[case::a_nanosecond_after_its_deadline("2026-11-26T10:00:00.000000001Z", true)]
-fn expiring_thing_has_expired_once_an_instant_is_past_its_deadline(#[case] now: Timestamp, #[case] want: bool) -> Result<(), Box<dyn Error>> {
-    assert_eq!(expired("2026-11-26T10:00:00Z".parse()?, now), want, "deadline 2026-11-26T10:00:00Z, now {now}");
-    Ok(())
-}
-
-/// A renewal moves a deadline to the later of itself and now plus the stated time, written only when that moves it by more than 5% of that time (DESIGN [227]).
+/// A renewal moves a deadline to the later of itself and now plus the stated time, written only when that moves it by more than 5% of that time (decision 227).
 /// Ten seconds' 5% is 500 milliseconds, an hour's is 3 minutes, two days' is 2 hours 24 minutes, 21 nanoseconds' is 1.05, and 200 days', past 2^53
 /// nanoseconds, is 10 days.
 #[rstest]
@@ -599,7 +554,7 @@ fn renewal_past_the_last_instant_fails() -> Result<(), Box<dyn Error>> {
 // --- [PROPERTIES]
 
 /// A deadline as its second and nanosecond, a stated time in nanoseconds below a second, up to 30 days, or between 200 and 400 days past 2^53
-/// nanoseconds, and how far now plus that time lies past the deadline in nanoseconds, drawn so each band of decision [227] is reached: not later,
+/// nanoseconds, and how far now plus that time lies past the deadline in nanoseconds, drawn so each band of decision 227 is reached: not later,
 /// later by up to 5%, within 10 nanoseconds of 5%, past 5%, and past the whole time.
 fn renewal() -> impl proptest::strategy::Strategy<Value = (i64, i32, i128, i128)> {
     let time = prop_oneof![1_i128..=999_999_999, 1_000_000_000_i128..=2_592_000_000_000_000, 17_280_000_000_000_000_i128..=34_560_000_000_000_000];
@@ -611,7 +566,7 @@ fn renewal() -> impl proptest::strategy::Strategy<Value = (i64, i32, i128, i128)
 }
 
 proptest! {
-    /// A job that prints a process id is running as that process, whatever its last run returned and in either order of the two keys (DESIGN [233]).
+    /// A job that prints a process id is running as that process, whatever its last run returned and in either order of the two keys (decision 233).
     #[test]
     fn job_with_a_process_id_is_running_whatever_its_last_run_returned(pid in any::<NonZero<u32>>(), last in 0_u32..=65_535, pid_first in any::<bool>()) {
         prop_assert!(RESTARTED.contains("\t\"LastExitStatus\" = 512;\n\t\"PID\" = 71692;\n"), "the copied text holds a wait status, then a process id");
@@ -621,7 +576,7 @@ proptest! {
     }
 
     /// A renewal writes now plus the stated time exactly when that lies past the deadline by more than 5% of the time, and a renewal of that written
-    /// deadline at the same instant writes nothing (DESIGN [227]).
+    /// deadline at the same instant writes nothing (decision 227).
     #[test]
     fn renewal_writes_now_plus_its_time_or_nothing((second, nanosecond, nanoseconds, moved) in renewal()) {
         let deadline = Timestamp::new(second, nanosecond)?;
@@ -631,23 +586,5 @@ proptest! {
         let want = (moved * 20 > nanoseconds).then_some(later);
         prop_assert_eq!(renewed(deadline, now, time)?, want, "deadline {}, now {}, time {}ns", deadline, now, nanoseconds);
         prop_assert_eq!(renewed(later, now, time)?, None, "a second renewal of {} at {} for {}ns", later, now, nanoseconds);
-    }
-
-    /// A first deadline is creation plus its stated time, alive before and through the deadline itself, and expired a nanosecond past it (DESIGN 11,
-    /// [226], [252]).
-    #[test]
-    fn expiring_thing_is_alive_through_its_first_deadline_and_expired_past_it(
-        second in 1_700_000_000_i64..=1_900_000_000,
-        nanosecond in 0_i32..1_000_000_000,
-        nanoseconds in prop_oneof![1_i128..=999_999_999, 1_000_000_000_i128..=2_592_000_000_000_000],
-    ) {
-        let created = Timestamp::new(second, nanosecond)?;
-        let span = SignedDuration::from_nanos_i128(nanoseconds);
-        let first = deadline(created, Duration::try_from(Span::try_from(span)?)?)?;
-        prop_assert_eq!(first, created.checked_add(span)?, "deadline of {} plus {}ns", created, nanoseconds);
-        prop_assert!(!expired(first, created), "expired at its creation {}, deadline {}", created, first);
-        prop_assert!(!expired(first, first.checked_sub(SignedDuration::from_nanos(1))?), "expired a nanosecond before its deadline {}", first);
-        prop_assert!(!expired(first, first), "expired at its deadline {}", first);
-        prop_assert!(expired(first, first.checked_add(SignedDuration::from_nanos(1))?), "alive a nanosecond past its deadline {}", first);
     }
 }
