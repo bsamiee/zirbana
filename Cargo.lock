@@ -1996,6 +1996,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-executor"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "nonempty-collections",
+ "zirbana-drivers",
+ "zirbana-planner",
+]
+
+[[package]]
 name = "zirbana-live-tests"
 version = "0.0.0"
 dependencies = [
@@ -2011,6 +2021,7 @@ dependencies = [
  "tokio",
  "zirbana-document",
  "zirbana-drivers",
+ "zirbana-executor",
  "zirbana-planner",
  "zirbana-resolver",
  "zirbana-types",
@@ -2023,6 +2034,7 @@ dependencies = [
  "bollard-stubs",
  "hex",
  "jiff 1.0.2",
+ "nonempty-collections",
  "quick-xml",
  "serde",
  "serde_jcs",

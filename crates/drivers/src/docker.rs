@@ -5,10 +5,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use bollard::Docker;
 use bollard::errors::Error;
-use bollard::models::{BuildInfo, ContainerInspectResponse};
-use bollard::query_parameters::{BuildImageOptions, BuilderVersion, ListContainersOptions};
-use bollard::{API_DEFAULT_VERSION, BollardRequest, Docker, body_full};
+use bollard::models::{BuildInfo, ContainerInspectResponse, ContainerSummary, ImageInspect, Network, NetworkCreateRequest};
+use bollard::query_parameters::{
+    BuildImageOptions, BuilderVersion, CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, RenameContainerOptions,
+};
+use bollard::{API_DEFAULT_VERSION, BollardRequest, body_full};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue};
@@ -16,9 +19,11 @@ use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
-use zirbana_planner::docker::network;
+use zirbana_planner::docker::{Change, Wanted, network};
 use zirbana_resolver::Os;
 use zirbana_types::Name;
+
+use self::probe::{Unready, ready};
 
 pub mod probe;
 
@@ -29,6 +34,15 @@ pub enum DriverError {
     /// computer's owner meets with the command that installs the release the engine pins (decision 200).
     #[error("{message}, and `curl -fsSL https://get.docker.com | sh -s -- --version 29.10.0` installs Docker 29.10.0, the release the engine pins")]
     Outdated { message: String },
+    /// A pull of an image by its tag gave another digest than the plan's, since the tag moved after `plan` read it (decision 217).
+    #[error("`{image}` is no longer at {digest}, the digest `plan` read for it")]
+    Moved { image: String, digest: String },
+    /// Docker's answer lacks a value its API requires: an image's digest from its registry, or a container's id.
+    #[error("Docker answered of `{subject}` with no value its API requires")]
+    Unanswered { subject: String },
+    /// A container started and not ready, which `apply` leaves as it is (decision 411).
+    #[error("`{name}` is not ready by its `keep.ready`: {reason}")]
+    Unready { name: String, reason: Unready },
     #[error(transparent)]
     Docker(Error),
 }
@@ -79,13 +93,80 @@ pub fn reached(socket: &Path) -> Result<Docker, Error> {
     Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 120, API_DEFAULT_VERSION)
 }
 
-/// Each container of a backend's `local`, found by the labels of its project's network: the project label alone, which each container of the
-/// project also holds (decisions 212 and 216).
-pub async fn observed(docker: &Docker, backend: &Name) -> Result<Vec<ContainerInspectResponse>, DriverError> {
-    let labels = network(backend).labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect();
-    let options = ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), labels)])), ..ListContainersOptions::default() };
-    let held = docker.list_containers(Some(options)).await?;
-    Ok(stream::iter(held.into_iter().filter_map(|held| held.id)).then(async |id| docker.inspect_container(&id, None).await).try_collect().await?)
+/// Each container and network of a backend's `local`, and every container Docker holds under a name of its project.
+///
+/// The first two are found by the labels of the project's network, its project label alone, which each container of the project also holds
+/// (decisions 212 and 216), and the third is listed by name, labelled or not, with no inspect. Docker reads a name filter as a pattern, where `.`
+/// stands for any character, so that listing holds each name of the project, and the planner compares whole names.
+pub async fn observed(docker: &Docker, backend: &Name) -> Result<(Vec<ContainerInspectResponse>, Vec<Network>, Vec<ContainerSummary>), DriverError> {
+    let NetworkCreateRequest { name, labels, .. } = network(backend);
+    let filters = Some(HashMap::from([("label".to_owned(), labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect())]));
+    let listed = async |by| docker.list_containers(Some(ListContainersOptions { all: true, filters: by, ..ListContainersOptions::default() })).await;
+    let held = listed(filters.clone()).await?;
+    let containers = stream::iter(held.into_iter().filter_map(|held| held.id)).then(async |id| docker.inspect_container(&id, None).await).try_collect().await?;
+    let named = listed(Some(HashMap::from([("name".to_owned(), vec![format!("^/{name}.")])]))).await?;
+    Ok((containers, docker.list_networks(Some(ListNetworksOptions { filters })).await?, named))
+}
+
+/// The digest an image reference names: its pin's own, or the one the registry resolves its tag to at `plan` (decision 217).
+///
+/// A reference holds its pin after its one `@`, which no name or tag holds.
+pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError> {
+    match image.rsplit_once('@') {
+        Some((_, digest)) => Ok(digest.to_owned()),
+        None => docker.inspect_registry_image(image, None).await?.descriptor.digest.ok_or_else(|| DriverError::Unanswered { subject: image.to_owned() }),
+    }
+}
+
+/// Carries out one change of a plan of `local` from the planner's own value, its bodies sent as the planner wrote them (decision 428).
+///
+/// A recreate follows Compose's order: the new container is created as `<id12>_<name>` beside the old, which is stopped, removed, and replaced
+/// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout.
+pub async fn changed(docker: &Docker, change: Change) -> Result<(), DriverError> {
+    let removed = async |name: &str| {
+        docker.stop_container(name, None).await?;
+        docker.remove_container(name, Some(RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() })).await
+    };
+    let created = async |name: String, wanted: &Wanted| docker.create_container(Some(CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() }), wanted.body.clone()).await;
+    // A container `apply` starts is gated on its `ready` before the step that holds it ends.
+    let started = async |wanted: &Wanted| {
+        if wanted.started {
+            docker.start_container(&wanted.name, None).await?;
+            ready(docker, wanted).await?;
+        }
+        Ok(())
+    };
+    match change {
+        // Pulled where Docker holds it at no repository digest of `digest`, its progress streamed, and the digest it then holds checked (decision 217).
+        Change::Pull { image, digest } => {
+            let held = |inspected: &ImageInspect| inspected.repo_digests.iter().flatten().any(|held| held.rsplit_once('@').is_some_and(|(_, held)| *held == *digest));
+            match docker.inspect_image(&image).await {
+                Ok(inspected) if held(&inspected) => Ok(()),
+                Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {
+                    docker.create_image(Some(CreateImageOptions { from_image: Some(image.clone()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+                    held(&docker.inspect_image(&image).await?).ok_or(DriverError::Moved { image, digest })
+                }
+                Err(source) => Err(source.into()),
+            }
+        }
+        Change::CreateNetwork(network) => Ok(docker.create_network(network).await.map(drop)?),
+        Change::RemoveNetwork { name } => Ok(docker.remove_network(&name).await?),
+        Change::Create(wanted) => {
+            created(wanted.name.clone(), &wanted).await?;
+            started(&wanted).await
+        }
+        Change::Recreate(wanted) => {
+            let id = docker.inspect_container(&wanted.name, None).await?.id.ok_or_else(|| DriverError::Unanswered { subject: wanted.name.clone() })?;
+            let beside = format!("{}_{}", id.get(..12).unwrap_or(&id), wanted.name);
+            created(beside.clone(), &wanted).await?;
+            removed(&wanted.name).await?;
+            docker.rename_container(&beside, RenameContainerOptions { name: wanted.name.clone() }).await?;
+            started(&wanted).await
+        }
+        Change::Update { name, body } => Ok(docker.update_container(&name, body).await?),
+        Change::Unchanged { name: _ } => Ok(()),
+        Change::Remove { name } => Ok(removed(&name).await?),
+    }
 }
 
 /// Builds an image under `BuildKit` from the Dockerfile the engine holds in memory, sent as the whole body of `/build` with no session.

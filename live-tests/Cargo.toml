@@ -11,6 +11,7 @@ workspace = true
 [dev-dependencies]
 zirbana-document.workspace = true
 zirbana-drivers.workspace = true
+zirbana-executor.workspace = true
 zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true

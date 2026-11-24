@@ -4,18 +4,21 @@
 //! Interface these tests are written against, in `zirbana_planner::docker`, over `bollard_stubs::models`:
 //! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: Os, digest: &str) -> Result<Wanted, _>`: the name and
 //!   create body of one resolved container of `local`, pulled at `digest`
-//! - `Wanted { name: String, body: ContainerCreateBody }`
+//! - `Wanted { name: String, body: ContainerCreateBody, started: bool }`
 //! - `config_hash(body: &ContainerCreateBody) -> Result<String, _>`: decisions 214 and 215 of `DESIGN.md` section 16
 //! - `network(backend: &Name) -> NetworkCreateRequest`: the bridge network of `local`
-//! - `planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse]) -> Vec<Change>`: one change per container, in no stated order
-//! - `Change::{Create(Wanted), Recreate(Wanted), Update { name: String, body: ContainerUpdateBody }, Unchanged { name: String }, Remove { name: String }}`, each `name` a Docker name with no `/`
+//! - `planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network], listed: &[ContainerSummary]) -> Result<[Vec<Change>; 3], NEVec<HeldError>>`:
+//!   the changes in three steps, each run after the one before it ends, in no stated order inside a step, or each wanted name a container outside the
+//!   project holds
+//! - `HeldError { name: String, id: String }`, `id` the holder's first 12 digits
+//! - `Change::{Pull { image: String, digest: String }, CreateNetwork(NetworkCreateRequest), RemoveNetwork { name: String }, Create(Wanted), Recreate(Wanted),
+//!   Update { name: String, body: ContainerUpdateBody }, Unchanged { name: String }, Remove { name: String }}`, each `name` a Docker name with no `/`
 //! - Each error implements `core::error::Error`, `Wanted` derives `Debug`, `Clone`, and `PartialEq`, and `Change` derives `Debug` and `PartialEq`
 //!
 //! A refusal of a `ready.within` past 2^53 − 1 nanoseconds (decision 359) is the resolver's, tested in `resolver.rs`, and a resource no container of
 //! `local` states, so the plan updates a restart policy alone in place.
 //!
 //! Left open by the specs, and tested nowhere here:
-//! - Whether the plan names the network decision 380 wants while one container joins it, and removes with its last, and in what form
 //! - The `zirbana.deadline` label of an expiring container (decision 226), which needs a clock that `wanted` does not take
 //! - A `ready.within` below the 1 millisecond floor of Docker's health check
 //! - A held container of a wanted row under the temporary name of an interrupted recreate (decision 213)
@@ -26,8 +29,8 @@ use core::slice;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig,
-    PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
+    NetworkingConfig, PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum,
 };
 use proptest::collection::{btree_map, hash_map, vec};
 use proptest::option;
@@ -37,7 +40,7 @@ use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_document::{Container, Document, DocumentError, decoded};
-use zirbana_planner::docker::{Change, Wanted, config_hash, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Wanted, config_hash, network, planned, wanted};
 use zirbana_resolver::{Keep, Os, resolved};
 use zirbana_types::Name;
 
@@ -155,17 +158,35 @@ fn stranger(project: Option<&str>, name: &str) -> ContainerInspectResponse {
     }
 }
 
-/// Changes in one order, by the name each acts on, since no line orders a plan.
+/// A network as Docker lists it: its name and labels, `zirbana.project` set to a project where it carries one.
+fn listed(project: Option<&str>, name: &str) -> Network {
+    Network { name: Some(name.to_owned()), driver: Some("bridge".to_owned()), labels: Some(project.map_or_else(HashMap::new, |project| labels([("zirbana.project", project)]))), ..Network::default() }
+}
+
+/// Changes in one order, by the image or name each acts on, since no line orders the changes of a step.
 fn sorted(mut changes: Vec<Change>) -> Vec<Change> {
     changes.sort_by_cached_key(|change| match change {
+        Change::Pull { image, digest: _ } => image.clone(),
+        Change::CreateNetwork(network) => network.name.clone(),
         Change::Create(wanted) | Change::Recreate(wanted) => wanted.name.clone(),
-        Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
+        Change::RemoveNetwork { name } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
     });
     changes
 }
 
-/// The plan of backend `tools` for these wanted and observed containers, settled.
-fn plan(wanted: &[Wanted], observed: &[ContainerInspectResponse]) -> Result<Vec<Change>, Box<dyn Error>> { Ok(sorted(planned(&Name::try_new("tools")?, wanted, observed))) }
+/// The steps of backend `tools` for these wanted and observed containers and these listed networks, each settled.
+fn steps(wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network]) -> Result<[Vec<Change>; 3], Box<dyn Error>> {
+    Ok(planned(&Name::try_new("tools")?, wanted, observed, networks, &[]).map_err(|held| format!("refused: {held:?}"))?.map(sorted))
+}
+
+/// The network of backend `tools` as Docker lists it.
+fn listed_network() -> Network { listed(Some("tools.local"), "zirbana.tools.local") }
+
+/// The changes of backend `tools` for these wanted and observed containers, with its network held, across its steps, settled.
+fn plan(wanted: &[Wanted], observed: &[ContainerInspectResponse]) -> Result<Vec<Change>, Box<dyn Error>> { Ok(sorted(steps(wanted, observed, &[listed_network()])?.into_iter().flatten().collect())) }
+
+/// The pull of `<image>` at `DIGEST`, which each create and recreate of these tests runs.
+fn pull() -> Change { Change::Pull { image: "<image>".to_owned(), digest: DIGEST.to_owned() } }
 
 /// The one update a plan names: its container, its restart policy as Docker reads it, and the rest of its body.
 fn updated(changes: &[Change]) -> Result<(String, (Option<RestartPolicyNameEnum>, i64), ContainerUpdateBody), Box<dyn Error>> {
@@ -385,8 +406,9 @@ fn backend_names_each_container_its_project_label_its_network_and_its_plan() -> 
     assert_eq!(label(&shop.body, "zirbana.project")?, "shop.local", "DESIGN [212]");
     assert_eq!(shop.body.networking_config, Some(aliased("zirbana.shop.local", "search")), "DESIGN [213]");
     let observed = [holding(&shop), stranger(Some("shop.local"), "zirbana.shop.local.old"), stranger(Some("tools.local"), "zirbana.tools.local.old")];
-    let want = sorted(vec![Change::Unchanged { name: "zirbana.shop.local.search".to_owned() }, Change::Remove { name: "zirbana.shop.local.old".to_owned() }]);
-    assert_eq!(sorted(planned(&Name::try_new("shop")?, slice::from_ref(&shop), &observed)), want, "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`");
+    let networks = [listed(Some("shop.local"), "zirbana.shop.local"), listed_network()];
+    let want = [vec![Change::Remove { name: "zirbana.shop.local.old".to_owned() }], vec![Change::Unchanged { name: "zirbana.shop.local.search".to_owned() }], vec![]];
+    assert_eq!(planned(&Name::try_new("shop")?, slice::from_ref(&shop), &observed, &networks, &[]), Ok(want), "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`");
     Ok(())
 }
 
@@ -514,8 +536,20 @@ fn exec_probe_is_a_health_check_whose_start_period_is_its_time(#[case] fields: &
 #[case::tcp(r#","keep":{"ready":{"tcp":8080}}"#)]
 #[case::http(r#","keep":{"ready":{"http":":8080/health"}}"#)]
 fn probe_through_the_helper_states_no_health_check(#[case] fields: &str) -> Result<(), Box<dyn Error>> {
+    let wanted = search(fields, Os::Linux)?;
     // DESIGN [381] and [223]: the helper probes `{ tcp }` and `{ http }`, and the image's own check runs as its author wrote it.
-    assert_eq!(search(fields, Os::Linux)?.body.healthcheck, None, "fields: {fields}");
+    assert_eq!(wanted.body.healthcheck, None, "fields: {fields}");
+    let namespace = wanted.helper.and_then(|helper| helper.host_config).and_then(|host| host.network_mode);
+    assert_eq!(namespace.as_deref(), Some("container:zirbana.tools.local.search"), "DESIGN [223]: the helper runs in the network namespace of the container it probes, fields: {fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::none("")]
+#[case::exec(r#","keep":{"ready":{"exec":["true"]}}"#)]
+fn container_whose_ready_docker_checks_or_that_states_none_takes_no_helper(#[case] fields: &str) -> Result<(), Box<dyn Error>> {
+    // DESIGN [221] and [381]: Docker's health check holds `{ exec }`, and a container that states no `ready` is ready once started.
+    assert_eq!(search(fields, Os::Linux)?.helper, None, "fields: {fields}");
     Ok(())
 }
 
@@ -543,7 +577,7 @@ fn network_of_local_is_a_bridge_labelled_by_its_project_alone(#[case] backend: &
 #[test]
 fn container_docker_lacks_is_created() -> Result<(), Box<dyn Error>> {
     let search = search("", Os::Linux)?;
-    assert_eq!(plan(slice::from_ref(&search), &[])?, vec![Change::Create(search)], "DESIGN [218]: a wanted container with no observed one");
+    assert_eq!(plan(slice::from_ref(&search), &[])?, vec![pull(), Change::Create(search)], "DESIGN [217] and [218]: a wanted container with no observed one, and the image it runs");
     Ok(())
 }
 
@@ -611,7 +645,7 @@ fn container_whose_labels_differ_or_whose_limit_no_update_clears_is_created_agai
     let search = search("", Os::Linux)?;
     let held = observed(holding(&search));
     // DESIGN [218] and 07.1: an absent label differs from every wanted one, no update clears a limit, and a recreate takes the restart policy with every other field.
-    assert_eq!(plan(slice::from_ref(&search), slice::from_ref(&held))?, vec![Change::Recreate(search)], "held: {held:?}");
+    assert_eq!(plan(slice::from_ref(&search), slice::from_ref(&held))?, vec![pull(), Change::Recreate(search)], "held: {held:?}");
     Ok(())
 }
 
@@ -646,8 +680,12 @@ fn container_outside_its_own_project_is_never_planned(#[case] project: Option<&s
 #[test]
 fn every_container_of_its_project_is_removed_when_no_row_is_left() -> Result<(), Box<dyn Error>> {
     let (search, cache) = (named("search")?, named("cache")?);
-    let want = vec![Change::Remove { name: "zirbana.tools.local.cache".to_owned() }, Change::Remove { name: "zirbana.tools.local.search".to_owned() }];
-    // DESIGN [219]: a merge that deletes every row ends every container of its project.
+    let want = vec![
+        Change::RemoveNetwork { name: "zirbana.tools.local".to_owned() },
+        Change::Remove { name: "zirbana.tools.local.cache".to_owned() },
+        Change::Remove { name: "zirbana.tools.local.search".to_owned() },
+    ];
+    // DESIGN [219] and [380]: a merge that deletes every row ends every container of its project, and its network with them.
     assert_eq!(plan(&[], &[holding(&search), holding(&cache)])?, want, "two held containers and no row");
     Ok(())
 }
@@ -658,13 +696,110 @@ fn each_container_is_planned_on_its_own() -> Result<(), Box<dyn Error>> {
     let observed =
         [holding(&search), relabelled(holding(&index), "zirbana.image", MOVED), stranger(Some("tools.local"), "zirbana.tools.local.old"), stranger(Some("shop.local"), "zirbana.tools.local.foreign")];
     let want = sorted(vec![
+        pull(),
         Change::Create(cache.clone()),
         Change::Recreate(index.clone()),
         Change::Unchanged { name: "zirbana.tools.local.search".to_owned() },
         Change::Remove { name: "zirbana.tools.local.old".to_owned() },
     ]);
-    // DESIGN [218] and [219]: one held as wanted, one missing, one pulled at another digest, an orphan, and another project's container.
+    // DESIGN [218] and [219]: one held as wanted, one missing, one pulled at another digest, an orphan, and another project's container, with one pull
+    // for the image both created ones run.
     assert_eq!(plan(&[search, cache, index], &observed)?, want, "four kinds of change and one container left alone");
+    Ok(())
+}
+
+// --- [STEPS]
+
+#[test]
+fn network_and_image_come_before_the_first_container_of_a_project() -> Result<(), Box<dyn Error>> {
+    let search = search("", Os::Linux)?;
+    let want = [vec![pull(), Change::CreateNetwork(network(&Name::try_new("tools")?))], vec![Change::Create(search.clone())], vec![]];
+    // DESIGN [213] and [380]: a create names the network its body joins, and runs the image its label names, so both exist before it.
+    assert_eq!(steps(slice::from_ref(&search), &[], &[])?, want, "one wanted container, and Docker holding nothing");
+    Ok(())
+}
+
+#[test]
+fn removal_frees_a_name_before_a_create_and_the_network_goes_after_its_last_container() -> Result<(), Box<dyn Error>> {
+    let (search, cache) = (named("search")?, named("cache")?);
+    let networks = [listed_network()];
+    let replaced = [vec![pull(), Change::Remove { name: "zirbana.tools.local.search".to_owned() }], vec![Change::Create(cache.clone())], vec![]];
+    // DESIGN [213] and [219]: an orphan holding a name is removed in the step before any create.
+    assert_eq!(steps(slice::from_ref(&cache), &[stranger(Some("tools.local"), "zirbana.tools.local.search")], &networks)?, replaced, "`cache` wanted where an orphan is held");
+    let emptied = [vec![Change::Remove { name: "zirbana.tools.local.search".to_owned() }], vec![], vec![Change::RemoveNetwork { name: "zirbana.tools.local".to_owned() }]];
+    // DESIGN [380]: a network is wanted while one wanted container joins it, and Docker refuses to remove one a container still joins.
+    assert_eq!(steps(&[], &[holding(&search)], &networks)?, emptied, "no row, one held container and its network");
+    Ok(())
+}
+
+#[rstest]
+#[case::its_own_under_another_name(Some("tools.local"), "zirbana.tools.local.old", true)]
+#[case::another_backend(Some("shop.local"), "zirbana.shop.local", false)]
+#[case::a_project_its_own_begins(Some("tools.local.extra"), "zirbana.tools.local.extra", false)]
+#[case::no_label(None, "zirbana.tools.local.old", false)]
+fn network_of_its_own_project_no_container_joins_is_removed_and_no_other_is_planned(#[case] project: Option<&str>, #[case] name: &str, #[case] removed: bool) -> Result<(), Box<dyn Error>> {
+    let search = search("", Os::Linux)?;
+    let networks = [listed_network(), listed(project, name)];
+    let last = if removed { vec![Change::RemoveNetwork { name: name.to_owned() }] } else { vec![] };
+    let want = [vec![], vec![Change::Unchanged { name: "zirbana.tools.local.search".to_owned() }], last];
+    // DESIGN [216] and [219]: a network belongs to the project its label names whole, and the one network a project wants is named for it.
+    assert_eq!(steps(slice::from_ref(&search), &[holding(&search)], &networks)?, want, "network {name} of project {project:?}");
+    Ok(())
+}
+
+#[test]
+fn containers_running_one_image_take_one_pull_and_an_update_takes_none() -> Result<(), Box<dyn Error>> {
+    let (search, cache, index) = (named("search")?, named("cache")?, wanted_of(&document("tools", r#"{"id":"container:index","image":"<other>"}"#)?, Os::Linux, MOVED)?);
+    let held = rehosted(holding(&index), |host| HostConfig { restart_policy: None, ..host });
+    let policy = RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: Some(0) };
+    let update = Change::Update { name: "zirbana.tools.local.index".to_owned(), body: ContainerUpdateBody { restart_policy: Some(policy), ..ContainerUpdateBody::default() } };
+    let want = [vec![pull()], sorted(vec![Change::Create(cache.clone()), Change::Create(search.clone()), update]), vec![]];
+    // DESIGN [217]: one pull per image and digest a create runs, and none for `<other>` at `MOVED`, which a container updated in place runs.
+    assert_eq!(steps(&[search, cache, index], &[held], &[listed_network()])?, want, "two creates of `<image>` and one update");
+    Ok(())
+}
+
+/// A container as Docker lists it under a name, with these labels.
+fn summary(name: &str, id: &str, labels: HashMap<String, String>) -> ContainerSummary {
+    ContainerSummary { id: Some(id.to_owned()), names: Some(vec![format!("/{name}")]), labels: Some(labels), ..ContainerSummary::default() }
+}
+
+#[rstest]
+#[case::no_label(HashMap::new())]
+#[case::another_project(labels([("zirbana.project", "shop.local"), ("zirbana.name", "container:search")]))]
+#[case::its_name_label_alone(labels([("zirbana.name", "container:search")]))]
+fn wanted_name_a_container_outside_its_project_holds_fails_the_plan_naming_that_container(#[case] labelled: HashMap<String, String>) -> Result<(), Box<dyn Error>> {
+    let wanted = [named("search")?, named("cache")?];
+    let id = "48468e13a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
+    let listed = [summary("zirbana.tools.local.search", id, labelled.clone()), summary("zirbana.tools.local.other", "77aa", HashMap::new())];
+    let want = HeldError { name: "zirbana.tools.local.search".to_owned(), id: "48468e13a0b1".to_owned() };
+    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &listed).map_err(|held| held.into_iter().collect::<Vec<_>>());
+    // A name held outside the project is refused before any change, naming its holder, and a held name no row wants is left as it is.
+    assert_eq!(refused, Err(vec![want]), "`search` held by a container labelled {labelled:?}");
+    let words = "the container name `/zirbana.tools.local.search` is held by container `48468e13a0b1`, which the engine did not make: remove or rename it, and run again";
+    assert_eq!(HeldError { name: "zirbana.tools.local.search".to_owned(), id: "48468e13a0b1".to_owned() }.to_string(), words, "Docker's own words for a held name");
+    Ok(())
+}
+
+#[test]
+fn wanted_name_its_own_project_holds_is_planned_from_what_is_observed() -> Result<(), Box<dyn Error>> {
+    let search = search("", Os::Linux)?;
+    let held = holding(&search);
+    let listed = [summary("zirbana.tools.local.search", "id-zirbana.tools.local.search", held.config.clone().and_then(|config| config.labels).unwrap_or_default())];
+    let want = [vec![], vec![Change::Unchanged { name: "zirbana.tools.local.search".to_owned() }], vec![]];
+    // The container the engine made under its project's label holds its own name.
+    assert_eq!(planned(&Name::try_new("tools")?, slice::from_ref(&search), &[held], &[listed_network()], &listed), Ok(want), "`search` held as wanted");
+    Ok(())
+}
+
+#[rstest]
+#[case::boot_by_default("", true)]
+#[case::boot_stated(r#","keep":{"start":"boot"}"#, true)]
+#[case::manual(r#","keep":{"start":"manual","restart":"always"}"#, false)]
+#[case::ephemeral(r#","lifetime":"ephemeral""#, false)]
+fn container_starts_once_created_where_its_start_is_boot(#[case] fields: &str, #[case] started: bool) -> Result<(), Box<dyn Error>> {
+    // DESIGN [405] and [406]: `'manual'` is created and left stopped, an ephemeral container among them by its default.
+    assert_eq!(search(fields, Os::Linux)?.started, started, "fields: {fields}");
     Ok(())
 }
 

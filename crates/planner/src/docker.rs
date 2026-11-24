@@ -1,19 +1,22 @@
 //! Each container of `local` on Docker, over Docker's own models.
 //!
 //! Its name and create body, the config hash its labels carry, the bridge network of its project, and the changes that bring what a driver observed
-//! to what is wanted.
+//! to what is wanted, in the steps that carry them out.
 
 use core::iter;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use bollard_stubs::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, NetworkCreateRequest, NetworkingConfig, RestartPolicy,
-    RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Network, NetworkCreateRequest,
+    NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
+use nonempty_collections::NEVec;
 use sha2::{Digest as _, Sha256};
 use zirbana_document::Container;
 use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Attempts, ExecProbe, Lifetime, Name, Ready, Restart, Stop};
+use zirbana_types::{Attempts, ExecProbe, Lifetime, Name, Ready, Restart, Start, Stop};
+
+use crate::probe::helper;
 
 const PROJECT: &str = "zirbana.project";
 const CONFIG_HASH: &str = "zirbana.config-hash";
@@ -27,11 +30,36 @@ pub struct Wanted {
     /// Docker's name for it, with no `/`.
     pub name: String,
     pub body: ContainerCreateBody,
+    /// Whether `apply` starts it once created, which its `start` of `'boot'` states and `'manual'` leaves to a stated act (decision 405).
+    pub started: bool,
+    /// The create body of the helper that probes its `{ http }` or `{ tcp }` once it starts, where its `ready` is one (decision 223).
+    pub helper: Option<ContainerCreateBody>,
 }
 
-/// What a plan does to one container, each `name` Docker's with no `/`.
+/// A wanted container's name that Docker holds under a container outside its project.
+///
+/// The engine neither removes nor renames that container, since it changes nothing it did not make (`DESIGN.md` section 13 and decision 219).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the container name `/{name}` is held by container `{id}`, which the engine did not make: remove or rename it, and run again")]
+pub struct HeldError {
+    /// Docker's name for the wanted container, with no `/`.
+    pub name: String,
+    /// The first 12 digits of the holder's id, as Docker prints one.
+    pub id: String,
+}
+
+/// What a plan does to one image, network, or container, each `name` Docker's with no `/`.
 #[derive(Debug, PartialEq)]
 pub enum Change {
+    /// The image a create runs, held at the digest its label names, which the driver pulls where Docker holds it at no such digest.
+    Pull {
+        image: String,
+        digest: String,
+    },
+    CreateNetwork(NetworkCreateRequest),
+    RemoveNetwork {
+        name: String,
+    },
     Create(Wanted),
     Recreate(Wanted),
     /// Its restart policy, which Docker changes in place.
@@ -49,7 +77,7 @@ pub enum Change {
 
 /// The name and create body of one resolved container of `local`, pulled at `digest`, under the defaults of `DESIGN.md` sections 07.1 and 08.2.
 pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &str) -> Result<Wanted, serde_json::Error> {
-    let Container { id, image, command, env, lifetime, keep: Keep { start: _, restart, attempts, ready, stop: Stop { signal, within: stop } }, port: _, on: _ } = container;
+    let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port: _, on: _ } = container;
     let (project, network) = (project(backend), network(backend).name);
     let (renew, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),
@@ -106,7 +134,7 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &
     let name = format!("zirbana.{project}.{}", id.name);
     let labels = [(PROJECT, project), ("zirbana.name", id.to_string()), (CONFIG_HASH, config_hash(&body)?), (IMAGE, digest.to_owned()), (LIFETIME, lifetime.to_string())];
     let labels = iter::chain(labels, renew.map(|renew| (RENEW, renew.to_string()))).map(|(key, value)| (key.to_owned(), value)).collect();
-    Ok(Wanted { name, body: ContainerCreateBody { labels: Some(labels), ..body } })
+    Ok(Wanted { name, body: ContainerCreateBody { labels: Some(labels), ..body }, started: *start == Start::Boot, helper: helper(backend, container) })
 }
 
 /// SHA-256 in lowercase hex over the RFC 8785 bytes of a create body, its labels, its restart policy, and each resource Docker changes in place
@@ -123,16 +151,31 @@ pub fn network(backend: &Name) -> NetworkCreateRequest {
     NetworkCreateRequest { name: format!("zirbana.{project}"), driver: Some("bridge".to_owned()), labels: Some(HashMap::from([(PROJECT.to_owned(), project)])), ..NetworkCreateRequest::default() }
 }
 
-/// One change per wanted container and per container of the backend's project that none wants, from what a driver observed (decisions 218 and 219).
+/// The changes that bring what a driver observed of a backend's project to what is wanted, in three steps, each run after the one before it ends
+/// (decisions 213, 218, 219, and 380).
+///
+/// The first pulls each image a create runs, creates the project's network where one wanted container joins it and Docker holds none, and
+/// removes each container of the project that no row wants, which frees its name. The second creates, recreates, or updates each wanted
+/// container, or leaves it as it is. The third removes each network of the project that no wanted container joins, once nothing of the project
+/// is attached to it.
+///
+/// `listed` holds every container Docker holds under a name of the project, labelled or not, and a wanted name one of them holds outside the
+/// project fails the plan.
 ///
 /// A held container differs by its labels or by a limit no update clears, which recreates it, or by its restart policy, which an update changes in
 /// place. No container of `local` states a resource, so each resource Docker holds past the zero it reports for an unset one is such a limit.
-#[must_use]
-pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse]) -> Vec<Change> {
+pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network], listed: &[ContainerSummary]) -> Result<[Vec<Change>; 3], NEVec<HeldError>> {
     // Docker's name for a held container, which its inspection writes after a `/`.
     fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
     fn label<'held>(held: &'held ContainerInspectResponse, key: &str) -> Option<&'held String> { held.config.as_ref()?.labels.as_ref()?.get(key) }
-    let project = project(backend);
+    let (project, network) = (project(backend), network(backend));
+    let refused = wanted.iter().filter_map(|wanted| {
+        let holder = listed.iter().find(|held| held.names.iter().flatten().any(|name| name.trim_start_matches('/') == wanted.name))?;
+        // Docker lists every container with its id.
+        let id = holder.id.as_deref()?;
+        (holder.labels.as_ref().and_then(|labels| labels.get(PROJECT)) != Some(&project)).then(|| HeldError { name: wanted.name.clone(), id: id.get(..12).unwrap_or(id).to_owned() })
+    });
+    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)?;
     let kept = wanted.iter().map(|wanted| {
         let Some(held) = observed.iter().find(|held| named(held) == Some(wanted.name.as_str())) else { return Change::Create(wanted.clone()) };
         let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW].into_iter().any(|key| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
@@ -143,13 +186,23 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
             (false, false) => Change::Update { name: wanted.name.clone(), body: ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() } },
         }
     });
+    let kept = kept.collect::<Vec<_>>();
+    // One pull per image and digest, in their order (rule 11 of `STANDARD.md` section 02).
+    let pulls = kept.iter().filter_map(|change| match change {
+        Change::Create(made) | Change::Recreate(made) => made.body.image.clone().zip(made.body.labels.as_ref()?.get(IMAGE).cloned()),
+        Change::Pull { .. } | Change::CreateNetwork(_) | Change::RemoveNetwork { .. } | Change::Update { .. } | Change::Unchanged { .. } | Change::Remove { .. } => None,
+    });
+    let pulls = pulls.collect::<BTreeSet<_>>().into_iter().map(|(image, digest)| Change::Pull { image, digest });
+    let ours = networks.iter().filter(|held| held.labels.as_ref().and_then(|labels| labels.get(PROJECT)) == Some(&project)).filter_map(|held| held.name.clone());
+    let (joined, unjoined) = ours.partition::<Vec<_>, _>(|name| !wanted.is_empty() && *name == network.name);
+    let created = (!wanted.is_empty() && joined.is_empty()).then_some(Change::CreateNetwork(network));
     let orphans = observed.iter().filter(|held| label(held, PROJECT) == Some(&project)).filter_map(named);
     let orphans = orphans.filter(|name| wanted.iter().all(|wanted| wanted.name != *name)).map(|name| Change::Remove { name: name.to_owned() });
-    kept.chain(orphans).collect()
+    Ok([pulls.chain(created).chain(orphans).collect(), kept, unjoined.into_iter().map(|name| Change::RemoveNetwork { name }).collect()])
 }
 
 /// `<backend>.local`, the project of a backend's `local` (decision 212).
-fn project(backend: &Name) -> String { format!("{backend}.local") }
+pub(crate) fn project(backend: &Name) -> String { format!("{backend}.local") }
 
 /// Reads over each resource field of `ContainerUpdateBody`, which Docker changes in place of a host config beside its restart policy.
 macro_rules! resources {

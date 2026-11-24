@@ -5,26 +5,26 @@
 //! will: the project's network and the container of `wanted`, named `zirbana.zirbana-trial-<case>.local.search`, from `traefik/whoami`, an image
 //! with no shell that serves HTTP on port 80. A container `zirbana-trial-<case>-ports` in the same namespace serves the other port kinds of
 //! `research/ready-probes.md` section 02 row [20]: 9002 accepts and closes, 9003 resets after it accepts, 9006 opens 3 seconds after its start,
-//! and 9009 holds nothing. The case removes both containers and the network before it asserts. The helper removes itself, or the driver removes
-//! it when the probed container exits first.
+//! and 9009 holds nothing. The case removes both containers and the network before it asserts. The driver removes the helper on every path out
+//! of its start.
 
 use core::error::Error;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
-use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, RemoveContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
 use rstest::rstest;
 use tokio::process::Command;
 use tokio::time;
 use zirbana_document::decoded;
 use zirbana_drivers::docker::probe::{Unready, ready};
-use zirbana_drivers::docker::reached;
+use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_planner::docker::{network, wanted};
-use zirbana_planner::probe::helper;
 use zirbana_resolver::{Os, resolved};
 
 /// `traefik/whoami` by the digest Docker Hub served on 2026-11-24.
@@ -39,6 +39,18 @@ enum Gate {
     Failed(i64),
     Exited,
     Unhealthy,
+    /// Docker refused a call with this status.
+    Refused(u16),
+}
+
+/// When a case stops the probed container.
+#[derive(Debug, Clone, Copy)]
+enum Stop {
+    Never,
+    /// Before its gate, so its helper cannot join its namespace.
+    Before,
+    /// Two seconds into its gate.
+    During,
 }
 
 /// The socket of the daemon the `docker` program reaches.
@@ -50,8 +62,9 @@ async fn socket() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 /// Makes the container `search` of backend `zirbana-trial-<case>` whose `keep.ready` is `ready`, with the server of the other ports in its
-/// namespace, waits on its gate while `stopped` runs beside it, and removes all it made.
-async fn gated(docker: &Docker, case: &str, stated: &str, stopped: bool) -> Result<Gate, Box<dyn Error>> {
+/// namespace, stops it as `stop` states, waits on its gate, and removes all it made, answering the gate and how many helpers Docker still
+/// held in that namespace once it ended.
+async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<(Gate, usize), Box<dyn Error>> {
     let backend = format!("zirbana-trial-{case}");
     let document =
         format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{{"id":"container:search","image":"{WHOAMI}","keep":{{"ready":{stated}}}}}]}}}}"#, env!("CARGO_PKG_VERSION"));
@@ -73,56 +86,69 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stopped: bool) -> Resu
         docker.start_container(&wanted.name, None).await?;
         docker.create_container(Some(CreateContainerOptions { name: Some(ports.clone()), ..CreateContainerOptions::default() }), server).await?;
         docker.start_container(&ports, None).await?;
+        let stopped = || docker.stop_container(&wanted.name, None);
+        if matches!(stop, Stop::Before) {
+            stopped().await?;
+        }
         let stopping = async {
-            if stopped {
+            if matches!(stop, Stop::During) {
                 time::sleep(Duration::from_secs(2)).await;
-                docker.stop_container(&wanted.name, None).await?;
+                stopped().await?;
             }
             Ok::<_, bollard::errors::Error>(())
         };
-        let (gate, halted) = tokio::join!(ready(docker, &wanted, helper(&document.backend, &container)), stopping);
+        let (gate, halted) = tokio::join!(ready(docker, &wanted), stopping);
         halted?;
-        Ok::<_, Box<dyn Error>>(gate)
+        // Docker names a namespace of another container by that container's id.
+        let namespace = format!("container:{}", docker.inspect_container(&wanted.name, None).await?.id.ok_or_else(|| io::Error::other("Docker named no id"))?);
+        let probes = HashMap::from([("label".to_owned(), vec!["zirbana.project=probe".to_owned()])]);
+        let helpers = docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(probes), ..ListContainersOptions::default() })).await?;
+        let left = helpers.iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_deref()) == Some(namespace.as_str())).count();
+        Ok::<_, Box<dyn Error>>((gate, left))
     };
     let gate = made.await;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let removed = (docker.remove_container(&ports, forced()).await, docker.remove_container(&wanted.name, forced()).await, docker.remove_network(&network(&document.backend).name).await);
-    let gate = gate?;
+    let (gate, left) = gate?;
     removed.0?;
     removed.1?;
     removed.2?;
     match gate {
-        Ok(()) => Ok(Gate::Ready),
-        Err(Unready::Failed { code }) => Ok(Gate::Failed(code)),
-        Err(Unready::Exited) => Ok(Gate::Exited),
-        Err(Unready::Unhealthy(_)) => Ok(Gate::Unhealthy),
-        Err(Unready::Driver(error)) => Err(error.into()),
+        Ok(()) => Ok((Gate::Ready, left)),
+        Err(DriverError::Unready { name: _, reason: Unready::Failed { code } }) => Ok((Gate::Failed(code), left)),
+        Err(DriverError::Unready { name: _, reason: Unready::Exited }) => Ok((Gate::Exited, left)),
+        Err(DriverError::Unready { name: _, reason: Unready::Unhealthy }) => Ok((Gate::Unhealthy, left)),
+        Err(DriverError::Docker(bollard::errors::Error::DockerResponseServerError { status_code, message: _ })) => Ok((Gate::Refused(status_code), left)),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[rstest]
-#[case::tcp_open("ready-tcp-open", r#"{"tcp":80,"within":"10s"}"#, false, Gate::Ready)]
-#[case::tcp_accepts_and_closes("ready-tcp-closes", r#"{"tcp":9002,"within":"10s"}"#, false, Gate::Ready)]
-#[case::tcp_resets("ready-tcp-resets", r#"{"tcp":9003,"within":"10s"}"#, false, Gate::Ready)]
-#[case::tcp_opens_late("ready-tcp-late", r#"{"tcp":9006,"within":"10s"}"#, false, Gate::Ready)]
+#[case::tcp_open("ready-tcp-open", r#"{"tcp":80,"within":"10s"}"#, Stop::Never, Gate::Ready)]
+#[case::tcp_accepts_and_closes("ready-tcp-closes", r#"{"tcp":9002,"within":"10s"}"#, Stop::Never, Gate::Ready)]
+#[case::tcp_resets("ready-tcp-resets", r#"{"tcp":9003,"within":"10s"}"#, Stop::Never, Gate::Ready)]
+#[case::tcp_opens_late("ready-tcp-late", r#"{"tcp":9006,"within":"10s"}"#, Stop::Never, Gate::Ready)]
 // The loop's own `exit 1` once `within` ends (decision 409).
-#[case::tcp_holds_nothing("ready-tcp-nothing", r#"{"tcp":9009,"within":"3s"}"#, false, Gate::Failed(1))]
-#[case::http_answers("ready-http-answers", r#"{"http":":80/health","within":"10s"}"#, false, Gate::Ready)]
+#[case::tcp_holds_nothing("ready-tcp-nothing", r#"{"tcp":9009,"within":"3s"}"#, Stop::Never, Gate::Failed(1))]
+#[case::http_answers("ready-http-answers", r#"{"http":":80/health","within":"10s"}"#, Stop::Never, Gate::Ready)]
 // curl's 7, a refused connection, after its last retry (decision 408).
-#[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"3s"}"#, false, Gate::Failed(7))]
+#[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"3s"}"#, Stop::Never, Gate::Failed(7))]
 // curl's 56, a reset, from a port that accepts and closes with the request unread (`research/ready-probes.md` section 02 row [22]).
-#[case::http_unanswered("ready-http-unanswered", r#"{"http":":9002/health","within":"3s"}"#, false, Gate::Failed(56))]
+#[case::http_unanswered("ready-http-unanswered", r#"{"http":":9002/health","within":"3s"}"#, Stop::Never, Gate::Failed(56))]
+// A helper cannot join the namespace of a container that is not running, Docker's conflict (moby `daemon/container_operations.go:992`), and the
+// driver removes the helper whose start failed.
+#[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Stop::Before, Gate::Refused(409))]
 // The helper outlives the namespace it probes, so the driver removes it once the probed container exits (decision 410).
-#[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, true, Gate::Exited)]
+#[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, Stop::During, Gate::Exited)]
 // `CMD` runs the image's own program with no shell (decision 221).
-#[case::exec_healthy("ready-exec-healthy", r#"{"exec":["/whoami","-h"],"within":"10s"}"#, false, Gate::Ready)]
-#[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"3s"}"#, false, Gate::Unhealthy)]
+#[case::exec_healthy("ready-exec-healthy", r#"{"exec":["/whoami","-h"],"within":"10s"}"#, Stop::Never, Gate::Ready)]
+#[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"3s"}"#, Stop::Never, Gate::Unhealthy)]
 #[tokio::test]
-async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stopped: bool, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
+async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stop: Stop, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;
     for image in [WHOAMI, PORTS] {
         docker.create_image(Some(CreateImageOptions { from_image: Some(image.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
-    assert_eq!(Box::pin(gated(&docker, case, stated, stopped)).await?, gate, "gate of `{{ ready: {stated} }}`");
+    assert_eq!(Box::pin(gated(&docker, case, stated, stop)).await?, (gate, 0), "gate of `{{ ready: {stated} }}`, and no helper left in its namespace");
     Ok(())
 }

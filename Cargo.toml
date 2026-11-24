@@ -20,6 +20,7 @@ zirbana-catalog   = { path = "crates/catalog" }
 zirbana-codegen   = { path = "crates/codegen" }
 zirbana-document  = { path = "crates/document" }
 zirbana-drivers   = { path = "crates/drivers" }
+zirbana-executor  = { path = "crates/executor" }
 zirbana-planner   = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
 zirbana-resolver  = { path = "crates/resolver" }

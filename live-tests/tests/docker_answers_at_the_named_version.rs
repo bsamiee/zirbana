@@ -1,11 +1,13 @@
 //! The Docker transport of phase 05: the engine reaches a daemon over a Unix stream through `bollard`'s custom transport, names API 1.53 and
 //! `Host: api.moby.localhost` on every request over a connection of its own, and reports an older daemon's refusal with the command that
-//! installs the release it pins (decisions 200, 202, 395, and 396).
+//! installs the release it pins (decisions 200, 202, 395, and 396), and waits at most 120 seconds for the head of an answer, so a wait on an
+//! exit, whose head Docker sends at once, outlasts that limit (decision 397).
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The older daemon is
 //! `docker:28.0.4-dind`, Docker 28.0.4 at API 1.48, the release GitHub's `ubuntu-24.04` runner holds, run on that daemon as the container
 //! `zirbana-trial-outdated` and reached from this computer through a Unix socket of the case's own, relayed to its published port. The case
-//! removes that container and its image before it asserts.
+//! removes that container and its image before it asserts. The wait runs `busybox` for 6 seconds as `zirbana-trial-wait` under a limit of 2,
+//! and removes it before it asserts.
 
 use core::assert_matches;
 use core::time::Duration;
@@ -15,18 +17,21 @@ use std::path::{Path, PathBuf};
 use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
-use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, InspectContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions};
+use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, InspectContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, WaitContainerOptions};
 use futures::TryStreamExt as _;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::time;
+use tokio::time::{self, Instant};
 use zirbana_drivers::docker::{DriverError, endpoint, reached};
 use zirbana_resolver::Os;
 
 const OUTDATED: &str = "docker:28.0.4-dind";
+
+/// An image pinned by digest, for a container that runs a few seconds.
+const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 /// The socket of the daemon the `docker` program reaches.
 async fn socket() -> Result<PathBuf, Error> {
@@ -160,5 +165,55 @@ async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_c
         "Docker 28.0.4 refuses API 1.53 with status 400, and the engine names the command that installs the release it pins"
     );
     assert_matches!(refusal, DriverError::Outdated { message: _ }, "the refusal is the variant a Mac's guest replacement reads");
+    Ok(())
+}
+
+#[test]
+fn the_transport_waits_at_most_120_seconds() -> Result<(), Error> {
+    let folder = TempDir::new()?;
+    assert_eq!(reached(&folder.path().join("docker.sock"))?.timeout(), Duration::from_secs(120), "decision 397: every Docker call waits at most 120 seconds, `bollard`'s default");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wait_on_an_exit_outlasts_the_limit() -> Result<(), Error> {
+    const NAME: &str = "zirbana-trial-wait";
+    let docker = reached(&socket().await?)?.with_timeout(Duration::from_secs(2));
+    docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
+    let body = ContainerCreateBody { image: Some(BASE.to_owned()), cmd: Some(vec!["sleep".to_owned(), "6".to_owned()]), ..ContainerCreateBody::default() };
+    docker.create_container(Some(CreateContainerOptions { name: Some(NAME.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+    let waited = async {
+        docker.start_container(NAME, None).await?;
+        let began = Instant::now();
+        let exits = docker.wait_container(NAME, Some(WaitContainerOptions { condition: "not-running".to_owned() })).try_collect::<Vec<_>>().await?;
+        Ok::<_, Error>((exits.into_iter().map(|exit| exit.status_code).collect::<Vec<_>>(), began.elapsed()))
+    }
+    .await;
+    let removed = docker.remove_container(NAME, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await;
+    let (codes, waited) = waited?;
+    removed?;
+    assert_eq!(codes, [0], "decision 397: a wait on a container's exit answers its code under a limit of 2 seconds");
+    assert!(waited > Duration::from_secs(4), "the wait lasted past the limit, {waited:?}, since the limit bounds the head of an answer and Docker sends that at once");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daemon_that_never_answers_ends_at_the_limit() -> Result<(), Error> {
+    let folder = TempDir::new()?;
+    let listener = UnixListener::bind(folder.path().join("silent.sock"))?;
+    let docker = reached(&folder.path().join("silent.sock"))?.with_timeout(Duration::from_secs(2));
+    let silent = async {
+        let held = listener.accept().await?;
+        time::sleep(Duration::from_secs(10)).await;
+        io::Result::Ok(held)
+    };
+    let asked = time::timeout(Duration::from_secs(8), async {
+        tokio::select! {
+            answered = docker.version() => answered,
+            held = silent => Err(held.map_or_else(Error::from, |_| io::Error::other("the silent socket ended first").into())),
+        }
+    });
+    let answered = asked.await.map_err(io::Error::from)?;
+    assert_matches!(answered, Err(Error::RequestTimeoutError), "decision 397: a daemon that sends no answer ends the call at the limit, 2 seconds here");
     Ok(())
 }

@@ -90,7 +90,6 @@ fn beside(backend: &str) -> ContainerCreateBody {
         labels: Some(HashMap::from([("zirbana.project".to_owned(), "probe".to_owned())])),
         host_config: Some(HostConfig {
             network_mode: Some(format!("container:zirbana.{backend}.local.search")),
-            auto_remove: Some(true),
             log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
             ..HostConfig::default()
         }),
@@ -122,7 +121,7 @@ fn http(seconds: &str) -> Flags {
 fn http_probe_is_one_curl_helper_in_the_namespace_of_its_container() -> Result<(), Box<dyn Error>> {
     let helper = search(r#"{"http":":8080/health"}"#)?.ok_or("no helper for `{ http }`")?;
     let want = (beside("tools"), "curl".to_owned(), http("60"), "http://127.0.0.1:8080/health".to_owned());
-    // DESIGN [212], [213], [223], and [377]: pinned, in `container:<name>`, removed at its exit, labelled `probe`, `curl` as its `Cmd`; DESIGN [211]:
+    // DESIGN [212], [213], [223], and [377]: pinned, in `container:<name>`, labelled `probe` and never removing itself, `curl` as its `Cmd`; DESIGN [211]:
     // its log driver; DESIGN [222]: 60 seconds; DESIGN [379]: nothing else; DESIGN [408] and `phase-05-plan.md` 04.3[06]: HTTP to loopback.
     assert_eq!(split(&helper)?, want, "helper of `{{ http: ':8080/health' }}`");
     Ok(())

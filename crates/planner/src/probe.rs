@@ -9,10 +9,12 @@ use zirbana_document::Container;
 use zirbana_resolver::Keep;
 use zirbana_types::{HttpProbe, Name, Ready, TcpProbe};
 
+use crate::docker::project;
+
 /// The create body of the helper that probes one resolved container of `local`, where its `ready` is `{ http }` or `{ tcp }`.
 ///
-/// It runs `curlimages/curl` 8.23.0 by the digest of `probe.pin` in the namespace of `zirbana.<backend>.local.<name>`, removed at its exit and
-/// labelled `probe` (decisions 212, 213, and 223), trying loopback each second until `within` ends in whole seconds rounded up: curl's own
+/// It runs `curlimages/curl` 8.23.0 by the digest of `probe.pin` in the namespace of `zirbana.<backend>.local.<name>`, labelled `probe` for the
+/// driver that removes it (decisions 212, 213, and 223), trying loopback each second until `within` ends in whole seconds rounded up: curl's own
 /// retries for `{ http }` over HTTP alone, with the path as written (decisions 408 and 412), and a loop of `BusyBox`'s `nc` for `{ tcp }` (decision
 /// 409). A `{ http }` that names no port asks the port of its container (decision 224).
 #[must_use]
@@ -37,8 +39,7 @@ pub fn helper(backend: &Name, container: &Container<Keep>) -> Option<ContainerCr
         cmd: Some(cmd),
         labels: Some(HashMap::from([("zirbana.project".to_owned(), "probe".to_owned())])),
         host_config: Some(HostConfig {
-            network_mode: Some(format!("container:zirbana.{backend}.local.{}", id.name)),
-            auto_remove: Some(true),
+            network_mode: Some(format!("container:zirbana.{}.{}", project(backend), id.name)),
             log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
             ..HostConfig::default()
         }),

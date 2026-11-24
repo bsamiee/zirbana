@@ -9,6 +9,7 @@ publish = false
 bollard-stubs.workspace = true
 hex.workspace = true
 jiff.workspace = true
+nonempty-collections.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true
