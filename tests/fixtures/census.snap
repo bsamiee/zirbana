@@ -118,15 +118,15 @@ expression: members
   "zirbana-planner": {
     "dependencies": 11,
     "files": 3,
-    "lines": 457,
+    "lines": 453,
     "wide_lines": 19,
     "structs": 3,
     "enums": 4,
     "variants": 17,
     "traits": 0,
     "aliases": 0,
-    "functions": 17,
-    "long_functions": 3,
+    "functions": 16,
+    "long_functions": 2,
     "public": 21
   },
   "zirbana-providers": {
@@ -188,16 +188,16 @@ expression: members
   "zirbana-types": {
     "dependencies": 9,
     "files": 6,
-    "lines": 691,
+    "lines": 700,
     "wide_lines": 5,
     "structs": 17,
     "enums": 15,
     "variants": 68,
     "traits": 1,
     "aliases": 1,
-    "functions": 27,
+    "functions": 28,
     "long_functions": 0,
-    "public": 55
+    "public": 56
   },
   "zirbana-worker": {
     "dependencies": 9,

@@ -75,8 +75,7 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, diges
         healthcheck,
         // `SIG` and the stated name (decision 378).
         stop_signal: signal.map(|signal| format!("SIG{signal}")),
-        // Whole seconds, rounded up (decision 220).
-        stop_timeout: Some(stop.as_ref().as_secs().saturating_add(i64::from(stop.as_ref().subsec_nanos() > 0))),
+        stop_timeout: Some(stop.seconds()),
         networking_config: Some(NetworkingConfig {
             endpoints_config: Some(HashMap::from([(network.clone(), EndpointSettings { aliases: Some(vec![id.name.to_string()]), ..EndpointSettings::default() })])),
         }),

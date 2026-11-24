@@ -30,6 +30,15 @@ impl TryFrom<Span> for Duration {
     }
 }
 
+impl Duration {
+    /// Its length in whole seconds, rounded up, which Docker's stop timeout, launchd's `ExitTimeOut`, and systemd's `TimeoutStopSec=` count
+    /// (decision 220).
+    ///
+    /// jiff's `SignedDuration::round` rounds up only as a `Result`, for an overflow no time a `Span` holds reaches.
+    #[must_use]
+    pub fn seconds(self) -> i64 { self.0.as_secs().saturating_add(i64::from(self.0.subsec_nanos() > 0)) }
+}
+
 /// A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String")]

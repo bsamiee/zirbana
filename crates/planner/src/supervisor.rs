@@ -110,7 +110,7 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, 
     let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles", Value::Integer(files.get().into()))])));
     let job = [
         ("EnvironmentVariables", Some(Value::Dict(variables(daemon, "/usr/bin:/bin:/usr/sbin:/sbin").map(|(key, value)| (key, Value::String(value))).collect()))),
-        ("ExitTimeOut", Some(Value::Integer(seconds(*within)))),
+        ("ExitTimeOut", Some(Value::Integer(within.seconds()))),
         ("HardResourceLimits", files()),
         (
             "KeepAlive",
@@ -199,7 +199,7 @@ pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, home: &Pa
         }),
         Some("RestartSec=100ms\nRestartSteps=10\nRestartMaxDelaySec=1min".to_owned()),
         signal.map(|signal| format!("KillSignal=SIG{signal}")),
-        Some(format!("TimeoutStopSec={}", seconds(*within))),
+        Some(format!("TimeoutStopSec={}", within.seconds())),
     ];
     let wanted = match scope {
         Scope::User => "default.target",
@@ -271,6 +271,3 @@ fn placed(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, home: &Path
 fn variables<'daemon>(daemon: &'daemon Daemon<Keep>, path: &'daemon str) -> impl Iterator<Item = (&'daemon str, &'daemon str)> {
     iter::once(("PATH", path)).chain(daemon.env.iter().map(|(key, value)| (key.as_str(), value.as_str()))).collect::<BTreeMap<_, _>>().into_iter()
 }
-
-/// A time in whole seconds, rounded up (decision 220).
-fn seconds(time: Duration) -> i64 { time.as_ref().as_secs().saturating_add(i64::from(time.as_ref().subsec_nanos() > 0)) }
