@@ -1,4 +1,3 @@
-//! TypeScript: builders of the declaring package, and the accessor.
+//! TypeScript: builders of the declaring package.
 
-mod accessor;
 pub mod builders;

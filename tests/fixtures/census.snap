@@ -41,8 +41,8 @@ expression: members
   },
   "zirbana-codegen": {
     "dependencies": 9,
-    "files": 14,
-    "lines": 3877,
+    "files": 8,
+    "lines": 3863,
     "structs": 10,
     "enums": 12,
     "variants": 77,
@@ -65,8 +65,8 @@ expression: members
   },
   "zirbana-drivers": {
     "dependencies": 2,
-    "files": 13,
-    "lines": 32,
+    "files": 1,
+    "lines": 4,
     "structs": 0,
     "enums": 0,
     "variants": 0,

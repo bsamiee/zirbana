@@ -1,4 +1,3 @@
-//! Python: builders, and the accessor.
+//! Python: builders.
 
-mod accessor;
 pub mod builders;
