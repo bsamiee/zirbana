@@ -33,3 +33,5 @@ At the start of a session and after each compaction of context, before any edit:
 - An agent never runs `git add -A`, `git commit`, or a command that rewrites files it does not own
 - The directing session reads every returned diff line by line against `docs/STANDARD.md`, runs `mise run gate`, and commits each lane on its own
 - Every landed file is rebuilt once by a reader that did not write it, and section 06 of `docs/STANDARD.md` shows which are still owed
+- Review and landing are two agents: a second model family (`agy`, through `delegate:antigravity`) reads three or four landed files in depth against the standard and returns a report of code changes by `path:line`, and one Opus agent with the skills loaded and the docs read lands that report
+- The landing agent explores nothing again: it applies what is right, pushes back in writing where a finding is wrong, and does better where a finding points the right way but a stronger form exists, with fewer lines, types, and public items, and more depth
