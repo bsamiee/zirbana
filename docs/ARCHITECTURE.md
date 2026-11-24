@@ -16,7 +16,7 @@ flowchart TB
     subgraph rust["Written once, in Rust"]
         types["Types: every shape a consumer can state"]
         engine["Engine: resolve, plan, apply, build, lifetimes, operations"]
-        store["Store: state, ledger, credentials, locks, root key"]
+        store["Store: state, history, credentials, locks, root key"]
         core["Worker core: polling, leases, retry, acknowledgment, shutdown"]
     end
     subgraph tools["Programs the engine fetches and drives"]
@@ -98,7 +98,7 @@ Drivers make resources real. Each one reads a live system and changes it, and `p
 |  [07]   | `git`        | The working tree of a consuming repository       | `gix`, in process, and `git daemon` to serve a snapshot             | A snapshot ref                      |
 
 - Drivers [01] to [03] keep no second copy of reality: a live system is asked what exists, and labels and marked files say what this product owns
-- Docker objects carry a project label, a config-hash label, and an image-digest label, which is Docker Compose's model `[B]`
+- Docker objects hold a project label, a config-hash label, and an image-digest label, which is Docker Compose's model `[B]`
 - The config hash is taken over RFC 8785 bytes of the create request in place of Compose's Go encoding
 - `planner` builds each create body, takes its config hash, and compares both with the labels driver [01] read, and driver [01] sends that body
 - Driver [04] keeps a record, since no vendor API is certain to say which resources a backend owns, and OpenTofu keeps that record
@@ -130,7 +130,7 @@ Stored state has one owner, the `store` crate:
 | [INDEX] | [STORED]                        | [WHY_NO_LIVE_SYSTEM_ANSWERS]                                           |
 | :-----: | :------------------------------ | :--------------------------------------------------------------------- |
 |  [01]   | OpenTofu state, per unit        | No vendor API says which resources a backend owns                      |
-|  [02]   | Ledger                          | Retired marks, held majors, and which unit was applied at which commit |
+|  [02]   | History                         | Retired marks, held majors, and which unit was applied at which commit |
 |  [03]   | Generated credentials of a part | A live system must never hand one out                                  |
 |  [04]   | One engine lock per unit        | Two runs at once must be refused                                       |
 |  [05]   | One root key                    | Everything the bucket form holds is encrypted with it                  |
@@ -382,7 +382,7 @@ zirbana
 │   ├── catalog         # one folder per category, one file per member until its second form; bases
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── document        # the document type, its slots over catalog and providers, and decode
-│   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
+│   ├── store           # everything stored: OpenTofu state, history, credentials, locks, root key
 │   ├── codegen         # per language: builders of a declaring package, code an app reads
 │   ├── zirbana         # the binary: src/commands, then check, mcp, and lifetimes as each gains code
 │   ├── worker          # poll and complete on serialized messages, stores, decisions, the Rust API; published
@@ -524,12 +524,12 @@ Conventions inside a crate `[R]`:
 - Each crate has one error type with `thiserror`, the binary among them, and no crate uses `anyhow`
 - `build.rs` exists only for napi-build and the C header
 - Generated files have a header comment, sit apart from hand-written ones, and are marked `linguist-generated` in `.gitattributes`
-- Golden documents are plain JSON a person wrote, never a snapshot a run produced, and `insta` holds the census and output a person approved
+- Golden documents are plain JSON a person wrote, never a snapshot a run produced, and `insta` holds the metrics and output a person approved
 
 ### [06.5]-[MEMBER_INTERFACE]
 
 One catalog member is one implementation of one interface, which is what makes rule [03] hold. `DESIGN.md` section 06.2 lists what a category, a member, and a form each state:
-- A category states its share kind and its property vocabulary
+- A category states its share kind and its list of properties
 - A member states its options, its image pin, and its forms
 - A form states its resources, readiness, share procedure, backup and restore, and upgrade
 - Options, pins, and resources are data that `resolver` reads

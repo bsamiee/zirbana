@@ -225,7 +225,7 @@ Facts for `pyinfra`:
 - `docker context create --docker host=ssh://<user>@<host>` gives one named entry to a remote engine [S45]
 - Incus accepts expiring trust tokens and OIDC on its HTTPS API [S44]
 - Hostinger publishes an MCP server v3.40.0 with `search`, `execute`, and `multi-execute` over its API [S19]
-- Teleport's community binaries carry a license limited to organizations under 100 employees [S45]
+- Teleport's community binaries have a license limited to organizations under 100 employees [S45]
 
 ## [06]-[IMAGES]
 

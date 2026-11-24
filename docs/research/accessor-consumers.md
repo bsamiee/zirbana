@@ -55,7 +55,7 @@ Owner's words on what the product is for, and the challenge this file answers:
 Facts those lines fix for every candidate:
 - `rasm-audit.md` 11 [04] and 14 found one app model, `App` of `@rasm/hosting`, with a binding union that each deployer edits, and app code reading Cloudflare's own binding objects (14 [BETWEEN_PACKAGES])
 - A TypeScript declaration today erases `needs` keys: `app()` returns `App`, whose `needs` is `{ readonly [key: string]: Request }` and optional (`zirbana.ts:6-17`, `329-338`)
-- Every accessor writer of `codegen` is a one-line file holding its doc comment alone (`crates/codegen/src/{typescript,python,csharp,rust}/accessor.rs`)
+- No accessor writer of `codegen` exists: each was a one-line file holding its doc comment alone (`crates/codegen/src/{typescript,python,csharp,rust}/accessor.rs`), and those files left the tree
 - A Rust app has no declaring crate and no fixture crate: one crate, `zirbana-worker`, is published to crates.io (ARCH:293), and Rust lines add the worker alone (SHAPE:769-772)
 
 ## [02]-[CANDIDATES]
@@ -419,7 +419,7 @@ What developers report, with links:
 Facts across peers:
 - Prisma 8 and Cloudflare both moved to candidate B: a committed type-only file, a runtime package or a runtime-given object, and a CI check that regenerates and compares
 - Relay and Convex commit full generated source, for two stated reasons: code type-checks with no extra build, and a reviewer reads the generated change
-- Encore and Prisma 7 ignore their output, and both carry newcomer reports of a fresh clone that does not build
+- Encore and Prisma 7 ignore their output, and both have newcomer reports of a fresh clone that does not build
 - Every peer with a runtime package (SST, Prisma, Encore, Convex) is a product app code calls at runtime anyway
 - SST gives other languages a runtime reader of the same variables (Python `from sst import Resource`, Go `resource.Get`, Rust `sst_sdk`), and its Python stub types each field from deployed values (`sdk/python/src/sst/__init__.py:9-62`, `sdk/golang/resource/resource.go:15-106`, `sdk/rust/src/lib.rs:11-80`)
 - Cloudflare's inferred form, which matches candidate C, exists only as a release candidate its own README calls unstable

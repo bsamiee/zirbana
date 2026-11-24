@@ -2,7 +2,7 @@
 
 Facts behind two decisions: how a product of this kind splits its packages per language, and how one worker library reaches many languages. Research agents read each page on 2026-11-14, and every row names its page as its reader recorded it, some in shortened form. Decisions made from these facts sit in `BRIEF.md`, `SHAPE.md`, and `ARCHITECTURE.md`.
 
-## [01]-[PACKAGES_PEERS_SHIP]
+## [01]-[PACKAGES_PEERS_PUBLISH]
 
 What a consumer adds per project, with registry versions read on 2026-11-14:
 
@@ -64,7 +64,7 @@ What a consumer adds per project, with registry versions read on 2026-11-14:
 |  [04]   | Cargo       | `[build-dependencies]`, or `cargo install` of a CLI crate                                    | `tonic-prost-build`, `sqlx-cli`, `diesel_cli`, `sea-orm-cli`           |
 
 - uv's documentation states "development dependencies are local-only", and "the `dev` group is synced by default"
-- Python extras (`[project.optional-dependencies]`) carry in-app options: `testcontainers[postgres]`, `restate-sdk[serde]`
+- Python extras (`[project.optional-dependencies]`) hold in-app options: `testcontainers[postgres]`, `restate-sdk[serde]`
 - Temporal, Restate, Hatchet, and Inngest have no Python CLI package: each CLI is a separate binary (Temporal: `brew install temporal`)
 - Modal includes its CLI in its one in-app package
 - `Grpc.Tools` documentation: "The tooling package isn't required at runtime, so the dependency is marked with the `PrivateAssets="All"` setting."
@@ -111,7 +111,7 @@ Manifests as read:
 |  [07]   | `Antlr4.Runtime.Standard`                    | `Antlr4BuildTasks`                |
 
 - Babel's documentation places `@babel/runtime` "as a production dependency (since it's for the 'runtime')"
-- A bare `<name>` as the tool beside `<name>-runtime` as the in-app library exists for regenerator, and for jsii, where the runtime is internal
+- An unqualified `<name>` as the tool beside `<name>-runtime` as the in-app library exists for regenerator, and for jsii, where the runtime is internal
 - No backend, infrastructure, or workflow tool read uses `-runtime` for its in-app half
 
 ## [05]-[ONE_BEHAVIOR_MANY_LANGUAGES]

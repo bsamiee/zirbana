@@ -1,6 +1,6 @@
 # [BUILDER_REVIEW]
 
-Facts behind the decisions that carry the basis "Builder review, 2026-11-14": how peers implement what this product builds, read from their source. Five reviewers read shallow clones at head commits of 2026-11-10 to 2026-11-14 (Aspire `3ed1c75`, Pulumi `97d0b4f2`, SST `6bb81a1`, Alchemy `b50f3f51`, Dagger `2a385e9`, Encore `8a7465a`, Kamal `e3ec7b6`, kamal-proxy `01ec8b8`, Uncloud `v0.22.0`, Coolify `v4.7.5`, Dokploy `v0.31.2`, Colima `49dfe87`, Temporal sdk-rust `c451292`, Apalis `81dd4e2`), and ran .NET claims on SDK 11.0.100. Every row names its page or file. No row recommends: decisions made from these facts sit in `BRIEF.md`, `SHAPE.md`, `DESIGN.md`, and `ARCHITECTURE.md`.
+Facts behind the decisions with the basis "Builder review, 2026-11-14": how peers implement what this product builds, read from their source. Five reviewers read shallow clones at head commits of 2026-11-10 to 2026-11-14 (Aspire `3ed1c75`, Pulumi `97d0b4f2`, SST `6bb81a1`, Alchemy `b50f3f51`, Dagger `2a385e9`, Encore `8a7465a`, Kamal `e3ec7b6`, kamal-proxy `01ec8b8`, Uncloud `v0.22.0`, Coolify `v4.7.5`, Dokploy `v0.31.2`, Colima `49dfe87`, Temporal sdk-rust `c451292`, Apalis `81dd4e2`), and ran .NET claims on SDK 11.0.100. Every row names its page or file. No row recommends: decisions made from these facts sit in `BRIEF.md`, `SHAPE.md`, `DESIGN.md`, and `ARCHITECTURE.md`.
 
 ## [01]-[ENGINE_BINARY_IN_A_PACKAGE]
 
@@ -14,7 +14,7 @@ Facts behind the decisions that carry the basis "Builder review, 2026-11-14": ho
 - A one-file `backend.cs` with a `#:package` line ran `dotnet run backend.cs -- plan production` on SDK 11.0.100, and the library found and ran `runtimes/osx-arm64/native/<binary>`
 - NuGet refuses a tool package as a reference from a `#:package` line, with NU1212
 - A one-file C# program compiles builder calls with no `using static` only when its package includes `build/<Id>.props` with `<Using Include="…" Static="true" />`
-- `Grpc.Tools` carries `protoc` under `tools/{os}_{arch}/` with `build/` targets, and EF Core splits `dotnet-ef` (a tool) from `Microsoft.EntityFrameworkCore.Design`
+- `Grpc.Tools` holds `protoc` under `tools/{os}_{arch}/` with `build/` targets, and EF Core splits `dotnet-ef` (a tool) from `Microsoft.EntityFrameworkCore.Design`
 - Aspire's AppHost library finds its CLI through about 700 lines of `build/` targets that call `dnx aspire.cli@<same version>`
 - SST's launcher is about 30 lines, and its platform packages are written at release by `sdk/js/scripts/release.ts`
 - Pulumi puts no binary in a registry package: its npm package `pulumi` 3.276.0 is a `bin` that downloads the CLI on first run, and `Pulumi.Automation` downloads an install script
@@ -125,7 +125,7 @@ Cluster facts:
 
 - Temporal's repository is `temporalio/sdk-rust`: `temporalio-sdk-core` 0.11.0 holds polling, state machines, retry, and shutdown, and `temporalio-sdk` 1.2.0 is the Rust SDK over it — <https://github.com/temporalio/sdk-rust/blob/HEAD/crates/sdk-core/Cargo.toml>
 - Temporal's contract is protobuf messages passed as bytes, and cancellation arrives through poll with reasons `TIMED_OUT` and `WORKER_SHUTDOWN` — <https://github.com/temporalio/sdk-rust/blob/HEAD/crates/sdk-core-c-bridge/src/worker.rs>
-- Temporal has one C bridge, its Python and Node bridge crates sit inside their language packages, and its .NET package carries natives under `runtimes/{rid}/native`
+- Temporal has one C bridge, its Python and Node bridge crates sit inside their language packages, and its .NET package holds natives under `runtimes/{rid}/native`
 - Apalis keeps `apalis-core` (a `Backend` trait) and `apalis` in one repository and each store in its own, and has a `MemoryStorage` "suitable for testing, prototyping" — <https://github.com/apalis-dev/apalis/blob/HEAD/apalis-core/src/backend/impls/memory.rs>
 - No library read has an HTTP listener as a source, and an in-memory form exists as a test or development mode alone (Apalis, Oban, River, Dapr)
 - River, pg-boss, and Graphile Worker let a caller enqueue inside its own transaction

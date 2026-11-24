@@ -19,11 +19,11 @@ Rules of the code:
 - A refusal is typed data naming its subject, built where its rule is tested
 - What differs per case is data one function reads
 - No `allow`, no wrapper that forwards, no text standing for a kind
-- A default that needs no context is the stated type's own, and a stage declares only the fields it decides, carrying every other field unchanged
+- A default that needs no context is the stated type's own, and a stage declares only the fields it decides, keeping every other field unchanged
 - A function past about 60 lines is split by what it does where the lints allow, and no line is widened in place of a declaration: the formatter's width is the one width
 - A decision the specs leave open and this brief does not close is stopped on and reported, never guessed
 
-When the slice is done, run four checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and `cargo nextest run -p <crate>`, the second and the last also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the census: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
+When the slice is done, run four checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and `cargo nextest run -p <crate>`, the second and the last also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the metrics test: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
 
 Report:
 1. What a consumer can now state, and what is refused, by test name

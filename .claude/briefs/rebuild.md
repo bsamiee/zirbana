@@ -24,13 +24,13 @@ Limits:
 - No lint is lowered, no `allow` is written, no check is narrowed
 - No move, split, rename, alias, or extracted helper stands in for a reduction
 - No compression stands in for one either: a wider line, a function past about 60 lines, or a denser chain in place of a declaration is growth, and the formatter's width of 200 is the one width
-- A default that needs no context is the stated type's own, and a stage declares only the fields it decides, carrying every other field unchanged
+- A default that needs no context is the stated type's own, and a stage declares only the fields it decides, keeping every other field unchanged
 - A type that restates another's fields to change a few is indirection: the stated type takes the default, or one type parameter holds what changes
 - You reopen no decision `docs/STANDARD.md` or `docs/DESIGN.md` records without a new fact from a spec line, a crate source line, or a run
 
 Tests follow the code. A test the rebuild breaks is rewritten to the new shape or deleted, a test that cannot fail is deleted, and each test you keep or write is seen red under one applied break, which you then undo.
 
-When the pass is done, run four checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and `cargo nextest run -p <crate>`, the second and the last also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the census: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
+When the pass is done, run four checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and `cargo nextest run -p <crate>`, the second and the last also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the metrics test: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
 
 Report:
 1. What each file is for, and what changed in it

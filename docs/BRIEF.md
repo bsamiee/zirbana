@@ -305,7 +305,7 @@ Decision [68] rests on `research/accessor-shapes.md`, which tried each form with
 |  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                                                              | Specification               |
 |  [03]   | `DESIGN.md`                         | Model: levels, catalog, images, lifetimes, daemons, reconciliation                                      | Specification               |
 |  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product, and its trials                                                  | Specification               |
-|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the lanes of work                                        | Specification               |
+|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the pipeline of work                                     | Specification               |
 |  [06]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                                                   | Reference                   |
 |  [07]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                                                   | Reference, 2026-11-13       |
 |  [08]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages                                        | Reference, 2026-11-14       |

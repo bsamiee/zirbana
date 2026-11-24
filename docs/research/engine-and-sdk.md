@@ -37,7 +37,7 @@ Protocols between a thin SDK and a local engine:
 Publishing an engine binary inside a language package:
 - npm: one optional dependency per platform, as esbuild, Biome, and Turborepo do — <https://registry.npmjs.org/esbuild/latest>
 - pnpm 10 and Bun run no install scripts by default, so a binary must arrive without one — <https://pnpm.io/blog/releases/10.26>, <https://bun.com/docs/pm/lifecycle>
-- Python: wheels carrying a binary through maturin `bindings = "bin"`, as uv does, under a 100 MB file limit — <https://github.com/astral-sh/uv/blob/main/pyproject.toml>
+- Python: wheels holding a binary through maturin `bindings = "bin"`, as uv does, under a 100 MB file limit — <https://github.com/astral-sh/uv/blob/main/pyproject.toml>
 - .NET 10 SDK: platform-specific tool packages — <https://learn.microsoft.com/dotnet/core/tools/rid-specific-tools>
 
 Language runtimes, newest stable on 2026-11-13:
@@ -64,7 +64,7 @@ Rows rest on <https://nodejs.org/api/typescript.html>, <https://endoflife.date/n
 - OpenTofu cannot be imported as a library: its code sits under `internal/` — <https://github.com/opentofu/opentofu>
 - OpenTofu streams JSON lines for plan and apply, and prints plan and state as JSON — <https://opentofu.org/docs/internals/machine-readable-ui/>, <https://opentofu.org/docs/internals/json-format/>
 - OpenTofu encrypts state and plan on its client with keys from PBKDF2, a cloud key service, or OpenBao — <https://opentofu.org/docs/language/state/encryption/>
-- OpenTofu provider settings still take only values known before apply, and deferred actions are unshipped — <https://opentofu.org/docs/language/providers/configuration/>, <https://github.com/opentofu/opentofu/issues/4697>
+- OpenTofu provider settings still take only values known before apply, and deferred actions are unreleased — <https://opentofu.org/docs/language/providers/configuration/>, <https://github.com/opentofu/opentofu/issues/4697>
 - OpenTofu is MPL-2.0 and a CNCF Sandbox project — <https://www.cncf.io/projects/opentofu/>
 - Pulumi's Automation API still drives its CLI and can install it — <https://www.pulumi.com/docs/iac/automation-api/>
 - SST's CLI is Go, downloads the `pulumi` binary, and runs it as a subprocess with a file state store — <https://github.com/anomalyco/sst/blob/dev/pkg/project/run.go>

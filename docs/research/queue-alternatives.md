@@ -25,7 +25,7 @@ Each store read, with its newest release and its standing on 19. Interface is `P
 
 ## [02]-[PROMISES_BY_STORE]
 
-Which promise of `research/worker-contract.md` section 01 each store carries by itself, read from the sections that follow. `Yes` is carried by the store's own SQL, `No` is absent, and a note names what is partial:
+Which promise of `research/worker-contract.md` section 01 each store keeps by itself, read from the sections that follow. `Yes` is kept by the store's own SQL, `No` is absent, and a note names what is partial:
 
 | [INDEX] | [PROMISE]                                              | [ABSURD_0_5_1]                                                             | [WORKHORSE_0_17_0]                                                                                                           | [PGQUE_0_3_0_RC_2]                                                       | [PGQ_3_5_2]             | [PGMQ_1_13_2]            |
 | :-----: | :----------------------------------------------------- | :------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- | :---------------------- | :----------------------- |
@@ -179,7 +179,7 @@ Every maintained Rust crate on PostgreSQL found by `crates.io` search (`postgres
 |  [11]   | `fang`            | 0.11.0, 2026-07-02                        | MIT               | `sqlx` 0.8 and diesel                      | `chrono`, non-optional                        | Untagged `postgres` | Strings; table `fang_tasks`                                                                                                                         |
 |  [12]   | `backie`          | 0.9.0, 2023-07-12, archived               | MIT               | `diesel-async`                             | `chrono`                                      | None                | Diesel; table `backie_tasks`                                                                                                                        |
 
-What each carries of the promises, by its own source:
+What each keeps of the promises, by its own source:
 
 | [INDEX] | [CRATE]           | [DEDUP]                                            | [DELAY]                            | [SLOT_ONCE]                                                           | [LAPSED_HOLDER_FENCED]                                                                                                 | [DEAD_AND_RETENTION]                                                                    | [SESSION_FEATURES]                                             |
 | :-----: | :---------------- | :------------------------------------------------- | :--------------------------------- | :-------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------- | :------------------------------------------------------------- |

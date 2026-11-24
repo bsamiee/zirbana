@@ -419,7 +419,7 @@ Where each app's file sits so that a consumer's own build settings keep working,
 
 - Row [06] needs, in the consumer's `tsconfig.json`, `"references": [{ "path": "./zirbana" }]`, a build by `tsc -b`, and an ignore line for the root's `tsconfig.tsbuildinfo`; the engine writes `{ "compilerOptions": { "strict": true, "composite": true }, "include": ["resources.ts"] }`, and an `outDir` of `.` there excludes its own input (TS18003)
 - Row [07] type-checks under `strict` alone, since a `.js` specifier needs no `allowImportingTsExtensions`, and esbuild and rolldown each bundle the pair; a `.d.ts` rewritten with a new member was read by the next `tsc` run
-- Row [07] resolves from `dist` only where `dist` mirrors `src` at its depth: `outDir: "build/js"` and `rootDir: "."` (emitting `dist/src/server.js`) each end in `ERR_MODULE_NOT_FOUND` for `<out>/../zirbana/resources.js`
+- Row [07] resolves from `dist` only where `dist` matches `src` at its depth: `outDir: "build/js"` and `rootDir: "."` (emitting `dist/src/server.js`) each end in `ERR_MODULE_NOT_FOUND` for `<out>/../zirbana/resources.js`
 - Row [08] fails at run time since `tsc` copies no `.js` file into `outDir`
 - `git status` listed no file of the engine's folder in any row, from its `.gitignore` of `*`
 
@@ -468,7 +468,7 @@ Where each app's file sits, and what the engine reads to find that place:
 |  [03]   | Rust       | `zirbana/mod.rs` in the folder of the binary's root file, `src/` by default                     | `src_path` of the binary the `rust` source names, from `cargo metadata --no-deps` |
 |  [04]   | Python     | `zirbana/__init__.py` inside the package of `[project].name`, under `src/` or at the app's root | `pyproject.toml`, and `[tool.uv.build-backend] module-root` where stated          |
 
-- TypeScript row [01] is form [01] of section 11.1, which passed every case; form [07] needs no knowledge of the source root and fails where `dist` does not mirror `src`
+- TypeScript row [01] is form [01] of section 11.1, which passed every case; form [07] needs no knowledge of the source root and fails where `dist` does not match `src`
 - An app built by a bundler or run from source alone takes row [01]'s second place, where any place inside the app's folder resolved
 - The Rust file opens with `#![allow(dead_code)]` (section 11.2 rows [05], [06])
 - Python's place under `uv init --app --no-package`, which writes no package (section 10 row [06]), was not tried, and a folder `zirbana` at that app's root would shadow the declaring package for every run from the app's folder

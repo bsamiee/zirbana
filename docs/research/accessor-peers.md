@@ -272,7 +272,7 @@ What each client a consumer brings reads with no code, and what it takes:
 
 Facts that bear on `ZIRBANA_<KEY>_<PROPERTY>`:
 - Aspire injects the same shape, `<NAME>_<PROPERTY>` per property with a URI among them, chosen by the tool, and added it in October 2025 for Node consumers (section 03 rows [03], [15])
-- Aspire's names carry no prefix, and its .NET consumers read `ConnectionStrings__<name>`, the section `GetConnectionString` binds with no package (section 03 row [16])
+- Aspire's names have no prefix, and its .NET consumers read `ConnectionStrings__<name>`, the section `GetConnectionString` binds with no package (section 03 row [16])
 - Prefixed name is read natively by no client: `pg`, libpq, `sqlx`, and the AWS SDKs read unprefixed names alone, so with a prefix app code passes each value to its client
 - URL serves `pg`, psycopg, `sqlx`, and Redis clients in one argument, and no S3 client reads a bucket as a URL, so a bucket needs properties under every form
 - JSON value per resource is read by no client: SST's own example passes five fields to `pg` (section 02)

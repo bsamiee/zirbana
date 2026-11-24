@@ -76,7 +76,7 @@ One word names one thing through this map:
 |  [21]   | Stack                 | One independently configured instance of an infrastructure program `[pulumi-stacks]`          |
 |  [22]   | Volume                | Storage that outlives containers using it `[docker-volumes]`                                  |
 
-Words that carry more than one meaning in backend writing:
+Words with more than one meaning in backend writing:
 - Host: a machine in this map, and a name in an HTTP request, where one web server holds many virtual servers `[nginx-request]`
 - Worker: a process of your app that handles background work `[12f-concurrency]`
 - Worker, second meaning: a Cloudflare Worker, a function unit of one hosted platform `[cf-workers]`
@@ -102,7 +102,7 @@ Host, container, and app differ in kind:
 - Containers are running processes. Docker docs define one as "an isolated process with all of the files it needs to run" `[docker-container]`
 - Apps are descriptions: which images to run, with which config, attached to which backing services
 - Apps exist before any of their containers run and after every one stops
-- Virtual machines carry their own kernel and can run another operating system, containers share one kernel `[incus-containers]`
+- Virtual machines have their own kernel and can run another operating system, containers share one kernel `[incus-containers]`
 - Application containers hold one program, system containers hold a full user space with many programs `[incus-containers]`
 - Docker runs inside an Incus system container, Incus does not run inside a Docker container `[incus-containers]`
 
@@ -388,7 +388,7 @@ Facts that decide among them:
 - Workload identity federation lets a CI job join with its provider's OIDC token and no stored key `[tailscale-wif]`
 - NetBird's client is BSD-3-Clause and its server parts are AGPL-3.0 since 2025-08-05 `[netbird-license]`
 - ZeroTier's controller is commercial source-available since 2025-08-21 `[zerotier-116]`
-- Teleport's source is AGPL-3.0, and its Community Edition binaries carry a commercial license since version 16 `[teleport-license]`
+- Teleport's source is AGPL-3.0, and its Community Edition binaries have a commercial license since version 16 `[teleport-license]`
 - HashiCorp Boundary Community Edition was archived on 2026-10-08. Consul is BUSL-1.1 `[boundary-archive]` `[network-github]`
 - Linkerd's open-source project has published weekly edge releases only since 2.15, stable builds come from vendors `[linkerd-215]`
 
@@ -626,7 +626,7 @@ Job queues and durable execution are libraries or services for your own code, wh
 - Trigger.dev takes PostgreSQL, Redis, ClickHouse, and object storage `[trigger-selfhost]`
 - No shared protocol exists among durable execution engines, moving between them rewrites workflow code
 
-Workers are processes, and no backing service carries that name:
+Workers are processes, and no backing service has that name:
 - Twelve-factor assigns each kind of work to a process type: web for HTTP requests, worker for background tasks `[12f-concurrency]`
 - Workers are made of your job code, a job library for its language (row 03), and a store that library keeps jobs in
 - Sidekiq "pulls jobs from the Redis queue", Postgres-backed libraries reuse an app's database `[gitlab-arch]` `[messaging-github]`
@@ -956,7 +956,7 @@ Rows rest on `[supabase-compose]`, `[firebase]`, and `[bought-github]`. Supabase
 
 Environments are copies of an app with their own config and backing services. Twelve-factor asks every copy to use "the same type and version of each of the backing services" `[12f-parity]`.
 
-| [INDEX] | [KIND]            | [BELONGS_TO]                         | [PRODUCTS]                                                          |
+| [INDEX] | [KIND]            | [LASTS]                              | [PRODUCTS]                                                          |
 | :-----: | :---------------- | :----------------------------------- | :------------------------------------------------------------------ |
 |  [01]   | Production        | As long as a product                 | Everything in sections 03 to 12                                     |
 |  [02]   | Staging           | As long as a product                 | Second stack of one description `[pulumi-stacks]`                   |
@@ -1091,7 +1091,7 @@ Every product in this table has its source in its own section. Categories with n
 
 ## [16]-[CHOICES]
 
-Standings are one standard, one clear product, a two-way choice, a menu, or a choice that follows workload or language. Open-source candidates below are maintained, released within a year before 2026-11-12, and carry licenses named in their sections:
+Standings are one standard, one clear product, a two-way choice, a menu, or a choice that follows workload or language. Open-source candidates below are maintained, released within a year before 2026-11-12, and have licenses named in their sections:
 
 | [INDEX] | [CATEGORY]                     | [STANDING]        | [OPEN_SOURCE_CANDIDATES]                                                         |
 | :-----: | :----------------------------- | :---------------- | :------------------------------------------------------------------------------- |

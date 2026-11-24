@@ -12,7 +12,7 @@ What a trial is:
 - A claim the trial shows false is reported with the run that showed it and the spec lines it contradicts, and you change no spec and build no workaround
 - Whatever the trial creates on this computer it removes by its own name, which begins `zirbana-trial-`, and it prunes nothing it did not create
 
-When the trial is done, run four checks once, for `live-tests`: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and the trial's own test by name. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the census. You never run `git add` or `git commit`, and you leave your work uncommitted.
+When the trial is done, run four checks once, for `live-tests`: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets --all-features`, `cargo dylint --all -p <crate> --fail-on-no-libraries -- --all-features`, and the trial's own test by name. You never run a check over the whole workspace, `cargo deny`, `mise run gate`, or the metrics test. You never run `git add` or `git commit`, and you leave your work uncommitted.
 
 Report:
 1. The claim, and whether it holds, with the command and its last lines

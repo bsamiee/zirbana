@@ -1,6 +1,6 @@
 # [SHAPES]
 
-Inventory of every shape a consumer can state, read from the specs on 2026-11-24 before phase [03] of `STANDARD.md` section 06: each builder and its fields, the closed sets of words, the identities a document carries, the rules a document can break, the values written as text with a unit or a format, what the specs leave unstated, and where the files read disagree. Files read: `SHAPE.md` whole, `DESIGN.md` sections 03 to 13 and 16, `BRIEF.md` sections 04, 05, and 10, `ARCHITECTURE.md` sections 04.1, 06.5, and 08, `STANDARD.md` whole, and `crates/types/src/document.rs`. A citation is `FILE:line`, where `SHAPE`, `DESIGN`, `BRIEF`, `ARCH`, and `STANDARD` are the files of `docs` and `document.rs` is the code. This file records facts and decides nothing: no row fills a gap or proposes a type.
+Inventory of every shape a consumer can state, read from the specs on 2026-11-24 before phase [03] of `STANDARD.md` section 06: each builder and its fields, the closed sets of words, the identities a document holds, the rules a document can break, the values written as text with a unit or a format, what the specs leave unstated, and where the files read disagree. Files read: `SHAPE.md` whole, `DESIGN.md` sections 03 to 13 and 16, `BRIEF.md` sections 04, 05, and 10, `ARCHITECTURE.md` sections 04.1, 06.5, and 08, `STANDARD.md` whole, and `crates/types/src/document.rs`. A citation is `FILE:line`, where `SHAPE`, `DESIGN`, `BRIEF`, `ARCH`, and `STANDARD` are the files of `docs` and `document.rs` is the code. This file records facts and decides nothing: no row fills a gap or proposes a type.
 
 ## [01]-[BUILDERS]
 
@@ -55,7 +55,7 @@ Every builder a consumer calls on the declare and test planes. A module of "None
 - Each command is a call of the declaring package and a tool an agent can call (SHAPE:386), and only `sandbox` and `emit` are drawn as calls: `plan`, `apply`, `up`, `generate`, `connect`, `logs`, and `exec` have no call drawn (SHAPE:366-376)
 - `zirbana.schema.json` states per builder its name, module, positional fields, reference fields and their kind, closed sets, defaults, the forms that support each option, and a member's outputs (ARCH:196)
 
-Builders of the worker library, which no document carries: its link to a backend is plain data, and nothing of a worker reaches a deploy (SHAPE:464, 516).
+Builders of the worker library, which no document holds: its link to a backend is plain data, and nothing of a worker reaches a deploy (SHAPE:464, 516).
 
 | [INDEX] | [BUILDER]  | [MODULE]                                                      | [POSITIONAL]                              | [SKETCH]                      |
 | :-----: | :--------- | :------------------------------------------------------------ | :---------------------------------------- | :---------------------------- |

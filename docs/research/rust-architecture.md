@@ -64,7 +64,7 @@ Guidance:
 ## [02]-[CRATE_NAMING]
 
 - Separator: 16 projects use hyphens for most crates (uv, Polars, Restate, Materialize, Wasmtime, Spin, Temporal, Cargo, Helix, Nushell, Omicron, Vector, Meilisearch, Shuttle, tokio, Apalis). 10 use underscores (ruff, Biome, oxc, Rolldown, Bevy, Deno, InfluxDB, RisingWave, Turso, Zed)
-- Folder carries the prefix: 13 projects (uv `crates/uv-resolver`, ruff, Biome, oxc, Rolldown, Polars, Helix, Nushell, InfluxDB, Bevy, Cargo, Meilisearch, Apalis)
+- Folder keeps the prefix: 13 projects (uv `crates/uv-resolver`, ruff, Biome, oxc, Rolldown, Polars, Helix, Nushell, InfluxDB, Bevy, Cargo, Meilisearch, Apalis)
 - Folder drops the prefix, package keeps it: 11 projects. Examples: Restate [`crates/types` = `restate-types`](https://github.com/restatedev/restate/blob/main/crates/types/Cargo.toml), Temporal [`crates/sdk-core` = `temporalio-sdk-core`](https://github.com/temporalio/sdk-rust/blob/main/crates/sdk-core/Cargo.toml), Materialize `src/adapter` = `mz-adapter`, Wasmtime, Spin, Turso, RisingWave, Deno `ext/*`, Shuttle, OpenDAL [`core/services/s3` = `opendal-service-s3`](https://github.com/apache/opendal/blob/main/core/services/s3/Cargo.toml)
 - No prefix at all: Zed (`editor`, `gpui`) and rust-analyzer (`hir`, `ide`)
 - Guidance: matklad advises against dropping the prefix from folders. The API Guidelines leave crate-name case "unclear" and forbid only `-rs`/`-rust` ([naming](https://rust-lang.github.io/api-guidelines/naming.html))

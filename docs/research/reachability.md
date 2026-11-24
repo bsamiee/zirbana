@@ -19,29 +19,29 @@ This file records facts and decides nothing: no row picks an arrangement, closes
 
 Spec lines a way of reaching a part or a container must keep:
 
-| [INDEX] | [PROMISE]                                                                                                        | [SOURCE]                  |
-| :-----: | :--------------------------------------------------------------------------------------------------------------- | :------------------------ |
-|  [01]   | One declaration runs unchanged on a Mac and on Linux, with no configuration per computer                         | BRIEF:53, 180             |
-|  [02]   | Nothing an agent does needs knowledge of keys, addresses, or paths; acts take a name                             | BRIEF:27, SHAPE:364       |
-|  [03]   | A consuming repository holds no per-computer setting and no `.env` file                                          | SHAPE:742, 381            |
-|  [04]   | Connection values reach a process as `ZIRBANA_<KEY>_<PROPERTY>`, `HOST` and `PORT` among a `postgres` request's  | SHAPE:405, 409            |
-|  [05]   | Any language reads those variables with no library                                                               | SHAPE:410                 |
-|  [06]   | `up` starts parts in Docker and runs apps through `exec` on this computer with no image                          | SHAPE:382, 713-717        |
-|  [07]   | `exec <app>` runs a command on this computer with that app's connection values set                               | SHAPE:381                 |
-|  [08]   | A fixture is the declared part, from the same image, for one scope; a killed test leaves nothing                 | SHAPE:540, 547            |
-|  [09]   | Containers on one machine reach an instance over TCP with SCRAM on a Docker network                              | DESIGN 06.6 [04]          |
-|  [10]   | Containers on two machines reach each other at the private network address, which the baseline binds             | DESIGN 07.2               |
-|  [11]   | Parts are not exposed on a public address, so cross-machine placement without a private network is refused       | DESIGN 07.2, 16 [44]      |
-|  [12]   | The engine derives each endpoint, and a feature one guest system lacks fails planning with that system named     | DESIGN 07.1               |
-|  [13]   | One container declaration runs unchanged on Linux, under Colima, and on a deployed machine                       | DESIGN 07.1               |
-|  [14]   | One SSH connection per machine carries everything the engine does there                                          | DESIGN 07.2               |
-|  [15]   | `ready` is a start gate at apply, and `{ http }` and `{ tcp }` are probed by the engine from outside a container | DESIGN 08.2 [04], 16 [47] |
-|  [16]   | No continuous liveness probe: the engine is no resident watcher                                                  | DESIGN 08.2               |
-|  [17]   | A release starts beside the old with no published port, gates on health, switches the route, drains, stops       | DESIGN 09.3               |
-|  [18]   | Stop-first applies to a process that holds a host port                                                           | DESIGN 09.3               |
-|  [19]   | A sandbox takes a part or an image, returns connection values, runs here unless `on` names a machine             | DESIGN 11                 |
-|  [20]   | Readiness is a `ready` value a member states, one start gate for a part and a container                          | DESIGN 16 [107]           |
-|  [21]   | `{ tcp }` is "Ready once a port accepts a connection", and `{ http }` holds a path with an optional port         | `keep.rs:140`, `:165-173` |
+| [INDEX] | [PROMISE]                                                                                                                                                   | [SOURCE]                  |
+| :-----: | :---------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------ |
+|  [01]   | One declaration runs unchanged on a Mac and on Linux, with no configuration per computer                                                                    | BRIEF:53, 180             |
+|  [02]   | Nothing an agent does needs knowledge of keys, addresses, or paths; acts take a name                                                                        | BRIEF:27, SHAPE:364       |
+|  [03]   | A consuming repository holds no per-computer setting and no `.env` file                                                                                     | SHAPE:742, 381            |
+|  [04]   | Connection values reach a process as `ZIRBANA_<KEY>_<PROPERTY>`, `HOST` and `PORT` among a `postgres` request's                                             | SHAPE:405, 409            |
+|  [05]   | Any language reads those variables with no library                                                                                                          | SHAPE:410                 |
+|  [06]   | `up` starts parts in Docker and runs apps through `exec` on this computer with no image                                                                     | SHAPE:382, 713-717        |
+|  [07]   | `exec <app>` runs a command on this computer with that app's connection values set                                                                          | SHAPE:381                 |
+|  [08]   | A fixture is the declared part, from the same image, for one scope; a killed test leaves nothing                                                            | SHAPE:540, 547            |
+|  [09]   | Containers on one machine reach an instance over TCP with SCRAM on a Docker network                                                                         | DESIGN 06.6 [04]          |
+|  [10]   | Containers on two machines reach each other at the private network address, which the baseline binds                                                        | DESIGN 07.2               |
+|  [11]   | Parts are not exposed on a public address, so cross-machine placement without a private network is refused                                                  | DESIGN 07.2, 16 [44]      |
+|  [12]   | The engine derives each endpoint, and a feature one guest system lacks fails planning with that system named                                                | DESIGN 07.1               |
+|  [13]   | One container declaration runs unchanged on Linux, under Colima, and on a deployed machine                                                                  | DESIGN 07.1               |
+|  [14]   | One SSH connection per machine carries everything the engine does there                                                                                     | DESIGN 07.2               |
+|  [15]   | `ready` is a start gate at apply, and `{ http }` and `{ tcp }` are probed by a helper container the engine runs in the probed container's network namespace | DESIGN 08.2 [04], 16 [47] |
+|  [16]   | No continuous liveness probe: the engine is no resident watcher                                                                                             | DESIGN 08.2               |
+|  [17]   | A release starts beside the old with no published port, gates on health, switches the route, drains, stops                                                  | DESIGN 09.3               |
+|  [18]   | Stop-first applies to a process that holds a host port                                                                                                      | DESIGN 09.3               |
+|  [19]   | A sandbox takes a part or an image, returns connection values, runs here unless `on` names a machine                                                        | DESIGN 11                 |
+|  [20]   | Readiness is a `ready` value a member states, one start gate for a part and a container                                                                     | DESIGN 16 [107]           |
+|  [21]   | `{ tcp }` is "Ready once a port accepts a connection", and `{ http }` holds a path with an optional port                                                    | `keep.rs:140`, `:165-173` |
 
 ## [02]-[TRIALS]
 
@@ -299,7 +299,7 @@ A Docker `HEALTHCHECK` or `--health-cmd` runs a client inside the image, as Comp
 
 - Writes `{ exec }` today (`keep.rs:151-161`); `{ http }` and `{ tcp }` need a client in the image
 - Behaves the same everywhere Docker runs; DESIGN 08.2 [04] already maps `{ exec }` to a Docker health check
-- Breaks: 05.3 by construction, since the image holds no client (DESIGN 16 [47]); Supabase gave it up for PostgreSQL because `docker exec` fails in nested or sandboxed Docker (04.3 [05])
+- Breaks: 05.3 by construction, since the image holds no client, which DESIGN 16 [47] meets with a helper that needs nothing of the image; Supabase gave it up for PostgreSQL because `docker exec` fails in nested or sandboxed Docker (04.3 [05])
 
 ### [06.5]-[ROUTE_INTO_THE_GUEST]
 
@@ -344,13 +344,13 @@ What the specs leave unstated. Gaps [04], [05], and [13] of `research/parts.md` 
 
 Each row quotes both sides.
 
-| [INDEX] | [SUBJECT]           | [SPEC_SAYS]                                                                                  | [SOURCE_SHOWS]                                                                                                                                                                     | [SPEC_LINE]                |
-| :-----: | :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------- |
-|  [01]   | Probe from outside  | "`{ http }` and `{ tcp }` are probed by the engine from outside a container"                 | From a Mac, outside is a published port, where a connect succeeds with nothing listening (02 [13]); a namespace helper reaches a shell-less image from outside the image (02 [04]) | DESIGN 08.2, 16 [47]       |
-|  [02]   | Release order       | The release sequence "is kamal-proxy's": gate on health, then switch                         | Traefik, the default member, starts every server healthy and checks it on a ticker (04.3 [10])                                                                                     | DESIGN 09.3, 06.3          |
-|  [03]   | Colima forwards     | "Colima forwards published ports alone"                                                      | True of host processes; an SSH channel through Lima's sshd reaches a container address, and a container reaches the Mac's loopback by `host.docker.internal` (02 [05], [23])       | STANDARD:190               |
-|  [04]   | Unchanged on Colima | "One container declaration runs unchanged on Linux, under Colima, and on a deployed machine" | A port published on all interfaces opens on the Mac's LAN under Colima (02 [07]), and a fixed port held by a Mac process loses in silence (02 [11])                                | DESIGN 07.1                |
-|  [05]   | Colima's folder     | `$COLIMA_HOME` where it exists, else `~/.colima`                                             | `~/.colima` where it exists, else `$XDG_CONFIG_HOME/colima` when set (03 [08])                                                                                                     | `this-computer.md` 05 [09] |
+| [INDEX] | [SUBJECT]           | [SPEC_SAYS]                                                                                  | [SOURCE_SHOWS]                                                                                                                                                                     | [SPEC_LINE]                                                                                                   |
+| :-----: | :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ |
+|  [01]   | Probe from outside  | "`{ http }` and `{ tcp }` are probed by the engine from outside a container"                 | From a Mac, outside is a published port, where a connect succeeds with nothing listening (02 [13]); a namespace helper reaches a shell-less image from outside the image (02 [04]) | DESIGN 08.2, 16 [47] as first worded; [47] now probes by a helper in the probed container's network namespace |
+|  [02]   | Release order       | The release sequence "is kamal-proxy's": gate on health, then switch                         | Traefik, the default member, starts every server healthy and checks it on a ticker (04.3 [10])                                                                                     | DESIGN 09.3, 06.3                                                                                             |
+|  [03]   | Colima forwards     | "Colima forwards published ports alone"                                                      | True of host processes; an SSH channel through Lima's sshd reaches a container address, and a container reaches the Mac's loopback by `host.docker.internal` (02 [05], [23])       | STANDARD:190                                                                                                  |
+|  [04]   | Unchanged on Colima | "One container declaration runs unchanged on Linux, under Colima, and on a deployed machine" | A port published on all interfaces opens on the Mac's LAN under Colima (02 [07]), and a fixed port held by a Mac process loses in silence (02 [11])                                | DESIGN 07.1                                                                                                   |
+|  [05]   | Colima's folder     | `$COLIMA_HOME` where it exists, else `~/.colima`                                             | `~/.colima` where it exists, else `$XDG_CONFIG_HOME/colima` when set (03 [08])                                                                                                     | `this-computer.md` 05 [09]                                                                                    |
 
 ## [09]-[UNVERIFIED]
 

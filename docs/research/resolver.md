@@ -27,7 +27,7 @@ What a category, a member, and a form each state, and which of it `ARCHITECTURE.
 |  [15]   | Embedded | Volume, path, backup | A volume, a path output, and a backup command, with no instance         | Stated alone for embedded members | DESIGN:272, ARCH:505      |
 
 - Backup, restore, and upgrade belong to a form, never to a member (DESIGN:269), and decision [25] of `DESIGN.md` states that each form states its own resources and procedures against a trait drivers implement (DESIGN:1182)
-- A share is no data: databases, roles, grants, buckets, and keys are made inside a running server, drift, and carry no label (DESIGN:270, 1190)
+- A share is no data: databases, roles, grants, buckets, and keys are made inside a running server, drift, and hold no label (DESIGN:270, 1190)
 - An option's form annotation reaches each generated builder's doc comment and each refusal at planning (ARCH:504, DESIGN:197), and `zirbana.schema.json` states per builder "the forms that support each option, and the outputs a member gives an accessor" (ARCH:196)
 - A member is one file until its second form, then a folder of one file per form named by its selecting value (STANDARD:46, BRIEF:274, ARCH:406)
 - A product that fills two categories keeps its pin and image in one module both members read, as Vector keeps `kafka.rs` beside `sources/kafka` and `sinks/kafka` (ARCH:407)
@@ -250,7 +250,7 @@ Defaults of fields a document can leave out, with what each default depends on. 
 |  [09]   | `routes`                     | Derived, section 03.5                                                       | Processes with a port, count of zones         | SHAPE:320                      |
 |  [10]   | `settings` of an environment | Each app's own                                                              | `setting(default)` of the app                 | SHAPE:142, 341                 |
 |  [11]   | Instance `on`                | `on` of its environment                                                     | Environment `on`                              | DESIGN:104                     |
-|  [12]   | Instance `major`             | The catalog's major at creation                                             | The ledger's held major of a live instance    | DESIGN:105, 449, ARCH:128      |
+|  [12]   | Instance `major`             | The catalog's major at creation                                             | The history's held major of a live instance   | DESIGN:105, 449, ARCH:128      |
 |  [13]   | Instance `serves`            | Every app                                                                   | Count of instances of one member              | DESIGN:105, 154                |
 |  [14]   | `processes`                  | One `web` process                                                           | Nothing                                       | SHAPE:222                      |
 |  [15]   | `replicas`                   | One                                                                         | Nothing                                       | SHAPE:219                      |
@@ -286,7 +286,7 @@ Defaults of fields a document can leave out, with what each default depends on. 
 |  [08]   | A routed process placed on a machine under `'machine'` | Run one proxy instance on that machine                     | Traefik on ports 80 and 443 of that machine                | DESIGN:292                |
 |  [09]   | An unnamed request                                     | Give it the id `<app>.<key>`                               | A share private to its app                                 | SHAPE:213, DESIGN:156     |
 |  [10]   | A named request passed by two apps                     | Share it                                                   | One share for the backend                                  | SHAPE:214, DESIGN:1174    |
-|  [11]   | An instance whose row is removed                       | Mark it retired, delete no data                            | A retired mark in the ledger                               | DESIGN:971, 963, ARCH:128 |
+|  [11]   | An instance whose row is removed                       | Mark it retired, delete no data                            | A retired mark in the history                              | DESIGN:971, 963, ARCH:128 |
 
 - Environments own instances, and an instance outlives every app with a share of it (DESIGN:152)
 - Score provisions `postgres` as a database on a shared instance and `postgres-instance` as a dedicated one, and Aspire draws a server with child databases (DESIGN:161)
@@ -381,7 +381,7 @@ Rows of `shapes` 05.2, 05.3, and 05.5, by the input that settles each. The resol
 |  [05]   | 05.3[10] to [15], 05.5[07]         | `keep` and daemon fields under launchd or systemd   | Document, and the operating system of `local`         |
 |  [06]   | 05.3[16] to [19], 05.5[01], [02]   | `keep` of a container, `user`, build `env`          | Document                                              |
 |  [07]   | 05.2[11]                           | A feature one guest system lacks                    | The guest system of this computer                     |
-|  [08]   | 05.2[06], [12], 05.5[09]           | Changed machine or form, catalog major, upgrade     | Ledger of held majors, live instance state            |
+|  [08]   | 05.2[06], [12], 05.5[09]           | Changed machine or form, catalog major, upgrade     | History of held majors, live instance state           |
 |  [09]   | 05.2[08]                           | `secret()` with no value                            | Secret store                                          |
 |  [10]   | 05.2[01]                           | Plan or region                                      | The vendor's answer                                   |
 |  [11]   | 05.5[10] to [12]                   | Snapshot paths, a live database, stale files        | Working tree, live database, repository files         |
@@ -447,7 +447,7 @@ Every resource kind a later driver makes real, with the fields the specs give it
 |  [15]   | DNS record           | `vendor`       | One per route, pointing at its machine                                                                                | DESIGN:325, 292                         |
 |  [16]   | Private network join | `network`      | A machine on the account's network                                                                                    | ARCH:96                                 |
 |  [17]   | Generated credential | `store`        | A part's credential, encrypted under the root key                                                                     | ARCH:129, 131                           |
-|  [18]   | Ledger entry         | `store`        | Retired marks, held majors, applied commit per unit                                                                   | ARCH:128                                |
+|  [18]   | History entry        | `store`        | Retired marks, held majors, applied commit per unit                                                                   | ARCH:128                                |
 |  [19]   | Node constraint      | Cluster, later | A node selector on a label the engine sets, under `'cluster'`                                                         | DESIGN:571, ARCH:118                    |
 
 - A container is recreated when its config hash or image digest differs from the wanted one (DESIGN:504), and the hash input is the resolved container's fields
@@ -574,7 +574,7 @@ What the specs leave unstated that a type or a function of phase [04] must decid
 |  [21]   | Whether `local` derives instances, and in which lifetime, where `up` starts development parts                              | SHAPE:146, 713, DESIGN:966     |
 |  [22]   | How many replicas run where `place` rows name fewer machines than `replicas`                                               | SHAPE:313, DESIGN:543          |
 |  [23]   | Option names of Traefik's read timeout and load balancing                                                                  | DESIGN:303, 322                |
-|  [24]   | Which option of which member carries which form annotation, while every member has one form                                | ARCH:504, DESIGN:197           |
+|  [24]   | Which option of which member holds which form annotation, while every member has one form                                  | ARCH:504, DESIGN:197           |
 |  [25]   | How a value of `keep` reaches a self-hosted part instance, where `instance` draws no `keep`                                | DESIGN:106, 659, shapes 07[09] |
 |  [26]   | Whether the member interface states a member's scheduling reach and its machine count as data                              | DESIGN:281                     |
 

@@ -20,7 +20,7 @@ Problems of present practice that it removes:
 |  [02]   | Parts are never ready      | Each project sets up its database again: version, extensions, sockets, roles, backup  |
 |  [03]   | Place is baked in          | Moving a part from a project's own machine to a vendor service rewrites code          |
 |  [04]   | Machines hold everything   | One machine definition lists every service, and a second machine is a copy            |
-|  [05]   | Computers differ           | Mac and Linux computers run containers differently, and projects carry the fix        |
+|  [05]   | Computers differ           | Mac and Linux computers run containers differently, and projects hold the fix         |
 |  [06]   | No form for a whim         | Sandboxes and lone databases for a trial are made by hand and forgotten               |
 |  [07]   | Delivery by hand           | Changes reach real systems through commands a person types in a certain order         |
 |  [08]   | Background work is tangled | Daemons and workers are set up per operating system and per vendor, inside infra code |

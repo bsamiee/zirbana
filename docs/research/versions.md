@@ -211,7 +211,7 @@ How large Rust workspaces run their tasks and pin their tools, from each reposit
 | :-----: | :------------ | :------------------ | :------------------------------------------- |
 |  [01]   | Specification | Revision 2026-07-28 | A draft with minor changes alone and no date |
 
-- That revision is stateless: no `initialize` handshake, and protocol version and capabilities travel in `_meta` of each request — <https://modelcontextprotocol.io/specification/2026-07-28/changelog>
+- That revision is stateless: no `initialize` handshake, and protocol version and capabilities go in `_meta` of each request — <https://modelcontextprotocol.io/specification/2026-07-28/changelog>
 - `server/discover` is required, and it is the compatibility probe over stdio
 - Results need `resultType`, and results of several round trips (`input_required`) replace requests a server starts
 - `ping` and `logging/setLevel` are removed, and tasks moved to an extension
