@@ -170,6 +170,8 @@ pub enum Rule {
     Identity(Kind),
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
+    #[display("a path: `/`, then no whitespace and no control character")]
+    Path,
     #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
     Size,
     #[display("a span of time above zero, with no month or year")]

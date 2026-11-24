@@ -199,7 +199,7 @@ pub struct HttpPath(String);
 fn routed(path: &str) -> Result<(), Refusal> {
     (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control()))
         .then_some(())
-        .ok_or_else(|| Refusal::Value { rule: Rule::Http, found: path.to_owned() })
+        .ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
 }
 
 /// How a kept thing is stopped.

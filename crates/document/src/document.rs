@@ -90,7 +90,8 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
         .and_then(|decoded| json.end().map(|()| decoded))
         .map_err(|source| Error::new(track.path(), source))?;
     let vendors = account::broken(document.account.as_ref(), &document.environments);
-    let rules = app::broken(&document.apps).chain(vendors).chain(environment::broken(&document)).collect();
+    let local = document.local.iter().flat_map(|local| environment::kept(Subject::Local, &[], &local.containers, &local.daemons));
+    let rules = app::broken(&document.apps).chain(vendors).chain(local).chain(environment::broken(&document)).collect();
     NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
 }
 

@@ -133,10 +133,10 @@ pub enum Scheduling {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "instance", "module": "zirbana", "positional": ["part", "id"] } }))]
 pub struct Instance {
-    /// Part it runs, by the word of its request's builder (decision 173).
+    /// Part it runs, by the word of its request's builder.
     #[serde_as(deserialize_as = "Word<Part>")]
     pub part: Part,
-    /// Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143).
+    /// Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Instance }>,
     /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
@@ -152,7 +152,7 @@ pub struct Instance {
     pub keep: Keep,
 }
 
-/// Part an instance runs, which a queue is not, since its share sits on PostgreSQL (decision 371).
+/// Part an instance runs, which a queue is not, since its share sits on PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Part {
@@ -166,7 +166,7 @@ pub enum Part {
     Stream,
 }
 
-/// What an instance serves: an app by its identity, or a named request as `needs` prints it (decision 153).
+/// What an instance serves: an app by its identity, or a named request as `needs` prints it.
 #[derive(Debug, PartialEq, Eq, JsonSchema)]
 pub enum Serve {
     /// A queue the backend owns.
@@ -235,7 +235,7 @@ pub struct Route {
     pub path: Option<HttpPath>,
 }
 
-/// What a route reaches: a process of an app, or a container of its environment (decision 151).
+/// What a route reaches: a process of an app, or a container of its environment.
 ///
 /// Its schema sits inline in `target`, so that a builder takes a process row or a container where each is printed by reference.
 #[derive(Debug, PartialEq, Eq, JsonSchema)]
@@ -278,47 +278,56 @@ impl From<&Route> for Subject {
     fn from(value: &Route) -> Self { Self::from(Row::Route { zone: value.zone.clone(), host: value.host.clone(), path: value.path.clone() }) }
 }
 
-/// Each rule across `local`, the environments, and the apps and account they name, that a document breaks: an environment or a machine declared twice
-/// in the backend, one zone and host routed from two environments, and each rule of `local` and of each environment (decisions 141 to 162).
-pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ {
-    let Document { schema: _, backend: _, account, local, apps, environments } = document;
-    // Each rule across the containers and daemons of one environment, `within` it: an identity declared twice, an `on` naming a machine outside
-    // `machines`, an ephemeral container that restarts, a daemon after one the environment does not declare, and a daemon after itself through
-    // `after`. A user under user scope is the resolver's to refuse, since its refusal names the supervisor.
-    let kept = |within: Subject, machines: &[Machine], containers: &[Container], daemons: &[Daemon]| -> Vec<Refusal> {
-        let placed = iter::chain(containers.iter().map(|container| (Subject::from(&container.id), &container.on)), daemons.iter().map(|daemon| (Subject::from(&daemon.id), &daemon.on)));
-        let outside = placed.filter_map(|(subject, on)| on.as_ref().map(|on| (subject, on))).filter(|(_, on)| !machines.iter().any(|machine| machine.id == **on));
-        let unplaced = outside.map(|(subject, on)| Refusal::Unresolved { subject, names: Subject::from(on), within: Box::new(within.clone()) });
-        let restarts = containers.iter().filter_map(|container| match (container.lifetime, container.keep.restart) {
-            (Lifetime::Ephemeral, Some(restart @ (Restart::OnFailure | Restart::Always))) =>
-                Some(Refusal::Unhonored { subject: Subject::from(&container.id), field: Field::Restart(restart), by: By::Ephemeral }),
-            (Lifetime::Ephemeral, Some(Restart::Never) | None) | (Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable, Some(Restart::Never | Restart::OnFailure | Restart::Always) | None) =>
-                None,
-        });
-        let after = daemons.iter().fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut after, daemon| {
-            after.entry(&daemon.id).or_default().extend(&daemon.after);
-            after
-        });
-        // Every daemon each one starts after, directly or through others, grown until a step adds none.
-        let reached = |daemon| {
-            iter::successors(after.get(daemon).cloned(), |reached: &BTreeSet<_>| {
-                let next = reached.iter().filter_map(|id| after.get(id)).flatten().chain(reached).copied().collect::<BTreeSet<_>>();
-                (next.len() > reached.len()).then_some(next)
-            })
-            .last()
-        };
-        let undeclared = after.iter().flat_map(|(daemon, ids)| {
-            ids.iter().filter(|id| !after.contains_key(*id)).map(|id| Refusal::Unresolved { subject: Subject::from(*daemon), names: Subject::from(*id), within: Box::new(within.clone()) })
-        });
-        let cycles = after.keys().filter(|daemon| reached(**daemon).is_some_and(|reached| reached.contains(**daemon))).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone() });
-        let repeats = duplicates(containers.iter().map(|container| &container.id), within.clone()).chain(duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
-        repeats.chain(unplaced).chain(restarts).chain(undeclared).chain(cycles).collect()
+/// What names a machine outside `machines` of its environment, `within`.
+fn outside(within: &Subject, machines: &[Machine], (subject, on): (Subject, &Id<{ Kind::Machine }>)) -> Option<Refusal> {
+    (!machines.iter().any(|machine| machine.id == *on)).then(|| Refusal::Unresolved { subject, names: Subject::from(on), within: Box::new(within.clone()) })
+}
+
+/// Each rule across the containers and daemons of one environment, `local` or a named one, that they break: an identity declared twice, an `on`
+/// outside `machines`, an ephemeral container that restarts, a daemon after one the environment does not declare, and a daemon after itself through
+/// `after`. A user under user scope is the resolver's to refuse, since its refusal names the supervisor.
+pub(crate) fn kept<'environment>(
+    within: Subject,
+    machines: &'environment [Machine],
+    containers: &'environment [Container],
+    daemons: &'environment [Daemon],
+) -> impl Iterator<Item = Refusal> + 'environment {
+    let placed = iter::chain(containers.iter().map(|container| (Subject::from(&container.id), &container.on)), daemons.iter().map(|daemon| (Subject::from(&daemon.id), &daemon.on)));
+    let repeats = duplicates(containers.iter().map(|container| &container.id), within.clone()).chain(duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
+    let ephemeral = containers.iter().filter(|container| container.lifetime == Lifetime::Ephemeral);
+    let restarts = ephemeral.filter_map(|container| container.keep.restart.filter(|restart| *restart != Restart::Never).map(|restart| (&container.id, restart)));
+    let restarts = restarts.map(|(id, restart)| Refusal::Unhonored { subject: Subject::from(id), field: Field::Restart(restart), by: By::Ephemeral });
+    let after = daemons.iter().fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut after, daemon| {
+        after.entry(&daemon.id).or_default().extend(&daemon.after);
+        after
+    });
+    // Every daemon one starts after, directly or through others, grown until a step adds none.
+    let reached = |daemon| {
+        iter::successors(after.get(daemon).cloned(), |reached: &BTreeSet<_>| {
+            let next = reached | &reached.iter().filter_map(|id| after.get(id)).flatten().copied().collect::<BTreeSet<_>>();
+            (next.len() > reached.len()).then_some(next)
+        })
+        .last()
     };
+    let undeclared = after.iter().flat_map(|(daemon, ids)| {
+        ids.iter().filter(|id| !after.contains_key(*id)).map(|id| Refusal::Unresolved { subject: Subject::from(*daemon), names: Subject::from(*id), within: Box::new(within.clone()) })
+    });
+    let ordering = undeclared.chain(after.keys().filter(|daemon| reached(**daemon).is_some_and(|reached| reached.contains(**daemon))).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone() }));
+    let ordering = ordering.collect::<Vec<_>>();
+    let unplaced = placed.filter_map(move |(subject, on)| outside(&within, machines, (subject, on.as_ref()?)));
+    repeats.chain(ordering).chain(restarts).chain(unplaced)
+}
+
+/// Each rule across the environments, and the apps and account they name, that a document breaks: an environment or a machine declared twice in the
+/// backend, one zone and host routed from two environments, and each rule of each environment (decisions 141 to 162).
+pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ {
+    let Document { schema: _, backend: _, account, local: _, apps, environments } = document;
     // The app a row of an environment names, or its refusal by that row: an app the backend does not declare, or one its `apps` leaves out.
-    let found = move |environment: &Environment, subject: &Subject, app: &Id<{ Kind::App }>| -> Result<&App, Refusal> {
-        let unresolved = |within| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(within) };
-        let declared = apps.iter().find(|declared| declared.id == *app).ok_or_else(|| unresolved(Subject::Backend))?;
-        environment.apps.as_ref().is_none_or(|runs| runs.contains(app)).then_some(declared).ok_or_else(|| unresolved(Subject::from(&environment.id)))
+    let found = move |environment: &Environment, subject: &Subject, app: &_| -> Result<&App, Refusal> {
+        let declared =
+            apps.iter().find(|declared| declared.id == *app).ok_or_else(|| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(Subject::Backend) })?;
+        let runs = environment.apps.as_ref().is_none_or(|runs| runs.contains(app));
+        runs.then_some(declared).ok_or_else(|| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(Subject::from(&environment.id)) })
     };
     // The process a row names, or its refusal by that row: its app's, or one its app does not declare, the implied `web` of an app of no processes
     // among them (decision 372).
@@ -328,21 +337,19 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
     };
     let requested = move |name: &Name| apps.iter().flat_map(|app| app.needs.values()).any(|request| matches!(request, Request::Shared(queue) if queue.name == *name));
     let zones = account.iter().flat_map(|account| account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id)).collect::<BTreeSet<_>>();
-    // Each rule of one environment past its containers and daemons: a field naming a machine outside `machines`, `servers` under a stated
-    // `'machine'`, an instance declared twice, an app the backend does not declare or `apps` leaves out, a named queue no app requests, a row's
-    // process its app does not declare, a set row's key its app does not set or holds as a secret, a second set row of one app, and a route whose
-    // zone `account.zones` lacks, whose target its environment lacks or states no `port`, or whose zone, host, and path another route states
-    // (decisions 143, 147, 152, 158, 160, 161, and 196).
+    // Each rule of one environment past its containers and daemons: a field naming a machine outside `machines`, once however many fields name it,
+    // `servers` under a stated `'machine'`, an instance declared twice, an app the backend does not declare or `apps` leaves out, once however
+    // often `apps` lists it, a named queue no app requests, a row's process its app does not declare, a set row's key its app does not set or holds
+    // as a secret, a second set row of one app, and a route whose zone `account.zones` lacks, whose target its environment lacks or states no
+    // `port`, or whose zone, host, and path another route states (decisions 143, 147, 152, 158, 160, 161, and 196).
     let each = move |environment: &Environment| -> Vec<Refusal> {
-        let within = || Subject::from(&environment.id);
-        let own = iter::chain(&environment.on, environment.servers.iter().flatten()).map(|on| (within(), on));
-        let instances = environment.instances.iter().filter_map(|instance| instance.on.as_ref().map(|on| (Subject::from(&instance.id), on)));
-        let rows = environment.place.iter().map(|Place { process, machine }| (Subject::from(Row::Place { process: process.clone(), machine: machine.clone() }), machine));
-        let outside = own.chain(instances).chain(rows).filter(|(_, on)| !environment.machines.iter().any(|machine| machine.id == **on));
-        let outside = outside.map(|(subject, on)| Refusal::Unresolved { subject, names: Subject::from(on), within: Box::new(within()) });
-        let unclustered =
-            (environment.scheduling == Some(Scheduling::Machine) && environment.servers.is_some()).then(|| Refusal::Unhonored { subject: within(), field: Field::Servers, by: By::Unclustered });
-        let named = environment.apps.iter().flatten().filter_map(|app| found(environment, &within(), app).err());
+        let within = Subject::from(&environment.id);
+        let own = iter::chain(&environment.on, environment.servers.iter().flatten()).collect::<BTreeSet<_>>().into_iter().map(|on| (within.clone(), on));
+        let instances = environment.instances.iter().filter_map(|instance| Some((Subject::from(&instance.id), instance.on.as_ref()?)));
+        let unplaced = own.chain(instances).filter_map(|placed| outside(&within, &environment.machines, placed));
+        let clustered = environment.scheduling == Some(Scheduling::Machine) && environment.servers.is_some();
+        let unclustered = clustered.then(|| Refusal::Unhonored { subject: within.clone(), field: Field::Servers, by: By::Unclustered });
+        let named = environment.apps.iter().flatten().collect::<BTreeSet<_>>().into_iter().filter_map(|app| found(environment, &within, app).err());
         let serving = environment.instances.iter().flat_map(|instance| {
             instance.serves.iter().flatten().filter_map(move |serve| match serve {
                 Serve::App(app) => found(environment, &Subject::from(&instance.id), app).err(),
@@ -353,42 +360,39 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
                 }),
             })
         });
-        let placing = environment
-            .place
-            .iter()
-            .filter_map(|Place { process: reference, machine }| process_of(environment, Subject::from(Row::Place { process: reference.clone(), machine: machine.clone() }), reference).err());
+        let placing = environment.place.iter().flat_map(|Place { process, machine }| {
+            let row = Subject::from(Row::Place { process: process.clone(), machine: machine.clone() });
+            iter::chain(outside(&within, &environment.machines, (row.clone(), machine)), process_of(environment, row, process).err())
+        });
         let set = environment.settings.iter().flat_map(|Set { app, values }| {
             let subject = Subject::from(Row::Set { app: app.clone() });
-            match found(environment, &subject, app) {
-                Err(refusal) => vec![refusal],
-                Ok(declared) => values
-                    .keys()
-                    .filter_map(|key| match declared.settings.get(key) {
-                        None => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
-                        Some(Setting::Secret) => Some(Refusal::Unhonored { subject: subject.clone(), field: Field::Value(key.clone()), by: By::Secret }),
-                        Some(Setting::Plain(_)) => None,
-                    })
-                    .collect(),
-            }
+            let declared = found(environment, &subject, app);
+            let keys = declared.as_ref().ok().copied().into_iter().flat_map(|declared| values.keys().map(|key| (key, declared.settings.get(key))));
+            let keys = keys.filter_map(move |(key, setting)| match setting {
+                None => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
+                Some(Setting::Secret) => Some(Refusal::Unhonored { subject: subject.clone(), field: Field::Value(key.clone()), by: By::Secret }),
+                Some(Setting::Plain(_)) => None,
+            });
+            iter::chain(declared.err(), keys)
         });
         let routes = environment.routes.iter().flat_map(|route| {
             let address = Subject::from(route);
             let unzoned = (!zones.contains(&route.zone)).then(|| Refusal::Unresolved { subject: address.clone(), names: Subject::Zone(route.zone.clone()), within: Box::new(Subject::Account) });
             let ported = match &route.target {
-                Target::Process(reference) => process_of(environment, address.clone(), reference).map(|process| process.port.is_some()),
-                Target::Container(id) => environment.containers.iter().find(|container| container.id == *id).map(|container| container.port.is_some()).ok_or_else(|| Refusal::Unresolved {
+                Target::Process(reference) => process_of(environment, address.clone(), reference).map(|process| process.port),
+                Target::Container(id) => environment.containers.iter().find(|container| container.id == *id).map(|container| container.port).ok_or_else(|| Refusal::Unresolved {
                     subject: address.clone(),
                     names: Subject::from(id),
-                    within: Box::new(within()),
+                    within: Box::new(within.clone()),
                 }),
             };
-            iter::chain(unzoned, ported.map_or_else(Some, |ported| (!ported).then_some(Refusal::Unhonored { subject: address, field: Field::Target, by: By::Port })))
+            iter::chain(unzoned, ported.map_or_else(Some, |port| port.is_none().then_some(Refusal::Unhonored { subject: address, field: Field::Target, by: By::Port })))
         });
-        let twice = duplicates(environment.instances.iter().map(|instance| &instance.id), within())
-            .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Set { app: row.app.clone() })), within()))
-            .chain(duplicates(environment.routes.iter().map(Subject::from), within()));
-        let rules = outside.chain(unclustered).chain(named).chain(serving).chain(placing).chain(set).chain(routes).chain(twice);
-        iter::chain(kept(within(), &environment.machines, &environment.containers, &environment.daemons), rules).collect()
+        let twice = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
+            .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Set { app: row.app.clone() })), within.clone()))
+            .chain(duplicates(environment.routes.iter().map(Subject::from), within.clone()));
+        let rules = unplaced.chain(unclustered).chain(named).chain(serving).chain(placing).chain(set).chain(routes).chain(twice);
+        iter::chain(kept(within.clone(), &environment.machines, &environment.containers, &environment.daemons), rules).collect()
     };
     // Each zone and host by the environments that route it, one DNS record however many paths each states.
     let hosts = environments
@@ -401,6 +405,5 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
     let hosts = hosts.into_iter().filter(|(_, by)| by.len() > 1).map(|(subject, by)| Refusal::Duplicate { subject, by });
     let named = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);
     let machines = duplicates(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
-    let local = local.iter().flat_map(move |local| kept(Subject::Local, &[], &local.containers, &local.daemons));
-    named.chain(machines).chain(hosts).chain(local).chain(environments.iter().flat_map(each))
+    named.chain(machines).chain(hosts).chain(environments.iter().flat_map(each))
 }

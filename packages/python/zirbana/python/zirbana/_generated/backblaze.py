@@ -17,7 +17,7 @@ BucketCloudflareR2 = TypedDict("BucketCloudflareR2", {"cloudflare.r2": _BucketCl
 """A bucket of Cloudflare R2."""
 
 type Form = Literal["backblaze.b2", "cloudflare.r2"]
-"""A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188)."""
+"""A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form."""
 
 @overload
 def b2() -> Form: ...

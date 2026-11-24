@@ -39,7 +39,7 @@ pub struct App {
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Setting>")]
     pub settings: BTreeMap<Key, Setting>,
-    /// Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375).
+    /// Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Object<Process>>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, Process>", extend("x-zirbana" = { "attach": "ProcessReference" }))]

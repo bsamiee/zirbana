@@ -7,7 +7,7 @@ import {type Secrets as Secrets} from "./zirbana/doppler.ts";
 import {type Repository as Repository} from "./zirbana/github.ts";
 import {type Network as Network} from "./zirbana/tailscale.ts";
 
-/** What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179). */
+/** What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account. */
 export type Account = {
     /** The private network machines join, where they are reached at their public address otherwise. */
     readonly network?: Network;
@@ -27,7 +27,7 @@ export type App = {
     readonly id: `app:${string}`;
     /** Each share of a part this app requests, under the key its code reads it by. */
     readonly needs?: { readonly [key: string]: Request };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375). */
+    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
     readonly processes?: { readonly [key: string]: Process };
     /** Each setting this app reads, under its key. */
     readonly settings?: { readonly [key: string]: Setting };
@@ -93,9 +93,9 @@ export type Container = {
     readonly keep?: Keep;
     /** When it stops existing. */
     readonly lifetime?: Lifetime;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154). */
+    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
     readonly on?: `machine:${string}`;
-    /** Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196). */
+    /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 };
 
@@ -133,9 +133,9 @@ export type Daemon = {
     readonly limits?: Limits;
     /** Its output. */
     readonly logs?: Logs;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154). */
+    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
     readonly on?: `machine:${string}`;
-    /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3). */
+    /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
     /** User it runs as, under system scope. */
     readonly user?: string;
@@ -294,7 +294,7 @@ export type Image = {
 
 /** An instance a writer names, for a part that needs its own values or its own machine. */
 export type Instance = {
-    /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143). */
+    /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it. */
     readonly id: `instance:${string}`;
     /** How it is kept running, which a hosted or embedded form refuses. */
     readonly keep?: Keep;
@@ -302,7 +302,7 @@ export type Instance = {
     readonly major?: number;
     /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
     readonly on?: `machine:${string}`;
-    /** Part it runs, by the word of its request's builder (decision 173). */
+    /** Part it runs, by the word of its request's builder. */
     readonly part: Part;
     /** Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated. */
     readonly serves?: readonly [Serve, ...ReadonlyArray<Serve>];
@@ -381,7 +381,7 @@ export type Package = {
     readonly folder: string;
 };
 
-/** Part an instance runs, which a queue is not, since its share sits on PostgreSQL (decision 371). */
+/** Part an instance runs, which a queue is not, since its share sits on PostgreSQL. */
 export type Part = "postgres" | "bucket" | "cache" | "stream";
 
 /** A process placed on a machine other than its environment's `on`. */
@@ -412,7 +412,7 @@ export type Process = {
     readonly replicas?: number;
 };
 
-/** A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns (decision 150). */
+/** A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns. */
 export type ProcessReference = {
     /** The app that declares it. */
     readonly app: `app:${string}`;
@@ -460,7 +460,7 @@ export type Scheduling = "machine" | "cluster";
 /** Whose supervisor runs a daemon. */
 export type Scope = "user" | "system";
 
-/** What an instance serves: an app by its identity, or a named request as `needs` prints it (decision 153). */
+/** What an instance serves: an app by its identity, or a named request as `needs` prints it. */
 export type Serve = {
     readonly queue: Queue;
 } | `app:${string}`;
@@ -535,7 +535,7 @@ export type TcpProbe = {
 export function app<Processes extends { readonly [key: string]: Process } = {}>(name: string, source: Source, options: {
     /** Each share of a part this app requests, under the key its code reads it by. */
     readonly needs?: { readonly [key: string]: Request };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375). */
+    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
     readonly processes?: Processes;
     /** Each setting this app reads, under its key. */
     readonly settings?: { readonly [key: string]: Setting };
@@ -614,7 +614,7 @@ export function file(file: string): Binary {
     return { file: file };
 }
 
-/** A machine a project owns, reached over SSH (decision 186). */
+/** A machine a project owns, reached over SSH. */
 export function ssh(options: {
     /** Its IP address or host name. */
     readonly host: string;
@@ -640,9 +640,9 @@ export function container(name: string, options: {
     readonly keep?: Keep;
     /** When it stops existing. */
     readonly lifetime?: Lifetime;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154). */
+    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
     readonly on?: Machine;
-    /** Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196). */
+    /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 }): Container {
     return { ...options, id: `container:${name}`, on: options.on?.id };
@@ -670,9 +670,9 @@ export function daemon(name: string, options: {
     readonly limits?: Limits;
     /** Its output. */
     readonly logs?: Logs;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154). */
+    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
     readonly on?: Machine;
-    /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3). */
+    /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
     /** User it runs as, under system scope. */
     readonly user?: string;
@@ -741,8 +741,8 @@ export function environment(name: string, options: {
 /**
  * An instance a writer names, for a part that needs its own values or its own machine.
  *
- * @param part Part it runs, by the word of its request's builder (decision 173).
- * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143).
+ * @param part Part it runs, by the word of its request's builder.
+ * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
  */
 export function instance(part: Part, name: string, options: {
     /** How it is kept running, which a hosted or embedded form refuses. */

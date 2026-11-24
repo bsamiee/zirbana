@@ -68,7 +68,7 @@
   },
   "$defs": {
     "Account": {
-      "description": "What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179).",
+      "description": "What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account.",
       "type": "object",
       "properties": {
         "network": {
@@ -142,7 +142,7 @@
           }
         },
         "processes": {
-          "description": "Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375).",
+          "description": "Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Process"
@@ -386,7 +386,7 @@
       "description": "What a machine runs on: a server a vendor rents, or a machine a project owns.",
       "oneOf": [
         {
-          "description": "A machine a project owns, reached over SSH (decision 186).",
+          "description": "A machine a project owns, reached over SSH.",
           "type": "object",
           "properties": {
             "ssh": {
@@ -497,7 +497,7 @@
           "$ref": "#/$defs/Lifetime"
         },
         "on": {
-          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).",
+          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise.",
           "anyOf": [
             {
               "$ref": "#/$defs/Id_machine"
@@ -508,7 +508,7 @@
           ]
         },
         "port": {
-          "description": "Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196).",
+          "description": "Port it listens on, which a route to it and a `ready` probe naming no port reach.",
           "type": [
             "integer",
             "null"
@@ -639,7 +639,7 @@
           "$ref": "#/$defs/Logs"
         },
         "on": {
-          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).",
+          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise.",
           "anyOf": [
             {
               "$ref": "#/$defs/Id_machine"
@@ -650,7 +650,7 @@
           ]
         },
         "scope": {
-          "description": "Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3).",
+          "description": "Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.",
           "anyOf": [
             {
               "$ref": "#/$defs/Scope"
@@ -994,7 +994,7 @@
       ]
     },
     "Form": {
-      "description": "A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188).",
+      "description": "A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.",
       "oneOf": [
         {
           "description": "Backblaze B2, for object storage.",
@@ -1188,7 +1188,7 @@
       "type": "object",
       "properties": {
         "id": {
-          "description": "Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143).",
+          "description": "Identity of this instance: `instance:` and the name its writer chose, its part no part of it.",
           "$ref": "#/$defs/Id_instance",
           "x-zirbana": "identity"
         },
@@ -1218,7 +1218,7 @@
           ]
         },
         "part": {
-          "description": "Part it runs, by the word of its request's builder (decision 173).",
+          "description": "Part it runs, by the word of its request's builder.",
           "$ref": "#/$defs/Part"
         },
         "serves": {
@@ -1550,7 +1550,7 @@
       ]
     },
     "Part": {
-      "description": "Part an instance runs, which a queue is not, since its share sits on PostgreSQL (decision 371).",
+      "description": "Part an instance runs, which a queue is not, since its share sits on PostgreSQL.",
       "oneOf": [
         {
           "description": "PostgreSQL.",
@@ -1668,7 +1668,7 @@
       "additionalProperties": false
     },
     "ProcessReference": {
-      "description": "A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns (decision 150).",
+      "description": "A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns.",
       "type": "object",
       "properties": {
         "app": {
@@ -1970,7 +1970,7 @@
       ]
     },
     "Serve": {
-      "description": "What an instance serves: an app by its identity, or a named request as `needs` prints it (decision 153).",
+      "description": "What an instance serves: an app by its identity, or a named request as `needs` prints it.",
       "anyOf": [
         {
           "description": "A queue the backend owns.",

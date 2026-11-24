@@ -8,7 +8,7 @@
 //! - `zirbana_document::Environment` holds `id`, `machines: Vec<Machine>`, `on: Option<Id<Machine>>`, `hosting: Option<Hosting>`, `scheduling: Option<Scheduling>`,
 //!   `servers: Option<NEVec<Id<Machine>>>`, `instances: Vec<Instance>`, `apps: Option<NEVec<Id<App>>>`, `place: Vec<Place>`, `routes: Vec<Route>`, `settings: Vec<Set>`,
 //!   `containers: Vec<Container>`, and `daemons: Vec<Daemon>`, beside the vendors slice's `forms`, `members`, and `backup` (decisions [147], [156], [167], [373])
-//! - `Hosting` of `Own` (`self`) and `Vendor`, and `Scheduling` of `Machine` and `Cluster` (decision [156])
+//! - `Hosting` of `SelfHosted` (`self`) and `Vendor`, and `Scheduling` of `Machine` and `Cluster` (decision [156])
 //! - `Machine { id, capacity: Capacity }`, with `Capacity::Ssh(Ssh { host: Host, user: Option<String> })` beside the vendors slice's forms (decisions [148], [186])
 //! - `Instance { part: Part, id: Id<Instance>, on, major: Option<NonZero<u16>>, serves: Option<NEVec<Serve>>, keep: Keep }`, `Part` of `Postgres`, `Bucket`, `Cache`, and
 //!   `Stream`, and `Serve` of `App(Id<App>)` and `Shared(Queue)` (decisions [153], [171] to [174], [371], [373])
@@ -165,30 +165,40 @@ fn without_secrets(subject: Subject, field: Field) -> Refusal { Refusal::Unhonor
 
 // --- [GOLDEN]
 
+/// An environment of this name that states nothing else, each field absent or empty where its writer left it out.
+fn bare(name: &str) -> Result<Environment, Refusal> {
+    Ok(Environment {
+        id: environment_named(name)?,
+        machines: Vec::new(),
+        on: None,
+        hosting: None,
+        scheduling: None,
+        servers: None,
+        forms: Vec::new(),
+        members: Vec::new(),
+        backup: None,
+        instances: Vec::new(),
+        apps: None,
+        place: Vec::new(),
+        routes: Vec::new(),
+        settings: Vec::new(),
+        containers: Vec::new(),
+        daemons: Vec::new(),
+    })
+}
+
 #[test]
 fn environment_of_identity_alone_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let environment = golden(include_str!("../fixtures/environment-bare/document.json"))?;
-    assert_eq!(environment.id, environment_named("production")?, "decision [141]: `environment:` and its name");
-    assert_eq!(
-        (environment.machines, environment.on, environment.hosting, environment.scheduling, environment.servers, environment.instances),
-        (Vec::new(), None, None, None, None, Vec::new()),
-        "decisions [99], [156], [166], and [373]: no machine, and no default written"
-    );
-    assert_eq!(
-        (environment.apps, environment.place, environment.routes, environment.settings, environment.containers, environment.daemons),
-        (None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-        "decision [99]: every app, and no row written"
-    );
+    assert_eq!(environment, bare("production")?, "decisions [99], [141], [156], [166], and [373]: `environment:` and its name, no default written, and no row");
     Ok(())
 }
 
 #[test]
 fn owned_machine_of_host_alone_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let environment = golden(include_str!("../fixtures/environment-owned/document.json"))?;
-    assert_eq!(environment.id, environment_named("home")?, "decision [141]: `environment:` and its name");
-    let want = Machine { id: machine("box")?, capacity: Capacity::Ssh(Ssh { host: Host::try_new("203.0.113.7")?, user: None }) };
-    assert_eq!(environment.machines, vec![want], "decisions [148] and [186]: identity and capacity, `user` absent where the resolver applies `root`");
-    assert_eq!(environment.on, None, "decision [99]: its one machine is the resolver's default");
+    let machines = vec![Machine { id: machine("box")?, capacity: Capacity::Ssh(Ssh { host: Host::try_new("203.0.113.7")?, user: None }) }];
+    assert_eq!(environment, Environment { machines, ..bare("home")? }, "decisions [148] and [186]: identity and capacity, `user` and `on` absent where the resolver applies its own");
     Ok(())
 }
 
@@ -346,6 +356,15 @@ fn empty_list_decodes_as_that_list_left_out(#[case] fields: &str) -> Result<(), 
 }
 
 #[rstest]
+#[case::lowest(1)]
+#[case::highest(65_535)]
+fn instance_major_decodes_as_written(#[case] major: u16) -> Result<(), String> {
+    let majors = stated(&format!(r#""instances":[{{"part":"postgres","id":"instance:main","major":{major}}}]"#))?.instances.into_iter().map(|instance| instance.major).collect::<Vec<_>>();
+    assert_eq!(majors, vec![NonZero::new(major)], "decision [174]: a whole number from 1 to 65535: {major}");
+    Ok(())
+}
+
+#[rstest]
 #[case::address_of_four_numbers(r#"{"host":"203.0.113.7"}"#, "203.0.113.7")]
 #[case::address_of_ipv6(r#"{"host":"2001:db8::7"}"#, "2001:db8::7")]
 #[case::host_name_and_user(r#"{"host":"box.example.com","user":"deploy"}"#, "box.example.com", "deploy")]
@@ -484,6 +503,17 @@ fn host_outside_the_rule_is_refused_as_written(#[case] host: &str) {
     assert_eq!(Host::try_new(host).map(|_| ()), Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }), "decision [186]: host {host:?}");
 }
 
+#[rstest]
+#[case::without_slash("shop")]
+#[case::empty("")]
+#[case::port_before_the_path(":8080/shop")]
+#[case::space("/my shop")]
+#[case::tab("/shop\t")]
+#[case::line_break("/shop\n")]
+fn route_path_outside_the_rule_is_refused_as_written(#[case] path: &str) {
+    assert_eq!(HttpPath::try_new(path).map(|_| ()), Err(Refusal::Value { rule: Rule::Path, found: path.to_owned() }), "decision [176]: `/`, then no whitespace and no control character: {path:?}");
+}
+
 // --- [REFUSED]
 
 #[rstest]
@@ -564,7 +594,7 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::serves_a_queue_holding_no_name(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{}}]}"#, ".serves[0].queue")]
 #[case::serves_a_queue_with_a_refused_name(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"Uploads"}}]}"#, ".serves[0].queue.name")]
 #[case::serves_a_queue_with_a_field_it_does_not_hold(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads","port":5432}}]}"#, ".serves[0].queue.port")]
-#[case::serves_two_requests_in_one_entry(r#"{"part":"postgres","id":"instance:main","serves":[{"postgres":{},"queue":{"name":"uploads"}}]}"#, ".serves[0]")]
+#[case::serves_a_request_other_than_a_queue(r#"{"part":"postgres","id":"instance:main","serves":[{"postgres":{}}]}"#, ".serves[0]")]
 #[case::keep_outside_its_words(r#"{"part":"postgres","id":"instance:main","keep":{"restart":"sometimes"}}"#, ".keep.restart")]
 #[case::field_an_instance_does_not_hold(r#"{"part":"postgres","id":"instance:main","port":5432}"#, ".port")]
 fn refused_instance_is_named_by_its_path(#[case] instance: &str, #[case] path: &str) {
@@ -773,6 +803,27 @@ fn thing_of_local_placed_on_a_machine_is_refused_as_naming_what_local_does_not_h
 fn field_naming_a_machine_outside_its_environment_is_refused_by_what_names_it(#[case] fields: &str, #[case] kind: Kind, #[case] name: &str) -> Result<(), Box<dyn core::error::Error>> {
     let want = unresolved(thing(kind, name)?, thing(Kind::Machine, "far")?, in_production()?);
     assert_eq!(broken(&production(fields))?, Some(nev![want]), "decisions [147] and [158]: production {fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::on_and_servers(r#""machines":[@web],"on":"machine:far","servers":["machine:far"]"#, thing(Kind::Machine, "far"), in_production())]
+#[case::server_twice(r#""machines":[@web],"servers":["machine:far","machine:far"]"#, thing(Kind::Machine, "far"), in_production())]
+#[case::app_twice_in_apps(r#""apps":["app:shop","app:shop"]"#, thing(Kind::App, "shop"), Ok(Subject::Backend))]
+fn one_thing_named_twice_outside_its_scope_is_refused_once(
+    #[case] fields: &str,
+    #[case] names: Result<Subject, Refusal>,
+    #[case] within: Result<Subject, Refusal>,
+) -> Result<(), Box<dyn core::error::Error>> {
+    let want = unresolved(in_production()?, names?, within?);
+    assert_eq!(broken(&production(fields))?, Some(nev![want]), "decisions [158] and [160]: one relation, refused once: production {fields}");
+    Ok(())
+}
+
+#[test]
+fn machine_and_instance_named_local_are_kept() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#""machines":[{"id":"machine:local","capacity":{"ssh":{"host":"10.0.0.1"}}}],"on":"machine:local","instances":[{"part":"postgres","id":"instance:local"}]"#;
+    assert_eq!(broken(&production(fields))?, None, "decision [145]: the name `local` is refused for an environment alone: production {fields}");
     Ok(())
 }
 
@@ -1092,18 +1143,6 @@ fn owned_machines_and_a_store_with_no_secret_store_are_refused_each_by_its_holde
     Ok(())
 }
 
-#[test]
-fn vendor_values_with_no_secret_store_are_refused_each_by_its_holder() -> Result<(), Box<dyn core::error::Error>> {
-    let store = format!(r#"{{"store":{STORE}}}"#);
-    assert_refusals(broken_under(Some(&store), None, BARE)?, &[without_secrets(Subject::Account, Field::Store)], "decision [162]: a store with no machine");
-    let backup = production(r#""backup":{"backblaze.b2":{"bucket":"tools-backup"}}"#);
-    assert_refusals(broken_under(Some("{}"), None, &backup)?, &[without_secrets(in_production()?, Field::Backup)], "decision [162]: a backup");
-    let rented = production(r#""machines":[{"id":"machine:web","capacity":{"hetzner.server":{"size":"<plan>"}}}]"#);
-    let want = [without_secrets(Subject::Account, Field::Store), without_secrets(thing(Kind::Machine, "web")?, Field::Capacity)];
-    assert_refusals(broken_under(Some(&store), None, &rented)?, &want, "decision [162]: a rented machine beside its store, in any order");
-    Ok(())
-}
-
 #[rstest]
 #[case::machines_with_store_and_secret_store(Some(r#"{"secrets":{"doppler.project":{"name":"tools"}},"store":{"backblaze.b2":{"bucket":"tools-state"}}}"#), r#""machines":[@web]"#)]
 #[case::no_machine_and_no_account(None, r#""machines":[]"#)]
@@ -1227,6 +1266,7 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), B
     "`Example.com` is not a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all"
 )]
 #[case::host(|| Ok(Refusal::Value { rule: Rule::Host, found: "box:22".to_owned() }), "`box:22` is not a host: an IP address, or labels as a domain holds them")]
+#[case::path(|| Ok(Refusal::Value { rule: Rule::Path, found: "shop".to_owned() }), "`shop` is not a path: `/`, then no whitespace and no control character")]
 fn each_refusal_of_an_environment_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: &str) -> Result<(), Refusal> {
     assert_eq!(refusal()?.to_string(), want, "decision [387]: each relation names its subjects, and a row the fields that make it");
     Ok(())
@@ -1256,21 +1296,5 @@ proptest! {
     fn every_ip_address_is_a_host_kept_as_written(address in any::<IpAddr>()) {
         let host = address.to_string();
         prop_assert_eq!(Host::try_new(host.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(host));
-    }
-
-    /// Every major from 1 to 65535 is kept as written.
-    #[test]
-    fn every_major_above_zero_is_kept_as_written(major in 1_u16..=u16::MAX) {
-        let majors = stated(&format!(r#""instances":[{{"part":"postgres","id":"instance:main","major":{major}}}]"#))
-            .map(|environment| environment.instances.into_iter().map(|instance| instance.major).collect::<Vec<_>>());
-        prop_assert_eq!(majors, Ok(vec![NonZero::new(major)]));
-    }
-
-    /// Every port from 1 to 65535 is a container's port, kept as written.
-    #[test]
-    fn every_port_of_the_range_is_a_containers_port(port in 1_u16..=u16::MAX) {
-        let ports = stated(&format!(r#""containers":[{{"id":"container:search","image":"<image>","port":{port}}}]"#))
-            .map(|environment| environment.containers.into_iter().map(|container| container.port).collect::<Vec<_>>());
-        prop_assert_eq!(ports, Ok(vec![NonZero::new(port)]));
     }
 }

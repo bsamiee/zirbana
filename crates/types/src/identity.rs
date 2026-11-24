@@ -114,7 +114,7 @@ impl FromStr for ZoneId {
     }
 }
 
-/// A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns (decision 150).
+/// A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 #[display("process `{process}` of `{app}`")]

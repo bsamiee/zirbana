@@ -15,7 +15,7 @@ use zirbana_types::{By, ExternallyTagged, Field, Object, Refusal, Subject, Tagge
 use crate::document::duplicates;
 use crate::{Environment, Ssh};
 
-/// What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179).
+/// What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +41,7 @@ pub struct Account {
 /// What a machine runs on: a server a vendor rents, or a machine a project owns.
 #[derive(Debug, PartialEq, Eq, JsonSchema)]
 pub enum Capacity {
-    /// A machine a project owns, reached over SSH (decision 186).
+    /// A machine a project owns, reached over SSH.
     #[schemars(rename = "ssh")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "ssh", "module": "zirbana", "positional": [] } }))]
     Ssh(Ssh),
@@ -100,7 +100,7 @@ pub enum Bucket {
     Cloudflare(cloudflare::R2),
 }
 
-/// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188).
+/// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 pub enum Form {
     /// Backblaze B2, for object storage.

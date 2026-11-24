@@ -9,7 +9,7 @@ export type Bucket = {
     readonly "cloudflare.r2": CloudflareR2;
 };
 
-/** A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form (decisions 168 and 188). */
+/** A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form. */
 export type Form = "backblaze.b2" | "cloudflare.r2";
 
 /** Backblaze B2, for object storage. */

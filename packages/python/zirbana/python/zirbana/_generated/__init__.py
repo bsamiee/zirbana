@@ -25,7 +25,7 @@ InstanceId = NewType("InstanceId", str)
 MachineId = NewType("MachineId", str)
 
 class Account(TypedDict):
-    """What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179)."""
+    """What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account."""
 
     network: NotRequired[tailscale.Network | None]
     """The private network machines join, where they are reached at their public address otherwise."""
@@ -46,7 +46,7 @@ class App(TypedDict):
     needs: NotRequired[Mapping[str, Request] | None]
     """Each share of a part this app requests, under the key its code reads it by."""
     processes: NotRequired[Mapping[str, Process] | None]
-    """Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375)."""
+    """Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print."""
     settings: NotRequired[Mapping[str, Setting] | None]
     """Each setting this app reads, under its key."""
     source: Source
@@ -96,7 +96,7 @@ type Capacity = CapacitySsh | CapacityHetznerServer
 """What a machine runs on: a server a vendor rents, or a machine a project owns."""
 
 class CapacitySsh(TypedDict):
-    """A machine a project owns, reached over SSH (decision 186)."""
+    """A machine a project owns, reached over SSH."""
 
     ssh: Ssh
 
@@ -132,9 +132,9 @@ class Container(TypedDict):
     lifetime: NotRequired[Lifetime | None]
     """When it stops existing."""
     on: NotRequired[MachineId | None]
-    """Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154)."""
+    """Machine of its environment it runs on, where it runs on its environment's own otherwise."""
     port: NotRequired[int | None]
-    """Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196)."""
+    """Port it listens on, which a route to it and a `ready` probe naming no port reach."""
 
 class Crate(TypedDict):
     """A crate folder and the binary its image runs, and how its build departs from building that binary."""
@@ -172,9 +172,9 @@ class Daemon(TypedDict):
     logs: NotRequired[Logs | None]
     """Its output."""
     on: NotRequired[MachineId | None]
-    """Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154)."""
+    """Machine of its environment it runs on, where it runs on its environment's own otherwise."""
     scope: NotRequired[Scope | None]
-    """Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3)."""
+    """Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine."""
     user: NotRequired[str | None]
     """User it runs as, under system scope."""
 
@@ -328,7 +328,7 @@ class Instance(TypedDict):
     """An instance a writer names, for a part that needs its own values or its own machine."""
 
     id: InstanceId
-    """Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143)."""
+    """Identity of this instance: `instance:` and the name its writer chose, its part no part of it."""
     keep: NotRequired[Keep | None]
     """How it is kept running, which a hosted or embedded form refuses."""
     major: NotRequired[int | None]
@@ -336,7 +336,7 @@ class Instance(TypedDict):
     on: NotRequired[MachineId | None]
     """Machine of its environment it runs on, where it runs on its environment's own otherwise."""
     part: Part
-    """Part it runs, by the word of its request's builder (decision 173)."""
+    """Part it runs, by the word of its request's builder."""
     serves: NotRequired[Sequence[Serve] | None]
     """Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated."""
 
@@ -418,7 +418,7 @@ class Package(TypedDict):
     """Folder, from the repository's root."""
 
 type Part = Literal["postgres", "bucket", "cache", "stream"]
-"""Part an instance runs, which a queue is not, since its share sits on PostgreSQL (decision 371)."""
+"""Part an instance runs, which a queue is not, since its share sits on PostgreSQL."""
 
 class Place(TypedDict):
     """A process placed on a machine other than its environment's `on`."""
@@ -449,7 +449,7 @@ class Process(TypedDict):
     """How many copies run."""
 
 class ProcessReference(TypedDict):
-    """A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns (decision 150)."""
+    """A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns."""
 
     app: AppId
     """The app that declares it."""
@@ -503,7 +503,7 @@ type Scope = Literal["user", "system"]
 """Whose supervisor runs a daemon."""
 
 type Serve = ServeQueue | AppId
-"""What an instance serves: an app by its identity, or a named request as `needs` prints it (decision 153)."""
+"""What an instance serves: an app by its identity, or a named request as `needs` prints it."""
 
 class ServeQueue(TypedDict):
     """A queue the backend owns."""
@@ -587,7 +587,7 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = N
         name: Identity of this app: `app:` and the name its writer chose.
         source: What the engine builds this app's image from.
         needs: Each share of a part this app requests, under the key its code reads it by.
-        processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375).
+        processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
     return {"id": AppId(f"app:{name}"), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), "needs": needs, "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(f"app:{name}"), "process": key})) for key, row in processes.items()}, "settings": settings}
@@ -642,7 +642,7 @@ def file(file: str, /) -> Binary:
     return {"file": file}
 
 def ssh(*, host: str, user: str | None = None) -> Capacity:
-    """A machine a project owns, reached over SSH (decision 186).
+    """A machine a project owns, reached over SSH.
 
     Args:
         host: Its IP address or host name.
@@ -660,8 +660,8 @@ def container(name: str, /, *, command: Sequence[str] | None = None, env: Mappin
         image: Image it runs.
         keep: How it is kept running.
         lifetime: When it stops existing.
-        on: Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).
-        port: Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196).
+        on: Machine of its environment it runs on, where it runs on its environment's own otherwise.
+        port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
     """
     return {"id": ContainerId(f"container:{name}"), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime, "on": None if on is None else on["id"], "port": port}
 
@@ -678,8 +678,8 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         keep: How it is kept running.
         limits: Resources it may hold.
         logs: Its output.
-        on: Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).
-        scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3).
+        on: Machine of its environment it runs on, where it runs on its environment's own otherwise.
+        scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope.
     """
     return {"id": DaemonId(f"daemon:{name}"), "after": None if after is None else [value["id"] for value in after], "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "on": None if on is None else on["id"], "scope": scope, "user": user}
@@ -723,8 +723,8 @@ def instance(part: Part, name: str, /, *, keep: Keep | None = None, major: int |
     """An instance a writer names, for a part that needs its own values or its own machine.
 
     Args:
-        part: Part it runs, by the word of its request's builder (decision 173).
-        name: Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143).
+        part: Part it runs, by the word of its request's builder.
+        name: Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
         keep: How it is kept running, which a hosted or embedded form refuses.
         major: Major version it holds or raises, the one place a writer names a version.
         on: Machine of its environment it runs on, where it runs on its environment's own otherwise.

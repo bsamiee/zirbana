@@ -77,9 +77,9 @@ pub struct Container<K = Keep> {
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
     pub keep: K,
-    /// Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196).
+    /// Port it listens on, which a route to it and a `ready` probe naming no port reach.
     pub port: Option<NonZero<u16>>,
-    /// Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).
+    /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
     pub on: Option<Id<{ Kind::Machine }>>,
 }
 
@@ -101,7 +101,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>> {
     #[serde_as(deserialize_as = "ExternallyTagged<Binary>")]
     #[serde(default)]
     pub binary: Binary,
-    /// Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3).
+    /// Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
     #[serde_as(deserialize_as = "Option<Word<Scope>>")]
     #[serde(default)]
     pub scope: S,
@@ -128,7 +128,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>> {
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
     pub keep: K,
-    /// Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).
+    /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
     pub on: Option<Id<{ Kind::Machine }>>,
 }
 
