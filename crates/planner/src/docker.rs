@@ -4,14 +4,14 @@
 //! driver observed to what is wanted, in the steps that carry them out.
 
 use core::iter;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard_stubs::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Network, NetworkCreateRequest,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator};
 use sha2::{Digest as _, Sha256};
 use zirbana_document::Container;
 use zirbana_resolver::{Keep, Os};
@@ -19,7 +19,7 @@ use zirbana_types::{Attempts, ExecProbe, Lifetime, Name, Ready, Restart, Start, 
 
 use crate::probe::helper;
 
-const PROJECT: &str = "zirbana.project";
+pub(crate) const PROJECT: &str = "zirbana.project";
 const CONFIG_HASH: &str = "zirbana.config-hash";
 const IMAGE: &str = "zirbana.image";
 const LIFETIME: &str = "zirbana.lifetime";
@@ -90,23 +90,22 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &
         Lifetime::Expiring { time, renew } => (renew.map(|renew| (renew, time)), None),
         Lifetime::Stable => (None, None),
     };
-    // Docker counts a health check's times in nanoseconds, and an `i64` past them saturates, which the canonicalizer refuses as past 2^53.
-    let healthcheck = match ready {
-        Some(Ready::Exec(ExecProbe { exec, within })) => Some(HealthConfig {
-            test: Some(iter::once("CMD".to_owned()).chain(exec.iter().cloned()).collect()),
-            interval: Some(30_000_000_000),
-            timeout: Some(5_000_000_000),
-            retries: Some(3),
-            start_period: Some(within.as_ref().as_secs().saturating_mul(1_000_000_000).saturating_add(i64::from(within.as_ref().subsec_nanos()))),
-            start_interval: Some(1_000_000_000),
-        }),
-        Some(Ready::Notify | Ready::Http(_) | Ready::Tcp(_)) | None => None,
-    };
     let body = ContainerCreateBody {
         image: Some(image.clone()),
         env: (!env.is_empty()).then(|| env.iter().map(|(key, value)| format!("{key}={value}")).collect()),
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()),
-        healthcheck,
+        // Docker counts a health check's times in nanoseconds, and an `i64` past them saturates, which the canonicalizer refuses as past 2^53.
+        healthcheck: match ready {
+            Some(Ready::Exec(ExecProbe { exec, within })) => Some(HealthConfig {
+                test: Some(iter::once("CMD".to_owned()).chain(exec.iter().cloned()).collect()),
+                interval: Some(30_000_000_000),
+                timeout: Some(5_000_000_000),
+                retries: Some(3),
+                start_period: Some(within.as_ref().as_secs().saturating_mul(1_000_000_000).saturating_add(i64::from(within.as_ref().subsec_nanos()))),
+                start_interval: Some(1_000_000_000),
+            }),
+            Some(Ready::Notify | Ready::Http(_) | Ready::Tcp(_)) | None => None,
+        },
         // `SIG` and the stated name (decision 378).
         stop_signal: signal.map(|signal| format!("SIG{signal}")),
         stop_timeout: Some(stop.seconds()),
@@ -179,7 +178,7 @@ pub fn network(backend: &Name) -> NetworkCreateRequest {
 /// is attached to it.
 ///
 /// `listed` holds every container Docker holds under a name of the project, labelled or not, and a wanted name one of them holds outside the
-/// project fails the plan.
+/// project fails the plan, while a container of `observed` outside the project is neither kept nor removed.
 ///
 /// A held container differs by its labels or by a limit no update clears, which recreates it, or by its restart policy, which an update changes in
 /// place. No container of `local` states a resource, so each resource Docker holds past the zero it reports for an unset one is such a limit.
@@ -191,37 +190,39 @@ pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectRe
         let id = holder.id.as_deref()?;
         (holder.labels.as_ref().and_then(|labels| labels.get(PROJECT)) != Some(&project)).then(|| HeldError { name: wanted.name.clone(), id: id.get(..12).unwrap_or(id).to_owned() })
     });
-    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)?;
+    refused.try_into_nonempty_iter().map(NonEmptyIterator::collect::<NEVec<_>>).map_or(Ok(()), Err)?;
+    // Each container of the project by its name, in byte order of names (rule 11 of `STANDARD.md` section 02).
+    let ours = observed.iter().filter(|held| label(held, PROJECT) == Some(&project));
+    let ours = ours.filter_map(|held| Some((named(held)?, held))).collect::<BTreeMap<_, _>>();
     let kept = wanted.iter().map(|wanted| {
-        let Some(held) = observed.iter().find(|held| named(held) == Some(wanted.name.as_str())) else { return Change::Create(wanted.clone()) };
+        let Some(held) = ours.get(wanted.name.as_str()) else { return Change::Create(wanted.clone()) };
         let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME].into_iter().any(|key| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
-        let (host, restart_policy) = (held.host_config.as_ref(), wanted.body.host_config.as_ref().and_then(|host| host.restart_policy.clone()));
-        match (relabelled || host.is_some_and(limited), host.and_then(|host| host.restart_policy.as_ref()) == restart_policy.as_ref()) {
+        let (host, restart_policy) = (held.host_config.as_ref(), wanted.body.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()));
+        match (relabelled || host.is_some_and(limited), host.and_then(|host| host.restart_policy.as_ref()) == restart_policy) {
             (true, _) => Change::Recreate(wanted.clone()),
             (false, true) => Change::Unchanged { name: wanted.name.clone() },
-            (false, false) => Change::Update { name: wanted.name.clone(), body: ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() } },
+            (false, false) => Change::Update { name: wanted.name.clone(), body: ContainerUpdateBody { restart_policy: restart_policy.cloned(), ..ContainerUpdateBody::default() } },
         }
     });
     let kept = kept.collect::<Vec<_>>();
     // One pull per image and digest, in their order (rule 11 of `STANDARD.md` section 02).
     let pulls = kept.iter().filter_map(|change| match change {
-        Change::Create(made) | Change::Recreate(made) => made.body.image.clone().zip(made.body.labels.as_ref()?.get(IMAGE).cloned()),
+        Change::Create(made) | Change::Recreate(made) => made.body.image.as_deref().zip(made.body.labels.as_ref()?.get(IMAGE).map(String::as_str)),
         Change::Pull { .. } | Change::CreateNetwork(_) | Change::RemoveNetwork { .. } | Change::Update { .. } | Change::Unchanged { .. } | Change::Remove { .. } => None,
     });
-    let pulls = pulls.collect::<BTreeSet<_>>().into_iter().map(|(image, digest)| Change::Pull { image, digest });
-    let ours = networks.iter().filter(|held| held.labels.as_ref().and_then(|labels| labels.get(PROJECT)) == Some(&project)).filter_map(|held| held.name.clone());
-    let (joined, unjoined) = ours.partition::<Vec<_>, _>(|name| !wanted.is_empty() && *name == network.name);
+    let pulls = pulls.collect::<BTreeSet<_>>().into_iter().map(|(image, digest)| Change::Pull { image: image.to_owned(), digest: digest.to_owned() });
+    let networks = networks.iter().filter(|held| held.labels.as_ref().and_then(|labels| labels.get(PROJECT)) == Some(&project));
+    let (joined, unjoined) = networks.filter_map(|held| held.name.clone()).partition::<Vec<_>, _>(|name| !wanted.is_empty() && *name == network.name);
     let created = (!wanted.is_empty() && joined.is_empty()).then_some(Change::CreateNetwork(network));
-    let orphans = observed.iter().filter(|held| label(held, PROJECT) == Some(&project)).filter_map(named);
-    let orphans = orphans.filter(|name| wanted.iter().all(|wanted| wanted.name != *name)).map(|name| Change::Remove { name: name.to_owned() });
+    let orphans = ours.into_keys().filter(|name| wanted.iter().all(|row| row.name != *name)).map(|name| Change::Remove { name: name.to_owned() });
     Ok([pulls.chain(created).chain(orphans).collect(), kept, unjoined.into_iter().map(|name| Change::RemoveNetwork { name }).collect()])
 }
 
 /// `<backend>.local`, the project of a backend's `local` (decision 212).
-pub(crate) fn project(backend: &Name) -> String { format!("{backend}.local") }
+fn project(backend: &Name) -> String { format!("{backend}.local") }
 
 /// Docker's name for a container of `local`, `zirbana.<backend>.local.<name>` (decision 213).
-fn name(backend: &Name, container: &Container<Keep>) -> String { format!("zirbana.{}.{}", project(backend), container.id.name) }
+pub(crate) fn name(backend: &Name, container: &Container<Keep>) -> String { format!("zirbana.{}.{}", project(backend), container.id.name) }
 
 /// Docker's name for a held container, which its inspection writes after a `/`.
 fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }

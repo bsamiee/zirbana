@@ -9,7 +9,7 @@ use zirbana_document::Container;
 use zirbana_resolver::Keep;
 use zirbana_types::{HttpProbe, Name, Ready, TcpProbe};
 
-use crate::docker::project;
+use crate::docker::{PROJECT, name};
 
 /// The create body of the helper that probes one resolved container of `local`, where its `ready` is `{ http }` or `{ tcp }`.
 ///
@@ -22,24 +22,24 @@ pub fn helper(backend: &Name, container: &Container<Keep>) -> Option<ContainerCr
     const PIN: &str = include_str!("probe.pin").trim_ascii_end();
     // The port is `$0` and the seconds `$1`, and the loop bounds itself, since `BusyBox`'s `timeout` runs it as PID 1, which ignores `TERM`.
     const LOOP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";
-    let Container { id, image: _, command: _, env: _, lifetime: _, keep, port, on: _ } = container;
-    let cmd = match &keep.ready {
+    let Container { id: _, image: _, command: _, env: _, lifetime: _, keep, port, on: _ } = container;
+    let cmd: Vec<String> = match &keep.ready {
         Some(Ready::Http(HttpProbe { http, within })) => {
             let (seconds, url) = (within.seconds().to_string(), format!("http://127.0.0.1:{}{}", http.port.or(*port)?, http.path.as_ref()));
             let seconds = seconds.as_str();
             ["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", "--retry", seconds, "--retry-delay", "1", "--retry-all-errors", "--retry-max-time", seconds, &url]
                 .map(str::to_owned)
-                .to_vec()
+                .into()
         }
-        Some(Ready::Tcp(TcpProbe { tcp, within })) => ["sh", "-c", LOOP, &tcp.to_string(), &within.seconds().to_string()].map(str::to_owned).to_vec(),
+        Some(Ready::Tcp(TcpProbe { tcp, within })) => ["sh", "-c", LOOP, &tcp.to_string(), &within.seconds().to_string()].map(str::to_owned).into(),
         Some(Ready::Exec(_) | Ready::Notify) | None => return None,
     };
     Some(ContainerCreateBody {
         image: Some(PIN.to_owned()),
         cmd: Some(cmd),
-        labels: Some(HashMap::from([("zirbana.project".to_owned(), "probe".to_owned())])),
+        labels: Some(HashMap::from([(PROJECT.to_owned(), "probe".to_owned())])),
         host_config: Some(HostConfig {
-            network_mode: Some(format!("container:zirbana.{}.{}", project(backend), id.name)),
+            network_mode: Some(format!("container:{}", name(backend, container))),
             log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }),
             ..HostConfig::default()
         }),
