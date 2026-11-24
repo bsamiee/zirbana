@@ -1274,6 +1274,8 @@ Decisions of `BRIEF.md` section 10 govern. Decided for the model, each with its 
 | [117]   | Shutdown hands out no new work at once, renews each running lease through the grace period, then cancels what still runs and releases its lease           | Work in progress finishes where it can, and cancelled work returns to another reader at once (phase W1, 2026-11-24)                      |
 | [118]   | Each language's `run` listens for `TERM` and `INT` through its own runtime and asks the core to shut down, and the core installs no signal handler        | A core that listens through tokio keeps `SIGINT` from its host for the life of the process (phase W1, 2026-11-24)                        |
 | [119]   | A time in a message is the text its writer stated, read by the core as a document's is                                                                    | One grammar serves every language, and no binding parses a time (phase W1, 2026-11-24)                                                   |
+|  [120]  | A share is identified by its owner, `<app>.<key>` or its shared name, and a member's limit of length is measured on that text                             | A name holds no `.`, so that text is unique, and how a member spells it inside its server enters with its form (phase 04, 2026-11-24)    |
+|  [121]  | A queue requested where no app requests a database still derives the environment's PostgreSQL instance, with that queue as its one share                  | A queue has no server of its own (phase 04, 2026-11-24)                                                                                  |
 
 ## [17]-[SOURCES]
 
