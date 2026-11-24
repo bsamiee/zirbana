@@ -258,7 +258,7 @@ export default backend('tools', {
         daemons: [daemon('exporter', { command: ['exporter'], binary: file('./bin/exporter'),
                                        keep: { restart: 'always', ready: { http: ':9100/metrics', within: '30s' } } })],
         containers: [container('search', { image: '<image>',
-                                           keep: { restart: 'always', ready: { http: '/health' } } })],
+                                           keep: { restart: 'always', ready: { http: ':8080/health' } } })],
     })],
 });
 ```
@@ -273,6 +273,7 @@ export default backend('tools', {
 - Daemons are declared in an environment only, `local` or a named one, and `daemon` is an import of the declaring package
 - `command` is an argument list, and `binary` states where its program comes from: present on the host, or `file(...)` that the engine uploads
 - `keep` states how a continuously running thing is kept: `start`, `restart`, `attempts`, `ready`, `stop`
+- A `ready` probe names its port, or leaves it to the `port` of its container or app process
 - `keep` is one value for a daemon, a container, and an app process, and an instance whose form is a self-hosted container takes it
 - `keep` on a hosted or embedded form of a part is refused
 - Under `scheduling: 'cluster'` a container and an app process are workloads, and a `keep` value a workload controller cannot honor is refused by name
@@ -280,6 +281,7 @@ export default backend('tools', {
 - `containers` and `daemons` are fields of any environment, and each takes `on` to land on a machine other than its environment's
 - A container states `port` where a route reaches it, and a route to a container with no `port` is refused by name
 - `env` of a container maps each variable name its image reads to a value or to an output of a part
+- A container of `local` reaches an app run by `exec` at `host.docker.internal`, and on Linux that app binds every address
 - A project that needs one daemon and no backend writes that `local` block alone, and its root name is what marks the daemon as its own
 - `lifetime` is `ephemeral()`, `expiring(time, { renew })`, or `stable()`, and it states when a container stops existing
 - `renew: 'activity'` renews a deadline on an act through the engine or on traffic of the container
@@ -359,7 +361,7 @@ A project adds a part the catalog lacks by composing one from containers, in its
 
 ```typescript
 const search = part('search', {
-    container: container('search', { image: '<image>', volumes: { data: '/data' }, keep: { ready: { http: '/health' } } }),
+    container: container('search', { image: '<image>', volumes: { data: '/data' }, keep: { ready: { http: ':8080/health' } } }),
     share: 'index',
 });
 ```
@@ -389,6 +391,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - `up`, `plan`, `apply`, and `generate` write each app's accessor file
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `up` runs apps through `exec` with no image, and images are built at apply
+- Two processes that state one `port` are refused under `up`, since each runs on this computer
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
 - Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
 - `plan` states for each app what rebuilds it: a change in its own paths, or any change where it states `build`
@@ -397,6 +400,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - A sandbox is an application container with a lifetime and no environment, and it needs no file and no state unit of a backend
 - A sandbox is expiring unless its maker states another lifetime
 - A sandbox runs on this computer unless `on` names a machine
+- A sandbox on a machine is reached through `connect`, which holds a forward while it runs
 
 ## [05]-[RUN]
 
