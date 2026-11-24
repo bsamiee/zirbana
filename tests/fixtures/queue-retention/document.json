@@ -1,0 +1,16 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:portfolio",
+            "source": { "node": { "folder": "./apps/portfolio" } },
+            "needs": { "jobs": { "queue": { "retention": "1d" } }, "mail": "queue", "uploads": { "queue": { "name": "uploads", "retention": "30d" } } }
+        },
+        {
+            "id": "app:resize",
+            "source": { "node": { "folder": "./apps/resize" } },
+            "needs": { "inbox": { "queue": { "name": "uploads", "retention": "30d" } }, "thumbs": { "queue": { "name": "thumbs" } } }
+        }
+    ]
+}

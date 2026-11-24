@@ -12,7 +12,9 @@ export type Secrets = {
  *
  * @param name Slug Doppler gives the project, held as written for Doppler to refuse.
  */
-export function project(name: string): Secrets {
+export function project(name: string): {
+    readonly "doppler.project": DopplerProject;
+} {
     return { "doppler.project": { name: name } };
 }
 

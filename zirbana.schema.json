@@ -1219,7 +1219,10 @@
         },
         "part": {
           "description": "Part it runs, by the word of its request's builder.",
-          "$ref": "#/$defs/Part"
+          "$ref": "#/$defs/Part",
+          "x-zirbana": {
+            "uncalled": "Request"
+          }
         },
         "serves": {
           "description": "Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.",
@@ -1228,7 +1231,26 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Serve"
+            "description": "What an instance serves: an app by its identity, or a named request as `needs` prints it.\n\nIts schema sits inline in `serves`, so that a builder takes an app where its identity is printed.",
+            "anyOf": [
+              {
+                "description": "A queue the backend owns, by its name.",
+                "type": "object",
+                "properties": {
+                  "queue": {
+                    "$ref": "#/$defs/Queue"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "queue"
+                ]
+              },
+              {
+                "description": "An app, by its identity.",
+                "$ref": "#/$defs/Id_app"
+              }
+            ]
           },
           "minItems": 1
         }
@@ -1687,18 +1709,22 @@
       ]
     },
     "Queue": {
-      "description": "A queue the backend owns, which every app that passes it shares.",
+      "description": "A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise.",
       "type": "object",
       "properties": {
         "name": {
-          "description": "Name of the queue.",
-          "type": "string"
+          "description": "Name of the queue, under which the backend owns it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retention": {
+          "description": "How long finished and dead work is kept: 7 days unless stated.",
+          "$ref": "#/$defs/Duration"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "name"
-      ]
+      "additionalProperties": false
     },
     "Ready": {
       "description": "When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers.",
@@ -1814,12 +1840,7 @@
           }
         },
         {
-          "description": "A queue private to its app.",
-          "type": "string",
-          "const": "queue"
-        },
-        {
-          "description": "A queue the backend owns, shared under its name.",
+          "description": "A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.",
           "type": "object",
           "properties": {
             "queue": {
@@ -1839,6 +1860,11 @@
               ]
             }
           }
+        },
+        {
+          "description": "A queue its app alone holds, kept at its default retention.",
+          "type": "string",
+          "const": "queue"
         }
       ]
     },
@@ -1966,28 +1992,6 @@
               ]
             }
           }
-        }
-      ]
-    },
-    "Serve": {
-      "description": "What an instance serves: an app by its identity, or a named request as `needs` prints it.",
-      "anyOf": [
-        {
-          "description": "A queue the backend owns.",
-          "type": "object",
-          "properties": {
-            "queue": {
-              "$ref": "#/$defs/Queue"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "queue"
-          ]
-        },
-        {
-          "description": "An app, by its identity.",
-          "$ref": "#/$defs/Id_app"
         }
       ]
     },

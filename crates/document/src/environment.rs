@@ -135,6 +135,7 @@ pub enum Scheduling {
 pub struct Instance {
     /// Part it runs, by the word of its request's builder.
     #[serde_as(deserialize_as = "Word<Part>")]
+    #[schemars(extend("x-zirbana" = { "uncalled": "Request" }))]
     pub part: Part,
     /// Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
     #[schemars(extend("x-zirbana" = "identity"))]
@@ -167,11 +168,14 @@ pub enum Part {
 }
 
 /// What an instance serves: an app by its identity, or a named request as `needs` prints it.
+///
+/// Its schema sits inline in `serves`, so that a builder takes an app where its identity is printed.
 #[derive(Debug, PartialEq, Eq, JsonSchema)]
+#[schemars(inline)]
 pub enum Serve {
-    /// A queue the backend owns.
+    /// A queue the backend owns, by its name.
     #[schemars(rename = "queue")]
-    Shared(Queue),
+    Shared(#[schemars(with = "Queue")] Name),
     /// An app, by its identity.
     #[schemars(untagged)]
     App(Id<{ Kind::App }>),
@@ -188,7 +192,10 @@ impl<'de> Tagged<'de> for Serve {
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         match &map.next_key::<String>()? {
-            Some("queue") => map.next_value_seed(Object(PhantomData)).map(Self::Shared),
+            Some("queue") => match map.next_value_seed(Object::<Queue>(PhantomData))? {
+                Queue { name: Some(name), retention: _ } => Ok(Self::Shared(name)),
+                Queue { name: None, retention: _ } => Err(A::Error::missing_field("name")),
+            },
             Some(tag) => Err(A::Error::unknown_variant(tag, &["queue"])),
             None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
         }
@@ -335,7 +342,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
         let app = found(environment, &subject, &reference.app)?;
         app.processes.get(&reference.process).ok_or_else(|| Refusal::Unresolved { subject, names: Subject::Process(reference.clone()), within: Box::new(Subject::from(&app.id)) })
     };
-    let requested = move |name: &Name| apps.iter().flat_map(|app| app.needs.values()).any(|request| matches!(request, Request::Shared(queue) if queue.name == *name));
+    let requested = move |name: &Name| apps.iter().flat_map(|app| app.needs.values()).any(|request| matches!(request, Request::Queue(Queue { name: Some(queue), retention: _ }) if queue == name));
     let zones = account.iter().flat_map(|account| account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id)).collect::<BTreeSet<_>>();
     // Each rule of one environment past its containers and daemons: a field naming a machine outside `machines`, once however many fields name it,
     // `servers` under a stated `'machine'`, an instance declared twice, an app the backend does not declare or `apps` leaves out, once however
@@ -353,7 +360,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
         let serving = environment.instances.iter().flat_map(|instance| {
             instance.serves.iter().flatten().filter_map(move |serve| match serve {
                 Serve::App(app) => found(environment, &Subject::from(&instance.id), app).err(),
-                Serve::Shared(Queue { name }) => (!requested(name)).then(|| Refusal::Unresolved {
+                Serve::Shared(name) => (!requested(name)).then(|| Refusal::Unresolved {
                     subject: Subject::from(&instance.id),
                     names: Subject::Owner(Owner::Backend { name: name.clone() }),
                     within: Box::new(Subject::Backend),

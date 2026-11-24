@@ -8,12 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsShoutySnakeCase;
 use nutype::nutype;
-use schemars::JsonSchema;
-use serde::Deserialize;
+use schemars::{JsonSchema, Schema};
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
-use zirbana_types::{By, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Owner, Refusal, Rule, Subject, Tagged};
+use zirbana_types::{By, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Owner, Refusal, Rule, Subject, Tagged};
 
 use crate::document::duplicates;
 
@@ -88,7 +89,7 @@ fn pinned(reference: &str) -> Result<(), Refusal> {
 
 /// A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend.
 #[derive(Debug, PartialEq, Eq, JsonSchema)]
-#[schemars(rename_all = "lowercase")]
+#[schemars(rename_all = "lowercase", transform = worded)]
 pub enum Request {
     /// A PostgreSQL database.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "postgres", "module": "zirbana", "positional": [] } }))]
@@ -102,20 +103,48 @@ pub enum Request {
     /// A stream.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "stream", "module": "zirbana", "positional": [] } }))]
     Stream,
-    /// A queue private to its app.
-    Queue,
-    /// A queue the backend owns, shared under its name.
-    #[schemars(rename = "queue", extend("x-zirbana" = { "builder": { "name": "queue", "module": "zirbana", "positional": ["name"] } }))]
-    Shared(Queue),
+    /// A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "queue", "module": "zirbana", "positional": ["name"] } }))]
+    Queue(Queue),
 }
 
-/// A queue the backend owns, which every app that passes it shares.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// The word `queue` among the forms of a request, a queue its app alone holds at its default retention, which no variant of `Request` derives.
+#[cfg_attr(dylint_lib = "rasm_lints", expect(untyped_json_access, reason = "A transform adds a form to the JSON Schema schemars derives, which no struct states"))]
+fn worded(schema: &mut Schema) {
+    if let Some(Value::Array(forms)) = schema.get_mut("oneOf") {
+        forms.push(json!({ "description": "A queue its app alone holds, kept at its default retention.", "type": "string", "const": "queue" }));
+    }
+}
+
+/// A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise.
+#[derive(Debug, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(default, deny_unknown_fields)]
 pub struct Queue {
-    /// Name of the queue.
-    #[schemars(with = "String")]
-    pub name: Name,
+    /// Name of the queue, under which the backend owns it.
+    #[schemars(with = "Option<String>")]
+    pub name: Option<Name>,
+    /// How long finished and dead work is kept: 7 days unless stated.
+    pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
+}
+
+/// Fields of a queue as a writer states them, at least one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stated {
+    name: Option<Name>,
+    retention: Option<Duration>,
+}
+
+/// A queue decodes from its stated fields, refused where it states none, its retention its default where unstated.
+impl<'de> Deserialize<'de> for Queue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        match Stated::deserialize(deserializer)? {
+            Stated { name: None, retention: None } => Err(D::Error::invalid_length(0, &"a queue's `name`, its `retention`, or both")),
+            Stated { name, retention: Some(retention) } => Ok(Self { name, retention }),
+            Stated { name, retention: None } => Ok(Self { name, .. }),
+        }
+    }
 }
 
 /// A setting an app reads: a plain value with its default, or a secret the secret store holds.
@@ -204,7 +233,7 @@ impl<'de> Tagged<'de> for Request {
             RequestTag::Bucket => Ok(Self::Bucket),
             RequestTag::Cache => Ok(Self::Cache),
             RequestTag::Stream => Ok(Self::Stream),
-            RequestTag::Queue => Ok(Self::Queue),
+            RequestTag::Queue => Ok(Self::Queue(Queue::default())),
             RequestTag::Postgres => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
@@ -214,7 +243,7 @@ impl<'de> Tagged<'de> for Request {
         let part = map.next_key::<String>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))?;
         match RequestTag::deserialize(part.into_deserializer())? {
             RequestTag::Postgres => map.next_value_seed(Object(PhantomData)).map(Self::Postgres),
-            RequestTag::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Shared),
+            RequestTag::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Queue),
             RequestTag::Bucket | RequestTag::Cache | RequestTag::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
@@ -228,7 +257,7 @@ impl From<&Request> for Category {
             Request::Bucket => Self::ObjectStorage,
             Request::Cache => Self::Cache,
             Request::Stream => Self::Stream,
-            Request::Queue | Request::Shared(_) => Self::Queue,
+            Request::Queue(_) => Self::Queue,
         }
     }
 }
@@ -255,7 +284,8 @@ impl<'de> Tagged<'de> for Setting {
 }
 
 /// Each rule across the fields of `apps` it breaks: an identity declared twice, keys of one app that yield one variable, a key under both `needs`
-/// and `settings`, keys of one app equal but for case, and a variable of a build that names no setting of its app or names a secret.
+/// and `settings`, keys of one app equal but for case, a variable of a build that names no setting of its app or names a secret, and a named queue
+/// stated with two retentions, by each key that states it.
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let refused = apps.iter().flat_map(|app| {
         let thing = move || Subject::Thing { kind: Kind::App, name: app.id.name.clone() };
@@ -300,5 +330,17 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         });
         shared.chain(both).chain(cased).chain(unbuilt)
     });
-    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(refused)
+    let queues = apps.iter().flat_map(|app| {
+        app.needs.iter().filter_map(move |(key, request)| match request {
+            Request::Queue(Queue { name: Some(name), retention }) => Some((name, (retention, Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))),
+            Request::Queue(Queue { name: None, retention: _ }) | Request::Postgres(_) | Request::Bucket | Request::Cache | Request::Stream => None,
+        })
+    });
+    let queues = queues.fold(BTreeMap::<_, Vec<_>>::new(), |mut queues, (name, stated)| {
+        queues.entry(name).or_default().push(stated);
+        queues
+    });
+    let retained = queues.into_iter().filter(|(_, stated)| stated.first().is_some_and(|(first, _)| stated.iter().any(|(retention, _)| retention != first)));
+    let retained = retained.map(|(name, stated)| Refusal::Duplicate { subject: Subject::Owner(Owner::Backend { name: name.clone() }), by: stated.into_iter().map(|(_, owner)| owner).collect() });
+    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(refused).chain(retained)
 }

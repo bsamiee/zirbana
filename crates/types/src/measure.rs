@@ -31,6 +31,10 @@ impl TryFrom<Span> for Duration {
 }
 
 impl Duration {
+    /// That many days of 24 hours, a length a field states as its default.
+    #[must_use]
+    pub const fn days(count: NonZero<u16>) -> Self { Self(SignedDuration::from_hours(24 * count.get() as i64)) }
+
     /// Its length in whole seconds, rounded up, which Docker's stop timeout, launchd's `ExitTimeOut`, and systemd's `TimeoutStopSec=` count
     /// (decision 220).
     ///

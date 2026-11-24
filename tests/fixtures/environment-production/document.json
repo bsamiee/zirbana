@@ -10,14 +10,14 @@
         {
             "id": "app:portfolio",
             "source": { "node": { "folder": "./apps/portfolio" } },
-            "needs": { "uploads": { "queue": { "name": "uploads" } } },
+            "needs": { "uploads": { "queue": { "name": "uploads", "retention": "7d" } } },
             "settings": { "logLevel": { "setting": "info" }, "stripeKey": "secret" },
             "processes": { "web": { "entry": "dist/server.js", "port": 3000 }, "work": { "entry": "dist/work.js", "replicas": 2 } }
         },
         {
             "id": "app:resize",
             "source": { "node": { "folder": "./apps/resize" } },
-            "needs": { "inbox": { "queue": { "name": "uploads" } } },
+            "needs": { "inbox": { "queue": { "name": "uploads", "retention": "7d" } } },
             "processes": { "work": { "entry": "dist/work.js" } }
         },
         { "id": "app:docs", "source": { "files": { "folder": "./apps/docs/public" } } }
@@ -34,7 +34,7 @@
             "scheduling": "machine",
             "instances": [
                 { "part": "postgres", "id": "instance:main", "on": "machine:box", "major": 19, "keep": { "stop": { "within": "1m" } } },
-                { "part": "postgres", "id": "instance:jobs", "serves": ["app:resize", { "queue": { "name": "uploads" } }] }
+                { "part": "postgres", "id": "instance:jobs", "serves": ["app:resize", { "queue": { "name": "uploads", "retention": "7d" } }] }
             ],
             "apps": ["app:portfolio", "app:resize"],
             "place": [{ "process": { "app": "app:portfolio", "process": "work" }, "machine": "machine:box" }],

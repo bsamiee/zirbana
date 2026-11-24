@@ -451,17 +451,21 @@ assert built == {"capacity": {"hetzner.server": {"size": "cx22", "region": "fsn1
 }
 
 #[test]
-fn vendor_modules_that_read_each_other_import_and_builders_of_one_shape_return_one_type() -> Result<(), Box<dyn Error>> {
-    let form = |size: &str, name: &str, module: &str| {
+fn vendor_modules_that_read_each_other_import_and_a_union_two_of_them_build_sits_in_the_root() -> Result<(), Box<dyn Error>> {
+    let form = |field: &str, disk: &str, name: &str, module: &str| {
         json!({
             "type": "object",
-            "properties": { "id": { "$ref": "#/$defs/Id_machine", "x-zirbana": "identity" }, size: { "type": "string" } },
-            "required": ["id", size],
+            "properties": {
+                "disk": { "anyOf": [{ "$ref": format!("#/$defs/{disk}") }, { "type": "null" }] },
+                "id": { "$ref": "#/$defs/Id_machine", "x-zirbana": "identity" },
+                field: { "type": "string" },
+            },
+            "required": ["id", field],
             "x-zirbana": { "builder": { "name": name, "module": module, "positional": ["id"] } },
         })
     };
-    let volume = |size: &str, module: &str| {
-        let builder = json!({ "builder": { "name": "volume", "module": module, "positional": [size] } });
+    let disk = |size: &str, module: &str| {
+        let builder = json!({ "builder": { "name": "disk", "module": module, "positional": [size] } });
         json!({ "type": "object", "properties": { size: { "type": "integer" } }, "required": [size], "x-zirbana": builder })
     };
     let description = rooted(
@@ -469,18 +473,21 @@ fn vendor_modules_that_read_each_other_import_and_builders_of_one_shape_return_o
         &json!(["backend"]),
         &json!({
             "Id_machine": { "type": "string", "x-zirbana": { "kind": "machine" } },
-            "Machine": { "oneOf": [form("size", "server", "zirbana/hetzner"), form("plan", "droplet", "zirbana/digitalocean")] },
-            "Volume": { "oneOf": [volume("gigabytes", "zirbana/digitalocean"), volume("size", "zirbana/hetzner")] },
+            "Machine": { "oneOf": [form("size", "Volume", "server", "zirbana/hetzner"), form("plan", "Disk", "droplet", "zirbana/digitalocean")] },
+            "Disk": disk("size", "zirbana/hetzner"),
+            "Volume": disk("gigabytes", "zirbana/digitalocean"),
         }),
     );
     let check = r#"
 from typing import get_type_hints
-assert g.hetzner.server("edge", size="cx22") == {"id": "machine:edge", "size": "cx22"}
-assert g.digitalocean.droplet("jobs", plan="s-1vcpu") == {"id": "machine:jobs", "plan": "s-1vcpu"}
-for left, right in ((g.digitalocean.droplet, g.hetzner.server), (g.hetzner.volume, g.digitalocean.volume)):
-    assert get_type_hints(left)["return"] is get_type_hints(right)["return"], left
+assert g.hetzner.server("edge", size="cx22", disk=g.digitalocean.disk(10)) == {"id": "machine:edge", "size": "cx22", "disk": {"gigabytes": 10}}
+assert g.digitalocean.droplet("jobs", plan="s-1vcpu", disk=g.hetzner.disk(20)) == {"id": "machine:jobs", "plan": "s-1vcpu", "disk": {"size": 20}}
+assert [get_type_hints(g.hetzner.server)["disk"], get_type_hints(g.digitalocean.droplet)["disk"]] == [g.digitalocean.Volume | None, g.hetzner.Disk | None]
+assert [get_type_hints(g.hetzner.server)["return"], get_type_hints(g.digitalocean.droplet)["return"]] == [g.MachineDiskIdSize, g.MachineDiskIdPlan]
 "#;
-    assert_eq!(imported(&description, check)?, Ok(()), "two vendor modules that read each other import, and builders of one shape in two of them return one type");
+    assert_eq!(imported(&description, check)?, Ok(()), "two vendor modules that read each other import, and a union two vendors build, with the form each builder returns, read off the root");
+    let wrong = "\nmachine: g.hetzner.Machine = g.hetzner.server(\"edge\", size=\"cx22\")\n";
+    assert_eq!(imported(&description, wrong)?, Err(BTreeSet::from([2])), "row [139]: the union two vendors build, read off one vendor's module, refused");
     Ok(())
 }
 
@@ -902,5 +909,156 @@ assert g.route(zone("example.net"), fallback=zone("example.io"))["fallback"] == 
 "#;
     assert_eq!(imported(&description, check)?, Ok(()), "a zone taken as the value its vendor's builder tags, and its identity read under whichever tag it holds, alone, left out, or in a list");
     assert_eq!(imported(&description, "\ng.route(\"zone:example.com\")\n")?, Err(BTreeSet::from([2])), "a zone's identity as text, refused");
+    Ok(())
+}
+
+/// Requests of a backend: a database by its fields, a bucket and a cache by their words, and a queue by its word, by its name, by its retention, or by both,
+/// beside an app whose builder makes its identity.
+fn requests(shapes: &Value) -> Value {
+    let built = |name: &str, positional: Value| json!({ "builder": { "name": name, "module": "zirbana", "positional": positional } });
+    let mut shapes = shapes.as_object().cloned().unwrap_or_default();
+    shapes.extend([
+        ("App".to_owned(), json!({ "type": "object", "properties": { "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" } }, "required": ["id"], "x-zirbana": built("app", json!(["id"])) })),
+        ("Id_app".to_owned(), json!({ "type": "string", "x-zirbana": { "kind": "app" } })),
+        ("Queue".to_owned(), json!({ "type": "object", "properties": { "name": { "type": ["string", "null"] }, "retention": { "type": "string" } } })),
+        (
+            "Request".to_owned(),
+            json!({
+                "oneOf": [
+                    { "type": "object", "properties": { "postgres": { "type": "object", "properties": {} } }, "required": ["postgres"], "x-zirbana": built("postgres", json!([])) },
+                    { "const": "bucket", "type": "string", "x-zirbana": built("bucket", json!([])) },
+                    { "const": "cache", "type": "string", "x-zirbana": built("cache", json!([])) },
+                    {
+                        "description": "A queue.",
+                        "type": "object",
+                        "properties": { "queue": { "$ref": "#/$defs/Queue" } },
+                        "required": ["queue"],
+                        "x-zirbana": built("queue", json!(["name"])),
+                    },
+                    { "const": "queue", "description": "A queue its app alone holds.", "type": "string" },
+                ],
+            }),
+        ),
+    ]);
+    rooted(&json!({ "needs": { "type": ["object", "null"], "additionalProperties": { "$ref": "#/$defs/Request" } } }), &json!([]), &Value::Object(shapes))
+}
+
+#[test]
+fn builder_of_a_word_and_a_record_of_one_tag_takes_options_after_its_one_argument_or_alone_each_overload_with_its_doc() -> Result<(), Box<dyn Error>> {
+    let check = r#"
+from typing import get_overloads
+uploads = g.queue("uploads", retention="7d")
+assert [g.queue(), g.queue(retention="1d"), g.queue("thumbs"), uploads] == [
+    "queue",
+    {"queue": {"name": None, "retention": "1d"}},
+    {"queue": {"name": "thumbs", "retention": None}},
+    {"queue": {"name": "uploads", "retention": "7d"}},
+]
+assert [overload.__doc__ for overload in get_overloads(g.queue)][:2] == ["A queue its app alone holds.", "A queue."], get_overloads(g.queue)
+"#;
+    assert_eq!(
+        imported(&requests(&json!({})), check)?,
+        Ok(()),
+        "decisions [182] and [340]: the word with neither, the record holding the name, the options, or both, and each overload with its form's doc"
+    );
+    let wrong = "\ng.queue(name=\"uploads\")\ng.queue(\"uploads\", \"7d\")\ng.queue(retention=7)\n";
+    assert_eq!(imported(&requests(&json!({})), wrong)?, Err(BTreeSet::from([2, 3, 4])), "the argument as a keyword, an option by position, and an option of another type, each refused");
+    Ok(())
+}
+
+#[test]
+fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word() -> Result<(), Box<dyn Error>> {
+    let description = requests(&json!({
+        "Instance": {
+            "type": "object",
+            "properties": {
+                "id": { "$ref": "#/$defs/Id_instance", "x-zirbana": "identity" },
+                "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } },
+            },
+            "required": ["id", "part"],
+            "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["part", "id"] } },
+        },
+        "Id_instance": { "type": "string", "x-zirbana": { "kind": "instance" } },
+        "Part": { "enum": ["postgres", "bucket", "cache"], "type": "string" },
+    }));
+    let check = r#"
+built = [g.instance(g.postgres, "main"), g.instance(g.cache, "sessions"), g.instance(g.bucket, "files")]
+assert built == [{"part": "postgres", "id": "instance:main"}, {"part": "cache", "id": "instance:sessions"}, {"part": "bucket", "id": "instance:files"}], built
+"#;
+    assert_eq!(imported(&description, check)?, Ok(()), "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by");
+    let wrong = "\ng.instance(g.queue, \"jobs\")\ng.instance(\"postgres\", \"main\")\ng.instance(g.postgres(), \"main\")\n";
+    assert_eq!(imported(&description, wrong)?, Err(BTreeSet::from([2, 3, 4])), "a builder of a word the field does not hold, the word as text, and the builder called, each refused");
+    Ok(())
+}
+
+#[test]
+fn list_takes_an_app_and_a_named_request_by_value_and_names_its_inline_item_as_it_declares_it() -> Result<(), Box<dyn Error>> {
+    let description = requests(&json!({
+        "Instance": {
+            "type": "object",
+            "properties": {
+                "serves": {
+                    "type": ["array", "null"],
+                    "items": { "anyOf": [{ "type": "object", "properties": { "queue": { "$ref": "#/$defs/Queue" } }, "required": ["queue"] }, { "$ref": "#/$defs/Id_app" }] },
+                    "minItems": 1,
+                },
+            },
+            "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": [] } },
+        },
+    }));
+    let check = r#"
+resize, uploads = g.app("resize"), g.queue("uploads", retention="7d")
+assert g.instance(serves=[resize, uploads]) == {"serves": ["app:resize", {"queue": {"name": "uploads", "retention": "7d"}}]}
+item: g.InstanceServesItemQueue = uploads
+"#;
+    assert_eq!(imported(&description, check)?, Ok(()), "decision [153] and row [140]: an app printed as its identity and a named queue as `needs` prints it, under the class the module declares");
+    let wrong = "\ng.instance(serves=[g.postgres()])\ng.instance(serves=[\"app:resize\"])\n";
+    assert_eq!(imported(&description, wrong)?, Err(BTreeSet::from([2, 3])), "a request of another form and an app's identity as text, each refused");
+    Ok(())
+}
+
+#[test]
+fn map_a_builder_prints_as_keys_is_typed_in_a_document_as_a_key_or_the_value_its_writer_passed() -> Result<(), Box<dyn Error>> {
+    let description = rooted(
+        &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
+        &json!([]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": {
+                    "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" },
+                    "settings": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Setting" } },
+                    "source": { "$ref": "#/$defs/Source" },
+                },
+                "required": ["id", "source"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id", "source"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Package": {
+                "type": "object",
+                "properties": { "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } }, "folder": { "type": "string" } },
+                "required": ["folder"],
+            },
+            "Setting": {
+                "oneOf": [{
+                    "type": "object",
+                    "properties": { "setting": { "type": "string" } },
+                    "required": ["setting"],
+                    "x-zirbana": { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } },
+                }],
+            },
+            "Source": { "oneOf": [{ "type": "object", "properties": { "python": { "$ref": "#/$defs/Package" } }, "required": ["python"] }] },
+        }),
+    );
+    let check = r#"
+docs = g.app("docs", {"python": {"folder": "./apps/docs", "env": {"API_URL": "apiUrl"}}})
+assert docs["source"] == {"python": {"folder": "./apps/docs", "env": {"API_URL": "apiUrl"}}}, docs
+unkeyed: g.Package = {"folder": "./apps/docs", "env": {"API_URL": g.setting("https://api.example.com")}}
+"#;
+    assert_eq!(
+        imported(&description, check)?,
+        Ok(()),
+        "row [139]: an app's `env` typed as the key it holds after keying, or the value as passed where no key holds it, so a source a writer states whole may hold either"
+    );
     Ok(())
 }

@@ -12,7 +12,7 @@ type _RepositoryGithubRepositoryGithubRepository = _generated.GithubRepository
 RepositoryGithubRepository = TypedDict("RepositoryGithubRepository", {"github.repository": _RepositoryGithubRepositoryGithubRepository})
 """A repository of GitHub."""
 
-def repository(*, merge: _generated.GithubMerge | None = None, visibility: _generated.GithubVisibility | None = None) -> Repository:
+def repository(*, merge: _generated.GithubMerge | None = None, visibility: _generated.GithubVisibility | None = None) -> RepositoryGithubRepository:
     """A repository of GitHub.
 
     Args:

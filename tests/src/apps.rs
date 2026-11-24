@@ -117,8 +117,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (Key::try_new("files")?, Request::Bucket),
                 (Key::try_new("cache")?, Request::Cache),
                 (Key::try_new("events")?, Request::Stream),
-                (Key::try_new("jobs")?, Request::Queue),
-                (Key::try_new("uploads")?, Request::Shared(Queue { name: Name::try_new("uploads")? })),
+                (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: Duration::try_from(7.days())? })),
+                (Key::try_new("uploads")?, Request::Queue(Queue { name: Some(Name::try_new("uploads")?), retention: Duration::try_from(7.days())? })),
             ]),
             settings: BTreeMap::from([
                 (Key::try_new("apiUrl")?, Setting::Plain("<url>".to_owned())),
@@ -146,6 +146,26 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
         }],
     };
     assert_eq!(golden(include_str!("../fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
+    Ok(())
+}
+
+#[test]
+fn queues_with_and_without_a_retention_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let queue = |name: Option<&str>, retention: Duration| -> Result<Request, Refusal> { Ok(Request::Queue(Queue { name: name.map(Name::try_new).transpose()?, retention })) };
+    let (day, week, month) = (Duration::try_from(1.day())?, Duration::try_from(7.days())?, Duration::try_from(30.days())?);
+    let needs = |entries: Vec<(&str, Request)>| entries.into_iter().map(|(key, request)| Key::try_new(key).map(|key| (key, request))).collect::<Result<BTreeMap<_, _>, _>>();
+    let app = |name: &str, requests: BTreeMap<Key, Request>| -> Result<App, Refusal> {
+        let source = Source::Base(Base::Node(Package { folder: format!("./apps/{name}"), build: None, cache: Vec::new(), env: BTreeMap::new() }));
+        Ok(App { id: Id { name: Name::try_new(name)? }, source, needs: requests, settings: BTreeMap::new(), processes: BTreeMap::new() })
+    };
+    let portfolio = needs(vec![("jobs", queue(None, day)?), ("mail", queue(None, week)?), ("uploads", queue(Some("uploads"), month)?)])?;
+    let resize = needs(vec![("inbox", queue(Some("uploads"), month)?), ("thumbs", queue(Some("thumbs"), week)?)])?;
+    let want = Document { schema: Schema, backend: Name::try_new("studio")?, account: None, local: None, apps: vec![app("portfolio", portfolio)?, app("resize", resize)?], environments: Vec::new() };
+    assert_eq!(
+        golden(include_str!("../fixtures/queue-retention/document.json"))?,
+        want,
+        "decision [340]: `queue('uploads', {{ retention }})` and `queue({{ retention }})` beside `queue()` and `queue('thumbs')`"
+    );
     Ok(())
 }
 
@@ -312,9 +332,21 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
 #[case::bucket(r#""bucket""#, Request::Bucket)]
 #[case::cache(r#""cache""#, Request::Cache)]
 #[case::stream(r#""stream""#, Request::Stream)]
-#[case::private_queue(r#""queue""#, Request::Queue)]
 fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Request) {
     assert_eq!(stated_requests(&format!(r#"{{"db":{request}}}"#)), Ok(vec![want]), "request: {request}");
+}
+
+/// A queue's retention, 7 days where unstated (decisions 99 and 340), on a queue its app alone holds where it states no name, and the backend's under its name.
+#[rstest]
+#[case::private_at_its_default(r#""queue""#, None, 168)]
+#[case::private_with_a_retention(r#"{"queue":{"retention":"1d"}}"#, None, 24)]
+#[case::private_with_a_retention_in_hours(r#"{"queue":{"retention":"36h"}}"#, None, 36)]
+#[case::named_at_its_default(r#"{"queue":{"name":"uploads"}}"#, Some("uploads"), 168)]
+#[case::named_with_a_retention(r#"{"queue":{"name":"uploads","retention":"30d"}}"#, Some("uploads"), 720)]
+fn stated_queue_decodes_with_its_retention(#[case] request: &str, #[case] name: Option<&str>, #[case] hours: i64) -> Result<(), Box<dyn core::error::Error>> {
+    let want = Request::Queue(Queue { name: name.map(Name::try_new).transpose()?, retention: Duration::try_from(hours.hours())? });
+    assert_eq!(stated_requests(&format!(r#"{{"jobs":{request}}}"#)), Ok(vec![want]), "request: {request}");
+    Ok(())
 }
 
 #[rstest]
@@ -465,7 +497,10 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::shared_queue_with_a_refused_name(r#"{"uploads":{"queue":{"name":"Uploads"}}}"#, "apps[0].needs.uploads.queue.name")]
 #[case::postgres_as_a_bare_word(r#"{"db":"postgres"}"#, "apps[0].needs.db")]
 #[case::bucket_holding_fields(r#"{"files":{"bucket":{}}}"#, "apps[0].needs.files")]
-#[case::queue_holding_no_name(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
+#[case::queue_holding_neither_name_nor_retention(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
+#[case::retention_of_zero(r#"{"jobs":{"queue":{"retention":"0s"}}}"#, "apps[0].needs.jobs.queue.retention")]
+#[case::retention_in_months(r#"{"uploads":{"queue":{"name":"uploads","retention":"1mo"}}}"#, "apps[0].needs.uploads.queue.retention")]
+#[case::retention_of_a_number(r#"{"jobs":{"queue":{"retention":7}}}"#, "apps[0].needs.jobs.queue.retention")]
 #[case::no_part_under_a_key(r#"{"db":{}}"#, "apps[0].needs.db")]
 fn refused_request_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) {
     assert_eq!(stated_requests(needs).map(|_| ()), Err(path.to_owned()), "needs: {needs}");
@@ -533,10 +568,39 @@ fn one_shared_request_in_two_apps_is_kept_under_each_key(#[case] second: &str) -
         r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{{"queue":{{"name":"uploads"}}}}}}}},
             {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"{second}":{{"queue":{{"name":"uploads"}}}}}}}}]"#
     );
-    let uploads = || Name::try_new("uploads").map(|name| Request::Shared(Queue { name }));
+    let uploads = || -> Result<Request, Box<dyn core::error::Error>> { Ok(Request::Queue(Queue { name: Some(Name::try_new("uploads")?), retention: Duration::try_from(7.days())? })) };
     let want = vec![BTreeMap::from([(Key::try_new("uploads")?, uploads()?)]), BTreeMap::from([(Key::try_new(second)?, uploads()?)])];
     let got = with_apps(&apps)?.apps.into_iter().map(|app| app.needs).collect::<Vec<_>>();
     assert_eq!(got, want, "`SHAPE.md` section 03.3: a second app shares a named request by passing that same value: {apps}");
+    Ok(())
+}
+
+/// Apps `portfolio`, `resize`, and `docs`, each requesting the named queue `uploads` under its own key with this request's fields beside its name.
+fn uploads_in_three_apps(fields: [&str; 3]) -> String {
+    let [portfolio, resize, docs] = fields.map(|fields| format!(r#"{{"queue":{{"name":"uploads"{fields}}}}}"#));
+    format!(
+        r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{portfolio}}}}},
+            {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"inbox":{resize}}}}},
+            {{"id":"app:docs","source":{{"files":{{"folder":"./apps/docs/public"}}}},"needs":{{"outbox":{docs}}}}}]"#
+    )
+}
+
+#[test]
+fn one_named_queue_stated_with_two_retentions_is_refused_by_each_key_that_states_it() -> Result<(), Box<dyn core::error::Error>> {
+    let apps = uploads_in_three_apps([r#","retention":"7d""#, r#","retention":"3d""#, ""]);
+    let key = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? })) };
+    let by = BTreeSet::from([key("portfolio", "uploads")?, key("resize", "inbox")?, key("docs", "outbox")?]);
+    let want = Refusal::Duplicate { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), by };
+    assert_eq!(broken(&apps)?, Some(nev![want]), "`SHAPE.md` section 03.3: one name declared twice with different options fails at check: {apps}");
+    Ok(())
+}
+
+#[rstest]
+#[case::stated_once_and_its_default_twice([r#","retention":"7d""#, "", ""])]
+#[case::one_length_in_two_units([r#","retention":"7d""#, r#","retention":"168h""#, r#","retention":"P7D""#])]
+fn one_named_queue_stated_with_one_retention_is_kept(#[case] fields: [&str; 3]) -> Result<(), Box<dyn core::error::Error>> {
+    let apps = uploads_in_three_apps(fields);
+    assert_eq!(broken(&apps)?, None, "decision [340]: 7 days where unstated, a day of 24 hours: {apps}");
     Ok(())
 }
 

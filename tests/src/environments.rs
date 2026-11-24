@@ -11,7 +11,7 @@
 //! - `Hosting` of `SelfHosted` (`self`) and `Vendor`, and `Scheduling` of `Machine` and `Cluster` (decision [156])
 //! - `Machine { id, capacity: Capacity }`, with `Capacity::Ssh(Ssh { host: Host, user: Option<String> })` beside the vendors slice's forms (decisions [148], [186])
 //! - `Instance { part: Part, id: Id<Instance>, on, major: Option<NonZero<u16>>, serves: Option<NEVec<Serve>>, keep: Keep }`, `Part` of `Postgres`, `Bucket`, `Cache`, and
-//!   `Stream`, and `Serve` of `App(Id<App>)` and `Shared(Queue)` (decisions [153], [171] to [174], [371], [373])
+//!   `Stream`, and `Serve` of `App(Id<App>)` and `Shared(Name)` (decisions [153], [171] to [174], [371], [373])
 //! - `Place { process: ProcessReference, machine: Id<Machine> }`, `Route { zone: ZoneId, target: Target, host: Option<Domain>, path: Option<HttpPath> }`, `Target` of
 //!   `Process(ProcessReference)` and `Container(Id<Container>)`, and `Set { app: Id<App>, values: BTreeMap<Key, String> }` (decisions [146], [150] to [152], [176])
 //! - `Container` holds `port: Option<NonZero<u16>>`, and `Container` and `Daemon` hold `on: Option<Id<Machine>>` (decisions [154], [196]); a daemon's `scope` is absent
@@ -36,7 +36,7 @@ use proptest::collection::vec as list;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_document::{
-    Binary, Capacity, Container, Daemon, Document, DocumentError, Environment, Hosting, Instance, Limits, Logs, Machine, Part, Place, Queue, Route, Scheduling, Serve, Set, Ssh, Target, decoded,
+    Binary, Capacity, Container, Daemon, Document, DocumentError, Environment, Hosting, Instance, Limits, Logs, Machine, Part, Place, Route, Scheduling, Serve, Set, Ssh, Target, decoded,
 };
 use zirbana_types::{
     By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Rule, Size, Stop, Subject, ZoneId,
@@ -204,7 +204,7 @@ fn owned_machine_of_host_alone_decodes_as_written() -> Result<(), Box<dyn core::
 
 #[test]
 fn production_machines_and_placement_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
+    let environment = golden(include_str!("../fixtures/environment-production/document.json"))?;
     let owned = |name: &str, host: &str, user: &str| -> Result<Machine, Refusal> {
         Ok(Machine { id: machine(name)?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: Some(user.to_owned()) }) })
     };
@@ -219,7 +219,7 @@ fn production_machines_and_placement_decode_as_written() -> Result<(), Box<dyn c
 
 #[test]
 fn production_instances_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
+    let environment = golden(include_str!("../fixtures/environment-production/document.json"))?;
     let want = vec![
         Instance {
             part: Part::Postgres,
@@ -234,7 +234,7 @@ fn production_instances_decode_as_written() -> Result<(), Box<dyn core::error::E
             id: Id { name: Name::try_new("jobs")? },
             on: None,
             major: None,
-            serves: Some(nev![Serve::App(app("resize")?), Serve::Shared(Queue { name: Name::try_new("uploads")? })]),
+            serves: Some(nev![Serve::App(app("resize")?), Serve::Shared(Name::try_new("uploads")?)]),
             keep: Keep::default(),
         },
     ];
@@ -244,7 +244,7 @@ fn production_instances_decode_as_written() -> Result<(), Box<dyn core::error::E
 
 #[test]
 fn production_routes_and_settings_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
+    let environment = golden(include_str!("../fixtures/environment-production/document.json"))?;
     let want = vec![
         Route { zone: zone("example.com")?, target: Target::Process(portfolio("web")?), host: None, path: None },
         Route { zone: zone("example.com")?, target: Target::Container(Id { name: Name::try_new("search")? }), host: Some(Domain::try_new("search")?), path: None },
@@ -258,7 +258,7 @@ fn production_routes_and_settings_decode_as_written() -> Result<(), Box<dyn core
 
 #[test]
 fn production_containers_and_daemons_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/environment-production/document.json"))?;
+    let environment = golden(include_str!("../fixtures/environment-production/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
         image: "<image>".to_owned(),
@@ -295,7 +295,7 @@ fn production_containers_and_daemons_decode_as_written() -> Result<(), Box<dyn c
 
 #[test]
 fn fleet_under_a_cluster_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = golden(include_str!("../ahead/environment/environment-fleet/document.json"))?;
+    let environment = golden(include_str!("../fixtures/environment-fleet/document.json"))?;
     let owned = |name: &str, host: &str, user: Option<&str>| -> Result<Machine, Refusal> {
         Ok(Machine { id: machine(name)?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: user.map(str::to_owned) }) })
     };
@@ -620,6 +620,7 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::serves_an_unnamed_request(r#"{"part":"postgres","id":"instance:main","serves":["queue"]}"#, ".serves[0]")]
 #[case::serves_a_number(r#"{"part":"postgres","id":"instance:main","serves":[42]}"#, ".serves[0]")]
 #[case::serves_an_object_of_no_key(r#"{"part":"postgres","id":"instance:main","serves":[{}]}"#, ".serves[0]")]
+#[case::serves_a_queue_its_app_alone_holds(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"retention":"1d"}}]}"#, ".serves[0]")]
 #[case::serves_a_queue_holding_no_name(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{}}]}"#, ".serves[0].queue")]
 #[case::serves_a_queue_as_a_list(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":["uploads"]}]}"#, ".serves[0].queue")]
 #[case::serves_a_queue_with_a_refused_name(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"Uploads"}}]}"#, ".serves[0].queue.name")]

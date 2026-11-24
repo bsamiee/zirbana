@@ -162,8 +162,8 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
                     Request::Bucket => (Share::Bucket { owner }, None),
                     Request::Cache => (Share::Prefix { owner }, None),
                     Request::Stream => (Share::Stream { owner }, None),
-                    Request::Queue => (Share::Queue { owner }, None),
-                    Request::Shared(Queue { name }) => (Share::Queue { owner: Owner::Backend { name: name.clone() } }, Some(owner)),
+                    Request::Queue(Queue { name: None, retention: _ }) => (Share::Queue { owner }, None),
+                    Request::Queue(Queue { name: Some(name), retention: _ }) => (Share::Queue { owner: Owner::Backend { name: name.clone() } }, Some(owner)),
                 };
                 ((Category::from(request), share), role)
             })

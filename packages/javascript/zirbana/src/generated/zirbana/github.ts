@@ -13,7 +13,9 @@ export function repository(options: {
     readonly merge?: GithubMerge;
     /** Who can see it. */
     readonly visibility?: GithubVisibility;
-} = {}): Repository {
+} = {}): {
+    readonly "github.repository": GithubRepository;
+} {
     return { "github.repository": { ...options } };
 }
 

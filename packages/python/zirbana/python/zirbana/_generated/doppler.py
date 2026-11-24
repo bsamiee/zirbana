@@ -12,7 +12,7 @@ type _SecretsDopplerProjectDopplerProject = _generated.DopplerProject
 SecretsDopplerProject = TypedDict("SecretsDopplerProject", {"doppler.project": _SecretsDopplerProjectDopplerProject})
 """A project of Doppler."""
 
-def project(name: str, /) -> Secrets:
+def project(name: str, /) -> SecretsDopplerProject:
     """A project of Doppler.
 
     Args:

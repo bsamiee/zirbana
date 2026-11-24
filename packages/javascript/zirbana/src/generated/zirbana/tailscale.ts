@@ -4,7 +4,7 @@
 export type Network = "tailscale.tailnet";
 
 /** The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates. */
-export function tailnet(): Network {
+export function tailnet(): "tailscale.tailnet" {
     return "tailscale.tailnet";
 }
 

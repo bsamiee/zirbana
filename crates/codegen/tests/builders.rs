@@ -417,6 +417,178 @@ console.log(JSON.stringify([backend({ store: cloudflare.r2() }), backend({ store
     Ok(())
 }
 
+/// Requests of a backend: a database by its fields, a bucket and a cache by their words, and a queue by its word, by its name, by its retention, or by both,
+/// beside an app whose builder makes its identity.
+fn requests(shapes: &Value) -> Value {
+    let built = |name: &str, positional: Value| json!({ "builder": { "name": name, "module": "zirbana", "positional": positional } });
+    let mut shapes = shapes.as_object().cloned().unwrap_or_default();
+    shapes.extend([
+        ("App".to_owned(), json!({ "type": "object", "properties": { "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" } }, "required": ["id"], "x-zirbana": built("app", json!(["id"])) })),
+        ("Id_app".to_owned(), json!({ "type": "string", "x-zirbana": { "kind": "app" } })),
+        ("Queue".to_owned(), json!({ "type": "object", "properties": { "name": { "type": ["string", "null"] }, "retention": { "type": "string" } } })),
+        (
+            "Request".to_owned(),
+            json!({
+                "oneOf": [
+                    { "type": "object", "properties": { "postgres": { "type": "object", "properties": {} } }, "required": ["postgres"], "x-zirbana": built("postgres", json!([])) },
+                    { "const": "bucket", "type": "string", "x-zirbana": built("bucket", json!([])) },
+                    { "const": "cache", "type": "string", "x-zirbana": built("cache", json!([])) },
+                    { "type": "object", "properties": { "queue": { "$ref": "#/$defs/Queue" } }, "required": ["queue"], "x-zirbana": built("queue", json!(["name"])) },
+                    { "const": "queue", "type": "string" },
+                ],
+            }),
+        ),
+    ]);
+    rooted(&json!({ "needs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Request" } } }), &json!([]), &Value::Object(shapes))
+}
+
+#[test]
+fn builder_of_a_word_and_a_record_of_one_tag_takes_options_after_its_one_argument_or_alone() -> Result<(), Box<dyn Error>> {
+    let calls = r#"
+import { backend, queue } from "./generated/zirbana.ts";
+const uploads = queue("uploads", { retention: "7d" });
+console.log(JSON.stringify(backend({ needs: { jobs: queue(), mail: queue({ retention: "1d" }), thumbs: queue("thumbs"), uploads, empty: queue({}) } })));
+"#;
+    assert_eq!(
+        ran(&requests(&json!({})), calls)?,
+        Ok(json!({
+            "needs": {
+                "jobs": "queue",
+                "mail": { "queue": { "retention": "1d" } },
+                "thumbs": { "queue": { "name": "thumbs" } },
+                "uploads": { "queue": { "name": "uploads", "retention": "7d" } },
+                "empty": "queue",
+            },
+        })),
+        "decisions [182] and [340]: the word with no argument and no option, the record holding the name, the options, or both"
+    );
+    let wrong = r#"
+import { queue } from "./generated/zirbana.ts";
+queue({ name: "uploads" });
+queue("uploads", "7d");
+queue({ retention: 7 });
+"#;
+    assert_eq!(ran(&requests(&json!({})), wrong)?, Err(vec![3, 4, 5]), "the argument as an option, an option by position, and an option of another type, each refused");
+    Ok(())
+}
+
+#[test]
+fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word() -> Result<(), Box<dyn Error>> {
+    let description = requests(&json!({
+        "Instance": {
+            "type": "object",
+            "properties": {
+                "id": { "$ref": "#/$defs/Id_instance", "x-zirbana": "identity" },
+                "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } },
+            },
+            "required": ["id", "part"],
+            "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": ["part", "id"] } },
+        },
+        "Id_instance": { "type": "string", "x-zirbana": { "kind": "instance" } },
+        "Part": { "enum": ["postgres", "bucket", "cache"], "type": "string" },
+    }));
+    let calls = r#"
+import { bucket, cache, instance, postgres } from "./generated/zirbana.ts";
+console.log(JSON.stringify([instance(postgres, "main"), instance(cache, "sessions"), instance(bucket, "files")]));
+"#;
+    assert_eq!(
+        ran(&description, calls)?,
+        Ok(json!([
+            { "part": "postgres", "id": "instance:main" },
+            { "part": "cache", "id": "instance:sessions" },
+            { "part": "bucket", "id": "instance:files" },
+        ])),
+        "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by"
+    );
+    let wrong = r#"
+import { instance, postgres, queue } from "./generated/zirbana.ts";
+instance(queue, "jobs");
+instance("postgres", "main");
+instance(postgres(), "main");
+"#;
+    assert_eq!(ran(&description, wrong)?, Err(vec![3, 4, 5]), "a builder of a word the field does not hold, the word as text, and the builder called, each refused");
+    Ok(())
+}
+
+#[test]
+fn list_takes_an_app_and_a_named_request_by_value_and_prints_each_as_its_own_field_prints_it() -> Result<(), Box<dyn Error>> {
+    let description = requests(&json!({
+        "Instance": {
+            "type": "object",
+            "properties": {
+                "serves": {
+                    "type": "array",
+                    "items": { "anyOf": [{ "type": "object", "properties": { "queue": { "$ref": "#/$defs/Queue" } }, "required": ["queue"] }, { "$ref": "#/$defs/Id_app" }] },
+                    "minItems": 1,
+                },
+            },
+            "x-zirbana": { "builder": { "name": "instance", "module": "zirbana", "positional": [] } },
+        },
+    }));
+    let calls = r#"
+import { app, instance, queue } from "./generated/zirbana.ts";
+const [resize, uploads] = [app("resize"), queue("uploads", { retention: "7d" })];
+console.log(JSON.stringify([instance({ serves: [resize, uploads] }), instance({ serves: [queue("thumbs")] }), instance()]));
+"#;
+    assert_eq!(
+        ran(&description, calls)?,
+        Ok(json!([{ "serves": ["app:resize", { "queue": { "name": "uploads", "retention": "7d" } }] }, { "serves": [{ "queue": { "name": "thumbs" } }] }, {}])),
+        "decision [153]: an app printed as its identity and a named queue as `needs` prints it, each passed by value"
+    );
+    let wrong = r#"
+import { instance, postgres } from "./generated/zirbana.ts";
+instance({ serves: [postgres()] });
+instance({ serves: ["app:resize"] });
+"#;
+    assert_eq!(ran(&description, wrong)?, Err(vec![3, 4]), "a request of another form and an app's identity as text, each refused");
+    Ok(())
+}
+
+#[test]
+fn union_built_in_two_vendor_modules_sits_in_the_root_module_and_one_vendor_holds_its_own() -> Result<(), Box<dyn Error>> {
+    let form = |word: &str, name: &str, module: &str| json!({ "const": word, "type": "string", "x-zirbana": { "builder": { "name": name, "module": module, "positional": [] } } });
+    let description = rooted(
+        &json!({ "forms": { "type": "array", "items": { "$ref": "#/$defs/Form" } }, "zone": { "$ref": "#/$defs/Zone" } }),
+        &json!([]),
+        &json!({
+            "Form": { "oneOf": [form("backblaze.b2", "b2", "zirbana/backblaze"), form("cloudflare.r2", "r2", "zirbana/cloudflare")] },
+            "Zone": { "oneOf": [form("cloudflare.zone", "zone", "zirbana/cloudflare")] },
+        }),
+    );
+    let calls = r#"
+import { backend, type Form } from "./generated/zirbana.ts";
+import { backblaze } from "./generated/zirbana/backblaze.ts";
+import { cloudflare, type Zone } from "./generated/zirbana/cloudflare.ts";
+const forms: ReadonlyArray<Form> = [backblaze.b2(), cloudflare.r2()];
+const zone: Zone = cloudflare.zone();
+console.log(JSON.stringify(backend({ forms, zone })));
+"#;
+    assert_eq!(
+        ran(&description, calls)?,
+        Ok(json!({ "forms": ["backblaze.b2", "cloudflare.r2"], "zone": "cloudflare.zone" })),
+        "row [139]: a union two vendors build exported by the root, and one vendor alone builds exported by that vendor"
+    );
+    let wrong = "import { type Form } from \"./generated/zirbana/backblaze.ts\";\nconst form: Form = \"backblaze.b2\";\n";
+    assert_eq!(ran(&description, wrong)?, Err(vec![1]), "the union two vendors build, read off one vendor's module, refused");
+    Ok(())
+}
+
+#[test]
+fn map_a_builder_prints_as_keys_is_typed_in_a_document_as_a_key_or_the_value_its_writer_passed() -> Result<(), Box<dyn Error>> {
+    let calls = r#"
+import { app, node, setting, type App } from "./generated/zirbana.ts";
+const apiUrl = setting("https://api.example.com");
+const portfolio: App = app("portfolio", node("./apps/portfolio", { env: { API_URL: apiUrl } }), { settings: { apiUrl } });
+console.log(JSON.stringify([portfolio.source, app("docs", { python: { folder: "./apps/docs", env: { API_URL: "apiUrl" } } }).source]));
+"#;
+    assert_eq!(
+        ran(&keyed_settings(), calls)?,
+        Ok(json!([{ "node": { "folder": "./apps/portfolio", "env": { "API_URL": "apiUrl" } } }, { "python": { "folder": "./apps/docs", "env": { "API_URL": "apiUrl" } } }])),
+        "row [139]: an app's `env` typed as the key it holds after keying, so a source a writer states whole may hold that key"
+    );
+    Ok(())
+}
+
 #[test]
 fn builder_name_in_two_modules_is_two_builders() -> Result<(), Box<dyn Error>> {
     let instance = |module: &str| json!({ "type": "object", "properties": { "plan": { "type": "string" } }, "x-zirbana": { "builder": { "name": "instance", "module": module, "positional": [] } } });
@@ -680,10 +852,10 @@ fn key_of_any_spelling_is_typed_and_printed_as_written() -> Result<(), Box<dyn E
     Ok(())
 }
 
-#[test]
-fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_its_record() -> Result<(), Box<dyn Error>> {
+/// Apps whose `settings` a source's `env` names by key: a node source by its builder and a python source stated whole.
+fn keyed_settings() -> Value {
     let package = json!({ "$ref": "#/$defs/Package" });
-    let description = rooted(
+    rooted(
         &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
         &json!([]),
         &json!({
@@ -721,7 +893,12 @@ fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_i
                 ],
             },
         }),
-    );
+    )
+}
+
+#[test]
+fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_its_record() -> Result<(), Box<dyn Error>> {
+    let description = keyed_settings();
     let calls = r#"
 import { app, node, setting } from "./generated/zirbana.ts";
 const [apiUrl, twice] = [setting("https://api.example.com"), setting("info")];
@@ -748,6 +925,103 @@ console.log(JSON.stringify([
     );
     let wrong = "import { node } from \"./generated/zirbana.ts\";\nnode(\"./apps/docs\", { env: { API_URL: \"apiUrl\" } });\n";
     assert_eq!(ran(&description, wrong)?, Err(vec![2]), "a setting's key as text, where its value is wanted, refused");
+    Ok(())
+}
+
+/// A setting by its builder, which `env` and `mounts` of a package name by key.
+fn setting() -> Value {
+    let builder = json!({ "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } });
+    json!({ "oneOf": [{ "type": "object", "properties": { "setting": { "type": "string" } }, "required": ["setting"], "x-zirbana": builder }] })
+}
+
+#[test]
+fn builder_whose_own_record_holds_the_keyed_field_prints_its_keys_and_a_builder_above_it_prints_none() -> Result<(), Box<dyn Error>> {
+    let settings = json!({ "type": "object", "additionalProperties": { "$ref": "#/$defs/Setting" } });
+    let description = rooted(
+        &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
+        &json!([]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": { "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" }, "settings": settings, "source": { "$ref": "#/$defs/Source" } },
+                "required": ["id", "source"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id", "source"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Package": {
+                "type": "object",
+                "properties": {
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } },
+                    "folder": { "type": "string" },
+                    "settings": settings,
+                },
+                "required": ["folder"],
+            },
+            "Setting": setting(),
+            "Source": {
+                "oneOf": [{
+                    "type": "object",
+                    "properties": { "node": { "$ref": "#/$defs/Package" } },
+                    "required": ["node"],
+                    "x-zirbana": { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } },
+                }],
+            },
+        }),
+    );
+    let calls = r#"
+import { app, node, setting } from "./generated/zirbana.ts";
+const [shared, other] = [setting("a"), setting("b")];
+console.log(JSON.stringify([
+    app("one", node("./one", { env: { A: shared }, settings: { mine: shared } }), { settings: { theirs: shared } }).source,
+    app("two", node("./two", { env: { B: shared }, settings: { elsewhere: other } }), { settings: { theirs: shared } }).source,
+]));
+"#;
+    assert_eq!(
+        ran(&description, calls)?,
+        Ok(json!([
+            { "node": { "folder": "./one", "env": { "A": "mine" }, "settings": { "mine": { "setting": "a" } } } },
+            { "node": { "folder": "./two", "env": { "B": { "setting": "a" } }, "settings": { "elsewhere": { "setting": "b" } } } },
+        ])),
+        "decision [195]: the nearest builder whose record holds `settings` prints the key, and the value as passed where none of its own holds it, whatever the app above holds"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyed_maps_under_two_fields_and_by_two_fields_each_print_the_keys_of_their_own() -> Result<(), Box<dyn Error>> {
+    let keyed = |by: &str| json!({ "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": by } });
+    let settings = json!({ "type": "object", "additionalProperties": { "$ref": "#/$defs/Setting" } });
+    let description = rooted(
+        &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
+        &json!([]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": {
+                    "check": { "type": "object", "properties": { "env": keyed("settings") } },
+                    "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" },
+                    "secrets": settings,
+                    "settings": settings,
+                    "source": { "type": "object", "properties": { "env": keyed("settings"), "mounts": keyed("secrets") } },
+                },
+                "required": ["id", "source"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id", "source"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Setting": setting(),
+        }),
+    );
+    let calls = r#"
+import { app, setting } from "./generated/zirbana.ts";
+const [level, token] = [setting("info"), setting("t")];
+const { source, check } = app("portfolio", { env: { LEVEL: level }, mounts: { TOKEN: token } }, { check: { env: { LEVEL: level } }, settings: { level }, secrets: { token } });
+console.log(JSON.stringify({ source, check }));
+"#;
+    assert_eq!(
+        ran(&description, calls)?,
+        Ok(json!({ "source": { "env": { "LEVEL": "level" }, "mounts": { "TOKEN": "token" } }, "check": { "env": { "LEVEL": "level" } } })),
+        "row [145]: two fields above maps keyed by one field, and two maps under one field keyed by two fields, each printed with the keys of its own"
+    );
     Ok(())
 }
 
@@ -905,7 +1179,6 @@ console.log(JSON.stringify([route(zone("example.com"), { mirrors: [zone("example
 #[rstest]
 #[case::no_field(json!({}), json!([]))]
 #[case::kernel_value_alone(json!({ "schema": { "type": "string", "x-zirbana": { "fill": "version" } } }), json!([]))]
-#[case::second_field(json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket"]))]
 #[case::two_positionals(json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket", "region"]))]
 #[case::no_field_by_position(json!({ "bucket": { "type": "string" } }), json!([]))]
 #[case::identity_by_position(
@@ -1114,6 +1387,17 @@ fn builder_name_repeated_in_one_module_is_refused_naming_module_and_builder(#[ca
         },
     })),
     ("r2", "missing", Fault::Absent),
+)]
+#[case::uncalled_word_no_builder_makes(
+    rooted(&json!({ "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } }), &json!([]), &json!({
+        "Part": { "enum": ["cache", "valkey"], "type": "string" },
+        "Request": { "oneOf": [{ "const": "cache", "type": "string", "x-zirbana": { "builder": { "name": "cache", "module": "zirbana", "positional": [] } } }] },
+    })),
+    ("backend", "part", Fault::Uncalled),
+)]
+#[case::uncalled_of_a_shape_no_builder_makes(
+    rooted(&json!({ "part": { "enum": ["cache"], "type": "string", "x-zirbana": { "uncalled": "Request" } } }), &json!([]), &json!({})),
+    ("backend", "part", Fault::Uncalled),
 )]
 fn misplaced_field_is_refused_naming_builder_and_field(#[case] description: Value, #[case] refusal: (&str, &str, Fault), #[values(modules, python::builders::modules)] generate: Generator) {
     assert_matches!(

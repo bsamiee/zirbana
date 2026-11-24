@@ -4,7 +4,7 @@ import zirbana._generated as _generated
 
 __all__ = ["server"]
 
-def server(*, region: str | None = None, size: str) -> _generated.Capacity:
+def server(*, region: str | None = None, size: str) -> _generated.CapacityHetznerServer:
     """A server Hetzner rents.
 
     Args:

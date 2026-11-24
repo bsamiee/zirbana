@@ -3,7 +3,7 @@ import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
 import { doppler } from 'zirbana/doppler';
 
-const uploads = queue('uploads');
+const uploads = queue('uploads', { retention: '7d' });
 
 const portfolio = app('portfolio', node('./apps/portfolio'), {
     needs: { uploads },

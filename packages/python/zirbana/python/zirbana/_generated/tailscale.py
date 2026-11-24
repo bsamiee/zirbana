@@ -7,6 +7,6 @@ __all__ = ["Network", "tailnet"]
 type Network = Literal["tailscale.tailnet"]
 """The private network machines join."""
 
-def tailnet() -> Network:
+def tailnet() -> Literal["tailscale.tailnet"]:
     """The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates."""
     return "tailscale.tailnet"
