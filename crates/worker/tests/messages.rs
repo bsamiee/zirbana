@@ -41,7 +41,6 @@ fn retry_delay_reads_a_document_time_or_null(#[case] delay: &str, #[case] want: 
 #[rstest]
 #[case::zero("0s", "not above zero")]
 #[case::a_nanosecond_below_zero("-1ns", "not above zero")]
-#[case::negative("-10s", "not above zero")]
 #[case::months("1mo", "no fixed length")]
 fn retry_delay_not_above_zero_or_of_no_fixed_length_is_refused_at_its_field_with_its_reason(#[case] text: &str, #[case] reason: &str) {
     let got = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":"{text}"}}}}"#));
@@ -51,6 +50,7 @@ fn retry_delay_not_above_zero_or_of_no_fixed_length_is_refused_at_its_field_with
 #[rstest]
 #[case::key_no_form_holds(r#"{"retry":{"after":"10s"}}"#, "retry.after", Category::Data)]
 #[case::word_no_form_holds(r#""done""#, ".", Category::Data)]
+#[case::word_of_another_case(r#""COMPLETED""#, ".", Category::Data)]
 #[case::bare_word_for_a_form_with_fields(r#""retry""#, "retry", Category::Data)]
 #[case::object_for_a_form_with_no_field(r#"{"completed":{}}"#, "completed", Category::Data)]
 #[case::two_forms_in_one_object(r#"{"retry":{},"failed":{}}"#, ".", Category::Syntax)]

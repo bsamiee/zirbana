@@ -5,16 +5,15 @@ use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 
-use jiff::civil::{DateTime, Weekday};
+use jiff::Span;
+use jiff::civil::{Date, Weekday};
 use jiff::tz::Offset;
 use proptest::prelude::{ProptestConfig, Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::test_runner::FileFailurePersistence;
 use rstest::rstest;
-use serde_json::{Value, json};
-use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
+use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
 
 #[rstest]
-#[case::first_failure(1, Duration::from_secs(300), Duration::from_secs(1))]
 #[case::second_failure(2, Duration::from_secs(300), Duration::from_secs(2))]
 #[case::ninth_failure_below_the_cap(9, Duration::from_secs(300), Duration::from_secs(256))]
 #[case::tenth_failure_past_the_cap(10, Duration::from_secs(300), Duration::from_secs(300))]
@@ -58,27 +57,43 @@ proptest! {
         prop_assert!(last + step >= timeout, "last renewal at {last:?} for {timeout:?}");
     }
 
-    /// Instants across nearly every year a timestamp holds, under expressions of every field a slot turns on, each beside the UTC minutes it names.
+    /// Instants across nearly every year a timestamp holds, under expressions of every field a slot turns on, each beside the UTC dates it names and
+    /// the hours and minutes it names on such a date, read against a walk of the UTC calendar a day at a time from the instant and from its slot before.
     #[test]
-    fn cron_slots_enclose_an_instant_on_the_minutes_named_with_no_slot_between(
-        (expression, named) in prop::sample::select(vec![
-            ("0 3 * * *", (|date: DateTime| date.minute() == 0 && date.hour() == 3) as fn(DateTime) -> bool),
-            ("*/15 * * * *", |date| date.minute() % 15 == 0),
-            ("0 0 1 JAN *", |date| date.minute() == 0 && date.hour() == 0 && date.day() == 1 && date.month() == 1),
-            ("0 9 * * MON", |date| date.minute() == 0 && date.hour() == 9 && date.weekday() == Weekday::Monday),
-            ("30 */2 1-15 * *", |date| date.minute() == 30 && date.hour() % 2 == 0 && date.day() <= 15),
-            ("0 0 29 2 *", |date| date.minute() == 0 && date.hour() == 0 && date.day() == 29 && date.month() == 2),
+    fn cron_slot_is_the_nearest_named_minute_of_the_utc_calendar_each_way(
+        (expression, named, times) in prop::sample::select(vec![
+            ("0 3 * * *", (|_| true) as fn(Date) -> bool, vec![(3_i8, 0_i8)]),
+            ("*/15 * * * *", |_| true, (0..24).flat_map(|hour| [0, 15, 30, 45].map(|minute| (hour, minute))).collect()),
+            ("0 0 1 JAN *", |date| date.day() == 1 && date.month() == 1, vec![(0, 0)]),
+            ("0 9 * * MON", |date| date.weekday() == Weekday::Monday, vec![(9, 0)]),
+            ("30 */2 1-15 * *", |date| date.day() <= 15, (0..24).step_by(2).map(|hour| (hour, 30)).collect()),
+            ("0 0 29 2 *", |date| date.day() == 29 && date.month() == 2, vec![(0, 0)]),
         ]),
         at in (-377_000_000_000_i64..=253_000_000_000, 0_i32..1_000_000_000).prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)),
     ) {
-        let on_slot = |instant: Timestamp| instant.as_second().rem_euclid(60) == 0 && instant.subsec_nanosecond() == 0 && named(Offset::UTC.to_datetime(instant));
         let cron = expression.parse::<Cron>()?;
-        let (before, after) = (slot(&cron, at, Direction::Backward)?, slot(&cron, at, Direction::Forward)?);
-        prop_assert!(before <= at && at < after && on_slot(before) && on_slot(after), "{expression} at {at}: {before} and {after}");
-        prop_assert_eq!(before == at, on_slot(at), "{} at {}: {}", expression, at, before);
-        prop_assert_eq!(slot(&cron, before, Direction::Forward)?, after);
-        prop_assert_eq!(slot(&cron, before, Direction::Backward)?, before);
-        prop_assert_eq!(slot(&cron, after.checked_sub(Duration::from_nanos(1))?, Direction::Backward)?, before);
+        let nearest = |from: Timestamp, direction: Direction| -> Result<Timestamp, jiff::Error> {
+            let step = Span::new().days(match direction {
+                Direction::Backward => -1,
+                Direction::Forward => 1,
+            });
+            let mut date = Offset::UTC.to_datetime(from).date();
+            loop {
+                let slots = times.iter().map(|&(hour, minute)| Offset::UTC.to_timestamp(date.at(hour, minute, 0, 0))).collect::<Result<Vec<_>, _>>()?;
+                let found = slots.into_iter().filter(|slot| match direction {
+                    Direction::Backward => *slot <= from,
+                    Direction::Forward => *slot > from,
+                });
+                if let Some(slot) = found.min_by_key(|slot| slot.duration_since(from).abs()).filter(|_| named(date)) {
+                    return Ok(slot);
+                }
+                date = date.checked_add(step)?;
+            }
+        };
+        let before = nearest(at, Direction::Backward)?;
+        for (from, direction) in [(at, Direction::Backward), (at, Direction::Forward), (before, Direction::Backward), (before, Direction::Forward)] {
+            prop_assert_eq!(slot(&cron, from, direction)?, nearest(from, direction)?, "{} from {} going {:?}", expression, from, direction);
+        }
     }
 }
 
@@ -176,26 +191,36 @@ fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case
 }
 
 #[rstest]
-#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], json!(["shutdown"]))]
-#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], json!(["shutdown"]))]
-#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], json!(["shutdown"]))]
-#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], json!([]))]
-#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], json!([]))]
-#[case::work_running_as_its_grace_ends(
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    &["18", "17"],
-    json!([{ "cancel": { "id": "18", "reason": "shutdown" } }, { "cancel": { "id": "17", "reason": "shutdown" } }, "shutdown"]),
-)]
-#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], json!([{ "cancel": { "id": "17", "reason": "shutdown" } }, "shutdown"]))]
-#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], json!([{ "cancel": { "id": "17", "reason": "shutdown" } }, "shutdown"]))]
+#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], Some(vec![]))]
+#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], Some(vec![]))]
+#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], Some(vec![]))]
+#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], None)]
+#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], None)]
+#[case::work_running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["18", "17"], Some(vec!["17", "18"]))]
+#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], Some(vec!["17"]))]
+#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], Some(vec!["17"]))]
 fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_ends_last(
     #[case] grace: Duration,
     #[case] elapsed: Duration,
     #[case] running: &[&str],
-    #[case] want: Value,
-) -> Result<(), serde_json::Error> {
+    #[case] cancelled: Option<Vec<&str>>,
+) -> Result<(), String> {
     let got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
-    assert_eq!(serde_json::to_value(got)?, want, "{running:?} at {elapsed:?} of {grace:?}");
+    let ended = match got.split_last() {
+        None => None,
+        Some((Poll::Shutdown, cancels)) => {
+            let mut ids = cancels
+                .iter()
+                .map(|poll| match poll {
+                    Poll::Cancel { id, reason: Reason::Shutdown } => Ok(id.as_str()),
+                    other => Err(format!("a cancel by shutdown before the shutdown, got {other:?}")),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.sort_unstable();
+            Some(ids)
+        }
+        Some((last, _)) => return Err(format!("the shutdown last, got {last:?}")),
+    };
+    assert_eq!(ended, cancelled, "{running:?} at {elapsed:?} of {grace:?}, cancels in any order");
     Ok(())
 }

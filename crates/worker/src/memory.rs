@@ -20,12 +20,14 @@ pub struct Memory {
     queued: BTreeMap<String, Queued> = BTreeMap::new(),
     keys: BTreeMap<String, String> = BTreeMap::new(),
     dead: Vec<Envelope> = Vec::new(),
-    stopping: Option<(Timestamp, Duration)> = None,
+    stopping: Option<Stopping> = None,
 }
 
 /// A message waiting or running, by the id the queue issued it.
 #[derive(Debug)]
 struct Queued {
+    /// The count of sends that issued its id, which orders due work as it was sent.
+    sent: u64,
     key: Option<String>,
     enqueued: Timestamp,
     headers: BTreeMap<String, String>,
@@ -41,6 +43,15 @@ enum State {
     Waiting { from: Timestamp, length: Duration },
     /// Handed out at `since`, its lease renewed while its handler runs.
     Running { since: Timestamp },
+}
+
+/// Where a shutdown stands once it starts.
+#[derive(Debug, Clone, Copy)]
+enum Stopping {
+    /// Running work has `grace` from `began` to finish.
+    Grace { began: Timestamp, grace: Duration },
+    /// A poll returned the shutdown, and no poll returns anything again.
+    Ended,
 }
 
 impl Memory {
@@ -60,13 +71,13 @@ impl Memory {
             self.keys.insert(key.clone(), id.clone());
         }
         let state = State::Waiting { from: now, length: delay.unwrap_or_default() };
-        self.queued.insert(id.clone(), Queued { key, enqueued: now, headers, payload, read: None, state });
+        self.queued.insert(id.clone(), Queued { sent: self.issued, key, enqueued: now, headers, payload, read: None, state });
         id
     }
 
     /// What a binding receives at `now`, nothing while none is due.
     ///
-    /// A cancel of work whose `timeout` ended comes first, then under shutdown what its order returns, else visible work.
+    /// A cancel of work whose `timeout` ended comes first, then under shutdown what its order returns, else visible work in the order of send.
     pub fn poll(&mut self, now: Timestamp) -> Option<Poll> {
         // The one comparison of a timeout, a delay, and a lease: `length` has passed from `from`
         let passed = |from: Timestamp, length: Duration| {
@@ -83,20 +94,27 @@ impl Memory {
             queued.state = State::Waiting { from: since, length: renewals(Some(timeout)).last().unwrap_or_default().saturating_add(LEASE) };
             return Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout });
         }
-        if let Some((began, grace)) = self.stopping {
-            let running = self.queued.iter().filter(|(_, queued)| matches!(queued.state, State::Running { since: _ })).map(|(id, _)| id.clone());
-            let result = shutdown(grace, now.duration_since(began).max(SignedDuration::ZERO).unsigned_abs(), running).next();
-            if let Some(Poll::Cancel { id, reason: _ }) = &result
-                && let Some(queued) = self.queued.get_mut(id)
-            {
-                queued.state = State::Waiting { from: now, length: Duration::ZERO };
+        match self.stopping {
+            None => {}
+            Some(Stopping::Ended) => return None,
+            Some(Stopping::Grace { began, grace }) => {
+                let first = self.queued.iter_mut().find(|(_, queued)| matches!(queued.state, State::Running { since: _ }));
+                let elapsed = now.duration_since(began).max(SignedDuration::ZERO).unsigned_abs();
+                let result = shutdown(grace, elapsed, first.as_ref().map(|&(id, _)| id.clone())).next();
+                let released = State::Waiting { from: now, length: Duration::ZERO };
+                match (&result, first) {
+                    (Some(Poll::Cancel { id: _, reason: _ }), Some((_, queued))) => queued.state = released,
+                    (Some(Poll::Shutdown), _) => self.stopping = Some(Stopping::Ended),
+                    (Some(Poll::Work(_) | Poll::Cancel { id: _, reason: _ }) | None, _) => {}
+                }
+                return result;
             }
-            return result;
         }
-        let (id, due) = self.queued.iter_mut().find(|(_, queued)| matches!(queued.state, State::Waiting { from, length } if passed(from, length)))?;
+        let visible = self.queued.iter_mut().filter(|(_, queued)| matches!(queued.state, State::Waiting { from, length } if passed(from, length)));
+        let (id, due) = visible.min_by_key(|(_, queued)| queued.sent)?;
         let attempt = due.read.map_or(NonZero::<u32>::MIN, |read| read.saturating_add(1));
         (due.read, due.state) = (Some(attempt), State::Running { since: now });
-        let Queued { key: _, enqueued, headers, payload, read: _, state: _ } = due;
+        let Queued { sent: _, key: _, enqueued, headers, payload, read: _, state: _ } = due;
         Some(Poll::Work(Envelope { id: id.clone(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() }))
     }
 
@@ -114,7 +132,7 @@ impl Memory {
             }
             ended @ (Next::Removed | Next::Dead) => ended,
         };
-        if let Some((id, Queued { key, enqueued, headers, payload, read: _, state: _ })) = self.queued.remove_entry(id) {
+        if let Some((id, Queued { sent: _, key, enqueued, headers, payload, read: _, state: _ })) = self.queued.remove_entry(id) {
             if let Some(key) = key {
                 self.keys.remove(&key);
             }
@@ -125,7 +143,7 @@ impl Memory {
     }
 
     /// Starts a shutdown at `now` whose running work has `grace` to finish, after which no poll hands out work.
-    pub const fn shutdown(&mut self, grace: Duration, now: Timestamp) { self.stopping = Some((now, grace)); }
+    pub const fn shutdown(&mut self, grace: Duration, now: Timestamp) { self.stopping = Some(Stopping::Grace { began: now, grace }); }
 
     /// The work of the dead place, each envelope at the attempt it died on.
     pub fn dead(&self) -> impl Iterator<Item = &Envelope> { self.dead.iter() }
