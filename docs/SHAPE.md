@@ -51,7 +51,7 @@ Rules every surface of this product follows:
 |  [07]   | Declaring is not acting          | Wanted state and immediate acts have separate surfaces                                                                         |
 |  [08]   | Bare is valid                    | Identity and source are required, every other field has a default, and a request takes a name only to be shared                |
 
-Rule [05] is what lets one engine serve every language: a declaration in TypeScript, Python, or C# becomes one identical document, and no function or generic of one language carries meaning in it. A builder's `const` type parameters keep each key name for the types of app code and change no document. Rule [02] gives each language's own compiler the check that a named machine exists, where text needed a type trick one language has and others lack. It holds on the run plane: app code reads names its own compiler checks, and never a key as text.
+Rule [05] is what lets one engine serve every language: a declaration in TypeScript, Python, or C# becomes one identical document, and no function or generic of one language carries meaning in it. Rule [02] gives each language's own compiler the check that a named machine exists, where text needed a type trick one language has and others lack. It holds on the run plane: app code reads names its own compiler checks, and never a key as text.
 
 Rule [03] keeps a vendor's catalog out of this product: a plan or a region a vendor adds needs no release, and a name its vendor rejects is refused at planning by that vendor's own answer.
 
