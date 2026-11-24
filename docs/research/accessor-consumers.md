@@ -56,7 +56,7 @@ Facts those lines fix for every candidate:
 - `rasm-audit.md` 11 [04] and 14 found one app model, `App` of `@rasm/hosting`, with a binding union that each deployer edits, and app code reading Cloudflare's own binding objects (14 [BETWEEN_PACKAGES])
 - A TypeScript declaration today erases `needs` keys: `app()` returns `App`, whose `needs` is `{ readonly [key: string]: Request }` and optional (`zirbana.ts:6-17`, `329-338`)
 - No accessor writer of `codegen` exists: each was a one-line file holding its doc comment alone (`crates/codegen/src/{typescript,python,csharp,rust}/accessor.rs`), and those files left the tree
-- A Rust app has no declaring crate and no fixture crate: one crate, `zirbana-worker`, is published to crates.io (ARCH:293), and Rust lines add the worker alone (SHAPE:769-772)
+- A Rust app has no declaring crate, and takes fixtures from the crate `zirbana` of decision [393] as a development dependency beside `zirbana-worker`
 
 ## [02]-[CANDIDATES]
 
@@ -321,7 +321,7 @@ await using var db = await Fixture(Fixtures.Db);
 - A test by key without running the definition (SHAPE:551, DESIGN:1024) holds under [A] and [D] alone, since only those place the declared part value in the app's own language
 - [C]: TypeScript reads `shop.needs.db` from the declaration, and `needs` is optional on `App` (`zirbana.ts:10`), so a strict check refuses `shop.needs.db` until `needs` is required or the request is exported on its own (`export const db = postgres(...)`)
 - A part value repeated by hand under [E] can drift from the declaration with nothing to report it
-- Rust tests have no fixture route: SHAPE:552 promises `fixture` in every language through `zirbana`, and no `zirbana` crate is published (ARCH:293)
+- Rust tests take `fixture` from the crate `zirbana` of decision [393], as `SHAPE.md` section 06 promises in every language
 
 ## [08]-[CASE_FIVE]
 

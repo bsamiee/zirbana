@@ -4,13 +4,13 @@ Facts behind the default queue store: how far pgmq alone holds each queue promis
 
 ## [01]-[RELEASES]
 
-| [INDEX] | [PROJECT]    | [NEWEST]                                | [MAIN_BRANCH]                                               | [LICENSE]            | [ON_19]                                                                            |
-| :-----: | :----------- | :-------------------------------------- | :---------------------------------------------------------- | :------------------- | :--------------------------------------------------------------------------------- |
-|  [01]   | pgmq         | `v1.13.2`, 2026-11-18                   | `main` at `51468f6`, the tag's commit; last push 2026-11-18 | PostgreSQL           | README "15-18" (`README.md:24`); every trial below ran on 19.0                     |
-|  [02]   | pg_cron      | `v1.6.8`, 2026-09-08                    | `5cedfa4`, 2026-09-08, the release merge                    | PostgreSQL           | Stated, #430 (`CHANGELOG.md:3`); trial below                                       |
-|  [03]   | pg_partman   | `v5.5.1`, 2026-11-17; PGDG builds 5.5.0 | Not read                                                    | PostgreSQL           | CI 14 to 18 (`.github/workflows/ci.yml:12`); 5.5.0 background worker fails on 19.0 |
-|  [04]   | PgBouncer    | 1.26.1, 2026-10-14                      | Not read                                                    | ISC                  | Trial below, transaction mode against 19.0                                         |
-|  [05]   | pg_ttl_index | `v3.0.0`, 2026-03-20                    | Last push 2026-03-21, 24 stars                              | Not stated by GitHub | Pigsty builds it for 19; no PGDG package                                           |
+| [INDEX] | [PROJECT]    | [NEWEST]                                                                                | [MAIN_BRANCH]                                               | [LICENSE]            | [ON_19]                                                                            |
+| :-----: | :----------- | :-------------------------------------------------------------------------------------- | :---------------------------------------------------------- | :------------------- | :--------------------------------------------------------------------------------- |
+|  [01]   | pgmq         | `v1.13.2`, 2026-11-18                                                                   | `main` at `51468f6`, the tag's commit; last push 2026-11-18 | PostgreSQL           | README "15-18" (`README.md:24`); every trial below ran on 19.0                     |
+|  [02]   | pg_cron      | `v1.6.8`, 2026-09-08                                                                    | `5cedfa4`, 2026-09-08, the release merge                    | PostgreSQL           | Stated, #430 (`CHANGELOG.md:3`); trial below                                       |
+|  [03]   | pg_partman   | `v5.5.1`, 2026-11-17, and PGDG's `postgresql-19-partman` 5.5.1-1.pgdg13+1 of 2026-11-24 | Not read                                                    | PostgreSQL           | CI 14 to 18 (`.github/workflows/ci.yml:12`); 5.5.0 background worker fails on 19.0 |
+|  [04]   | PgBouncer    | 1.26.1, 2026-10-14                                                                      | Not read                                                    | ISC                  | Trial below, transaction mode against 19.0                                         |
+|  [05]   | pg_ttl_index | `v3.0.0`, 2026-03-20                                                                    | Last push 2026-03-21, 24 stars                              | Not stated by GitHub | Pigsty builds it for 19; no PGDG package                                           |
 
 - pgmq branches besides `main`: `add-read-fifo`, `diesel-benches`, `feat/pgmq-admin`, `multi-arch-test-ci`, `upgrade-test`, `gh-pages`; none touches a promise below
 - pgmq has no milestone, no roadmap file, and no discussion that matches dedup, idempotency, duplicate, retention, or lease by a GraphQL search; the only plans named in its source are removals in "PGMQ v2.0" (`pgmq.sql:1013`, `:1125`)
@@ -169,10 +169,10 @@ What each candidate beside pgmq costs. Install levels are image (a package or fi
 |  [03]   | Row security policies              | Lease fence on pgmq calls | None: PostgreSQL                      | Table owner            | None                                                                    |
 |  [04]   | `ALTER DEFAULT PRIVILEGES`         | Grants for later queues   | None: PostgreSQL                      | Schema owner           | None                                                                    |
 |  [05]   | pg_cron 1.6.8                      | Slot once, maintenance    | Image, preload, create                | Superuser              | `ALTER EXTENSION pg_cron UPDATE`; a restart for its library             |
-|  [06]   | pg_partman 5.5.1, PGDG 5.5.0       | Retention by age          | Image, create; preload for its worker | Non-superuser          | `ALTER EXTENSION pg_partman UPDATE`; worker role grants per table owner |
+|  [06]   | pg_partman 5.5.1 from PGDG         | Retention by age          | Image, create; preload for its worker | Non-superuser          | `ALTER EXTENSION pg_partman UPDATE`; worker role grants per table owner |
 |  [07]   | pg_ttl_index 3.0.0                 | Retention by age          | Image, preload, create                | Not read               | Not read; one maintainer, no PGDG package                               |
 
-- pg_cron and pg_partman each have a PGDG package built for 19 (`research/postgres-19.md` section 06), and pg_partman's 5.5.1 is not among them on 2026-11-24
+- pg_cron and pg_partman each have a PGDG package built for 19 (`research/postgres-19.md` section 06), and PGDG's `postgresql-19-partman` 5.5.1-1.pgdg13+1 of 2026-11-24 is among them
 - Extensions found and not fitting a promise: pg_later 0.4.0 runs queries later on top of pgmq, pgmb 1.0.0 and ulak 0.3.0 are brokers or outboxes of their own, pg_task 3.0.0 and pg_background 2.0.5 run SQL in the background with no dedup, and pg_durable 0.2.9 has no PGDG or Pigsty build for 19 (Pigsty `db/extension.csv`)
 
 ## [13]-[OWN_SQL]

@@ -173,7 +173,8 @@ export const uploads = queue('uploads', { retention: '7d' });
 export const portfolio = app('portfolio', node('./apps/portfolio'), {
     needs: {
         db: postgres({ extensions: ['vector'], structure: './sql' }),
-        files: bucket(), cache: cache(), events: stream(), jobs: queue(), uploads,
+        files: bucket({ public: true, cors: ['https://<domain>'], expire: '30d', versions: true }),
+        cache: cache(), events: stream({ retention: '3d' }), jobs: queue(), uploads,
     },
     settings: { logLevel: setting('info'), stripeKey: secret() },
     processes: {
@@ -217,6 +218,11 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - One name declared twice with different options fails at check, and a request takes no type argument
 - `structure` of a `postgres` request names a folder of SQL in that app's folder, which states the wanted structure of its database
 - `structure` takes `{ folder, allow }` where a change that loses data is wanted: `allow` lists hazard kinds in the diff tool's own words, as a committed value
+- `bucket` takes `public`, `cors`, `expire`, and `versions`, which the engine sets with its own admin rights, and an app's key changes none of them
+- `public: true` lets anyone read each object at its address with no key, while listing and writing stay signed
+- `cors` lists the origins a browser sends from, `expire` is a time in whole days after which an object is deleted, and `versions: true` keeps each version of an object
+- Fields a hosting form cannot honor are refused at planning by name, as `versions` is under R2
+- `retention` of a `stream` request states how long its entries are kept, 7 days by default, and a worker that falls further behind loses what it did not read
 - `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
 - `replicas` of a process row is how many copies run, with a default of one
 - A process with no `port` receives the same connection values and no route
@@ -428,13 +434,13 @@ db.poolURL;                // compile error
 - `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
 - Any language reads those variables with no library, and each app's file types them from what its declaration requested
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
-- Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, which holds a `.gitignore` of `*`
+- Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, `backend` for Rust, which holds a `.gitignore` of `*`
 - Each file exports `resources()`, one record per `needs` key and setting read at its call, and `fixtures`, each key's declared part value
 - TypeScript apps import `zirbana/resources.ts` from the folder their `tsconfig.json` names as `rootDir`, or from their own folder where it names none
 - C# apps compile `zirbana/Zirbana.g.cs` beside their `dotnet` source's project file through the SDK's default glob, with no package of this product
 - .NET configuration reads each name as one flat key (`builder.Configuration["ZIRBANA_DB_URL"]`), since only `__` forms a section
-- Rust apps declare `mod zirbana;` in the root file of their `rust` source's binary, over `zirbana/mod.rs` beside that file
-- `zirbana/mod.rs` opens with `#![allow(dead_code)]`, and a field a program leaves unread fails no build under `-D warnings`
+- Rust apps declare `mod backend;` in the root file of their `rust` source's binary, over `backend/mod.rs` beside that file, so `zirbana` names the crate of fixtures alone
+- `backend/mod.rs` opens with `#![allow(dead_code)]`, and a field a program leaves unread fails no build under `-D warnings`
 - Python apps import `<package>.zirbana`, a folder inside the package their `pyproject.toml` names, under `src/` or at their folder's root
 - Names the declaration lacks, another app's or a misspelling, are refused at their access in any program, and no builder holds a type parameter for them
 - Each app's file is written from the document alone, so an app in another language than its definition reads it the same way
@@ -626,6 +632,7 @@ Document each of them produces, in part:
 - An option that only some forms support says so in its builder's doc comment, and a plan refuses it by name under a form that lacks it
 - A document holds the version of its schema, the release that printed it, and the engine refuses any release but its own
 - A refused document names the path of the field at fault
+- Every refusal also names the file and line of the writer's TypeScript or Python source that wrote its value
 - Rust declaring comes fourth, after these three
 
 ### [07.2]-[APP_CODE]
@@ -788,6 +795,8 @@ dev = ["zirbana==<version>"]
 # Cargo.toml
 [dependencies]
 zirbana-worker = "<version>"
+[dev-dependencies]
+zirbana = "<version>"
 ```
 
 C#, in an app's project file and in its test project:
