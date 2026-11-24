@@ -193,7 +193,7 @@ impl FromStr for Http {
 }
 
 /// Path of an HTTP request: `/`, then no whitespace and no control character.
-#[nutype(validate(with = routed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef))]
+#[nutype(validate(with = routed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct HttpPath(String);
 
 fn routed(path: &str) -> Result<(), Refusal> {

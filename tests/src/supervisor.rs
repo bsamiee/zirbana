@@ -69,7 +69,7 @@ fn sync(fields: &str) -> Result<Document, DocumentError> {
 }
 
 /// The daemon of this name in a document, as `resolved` gives it on a system: the one place the suite builds a resolved daemon and reads a field of it.
-fn daemon_of(document: &Document, system: System, name: &str) -> Result<Daemon<Keep>, Box<dyn Error>> {
+fn daemon_of(document: &Document, system: System, name: &str) -> Result<Daemon<Keep, Scope>, Box<dyn Error>> {
     let Resources { containers: _, daemons, instances: _ } = resolved(document, system).map_err(|refusals| refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
     let name = Name::try_new(name)?;
     daemons.into_iter().find(|daemon| daemon.id.name == name).ok_or_else(|| format!("no daemon `{name}` resolved").into())

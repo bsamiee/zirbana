@@ -24,7 +24,7 @@ pub enum System {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Resources {
     pub containers: Vec<Container<Keep>>,
-    pub daemons: Vec<Daemon<Keep>>,
+    pub daemons: Vec<Daemon<Keep, Scope>>,
     pub instances: Vec<Instance>,
 }
 
@@ -91,7 +91,7 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
     ];
     // Each field of a daemon that its supervisor refuses by more than `keep`, by DESIGN 08.2 and 08.3: launchd decides boot by the scope, and
     // a system's supervisor starts nothing at a login.
-    const DAEMON: [(Field, &[Supervisor], fn(&Daemon<Keep>) -> bool); 6] = [
+    const DAEMON: [(Field, &[Supervisor], fn(&Daemon<Keep, Scope>) -> bool); 6] = [
         (Field::Start, &[Launchd], |daemon| daemon.keep.start == Start::Boot && daemon.scope == Scope::User),
         (Field::Start, &[Launchd, Systemd], |daemon| daemon.keep.start == Start::Login && daemon.scope == Scope::System),
         (Field::Memory, &[Launchd], |daemon| daemon.limits.memory.is_some()),
@@ -129,12 +129,14 @@ pub fn resolved(document: &Document, system: System) -> Result<Resources, NEVec<
         .iter()
         .flat_map(|local| local.daemons.iter().cloned())
         .map(|stated| {
-            // A declared daemon starts at its user's login under user scope and with its computer under system scope (DESIGN 08.2 kept thing [01]).
-            let start = match stated.scope {
+            // A daemon of `local` runs under its user's supervisor unless it states the system's (DESIGN 08.3), and starts at its user's login under
+            // user scope and with its computer under system scope (DESIGN 08.2 kept thing [01]).
+            let scope = stated.scope.unwrap_or(Scope::User);
+            let start = match scope {
                 Scope::User => Start::Login,
                 Scope::System => Start::Boot,
             };
-            Daemon { keep: kept(stated.keep, start, Restart::OnFailure), ..stated }
+            Daemon { keep: kept(stated.keep, start, Restart::OnFailure), scope, ..stated }
         })
         .collect::<Vec<_>>();
     let supervised = containers.iter().map(|container| (Kind::Container, &container.id.name, Docker, &container.keep, None));

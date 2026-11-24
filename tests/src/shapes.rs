@@ -33,12 +33,14 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
                 env: BTreeMap::new(),
                 lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) },
                 keep: Keep::default(),
+                port: None,
+                on: None,
             }],
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("sync")? },
                 command: nev!["/opt/sync/sync".to_owned(), "--watch".to_owned()],
                 binary: Binary::Present,
-                scope: Scope::User,
+                scope: None,
                 env: BTreeMap::new(),
                 cwd: None,
                 user: None,
@@ -46,6 +48,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
                 after: Vec::new(),
                 logs: Logs::default(),
                 keep: Keep { start: Some(Start::Login), restart: Some(Restart::OnFailure), ..Keep::default() },
+                on: None,
             }],
         }),
     };
@@ -74,12 +77,14 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                     ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, .. })),
                     ..Keep::default()
                 },
+                port: None,
+                on: None,
             }],
             daemons: vec![Daemon {
                 id: Id { name: Name::try_new("exporter")? },
                 command: nev!["exporter".to_owned()],
                 binary: Binary::File("./bin/exporter".to_owned()),
-                scope: Scope::User,
+                scope: None,
                 env: BTreeMap::new(),
                 cwd: None,
                 user: None,
@@ -91,6 +96,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                     ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Duration::try_from(30.seconds())? })),
                     ..Keep::default()
                 },
+                on: None,
             }],
         }),
     };
@@ -132,7 +138,6 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::identity_with_its_kind_capitalized(r#"{"containers":[{"id":"Container:search","image":"<image>"}]}"#, "local.containers[0].id")]
 #[case::identity_with_a_refused_name(r#"{"containers":[{"id":"container:Search","image":"<image>"}]}"#, "local.containers[0].id")]
 #[case::container_with_an_empty_command(r#"{"containers":[{"id":"container:search","image":"<image>","command":[]}]}"#, "local.containers[0].command")]
-#[case::container_on_a_machine(r#"{"containers":[{"id":"container:search","image":"<image>","on":"machine:box"}]}"#, "local.containers[0].on")]
 #[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
 #[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime")]
 #[case::stable_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"stable":null}}]}"#, "local.containers[0].lifetime")]
@@ -179,7 +184,6 @@ fn kept(keep: &str) -> Result<Option<Keep>, String> {
 #[case::docker_of_null(r#"{"docker":null}"#, "local.docker")]
 #[case::lifetime_of_null(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":null}]}"#, "local.containers[0].lifetime")]
 #[case::binary_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":null}]}"#, "local.daemons[0].binary")]
-#[case::scope_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":null}]}"#, "local.daemons[0].scope")]
 #[case::limits_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":null}]}"#, "local.daemons[0].limits")]
 #[case::logs_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":null}]}"#, "local.daemons[0].logs")]
 #[case::keep_of_a_container_of_null(r#"{"containers":[{"id":"container:search","image":"<image>","keep":null}]}"#, "local.containers[0].keep")]
@@ -389,7 +393,7 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
         id: Id { name: Name::try_new("sync")? },
         command: nev!["sync".to_owned()],
         binary: Binary::Present,
-        scope: Scope::System,
+        scope: Some(Scope::System),
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         cwd: Some("/srv/sync".to_owned()),
         user: Some("sync".to_owned()),
@@ -397,6 +401,7 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
         after: vec![Id { name: Name::try_new("net")? }],
         logs: Logs { max: Size(const { NonZero::new(70_000_000).unwrap() }) },
         keep: Keep { start: Some(Start::Boot), ..Keep::default() },
+        on: None,
     };
     assert_eq!(fault(fields)?.local.and_then(|local| local.daemons.into_iter().next()), Some(want), "local: {fields}");
     Ok(())

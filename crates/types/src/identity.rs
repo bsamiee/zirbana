@@ -1,10 +1,12 @@
 //! Names a writer chooses, and the identity a document gives each thing it declares.
 
 use core::marker::ConstParamTy;
+use core::net::{AddrParseError, IpAddr};
 use core::str::FromStr;
 
 use nutype::nutype;
 use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_with::DeserializeFromStr;
 
 use crate::{Refusal, Rule};
@@ -24,6 +26,29 @@ fn named(name: &str) -> Result<(), Refusal> {
 
 /// Whether the characters of a label after its first are lowercase letters, digits, and inner hyphens, 63 characters at most with the first.
 fn labelled(rest: &[u8]) -> bool { rest.len() < 63 && rest.last() != Some(&b'-') && rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) }
+
+/// Whether `text` is labels joined by `.`, each a lowercase letter or digit and then the rest of a label, 253 characters in all (decision 142).
+fn dotted(text: &str) -> bool { text.len() <= 253 && text.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) }
+
+/// A domain, or labels under a zone's domain, as a route's `host` holds them (decisions 142 and 176).
+///
+/// A refused domain decodes to its refusal alone, through its `FromStr`, where nutype's own decode appends the type's name.
+#[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
+pub struct Domain(String);
+
+fn domained(domain: &str) -> Result<(), Refusal> { dotted(domain).then_some(()).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
+
+/// Where an owned machine is reached: an IP address, or a host name by the domain label rule (decision 186).
+#[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
+pub struct Host(String);
+
+fn hosted(host: &str) -> Result<(), Refusal> {
+    match host.parse::<IpAddr>() {
+        Ok(_) => Ok(()),
+        Err(AddrParseError { .. }) if dotted(host) => Ok(()),
+        Err(AddrParseError { .. }) => Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }),
+    }
+}
 
 /// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor.
 #[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
@@ -46,6 +71,7 @@ pub enum Kind {
     Daemon,
     Machine,
     Environment,
+    Instance,
 }
 
 /// Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.
@@ -61,33 +87,43 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            Some((Ok(kind), name)) if kind == KIND => Name::try_new(name).map(|name| Self { name }),
+            // An environment takes no name of this computer's, whose daemons hold labels of `local` (decision 145).
+            Some((Ok(kind), name)) if kind == KIND && !matches!((kind, name), (Kind::Environment, "local")) => Name::try_new(name).map(|name| Self { name }),
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
         }
     }
 }
 
-/// Identity of a zone, written `zone:<domain>`.
-///
-/// A domain is labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most,
-/// and 253 in all, where a name opens with a letter and holds no `.` (decision 142).
+/// Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(with = "String", extend("x-zirbana" = { "kind": "zone" }))]
 #[display("zone:{domain}")]
 pub struct ZoneId {
-    domain: String,
+    pub domain: Domain,
 }
 
 impl FromStr for ZoneId {
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.strip_prefix("zone:") {
-            Some(domain) if domain.len() <= 253 && domain.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) =>
-                Ok(Self { domain: domain.to_owned() }),
-            Some(_) | None => Err(Refusal::Value { rule: Rule::Zone, found: s.to_owned() }),
+        match s.strip_prefix("zone:").map(Domain::try_new) {
+            Some(Ok(domain)) => Ok(Self { domain }),
+            // The domain's own refusal names the domain alone, where the zone's names all it states.
+            Some(Err(_)) | None => Err(Refusal::Value { rule: Rule::Zone, found: s.to_owned() }),
         }
     }
+}
+
+/// A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns (decision 150).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(deny_unknown_fields)]
+#[display("process `{process}` of `{app}`")]
+pub struct ProcessReference {
+    /// The app that declares it.
+    pub app: Id<{ Kind::App }>,
+    /// Its name under that app's `processes`.
+    #[schemars(with = "String")]
+    pub process: Name,
 }
 
 /// Identity of a key an app states, under `needs` or `settings`, written `<app>.<key>`, or of a queue the backend owns, under its name.

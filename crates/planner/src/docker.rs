@@ -49,7 +49,7 @@ pub enum Change {
 
 /// The name and create body of one resolved container of `local`, pulled at `digest`, under the defaults of `DESIGN.md` sections 07.1 and 08.2.
 pub fn wanted(backend: &Name, container: &Container<Keep>, system: System, digest: &str) -> Result<Wanted, serde_json::Error> {
-    let Container { id, image, command, env, lifetime, keep: Keep { start: _, restart, attempts, ready, stop: Stop { signal, within: stop } } } = container;
+    let Container { id, image, command, env, lifetime, keep: Keep { start: _, restart, attempts, ready, stop: Stop { signal, within: stop } }, port: _, on: _ } = container;
     let (project, network) = (project(backend), network(backend).name);
     let (renew, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),

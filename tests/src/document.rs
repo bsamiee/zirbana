@@ -103,7 +103,7 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
 )]
 #[case::unhonored_by_a_secret(
     || Ok(Refusal::Unhonored { subject: variable("STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret }),
-    "`STRIPE_KEY` of `app:portfolio` holds `stripeKey` in `env`, which `settings` holds as a secret, and what a build bakes in is public"
+    "`STRIPE_KEY` of `app:portfolio` holds `stripeKey` in `env`, which `settings` holds as a secret, never written in code nor baked into a build"
 )]
 #[case::unhonored_by_postgres(
     || Ok(Refusal::Unhonored { subject: key("db")?, field: Field::Extension("timescaledb".to_owned()), by: By::Postgres }),

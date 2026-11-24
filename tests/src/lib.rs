@@ -7,6 +7,7 @@ mod catalog;
 mod census;
 mod docker;
 mod document;
+mod environments;
 mod resolver;
 mod shapes;
 mod supervisor;

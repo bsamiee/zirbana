@@ -1,17 +1,14 @@
 //! `local`, the environment of this computer: Docker's settings here, and the containers and daemons a writer declares in it.
 
-use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Unexpected};
 use serde_with::{MapPreventDuplicates, serde_as};
-use zirbana_types::{By, Command, Field, Formed, Forms, Id, Keep, Kind, Lifetime, Object, Refusal, Restart, Size, Subject, Word};
-
-use crate::document::repeated;
+use zirbana_types::{Command, Formed, Forms, Id, Keep, Kind, Lifetime, Object, Size, Word};
 
 /// What runs on this computer, the one implied machine of the environment every backend has.
 #[serde_as]
@@ -80,15 +77,20 @@ pub struct Container<K = Keep> {
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
     pub keep: K,
+    /// Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196).
+    pub port: Option<NonZero<u16>>,
+    /// Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).
+    pub on: Option<Id<{ Kind::Machine }>>,
 }
 
 /// A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
+// `K` and `S` are its `keep` and its scope as a stage holds them: as stated, or as the resolver decides them (decision 386).
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default"))]
-#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default")]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Default, Option<Word<Scope>>: serde_with::DeserializeAs<'de, S>"))]
+#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "daemon", "module": "zirbana", "positional": ["id"] } }))]
-pub struct Daemon<K = Keep> {
+pub struct Daemon<K = Keep, S = Option<Scope>> {
     /// Identity of this daemon: `daemon:` and the name its writer chose.
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Daemon }>,
@@ -99,10 +101,10 @@ pub struct Daemon<K = Keep> {
     #[serde_as(deserialize_as = "Formed<Binary>")]
     #[serde(default)]
     pub binary: Binary,
-    /// Whose supervisor runs it.
-    #[serde_as(deserialize_as = "Word<Scope>")]
+    /// Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3).
+    #[serde_as(deserialize_as = "Option<Word<Scope>>")]
     #[serde(default)]
-    pub scope: Scope,
+    pub scope: S,
     /// Each variable it reads, with its value.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
@@ -126,6 +128,8 @@ pub struct Daemon<K = Keep> {
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
     pub keep: K,
+    /// Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).
+    pub on: Option<Id<{ Kind::Machine }>>,
 }
 
 /// Where a daemon's program comes from.
@@ -162,11 +166,10 @@ impl<'de> Forms<'de> for Binary {
 }
 
 /// Whose supervisor runs a daemon.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     /// Its user's, as that user.
-    #[default]
     User,
     /// The system's.
     System,
@@ -190,38 +193,4 @@ pub struct Limits {
 pub struct Logs {
     /// Size at which the file rotates: 50 MB unless stated.
     pub max: Size = Size(NonZero::new(50_000_000).unwrap()),
-}
-
-/// Each rule across the fields of `local` it breaks: an identity declared twice, an ephemeral container that restarts, a daemon after one `local`
-/// does not declare, and a daemon after itself through `after`. A user under user scope is the resolver's to refuse, since its refusal names the
-/// supervisor.
-pub(crate) fn broken(local: &Local) -> impl Iterator<Item = Refusal> {
-    let restarts = local.containers.iter().filter_map(|container| match (container.lifetime, container.keep.restart) {
-        (Lifetime::Ephemeral, Some(restart @ (Restart::OnFailure | Restart::Always))) =>
-            Some(Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: container.id.name.clone() }, field: Field::Restart(restart), by: By::Ephemeral }),
-        (Lifetime::Ephemeral, Some(Restart::Never) | None) | (Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable, Some(Restart::Never | Restart::OnFailure | Restart::Always) | None) => None,
-    });
-    let after = local.daemons.iter().fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut after, daemon| {
-        after.entry(&daemon.id).or_default().extend(&daemon.after);
-        after
-    });
-    // Every daemon each one starts after, directly or through others, grown until a step adds none.
-    let reached = |daemon| {
-        iter::successors(after.get(daemon).cloned(), |reached: &BTreeSet<_>| {
-            let next = reached.iter().filter_map(|id| after.get(id)).flatten().chain(reached).copied().collect::<BTreeSet<_>>();
-            (next.len() > reached.len()).then_some(next)
-        })
-        .last()
-    };
-    let undeclared = after.iter().flat_map(|(daemon, ids)| {
-        ids.iter().filter(|id| !after.contains_key(*id)).map(|id| Refusal::Unresolved {
-            subject: Subject::Thing { kind: Kind::Daemon, name: daemon.name.clone() },
-            names: Subject::Thing { kind: Kind::Daemon, name: id.name.clone() },
-            within: Box::new(Subject::Local),
-        })
-    });
-    let cycles = after.keys().filter(|daemon| reached(**daemon).is_some_and(|reached| reached.contains(**daemon))).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone() });
-    let rules = undeclared.chain(cycles).collect::<Vec<_>>();
-    let containers = repeated(local.containers.iter().map(|container| &container.id), Subject::Local);
-    containers.chain(repeated(local.daemons.iter().map(|daemon| &daemon.id), Subject::Local)).chain(restarts).chain(rules)
 }

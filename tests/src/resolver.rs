@@ -58,7 +58,7 @@ fn resolving(fields: &str, system: System) -> Result<Result<Resources, Vec<Refus
 }
 
 /// A daemon as the resolver gives it, its `keep` resolved.
-type Resolved = Daemon<Keep>;
+type Resolved = Daemon<Keep, Scope>;
 
 /// Resources of these containers and daemons alone.
 const fn only(containers: Vec<Container<Keep>>, daemons: Vec<Resolved>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
@@ -69,7 +69,7 @@ fn kept_search() -> Result<Container<Keep>, Refusal> {
     let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id { name: Name::try_new("search")? };
-    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep })
+    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, on: None })
 }
 
 /// The daemon `sync` stating its command alone, resolved: its program present on the host (DESIGN 08.3[02]), user scope on `local`
@@ -90,6 +90,7 @@ fn kept_sync() -> Result<Resolved, Refusal> {
         after: Vec::new(),
         logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
+        on: None,
     })
 }
 
@@ -118,6 +119,8 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
             ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(30.seconds())? })),
             stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(1.minute())? },
         },
+        port: None,
+        on: None,
     };
     let five = Attempts::Count(const { NonZero::new(5).unwrap() });
     let stop = Stop { signal: Some(Signal::Hup), within: Duration::try_from(30.seconds())? };
@@ -133,6 +136,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         after: vec![Id { name: Name::try_new("net")? }],
         logs: Logs { max: Size(const { NonZero::new(100_000_000).unwrap() }) },
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
+        on: None,
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: nev!["net".to_owned()], ..kept_sync()? };
     assert_eq!(settled(resolved(&document, System::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");

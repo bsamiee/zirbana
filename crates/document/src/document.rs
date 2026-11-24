@@ -2,7 +2,8 @@
 //!
 //! The schema of that shape is the interface description, and `x-zirbana` states what a generator reads beside it: on a shape or a form,
 //! `builder` with its name, the module that exports it, and its positional fields in order; on a field, `identity` where it holds the identity
-//! of what its builder makes, or `fill` with the kernel value it takes; on an identity shape, `kind` with the word that opens it.
+//! of what its builder makes, or `fill` with the kernel value it takes; on a map, `attach` with the shape of the reference its builder attaches to
+//! each value; on an identity shape, `kind` with the word that opens it.
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -16,9 +17,9 @@ use serde::de::DeserializeSeed as _;
 use serde_json::Deserializer;
 use serde_path_to_error::{Error, Track};
 use serde_with::{DeserializeFromStr, serde_as};
-use zirbana_types::{Formed, Id, Kind, Name, Object, Refusal, Rule, Subject, Word};
+use zirbana_types::{Name, Object, Refusal, Rule, Subject};
 
-use crate::{Account, App, Bucket, Capacity, Form, Local, Member, account, app, local};
+use crate::{Account, App, Environment, Local, account, app, environment};
 
 /// Mark of a document this release printed: its `schema` equals the engine's version.
 #[derive(Debug, PartialEq, Eq, DeserializeFromStr)]
@@ -62,46 +63,6 @@ pub struct Document {
     pub environments: Vec<Environment>,
 }
 
-/// An environment of the backend: the machines it places things on, and the forms, members, and backup its parts take.
-#[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "environment", "module": "zirbana", "positional": ["id"] } }))]
-pub struct Environment {
-    /// Identity of this environment: `environment:` and the name its writer chose.
-    #[schemars(extend("x-zirbana" = "identity"))]
-    pub id: Id<{ Kind::Environment }>,
-    /// Machines this environment can place things on, each of which sits in this environment alone.
-    #[serde_as(deserialize_as = "Vec<Object<Machine>>")]
-    #[serde(default)]
-    pub machines: Vec<Machine>,
-    /// Each category that takes a vendor's form, against `hosting`.
-    #[serde_as(deserialize_as = "Vec<Word<Form>>")]
-    #[serde(default)]
-    pub forms: Vec<Form>,
-    /// Each category served by a member other than its default.
-    #[serde_as(deserialize_as = "Vec<Word<Member>>")]
-    #[serde(default)]
-    pub members: Vec<Member>,
-    /// Where every stateful part of this environment backs up.
-    #[serde_as(deserialize_as = "Option<Formed<Bucket>>")]
-    pub backup: Option<Bucket>,
-}
-
-/// A machine of an environment, and what it runs on.
-#[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "machine", "module": "zirbana", "positional": ["id", "capacity"] } }))]
-pub struct Machine {
-    /// Identity of this machine: `machine:` and the name its writer chose.
-    #[schemars(extend("x-zirbana" = "identity"))]
-    pub id: Id<{ Kind::Machine }>,
-    /// What it runs on.
-    #[serde_as(deserialize_as = "Formed<Capacity>")]
-    pub capacity: Capacity,
-}
-
 /// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.
 #[derive(Debug, thiserror::Error)]
 pub enum DocumentError {
@@ -129,16 +90,16 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
         .and_then(|decoded| json.end().map(|()| decoded))
         .map_err(|source| Error::new(track.path(), source))?;
     let vendors = account::broken(document.account.as_ref(), &document.environments);
-    let rules = document.local.iter().flat_map(local::broken).chain(app::broken(&document.apps)).chain(vendors).collect();
+    let rules = app::broken(&document.apps).chain(vendors).chain(environment::broken(&document)).collect();
     NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
 }
 
-/// Each identity declared more than once in the scope `by`, once.
-pub(crate) fn repeated<'id, T>(ids: impl Iterator<Item = &'id T>, by: Subject) -> impl Iterator<Item = Refusal>
+/// Each identity, or row by the fields that make it, stated more than once in the scope `by`, once.
+pub(crate) fn repeated<T>(ids: impl Iterator<Item = T>, by: Subject) -> impl Iterator<Item = Refusal>
 where
-    T: Ord + 'id,
-    Subject: From<&'id T>,
+    T: Ord + Clone,
+    Subject: From<T>,
 {
     let (mut seen, mut refused, by) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::from([by]));
-    ids.filter(move |id| !seen.insert(*id) && refused.insert(*id)).map(move |id| Refusal::Repeated { subject: Subject::from(id), by: by.clone() })
+    ids.filter(move |id| !seen.insert(id.clone()) && refused.insert(id.clone())).map(move |id| Refusal::Repeated { subject: Subject::from(id), by: by.clone() })
 }

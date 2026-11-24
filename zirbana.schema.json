@@ -142,10 +142,13 @@
           }
         },
         "processes": {
-          "description": "Each process this app runs, by its name.",
+          "description": "Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print (decision 375).",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Process"
+          },
+          "x-zirbana": {
+            "attach": "ProcessReference"
           }
         },
         "settings": {
@@ -380,8 +383,28 @@
       ]
     },
     "Capacity": {
-      "description": "What a machine runs on: a server a vendor rents.",
+      "description": "What a machine runs on: a server a vendor rents, or a machine a project owns.",
       "oneOf": [
+        {
+          "description": "A machine a project owns, reached over SSH (decision 186).",
+          "type": "object",
+          "properties": {
+            "ssh": {
+              "$ref": "#/$defs/Ssh"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ssh"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "ssh",
+              "positional": []
+            }
+          }
+        },
         {
           "description": "A server Hetzner rents.",
           "type": "object",
@@ -472,6 +495,27 @@
         "lifetime": {
           "description": "When it stops existing.",
           "$ref": "#/$defs/Lifetime"
+        },
+        "on": {
+          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id_machine"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "port": {
+          "description": "Port it listens on, which a route to it and a `ready` probe naming no port reach (decision 196).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -594,9 +638,27 @@
           "description": "Its output.",
           "$ref": "#/$defs/Logs"
         },
+        "on": {
+          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise (decision 154).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id_machine"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "scope": {
-          "description": "Whose supervisor runs it.",
-          "$ref": "#/$defs/Scope"
+          "description": "Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine (section 08.3).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "user": {
           "description": "User it runs as, under system scope.",
@@ -732,9 +794,20 @@
       "type": "string"
     },
     "Environment": {
-      "description": "An environment of the backend: the machines it places things on, and the forms, members, and backup its parts take.",
+      "description": "An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.",
       "type": "object",
       "properties": {
+        "apps": {
+          "description": "Apps of the backend that run here: every app unless stated.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Id_app"
+          },
+          "minItems": 1
+        },
         "backup": {
           "description": "Where every stateful part of this environment backs up.",
           "anyOf": [
@@ -746,6 +819,20 @@
             }
           ]
         },
+        "containers": {
+          "description": "Containers of this environment, each on `on` unless it names its own.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Container"
+          }
+        },
+        "daemons": {
+          "description": "Programs a host's supervisor runs here, each on `on` unless it names its own.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Daemon"
+          }
+        },
         "forms": {
           "description": "Each category that takes a vendor's form, against `hosting`.",
           "type": "array",
@@ -753,10 +840,28 @@
             "$ref": "#/$defs/Form"
           }
         },
+        "hosting": {
+          "description": "Form every part takes unless `forms` names another: `'self'` unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hosting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
-          "description": "Identity of this environment: `environment:` and the name its writer chose.",
+          "description": "Identity of this environment: `environment:` and the name its writer chose, which is never `local`.",
           "$ref": "#/$defs/Id_environment",
           "x-zirbana": "identity"
+        },
+        "instances": {
+          "description": "Instances that need their own values or their own machine, where the requests of the apps derive the rest.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Instance"
+          }
         },
         "machines": {
           "description": "Machines this environment can place things on, each of which sits in this environment alone.",
@@ -770,6 +875,60 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/Member"
+          }
+        },
+        "on": {
+          "description": "Machine everything lands on unless a field or a place row names another: its one machine unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id_machine"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "place": {
+          "description": "Each process that runs on a machine other than `on`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Place"
+          }
+        },
+        "routes": {
+          "description": "Host names and paths that reach a process or a container, beside the routes the resolver derives.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Route"
+          }
+        },
+        "scheduling": {
+          "description": "Docker per machine, or one cluster across them: `'machine'` unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scheduling"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "servers": {
+          "description": "Machines that run a cluster's control plane: its one machine unless stated.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Id_machine"
+          },
+          "minItems": 1
+        },
+        "settings": {
+          "description": "Values of an app's settings here, one row per app.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Set"
           }
         }
       },
@@ -931,6 +1090,21 @@
         "size"
       ]
     },
+    "Hosting": {
+      "description": "Form every part of an environment takes unless `forms` names another.",
+      "oneOf": [
+        {
+          "description": "Each part runs on this environment's machines.",
+          "type": "string",
+          "const": "self"
+        },
+        {
+          "description": "Each category takes the one vendor of the backend that offers it.",
+          "type": "string",
+          "const": "vendor"
+        }
+      ]
+    },
     "Http": {
       "description": "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.",
       "type": "string"
@@ -981,6 +1155,13 @@
         "kind": "environment"
       }
     },
+    "Id_instance": {
+      "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "instance"
+      }
+    },
     "Id_machine": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
@@ -1001,6 +1182,72 @@
       "required": [
         "reference"
       ]
+    },
+    "Instance": {
+      "description": "An instance a writer names, for a part that needs its own values or its own machine.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Identity of this instance: `instance:` and the name its writer chose, its part no part of it (decision 143).",
+          "$ref": "#/$defs/Id_instance",
+          "x-zirbana": "identity"
+        },
+        "keep": {
+          "description": "How it is kept running, which a hosted or embedded form refuses.",
+          "$ref": "#/$defs/Keep"
+        },
+        "major": {
+          "description": "Major version it holds or raises, the one place a writer names a version.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
+        },
+        "on": {
+          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id_machine"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "part": {
+          "description": "Part it runs, by the word of its request's builder (decision 173).",
+          "$ref": "#/$defs/Part"
+        },
+        "serves": {
+          "description": "Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Serve"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "part",
+        "id"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "instance",
+          "positional": [
+            "part",
+            "id"
+          ]
+        }
+      }
     },
     "Keep": {
       "description": "How a daemon, a container, or an app process is kept.",
@@ -1302,6 +1549,60 @@
         "folder"
       ]
     },
+    "Part": {
+      "description": "Part an instance runs, which a queue is not, since its share sits on PostgreSQL (decision 371).",
+      "oneOf": [
+        {
+          "description": "PostgreSQL.",
+          "type": "string",
+          "const": "postgres"
+        },
+        {
+          "description": "Object storage.",
+          "type": "string",
+          "const": "bucket"
+        },
+        {
+          "description": "A cache.",
+          "type": "string",
+          "const": "cache"
+        },
+        {
+          "description": "A stream.",
+          "type": "string",
+          "const": "stream"
+        }
+      ]
+    },
+    "Place": {
+      "description": "A process placed on a machine other than its environment's `on`.",
+      "type": "object",
+      "properties": {
+        "machine": {
+          "description": "Machine of its environment it runs on.",
+          "$ref": "#/$defs/Id_machine"
+        },
+        "process": {
+          "description": "The process, by its app and its name.",
+          "$ref": "#/$defs/ProcessReference"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "process",
+        "machine"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "place",
+          "positional": [
+            "process",
+            "machine"
+          ]
+        }
+      }
+    },
     "Postgres": {
       "description": "A request of a PostgreSQL database.",
       "type": "object",
@@ -1365,6 +1666,25 @@
         }
       },
       "additionalProperties": false
+    },
+    "ProcessReference": {
+      "description": "A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns (decision 150).",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The app that declares it.",
+          "$ref": "#/$defs/Id_app"
+        },
+        "process": {
+          "description": "Its name under that app's `processes`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "process"
+      ]
     },
     "Queue": {
       "description": "A queue the backend owns, which every app that passes it shares.",
@@ -1542,6 +1862,71 @@
         }
       ]
     },
+    "Route": {
+      "description": "A host name and path under a zone of the account that reach a process or a container.",
+      "type": "object",
+      "properties": {
+        "host": {
+          "description": "Labels under the zone it answers: the zone's apex unless stated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Path from `/` it answers under: every path unless stated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "What it reaches, at that thing's `port`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessReference"
+            },
+            {
+              "$ref": "#/$defs/Id_container"
+            }
+          ]
+        },
+        "zone": {
+          "description": "Zone whose names it answers.",
+          "$ref": "#/$defs/ZoneId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "zone",
+        "target"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "route",
+          "positional": [
+            "zone",
+            "target"
+          ]
+        }
+      }
+    },
+    "Scheduling": {
+      "description": "How an environment places what runs on its machines.",
+      "oneOf": [
+        {
+          "description": "Docker on each machine, each thing on one machine.",
+          "type": "string",
+          "const": "machine"
+        },
+        {
+          "description": "One cluster across the machines, whose scheduler places what no row constrains.",
+          "type": "string",
+          "const": "cluster"
+        }
+      ]
+    },
     "Scope": {
       "description": "Whose supervisor runs a daemon.",
       "oneOf": [
@@ -1583,6 +1968,60 @@
           }
         }
       ]
+    },
+    "Serve": {
+      "description": "What an instance serves: an app by its identity, or a named request as `needs` prints it (decision 153).",
+      "anyOf": [
+        {
+          "description": "A queue the backend owns.",
+          "type": "object",
+          "properties": {
+            "queue": {
+              "$ref": "#/$defs/Queue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "queue"
+          ]
+        },
+        {
+          "description": "An app, by its identity.",
+          "$ref": "#/$defs/Id_app"
+        }
+      ]
+    },
+    "Set": {
+      "description": "Values of one app's settings in an environment.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The app whose settings it sets.",
+          "$ref": "#/$defs/Id_app"
+        },
+        "values": {
+          "description": "Text of each plain setting it sets, by the setting's key.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "values"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "set",
+          "positional": [
+            "app",
+            "values"
+          ]
+        }
+      }
     },
     "Setting": {
       "description": "A setting an app reads: a plain value with its default, or a secret the secret store holds.",
@@ -1693,6 +2132,27 @@
           "description": "A project folder the engine builds on its base.",
           "$ref": "#/$defs/Base"
         }
+      ]
+    },
+    "Ssh": {
+      "description": "A machine a project owns, reached over SSH by a user who holds passwordless sudo there, its key held in the secret store by machine name.",
+      "type": "object",
+      "properties": {
+        "host": {
+          "description": "Its IP address or host name.",
+          "type": "string"
+        },
+        "user": {
+          "description": "User it is reached as: `root` unless stated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host"
       ]
     },
     "Start": {
@@ -1808,7 +2268,7 @@
       ]
     },
     "ZoneId": {
-      "description": "Identity of a zone, written `zone:<domain>`.\n\nA domain is labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most,\nand 253 in all, where a name opens with a letter and holds no `.` (decision 142).",
+      "description": "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.",
       "type": "string",
       "x-zirbana": {
         "kind": "zone"

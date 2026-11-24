@@ -66,7 +66,7 @@ pub enum Own<'name> {
 ///
 /// Where the daemon states none it holds the `PATH` of decision 232, the engine's folder as its folder, and no user (decision 391), and `command`
 /// is written as given.
-pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, home: &Path) -> io::Result<Vec<u8>> {
+pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<Vec<u8>> {
     /// One value of a property list.
     enum Value<'job> {
         String(&'job str),
@@ -105,6 +105,7 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, 
         after: _,
         logs: _,
         keep: Keep { start: _, restart, attempts: _, ready: _, stop: Stop { signal: _, within } },
+        on: _,
     } = daemon;
     let [name, log, folder] = placed(backend, environment, daemon, home);
     let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles", Value::Integer(files.get().into()))])));
@@ -150,7 +151,7 @@ pub fn property_list(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, 
 /// Where the daemon states none it holds the `PATH` of decision 232, the engine's folder as its folder, and no user (decision 391), and `command`
 /// is written as given.
 #[must_use]
-pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, home: &Path) -> Unit {
+pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home: &Path) -> Unit {
     let Daemon {
         id: _,
         command,
@@ -163,6 +164,7 @@ pub fn unit(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, home: &Pa
         after,
         logs: _,
         keep: Keep { start: _, restart, attempts, ready, stop: Stop { signal, within } },
+        on: _,
     } = daemon;
     let [name, log, folder] = placed(backend, environment, daemon, home);
     let ordered = after.iter().map(|before| named(backend, environment, &before.name)).flat_map(|before| [format!("After={before}.service"), format!("Wants={before}.service")]);
@@ -261,13 +263,13 @@ fn named(backend: &Name, environment: &Name, name: &Name) -> String { format!("z
 
 /// A daemon's name, the log both its outputs go to (decision 236), and the folder it runs in: its own, or the engine's folder for its scope
 /// (decision 391).
-fn placed(backend: &Name, environment: &Name, daemon: &Daemon<Keep>, home: &Path) -> [String; 3] {
+fn placed(backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home: &Path) -> [String; 3] {
     let name = named(backend, environment, &daemon.id.name);
     let log = kept(daemon.scope, home, Own::Log { name: &name }).display().to_string();
     [name, log, daemon.cwd.clone().unwrap_or_else(|| kept(daemon.scope, home, Own::Folder).display().to_string())]
 }
 
 /// A daemon's variables by name, with the supervisor's `PATH` where it states none (decision 232).
-fn variables<'daemon>(daemon: &'daemon Daemon<Keep>, path: &'daemon str) -> impl Iterator<Item = (&'daemon str, &'daemon str)> {
+fn variables<'daemon>(daemon: &'daemon Daemon<Keep, Scope>, path: &'daemon str) -> impl Iterator<Item = (&'daemon str, &'daemon str)> {
     iter::once(("PATH", path)).chain(daemon.env.iter().map(|(key, value)| (key.as_str(), value.as_str()))).collect::<BTreeMap<_, _>>().into_iter()
 }

@@ -12,8 +12,8 @@ use serde_with::serde_as;
 use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
 use zirbana_types::{By, Field, Formed, Forms, Object, Refusal, Subject, Word};
 
-use crate::Environment;
 use crate::document::repeated;
+use crate::{Environment, Ssh};
 
 /// What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account (decision 179).
 #[serde_as]
@@ -38,9 +38,13 @@ pub struct Account {
     pub store: Option<Bucket>,
 }
 
-/// What a machine runs on: a server a vendor rents.
+/// What a machine runs on: a server a vendor rents, or a machine a project owns.
 #[derive(Debug, PartialEq, Eq, JsonSchema)]
 pub enum Capacity {
+    /// A machine a project owns, reached over SSH (decision 186).
+    #[schemars(rename = "ssh")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "ssh", "module": "zirbana", "positional": [] } }))]
+    Ssh(Ssh),
     /// A server Hetzner rents.
     #[schemars(rename = "hetzner.server")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "server", "module": "zirbana/hetzner", "positional": [] } }))]
@@ -118,9 +122,11 @@ pub enum Member {
     Rustfs,
 }
 
-/// Tag of the one form of a capacity.
+/// Tag of each form of a capacity.
 #[derive(Deserialize)]
 enum CapacityTag {
+    #[serde(rename = "ssh")]
+    Ssh,
     #[serde(rename = "hetzner.server")]
     Hetzner,
 }
@@ -165,11 +171,12 @@ where
 }
 
 impl<'de> Forms<'de> for Capacity {
-    const EXPECTED: &'static str = "a capacity: one key `hetzner.server` holding its fields";
+    const EXPECTED: &'static str = "a capacity: one key of `ssh` or `hetzner.server` holding its fields";
 
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         match tag(&mut map, Self::EXPECTED)? {
+            CapacityTag::Ssh => map.next_value_seed(Object(PhantomData)).map(Self::Ssh),
             CapacityTag::Hetzner => map.next_value_seed(Object(PhantomData)).map(Self::Hetzner),
         }
     }
@@ -220,8 +227,9 @@ impl<'de> Forms<'de> for Bucket {
     }
 }
 
-/// Each rule across the account and the vendor values of each environment it breaks: one zone stated twice in `zones` (decision 370), and with no
-/// secret store, each slot of the account, each machine, and each slot of an environment that holds a vendor's value (decision 162), once per slot.
+/// Each rule across the account and the vendor values of each environment it breaks: one zone stated twice in `zones` (decision 370), with no
+/// store, each environment with machines, and with no secret store, each slot of the account, each machine, and each slot of an environment that
+/// holds a vendor's value (decision 162), once per slot.
 pub(crate) fn broken<'document>(account: Option<&'document Account>, environments: &'document [Environment]) -> impl Iterator<Item = Refusal> {
     let repeats = account.into_iter().flat_map(|account| repeated(account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id), Subject::Account));
     let stated = account.into_iter().flat_map(|Account { repository, zones, network, secrets: _, store }| {
@@ -234,5 +242,8 @@ pub(crate) fn broken<'document>(account: Option<&'document Account>, environment
         machines.chain(held.into_iter().filter_map(|(field, held)| held.then(|| (Subject::from(&environment.id), field))))
     });
     let unsecured = account.is_none_or(|account| account.secrets.is_none()).then_some(stated.chain(held));
-    repeats.chain(unsecured.into_iter().flatten().map(|(subject, field)| Refusal::Unhonored { subject, field, by: By::NoSecrets }))
+    let unsecured = unsecured.into_iter().flatten().map(|(subject, field)| Refusal::Unhonored { subject, field, by: By::NoSecrets });
+    let placing = environments.iter().filter(|environment| !environment.machines.is_empty());
+    let unstored = account.is_none_or(|account| account.store.is_none()).then_some(placing).into_iter().flatten();
+    repeats.chain(unstored.map(|environment| Refusal::Unhonored { subject: Subject::from(&environment.id), field: Field::Machines, by: By::NoStore })).chain(unsecured)
 }

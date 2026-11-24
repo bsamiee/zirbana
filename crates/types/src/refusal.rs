@@ -3,7 +3,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
-use crate::{Id, Key, Kind, Name, Owner, Restart, ZoneId};
+use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, ZoneId};
 
 /// A relation a document breaks, with the subjects it names.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,8 +27,8 @@ pub enum Refusal {
     Cycle { daemon: Id<{ Kind::Daemon }> },
 }
 
-/// What a refusal names: the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, or a
-/// variable an app derives.
+/// What a refusal names: the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, a variable
+/// an app derives, a process of an app, or a row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Subject {
     #[display("the backend")]
@@ -45,6 +45,31 @@ pub enum Subject {
     Owner(Owner),
     #[display("`{name}` of `{app}`")]
     Variable { app: Id<{ Kind::App }>, name: String },
+    #[display("{_0}")]
+    Process(ProcessReference),
+    /// A row, boxed so that no variant outgrows the error a decode returns.
+    #[display("{_0}")]
+    Row(Box<Row>),
+}
+
+/// A row of an environment, which holds no identity, by the fields that make it (decision 146).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Row {
+    /// A route, by the address it answers.
+    #[display("the route to `{}`", fmt::from_fn(|formatter| {
+        host.iter().try_for_each(|host| write!(formatter, "{host}."))?;
+        write!(formatter, "{}", zone.domain)?;
+        path.iter().try_for_each(|path| write!(formatter, "{}", path.as_ref()))
+    }))]
+    Route { zone: ZoneId, host: Option<Domain>, path: Option<HttpPath> },
+    #[display("the place row of {process} on `{machine}`")]
+    Place { process: ProcessReference, machine: Id<{ Kind::Machine }> },
+    #[display("the set row of `{app}`")]
+    Set { app: Id<{ Kind::App }> },
+}
+
+impl From<Row> for Subject {
+    fn from(value: Row) -> Self { Self::Row(Box::new(value)) }
 }
 
 impl<const KIND: Kind> From<&Id<KIND>> for Subject {
@@ -98,6 +123,14 @@ pub enum Field {
     Forms,
     #[display("a `backup`")]
     Backup,
+    #[display("`machines`")]
+    Machines,
+    #[display("`servers`")]
+    Servers,
+    #[display("a `target`")]
+    Target,
+    #[display("`{_0}` in `values`")]
+    Value(Key),
 }
 
 /// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
@@ -111,10 +144,16 @@ pub enum By {
     Limit(usize),
     #[display("where an ephemeral container restarts `never`")]
     Ephemeral,
-    #[display("which `settings` holds as a secret, and what a build bakes in is public")]
+    #[display("which `settings` holds as a secret, never written in code nor baked into a build")]
     Secret,
     #[display("with no `secrets` in the account to hold its credential")]
     NoSecrets,
+    #[display("with no `store` in the account to hold its state")]
+    NoStore,
+    #[display("where `scheduling` is `'machine'`, which runs no control plane")]
+    Unclustered,
+    #[display("whose process or container states no `port`")]
+    Port,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
@@ -124,7 +163,10 @@ pub enum Rule {
     Name,
     #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
     Schema,
-    #[display("an identity written `{_0}:` and a name")]
+    #[display("an identity written `{_0}:` and a name{}", match _0 {
+        Kind::Environment => " other than `local`",
+        Kind::App | Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => "",
+    })]
     Identity(Kind),
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
@@ -138,6 +180,10 @@ pub enum Rule {
     Reference,
     #[display("a zone: `zone:` and labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
     Zone,
+    #[display("a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
+    Domain,
+    #[display("a host: an IP address, or labels as a domain holds them")]
+    Host,
 }
 
 /// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.
