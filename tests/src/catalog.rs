@@ -11,7 +11,7 @@ use proptest::collection::{btree_map, vec as list};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Category, Member, image};
+use zirbana_catalog::{Category, Member, image, interface};
 use zirbana_document::{DocumentError, Reference, decoded};
 use zirbana_resolver::{Resources, Share, System, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
@@ -95,6 +95,9 @@ fn database(app: &str, key: &str, extensions: &[&str]) -> Result<Share, Refusal>
 /// The longest name a writer may choose, 63 characters (DESIGN [92]).
 fn longest() -> String { "p".repeat(63) }
 
+/// `needs` of a named queue `uploads` under the key `inbox`.
+const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
+
 // --- [CATALOG]
 
 /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
@@ -136,13 +139,16 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
             by: [Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)].into(),
         })
     });
-    assert_eq!(planned(&text, System::Linux)?.err().unwrap_or_default(), ordered(want.collect::<Result<Vec<_>, _>>()?), "request: {request}");
+    assert_eq!(planned(&text, System::Linux)?.map(|_| ()), Err(ordered(want.collect::<Result<Vec<_>, _>>()?)), "request: {request}");
     Ok(())
 }
 
-#[test]
-fn unnamed_request_is_identified_by_its_app_and_key() -> Result<(), Refusal> {
-    assert_eq!(private("portfolio", "db")?.to_string(), "portfolio.db", "SHAPE 03.3: its id is `<app>.<key>`");
+/// SHAPE 03.3 and DESIGN [120]: an unnamed request is identified by `<app>.<key>`, and a named request by its shared name alone.
+#[rstest]
+#[case::unnamed(|| private("portfolio", "db"), "portfolio.db")]
+#[case::named(|| backend("uploads"), "uploads")]
+fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refusal>, #[case] written: &str) -> Result<(), Refusal> {
+    assert_eq!(owner()?.to_string(), written, "owner of {written}");
     Ok(())
 }
 
@@ -171,7 +177,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
             Member::Postgres,
             [
                 database("portfolio", "db", &["vector"])?,
-                database("resize", "db", &["pg_cron", "pg_partman", "postgis"])?,
+                database("resize", "db", &["pg_partman", "postgis"])?,
                 Share::Queue { owner: private("portfolio", "jobs")? },
                 Share::Queue { owner: backend("uploads")? },
             ],
@@ -184,18 +190,29 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
     Ok(())
 }
 
-/// DESIGN 06.2[04]: each member pins its image by digest, PostgreSQL's official image at tag `19` (DESIGN 06.6[02]), and Valkey's and SeaweedFS's own
-/// images at the releases research read, each digest as `research/postgres-19.md` section [08], `research/parts.md`, and `research/resolver.md`
-/// record it.
+/// DESIGN 06.2[04]: each member runs the image its own pin file names by digest, the one line an updater bumps.
 #[rstest]
-#[case::postgres(Member::Postgres, "postgres:19@sha256:e99b3320", "1f4ca0")]
-#[case::valkey(Member::Valkey, "valkey/valkey:9.2.0@sha256:1c2b25b0", "84056")]
-#[case::seaweedfs(Member::Seaweedfs, "chrislusf/seaweedfs:4.55@sha256:7ca46aea", "3342b9")]
-fn member_runs_its_image_pinned_by_digest(#[case] member: Member, #[case] named: &str, #[case] digest_end: &str) -> Result<(), Refusal> {
-    let pin = image(member);
-    assert!(pin.starts_with(named) && pin.ends_with(digest_end), "{member:?} pins `{pin}`, where its image is `{named}…{digest_end}`");
+#[case::postgres(Member::Postgres, include_str!("../../crates/catalog/src/postgres.pin"))]
+#[case::valkey(Member::Valkey, include_str!("../../crates/catalog/src/valkey.pin"))]
+#[case::seaweedfs(Member::Seaweedfs, include_str!("../../crates/catalog/src/seaweedfs.pin"))]
+fn member_runs_the_image_its_pin_file_names_by_digest(#[case] member: Member, #[case] file: &str) -> Result<(), Refusal> {
+    let pin = file.strip_suffix('\n').unwrap_or(file);
+    assert_eq!(image(member), pin, "{member:?}");
     Reference::try_new(pin)?;
     Ok(())
+}
+
+/// DESIGN 05 and decision [333]: each category gives exactly its vocabulary, each property once.
+#[rstest]
+#[case::relational_database(Category::RelationalDatabase, &["DATABASE", "HOST", "PASSWORD", "POOL_URL", "PORT", "URL", "USER"])]
+#[case::object_storage(Category::ObjectStorage, &["ACCESS_KEY_ID", "BUCKET", "ENDPOINT", "REGION", "SECRET_ACCESS_KEY"])]
+#[case::cache(Category::Cache, &["HOST", "PASSWORD", "PORT", "PREFIX", "URL", "USER"])]
+#[case::queue(Category::Queue, &["NAME", "STORE", "URL"])]
+#[case::stream(Category::Stream, &["NAME", "STORE", "URL"])]
+fn category_gives_exactly_its_vocabulary(#[case] category: Category, #[case] vocabulary: &[&str]) {
+    let mut properties = interface(category).properties.to_vec();
+    properties.sort_unstable();
+    assert_eq!(properties, vocabulary, "{category:?}");
 }
 
 // --- [EMPTY]
@@ -336,57 +353,53 @@ fn each_database_keeps_its_own_extensions_on_one_instance(#[values(System::Mac, 
     Ok(())
 }
 
-/// DESIGN 06.6: the extensions `vector`, `postgis`, `pg_cron`, and `pg_partman` are confirmed for PostgreSQL 19.
+/// DESIGN 06.6: the member's image holds the extensions `vector`, `postgis`, and `pg_partman`.
 #[rstest]
-fn extension_confirmed_for_postgres_nineteen_is_kept_by_its_database(
-    #[values("vector", "postgis", "pg_cron", "pg_partman")] extension: &str,
-    #[values(System::Mac, System::Linux)] system: System,
-) -> Outcome {
+fn extension_confirmed_for_postgres_nineteen_is_kept_by_its_database(#[values("vector", "postgis", "pg_partman")] extension: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":["{extension}"]}}}}}}"#))];
     assert_eq!(derived(&apps, system)?, Ok(vec![postgres([database("portfolio", "db", &[extension])?])]), "{extension} on {system:?}");
     Ok(())
 }
 
-/// DESIGN [111]: a named queue's name derives from its shared name alone, so the length of an app's name decides nothing for it.
-#[test]
-fn named_queue_of_an_app_of_the_longest_name_is_kept() -> Outcome {
-    let apps = [app(&longest(), r#"{"inbox":{"queue":{"name":"uploads"}}}"#)];
-    assert_eq!(derived(&apps, System::Linux)?, Ok(vec![postgres([Share::Queue { owner: backend("uploads")? }])]), "apps: {apps:?}");
-    Ok(())
-}
-
-/// DESIGN [111] and [273]: pgmq accepts a queue name of 47 characters, PostgreSQL keeps an identifier of 63, and a bucket's owner text runs to 63
-/// characters, so a name at its member's limit is kept, `portfolio` and its `.` counted.
+/// DESIGN [111], [273], and [327]: pgmq accepts a queue name of 47 characters, a database's owner text runs to 57 so that its migrator's role fits
+/// in 63 bytes, and a bucket's owner text and a named queue's request, whose role takes its owner text, run to 63, so a name at its member's limit
+/// is kept, an app's name and its `.` counted.
 #[rstest]
 #[case::named_queue_at_the_limit(
+    "portfolio",
     &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)),
     || Ok(postgres([Share::Queue { owner: backend(&"u".repeat(47))? }]))
 )]
 #[case::private_queue_at_the_limit(
+    "portfolio",
     &format!(r#"{{"{}":"queue"}}"#, "q".repeat(37)),
     || Ok(postgres([Share::Queue { owner: private("portfolio", &"q".repeat(37))? }]))
 )]
 #[case::database_at_the_limit(
-    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(53)),
-    || Ok(postgres([database("portfolio", &"d".repeat(53), &[])?]))
+    "portfolio",
+    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(47)),
+    || Ok(postgres([database("portfolio", &"d".repeat(47), &[])?]))
 )]
 #[case::bucket_at_the_limit(
+    "portfolio",
     &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(53)),
     || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share::Bucket { owner: private("portfolio", &"f".repeat(53))? }]))
 )]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] needs: &str, #[case] instance: fn() -> Result<Seen, Refusal>) -> Outcome {
-    assert_eq!(derived(&[app("portfolio", needs)], System::Linux)?, Ok(vec![instance()?]), "needs: {needs}");
+#[case::named_queue_request_at_the_limit(&"p".repeat(57), INBOX, || Ok(postgres([Share::Queue { owner: backend("uploads")? }])))]
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Seen, Refusal>) -> Outcome {
+    assert_eq!(derived(&[app(name, needs)], System::Linux)?, Ok(vec![seen()?]), "app `{name}`, needs: {needs}");
     Ok(())
 }
 
 // --- [REFUSED]
 
-/// DESIGN 06.6: the extensions `timescaledb` and `pg_search` are not installable on 19, and are refused at planning by name.
+/// DESIGN 06.6 and [364]: `timescaledb` and `pg_search` do not install on 19, and `pg_cron` enters no image, so each is refused at planning by name.
 #[rstest]
 #[case::timescaledb(r#"["timescaledb"]"#, &["timescaledb"])]
 #[case::pg_search(r#"["pg_search"]"#, &["pg_search"])]
-#[case::beside_one_confirmed(r#"["vector","timescaledb"]"#, &["timescaledb"])]
-#[case::both(r#"["pg_search","timescaledb"]"#, &["pg_search", "timescaledb"])]
+#[case::pg_cron(r#"["pg_cron"]"#, &["pg_cron"])]
+#[case::beside_one_the_image_holds(r#"["vector","timescaledb"]"#, &["timescaledb"])]
+#[case::each_of_three(r#"["pg_search","timescaledb","pg_cron"]"#, &["pg_cron", "pg_search", "timescaledb"])]
 fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str], #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let apps = [app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))];
     let owner = private("portfolio", "db")?;
@@ -395,17 +408,17 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensi
     Ok(())
 }
 
-/// DESIGN [111] and [273]: PostgreSQL cuts an identifier at 63 bytes, pgmq refuses a queue name over 47 characters, a bucket's owner text holds 63
-/// characters at most, and a name past its member's limit is refused by name. Each `one_past` row is one character past, `portfolio` and its `.`
-/// counted.
+/// DESIGN [111], [273], and [327]: a database's owner text holds 57 characters at most, pgmq refuses a queue name over 47, a bucket's owner text and
+/// a named queue's request hold 63 at most, and a name past its member's limit is refused by name. Each `one_past` row is one character past, an
+/// app's name and its `.` counted.
 #[rstest]
 #[case::database_one_past_the_limit(
     "portfolio",
-    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(54)),
-    || private("portfolio", &"d".repeat(54)),
-    63
+    &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)),
+    || private("portfolio", &"d".repeat(48)),
+    57
 )]
-#[case::database_of_an_app_of_the_longest_name(&longest(), r#"{"db":{"postgres":{}}}"#, || private(&longest(), "db"), 63)]
+#[case::database_of_an_app_of_the_longest_name(&longest(), r#"{"db":{"postgres":{}}}"#, || private(&longest(), "db"), 57)]
 #[case::bucket_one_past_the_limit("portfolio", &format!(r#"{{"{}":"bucket"}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
 #[case::bucket_of_an_app_of_the_longest_name(&longest(), r#"{"files":"bucket"}"#, || private(&longest(), "files"), 63)]
 #[case::private_queue_one_past_the_limit("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(38)), || private("portfolio", &"q".repeat(38)), 47)]
@@ -416,7 +429,8 @@ fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensi
     || backend(&"u".repeat(48)),
     47
 )]
-#[case::named_queue_of_the_longest_name("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, longest()), || backend(&longest()), 47)]
+#[case::named_queue_request_one_past_the_limit(&"p".repeat(58), INBOX, || private(&"p".repeat(58), "inbox"), 63)]
+#[case::named_queue_request_of_an_app_of_the_longest_name(&longest(), INBOX, || private(&longest(), "inbox"), 63)]
 fn share_whose_name_runs_past_its_members_limit_is_refused_by_its_owner(
     #[case] name: &str,
     #[case] needs: &str,
@@ -443,14 +457,14 @@ fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, Syst
     let (queue, named, database) = ("q".repeat(48), "u".repeat(48), "d".repeat(64));
     let inbox = format!(r#""inbox":{{"queue":{{"name":"{named}"}}}}"#);
     let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{queue}":"queue",{inbox}}}"#);
-    let resize = format!(r#"{{"db":{{"postgres":{{"extensions":["pg_search"]}}}},"{database}":{{"postgres":{{}}}},{inbox}}}"#);
+    let resize = format!(r#"{{"{database}":{{"postgres":{{"extensions":["pg_search"]}}}},{inbox}}}"#);
     let apps = [app("portfolio", &portfolio), app("resize", &resize)];
     let want = [
         Refusal::Unhonored { subject: Subject::Owner(private("portfolio", "db")?), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
-        Refusal::Unhonored { subject: Subject::Owner(private("resize", "db")?), field: Field::Extension("pg_search".to_owned()), by: By::Postgres },
+        Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Extension("pg_search".to_owned()), by: By::Postgres },
         Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &queue)?), field: Field::Name, by: By::Limit(47) },
         Refusal::Unhonored { subject: Subject::Owner(backend(&named)?), field: Field::Name, by: By::Limit(47) },
-        Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Name, by: By::Limit(63) },
+        Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Name, by: By::Limit(57) },
     ];
     assert_eq!(derived(&apps, system)?, Err(ordered(want)), "apps: {apps:?} on {system:?}");
     Ok(())
@@ -459,10 +473,10 @@ fn every_refusal_of_every_request_is_reported_at_once(#[values(System::Mac, Syst
 // --- [PROPERTIES]
 
 /// Keys a generated app states, no two of which yield one variable.
-const KEYS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
+const KEYS: &[&str] = &["alpha", "beta", "gamma", "delta"];
 
 /// Apps of a generated document, in order.
-const APPS: [&str; 3] = ["portfolio", "resize", "ingest"];
+const APPS: &[&str] = &["portfolio", "resize", "ingest"];
 
 /// A request a generated app states.
 #[derive(Debug, Clone)]
@@ -475,15 +489,15 @@ enum Need {
     Shared(&'static str),
 }
 
-/// Every request, a database with any of the extensions confirmed for PostgreSQL 19, and a named queue of one of two names.
+/// Every request, a database with any of the extensions the member's image holds, and a named queue of one of two names.
 fn need() -> impl Strategy<Value = Need> {
     prop_oneof![
-        subsequence(vec!["vector", "postgis", "pg_cron", "pg_partman"], 0..=4).prop_map(Need::Postgres),
+        subsequence(&["vector", "postgis", "pg_partman"][..], 0..=3).prop_map(Need::Postgres),
         Just(Need::Bucket),
         Just(Need::Cache),
         Just(Need::Stream),
         Just(Need::Queue),
-        select(vec!["uploads", "inbox"]).prop_map(Need::Shared),
+        select(&["uploads", "inbox"][..]).prop_map(Need::Shared),
     ]
 }
 
@@ -528,7 +542,7 @@ proptest! {
     #[test]
     fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
         apps in list(
-            btree_map(select(KEYS.to_vec()), need(), 0..=4)
+            btree_map(select(KEYS), need(), 0..=4)
                 // An app passing one named request under two of its keys is a case no line decides.
                 .prop_filter("an app passes each named request once", |needs| {
                     let names = needs.values().filter_map(|need| if let Need::Shared(name) = need { Some(*name) } else { None }).collect::<Vec<_>>();
@@ -545,24 +559,40 @@ proptest! {
         prop_assert_eq!(planned(&text, System::Linux).map(instances)?, Ok(want), "on Linux: {}", text);
     }
 
-    /// Every key past 63 characters makes a database name PostgreSQL would cut, and is refused by its owner.
+    /// Every request of an app of any name under a key of any length is kept while its owner's text is within its limit, and refused by its owner
+    /// one character past.
     #[test]
-    fn every_database_key_past_sixty_three_characters_is_refused(key in "[a-z]{64,160}") {
-        let apps = [app("portfolio", &format!(r#"{{"{key}":{{"postgres":{{}}}}}}"#))];
-        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &key)?), field: Field::Name, by: By::Limit(63) }]));
+    fn every_request_is_kept_within_the_limit_of_its_owners_text_and_refused_past_it(
+        need in need(),
+        name in "[a-z]{1,63}",
+        key in "[a-z]{1,80}",
+    ) {
+        // DESIGN [111], [273], [327]: a cache's prefix and a stream take no limit, and a named queue's request is limited by the role its owner
+        // text names.
+        let limit = match &need {
+            Need::Postgres(_) => Some(57),
+            Need::Bucket | Need::Shared(_) => Some(63),
+            Need::Queue => Some(47),
+            Need::Cache | Need::Stream => None,
+        };
+        let want = match limit {
+            Some(limit) if name.len() + 1 + key.len() > limit => {
+                Err(vec![Refusal::Unhonored { subject: Subject::Owner(private(&name, &key)?), field: Field::Name, by: By::Limit(limit) }])
+            }
+            Some(_) | None => {
+                let ((category, member), share) = placed(&need, &name, &key)?;
+                Ok(vec![machine(category, member, [share])])
+            }
+        };
+        prop_assert_eq!(derived(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need)))], System::Linux)?, want, "app `{}`, key `{}`", name, key);
     }
 
-    /// Every key past 47 characters makes a queue name pgmq refuses, and is refused by its owner.
+    /// Every shared name a writer may choose is kept to 47 characters, a queue name pgmq accepts, and refused by that name past it.
     #[test]
-    fn every_private_queue_key_past_forty_seven_characters_is_refused(key in "[a-z]{48,160}") {
-        let apps = [app("portfolio", &format!(r#"{{"{key}":"queue"}}"#))];
-        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &key)?), field: Field::Name, by: By::Limit(47) }]));
-    }
-
-    /// Every shared name of 48 to 63 characters, which a writer may choose, makes a queue name pgmq refuses, and is refused by that name.
-    #[test]
-    fn every_named_queue_past_forty_seven_characters_is_refused(name in "[a-z]{48,63}") {
+    fn every_named_queue_is_kept_to_forty_seven_characters_and_refused_past_them(name in "[a-z]{1,63}") {
         let apps = [app("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{name}"}}}}}}"#))];
-        prop_assert_eq!(derived(&apps, System::Linux)?, Err(vec![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }]));
+        let refused = vec![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }];
+        let want = if name.len() > 47 { Err(refused) } else { Ok(vec![postgres([Share::Queue { owner: backend(&name)? }])]) };
+        prop_assert_eq!(derived(&apps, System::Linux)?, want, "shared name `{}`", name);
     }
 }

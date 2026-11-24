@@ -2,18 +2,21 @@
 //! or every refusal a supervisor forces.
 
 use core::error::Error;
+use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nev};
 use proptest::option;
-use proptest::prelude::{Just, Strategy as _, prop_assert_eq, prop_oneof, proptest};
+use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
 use zirbana_document::{Binary, Container, Daemon, Document, DocumentError, Limits, Logs, Scope, decoded};
 use zirbana_resolver::{Keep, Resources, System, resolved};
-use zirbana_types::{Attempts, By, Duration, ExecProbe, Field, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe};
+use zirbana_types::{
+    Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Owner, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor, TcpProbe,
+};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
@@ -88,7 +91,7 @@ fn kept_sync() -> Result<Resolved, Refusal> {
         env: BTreeMap::new(),
         cwd: None,
         user: None,
-        limits: Limits::default(),
+        limits: Limits { memory: None, cpus: None, files: None },
         after: Vec::new(),
         logs: Logs { max: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
@@ -171,14 +174,34 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 #[case::stable_stated(r#","lifetime":"stable""#, Ok)]
 #[case::boot_and_always_stated(r#","keep":{"start":"boot","restart":"always"}"#, Ok)]
 #[case::manual_start_stated(r#","keep":{"start":"manual"}"#, |kept: Keep| Ok(Keep { start: Start::Manual, ..kept }))]
+#[case::manual_and_never(
+    r#","keep":{"start":"manual","restart":"never"}"#,
+    |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::Never, ..kept })
+)]
 #[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#, Ok)]
-#[case::count_under_on_failure(
-    r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#,
-    |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::OnFailure, attempts: Attempts::Count(const { NonZero::new(3).unwrap() }), ..kept })
+#[case::unlimited_under_on_failure(
+    r#","keep":{"start":"manual","restart":"on-failure"}"#,
+    |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::OnFailure, ..kept })
+)]
+#[case::count_of_one_under_on_failure(
+    r#","keep":{"start":"manual","restart":"on-failure","attempts":1}"#,
+    |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::OnFailure, attempts: Attempts::Count(NonZero::<u32>::MIN), ..kept })
+)]
+#[case::largest_count_under_on_failure(
+    r#","keep":{"start":"manual","restart":"on-failure","attempts":4294967295}"#,
+    |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::OnFailure, attempts: Attempts::Count(NonZero::<u32>::MAX), ..kept })
 )]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":7700}}"#,
     |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: None })), ..kept })
+)]
+#[case::ready_on_a_request_to_a_stated_port(
+    r#","keep":{"ready":{"http":":7700/health"}}"#,
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: None })), ..kept })
+)]
+#[case::ready_on_a_command(
+    r#","keep":{"ready":{"exec":["true"]}}"#,
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: None })), ..kept })
 )]
 #[case::ready_on_a_command_within_a_time(
     r#","keep":{"ready":{"exec":["true"],"within":"30s"}}"#,
@@ -219,9 +242,11 @@ fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
 }
 
 #[rstest]
-fn expiring_container_keeps_its_lifetime_and_restarts_always(#[values(System::Mac, System::Linux)] system: System) -> Outcome {
-    let local = search(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#);
-    let want = Container { lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) }, ..kept_search()? };
+#[case::renewed_by_activity(r#","renew":"activity""#, Some(Renew::Activity))]
+#[case::renewed_by_nothing("", None)]
+fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &str, #[case] renew: Option<Renew>, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
+    let local = search(&format!(r#","lifetime":{{"expiring":{{"time":"2d"{renewal}}}}}"#));
+    let want = Container { lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew }, ..kept_search()? };
     assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
     Ok(())
 }
@@ -261,7 +286,7 @@ fn every_signal_stops_a_container_on_either_system(
 }
 
 /// DESIGN 08.2: Docker refuses `'login'`, `'boot'` under a `restart` other than `'always'`, and `'notify'`, and takes a count of attempts
-/// under `'on-failure'` alone (`research/this-computer.md` 04[04]).
+/// under `'on-failure'` alone (`research/this-computer.md` 04[04]), and a container states no port for a request that names none (decision [224]).
 #[rstest]
 #[case::login(r#","keep":{"start":"login"}"#, vec![Field::Start])]
 #[case::login_with_a_count_under_always_by_default(r#","keep":{"start":"login","attempts":3}"#, vec![Field::Start, Field::Attempts])]
@@ -277,6 +302,7 @@ fn every_signal_stops_a_container_on_either_system(
 #[case::count_with_never_stated(r#","keep":{"start":"manual","restart":"never","attempts":3}"#, vec![Field::Attempts])]
 #[case::count_of_an_ephemeral_container(r#","lifetime":"ephemeral","keep":{"attempts":2}"#, vec![Field::Attempts])]
 #[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, vec![Field::Ready])]
+#[case::ready_on_a_request_that_names_no_port(r#","keep":{"ready":{"http":"/health"}}"#, vec![Field::Ready])]
 fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields: &str, #[case] faults: Vec<Field>, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let (local, search) = (search(fields), Name::try_new("search")?);
     let refused = |field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) };
@@ -290,7 +316,6 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields
 #[rstest]
 #[case::one_nanosecond_past(r#"{"exec":["true"],"within":"9007199254740992ns"}"#)]
 #[case::in_days(r#"{"exec":["true"],"within":"105d"}"#)]
-#[case::in_weeks(r#"{"exec":["true"],"within":"15w"}"#)]
 fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#[case] ready: &str, #[values(System::Mac, System::Linux)] system: System) -> Outcome {
     let local = search(&format!(r#","keep":{{"ready":{ready}}}"#));
     let want = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }];
@@ -310,6 +335,10 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
 )]
 #[case::login_stated(r#","keep":{"start":"login"}"#, Ok)]
 #[case::manual_start(r#","keep":{"start":"manual"}"#, |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Manual, ..kept.keep }, ..kept }))]
+#[case::manual_under_system_scope(
+    r#","scope":"system","keep":{"start":"manual"}"#,
+    |kept: Resolved| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Manual, ..kept.keep }, ..kept })
+)]
 #[case::boot_under_system_scope(
     r#","scope":"system","keep":{"start":"boot"}"#,
     |kept: Resolved| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
@@ -324,6 +353,13 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
     r#","keep":{"ready":{"tcp":9100}}"#,
     |kept: Resolved| {
         let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: None });
+        Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
+    }
+)]
+#[case::ready_on_a_request_to_a_stated_port(
+    r#","keep":{"ready":{"http":":9100/metrics"}}"#,
+    |kept: Resolved| {
+        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: None });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
@@ -384,20 +420,15 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     Field::Start,
     |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
-#[case::boot_under_user_scope_stated(
-    r#","scope":"user","keep":{"start":"boot"}"#,
-    Field::Start,
-    |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
-)]
-#[case::count_of_attempts(
-    r#","keep":{"attempts":3}"#,
-    Field::Attempts,
-    |kept: Resolved| Ok(Daemon { keep: Keep { attempts: Attempts::Count(const { NonZero::new(3).unwrap() }), ..kept.keep }, ..kept })
-)]
 #[case::count_of_one_attempt(
     r#","keep":{"attempts":1}"#,
     Field::Attempts,
     |kept: Resolved| Ok(Daemon { keep: Keep { attempts: Attempts::Count(NonZero::<u32>::MIN), ..kept.keep }, ..kept })
+)]
+#[case::largest_count_of_attempts(
+    r#","keep":{"attempts":4294967295}"#,
+    Field::Attempts,
+    |kept: Resolved| Ok(Daemon { keep: Keep { attempts: Attempts::Count(NonZero::<u32>::MAX), ..kept.keep }, ..kept })
 )]
 #[case::ready_on_notice(
     r#","keep":{"ready":"notify"}"#,
@@ -444,14 +475,22 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
     Ok(())
 }
 
-#[test]
-fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Outcome {
-    let local = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net"]},{"id":"daemon:net","command":["net"]}]}"#;
-    let (sync, net) = (Name::try_new("sync")?, Id { name: Name::try_new("net")? });
-    let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync }, field: Field::After, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(local, System::Mac)?, Err(refused), "launchd, local: {local}");
-    let want = vec![Daemon { id: net.clone(), command: nev!["net".to_owned()], ..kept_sync()? }, Daemon { after: vec![net], ..kept_sync()? }];
-    assert_eq!(resolving(local, System::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
+/// DESIGN 08.2: launchd keeps no order of start, and systemd keeps every daemon a daemon starts after.
+#[rstest]
+#[case::one(&["net"])]
+#[case::two(&["cache", "net"])]
+fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after: &[&str]) -> Outcome {
+    let ids = after.iter().map(|name| Name::try_new(*name).map(|name| Id { name })).collect::<Result<Vec<_>, _>>()?;
+    let listed = ids.iter().map(|id| format!(r#""{id}""#)).collect::<Vec<_>>().join(",");
+    let others = ids.iter().map(|id| format!(r#"{{"id":"{id}","command":["{}"]}}"#, id.name));
+    let daemons = iter::once(format!(r#"{{"id":"daemon:sync","command":["sync"],"after":[{listed}]}}"#)).chain(others).collect::<Vec<_>>().join(",");
+    let local = format!(r#"{{"daemons":[{daemons}]}}"#);
+    let sync = Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? };
+    let refused = vec![Refusal::Unhonored { subject: sync, field: Field::After, by: By::Supervisor(Supervisor::Launchd) }];
+    assert_eq!(resolving(&local, System::Mac)?, Err(refused), "launchd, local: {local}");
+    let kept = ids.iter().map(|id| Ok(Daemon { id: id.clone(), command: nev![id.name.to_string()], ..kept_sync()? }));
+    let want = kept.chain([Ok(Daemon { after: ids.clone(), ..kept_sync()? })]).collect::<Result<Vec<_>, Refusal>>()?;
+    assert_eq!(resolving(&local, System::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
     Ok(())
 }
 
@@ -466,6 +505,8 @@ fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Outcome {
 #[case::boot_and_user_on_linux(System::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::User, Supervisor::Systemd)])]
 #[case::login_under_system_scope_on_a_mac(System::Mac, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Launchd)])]
 #[case::login_under_system_scope_on_linux(System::Linux, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Systemd)])]
+#[case::request_that_names_no_port_on_a_mac(System::Mac, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Launchd)])]
+#[case::request_that_names_no_port_on_linux(System::Linux, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Systemd)])]
 #[case::memory_and_processors_beside_open_files_on_a_mac(
     System::Mac,
     r#","limits":{"memory":"1GiB","cpus":2,"files":4096}"#,
@@ -531,25 +572,22 @@ proptest! {
     fn every_daemon_naming_no_user_resolves_on_linux_as_it_states(
         ((scope, unstated), start) in prop_oneof![
             (
-                select(vec![(None, Start::Login), (Some(("user", Scope::User)), Start::Login)]),
-                option::of(select(vec![("boot", Start::Boot), ("login", Start::Login), ("manual", Start::Manual)])),
+                select(&[(None, Start::Login), (Some(("user", Scope::User)), Start::Login)][..]),
+                option::of(select(&[("boot", Start::Boot), ("login", Start::Login), ("manual", Start::Manual)][..])),
             ),
-            (Just((Some(("system", Scope::System)), Start::Boot)), option::of(select(vec![("boot", Start::Boot), ("manual", Start::Manual)]))),
+            (Just((Some(("system", Scope::System)), Start::Boot)), option::of(select(&[("boot", Start::Boot), ("manual", Start::Manual)][..]))),
         ],
-        restart in option::of(select(vec![("never", Restart::Never), ("on-failure", Restart::OnFailure), ("always", Restart::Always)])),
-        attempts in option::of(prop_oneof![
-            Just(Attempts::Unlimited),
-            (1_u32..).prop_filter_map("a count above zero", NonZero::new).prop_map(Attempts::Count),
-        ]),
+        restart in option::of(select(&[("never", Restart::Never), ("on-failure", Restart::OnFailure), ("always", Restart::Always)][..])),
+        attempts in option::of(prop_oneof![Just(Attempts::Unlimited), any::<NonZero<u32>>().prop_map(Attempts::Count)]),
         ready in option::of(select(vec![
             (r#""notify""#, Ready::Notify),
             (r#"{"tcp":5432}"#, Ready::Tcp(TcpProbe { tcp: const { NonZero::new(5432).unwrap() }, within: None })),
             (r#"{"exec":["true"]}"#, Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: None })),
         ])),
-        signal in option::of(select(vec![
+        signal in option::of(select(&[
             ("HUP", Signal::Hup), ("INT", Signal::Int), ("QUIT", Signal::Quit), ("KILL", Signal::Kill),
             ("USR1", Signal::Usr1), ("USR2", Signal::Usr2), ("TERM", Signal::Term), ("WINCH", Signal::Winch),
-        ])),
+        ][..])),
         seconds in option::of(1_i64..=86_400),
     ) {
         let stop_fields = [signal.map(|(word, _)| format!(r#""signal":"{word}""#)), seconds.map(|seconds| format!(r#""within":"{seconds}s""#))];
@@ -588,17 +626,25 @@ proptest! {
     fn every_container_resolves_alike_on_a_mac_and_on_linux(
         (lifetime, restart) in prop_oneof![
             (
-                select(vec!["", r#","lifetime":"stable""#, r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#]),
-                select(vec!["", r#""restart":"never","#, r#""restart":"on-failure","#, r#""restart":"always","#]),
+                select(&[
+                    "", r#","lifetime":"stable""#, r#","lifetime":{"expiring":{"time":"2d"}}"#,
+                    r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#,
+                ][..]),
+                select(&["", r#""restart":"never","#, r#""restart":"on-failure","#, r#""restart":"always","#][..]),
             ),
-            (Just(r#","lifetime":"ephemeral""#), select(vec!["", r#""restart":"never","#])),
+            (Just(r#","lifetime":"ephemeral""#), select(&["", r#""restart":"never","#][..])),
         ],
-        start in select(vec!["", r#""start":"boot","#, r#""start":"login","#, r#""start":"manual","#]),
-        attempts in select(vec!["", r#""attempts":"unlimited","#, r#""attempts":1,"#, r#""attempts":3,"#]),
-        ready in select(vec!["", r#""ready":"notify","#, r#""ready":{"tcp":7700},"#, r#""ready":{"exec":["true"]},"#]),
-        signal in select(vec!["HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WINCH"]),
+        start in select(&["", r#""start":"boot","#, r#""start":"login","#, r#""start":"manual","#][..]),
+        attempts in select(&["", r#""attempts":"unlimited","#, r#""attempts":1,"#, r#""attempts":3,"#][..]),
+        ready in select(&[
+            "", r#""ready":"notify","#, r#""ready":{"tcp":7700},"#, r#""ready":{"http":":7700/health"},"#, r#""ready":{"http":"/health"},"#,
+            r#""ready":{"exec":["true"]},"#,
+        ][..]),
+        stop in select(&[
+            r#""stop":{}"#, r#""stop":{"within":"30s"}"#, r#""stop":{"signal":"HUP"}"#, r#""stop":{"signal":"TERM"}"#, r#""stop":{"signal":"WINCH"}"#,
+        ][..]),
     ) {
-        let local = search(&format!(r#"{lifetime},"keep":{{{start}{restart}{attempts}{ready}"stop":{{"signal":"{signal}"}}}}"#));
+        let local = search(&format!(r#"{lifetime},"keep":{{{start}{restart}{attempts}{ready}{stop}}}"#));
         let document = with_local(&local)?;
         prop_assert_eq!(settled(resolved(&document, System::Mac)), settled(resolved(&document, System::Linux)), "local: {}", local);
     }

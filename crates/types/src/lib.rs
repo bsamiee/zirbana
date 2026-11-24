@@ -1,5 +1,5 @@
 //! Names, identities, keep, lifetimes, measures, refusals, and the traits of procedures.
-#![feature(adt_const_params, default_field_values)]
+#![feature(adt_const_params, default_field_values, deref_patterns)]
 
 mod forms;
 mod identity;

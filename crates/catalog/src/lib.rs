@@ -41,8 +41,8 @@ pub struct Interface {
 
 /// What each category states:
 /// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
-/// - PostgreSQL cuts an identifier past 63 bytes, a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past
-///   47 characters
+/// - PostgreSQL cuts an identifier past 63 bytes, so a database's owner text holds 57 characters, leaving its migrator `<owner>_owner` whole
+///   (decision 327), a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past 47 characters
 /// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
@@ -51,7 +51,7 @@ pub const fn interface(category: Category) -> Interface {
     const CACHE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"];
     const QUEUE: &[&str] = &["STORE", "URL", "NAME"];
     match category {
-        Category::RelationalDatabase => Interface { instance: (category, Member::Postgres), limit: Some(63), properties: DATABASE },
+        Category::RelationalDatabase => Interface { instance: (category, Member::Postgres), limit: Some(57), properties: DATABASE },
         Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), properties: BUCKET },
         Category::Cache => Interface { instance: (category, Member::Valkey), limit: None, properties: CACHE },
         Category::Queue => Interface { instance: (Category::RelationalDatabase, Member::Postgres), limit: Some(47), properties: QUEUE },
@@ -70,5 +70,11 @@ pub const fn image(member: Member) -> &'static str {
     .trim_ascii_end()
 }
 
-/// Extensions PostgreSQL 19 cannot install, each refused at planning by name (DESIGN 06.6).
-pub const UNINSTALLABLE: [&str; 2] = ["timescaledb", "pg_search"];
+/// Extensions no database of the member's image creates, each refused at planning by name (DESIGN 06.6 and decision 364).
+///
+/// `timescaledb` and `pg_search` install on no PostgreSQL 19, and `pg_cron` enters no image (decision 319).
+pub const UNINSTALLABLE: [&str; 3] = ["timescaledb", "pg_search", "pg_cron"];
+
+/// Longest owner text of a named queue's request, whose login role takes that text, past which PostgreSQL cuts the role's name (decisions 273 and
+/// 282).
+pub const ROLE: usize = 63;

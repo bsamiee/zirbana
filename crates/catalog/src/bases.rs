@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
+use serde_with::{MapPreventDuplicates, serde_as};
 use zirbana_types::{Command, Key, Object};
 
 /// A project folder on a named base, which the engine builds by its package manager's own recipe.
@@ -36,7 +36,7 @@ pub struct Package {
     #[serde(default)]
     pub cache: Vec<String>,
     /// Each variable the build reads, with the key of the setting whose value it holds.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, DisplayFromStr>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, String>")]
     pub env: BTreeMap<String, Key>,
@@ -56,7 +56,7 @@ pub struct Dotnet {
     #[serde(default)]
     pub cache: Vec<String>,
     /// Each variable the build reads, with the key of the setting whose value it holds.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, DisplayFromStr>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, String>")]
     pub env: BTreeMap<String, Key>,
@@ -78,7 +78,7 @@ pub struct Crate {
     #[serde(default)]
     pub cache: Vec<String>,
     /// Each variable the build reads, with the key of the setting whose value it holds.
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, DisplayFromStr>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, String>")]
     pub env: BTreeMap<String, Key>,

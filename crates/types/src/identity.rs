@@ -23,7 +23,7 @@ fn named(name: &str) -> Result<(), Refusal> {
 }
 
 /// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor.
-#[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr))]
+#[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Key(String);
 
 fn keyed(key: &str) -> Result<(), Refusal> {

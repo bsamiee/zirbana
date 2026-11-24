@@ -3,6 +3,7 @@
 //! A field left out takes its type's default, and `start` and `restart` stay absent, since their defaults depend on what is kept, which the resolver
 //! knows.
 
+use core::marker::PhantomData;
 use core::num::NonZero;
 use core::str::FromStr;
 
@@ -10,10 +11,10 @@ use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use nutype::nutype;
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected};
-use serde_with::{DeserializeFromStr, serde_as};
+use serde::{Deserialize, Deserializer};
+use serde_with::{DeserializeAs as _, DeserializeFromStr, serde_as};
 
 use crate::{Duration, Formed, Forms, Object, Refusal, Rule, Word};
 
@@ -91,12 +92,16 @@ pub enum Ready {
     Exec(ExecProbe),
 }
 
-/// Fields of a probe as a writer states them, one of `http`, `tcp`, and `exec` beside an optional `within`.
+/// Fields of a probe as a writer states them, one of `http`, `tcp`, and `exec` beside an optional `within`, a probe key that holds null refused at
+/// its path.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Probe {
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     http: Option<Http>,
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     tcp: Option<NonZero<u16>>,
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     exec: Option<Command>,
     within: Option<Duration>,
 }
@@ -218,9 +223,8 @@ pub enum Signal {
 }
 
 /// When a container stops existing.
-#[serde_as]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Lifetime {
     /// Removed when it stops, or when its session's last connection closes.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "ephemeral", "module": "zirbana", "positional": [] } }))]
@@ -231,13 +235,52 @@ pub enum Lifetime {
         /// Time until it is removed.
         time: Duration,
         /// What renews that time.
-        #[serde_as(deserialize_as = "Option<Word<Renew>>")]
         renew: Option<Renew>,
     },
     /// Removed by a stated act of a person alone.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "stable", "module": "zirbana", "positional": [] } }))]
     #[default]
     Stable,
+}
+
+/// Fields of the `expiring` form of a lifetime.
+#[serde_as]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expiring {
+    time: Duration,
+    #[serde_as(deserialize_as = "Option<Word<Renew>>")]
+    renew: Option<Renew>,
+}
+
+impl<'de> Forms<'de> for Lifetime {
+    const EXPECTED: &'static str = "`ephemeral`, `stable`, or one key `expiring` holding its fields";
+
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: de::Error {
+        match word {
+            "ephemeral" => Ok(Self::Ephemeral),
+            "stable" => Ok(Self::Stable),
+            _ => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
+        }
+    }
+
+    fn entries<A>(mut map: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        match map.next_key::<String>()? {
+            Some("expiring") => map.next_value_seed(Object(PhantomData)).map(|Expiring { time, renew }| Self::Expiring { time, renew }),
+            Some(form) => Err(A::Error::invalid_value(Unexpected::Str(&form), &Self::EXPECTED)),
+            None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
+        }
+    }
+}
+
+/// A lifetime decodes by its forms wherever a field holds one.
+impl<'de> Deserialize<'de> for Lifetime {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        Formed::<Self>::deserialize_as(deserializer)
+    }
 }
 
 /// What renews an expiring container's time.

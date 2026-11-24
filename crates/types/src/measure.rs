@@ -42,9 +42,10 @@ impl FromStr for Size {
         let refused = || Refusal::Value { rule: Rule::Size, found: s.to_owned() };
         // bytesize 2.7.0 holds a count past `u64::MAX` as `u64::MAX` (`parse.rs:22-26`), and no unit past a byte divides that odd number,
         // so `u64::MAX` is a count of bytes as written or one bytesize could not hold.
-        match (s.parse::<ByteSize>().map(|size| size.as_u64()), s.trim_end_matches(['b', 'B']).trim_end().parse::<u64>()) {
-            (Ok(u64::MAX), Err(_)) | (Err(_), Ok(_) | Err(_)) => Err(refused()),
-            (Ok(bytes), Ok(_) | Err(_)) => NonZero::new(bytes).map(Self).ok_or_else(refused),
+        match s.parse::<ByteSize>().map(|size| size.as_u64()) {
+            Ok(u64::MAX) if s.trim_end_matches(['b', 'B']).trim_end().parse::<u64>() != Ok(u64::MAX) => Err(refused()),
+            Ok(bytes) => NonZero::new(bytes).map(Self).ok_or_else(refused),
+            Err(_) => Err(refused()),
         }
     }
 }

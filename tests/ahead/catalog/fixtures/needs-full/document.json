@@ -19,7 +19,7 @@
             "id": "app:resize",
             "source": { "node": { "folder": "./apps/resize" } },
             "needs": {
-                "db": { "postgres": { "extensions": ["postgis", "pg_cron", "pg_partman"] } },
+                "db": { "postgres": { "extensions": ["postgis", "pg_partman"] } },
                 "thumbs": "bucket",
                 "cache": "cache",
                 "inbox": { "queue": { "name": "uploads" } }

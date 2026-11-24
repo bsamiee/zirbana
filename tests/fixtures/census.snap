@@ -34,7 +34,7 @@ expression: members
   "zirbana-catalog": {
     "dependencies": 4,
     "files": 4,
-    "lines": 226,
+    "lines": 232,
     "wide_lines": 1,
     "structs": 7,
     "enums": 3,
@@ -43,7 +43,7 @@ expression: members
     "aliases": 0,
     "functions": 5,
     "long_functions": 0,
-    "public": 38
+    "public": 39
   },
   "zirbana-codegen": {
     "dependencies": 9,
@@ -146,7 +146,7 @@ expression: members
   "zirbana-resolver": {
     "dependencies": 4,
     "files": 1,
-    "lines": 184,
+    "lines": 195,
     "wide_lines": 1,
     "structs": 3,
     "enums": 2,
@@ -174,7 +174,7 @@ expression: members
   "zirbana-tests": {
     "dependencies": 22,
     "files": 8,
-    "lines": 3878,
+    "lines": 3954,
     "wide_lines": 220,
     "structs": 1,
     "enums": 3,
@@ -188,14 +188,14 @@ expression: members
   "zirbana-types": {
     "dependencies": 9,
     "files": 6,
-    "lines": 629,
-    "wide_lines": 4,
-    "structs": 16,
+    "lines": 673,
+    "wide_lines": 5,
+    "structs": 17,
     "enums": 15,
     "variants": 68,
     "traits": 1,
     "aliases": 1,
-    "functions": 22,
+    "functions": 25,
     "long_functions": 0,
     "public": 55
   },

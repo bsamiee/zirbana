@@ -95,7 +95,7 @@ pub enum Rule {
     Name,
     #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
     Schema,
-    #[display("the identity of a {_0}: `{_0}:` and a name")]
+    #[display("an identity written `{_0}:` and a name")]
     Identity(Kind),
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
