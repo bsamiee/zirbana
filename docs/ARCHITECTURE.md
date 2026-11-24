@@ -368,7 +368,7 @@ zirbana
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
 │   ├── codegen         # per language: builders of a declaring package, accessor
-│   ├── zirbana         # the binary: src/commands, check, session, mcp, lifetimes
+│   ├── zirbana         # the binary: src/commands, then check, session, mcp, and lifetimes as each gains code
 │   ├── worker          # poll and complete on serialized messages, stores, decisions, the Rust API; published
 │   └── worker-c        # the C interface over worker
 ├── packages

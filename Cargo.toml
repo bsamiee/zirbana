@@ -78,6 +78,7 @@ syn            = { version = "3.0.10", default-features = false, features = ["fu
 insta  = { version = "1.49.0", default-features = false, features = ["json"] } # Golden documents and the census as committed snapshots
 proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
+tempfile = { version = "3.27.0", default-features = false }                    # Temporary folders a test writes into, removed when dropped
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 //! The engine: one program holding every piece of logic, with a command line.
 
-#![feature(error_reporter, exit_status_error)]
+#![feature(error_reporter, exit_status_error, try_blocks)]
 
 use std::error::Report;
 use std::io::{self, ErrorKind, Write as _};
@@ -9,11 +9,7 @@ use std::process::ExitStatusError;
 use clap::Parser;
 use sysexits::ExitCode;
 
-mod check;
 mod commands;
-mod lifetimes;
-mod mcp;
-mod session;
 
 /// Makes real systems match a backend's definition, and keeps them matched.
 #[derive(Debug, Parser)]
@@ -22,6 +18,9 @@ enum Command {
     /// Prints the document the definition in this directory produces
     Emit,
 }
+
+/// The definition in the directory a command runs in.
+const DEFINITION: &str = "backend.ts";
 
 /// What the engine was doing when the system refused it.
 #[derive(Debug, derive_more::Display)]
@@ -39,9 +38,9 @@ enum Operation {
 enum EngineError {
     #[error("could not {operation}")]
     Io { operation: Operation, source: io::Error },
-    #[error("the definition failed")]
+    #[error("definition `{DEFINITION}` failed")]
     Failed(#[from] ExitStatusError),
-    #[error("the definition printed no document: it has no default export, or one JSON cannot hold")]
+    #[error("definition `{DEFINITION}` printed no document: it has no default export, or one JSON cannot hold")]
     Unprinted,
     #[error("the definition printed a document this engine refuses")]
     Refused(#[from] zirbana_types::DocumentError),
