@@ -1,0 +1,13 @@
+{
+	"LimitLoadToSessionType" = "Aqua";
+	"Label" = "zirbana.test.restarted";
+	"OnDemand" = false;
+	"LastExitStatus" = 512;
+	"PID" = 71692;
+	"Program" = "/bin/sh";
+	"ProgramArguments" = (
+		"/bin/sh";
+		"-c";
+		"test -f /private/tmp/claude-501/-Users-bardiasamiee-Developer-zirbana/8a5ffa91-d16d-4d24-91cb-6a006e1c0348/scratchpad/plists/marker && exec /bin/sleep 600; touch /private/tmp/claude-501/-Users-bardiasamiee-Developer-zirbana/8a5ffa91-d16d-4d24-91cb-6a006e1c0348/scratchpad/plists/marker; exit 2";
+	);
+};

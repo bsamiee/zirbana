@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LOG</key>
+		<string>warn</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>QUERY</key>
+		<string>a&amp;b&lt;c</string>
+	</dict>
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>4096</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>zirbana.tools.local.sync</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/sync/sync</string>
+		<string>--watch</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>4096</integer>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>/var/lib/zirbana/logs/zirbana.tools.local.sync.log</string>
+	<key>StandardOutPath</key>
+	<string>/var/lib/zirbana/logs/zirbana.tools.local.sync.log</string>
+	<key>UserName</key>
+	<string>sync</string>
+	<key>WorkingDirectory</key>
+	<string>/srv/sync</string>
+</dict>
+</plist>

@@ -1,0 +1,24 @@
+[Unit]
+After=zirbana.tools.local.net.service
+Wants=zirbana.tools.local.net.service
+StartLimitBurst=5
+StartLimitIntervalSec=infinity
+
+[Service]
+Type=notify
+ExecStart=/opt/sync/sync --watch
+EnvironmentFile=<unspecified>
+WorkingDirectory=/srv/sync
+User=sync
+MemoryMax=1073741824
+CPUQuota=200%
+LimitNOFILE=4096
+StandardOutput=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+StandardError=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+Restart=always
+RestartSec=<unspecified>
+KillSignal=SIGHUP
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

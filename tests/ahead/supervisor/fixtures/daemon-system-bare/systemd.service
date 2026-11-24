@@ -1,0 +1,17 @@
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/opt/sync/sync --watch
+EnvironmentFile=<unspecified>
+WorkingDirectory=/var/lib/zirbana
+StandardOutput=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+StandardError=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+Restart=on-failure
+RestartSec=<unspecified>
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
