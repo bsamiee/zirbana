@@ -12,6 +12,7 @@ mod environments;
 mod executor;
 mod local;
 mod metrics;
+mod placement;
 mod plan;
 mod probe;
 mod resolver;

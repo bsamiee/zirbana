@@ -225,7 +225,7 @@ pub struct Place {
 
 /// A host name and path under a zone of the account that reach a process or a container.
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "route", "module": "zirbana", "positional": ["zone", "target"] } }))]
 pub struct Route {
@@ -245,7 +245,7 @@ pub struct Route {
 /// What a route reaches: a process of an app, or a container of its environment.
 ///
 /// Its schema sits inline in `target`, so that a builder takes a process row or a container where each is printed by reference.
-#[derive(Debug, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(inline, untagged)]
 pub enum Target {
     Process(ProcessReference),

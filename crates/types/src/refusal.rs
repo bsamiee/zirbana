@@ -131,6 +131,20 @@ pub enum Field {
     Target,
     #[display("`{_0}` in `values`")]
     Value(Key),
+    #[display("an `on`")]
+    On,
+    #[display("`members`")]
+    Members,
+    #[display("a `hosting`")]
+    Hosting,
+    #[display("a `scheduling`")]
+    Scheduling,
+    #[display("a `keep`")]
+    Keep,
+    #[display("a `major`")]
+    Major,
+    #[display("`place` rows")]
+    Place,
 }
 
 /// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
@@ -154,6 +168,26 @@ pub enum By {
     Unclustered,
     #[display("whose process or container states no `port`")]
     Port,
+    #[display("which no release before the cluster step runs")]
+    Cluster,
+    #[display("left out, where `machines` holds more than one")]
+    Several,
+    #[display("where its environment holds no machine")]
+    NoMachine,
+    #[display("with no `network` in the account to join its machines")]
+    NoNetwork,
+    #[display("two of which serve one category")]
+    Twice,
+    #[display("where no vendor of the backend offers its category")]
+    NoVendor,
+    #[display("where more than one vendor of the backend offers its category")]
+    Vendors,
+    #[display("where its form is a vendor's")]
+    Hosted,
+    #[display("which the catalog does not name")]
+    Catalog,
+    #[display("naming more than one machine, where a route reaches it through one machine's proxy")]
+    Routed,
 }
 
 /// What a value written as text must be, in the words its refusal prints.

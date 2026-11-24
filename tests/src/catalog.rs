@@ -35,7 +35,7 @@ fn derived(text: &str, system: Os) -> Result<Result<Vec<Instance>, NEVec<Refusal
 
 /// Instances in one order, by category and member, each with its shares in one order.
 fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
-    let mut instances = instances.into_iter().map(|Instance { category, member, shares }| machine(category, member, shares)).collect::<Vec<_>>();
+    let mut instances = instances.into_iter().map(|Instance { category, member, shares, placed: () }| machine(category, member, shares)).collect::<Vec<_>>();
     instances.sort_by_key(|instance| (instance.category, instance.member));
     instances
 }
@@ -44,7 +44,7 @@ fn sorted(instances: Vec<Instance>) -> Vec<Instance> {
 fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Instance {
     let mut shares = shares.into_iter().collect::<Vec<_>>();
     shares.sort();
-    Instance { category, member, shares }
+    Instance { category, member, shares, placed: () }
 }
 
 /// The instance of PostgreSQL in `local`, holding these shares: every database and queue sits on it (decision 109).

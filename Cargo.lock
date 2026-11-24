@@ -2695,6 +2695,7 @@ name = "zirbana-worker"
 version = "0.0.0"
 dependencies = [
  "croner",
+ "derive_more",
  "jiff 1.0.2",
  "proptest",
  "rstest",

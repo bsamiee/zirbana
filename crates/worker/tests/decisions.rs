@@ -1,9 +1,10 @@
 //! Decisions of the worker: what follows each outcome and the retry delay, the renewals of a lease, the slots of a cron expression in UTC, and the order of shutdown.
+#![feature(default_field_values, deref_patterns)]
 
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{assert_matches, iter};
 
 use jiff::Span;
 use jiff::civil::{Date, Weekday};
@@ -11,7 +12,7 @@ use jiff::tz::Offset;
 use proptest::prelude::{ProptestConfig, Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::test_runner::FileFailurePersistence;
 use rstest::rstest;
-use zirbana_worker::{Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
+use zirbana_worker::{Cause, Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
 
 #[rstest]
 #[case::second_failure(2, Duration::from_secs(300), Duration::from_secs(2))]
@@ -49,18 +50,13 @@ proptest! {
         );
     }
 
-    /// Each renewal falls 15 seconds after the one before and before the timeout, the last within 15 seconds of it, and the list reads the same
-    /// from either end.
+    /// Renewals are the walk from 15 seconds in steps of 15 seconds while it stays before the timeout, read the same from either end.
     #[test]
     fn lease_renews_every_fifteen_seconds_until_its_timeout(seconds in prop_oneof![0_u64..=60, 0_u64..=86_400], nanoseconds in 0_u32..1_000_000_000) {
         let (timeout, step) = (Duration::new(seconds, nanoseconds), Duration::from_secs(15));
-        let forward = renewals(Some(timeout)).collect::<Vec<_>>();
-        let last = forward.iter().try_fold(Duration::ZERO, |previous, &offset| {
-            prop_assert!(offset.checked_sub(previous) == Some(step) && offset < timeout, "renewal at {offset:?} after {previous:?} for {timeout:?}");
-            Ok(offset)
-        })?;
-        prop_assert!(last + step >= timeout, "last renewal at {last:?} for {timeout:?}");
-        prop_assert!(renewals(Some(timeout)).rev().eq(forward.iter().rev().copied()), "renewals read from the end for {timeout:?}: {forward:?}");
+        let walked = iter::successors(Some(step), |offset| Some(*offset + step)).take_while(|offset| *offset < timeout).collect::<Vec<_>>();
+        prop_assert_eq!(&renewals(Some(timeout)).collect::<Vec<_>>(), &walked, "renewals for {:?}", timeout);
+        prop_assert!(renewals(Some(timeout)).rev().eq(walked.iter().rev().copied()), "renewals read from the end for {timeout:?}: {walked:?}");
     }
 
     /// Instants across nearly every year a timestamp holds, under expressions of every field a slot turns on, each beside the UTC dates it names and
@@ -100,7 +96,7 @@ proptest! {
         };
         let before = nearest(at, Direction::Backward)?;
         for (from, direction) in [(at, Direction::Backward), (at, Direction::Forward), (before, Direction::Backward), (before, Direction::Forward)] {
-            prop_assert_eq!(slot(&cron, from, direction)?, nearest(from, direction)?, "{} from {} going {:?}", expression, from, direction);
+            prop_assert_eq!(slot(&cron, from, direction), Some(nearest(from, direction)?), "{} from {} going {:?}", expression, from, direction);
         }
     }
 }
@@ -112,15 +108,16 @@ proptest! {
 #[case::retry_asked_with_zero_delay(1, Outcome::Retry { delay: Some(Duration::ZERO) }, Next::Delayed(Duration::ZERO))]
 #[case::retry_asked_below_attempts(1, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Delayed(Duration::from_secs(10)))]
 #[case::retry_asked_past_the_cap(4, Outcome::Retry { delay: Some(Duration::from_mins(10)) }, Next::Delayed(Duration::from_mins(10)))]
-#[case::retry_asked_at_attempts(5, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead)]
-#[case::retry_asked_past_attempts(6, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead)]
+#[case::retry_asked_at_attempts(5, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead(Cause::Attempts))]
+#[case::retry_asked_past_attempts(6, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead(Cause::Attempts))]
 #[case::thrown_on_its_first_attempt(1, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(1)))]
 #[case::thrown_one_below_attempts(4, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(8)))]
-#[case::thrown_at_attempts(5, Outcome::Retry { delay: None }, Next::Dead)]
-#[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, ..Retry::default() })]
-#[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead, Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
-#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead, Retry { attempts: NonZero::<u32>::MAX, ..Retry::default() })]
-#[case::failed_on_its_first_attempt(1, Outcome::Failed, Next::Dead)]
+#[case::thrown_at_attempts(5, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts))]
+#[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, .. })]
+#[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MIN, .. })]
+#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MAX, .. })]
+#[case::failed_on_its_first_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed))]
+#[case::failed_with_attempts_left_under_one_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed), Retry { attempts: NonZero::<u32>::MIN, .. })]
 fn outcome_and_attempt_decide_what_follows(#[case] attempt: u32, #[case] outcome: Outcome, #[case] want: Next, #[case(default)] retry: Retry) -> Result<(), Box<dyn Error>> {
     assert_eq!(next(&retry, NonZero::try_from(attempt)?, outcome), want);
     Ok(())
@@ -171,9 +168,8 @@ fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeo
 #[case::saturday_leap_day_twenty_eight_years_on("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Forward, "2048-02-29T00:00:00Z")]
 #[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, "9999-12-30T22:00:00Z")]
 #[case::first_slot_a_timestamp_holds("0 2 * * *", "-009999-01-02T01:59:59Z", Direction::Forward, "-009999-01-02T02:00:00Z")]
-fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: Timestamp, #[case] direction: Direction, #[case] want: Timestamp) -> Result<(), Box<dyn Error>> {
-    assert_eq!(slot(&expression.parse()?, at, direction)?, want, "`{expression}` from {at} going {direction:?}");
-    Ok(())
+fn cron_slot_of_an_instant_is_read_in_utc(#[case] cron: Cron, #[case] at: Timestamp, #[case] direction: Direction, #[case] want: Timestamp) {
+    assert_eq!(slot(&cron, at, direction), Some(want), "{cron:?} from {at} going {direction:?}");
 }
 
 #[rstest]
@@ -181,14 +177,8 @@ fn cron_slot_of_an_instant_is_read_in_utc(#[case] expression: &str, #[case] at: 
 #[case::leap_day_past_the_last_year("0 0 29 2 *", "9999-01-01T00:00:00Z", Direction::Forward)]
 #[case::backward_seconds_before_the_first_instant("59 1 * * *", "-009999-01-02T01:59:59Z", Direction::Backward)]
 #[case::leap_day_before_the_first_year("0 0 29 2 *", "-009999-01-03T00:00:00Z", Direction::Backward)]
-fn cron_slot_past_the_instants_a_timestamp_holds_is_refused_with_its_expression_and_instant(
-    #[case] expression: &str,
-    #[case] at: Timestamp,
-    #[case] direction: Direction,
-) -> Result<(), Box<dyn Error>> {
-    let got = slot(&expression.parse()?, at, direction);
-    assert_matches!(&got, Err(WorkerError::SlotRange { expression: refused, at: from, source: _ }) if refused == expression && *from == at, "{expression} from {at} going {direction:?}");
-    Ok(())
+fn cron_slot_past_the_instants_a_timestamp_holds_is_none(#[case] cron: Cron, #[case] at: Timestamp, #[case] direction: Direction) {
+    assert_eq!(slot(&cron, at, direction), None, "{cron:?} from {at} going {direction:?}");
 }
 
 #[rstest]
@@ -225,23 +215,23 @@ fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_en
     #[case] elapsed: Duration,
     #[case] running: &[&str],
     #[case(opt)] cancelled: Option<Vec<&str>>,
-) -> Result<(), String> {
+) {
     let got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
-    let ended = match got.as_slice() {
-        [] => None,
-        [cancels @ .., Poll::Shutdown] => {
-            let mut ids = cancels
-                .iter()
-                .map(|poll| match poll {
-                    Poll::Cancel { id, reason: Reason::Shutdown } => Ok(id.as_str()),
-                    other => Err(format!("a cancel by shutdown before the shutdown, got {other:?}")),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            ids.sort_unstable();
-            Some(ids)
-        }
-        [.., last] => return Err(format!("the shutdown last, got {last:?}")),
+    // Nothing yet, or a cancel by shutdown of each running id in any order and the shutdown last
+    let ended = match &got {
+        [] => Some(None),
+        [cancels @ .., Poll::Shutdown] => cancels
+            .iter()
+            .map(|poll| match poll {
+                Poll::Cancel { id, reason: Reason::Shutdown } => Some(id.as_str()),
+                Poll::Cancel { id: _, reason: Reason::Timeout } | Poll::Work(_) | Poll::Shutdown => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|mut ids| {
+                ids.sort_unstable();
+                Some(ids)
+            }),
+        [.., Poll::Cancel { id: _, reason: _ } | Poll::Work(_)] => None,
     };
-    assert_eq!(ended, cancelled, "{running:?} at {elapsed:?} of {grace:?}, cancels in any order");
-    Ok(())
+    assert_eq!(ended, Some(cancelled), "{running:?} at {elapsed:?} of {grace:?}, cancels sorted: {got:?}");
 }

@@ -2,25 +2,24 @@
 //!
 //! A lease, named by its id and attempt, holds work while its handler runs, and shutdown reaches a binding through poll.
 //! Each call takes the clock as a value: `now` is the instant a test says it is, and no test reads the real clock.
+#![feature(default_field_values)]
 
 use core::error::Error;
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use proptest::prelude::{ProptestConfig, TestCaseError, prop, prop_assert_eq, proptest};
+use proptest::prelude::{ProptestConfig, prop, prop_assert_eq, proptest};
 use proptest::test_runner::FileFailurePersistence;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Deserializer, Value, json};
 use serde_path_to_error::Track;
-use zirbana_worker::{Memory, Outcome, Poll, Reason, Retry, Timestamp};
+use zirbana_worker::{Envelope, Memory, Outcome, Poll, Reason, Retry, Timestamp};
 
-/// 2026-11-24T03:00:00Z in seconds of the Unix epoch, the instant each test starts from.
-const START: i64 = 1_795_489_200;
-
-/// The instant `second` seconds and `nanosecond` nanoseconds after `START`.
-const fn at(second: i64, nanosecond: i32) -> Timestamp { Timestamp::constant(START + second, nanosecond) }
+/// The instant `second` seconds and `nanosecond` nanoseconds after 2026-11-24T03:00:00Z, the instant each test starts from.
+const fn at(second: i64, nanosecond: i32) -> Timestamp { Timestamp::constant(1_795_489_200 + second, nanosecond) }
 
 /// `message` decoded as `T`, a refusal naming the path of the field it refuses, or the root for input after the message.
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
@@ -47,9 +46,10 @@ fn seen(poll: Option<Poll>) -> Result<Option<Seen>, serde_json::Error> {
     .transpose()
 }
 
-/// Each envelope of the dead place by its id, the attempt it died on, and its payload.
-fn dead(queue: &Memory) -> Result<Vec<(String, u32, Value)>, serde_json::Error> {
-    queue.dead().map(|envelope| Ok((envelope.id.clone(), envelope.attempt.get(), serde_json::to_value(&envelope.payload)?))).collect()
+/// Each envelope of the dead place by its id, the attempt it died on, the cause its header `dead` names, and its payload as its send held it.
+fn dead(queue: &Memory) -> Vec<(&str, u32, Option<&str>, &str)> {
+    fn cause(envelope: &Envelope) -> Option<&str> { envelope.headers.get("dead").map(String::as_str) }
+    queue.dead().iter().map(|envelope| (envelope.id.as_str(), envelope.attempt.get(), cause(envelope), envelope.payload.get())).collect()
 }
 
 /// Second attempt, the first a retry or a lapsed lease reaches.
@@ -82,14 +82,9 @@ proptest! {
     #[test]
     fn every_unkeyed_send_is_a_message_of_its_own_handed_out_once_in_the_order_of_send(count in 0_usize..24) {
         let mut queue = Memory::new(Retry::default(), None);
-        let sent = (0..count).map(|index| decoded(&json!({ "payload": index }).to_string()).map(|message| (queue.send(message, at(0, 0)), Value::from(index)))).collect::<Result<Vec<_>, _>>()?;
-        let mut handed = Vec::new();
-        for _ in 0..count {
-            match seen(queue.poll(at(0, 0)))? {
-                Some(Seen::Work { id, attempt: 1, payload }) => handed.push((id, payload)),
-                other => return Err(TestCaseError::fail(format!("work on its first attempt of {count} sent, got {other:?}"))),
-            }
-        }
+        let ids = (0..count).map(|index| decoded(&json!({ "payload": index }).to_string()).map(|message| queue.send(message, at(0, 0)))).collect::<Result<Vec<_>, _>>()?;
+        let sent = iter::zip(ids, 0_usize..).map(|(id, index)| Some(Seen::Work { id, attempt: 1, payload: Value::from(index) })).collect::<Vec<_>>();
+        let handed = iter::repeat_with(|| seen(queue.poll(at(0, 0)))).take(count).collect::<Result<Vec<_>, _>>()?;
         prop_assert_eq!(handed, sent);
         prop_assert_eq!(seen(queue.poll(at(0, 0)))?, None, "a poll past every message sent");
     }
@@ -177,22 +172,18 @@ proptest! {
                 decoded(&message.to_string()).map(|message| queue.send(message, at(0, 0)))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let sends = keys.iter().zip(&ids).collect::<Vec<_>>();
+        let sends = iter::zip(&keys, &ids).collect::<Vec<_>>();
         for (index, (key, id)) in sends.iter().enumerate() {
             for (other_key, other_id) in sends.iter().skip(index + 1) {
                 prop_assert_eq!(id == other_id, key.is_some() && key == other_key, "keys {:?} and {:?} as ids {} and {}", key, other_key, id, other_id);
             }
         }
-        // Collected from the last send to the first, so that each id keeps the payload of its first send
-        let want = ids.iter().cloned().zip((0..ids.len()).map(Value::from)).rev().collect::<BTreeMap<_, _>>();
-        let mut handed = BTreeMap::new();
-        for _ in 0..want.len() {
-            match seen(queue.poll(at(0, 0)))? {
-                Some(Seen::Work { id, attempt: 1, payload }) => handed.insert(id, payload),
-                other => return Err(TestCaseError::fail(format!("work on its first attempt of keys {keys:?}, got {other:?}"))),
-            };
-        }
-        prop_assert_eq!(handed, want, "each message holds the payload of its key's first send");
+        // Each id at its first send, with that send's payload, in the order of send
+        let mut first = BTreeSet::new();
+        let firsts = iter::zip(&ids, 0_usize..).filter(|&(id, _)| first.insert(id));
+        let want = firsts.map(|(id, index)| Some(Seen::Work { id: id.clone(), attempt: 1, payload: Value::from(index) })).collect::<Vec<_>>();
+        let handed = iter::repeat_with(|| seen(queue.poll(at(0, 0)))).take(want.len()).collect::<Result<Vec<_>, _>>()?;
+        prop_assert_eq!(handed, want, "each message holds the payload of its key's first send, handed out in the order of send");
         prop_assert_eq!(seen(queue.poll(at(0, 0)))?, None, "a poll past every message of keys {:?}", keys);
     }
 }
@@ -205,8 +196,10 @@ fn headers_a_send_carries_reach_its_work_and_its_dead_envelope() -> Result<(), B
     let got = queue.poll(at(0, 0));
     assert!(matches!(&got, Some(Poll::Work(envelope)) if envelope.id == id && envelope.headers == want), "work of {want:?}: {got:?}");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(1, 0));
-    let dead = queue.dead().map(|envelope| (envelope.id.as_str(), &envelope.headers)).collect::<Vec<_>>();
-    assert_eq!(dead, [(id.as_str(), &want)], "the dead envelope of a failed send");
+    let dead = queue.dead().iter().map(|envelope| (envelope.id.as_str(), &envelope.headers)).collect::<Vec<_>>();
+    // Decisions 303 and 390: the dead place adds header `dead` naming the cause beside the headers its send carried
+    let killed = iter::chain(want, [("dead".to_owned(), "failed".to_owned())]).collect::<BTreeMap<_, _>>();
+    assert_eq!(dead, [(id.as_str(), &killed)], "the dead envelope of a failed send");
     Ok(())
 }
 
@@ -224,7 +217,7 @@ fn payload_reaches_its_work_its_retry_and_its_dead_envelope_as_the_text_its_send
     let retried = queue.poll(at(1, 0));
     assert!(matches!(&retried, Some(Poll::Work(envelope)) if envelope.id == id && envelope.payload.get() == payload), "retry of payload {payload}: {retried:?}");
     queue.complete(&id, SECOND, Outcome::Failed, at(1, 0));
-    assert_eq!(queue.dead().map(|envelope| envelope.payload.get()).collect::<Vec<_>>(), [payload], "dead envelope of payload {payload}");
+    assert_eq!(queue.dead().iter().map(|envelope| envelope.payload.get()).collect::<Vec<_>>(), [payload], "dead envelope of payload {payload}");
     Ok(())
 }
 
@@ -313,7 +306,7 @@ fn late_handler_changes_nothing_the_next_reader_holds(#[case] late: Outcome) -> 
     assert_eq!(queue.send(decoded(r#"{"payload":{"n":2},"key":"<id>"}"#)?, at(32, 0)), id, "its key, after the first reader's {late:?}");
     assert_eq!(seen(queue.poll(at(32, 0)))?, None, "the second reader still holds it after the first reader's {late:?}");
     queue.complete(&id, SECOND, Outcome::Failed, at(33, 0));
-    assert_eq!(dead(&queue)?, [(id, 2, json!({}))], "the second reader's failure decides, after the first reader's {late:?}");
+    assert_eq!(dead(&queue), [(id.as_str(), 2, Some("failed"), "{}")], "the second reader's failure decides, after the first reader's {late:?}");
     Ok(())
 }
 
@@ -322,22 +315,23 @@ fn complete_before_any_read_changes_nothing() -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(Retry::default(), None);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(0, 0));
-    assert_eq!(dead(&queue)?, Vec::new(), "a failure no reader held");
+    assert_eq!(dead(&queue), Vec::new(), "a failure no reader held");
     assert_eq!(seen(queue.poll(at(1, 0)))?, Some(Seen::Work { id, attempt: 1, payload: json!({}) }), "its first read");
     Ok(())
 }
 
 #[rstest]
 #[case::attempt_past_its_read(None, SECOND)]
-#[case::id_never_sent_that_sorts_before_the_held_one(Some("0"), NonZero::<u32>::MIN)]
+#[case::id_never_issued(Some("0"), NonZero::<u32>::MIN)]
+#[case::text_of_no_number(Some("<id>"), NonZero::<u32>::MIN)]
 fn complete_naming_no_read_of_a_held_message_changes_nothing(#[case] named: Option<&str>, #[case] attempt: NonZero<u32>) -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(Retry::default(), None);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(named.unwrap_or(&id), attempt, Outcome::Failed, at(1, 0));
-    assert_eq!(dead(&queue)?, Vec::new(), "a failure of {named:?} at attempt {attempt}");
+    assert_eq!(dead(&queue), Vec::new(), "a failure of {named:?} at attempt {attempt}");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(2, 0));
-    assert_eq!(dead(&queue)?, [(id, 1, json!({}))], "the holder's failure decides, after one of {named:?} at attempt {attempt}");
+    assert_eq!(dead(&queue), [(id.as_str(), 1, Some("failed"), "{}")], "the holder's failure decides, after one of {named:?} at attempt {attempt}");
     Ok(())
 }
 
@@ -347,7 +341,7 @@ fn holder_whose_lease_lapsed_completes_with_no_poll_between() -> Result<(), Box<
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(31, 0));
-    assert_eq!(dead(&queue)?, [(id, 1, json!({}))]);
+    assert_eq!(dead(&queue), [(id.as_str(), 1, Some("failed"), "{}")]);
     assert_eq!(seen(queue.poll(at(31, 0)))?, None);
     Ok(())
 }
@@ -360,14 +354,14 @@ fn lapsed_handler_with_no_second_reader_still_completes() -> Result<(), Box<dyn 
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Cancel { id: id.clone(), reason: Reason::Timeout }), "setup: its handler is cancelled");
     // Decision [130] of `DESIGN.md`: completing matches a message's id and read count, which no second read has raised
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(31, 0));
-    assert_eq!(dead(&queue)?, [(id, 1, json!({}))]);
+    assert_eq!(dead(&queue), [(id.as_str(), 1, Some("failed"), "{}")]);
     assert_eq!(seen(queue.poll(at(32, 0)))?, None);
     Ok(())
 }
 
 #[test]
 fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_the_next_due() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry { attempts: SECOND, ..Retry::default() }, Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(Retry { attempts: SECOND, .. }, Some(Duration::from_secs(10)));
     let spent = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>"}"#)?, at(0, 0));
     let behind = queue.send(decoded(r#"{"payload":{"n":2},"delay":"1m"}"#)?, at(0, 0));
     // A timeout before any renewal ends each lease 30 s after its read: reads at 0 s and 30 s, and a third read at 60 s, as message {behind}'s delay ends
@@ -376,7 +370,7 @@ fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_th
         assert_eq!(seen(queue.poll(at(read + 10, 0)))?, Some(Seen::Cancel { id: spent.clone(), reason: Reason::Timeout }), "setup: read {attempt} times out");
     }
     assert_eq!(seen(queue.poll(at(60, 0)))?, Some(Seen::Work { id: behind, attempt: 1, payload: json!({ "n": 2 }) }), "the poll of the third read");
-    assert_eq!(dead(&queue)?, [(spent.clone(), 3, json!({ "n": 1 }))], "dead at the read count of the read that passed its attempts");
+    assert_eq!(dead(&queue), [(spent.as_str(), 3, Some("attempts"), r#"{"n":1}"#)], "dead at the read count of the read that passed its attempts");
     assert_ne!(queue.send(decoded(r#"{"payload":{"n":3},"key":"<id>"}"#)?, at(60, 0)), spent, "its key, once it is dead");
     Ok(())
 }
@@ -392,7 +386,7 @@ fn completed_work_is_removed_and_never_cancelled_handed_out_or_dead() -> Result<
     assert_eq!(seen(queue.poll(at(10, 0)))?, None, "at the timeout it no longer has");
     assert_eq!(seen(queue.poll(at(30, 0)))?, None, "at the end of the lease it no longer holds");
     assert_eq!(seen(queue.poll(at(86_400, 0)))?, None, "a day after it completed");
-    assert_eq!(dead(&queue)?, Vec::new(), "the dead place after message {id} completed");
+    assert_eq!(dead(&queue), Vec::new(), "the dead place after message {id} completed");
     Ok(())
 }
 
@@ -422,7 +416,7 @@ fn retried_work_keeps_its_id_and_the_instant_it_was_sent() -> Result<(), Box<dyn
 #[case::default_cap(Duration::from_mins(5), 3, 0)]
 #[case::cap_of_a_second_and_a_quarter(Duration::from_millis(1250), 2, 250_000_000)]
 fn thrown_work_waits_one_second_then_two_never_past_its_cap(#[case] cap: Duration, #[case] second: i64, #[case] nanosecond: i32) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry { cap, ..Retry::default() }, None);
+    let mut queue = Memory::new(Retry { cap, .. }, None);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Retry { delay: None }, at(0, 0));
@@ -436,8 +430,8 @@ fn thrown_work_waits_one_second_then_two_never_past_its_cap(#[case] cap: Duratio
 }
 
 #[rstest]
-#[case::one_attempt(Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() }, &[0], 1)]
-#[case::two_attempts(Retry { attempts: SECOND, ..Retry::default() }, &[0, 1], 2)]
+#[case::one_attempt(Retry { attempts: NonZero::<u32>::MIN, .. }, &[0], 1)]
+#[case::two_attempts(Retry { attempts: SECOND, .. }, &[0, 1], 2)]
 #[case::default_attempts(Retry::default(), &[0, 1, 3, 7, 15], 5)]
 fn thrown_work_is_handed_out_on_each_attempt_and_dies_on_its_last(#[case] retry: Retry, #[case] polled: &[i64], #[case] last: u32) -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(retry, None);
@@ -446,18 +440,18 @@ fn thrown_work_is_handed_out_on_each_attempt_and_dies_on_its_last(#[case] retry:
         assert_eq!(seen(queue.poll(at(second, 0)))?, Some(Seen::Work { id: id.clone(), attempt, payload: json!({ "id": "<id>" }) }), "attempt {attempt} at {second} s");
         queue.complete(&id, NonZero::try_from(attempt)?, Outcome::Retry { delay: None }, at(second, 0));
     }
-    assert_eq!(dead(&queue)?, [(id, last, json!({ "id": "<id>" }))]);
+    assert_eq!(dead(&queue), [(id.as_str(), last, Some("attempts"), r#"{"id":"<id>"}"#)]);
     assert_eq!(seen(queue.poll(at(86_400, 0)))?, None, "a day after it died");
     Ok(())
 }
 
 #[test]
 fn retry_asked_on_the_last_attempt_sends_work_to_the_dead_place() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() }, None);
+    let mut queue = Memory::new(Retry { attempts: NonZero::<u32>::MIN, .. }, None);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, at(0, 0));
-    assert_eq!(dead(&queue)?, [(id, 1, json!({}))]);
+    assert_eq!(dead(&queue), [(id.as_str(), 1, Some("attempts"), "{}")]);
     assert_eq!(seen(queue.poll(at(10, 0)))?, None, "as the delay it asked for ends");
     Ok(())
 }
@@ -468,7 +462,7 @@ fn failed_work_goes_to_the_dead_place_on_its_first_attempt_and_stays_readable() 
     let id = queue.send(decoded(r#"{"payload":{"id":"<id>"}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({ "id": "<id>" }) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(1, 0));
-    assert_eq!(dead(&queue)?, [(id, 1, json!({ "id": "<id>" }))]);
+    assert_eq!(dead(&queue), [(id.as_str(), 1, Some("failed"), r#"{"id":"<id>"}"#)]);
     assert_eq!(seen(queue.poll(at(86_400, 0)))?, None, "a day after it failed");
     Ok(())
 }
@@ -486,7 +480,7 @@ fn dead_place_keeps_each_dead_envelope_as_it_was_sent() -> Result<(), Box<dyn Er
     );
     queue.complete(&second, NonZero::<u32>::MIN, Outcome::Failed, at(6, 0));
     queue.complete(&first, NonZero::<u32>::MIN, Outcome::Failed, at(7, 0));
-    let got = queue.dead().map(|envelope| (envelope.id.as_str(), envelope.attempt.get(), envelope.enqueued, envelope.payload.get())).collect::<BTreeSet<_>>();
+    let got = queue.dead().iter().map(|kept| (kept.id.as_str(), kept.attempt.get(), kept.enqueued, kept.payload.get())).collect::<BTreeSet<_>>();
     assert_eq!(got, BTreeSet::from([(first.as_str(), 1, at(0, 0), r#"{"n":1}"#), (second.as_str(), 1, at(4, 0), r#"{"n":2}"#)]));
     Ok(())
 }
@@ -549,14 +543,9 @@ fn shutdown_cancels_every_running_piece_before_it_ends() -> Result<(), Box<dyn E
     let second = queue.send(decoded(r#"{"payload":{"n":2}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: second.clone(), attempt: 1, payload: json!({ "n": 2 }) }), "setup: the second piece runs");
     queue.shutdown(Duration::from_secs(30), at(0, 0));
-    let cancelled = [seen(queue.poll(at(30, 0)))?, seen(queue.poll(at(30, 0)))?]
-        .into_iter()
-        .map(|got| match got {
-            Some(Seen::Cancel { id, reason: Reason::Shutdown }) => Ok(id),
-            other => Err(format!("a cancel by shutdown, got {other:?}")),
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    assert_eq!(cancelled, BTreeSet::from([first, second]));
+    let cancelled = [seen(queue.poll(at(30, 0)))?, seen(queue.poll(at(30, 0)))?];
+    let cancel = |id: &str| Some(Seen::Cancel { id: id.to_owned(), reason: Reason::Shutdown });
+    assert!(cancelled == [cancel(&first), cancel(&second)] || cancelled == [cancel(&second), cancel(&first)], "either order: {cancelled:?}");
     assert_eq!(seen(queue.poll(at(30, 0)))?, Some(Seen::Shutdown), "once both are cancelled");
     Ok(())
 }

@@ -7,15 +7,37 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use rstest::rstest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
-use serde_json::{Deserializer, Value};
+use serde_json::{Deserializer, Number, Value};
+use serde_path_to_error::{Path, Segment};
 use zirbana_worker::{Envelope, Message, Outcome, Poll, Reason, Timestamp};
 
 /// `message` decoded as `T`, a refusal naming the path of the field it refuses.
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'message> {
     serde_path_to_error::deserialize(&mut Deserializer::from_str(message))
+}
+
+/// The name of each step of `path`, a field or a form, or none where a step is an index or a key that is no text.
+fn keys(path: &Path) -> Option<Vec<&str>> {
+    path.iter()
+        .map(|segment| match segment {
+            Segment::Map { key } | Segment::Enum { variant: key } => Some(key.as_str()),
+            Segment::Seq { index: _ } | Segment::Unknown => None,
+        })
+        .collect()
+}
+
+/// A JSON value that holds no list at any depth, each object of it a record or a map.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Listless {
+    Null(()),
+    Flag(bool),
+    Number(Number),
+    Text(String),
+    Object(BTreeMap<String, Self>),
 }
 
 /// The `traceparent` header the golden messages carry.
@@ -86,37 +108,37 @@ fn delay_of_a_retry_or_a_send_reads_a_document_time_or_null(#[case] delay: &str,
 fn delay_of_a_retry_or_a_send_outside_a_time_above_zero_is_refused_at_its_field(#[case] delay: &str) {
     let retry = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":{delay}}}}}"#));
     let send = decoded::<Message>(&format!(r#"{{"payload":{{}},"delay":{delay}}}"#));
-    assert_matches!(&retry, Err(error) if error.path().to_string() == "retry.delay" && error.inner().classify() == Category::Data, "retry.delay: {delay}");
-    assert_matches!(&send, Err(error) if error.path().to_string() == "delay" && error.inner().classify() == Category::Data, "delay: {delay}");
+    assert_matches!(&retry, Err(error) if keys(error.path()) == Some(vec!["retry", "delay"]) && error.inner().classify() == Category::Data, "{delay}");
+    assert_matches!(&send, Err(error) if keys(error.path()) == Some(vec!["delay"]) && error.inner().classify() == Category::Data, "{delay}");
 }
 
 #[rstest]
-#[case::key_no_form_holds(r#"{"retry":{"after":"10s"}}"#, "retry.after", Category::Data)]
-#[case::word_no_form_holds(r#""done""#, ".", Category::Data)]
-#[case::word_of_another_case(r#""COMPLETED""#, ".", Category::Data)]
-#[case::bare_word_for_a_form_with_fields(r#""retry""#, "retry", Category::Data)]
-#[case::object_for_a_form_with_no_field(r#"{"completed":{}}"#, "completed", Category::Data)]
-#[case::text_for_the_fields_of_a_form(r#"{"retry":"10s"}"#, "retry", Category::Data)]
-#[case::field_named_twice(r#"{"retry":{"delay":"10s","delay":"20s"}}"#, "retry", Category::Data)]
-#[case::two_forms_in_one_object(r#"{"retry":{},"failed":{}}"#, ".", Category::Syntax)]
-#[case::object_of_no_form("{}", ".", Category::Syntax)]
-#[case::number_for_a_form("5", ".", Category::Syntax)]
-fn handler_answer_outside_its_forms_is_refused_at_its_path(#[case] message: &str, #[case] path: &str, #[case] category: Category) {
+#[case::key_no_form_holds(r#"{"retry":{"after":"10s"}}"#, &["retry", "after"], Category::Data)]
+#[case::word_no_form_holds(r#""done""#, &[], Category::Data)]
+#[case::word_of_another_case(r#""COMPLETED""#, &[], Category::Data)]
+#[case::bare_word_for_a_form_with_fields(r#""retry""#, &["retry"], Category::Data)]
+#[case::object_for_a_form_with_no_field(r#"{"completed":{}}"#, &["completed"], Category::Data)]
+#[case::text_for_the_fields_of_a_form(r#"{"retry":"10s"}"#, &["retry"], Category::Data)]
+#[case::field_named_twice(r#"{"retry":{"delay":"10s","delay":"20s"}}"#, &["retry"], Category::Data)]
+#[case::two_forms_in_one_object(r#"{"retry":{},"failed":{}}"#, &[], Category::Syntax)]
+#[case::object_of_no_form("{}", &[], Category::Syntax)]
+#[case::number_for_a_form("5", &[], Category::Syntax)]
+fn handler_answer_outside_its_forms_is_refused_at_its_path(#[case] message: &str, #[case] path: &[&str], #[case] category: Category) {
     let got = decoded::<Outcome>(message);
-    assert_matches!(&got, Err(error) if error.path().to_string() == path && error.inner().classify() == category, "message: {message}");
+    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == category, "message: {message}");
 }
 
 #[rstest]
-#[case::key_as_a_number(r#"{"payload":{},"key":5}"#, "key")]
-#[case::field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, "after")]
-#[case::field_named_twice(r#"{"payload":{},"key":"a","key":"b"}"#, ".")]
-#[case::headers_of_null(r#"{"payload":{},"headers":null}"#, "headers")]
-#[case::header_as_a_number(r#"{"payload":{},"headers":{"traceparent":1}}"#, "headers.traceparent")]
-#[case::header_named_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, "headers")]
-#[case::no_payload(r#"{"key":"<id>"}"#, ".")]
-fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &str) {
+#[case::key_as_a_number(r#"{"payload":{},"key":5}"#, &["key"])]
+#[case::field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, &["after"])]
+#[case::field_named_twice(r#"{"payload":{},"key":"a","key":"b"}"#, &[])]
+#[case::headers_of_null(r#"{"payload":{},"headers":null}"#, &["headers"])]
+#[case::header_as_a_number(r#"{"payload":{},"headers":{"traceparent":1}}"#, &["headers", "traceparent"])]
+#[case::header_named_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, &["headers"])]
+#[case::no_payload(r#"{"key":"<id>"}"#, &[])]
+fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
     let got = decoded::<Message>(message);
-    assert_matches!(&got, Err(error) if error.path().to_string() == path && error.inner().classify() == Category::Data, "message: {message}");
+    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
 }
 
 #[test]
@@ -154,5 +176,17 @@ fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanose
 #[case::shutdown(Poll::Shutdown, include_str!("messages/shutdown.json"))]
 fn poll_result_encodes_as_its_golden_message(#[case] poll: Poll, #[case] message: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(serde_json::to_value(&poll)?, decoded::<Value>(message)?, "message: {message}");
+    Ok(())
+}
+
+/// Each golden message holds every record as an object and no list, so the list serde's derive also reads as a record is a form no binding
+/// writes (decision 442).
+#[rstest]
+fn golden_message_holds_each_record_as_an_object_and_no_list(
+    #[files("tests/messages/*.json")]
+    #[mode = str]
+    message: &str,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(serde_json::to_value(decoded::<Listless>(message)?)?, decoded::<Value>(message)?, "{message}");
     Ok(())
 }

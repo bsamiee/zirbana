@@ -26,6 +26,7 @@ pub enum Member {
     Postgres,
     Valkey,
     Seaweedfs,
+    Rustfs,
 }
 
 /// What a category states, as data the resolver and the document read.
@@ -67,8 +68,21 @@ pub const fn image(member: Member) -> &'static str {
         Member::Postgres => include_str!("postgres.pin"),
         Member::Valkey => include_str!("valkey.pin"),
         Member::Seaweedfs => include_str!("seaweedfs.pin"),
+        Member::Rustfs => include_str!("rustfs.pin"),
     }
     .trim_ascii_end()
+}
+
+/// The major a member's instance holds, the first number of its pin's tag, and the one major a writer's `major` names until the catalog keeps an
+/// image of an older one (decision 174 and DESIGN 06.7).
+///
+/// # Errors
+/// The text where the pin's tag opens with no whole number.
+pub fn major(member: Member) -> Result<core::num::NonZero<u16>, core::num::ParseIntError> {
+    let pin = image(member);
+    let reference = pin.split_once('@').map_or(pin, |(reference, _)| reference);
+    let tag = reference.rsplit_once(':').map_or(reference, |(_, tag)| tag);
+    tag.split_once('.').map_or(tag, |(major, _)| major).parse()
 }
 
 /// Extensions no database of the member's image creates, each refused at planning by name (DESIGN 06.6 and decision 364).

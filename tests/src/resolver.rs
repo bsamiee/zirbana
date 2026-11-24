@@ -1,7 +1,6 @@
 //! The resolver over `local`: each declared container and daemon with every default applied for the operating system of this computer,
 //! or every refusal a supervisor forces.
 
-use core::error::Error;
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,29 +29,43 @@ fn search(fields: &str) -> String { format!(r#"{{"containers":[{{"id":"container
 /// `local` holding the one daemon `sync` of command `sync`, with these fields after its command.
 fn sync(fields: &str) -> String { format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]}}"#) }
 
-/// Refusals in one order, by their text, since no line orders them.
-fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Vec<Refusal> {
-    let mut refusals = refusals.into_iter().collect::<Vec<_>>();
-    refusals.sort_by_cached_key(ToString::to_string);
-    refusals
+/// What fails a case before its assertions run.
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Document(#[from] DocumentError),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("a case that expects refusals names none")]
+    Unrefused,
 }
 
 /// What a test returns: nothing, or the first fault of its own arrangement.
-type Outcome = Result<(), Box<dyn Error>>;
+type Outcome = Result<(), Failure>;
+
+/// Refusals in one order, by their text, since no line orders them.
+fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Result<NEVec<Refusal>, Failure> {
+    let mut refusals = NEVec::try_from_vec(refusals.into_iter().collect()).ok_or(Failure::Unrefused)?;
+    refusals.sort_by_key(ToString::to_string);
+    Ok(refusals)
+}
 
 /// An outcome in one order, since no line orders resources or refusals: containers and daemons by identity, refusals by their text.
-fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, Vec<Refusal>> {
+fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, NEVec<Refusal>> {
     outcome
         .map(|Resources { mut containers, mut daemons, instances }| {
             containers.sort_by(|one, other| one.id.cmp(&other.id));
             daemons.sort_by(|one, other| one.id.cmp(&other.id));
             Resources { containers, daemons, instances }
         })
-        .map_err(ordered)
+        .map_err(|mut refusals| {
+            refusals.sort_by_key(ToString::to_string);
+            refusals
+        })
 }
 
 /// What the resolver gives a document of these `local` fields on a system, settled.
-fn resolving(fields: &str, system: Os) -> Result<Result<Resources, Vec<Refusal>>, DocumentError> {
+fn resolving(fields: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, DocumentError> {
     let document = with_local(fields)?;
     Ok(sorted(resolved(&document, system)))
 }
@@ -149,7 +162,7 @@ fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor(
     let (name, supervisor) = (Name::try_new("sync")?, Supervisor::Launchd);
     let fields = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After];
     let want = fields.map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: name.clone() }, field, by: By::Supervisor(supervisor) });
-    assert_eq!(sorted(resolved(&document, Os::Macos)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");
+    assert_eq!(sorted(resolved(&document, Os::Macos)), Err(ordered(want)?), "the full golden document under launchd, each refusal at once");
     Ok(())
 }
 
@@ -295,7 +308,7 @@ fn every_signal_stops_a_container_on_either_system(
 fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields: &str, #[case] faults: Vec<Field>, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let (local, search) = (search(fields), Name::try_new("search")?);
     let refused = |field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) };
-    let want = ordered(faults.into_iter().map(refused));
+    let want = ordered(faults.into_iter().map(refused))?;
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
     Ok(())
 }
@@ -318,7 +331,7 @@ fn container_request_that_names_no_port_goes_to_the_port_its_container_states(#[
 fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#[case] ready: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let local = search(&format!(r#","keep":{{"ready":{ready}}}"#));
     let want = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }];
-    assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, system)?, Err(ordered(want)?), "local: {local} on {system:?}");
     Ok(())
 }
 
@@ -447,7 +460,7 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
 fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(#[case] fields: &str, #[case] field: Field, #[case] stated: fn(Resolved) -> Result<Resolved, Refusal>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
     let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync }, field, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
+    assert_eq!(resolving(&local, Os::Macos)?, Err(ordered(refused)?), "launchd, local: {local}");
     assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), vec![stated(kept_sync()?)?])), "systemd, local: {local}");
     Ok(())
 }
@@ -458,7 +471,7 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
 ) -> Outcome {
     let (local, kept) = (sync(&format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#)), kept_sync()?);
     let refused = vec![Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: kept.id.name.clone() }, field: Field::Signal, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
+    assert_eq!(resolving(&local, Os::Macos)?, Err(ordered(refused)?), "launchd, local: {local}");
     let want = Daemon { keep: Keep { stop: Stop { signal: Some(signal), ..kept.keep.stop }, ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), vec![want])), "systemd, local: {local}");
     Ok(())
@@ -476,7 +489,7 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
     let local = format!(r#"{{"daemons":[{daemons}]}}"#);
     let sync = Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? };
     let refused = vec![Refusal::Unhonored { subject: sync, field: Field::After, by: By::Supervisor(Supervisor::Launchd) }];
-    assert_eq!(resolving(&local, Os::Macos)?, Err(refused), "launchd, local: {local}");
+    assert_eq!(resolving(&local, Os::Macos)?, Err(ordered(refused)?), "launchd, local: {local}");
     let kept = ids.iter().map(|id| Ok(Daemon { id: id.clone(), command: CommandLine { program: Program::Bare(id.name.to_string()), arguments: Vec::new() }, ..kept_sync()? }));
     let want = kept.chain([Ok(Daemon { after: ids.iter().cloned().collect(), ..kept_sync()? })]).collect::<Result<Vec<_>, Refusal>>()?;
     assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), want)), "systemd, local: {local}");
@@ -511,7 +524,7 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
 fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] system: Os, #[case] fields: &str, #[case] faults: Vec<(Field, Supervisor)>) -> Outcome {
     let (local, sync) = (sync(fields), Name::try_new("sync")?);
     let refused = |(field, supervisor)| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync.clone() }, field, by: By::Supervisor(supervisor) };
-    let want = ordered(faults.into_iter().map(refused));
+    let want = ordered(faults.into_iter().map(refused))?;
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
     Ok(())
 }
@@ -530,12 +543,12 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
         "daemons":[{"id":"daemon:net","command":["net"],"user":"backup"},{"id":"daemon:sync","command":["sync"],"keep":{"start":"boot","attempts":3}}]
     }"#;
     let (search, net, sync) = (Name::try_new("search")?, Name::try_new("net")?, Name::try_new("sync")?);
-    let want = [Field::Start, Field::Ready]
-        .map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) })
-        .into_iter()
-        .chain([Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: net }, field: Field::User, by: By::Supervisor(supervisor) }])
-        .chain(sync_faults.into_iter().map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync.clone() }, field, by: By::Supervisor(supervisor) }));
-    assert_eq!(resolving(local, system)?, Err(ordered(want)), "local: {local} on {system:?}");
+    let want = iter::chain(
+        [Field::Start, Field::Ready].map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: search.clone() }, field, by: By::Supervisor(Supervisor::Docker) }),
+        [Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: net }, field: Field::User, by: By::Supervisor(supervisor) }],
+    )
+    .chain(sync_faults.into_iter().map(|field| Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: sync.clone() }, field, by: By::Supervisor(supervisor) }));
+    assert_eq!(resolving(local, system)?, Err(ordered(want)?), "local: {local} on {system:?}");
     Ok(())
 }
 
@@ -550,7 +563,7 @@ fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(O
         Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Container, name: Name::try_new("search")? }, field: Field::Start, by: By::Supervisor(Supervisor::Docker) },
         Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
     ];
-    assert_eq!(sorted(resolved(&document, system)), Err(ordered(want)), "a refused container beside a refused database on {system:?}");
+    assert_eq!(sorted(resolved(&document, system)), Err(ordered(want)?), "a refused container beside a refused database on {system:?}");
     Ok(())
 }
 
@@ -597,7 +610,10 @@ proptest! {
         .flatten()
         .collect::<Vec<_>>()
         .join(",");
-        let local = sync(&format!(r#"{},"keep":{{{keep}}}"#, scope.map_or_else(String::new, |(word, _)| format!(r#","scope":"{word}""#))));
+        let local = sync(&format!(r#"{},"keep":{{{keep}}}"#, match scope {
+            Some((word, _)) => format!(r#","scope":"{word}""#),
+            None => String::new(),
+        }));
         let want = Daemon {
             scope: scope.map_or(Scope::User, |(_, scope)| scope),
             keep: Keep {

@@ -101,7 +101,7 @@ pub enum Bucket {
 }
 
 /// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
 pub enum Form {
     /// Backblaze B2, for object storage.
     #[serde(rename = "backblaze.b2")]
@@ -114,7 +114,7 @@ pub enum Form {
 }
 
 /// A member of the catalog that serves its category in place of the category's default.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Member {
     /// The member `rustfs`, for object storage.
