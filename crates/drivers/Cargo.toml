@@ -12,7 +12,9 @@ hyper.workspace = true
 hyper-util.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt"] }
+zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
+zirbana-types.workspace = true
 
 [lints]
 workspace = true

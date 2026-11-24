@@ -9,8 +9,11 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+zirbana-document.workspace = true
 zirbana-drivers.workspace = true
+zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
+zirbana-types.workspace = true
 bollard = { workspace = true, features = ["http", "pipe"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true

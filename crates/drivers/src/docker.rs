@@ -1,21 +1,24 @@
 //! The Docker driver, row 01 of `docs/ARCHITECTURE.md` section 02.2: Docker, through `bollard`'s custom transport with no feature of its own.
 
 use core::future;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bollard::errors::Error;
-use bollard::models::BuildInfo;
-use bollard::query_parameters::{BuildImageOptions, BuilderVersion};
+use bollard::models::{BuildInfo, ContainerInspectResponse};
+use bollard::query_parameters::{BuildImageOptions, BuilderVersion, ListContainersOptions};
 use bollard::{API_DEFAULT_VERSION, BollardRequest, Docker, body_full};
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue};
 use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
+use zirbana_planner::docker::network;
 use zirbana_resolver::Os;
+use zirbana_types::Name;
 
 /// What Docker refuses the engine, or fails at.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +75,15 @@ pub fn reached(socket: &Path) -> Result<Docker, Error> {
         }
     };
     Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 120, API_DEFAULT_VERSION)
+}
+
+/// Each container of a backend's `local`, found by the labels of its project's network: the project label alone, which each container of the
+/// project also holds (decisions 212 and 216).
+pub async fn observed(docker: &Docker, backend: &Name) -> Result<Vec<ContainerInspectResponse>, DriverError> {
+    let labels = network(backend).labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect();
+    let options = ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), labels)])), ..ListContainersOptions::default() };
+    let held = docker.list_containers(Some(options)).await?;
+    Ok(stream::iter(held.into_iter().filter_map(|held| held.id)).then(async |id| docker.inspect_container(&id, None).await).try_collect().await?)
 }
 
 /// Builds an image under `BuildKit` from the Dockerfile the engine holds in memory, sent as the whole body of `/build` with no session.

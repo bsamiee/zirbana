@@ -1990,7 +1990,9 @@ dependencies = [
  "hyper-util",
  "thiserror",
  "tokio",
+ "zirbana-planner",
  "zirbana-resolver",
+ "zirbana-types",
 ]
 
 [[package]]
@@ -2007,8 +2009,11 @@ dependencies = [
  "serde_path_to_error",
  "tempfile",
  "tokio",
+ "zirbana-document",
  "zirbana-drivers",
+ "zirbana-planner",
  "zirbana-resolver",
+ "zirbana-types",
 ]
 
 [[package]]
