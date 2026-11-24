@@ -7,15 +7,26 @@ publish = false
 
 [dependencies]
 zirbana-document.workspace = true
-clap = { workspace = true, features = ["suggestions"] }
+zirbana-drivers.workspace = true
+zirbana-planner.workspace = true
+zirbana-resolver.workspace = true
+clap = { workspace = true, features = ["env", "suggestions"] }
 derive_more.workspace = true
 fs-err.workspace = true
+futures = { workspace = true, features = ["alloc"] }
+jsonrpsee-types.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error.workspace = true
 sysexits.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "time"] }
+tokio-util.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

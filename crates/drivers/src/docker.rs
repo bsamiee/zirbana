@@ -30,6 +30,7 @@ pub mod colima;
 pub mod deadline;
 pub mod install;
 pub mod probe;
+pub mod removal;
 
 /// What Docker refuses the engine, or fails at.
 #[derive(Debug, thiserror::Error)]

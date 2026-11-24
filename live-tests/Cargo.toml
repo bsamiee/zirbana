@@ -16,11 +16,13 @@ zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 bollard = { workspace = true, features = ["http", "pipe"] }
+cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 jiff.workspace = true
 nonempty-collections.workspace = true
 rstest.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

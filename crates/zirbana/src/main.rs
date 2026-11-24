@@ -17,6 +17,9 @@ mod commands;
 enum Command {
     /// Prints the document the definition in this directory produces
     Emit,
+    /// The process that removes a test run's fixtures once its last connection closes, and the hold a test process keeps on it
+    #[command(subcommand)]
+    Session(commands::session::Session),
 }
 
 /// The definition in the directory a command runs in.
@@ -44,6 +47,8 @@ enum EngineError {
     Unprinted,
     #[error("the definition printed a document this engine refuses")]
     Refused(#[from] zirbana_document::DocumentError),
+    #[error(transparent)]
+    Session(#[from] commands::session::SessionError),
 }
 
 impl From<EngineError> for ExitCode {
@@ -53,6 +58,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Io { operation: Operation::Start(_), source: _ } => Self::Unavailable,
             EngineError::Failed(_) | EngineError::Unprinted => Self::Config,
             EngineError::Refused(_) => Self::DataErr,
+            EngineError::Session(error) => error.into(),
         }
     }
 }
@@ -61,7 +67,11 @@ impl From<EngineError> for ExitCode {
 fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
 fn main() -> ExitCode {
-    match Command::try_parse().map(|Command::Emit| commands::emit::run()) {
+    match Command::try_parse().map(|command| match command {
+        Command::Emit => commands::emit::run(),
+        Command::Session(commands::session::Session::Serve(home)) => Ok(commands::session::serve(home)?),
+        Command::Session(commands::session::Session::Attach(home)) => Ok(commands::session::attach(home)?),
+    }) {
         Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),
         Err(error) => unread(error.print()).map(|()| ExitCode::Ok),
         Ok(Ok(())) => Ok(ExitCode::Ok),
