@@ -10,8 +10,6 @@ bytesize.workspace = true
 jiff.workspace = true
 nonempty-collections.workspace = true
 zirbana-types.workspace = true
-zirbana-catalog.workspace = true
-zirbana-providers.workspace = true
 
 [lints]
 workspace = true

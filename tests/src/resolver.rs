@@ -15,8 +15,8 @@ use proptest::sample::select;
 use rstest::rstest;
 use zirbana_resolver::{Resources, System, resolved};
 use zirbana_types::{
-    Attempts, Binary, Container, Daemon, Document, DocumentError, Duration, ExecProbe, Field, Id, Keep, Lifetime, Limits, Logs, Name, Ready, Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop,
-    Supervisor, TcpProbe, decoded,
+    Attempts, Binary, Container, Daemon, Document, DocumentError, Duration, ExecProbe, Field, Id, Keep, Kind, Lifetime, Limits, Logs, Name, Ready, Refusal, Renew, Restart, Scope, Signal, Size, Start,
+    Stop, Supervisor, TcpProbe, decoded,
 };
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
@@ -146,8 +146,8 @@ fn full_document_resolves_on_linux_as_it_states() -> Result<(), Box<dyn core::er
 #[test]
 fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor() -> Result<(), Box<dyn core::error::Error>> {
     let document = golden(include_str!("../ahead/resolver-local/fixtures/local-full/document.json"))?;
-    let sync = Id { name: Name::try_new("sync")? };
-    let want = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After].map(|field| Refusal::Daemon { daemon: sync.clone(), field, supervisor: Supervisor::Launchd });
+    let (name, supervisor) = (Name::try_new("sync")?, Supervisor::Launchd);
+    let want = [Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::After].map(|field| Refusal::Unhonored { kind: Kind::Daemon, name: name.clone(), field, supervisor });
     assert_eq!(settled(resolved(&document, System::Mac)), Err(ordered(want)), "the full golden document under launchd, each refusal at once");
     Ok(())
 }
@@ -252,8 +252,8 @@ fn container_keep_docker_cannot_honor_is_refused_on_either_system(
     #[values(System::Mac, System::Linux)] system: System,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let local = search(fields);
-    let container = Id { name: Name::try_new("search")? };
-    let want = ordered(faults.into_iter().map(|field| Refusal::Container { container: container.clone(), field, supervisor: Supervisor::Docker }));
+    let search = Name::try_new("search")?;
+    let want = ordered(faults.into_iter().map(|field| Refusal::Unhonored { kind: Kind::Container, name: search.clone(), field, supervisor: Supervisor::Docker }));
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
     Ok(())
 }
@@ -360,8 +360,8 @@ fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(
     #[case] stated: fn(Daemon) -> Daemon,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let local = sync(fields);
-    let daemon = Id { name: Name::try_new("sync")? };
-    assert_eq!(resolving(&local, System::Mac)?, Err(vec![Refusal::Daemon { daemon, field, supervisor: Supervisor::Launchd }]), "launchd, local: {local}");
+    let sync = Name::try_new("sync")?;
+    assert_eq!(resolving(&local, System::Mac)?, Err(vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field, supervisor: Supervisor::Launchd }]), "launchd, local: {local}");
     assert_eq!(resolving(&local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: vec![stated(kept_sync()?)] }), "systemd, local: {local}");
     Ok(())
 }
@@ -369,8 +369,8 @@ fn daemon_field_launchd_cannot_honor_is_refused_on_a_mac_and_kept_on_linux(
 #[test]
 fn daemon_after_another_is_refused_on_a_mac_and_kept_on_linux() -> Result<(), Box<dyn core::error::Error>> {
     let local = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net"]},{"id":"daemon:net","command":["net"]}]}"#;
-    let (sync, net) = (Id { name: Name::try_new("sync")? }, Id { name: Name::try_new("net")? });
-    assert_eq!(resolving(local, System::Mac)?, Err(vec![Refusal::Daemon { daemon: sync, field: Field::After, supervisor: Supervisor::Launchd }]), "launchd, local: {local}");
+    let (sync, net) = (Name::try_new("sync")?, Id { name: Name::try_new("net")? });
+    assert_eq!(resolving(local, System::Mac)?, Err(vec![Refusal::Unhonored { kind: Kind::Daemon, name: sync, field: Field::After, supervisor: Supervisor::Launchd }]), "launchd, local: {local}");
     let want = vec![Daemon { id: net.clone(), command: nev!["net".to_owned()], ..kept_sync()? }, Daemon { after: vec![net], ..kept_sync()? }];
     assert_eq!(resolving(local, System::Linux)?, Ok(Resources { containers: Vec::new(), daemons: want }), "systemd, local: {local}");
     Ok(())
@@ -397,8 +397,8 @@ fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(
     #[case] faults: Vec<(Field, Supervisor)>,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let local = sync(fields);
-    let daemon = Id { name: Name::try_new("sync")? };
-    let want = ordered(faults.into_iter().map(|(field, supervisor)| Refusal::Daemon { daemon: daemon.clone(), field, supervisor }));
+    let sync = Name::try_new("sync")?;
+    let want = ordered(faults.into_iter().map(|(field, supervisor)| Refusal::Unhonored { kind: Kind::Daemon, name: sync.clone(), field, supervisor }));
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
     Ok(())
 }
@@ -413,12 +413,12 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
         "containers":[{"id":"container:cache","image":"<image>"},{"id":"container:search","image":"<image>","keep":{"start":"login","ready":"notify"}}],
         "daemons":[{"id":"daemon:net","command":["net"],"user":"backup"},{"id":"daemon:sync","command":["sync"],"keep":{"start":"boot","attempts":3}}]
     }"#;
-    let (search, net, sync) = (Id { name: Name::try_new("search")? }, Id { name: Name::try_new("net")? }, Id { name: Name::try_new("sync")? });
+    let (search, net, sync) = (Name::try_new("search")?, Name::try_new("net")?, Name::try_new("sync")?);
     let want = [Field::Start, Field::Ready]
-        .map(|field| Refusal::Container { container: search.clone(), field, supervisor: Supervisor::Docker })
+        .map(|field| Refusal::Unhonored { kind: Kind::Container, name: search.clone(), field, supervisor: Supervisor::Docker })
         .into_iter()
-        .chain([Refusal::Daemon { daemon: net, field: Field::User, supervisor }])
-        .chain(sync_faults.into_iter().map(|field| Refusal::Daemon { daemon: sync.clone(), field, supervisor }));
+        .chain([Refusal::Unhonored { kind: Kind::Daemon, name: net, field: Field::User, supervisor }])
+        .chain(sync_faults.into_iter().map(|field| Refusal::Unhonored { kind: Kind::Daemon, name: sync.clone(), field, supervisor }));
     assert_eq!(resolving(local, system)?, Err(ordered(want)), "local: {local} on {system:?}");
     Ok(())
 }

@@ -3,7 +3,7 @@
 
 mod csharp;
 mod description;
-mod python;
+pub mod python;
 mod rust;
 pub mod typescript;
 

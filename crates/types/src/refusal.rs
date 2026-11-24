@@ -42,12 +42,9 @@ pub enum Refusal {
     /// A key an app states under both `needs` and `settings`, where one field of its accessor holds one of them.
     #[error("`{app}` states `{key}` under both `needs` and `settings`, where one field of its accessor holds one")]
     Both { app: Id<{ Kind::App }>, key: Key },
-    /// A container whose field, as stated or by default, holds a value its supervisor cannot honor.
-    #[error("`{container}` holds a `{field}` that {supervisor} cannot honor")]
-    Container { container: Id<{ Kind::Container }>, field: Field, supervisor: Supervisor },
-    /// A daemon whose field, as stated or by default, holds a value its supervisor cannot honor.
-    #[error("`{daemon}` holds a `{field}` that {supervisor} cannot honor")]
-    Daemon { daemon: Id<{ Kind::Daemon }>, field: Field, supervisor: Supervisor },
+    /// A kept thing whose field, as stated or by default, holds a value its supervisor cannot honor.
+    #[error("`{kind}:{name}` holds a `{field}` that {supervisor} cannot honor")]
+    Unhonored { kind: Kind, name: Name, field: Field, supervisor: Supervisor },
 }
 
 /// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.

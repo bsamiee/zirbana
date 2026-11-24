@@ -1,4 +1,6 @@
-//! Decisions: what follows each outcome, the retry delay, the renewals of a lease, and the slots of a cron expression; no I/O, no clock, no async runtime.
+//! Decisions: what follows each outcome, the retry delay, the renewals of a lease, the slots of a cron expression, and the order of shutdown; no I/O, no clock, no async runtime.
+//!
+//! A message a decision reads or returns is one JSON value tagged as a value with forms is: a bare word for a form with no field, else one key holding its fields.
 
 use core::iter;
 use core::num::NonZero;
@@ -7,9 +9,11 @@ use core::time::Duration;
 
 use croner::parser::{CronParser, Seconds};
 use croner::{CronError, Direction};
-use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::Offset;
+use jiff::{Span, SpanRelativeTo, Timestamp};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// What a worker states as `retry`, each field at the value a worker that states none takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,13 +24,18 @@ pub struct Retry {
     pub cap: Duration = Duration::from_mins(5),
 }
 
-/// How a handler ended one piece of work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a handler ended one piece of work, as its binding sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
     /// The handler completed its work.
     Completed,
-    /// The handler asked for a retry after the delay it states, or threw and stated none.
-    Retry(Option<Duration>),
+    /// The handler asked for a retry.
+    Retry {
+        /// The delay it states, or none where it threw.
+        #[serde(default, deserialize_with = "delay")]
+        delay: Option<Duration>,
+    },
     /// The handler failed its work without retry.
     Failed,
 }
@@ -40,6 +49,26 @@ pub enum Next {
     Delayed(Duration),
     /// The work goes to its dead place.
     Dead,
+}
+
+/// What a poll returns to a binding beside the work it hands out.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Poll<Id> {
+    /// The running work of one id is cancelled, for its reason.
+    Cancel { id: Id, reason: Reason },
+    /// The worker hands out nothing more, the last result a poll returns.
+    Shutdown,
+}
+
+/// Why running work is cancelled.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reason {
+    /// Its handler's `timeout` passed.
+    Timeout,
+    /// Its worker shut down past the grace period.
+    Shutdown,
 }
 
 /// A lease's length, which each renewal extends it by from the instant of that renewal.
@@ -63,6 +92,10 @@ pub enum WorkerError {
     Slot { expression: String, at: Timestamp, source: CronError },
     #[error("the slot of cron expression `{expression}` from {at} lies past the instants a timestamp holds")]
     SlotRange { expression: String, at: Timestamp, source: jiff::Error },
+    #[error("retry delay `{found}` is no length of time")]
+    Delay { found: String, source: jiff::Error },
+    #[error("retry delay `{found}` is not above zero")]
+    DelaySign { found: String },
 }
 
 /// What follows `outcome` at `attempt`, the store's read count of the work. A retry the handler states no delay for waits one second at a first attempt, doubling with each attempt, never above `cap`.
@@ -70,9 +103,9 @@ pub enum WorkerError {
 pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
     match outcome {
         Outcome::Completed => Next::Removed,
-        Outcome::Retry(stated) if attempt < retry.attempts =>
-            Next::Delayed(stated.unwrap_or_else(|| 2_u64.checked_pow(attempt.get() - 1).map_or(retry.cap, |seconds| Duration::from_secs(seconds).min(retry.cap)))),
-        Outcome::Retry(_) | Outcome::Failed => Next::Dead,
+        Outcome::Retry { delay } if attempt < retry.attempts =>
+            Next::Delayed(delay.unwrap_or_else(|| 2_u64.checked_pow(attempt.get() - 1).map_or(retry.cap, |seconds| Duration::from_secs(seconds).min(retry.cap)))),
+        Outcome::Retry { delay: _ } | Outcome::Failed => Next::Dead,
     }
 }
 
@@ -80,6 +113,16 @@ pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
 pub fn renewals(timeout: Option<Duration>) -> impl Iterator<Item = Duration> {
     let half = LEASE / 2;
     iter::successors(Some(half), move |offset| offset.checked_add(half)).take_while(move |offset| timeout.is_none_or(|timeout| *offset < timeout))
+}
+
+/// What polls return in order, `elapsed` into a shutdown of `grace`, while the work of `running` runs.
+///
+/// Nothing is returned while work runs inside the grace, then a cancel of each by shutdown, and a shutdown last, at once where nothing runs.
+pub fn shutdown<I>(grace: Duration, elapsed: Duration, running: I) -> impl Iterator<Item = Poll<I::Item>>
+where I: IntoIterator {
+    let mut running = running.into_iter().peekable();
+    let ended = elapsed >= grace || running.peek().is_none();
+    ended.then(|| running.map(|id| Poll::Cancel { id, reason: Reason::Shutdown }).chain(iter::once(Poll::Shutdown))).into_iter().flatten()
 }
 
 /// The slot of `cron` at or before `at` going backward, an instant on a slot being that slot, or the first slot after `at` going forward.
@@ -115,4 +158,17 @@ impl FromStr for Cron {
             .and_then(|schedule| schedule.find_next_occurrence(&DateTime::constant(4972, 1, 1, 0, 0, 0, 0), true).map(|_| Self { expression: Box::from(s), schedule }))
             .map_err(|source| WorkerError::Cron { expression: s.to_owned(), source })
     }
+}
+
+/// Reads a retry delay as a document's time: text jiff reads, above zero, with a day of 24 hours, as every day of UTC is.
+fn delay<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+where D: Deserializer<'de> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|found| match found.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())) {
+            Ok(length) if length.is_positive() => Ok(length.unsigned_abs()),
+            Ok(_) => Err(WorkerError::DelaySign { found }),
+            Err(source) => Err(WorkerError::Delay { found, source }),
+        })
+        .transpose()
+        .map_err(D::Error::custom)
 }

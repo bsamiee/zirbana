@@ -311,13 +311,13 @@ Code inside an app cannot be a declaration, so it has a library of its own. Its 
 - Nothing here depends on the engine: a program with no backend uses workers alone
 - Layers [04] and [05] are all a new language costs
 
-The binding contract is defined once, as serialized messages, each one JSON object:
+The binding contract is defined once, as serialized messages, each one JSON value:
 
 | [INDEX] | [MESSAGE]   | [CARRIES]                                                                                    |
 | :-----: | :---------- | :------------------------------------------------------------------------------------------- |
 |  [01]   | Envelope    | The store's own row (id as text, read count, enqueued time, headers) and its payload as JSON |
 |  [02]   | Poll result | Work, a cancel with its reason (`timeout` or `shutdown`), or a shutdown                      |
-|  [03]   | Complete    | Ok, retry after a delay, or fail without retry                                               |
+|  [03]   | Complete    | Completed, retry after a delay, or failed without retry                                      |
 |  [04]   | Send        | A payload with a dedup key and a delay                                                       |
 |  [05]   | Shutdown    | Two phases, with a grace period between them                                                 |
 

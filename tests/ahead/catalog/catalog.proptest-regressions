@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 87489cc53d1e5f0c35d94a86ca09b2bc6b7714aa5d1278a10b77212ea0cf8eb7 # shrinks to apps = [{"alpha": Postgres([])}]
+cc 897a1739b775dabc3f186703661ff41599cc8814c6844a337abbeafdf7fe4cda # shrinks to name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+cc 859521e194939f9d8950a5f808574ad3edc80ea5bde3a6fc526b9aaee179ccaf # shrinks to key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

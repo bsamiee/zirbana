@@ -248,6 +248,25 @@ pub(crate) struct Kind<'description> {
     pub(crate) field: &'description str,
 }
 
+/// How many things a field that refers to things of one kind holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Count {
+    One,
+    List,
+    /// A list of at least one.
+    Filled,
+}
+
+/// The kind of thing a field of this shape refers to, and how many it holds: none where it refers to no thing.
+pub(crate) fn referred<'read>(read: &'read Description<'_>, shape: &Shape<'_>) -> Option<(&'read Kind<'read>, Count)> {
+    let (identity, count) = match shape {
+        Shape::Named(identity) => (identity, Count::One),
+        Shape::List { item, filled } if let Shape::Named(identity) = &item.shape => (identity, if *filled { Count::Filled } else { Count::List }),
+        Shape::Null | Shape::Text | Shape::Count | Shape::Word(_) | Shape::List { item: _, filled: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) => return None,
+    };
+    read.identities.get(*identity).map(|kind| (kind, count))
+}
+
 /// The description as each generator reads it.
 #[derive(Debug)]
 pub(crate) struct Description<'description> {

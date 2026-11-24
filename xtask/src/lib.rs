@@ -55,9 +55,14 @@ struct Manifest {
 
 /// Runs `command` over the repository at `root`, against each file the Rust types state there.
 pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
+    type Generator = fn(&serde_json::Value) -> Result<Vec<(PathBuf, String)>, CodegenError>;
     let (description, typescript) = (schemars::schema_for!(Document), Path::new("packages/javascript/zirbana"));
-    let mut wanted = iter::once((PathBuf::from("zirbana.schema.json"), format!("{:#}\n", description.as_value())))
-        .chain(zirbana_codegen::typescript::builders::modules(description.as_value())?.into_iter().map(|(path, text)| (typescript.join(path), text)));
+    let packages: [(&Path, Generator); 2] = [(typescript, zirbana_codegen::typescript::builders::modules), (Path::new("packages/python/zirbana"), zirbana_codegen::python::builders::modules)];
+    let generated = packages
+        .into_iter()
+        .map(|(package, generator)| generator(description.as_value()).map(|modules| modules.into_iter().map(|(path, text)| (package.join(path), text))))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut wanted = iter::once((PathBuf::from("zirbana.schema.json"), format!("{:#}\n", description.as_value()))).chain(generated.into_iter().flatten());
     match command {
         Command::Write => wanted.try_for_each(|(path, text)| {
             let path = root.join(path);

@@ -1,4 +1,4 @@
-//! Decisions of the worker: what follows each outcome and the retry delay, the renewals of a lease, and the slots of a cron expression in UTC.
+//! Decisions of the worker: what follows each outcome and the retry delay, the renewals of a lease, the slots of a cron expression in UTC, and the order of shutdown.
 
 use core::error::Error;
 use core::num::NonZero;
@@ -7,7 +7,7 @@ use core::time::Duration;
 use proptest::prelude::{ProptestConfig, Strategy, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::test_runner::FileFailurePersistence;
 use rstest::rstest;
-use zirbana_worker::{Cron, CronError, Direction, LEASE, Next, Outcome, Retry, Timestamp, WorkerError, next, renewals, slot};
+use zirbana_worker::{Cron, CronError, Direction, LEASE, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
 
 #[rstest]
 #[case::first_failure(1, Duration::from_secs(300), Duration::from_secs(1))]
@@ -22,7 +22,7 @@ use zirbana_worker::{Cron, CronError, Direction, LEASE, Next, Outcome, Retry, Ti
 #[case::last_attempt_below_the_most_attempts(u32::MAX - 1, Duration::from_secs(300), Duration::from_secs(300))]
 fn retry_delay_doubles_from_one_second_up_to_its_cap(#[case] attempt: u32, #[case] cap: Duration, #[case] want: Duration) -> Result<(), Box<dyn Error>> {
     let retry = Retry { attempts: NonZero::<u32>::MAX, cap };
-    assert_eq!(next(&retry, NonZero::try_from(attempt)?, Outcome::Retry(None)), Next::Delayed(want));
+    assert_eq!(next(&retry, NonZero::try_from(attempt)?, Outcome::Retry { delay: None }), Next::Delayed(want));
     Ok(())
 }
 
@@ -38,7 +38,7 @@ proptest! {
     #[test]
     fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(first in attempts(), second in attempts(), cap in caps()) {
         let (earlier, later) = (first.min(second), first.max(second));
-        let delays = [NonZero::<u32>::MIN, earlier, earlier.saturating_add(1), later].map(|attempt| next(&Retry { attempts: NonZero::<u32>::MAX, cap }, attempt, Outcome::Retry(None)));
+        let delays = [NonZero::<u32>::MIN, earlier, earlier.saturating_add(1), later].map(|attempt| next(&Retry { attempts: NonZero::<u32>::MAX, cap }, attempt, Outcome::Retry { delay: None }));
         prop_assert!(
             matches!(delays, [Next::Delayed(start), Next::Delayed(delay), Next::Delayed(following), Next::Delayed(last)]
                 if start == Duration::from_secs(1).min(cap) && following == delay.checked_mul(2).map_or(cap, |doubled| doubled.min(cap)) && delay <= last && last <= cap),
@@ -51,16 +51,16 @@ proptest! {
 #[case::completed_on_its_first_attempt(1, Outcome::Completed, Next::Removed)]
 #[case::completed_on_its_last_attempt(5, Outcome::Completed, Next::Removed)]
 #[case::completed_past_its_attempts(6, Outcome::Completed, Next::Removed)]
-#[case::retry_asked_with_no_delay(1, Outcome::Retry(Some(Duration::ZERO)), Next::Delayed(Duration::ZERO))]
-#[case::retry_asked_below_attempts(1, Outcome::Retry(Some(Duration::from_secs(10))), Next::Delayed(Duration::from_secs(10)))]
-#[case::retry_asked_past_the_cap(4, Outcome::Retry(Some(Duration::from_mins(10))), Next::Delayed(Duration::from_mins(10)))]
-#[case::retry_asked_at_attempts(5, Outcome::Retry(Some(Duration::from_secs(10))), Next::Dead)]
-#[case::retry_asked_past_attempts(6, Outcome::Retry(Some(Duration::from_secs(10))), Next::Dead)]
-#[case::thrown_on_its_first_attempt(1, Outcome::Retry(None), Next::Delayed(Duration::from_secs(1)))]
-#[case::thrown_at_attempts(5, Outcome::Retry(None), Next::Dead)]
-#[case::thrown_past_the_default_cap(10, Outcome::Retry(None), Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, ..Retry::default() })]
-#[case::thrown_with_one_attempt(1, Outcome::Retry(None), Next::Dead, Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
-#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry(None), Next::Dead, Retry { attempts: NonZero::<u32>::MAX, ..Retry::default() })]
+#[case::retry_asked_with_no_delay(1, Outcome::Retry { delay: Some(Duration::ZERO) }, Next::Delayed(Duration::ZERO))]
+#[case::retry_asked_below_attempts(1, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Delayed(Duration::from_secs(10)))]
+#[case::retry_asked_past_the_cap(4, Outcome::Retry { delay: Some(Duration::from_mins(10)) }, Next::Delayed(Duration::from_mins(10)))]
+#[case::retry_asked_at_attempts(5, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead)]
+#[case::retry_asked_past_attempts(6, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead)]
+#[case::thrown_on_its_first_attempt(1, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(1)))]
+#[case::thrown_at_attempts(5, Outcome::Retry { delay: None }, Next::Dead)]
+#[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, ..Retry::default() })]
+#[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead, Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
+#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead, Retry { attempts: NonZero::<u32>::MAX, ..Retry::default() })]
 #[case::failed_on_its_first_attempt(1, Outcome::Failed, Next::Dead)]
 fn outcome_and_attempt_decide_what_follows(#[case] attempt: u32, #[case] outcome: Outcome, #[case] want: Next, #[case(default)] retry: Retry) -> Result<(), Box<dyn Error>> {
     assert_eq!(next(&retry, NonZero::try_from(attempt)?, outcome), want);
@@ -177,4 +177,21 @@ fn cron_expression_of_other_than_five_fields_is_refused_with_its_text_and_count(
 fn refused_cron_expression_names_its_text_and_the_parser_error(#[case] expression: &str, #[case] kind: fn(&CronError) -> bool) {
     let got = expression.parse::<Cron>();
     assert!(matches!(&got, Err(WorkerError::Cron { expression: refused, source }) if refused == expression && kind(source)), "{got:?}");
+}
+
+#[rstest]
+#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], &[Poll::Shutdown])]
+#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], &[Poll::Shutdown])]
+#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], &[])]
+#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], &[])]
+#[case::work_running_as_its_grace_ends(
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+    &["18", "17"],
+    &[Poll::Cancel { id: "18", reason: Reason::Shutdown }, Poll::Cancel { id: "17", reason: Reason::Shutdown }, Poll::Shutdown],
+)]
+#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], &[Poll::Cancel { id: "17", reason: Reason::Shutdown }, Poll::Shutdown])]
+#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], &[Poll::Cancel { id: "17", reason: Reason::Shutdown }, Poll::Shutdown])]
+fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_ends_last(#[case] grace: Duration, #[case] elapsed: Duration, #[case] running: &[&str], #[case] want: &[Poll<&str>]) {
+    assert_eq!(shutdown(grace, elapsed, running.iter().copied()).collect::<Vec<_>>(), want, "{running:?} at {elapsed:?} of {grace:?}");
 }

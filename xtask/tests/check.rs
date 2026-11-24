@@ -1,4 +1,5 @@
-//! `check` over a tree `write` produced: a fresh tree passes, every stale file fails naming itself, and a package version apart from the workspace's fails naming the manifest.
+//! `check` over a tree `write` produced: a fresh tree passes, every stale file of the description, TypeScript, or Python fails naming itself,
+//! and a package version apart from the workspace's fails naming the manifest.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ const WORKSPACE: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = "packages/javascript/zirbana/package.json";
 const DESCRIPTION: &str = "zirbana.schema.json";
 const BUILDERS: &str = "packages/javascript/zirbana/src/generated/zirbana.ts";
+const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
 
 /// A tree of this case alone, emptied first, holding a package manifest at `version` and every file `write` writes.
 fn written(case: &str, version: &str) -> Result<PathBuf, XtaskError> {
@@ -32,6 +34,8 @@ fn tree_write_produced_passes_check() -> Result<(), XtaskError> {
 #[case::builders_edited("builders-edited", &[(BUILDERS, Some("export function backend() {}\n"))])]
 #[case::builders_missing("builders-missing", &[(BUILDERS, None)])]
 #[case::both_edited("both-edited", &[(DESCRIPTION, Some("{}\n")), (BUILDERS, Some("export function backend() {}\n"))])]
+#[case::python_builders_edited("python-builders-edited", &[(PYTHON, Some("def backend(): ...\n"))])]
+#[case::python_builders_missing("python-builders-missing", &[(PYTHON, None)])]
 fn stale_files_fail_check_naming_each(#[case] case: &str, #[case] edits: &[(&str, Option<&str>)]) -> Result<(), XtaskError> {
     let root = written(case, WORKSPACE)?;
     edits.iter().try_for_each(|(path, text)| match text {

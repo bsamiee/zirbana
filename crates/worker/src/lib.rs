@@ -4,5 +4,5 @@
 mod decisions;
 
 pub use croner::{CronError, Direction};
-pub use decisions::{Cron, LEASE, Next, Outcome, Retry, WorkerError, next, renewals, slot};
+pub use decisions::{Cron, LEASE, Next, Outcome, Poll, Reason, Retry, WorkerError, next, renewals, shutdown, slot};
 pub use jiff::Timestamp;

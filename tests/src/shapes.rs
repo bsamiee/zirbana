@@ -349,7 +349,7 @@ fn container_whose_lifetime_admits_its_restart_is_kept(#[case] lifetime: &str, #
 #[case::on_linux(System::Linux, Supervisor::Systemd)]
 fn daemon_naming_a_user_under_a_stated_user_scope_is_refused_once_where_it_resolves(#[case] system: System, #[case] supervisor: Supervisor) -> Result<(), Box<dyn core::error::Error>> {
     let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]}"#;
-    let want = Refusal::Daemon { daemon: Id { name: Name::try_new("sync")? }, field: Field::User, supervisor };
+    let want = Refusal::Unhonored { kind: Kind::Daemon, name: Name::try_new("sync")?, field: Field::User, supervisor };
     assert_eq!(resolved(&with_local(fields)?, system), Err(nev![want]), "DESIGN 08.3[06]: `user` is refused under user scope, stated or by default: {fields}");
     Ok(())
 }

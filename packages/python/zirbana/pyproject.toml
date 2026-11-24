@@ -8,6 +8,13 @@ description = "Declaring, test fixtures, CLI, engine"
 requires-python = ">=3.15"
 dynamic = ["version"]
 
+[dependency-groups]
+dev = ["pytest>=9.2.0", "ty>=0.0.109"]
+
 [tool.maturin]
 bindings = "bin"
 manifest-path = "../../../crates/zirbana/Cargo.toml"
+python-source = "python"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "../../../Cargo.toml" }] # The workspace version, which maturin builds into the package's metadata and `version` reads
