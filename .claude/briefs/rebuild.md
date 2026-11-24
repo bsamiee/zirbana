@@ -25,7 +25,7 @@ Limits:
 
 Tests follow the code. A test the rebuild breaks is rewritten to the new shape or deleted, a test that cannot fail is deleted, and each test you keep or write is seen red under one applied break, which you then undo.
 
-When the pass is done, run `cargo fmt --all`, then `cargo clippy -p <crate> --all-targets` and `cargo nextest run -p <crate>` for each crate you edited and each crate that uses it. Both end with no warning and no failure. You never run `git add`, `git commit`, `mise run gate`, or the census, and you leave your work uncommitted.
+When the pass is done, run three checks once, for each crate you edited: `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets`, and `cargo nextest run -p <crate>`, the last two also for each crate that uses it. Each ends with no warning and no failure. You never run a check over the whole workspace, `cargo dylint`, `cargo deny`, `mise run gate`, or the census: the session that directs you runs those once and sends you what they find. You never run `git add` or `git commit`, and you leave your work uncommitted.
 
 Report:
 
