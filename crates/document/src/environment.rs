@@ -334,7 +334,7 @@ pub(crate) fn kept<'environment>(
 pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ {
     let Document { schema: _, backend: _, account, local: _, apps, environments } = document;
     // The app a row of an environment names, or its refusal by that row: an app the backend does not declare, or one its `apps` leaves out.
-    let found = move |environment: &Environment, subject: &Subject, app: &_| -> Result<&App, Refusal> {
+    let found = move |environment: &Environment, subject: &Subject, app: &Id<{ Kind::App }>| -> Result<&App, Refusal> {
         let declared =
             apps.iter().find(|declared| declared.id == *app).ok_or_else(|| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(Subject::Backend) })?;
         let runs = environment.apps.as_ref().is_none_or(|runs| runs.contains(app));

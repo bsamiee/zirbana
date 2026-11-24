@@ -320,7 +320,7 @@ all = { level = "deny", priority = -1 } # Broken and private intra-doc links, mi
 # --- [DYLINT]
 
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "1c415169e807680633ddfe0a79ce7fb48ebbaa54", pattern = "tools/dylint" }]
+libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "804eb3ecb3251669e0792daef3d76d6eca4a9969", pattern = "tools/dylint" }]
 
 # --- [PROFILES] -------------------------------------------------------------------------
 

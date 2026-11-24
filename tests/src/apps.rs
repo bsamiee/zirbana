@@ -1,7 +1,7 @@
 //! Shapes of an app: what a writer states under `apps` decodes into the model unchanged, and what a document alone breaks is refused by its subject.
 
-use core::iter;
 use core::num::NonZero;
+use core::{assert_matches, iter};
 use std::collections::BTreeMap;
 
 use jiff::ToSpan as _;
@@ -256,7 +256,7 @@ fn reference_outside_the_rule_is_refused_as_written(#[case] reference: &str) {
 fn image_without_a_digest_is_refused_at_its_reference_as_its_refusal_alone() {
     let want = "apps[0].source.image.reference: `legacy:1.4` is not an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits at line ";
     let printed = &golden(&document(r#"[{"id":"app:legacy","source":{"image":{"reference":"legacy:1.4"}}}]"#));
-    assert!(matches!(printed, Err(error) if error.to_string().starts_with(want)), "the path and the refusal, nothing between: {printed:?}");
+    assert_matches!(printed, Err(error) if error.to_string().starts_with(want), "the path and the refusal, nothing between: {printed:?}");
 }
 
 #[test]

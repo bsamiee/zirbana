@@ -3,6 +3,7 @@
 //! Every module of this crate reads a document's text through `golden` and `checked` here, and asserts what a check refuses through
 //! `assert_refusals` and where a decode is refused through `assert_refused_at`.
 
+use core::assert_matches;
 use core::fmt::Debug;
 
 use nonempty_collections::{NEVec, nebts};
@@ -40,7 +41,7 @@ where T: Debug {
 pub(crate) fn assert_refused_at<T>(text: &str, decode: impl FnOnce(&str) -> Result<T, DocumentError>, path: &str, context: &str)
 where T: Debug {
     let decoded = &decode(text);
-    assert!(matches!(decoded, Err(DocumentError::Shape(error)) if error.path().to_string() == path), "{context}: {text}\n  got:  {decoded:?}\n  want: refused at {path}");
+    assert_matches!(decoded, Err(DocumentError::Shape(error)) if error.path().to_string() == path, "{context}: {text}\n  got:  {decoded:?}\n  want: refused at {path}");
 }
 
 /// `name` of kind `kind`, as a refusal names it.
@@ -157,7 +158,7 @@ fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Re
 fn refused_name_is_printed_as_its_refusal_alone() {
     let want = "backend: `Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most at line 1 column 18";
     let printed = &golden(r#"{"backend":"Tools","schema":"<version>"}"#);
-    assert!(matches!(printed, Err(error) if error.to_string() == want), "the path, the refusal, and serde_json's place after the name's closing quote, nothing between: {printed:?}");
+    assert_matches!(printed, Err(error) if error.to_string() == want, "the path, the refusal, and serde_json's place after the name's closing quote, nothing between: {printed:?}");
 }
 
 #[rstest]

@@ -219,7 +219,7 @@ fn running_guest_is_restarted_for_each_stated_size_it_lacks(#[case] docker: Dock
 #[case::a_list("[4,6442450944]", ".", Category::Data)]
 fn status_the_planner_cannot_read_fails_at_its_path(#[case] printed: &str, #[case] path: &str, #[case] category: Category) {
     let refused = &guest(&docker(Some(4), Some(6 * GIB)), &running(printed));
-    assert!(matches!(refused, Err(error) if error.path().to_string() == path && error.inner().classify() == category), "status: {printed}, refused: {refused:?}");
+    assert_matches!(refused, Err(error) if error.path().to_string() == path && error.inner().classify() == category, "status: {printed}, refused: {refused:?}");
 }
 
 // --- [STEPS]
