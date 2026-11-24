@@ -1,1 +1,4 @@
-//! One Cargo package; fixtures holds golden documents.
+//! Tests of the workspace as one package: golden documents under `fixtures`, and the census of every crate.
+
+#[cfg(test)]
+mod census;

@@ -1,7 +1,8 @@
 [toolchain]
-channel = "1.100.0"
-components = ["rustfmt", "clippy"]
-targets = [
+channel    = "nightly-2026-11-17" # Nightly Rasm's dylint library builds on, both repositories move together
+profile    = "minimal"
+components = ["clippy", "rustfmt", "rust-analyzer", "rust-src", "llvm-tools", "rustc-dev"]
+targets    = [
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",

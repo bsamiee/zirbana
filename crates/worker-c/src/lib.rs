@@ -1,3 +1,3 @@
-//! The C interface over worker-core.
+//! The C interface over the worker crate.
 
-use zirbana_worker_core as _;
+use zirbana_worker as _;

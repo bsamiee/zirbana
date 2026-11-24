@@ -1,2 +1,36 @@
-edition = "2024"
-style_edition = "2024"
+# --- [RUSTFMT] --------------------------------------------------------------------------
+
+# --- [EDITION]
+
+edition       = "2024"
+style_edition = "2027"
+
+# --- [LAYOUT]
+
+fn_single_line       = true
+match_arm_blocks     = false
+max_width            = 200
+use_small_heuristics = "Max"
+where_single_line    = true
+
+# --- [IMPORTS]
+
+group_imports       = "StdExternalCrate"
+imports_granularity = "Module"
+
+# --- [ITEMS]
+
+format_macro_matchers    = true
+normalize_comments       = true
+normalize_doc_attributes = true
+use_field_init_shorthand = true
+
+# --- [LITERALS]
+
+float_literal_trailing_zero = "Always"
+hex_literal_case            = "Upper"
+
+# --- [CHECKS]
+
+error_on_line_overflow = true
+error_on_unformatted   = true

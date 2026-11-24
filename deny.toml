@@ -1,0 +1,48 @@
+# --- [ADVISORIES] -----------------------------------------------------------------------
+
+[advisories]
+unmaintained = "workspace"
+
+# --- [BANS] -----------------------------------------------------------------------------
+# Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate
+# that may name the row's crate in its manifest, and a row with none refuses the crate outright.
+
+[bans]
+multiple-versions      = "deny"
+wildcards              = "deny"
+allow-wildcard-paths   = true
+workspace-dependencies = { unused = "allow" }
+deny                   = [
+    # --- [DIRECTIONS]
+    { crate = "zirbana-types", wrappers = ["zirbana", "zirbana-catalog", "zirbana-codegen", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana", "zirbana-codegen", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana", "zirbana-codegen", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-resolver", wrappers = ["zirbana", "zirbana-tests"] },
+    { crate = "zirbana-planner", wrappers = ["zirbana", "zirbana-executor", "zirbana-tests"] },
+    { crate = "zirbana-executor", wrappers = ["zirbana", "zirbana-tests"] },
+    { crate = "zirbana-store", wrappers = ["zirbana", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-drivers", wrappers = ["zirbana", "zirbana-live-tests"] },
+    { crate = "zirbana-codegen", wrappers = ["zirbana", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-worker", wrappers = ["zirbana-worker-c", "zirbana-worker-napi", "zirbana-worker-py", "zirbana-tests"] },
+    # --- [EFFECTS]
+    { crate = "tokio", wrappers = ["zirbana", "zirbana-drivers", "zirbana-executor", "zirbana-store", "zirbana-worker", "zirbana-live-tests"], reason = "Pure crates hold no async runtime" },
+    # --- [REFUSED]
+    { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },
+    { crate = "chrono", reason = "jiff holds time" },
+    { crate = "time", reason = "jiff holds time" },
+    { crate = "git2", reason = "It runs no external filter, so a large-file-storage path stores wrongly" },
+    { crate = "openssl", reason = "rustls is the one TLS stack" },
+    { crate = "openssl-sys", reason = "rustls is the one TLS stack" },
+]
+
+# --- [LICENSES] -------------------------------------------------------------------------
+
+[licenses]
+allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "MPL-2.0", "Unicode-3.0", "Zlib"]
+private = { ignore = true }
+
+# --- [SOURCES] --------------------------------------------------------------------------
+
+[sources]
+unknown-git      = "deny"
+unknown-registry = "deny"

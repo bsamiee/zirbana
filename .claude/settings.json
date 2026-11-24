@@ -21,7 +21,7 @@
     "bgIsolation": "none"
   },
   "enabledPlugins": {
-    "function-hooks@rasm-local": true,
+    "function-hooks@rasm-local": false,
     "blender@rasm": true,
     "dotnet@rasm": true,
     "msbuild@rasm": true,

@@ -5,6 +5,9 @@ python = "3.15.2"
 uv = "0.13.8"
 dotnet = "11.0.100"
 
+[env]
+_.path = ["{{env.HOME}}/.cargo/bin"] # rustup's own cargo ahead of mise's shim, which fails inside the Git checkout of the lint library and reads no `rust-toolchain.toml`
+
 [tasks."dotnet:build"]
 description = "Build both .NET packages"
 run = "dotnet build packages/dotnet/Zirbana.slnx"
@@ -22,3 +25,13 @@ run = "uv build --wheel --package zirbana"
 description = "Write uv.lock of both Python packages"
 dir = "packages/python"
 run = "uv lock"
+
+[tasks.gate]
+description = "Every check a change passes before it lands: format, clippy, the shared lint library, bans, and tests with the census"
+run = [
+    "cargo fmt --all --check",
+    "cargo clippy --workspace --all-targets",
+    "cargo dylint --all --workspace --fail-on-no-libraries", # Without the flag dylint exits 0 when no library loads, and every custom lint passes unrun
+    "cargo deny check -A unused-wrapper -A license-not-encountered",
+    "cargo nextest run --workspace",
+]

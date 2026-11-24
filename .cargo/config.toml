@@ -1,2 +1,16 @@
 [alias]
 xtask = "run --package xtask --"
+
+[build]
+rustflags = ["-Zunstable-options", "--jobs-frontend=0"] # 0 is every core, each thread past the first waiting on a token of the jobserver cargo shares with every rustc
+
+[env]
+DYLINT_RUSTFLAGS = "-Zflatten-format-args=no"
+
+[resolver]
+feature-unification = "workspace"
+
+[unstable]
+checksum-freshness  = true
+feature-unification = true
+gc                  = true

@@ -2,14 +2,14 @@
 name = "zirbana-worker-c"
 version.workspace = true
 edition.workspace = true
-description = "The C interface over worker-core"
+description = "The C interface over the worker crate"
 publish = false
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-zirbana-worker-core.workspace = true
+zirbana-worker.workspace = true
 
 [lints]
 workspace = true

@@ -1,3 +1,3 @@
 //! Valkey streams, the default member of its category.
-
-mod machine;
+//!
+//! The `machine` form: an instance of its own with no eviction and an append-only file.

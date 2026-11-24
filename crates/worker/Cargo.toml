@@ -2,10 +2,12 @@
 name = "zirbana-worker"
 version.workspace = true
 edition.workspace = true
-description = "The Rust API over worker-core"
+description = "Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them"
+publish = false
 
-[dependencies]
-zirbana-worker-core.workspace = true
+[features]
+postgres = []
+valkey = []
 
 [lints]
 workspace = true

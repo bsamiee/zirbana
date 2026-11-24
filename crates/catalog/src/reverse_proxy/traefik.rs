@@ -1,3 +1,3 @@
 //! Traefik, the default member of its category.
-
-mod machine;
+//!
+//! The `machine` form: one instance per machine on ports 80 and 443.

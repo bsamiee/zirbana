@@ -16,4 +16,4 @@ mod lifetimes;
 mod mcp;
 mod session;
 
-fn main() {}
+const fn main() {}

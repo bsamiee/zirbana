@@ -1,0 +1,210 @@
+---
+source: tests/src/census.rs
+expression: members
+---
+{
+  "xtask": {
+    "dependencies": 4,
+    "files": 1,
+    "lines": 8,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 1,
+    "public": 0
+  },
+  "zirbana": {
+    "dependencies": 9,
+    "files": 16,
+    "lines": 45,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 1,
+    "public": 0
+  },
+  "zirbana-catalog": {
+    "dependencies": 1,
+    "files": 19,
+    "lines": 59,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-codegen": {
+    "dependencies": 3,
+    "files": 11,
+    "lines": 30,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-drivers": {
+    "dependencies": 2,
+    "files": 13,
+    "lines": 32,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-executor": {
+    "dependencies": 2,
+    "files": 1,
+    "lines": 4,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-live-tests": {
+    "dependencies": 0,
+    "files": 1,
+    "lines": 1,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-planner": {
+    "dependencies": 1,
+    "files": 1,
+    "lines": 3,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-providers": {
+    "dependencies": 1,
+    "files": 1,
+    "lines": 3,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-resolver": {
+    "dependencies": 3,
+    "files": 1,
+    "lines": 5,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-store": {
+    "dependencies": 1,
+    "files": 1,
+    "lines": 3,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-tests": {
+    "dependencies": 0,
+    "files": 2,
+    "lines": 134,
+    "structs": 2,
+    "enums": 1,
+    "variants": 4,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 11,
+    "public": 0
+  },
+  "zirbana-types": {
+    "dependencies": 0,
+    "files": 1,
+    "lines": 1,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-worker": {
+    "dependencies": 0,
+    "files": 5,
+    "lines": 12,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-worker-c": {
+    "dependencies": 1,
+    "files": 1,
+    "lines": 3,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-worker-napi": {
+    "dependencies": 1,
+    "files": 1,
+    "lines": 3,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  },
+  "zirbana-worker-py": {
+    "dependencies": 1,
+    "files": 1,
+    "lines": 3,
+    "structs": 0,
+    "enums": 0,
+    "variants": 0,
+    "traits": 0,
+    "aliases": 0,
+    "functions": 0,
+    "public": 0
+  }
+}

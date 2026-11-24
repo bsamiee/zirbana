@@ -5,4 +5,4 @@ use zirbana_codegen as _;
 use zirbana_providers as _;
 use zirbana_types as _;
 
-fn main() {}
+const fn main() {}

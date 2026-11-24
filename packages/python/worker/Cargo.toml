@@ -2,14 +2,14 @@
 name = "zirbana-worker-py"
 version.workspace = true
 edition.workspace = true
-description = "The PyO3 binding of the worker library over worker-core"
+description = "The PyO3 binding of the worker library over the worker crate"
 publish = false
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-zirbana-worker-core.workspace = true
+zirbana-worker.workspace = true
 
 [lints]
 workspace = true

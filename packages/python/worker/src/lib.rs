@@ -1,3 +1,3 @@
-//! The PyO3 binding of the worker library over worker-core.
+//! The PyO3 binding of the worker library over the worker crate.
 
-use zirbana_worker_core as _;
+use zirbana_worker as _;

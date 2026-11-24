@@ -260,7 +260,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [52]   | Identity and telemetry are categories outside the first build                                                                                                                    | Builder review, 2026-11-14       |
 |  [53]   | The PostgreSQL member uses no outside tool where the server does the job, and one tool each for queue, structure, backup, and pooling                                            | Owner, 2026-11-14                |
 |  [54]   | No name or structure of the repository is coined: each crate, folder, and file carries an ordinary name that named projects use                                                  | Owner, 2026-11-14                |
-|  [55]   | Crates are `types`, `resolver`, `planner`, `executor`, `drivers`, `catalog`, `providers`, `store`, `codegen`, the binary `zirbana`, `worker-core`, `worker`, and `worker-c`      | Architecture review, 2026-11-14  |
+|  [55]   | Crates are `types`, `resolver`, `planner`, `executor`, `drivers`, `catalog`, `providers`, `store`, `codegen`, the binary `zirbana`, `worker`, and `worker-c`                     | Architecture review, 2026-11-14  |
 |  [56]   | Language packages sit under `packages`, golden documents under `tests/fixtures`, live tests in `live-tests`, and the interface description is `zirbana.schema.json`              | Architecture review, 2026-11-14  |
 |  [57]   | Planning and execution are separate crates, and the traits of procedures sit in `types`                                                                                          | Architecture review, 2026-11-14  |
 |  [58]   | A build's input is the working tree as Git would commit it, written as one Git tree object whose id names it, and nothing is refused for being uncommitted or for its size       | Build-input research, 2026-11-14 |
@@ -268,6 +268,10 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [60]   | An app's paths are every manifest of the workspace, its root files, and the source of its closure, read with nothing kept by a consumer                                          | Build-input research, 2026-11-14 |
 |  [61]   | The product knows bases and nothing else of a consumer's build, and `build`, `cache`, and `env` of a source value are plain configuration a project states                       | Owner, 2026-11-14                |
 |  [62]   | A builder fetches a build's input with Git from the deploying computer, and Git is in a machine's baseline                                                                       | Build-input research, 2026-11-14 |
+|  [63]   | Every crate builds on one pinned nightly, the date Rasm's lint library builds on, and the worker crate with them                                                                 | Owner, 2026-11-24                |
+|  [64]   | The worker library is one crate, `worker`, and no `-core` crate exists                                                                                                           | Owner, 2026-11-24                |
+|  [65]   | A trial runs before the step that needs it, as a live test that stays                                                                                                            | Owner, 2026-11-24                |
+|  [66]   | A catalog member is one file until it has a second form                                                                                                                          | Owner, 2026-11-24                |
 
 Decision [08] places `scheduling` in the model and the schema from step [01] of `ARCHITECTURE.md` section 08, and builds the cluster driver and each member's cluster form at its last step. Until then a plan refuses `'cluster'` by name. Its reason is the owner's: adding a cluster to a model shaped without one is a refactor, and building its driver late is not.
 
@@ -295,18 +299,19 @@ Decisions [58] to [60] and [62] rest on `research/build-input.md`, and `DESIGN.m
 |  [02]   | `SHAPE.md`                          | End state as a consumer writes and runs it                               | Specification               |
 |  [03]   | `DESIGN.md`                         | Model: levels, catalog, images, lifetimes, daemons, reconciliation       | Specification               |
 |  [04]   | `ARCHITECTURE.md`                   | How this repository builds the product, and its trials                   | Specification               |
-|  [05]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                    | Reference                   |
-|  [06]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                    | Reference, 2026-11-13       |
-|  [07]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages         | Reference, 2026-11-14       |
-|  [08]   | `research/builder-review.md`        | How peers implement what this product builds, read from their source     | Reference, 2026-11-14       |
-|  [09]   | `research/postgres-19.md`           | What PostgreSQL 19 provides, and which tools run on it                   | Reference, 2026-11-14       |
-|  [10]   | `research/rust-architecture.md`     | How 31 Rust repositories lay out workspaces, crates, tests, and packages | Reference, 2026-11-14       |
-|  [11]   | `research/names.md`                 | How projects are named, and checks of candidate names                    | Reference, 2026-11-14       |
-|  [12]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on   | Reference, 2026-11-14       |
-|  [13]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust       | Reference, 2026-11-14       |
-|  [14]   | `research/iac-tools.md`             | Tools the engine could stand on                                          | Reference, verdict replaced |
-|  [15]   | `research/rasm-audit.md`            | One real project with the problems of section 03                         | Record                      |
-|  [16]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                  | Record, replaced by this    |
-|  [17]   | `research/ORIGIN.md`                | Owner's words that started this work                                     | Record, binds nothing       |
+|  [05]   | `STANDARD.md`                       | Rust standard: the gate, the crate ledger, and the lanes of work         | Specification               |
+|  [06]   | `research/backend-map.md`           | Every area and category of a backend, with candidates                    | Reference                   |
+|  [07]   | `research/engine-and-sdk.md`        | How one core serves many languages, and what to reuse                    | Reference, 2026-11-13       |
+|  [08]   | `research/packaging-and-workers.md` | How peers split packages, and how worker systems reach languages         | Reference, 2026-11-14       |
+|  [09]   | `research/builder-review.md`        | How peers implement what this product builds, read from their source     | Reference, 2026-11-14       |
+|  [10]   | `research/postgres-19.md`           | What PostgreSQL 19 provides, and which tools run on it                   | Reference, 2026-11-14       |
+|  [11]   | `research/rust-architecture.md`     | How 31 Rust repositories lay out workspaces, crates, tests, and packages | Reference, 2026-11-14       |
+|  [12]   | `research/names.md`                 | How projects are named, and checks of candidate names                    | Reference, 2026-11-14       |
+|  [13]   | `research/versions.md`              | Newest version and newer prerelease of each tool the product stands on   | Reference, 2026-11-14       |
+|  [14]   | `research/build-input.md`           | What a build's input is in peers, in Git, in BuildKit, and in Rust       | Reference, 2026-11-14       |
+|  [15]   | `research/iac-tools.md`             | Tools the engine could stand on                                          | Reference, verdict replaced |
+|  [16]   | `research/rasm-audit.md`            | One real project with the problems of section 03                         | Record                      |
+|  [17]   | `research/first-brief.md`           | Brief of 2026-11-12, whose sketches `SHAPE.md` replaces                  | Record, replaced by this    |
+|  [18]   | `research/ORIGIN.md`                | Owner's words that started this work                                     | Record, binds nothing       |
 
 Where two files disagree, a lower row yields to a higher one. Reference files rest mostly on pages read by research agents, and each lists what it could not verify.

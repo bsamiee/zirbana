@@ -79,7 +79,7 @@ Stages a document passes through, each one a crate or a module of the binary wit
 
 Resolve is where this product's value sits: defaults of each catalog member, choice of form per environment, placement on machines, and refusal of an option a form lacks. It is pure: same model in, same resources out, with no network call, so every rule of `DESIGN.md` is tested without a machine. `resolver` links no driver, and the compiler holds that. A part's version for that reason comes from the catalog of this release, never from a registry read, and a value that needs a machine fact (memory tuning of a part) is computed when its container starts.
 
-Planning is apart from execution, as Omicron and Polars keep them `[R]`: `planner` reads live state and names each change, a procedure among them, as data, and `executor` carries a plan out through drivers and looks each procedure up.
+Planning is apart from execution, as Omicron and Polars keep them `[R]`: `planner` takes live state as a value a driver read and names each change, a procedure among them, as data, and `executor` carries a plan out through drivers and looks each procedure up.
 
 Emit runs for each command that starts from a definition: `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect`. The engine keeps no copy of a document between commands, and an act by name finds its backend and its store by running the definition again. `sandbox`, a bare fixture, and `tend` run without a definition.
 
@@ -282,7 +282,7 @@ One version serves every package:
 - One task writes it into the other manifests
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job, and no release tool's configuration is carried
-- Two crates are published to crates.io, `zirbana-worker-core` and `zirbana-worker`, and every other crate states `publish = false`
+- One crate is published to crates.io, `zirbana-worker`, once a license is stated, since crates.io refuses a crate without one, and every other crate states `publish = false`
 
 ## [05]-[WORKER_LIBRARY]
 
@@ -290,13 +290,14 @@ Code inside an app cannot be a declaration, so it has a library of its own. Its 
 
 | [INDEX] | [LAYER]         | [WRITTEN]                        | [HOLDS]                                                                                     |
 | :-----: | :-------------- | :------------------------------- | :------------------------------------------------------------------------------------------ |
-|  [01]   | Core            | Once, in crate `worker-core`     | Poll and complete on serialized messages, leases, acknowledgment, the stores, and decisions |
+|  [01]   | Core            | Once, in crate `worker`          | Poll and complete on serialized messages, leases, acknowledgment, the stores, and decisions |
 |  [02]   | Rust API        | Once, in crate `worker`          | Typed queues, closures, and concurrency for a Rust program, over the core                   |
 |  [03]   | C interface     | Once, in crate `worker-c`        | The core for .NET and any other caller of a C interface                                     |
 |  [04]   | Binding         | Per language, beside its package | Node-API for Node, PyO3 for Python, and the C interface for .NET                            |
 |  [05]   | Idiomatic layer | Per language                     | Builder, dispatch, concurrency primitives, cancellation, sending, the trace span            |
 
-- Temporal and Apalis each split a core from the Rust API over it (`temporalio-sdk-core` and `temporalio-sdk`, `apalis-core` and `apalis`), and every binding uses the core alone `[R]`
+- The core and the Rust API over it are modules of one crate, `worker`, since no direction of use separates them, where Temporal and Apalis publish the two apart `[R]`
+- Every binding uses the core's serialized interface alone
 - The core does its own I/O, as Temporal's does `[P]`
 - Decisions (retry and backoff, lease schedule, dead-lettering, cron arithmetic, shutdown order) are one module of the core with no I/O, no clock, and no async runtime, tested alone
 - Stores are modules of the core: `postgres` and `valkey` behind Cargo features, and `memory` with none
@@ -358,14 +359,13 @@ zirbana
 │   ├── planner         # units, ordering, wanted against live
 │   ├── executor        # apply: carries out a plan through drivers, looks up procedures
 │   ├── drivers         # docker, machine, supervisor, vendor, network, ssh, git: a folder each, and fetch
-│   ├── catalog         # one folder per category, one folder per member, one file per form; bases
+│   ├── catalog         # one folder per category, one file per member until its second form; bases
 │   ├── providers       # one file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: OpenTofu state, ledger, credentials, locks, root key
 │   ├── codegen         # per language: builders of a declaring package, accessor
 │   ├── zirbana         # the binary: src/commands, check, session, mcp, lifetimes
-│   ├── worker-core     # poll and complete on serialized messages, stores, decisions
-│   ├── worker          # the Rust API over worker-core; published
-│   └── worker-c        # the C interface over worker-core
+│   ├── worker          # poll and complete on serialized messages, stores, decisions, the Rust API; published
+│   └── worker-c        # the C interface over worker
 ├── packages
 │   ├── javascript      # zirbana, worker (with its Node-API binding crate: Cargo.toml, src, src-js)
 │   ├── python          # zirbana, worker (with its PyO3 binding crate: Cargo.toml, src, python)
@@ -375,7 +375,7 @@ zirbana
 ├── xtask               # codegen and checks that need the Rust types
 ├── docs
 ├── zirbana.schema.json # generated, committed, checked in CI
-├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml  .cargo/config.toml
+├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml  deny.toml  .cargo/config.toml
 ├── mise.toml           # runtimes and tasks
 └── package.json  pnpm-workspace.yaml  pnpm-lock.yaml
 ```
@@ -389,19 +389,19 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 |  [03]   | `planner`     | Units, ordering, wanted against live                                                                              | Omicron `nexus-reconfigurator-planning`, `polars-plan`                      |
 |  [04]   | `executor`    | Apply through drivers                                                                                             | Omicron `nexus-reconfigurator-execution`, `polars-mem-engine`               |
 |  [05]   | `drivers`     | A folder per driver, the program a driver stands on inside that folder, and `fetch`                               | Vector `sinks`, `restate-metadata-providers`, diesel                        |
-|  [06]   | `catalog`     | Category folder, member folder, one file per form, and `bases` with one module per base                           | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs` |
+|  [06]   | `catalog`     | Category folder, a member as one file until its second form, and `bases` with one module per base | Biome and oxc rules, testcontainers-modules, nixpacks `providers/<lang>.rs` |
 |  [07]   | `providers`   | One file per vendor, with that provider's version and lock hashes                                                 | `restate-metadata-providers`, nixpacks `providers`, OpenTofu's own term     |
 |  [08]   | `store`       | Everything stored                                                                                                 | `restate-metadata-store`, `uv-state`, Omicron `ledger`                      |
 |  [09]   | `codegen`     | Builder generator and accessor writers, per language                                                              | `uniffi_bindgen`, `typeshare-core`                                          |
 |  [10]   | `zirbana`     | The binary, with one file per command under `src/commands`                                                        | `crates/uv`, `crates/ruff`, `crates/zed`                                    |
-|  [11]   | `worker-core` | What every binding uses                                                                                           | `temporalio-sdk-core`, `apalis-core`                                        |
-|  [12]   | `worker`      | The Rust API                                                                                                      | `temporalio-sdk`, `apalis`                                                  |
-|  [13]   | `worker-c`    | The C interface                                                                                                   | `temporalio-sdk-core-c-bridge`, `bitwarden-c`                               |
+|  [11]   | `worker`      | What every binding uses, and the Rust API over it                                                                 | `temporalio-sdk`, `apalis`                                                  |
+|  [12]   | `worker-c`    | The C interface                                                                                                   | `temporalio-sdk-core-c-bridge`, `bitwarden-c`                               |
 
 - A crate's folder drops the product's prefix and its package keeps it (`crates/types` is `zirbana-types`), as Restate and Temporal name theirs, and the binary is `zirbana`
 - A consumer's kind stays Vendor, and the crate is `providers`: in Rust "vendor" means vendored source
 - "Driver" is the infrastructure ecosystem's own word (Docker, Nomad), and "catalog" is platform engineering's word for a set of ready parts
-- A catalog member is a folder (`relational_database/postgres/`) with one file per form, named by the value that selects it: `machine`, `cluster`, or a vendor's name
+- A catalog member is one file (`relational_database/postgres.rs`) until it has a second form, and then a folder with one file per form, named by the value that selects it: `machine`, `cluster`, or a vendor's name
+- A product that fills two categories keeps what both members share, its pin and image, in one module both read, as Vector keeps `kafka.rs` beside `sources/kafka` and `sinks/kafka`
 - Category folders are named for the rows of `DESIGN.md` section 06.1, with `queue` and `stream` as two categories
 - Each base (`node`, `python`, `dotnet`, `rust`, `files`) is a module of `catalog/bases` with its pin file and its Dockerfile generator
 - `packages` is the ordinary folder for language packages (Biome, Rolldown, Rspack, Temporal's TypeScript SDK), and `javascript` is Turso's folder name
@@ -416,12 +416,14 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 - `mise.toml` holds Node, pnpm, Python, uv, and .NET, and it pins no OpenTofu: tests use the engine's fetched copy
 - Both pin this repository's own tools, and no consumer meets either
 - `cargo xtask` does the work that needs the Rust types: `zirbana.schema.json` and generated source, each with a check mode
+- `mise run gate` runs every check a change passes before it lands, and `STANDARD.md` states each one
 - `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does `[B]`
 - The pnpm workspace sits at the repository root, as Biome, Rolldown, oxc, and Rspack keep theirs `[B]`
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker, stated once its binding exists
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
 - Precedent: Biome runs `just` with `xtask` crates for codegen, Restate's `xtask` writes its config schema and docs, and Temporal's sdk-dotnet runs mise tasks `[B]`
-- The repository holds no license file, no `deny.toml`, and no release tool's configuration
+- The repository holds no license file and no release tool's configuration
+- `deny.toml` states which crate may name which dependency, so section 06.3 is a check
 
 ### [06.3]-[CRATE_DIRECTIONS]
 
@@ -448,15 +450,14 @@ flowchart BT
     zirbana --> executor
     zirbana --> drivers
     zirbana --> codegen
-    worker["worker"] --> core["worker-core"]
-    c["worker-c"] --> core
-    node["Node-API binding"] --> core
-    python["PyO3 binding"] --> core
+    c["worker-c"] --> worker["worker"]
+    node["Node-API binding"] --> worker
+    python["PyO3 binding"] --> worker
 ```
 
 - `zirbana` uses every engine crate, and the diagram draws its direct edges to the top of each chain
 - The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
-- `catalog` and `providers` link no crate that does I/O, stated as a rule of their manifests
+- `catalog` and `providers` link no crate that does I/O, which `deny.toml` checks
 - A plan names a procedure as data, and `executor` looks it up
 - `xtask` uses `types`, `catalog`, `providers`, and `codegen`
 - No worker crate uses an engine crate and the reverse, and the `tests` package alone may use both
@@ -484,7 +485,7 @@ Conventions inside a crate `[R]`:
 - A module is `name.rs` with a `name/` folder, and no `mod.rs` exists, as Zed, Materialize, and rust-analyzer keep theirs
 - `lib.rs` holds crate docs, module declarations, and re-exports
 - Files are grouped by concern, never one type per file
-- Each crate has one error type with `thiserror`, and `anyhow` appears in the binary alone
+- Each crate has one error type with `thiserror`, the binary among them, and no crate uses `anyhow`
 - `build.rs` exists only for napi-build and the C header
 - Generated files carry a header comment, sit apart from hand-written ones, and are marked `linguist-generated` in `.gitattributes`
 - Golden documents are snapshots under `insta`
@@ -507,7 +508,7 @@ What code and configuration of this repository are shaped for on 2026-11-14, fro
 
 | [INDEX] | [THING]                | [SHAPED_FOR]                                       | [STANDING]                                                                              | [SHAPE_IT_GIVES]                                                                                                                                |
 | :-----: | :--------------------- | :------------------------------------------------- | :-------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Rust                   | 1.100.0, edition 2024                              | Stable, 2026-11-12                                                                      | Resolver 3, filled `[workspace.lints]`, and an exact channel in `rust-toolchain.toml`                                                           |
+|  [01]   | Rust                   | Nightly, edition 2024                              | `nightly-2026-11-17`, the date Rasm's lint library builds on                            | Resolver 3, `[workspace.lints]` at deny, feature gates per crate, and a dated channel in `rust-toolchain.toml`                                  |
 |  [02]   | TypeScript             | 7.1                                                | Beta, 2026-10-20                                                                        | The binary is `tsc`, defaults are `strict`, `module: esnext`, and `types: []`, and the compiler API is `typescript/sync` and `typescript/async` |
 |  [03]   | Node                   | 26                                                 | `26.13.1`, LTS since 2026-10-28: a runtime of a consumer's app                          | Type stripping with erasable syntax only, and Node-API 10                                                                                       |
 |  [04]   | Bun                    | 1.4                                                | Stable                                                                                  | None, and Deno is no target: its runtime development ends, announced 2026-10-09                                                                 |
@@ -556,14 +557,15 @@ Trials come first, and each later step ends with something a consumer can use:
 |  [07]   | Breadth             | Python and C# declaring, nginx and other second members, hosted forms, major upgrades, Rust declaring                                                                                                                                      | Declare in a second language, and choose among members and forms |
 |  [08]   | Cluster             | Cluster driver, K3s baseline, cluster form of each member                                                                                                                                                                                  | Change one word to run on a cluster                              |
 
-- Step [00] comes first because a failed trial changes a design, and no code is built on an untried claim
+- A trial runs before the step that needs it, as a case of `live-tests` that stays, so no code is built on an untried claim and none is written to be thrown away
+- Step [00] holds the one trial that can change the model before `types` exists
 - Step [01] is checked through golden documents: one definition per case, each with the document it must print
 - Step [02] comes before machines because it proves the hardest promise, one declaration on every computer, with no account anywhere
 - Step [04] is run from a laptop, since a first apply has no CI identity, as `DESIGN.md` section 13 states
 - The model and `types` carry `scheduling` and its two words from step [01], and forms that each own their resources and procedures leave room for a cluster form
 - Step [08] is last because adding a cluster to a model shaped without one is a refactor, and building its driver late is not
 - Until step [08], a plan refuses `scheduling: 'cluster'` by name, as it refuses any form a member lacks
-- The worker library is a parallel track from step [02] on, as section 05 states: `worker-core` and `worker`, then `worker-c` and the Node, Python, and .NET bindings
+- The worker library is a parallel track from step [02] on, as section 05 states: `worker`, then `worker-c` and the Node, Python, and .NET bindings
 - Tests run against real Docker through this product's own fixtures, and no driver is replaced by a fake
 
 ## [09]-[TRIALS]
@@ -572,21 +574,21 @@ The one list of what only running code settles. Each is a small trial, done befo
 
 | [INDEX] | [CLAIM]                                                                                                          | [TRIAL]                                                                                                                                                       | [STEP] |
 | :-----: | :--------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ | :----: |
-|  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit      | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`                                      |  [00]  |
+|  [01]   | Engine binary arrives through each package manager with no install script, under each registry's size limit      | Clean Mac and Linux, installed by npm, pnpm, uv, and dotnet, with the native file found on Linux and under `dotnet test`                                      ||  [01]  |
 |  [02]   | The config hash of a Docker object has one frozen canonical byte form                                            | Golden hashes compared across two builds of the engine, then one container changed by hand, planned, and seen                                                 |  [00]  |
-|  [03]   | The session process removes what a killed caller leaves                                                          | A test runner's whole process group killed and its fixtures seen removed, then the session process killed too and `tend` seen removing                        |  [00]  |
-|  [04]   | The store's lock by conditional write holds on the chosen bucket                                                 | State in one bucket of a store that is not AWS, with two runs at once and one refused by `If-None-Match`                                                      |  [00]  |
-|  [05]   | Engine drives `tofu` from generated JSON with a local backend, state copied from and to the store, encrypted     | One DNS record and one rented machine created, drifted, and corrected                                                                                         |  [00]  |
-|  [06]   | One `russh` client reaches Docker's socket through a forwarded stream and carries a registry by remote forward   | One container run and one image pulled on a machine through `bollard`'s custom transport                                                                      |  [00]  |
-|  [07]   | `tailscaled` in userspace mode reaches a machine from CI with no stored key                                      | One command run on one machine, and one image-sized transfer with its throughput measured                                                                     |  [00]  |
-|  [08]   | One Rust core binds into Node, Python, and .NET                                                                  | One queue handler through Node-API, PyO3 under both ABIs, and the C interface                                                                                 |  [00]  |
-|  [09]   | Each base image loads the worker library's native module                                                         | One handler run in the image of each base, on glibc and on musl                                                                                               |  [00]  |
-|  [10]   | pgmq, pgschema, pgBackRest, and PgBouncer each run on `19rc2`                                                    | One send and read, one structure diff and apply with a change that loses data named, one backup with verify and restore, one pooled and one direct connection |  [00]  |
-|  [11]   | pgschema handles syntax that only PostgreSQL 19 has                                                              | One structure folder that uses such syntax, diffed and applied                                                                                                |  [00]  |
-|  [12]   | The PostgreSQL image builds from the official `19rc2` image with PGDG packages, on both architectures            | One image with the four confirmed extensions, each created in a database                                                                                      |  [00]  |
-|  [13]   | A pnpm workspace app with a shared package builds through the engine's Docker client                             | An in-memory Dockerfile, cache mounts, and the snapshot fetched with Git, on Colima and on Linux                                                              |  [00]  |
-|  [14]   | `pnpm deploy` yields a runnable app from a real workspace                                                        | One app of a workspace deployed and started                                                                                                                   |  [00]  |
-|  [15]   | Builds of identical input compare equal by input hash                                                            | Two builds of one tree, with hashes compared and digests recorded                                                                                             |  [00]  |
+|  [03]   | The session process removes what a killed caller leaves                                                          | A test runner's whole process group killed and its fixtures seen removed, then the session process killed too and `tend` seen removing                        ||  [02]  |
+|  [04]   | The store's lock by conditional write holds on the chosen bucket                                                 | State in one bucket of a store that is not AWS, with two runs at once and one refused by `If-None-Match`                                                      ||  [04]  |
+|  [05]   | Engine drives `tofu` from generated JSON with a local backend, state copied from and to the store, encrypted     | One DNS record and one rented machine created, drifted, and corrected                                                                                         ||  [04]  |
+|  [06]   | One `russh` client reaches Docker's socket through a forwarded stream and carries a registry by remote forward   | One container run and one image pulled on a machine through `bollard`'s custom transport                                                                      ||  [04]  |
+|  [07]   | `tailscaled` in userspace mode reaches a machine from CI with no stored key                                      | One command run on one machine, and one image-sized transfer with its throughput measured                                                                     ||  [05]  |
+|  [08]   | One Rust core binds into Node, Python, and .NET                                                                  | One queue handler through Node-API, PyO3 under both ABIs, and the C interface                                                                                 ||  [02]  |
+|  [09]   | Each base image loads the worker library's native module                                                         | One handler run in the image of each base, on glibc and on musl                                                                                               ||  [02]  |
+|  [10]   | pgmq, pgschema, pgBackRest, and PgBouncer each run on `19rc2`                                                    | One send and read, one structure diff and apply with a change that loses data named, one backup with verify and restore, one pooled and one direct connection ||  [03]  |
+|  [11]   | pgschema handles syntax that only PostgreSQL 19 has                                                              | One structure folder that uses such syntax, diffed and applied                                                                                                ||  [03]  |
+|  [12]   | The PostgreSQL image builds from the official `19rc2` image with PGDG packages, on both architectures            | One image with the four confirmed extensions, each created in a database                                                                                      ||  [03]  |
+|  [13]   | A pnpm workspace app with a shared package builds through the engine's Docker client                             | An in-memory Dockerfile, cache mounts, and the snapshot fetched with Git, on Colima and on Linux                                                              ||  [04]  |
+|  [14]   | `pnpm deploy` yields a runnable app from a real workspace                                                        | One app of a workspace deployed and started                                                                                                                   ||  [04]  |
+|  [15]   | Builds of identical input compare equal by input hash                                                            | Two builds of one tree, with hashes compared and digests recorded                                                                                             ||  [04]  |
 |  [16]   | One annotated shape generates TypeScript builders, and generated Python builders print the same golden documents | One part with options, generated in both and compared                                                                                                         |  [01]  |
 |  [17]   | maturin builds the `zirbana` wheel and its source distribution from a manifest outside the package's folder      | One wheel and one source distribution built and installed                                                                                                     |  [01]  |
 |  [18]   | Colima runs cleanly under launchd in foreground                                                                  | One Mac, restart, sleep, and wake                                                                                                                             |  [02]  |
@@ -597,10 +599,10 @@ The one list of what only running code settles. Each is a small trial, done befo
 |  [23]   | A builder on a machine fetches a snapshot ref with Git through the SSH forward, and a second fetch is small      | A first build and a second after one changed file, on a large repository, with each fetch measured                                                            |  [04]  |
 |  [24]   | Each base's build fits the smallest machine                                                                      | Peak memory of one build per base, measured there                                                                                                             |  [04]  |
 |  [25]   | Builds in CI are fast with a registry cache                                                                      | Cold and warm build times of one app per base                                                                                                                 |  [05]  |
-|  [26]   | The tree id that `gix` writes equals the one `git` writes                                                        | One repository with line-ending settings, a large-file-storage path, a clean filter, symlinks, and an executable bit, with the `git` program as fallback      |  [00]  |
-|  [27]   | A laptop with uncommitted work and a shallow CI clone of that same content give one tree id                      | Both snapshots written, and their ids compared                                                                                                                |  [00]  |
-|  [28]   | Each base's closure is right on a large workspace                                                                | One app per base built from its closure's paths alone                                                                                                         |  [00]  |
-|  [29]   | Each base's closure is read with Docker alone, and a static reading equals the tool's own                        | `uv export --only-emit-local` and `dotnet msbuild -getItem` in a container, and pnpm and Cargo manifests against `pnpm ls` and `cargo metadata`               |  [00]  |
+|  [26]   | The tree id that `gix` writes equals the one `git` writes                                                        | One repository with line-ending settings, a large-file-storage path, a clean filter, symlinks, and an executable bit, with the `git` program as fallback      ||  [04]  |
+|  [27]   | A laptop with uncommitted work and a shallow CI clone of that same content give one tree id                      | Both snapshots written, and their ids compared                                                                                                                ||  [04]  |
+|  [28]   | Each base's closure is right on a large workspace                                                                | One app per base built from its closure's paths alone                                                                                                         ||  [04]  |
+|  [29]   | Each base's closure is read with Docker alone, and a static reading equals the tool's own                        | `uv export --only-emit-local` and `dotnet msbuild -getItem` in a container, and pnpm and Cargo manifests against `pnpm ls` and `cargo metadata`               ||  [04]  |
 |  [30]   | One snapshot fetched by a laptop's daemon and by a CI runner's gives equal `COPY` keys                           | One app built on each from one snapshot over a shared registry cache, with the second build's `COPY` steps cached                                             |  [05]  |
-|  [31]   | A pathspec-limited snapshot gives each app's paths the tree ids a full one gives                                 | Both written on a large tree with a new file outside every app's paths, with ids and times compared                                                           |  [00]  |
+|  [31]   | A pathspec-limited snapshot gives each app's paths the tree ids a full one gives                                 | Both written on a large tree with a new file outside every app's paths, with ids and times compared                                                           ||  [04]  |
 |  [32]   | A stated `build` with a `cache` folder makes no release when nothing it reads changed                            | One such app built twice with a change elsewhere in the snapshot, the second build short and no release made                                                  |  [04]  |
