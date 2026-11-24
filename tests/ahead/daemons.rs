@@ -1,10 +1,10 @@
 //! The plan of the daemons of one environment on one host: each daemon `resolved` gives, the bytes its supervisor reads, and the status of its
 //! job, against every file the supervisor driver read, give one change per daemon's name, as data a driver carries out.
 //!
-//! Written ahead of its code from `DESIGN.md` sections 08.2 to 08.4, decisions [205], [233] to [235], [239] to [241], [405], [421], [430], and
-//! [431] of its section 16, rule [11] of `STANDARD.md` section 02, `research/phase-05-plan.md` section 03 row [06] and section 04.6, and the
-//! readings of `systemctl show` in `research/this-computer.md` section 07. The interface these tests call, in `zirbana_planner::supervisor`, with no
-//! file read or written, no job loaded, and no command run:
+//! Written ahead of its code from `DESIGN.md` sections 08.2 to 08.4, decisions [205], [233] to [235], [239] to [241], [383], [405], [421], [430],
+//! [431], and [441] of its section 16, rule [11] of `STANDARD.md` section 02, `research/phase-05-plan.md` section 03 row [06] and section 04.6, and
+//! the readings of `systemctl show` in `research/this-computer.md` section 07. The interface these tests call, in `zirbana_planner::supervisor`
+//! and `zirbana_document`, with no file read or written, no job loaded, and no command run:
 //! - `Rendered::{Launchd(Vec<u8>), Systemd(Unit)}`: what a host's supervisor reads for one daemon, the bytes `property_list` gives on a Mac or the
 //!   `Unit` that `unit` gives on Linux, deriving `Debug`
 //! - `planned(backend: &Name, environment: &Name, home: &Path, wanted: &[(Daemon<Keep>, Rendered, Status)], held: &BTreeMap<PathBuf, Vec<u8>>,
@@ -21,6 +21,10 @@
 //!   `Debug`, `PartialEq`, and `Eq`
 //! - `Own::Upload { name, file }` and `Own::Engine { version }` return to `Own` with this slice, `kept` placing them at `daemons/<name>/<file>` and
 //!   `engine/<version>/zirbana` of the engine's folder (decision [241])
+//! - `CommandLine { program: Program, arguments: Vec<String> }` and `Program::{Bare(String), Absolute(String)}` of `zirbana_document`, which
+//!   `Daemon::command` decodes into from its list's first item and the rest, with `Program: FromStr` refusing a program that is neither a name with
+//!   no `/` nor a path from `/` as `Refusal::Value { rule: Rule::Program, found }` of `zirbana_types`, and the schema of `command` still a list of
+//!   strings of one item at least (decision [441]); each derives `Debug`, `PartialEq`, and `Eq`
 //!
 //! Where each file sits (section 08.3 row [03], section 08.4 rows [01] and [02], decision [239]): a property list at
 //! `<home>/Library/LaunchAgents/<name>.plist` under user scope and `/Library/LaunchDaemons/<name>.plist` under system scope; a unit at
@@ -61,10 +65,10 @@ use proptest::collection::btree_set;
 use proptest::prelude::{prop_assert_eq, proptest};
 use proptest::test_runner::TestCaseError;
 use rstest::rstest;
-use zirbana_document::{Daemon, Document, DocumentError, Scope, decoded};
+use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program, Scope, decoded};
 use zirbana_planner::supervisor::{Change, Own, Rendered, Status, Unit, kept, planned, unit_status};
 use zirbana_resolver::{Keep, Resources, Os, resolved};
-use zirbana_types::Name;
+use zirbana_types::{Name, Refusal, Rule};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -456,6 +460,44 @@ fn systemctl_show_of_another_code_exit_or_text_fails_naming_its_command(#[case] 
 #[case::own_copy_under_system_scope(Scope::System, LINUX_HOME, Own::Engine { version: "1.4.2" }, "/var/lib/zirbana/engine/1.4.2/zirbana")]
 fn engine_keeps_an_upload_and_its_own_copy_under_its_folder(#[case] scope: Scope, #[case] home: &str, #[case] own: Own<'_>, #[case] want: &str) {
     assert_eq!(kept(scope, Path::new(home), own), PathBuf::from(want), "DESIGN [205], [241]: home {home}");
+}
+
+// --- [PROGRAM]
+
+/// A document of one daemon `sync` of this command, decoded, or the path of the field it is refused at.
+fn commanded(command: &str) -> Result<Document, String> {
+    local(&format!(r#"{{"id":"daemon:sync","command":{command}}}"#)).map_err(|error| match error {
+        DocumentError::Shape(source) => source.path().to_string(),
+        DocumentError::Rules(refusals) => format!("no field, and rules across fields: {refusals:?}"),
+    })
+}
+
+#[rstest]
+// A program holding `/` that does not begin with it is refused at its own item, and an argument at its own (DESIGN [383], [441]).
+#[case::path_from_a_folder_inside(r#"["bin/sync","a"]"#, "local.daemons[0].command[0]")]
+#[case::path_from_its_own_folder(r#"["./sync"]"#, "local.daemons[0].command[0]")]
+#[case::program_of_no_text(r#"[""]"#, "local.daemons[0].command[0]")]
+#[case::argument_that_is_no_text(r#"["sync",5]"#, "local.daemons[0].command[1]")]
+fn daemon_command_is_refused_at_the_item_at_fault(#[case] command: &str, #[case] path: &str) {
+    assert_eq!(commanded(command).map(|_| ()), Err(path.to_owned()), "command: {command}");
+}
+
+#[rstest]
+#[case::path_from_the_root(r#"["/opt/sync/sync","--x=./a"]"#, CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--x=./a".to_owned()] })]
+#[case::name_alone(r#"["sync"]"#, CommandLine { program: Program::Bare("sync".to_owned()), arguments: vec![] })]
+fn daemon_command_decodes_into_its_program_and_its_arguments(#[case] command: &str, #[case] want: CommandLine) -> Result<(), Box<dyn Error>> {
+    let got = commanded(command)?.local.and_then(|local| local.daemons.into_iter().next()).map(|daemon| daemon.command);
+    // DESIGN [441]: an argument holding `/` is kept as written, since the rule reads the program alone.
+    assert_eq!(got, Some(want), "command: {command}");
+    Ok(())
+}
+
+#[rstest]
+#[case::path_from_a_folder_inside("bin/sync")]
+#[case::path_from_its_own_folder("./sync")]
+#[case::program_of_no_text("")]
+fn program_neither_a_name_nor_a_path_from_the_root_is_refused(#[case] text: &str) {
+    assert_eq!(text.parse::<Program>(), Err(Refusal::Value { rule: Rule::Program, found: text.to_owned() }), "DESIGN [441]: program {text:?}");
 }
 
 // --- [PROPERTIES]

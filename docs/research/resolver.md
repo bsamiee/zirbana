@@ -51,7 +51,7 @@ What the specs place in `types` for the member interface:
 |  [08]   | Type ahead of its consumer | Refused: a type enters with the consumer that reads it, in that consumer's commit                          | STANDARD:35, CLAUDE.md:37     |
 
 - No line names the traits, their methods, or what a step of a procedure is: `ARCHITECTURE.md` states "a driver carries out each step" (ARCH:503) and no list of steps
-- Procedures have no consumer in phase [04]: `executor` carries out a plan from phase [06] on (STANDARD:144), where options, pins, and resources have the resolver as consumer in phase [04] (ARCH:502)
+- Procedures have no consumer in phase [04]: `executor` carries out a plan from phase [05] on and calls procedures from phase [06] on (decision [398]), while options, pins, and resources have the resolver as their consumer in phase [04] (ARCH:502)
 - `crates/types/src/lib.rs:1` states "the traits of procedures" in its crate doc, and the crate holds none on 2026-11-24
 - `crates/catalog/src` holds one doc-only file per member and per base on 2026-11-24, and `crates/resolver/src/lib.rs` holds three `use ... as _` lines alone
 

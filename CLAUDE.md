@@ -79,10 +79,10 @@ Dispatch:
 
 Phases:
 - Slices run in order where one reads another's types, and at once everywhere else, as section 06 of `docs/STANDARD.md` states
-- A phase is prepared in four steps, each started when the one before returns: an inventory two phases ahead, deeper research on each topic that inventory ranks, drafted decisions one phase ahead, and tests while its predecessor is built
-- Each step is handed every earlier finding that bears on its phase, named by file: research, decisions, audits of related code, and trials already run
+- A phase is prepared by four tasks, each started when the one before returns: an inventory two phases ahead, deeper research on each topic that inventory ranks, drafted decisions one phase ahead, and tests while its predecessor is built
+- Each preparing task is handed every earlier finding that bears on its phase, named by file: research, decisions, audits of related code, and trials already run
 - The directing session accepts drafted decisions into `docs/DESIGN.md`, and brings the owner only a choice that changes what a consumer writes or sees, with its research
-- A step starts only when its inputs are settled: no inventory of a phase whose predecessor's shape is still open, and no tests on an undecided gap
+- A preparing task starts only when its inputs are settled: no inventory of a phase whose predecessor's shape is still open, and no tests on an undecided gap
 - Front tasks of a prepared phase start the moment its predecessor's types are committed
 - A drafted decision enters `docs/DESIGN.md` where it changes what a consumer writes or sees or what two crates agree on, and a value a golden file fixes is recorded by that file alone
 - A trial of `docs/ARCHITECTURE.md` section 09 runs as a task of its own before the slice that rests on it

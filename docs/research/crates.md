@@ -1,6 +1,6 @@
 # [CRATES]
 
-Facts behind section 03 of `STANDARD.md`: which crate owns each concern of the code and the specs at its newest release, which members of a crate in use the code can call and does not, and which concerns hold no ledger row. Crates were read on 2026-11-24 from their published source at the newest release on crates.io, a prerelease included, and from the crates.io API for versions, dates, licenses, features, and dependencies. The code was read at commit `085500c` with the working tree's uncommitted changes. A crate row cites `file:line` from that crate's root, and a code row cites `path:line` from the repository root. `worker-contract.md` holds `sqlx`, `redis`, `backon`, `napi`, `pyo3`, `csbindgen`, `croner`, `jiff` durations, `tokio`, and `tokio-util` for the worker, and this file repeats none of it. The file records facts and decides nothing: no row picks a crate, closes a gap, or proposes a type.
+Facts behind section 03 of `STANDARD.md`: which crate owns each concern of the code and the specs at its newest release, which members of a crate in use the code can call and does not, and which concerns hold no ledger row. Crates were read on 2026-11-24 from their published source at the newest release on crates.io, a prerelease included, and from the crates.io API for versions, dates, licenses, features, and dependencies. The code was read at commit `085500c` with the working tree's uncommitted changes. A crate row cites `file:line` from that crate's root, and a code row cites `path:line` from the repository root. `worker-contract.md` holds `sqlx`, `redis`, `backon`, `napi`, `pyo3`, `csbindgen`, `croner`, `jiff` durations, `tokio`, and `tokio-util` for the worker, and this file repeats none of it. The file records facts and decides nothing: no row picks a crate, closes a gap, or proposes a type. Citations into `crates/types/src/app.rs`, `account.rs`, `document.rs`, `environment.rs`, and `local.rs`, and bare line numbers of those files, read the tree at `9bcbca3`, before commit `77f5231` moved them to `crates/document/src`.
 
 ## [01]-[LEDGER]
 
@@ -76,6 +76,9 @@ Members of a crate a manifest names that replace a hand-written form in the code
 - `nonempty-collections` 1.4.0 has optional `either`, `indexmap`, `itertools`, `rand`, and `serde` alone (`Cargo.toml:47` to `:67`), and no `schemars` feature
 - `fs-err` 3.3.2 has a `debug` feature that adds path facts to an error, and the workspace enables none
 - `serde_json` 1.0.154 has `preserve_order`, `raw_value`, `float_roundtrip`, `arbitrary_precision`, and `unbounded_depth`, and the workspace enables none
+- `serde_derive` 1.0.229 gives every struct a `visit_seq` but an untagged struct variant and a struct with a `flatten` field, and no attribute turns it off, so `serde_json` reads a record from `[` as from `{` (`src/de/struct_.rs:70-96`, `serde_json src/de.rs:1820-1858`)
+- Issue serde-rs/serde#1587 on that decode is open since 2019, pull request #2639 adding an attribute is unmerged since 2023, and `serde_with` 3.25.0 has no adapter that reads a struct from a map alone
+- `Object` of `types` refused every one of 213 lists put in place of the golden documents' objects, where the worker's `Message` and `Outcome`, `planner::colima`'s status record, and `codegen`'s and `xtask`'s records decode one
 
 ## [03]-[CONCERNS_WITHOUT_A_ROW]
 
