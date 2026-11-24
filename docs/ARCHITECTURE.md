@@ -280,6 +280,7 @@ How the engine binary arrives through each registry `[B]`:
 - One package with subpaths would bring that engine binary into every production image, since per-platform optional dependencies install with whatever imports them
 - NuGet refuses a tool package as a reference, and no .NET tool package exists here: `Zirbana` holds the engine as `Selenium.WebDriver` holds its Rust tool
 - Engine platform packages are three: macOS arm64, and Linux x64 and arm64, each one static musl build that runs on any libc
+- crates.io refuses a `.crate` over 10 MB, so the engine's three binaries publish as three crates, and a Rust test finds the engine on `PATH` until phase [08] publishes them (`DESIGN.md` decision [505])
 - npm and pnpm skip in silence a package that states `libc` of `musl` on a glibc host, so an engine package states no `libc`
 - Worker platform packages are five, in napi-rs spelling: `darwin-arm64`, `linux-x64-gnu`, `linux-arm64-gnu`, `linux-x64-musl`, `linux-arm64-musl`
 - Per-platform packages are release output, and no source folder holds them
@@ -302,7 +303,7 @@ One version serves every package:
 - One task writes it into the other manifests
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job, and no release tool's configuration is carried
-- `zirbana-worker` and the Rust fixture package `zirbana` of `DESIGN.md` decision [393] publish to crates.io under the MIT license of the repository's `LICENSE`, which `[workspace.package]` and that crate's manifest state in the commit that first publishes it, since Cargo's lints refuse a workspace field no member inherits
+- `zirbana-worker`, the Rust fixture package `zirbana` of `DESIGN.md` decision [393], and the engine's platform crates of decision [505] publish to crates.io under the MIT license of the repository's `LICENSE`, which `[workspace.package]` and that crate's manifest state in the commit that first publishes it, since Cargo's lints refuse a workspace field no member inherits
 - Every other crate states `publish = false`
 
 ## [05]-[WORKER_LIBRARY]
@@ -575,7 +576,7 @@ Row [14] alone lets a dependency bound the newest: the engine names `bollard`'s 
 Row [18] is why MCP is served per request.
 
 How the rule reads against this table:
-- Rows [03], [07], and [10] are runtimes a consumer's app must run on, and each targets its newest stable release
+- Rows [03], [07], and [10] are runtimes a consumer's app must run on, and each targets its newest stable release, as do `zirbana-worker` and `zirbana`, the two crates of row [01] a consumer's app builds (`DESIGN.md` decision [504])
 - Every other row is shaped for the newest version that exists, a prerelease included
 - Nothing is written for an older version: no split, no fallback, no compatibility branch
 - The product writes no check of its own for an older version
