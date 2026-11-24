@@ -10,7 +10,7 @@ Before any edit:
 
 Order of work:
 
-1. Tests first. Where tests of the slice already sit unwired in the tree, wire them and see them fail for the reason each names. Where none exist, write golden documents by hand from the specs and tables of accepted and refused documents, and see them fail.
+1. Tests first. Where tests of the slice already sit under `tests/ahead/<slice>/`, move them into `tests/src` and `tests/fixtures`, register the module, and see them fail for the reason each names. Where none exist, write golden documents by hand from the specs and tables of accepted and refused documents, and see them fail.
 2. The smallest code that passes each test, in the order the tests name behaviors.
 3. One applied break per test, to see it red, undone after.
 4. A reduction pass of your own before you report: every type, variant, derive, public item, and line that can go with no test turning red goes.

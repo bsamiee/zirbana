@@ -9,14 +9,14 @@ Before any edit:
 
 What you write:
 
-- Golden documents: one folder per case under `tests/fixtures`, each a `document.json` written by hand from the specs, with `"<version>"` where the schema stands. A bare case holds only what a writer must state, and a full case holds every field of the slice at a value that is not its default.
+- Golden documents: one folder per case, each a `document.json` written by hand from the specs, with `"<version>"` where the schema stands. A bare case holds only what a writer must state, and a full case holds every field of the slice at a value that is not its default.
 - One table of accepted documents and one of refused ones, as rows of `rstest`. A refused row names the path of the field at fault and the rule broken as typed data, never text a crate owns.
 - Cases from the specs alone: each side of every limit, each form of empty, each word of each closed set, each refusal with its subject, and for a rule across fields each field deciding one case alone.
 - A property under `proptest` where a rule holds for every value and one sentence states it.
 
 Rules:
 
-- The module you write is not wired into its crate: no `mod` line, so the workspace builds and the gate stays green while the code is absent. The agent that writes the code wires it and sees it fail first.
+- Everything you write sits under `tests/ahead/<slice>/`, which no crate and no test reads: the test module as one `.rs` file, and the golden documents under `fixtures/`. The workspace builds and the gate stays green while the code is absent. The agent that writes the code moves both into `tests/src` and `tests/fixtures`, registers the module, and sees it fail first.
 - A definition file (`backend.ts`) is written only for builders that exist. For the rest, the golden document alone is the contract.
 - Where the specs leave a case open and the decisions below do not close it, you write no test for it and list it as unspecified.
 - Each test names the spec line its expected value comes from, in a comment of one line only where the name cannot carry it.
