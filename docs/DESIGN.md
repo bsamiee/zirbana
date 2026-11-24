@@ -334,7 +334,7 @@ Object storage shows why the entry rule exists. MinIO's repository is archived, 
 
 | [INDEX] | [MEMBER]  | [STANDING] | [LICENSE]  | [NEWEST_RELEASE]                                | [STATED_SCOPE]                                                                             | [SOURCE]  |
 | :-----: | :-------- | :--------- | :--------- | :---------------------------------------------- | :----------------------------------------------------------------------------------------- | :-------- |
-|  [01]   | SeaweedFS | Default    | Apache-2.0 | `4.55`, 2026-11-22                              | One binary serving S3, POSIX files, and S3 Tables                                          | [34]      |
+|  [01]   | SeaweedFS | Default    | Apache-2.0 | `4.55`, 2026-11-23                              | One binary serving S3, POSIX files, and S3 Tables                                          | [34]      |
 |  [02]   | RustFS    | Member     | Apache-2.0 | `1.0.5`, 2026-11-10, with `1.0.0` on 2026-09-16 | Single node and distributed modes, lifecycle, replication                                  | [33]      |
 |  [03]   | Garage    | Member     | AGPL-3.0   | Tag `v2.5.0`                                    | Clusters of nodes at separate sites, with no versioning, policies, object lock, or tagging | [32] [77] |
 |  [04]   | MinIO     | No member  | AGPL-3.0   | 2025-10-16, archived                            | Unmaintained                                                                               | [35]      |
