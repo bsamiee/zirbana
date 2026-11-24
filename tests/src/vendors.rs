@@ -1,43 +1,6 @@
 //! Vendor values and the account: what a writer states under `account`, as a machine's `capacity`, and under an environment's `forms`, `members`, and `backup`
 //! decodes into the model unchanged, a value outside the forms of its slot is refused at its path, and check refuses a domain stated twice and a vendor value
 //! with no secret store.
-//!
-//! The interface these tests read:
-//! - `zirbana_document::Document` holds `account: Option<Account>` and `environments`, whose items these tests read through `machines` (each machine's
-//!   `capacity`), `forms`, `members`, and `backup` alone, the fields the environment slice adds beside them; a machine is
-//!   `{ "id": "machine:<name>", "capacity": ... }` (decision [148])
-//! - `zirbana_document::Account { repository: Option<Repository>, zones: Vec<Zone>, network: Option<Network>, secrets: Option<Secrets>, store: Option<Bucket> }`,
-//!   with no builder and every field optional (decision [179]), refusing every other key, `registry` among them (decision [180])
-//! - Each slot is a plain enum of its forms in `document` (decision [126]), read through `zirbana_types::Formed`, or `Word` where every form is a bare word
-//!   (decision [138]), one variant per form, named for the vendor module that makes it: `Capacity::Hetzner(hetzner::Server)` beside the `ssh` form the
-//!   environment slice adds, `Repository::Github(github::Repository)`, `Zone::Cloudflare(cloudflare::Zone)`, `Network::Tailscale`,
-//!   `Secrets::Doppler(doppler::Project)`, `Bucket::Backblaze(backblaze::B2)` and `Bucket::Cloudflare(cloudflare::R2)` for both `store` and `backup`,
-//!   `Form::Backblaze` and `Form::Cloudflare` for an item of `forms`, which holds a tag alone (decisions [168], [188]), and `Member::Rustfs` for an item of
-//!   `members`; a form of no field is read from its bare word alone, never from an object or from `{"<tag>": null}`, which a derived enum takes
-//! - Option types sit in `zirbana_providers::<vendor>` (decision [140]): `hetzner::Server { size: String, region: Option<String> }`, each known name held as written
-//!   (decisions [183], [185]); `github::Repository { visibility: Option<github::Visibility>, merge: Option<github::Merge> }`, `Visibility` of `Public`, `Private`,
-//!   `Internal` and `Merge` of `Merge`, `Squash`, `Rebase`, GitHub's own words (decision [189]); `cloudflare::Zone { id: ZoneId }`; `cloudflare::R2 { bucket: String }`;
-//!   `backblaze::B2 { bucket: String }`; `doppler::Project { name: String }` (decisions [191], [374]); each text held as written for its vendor to refuse at
-//!   planning (decisions [183], [191], [389])
-//! - `zirbana_types::ZoneId`, the identity of a zone, `zone:<domain>` (decisions [142], [374]): `FromStr` refuses any other text as
-//!   `Refusal::Value { rule: Rule::Zone, found }` with the whole text, and `Display` writes it back as read; a domain of one label is a zone (decision [369])
-//! - Check refuses a domain stated twice in `account.zones` as `Refusal::Repeated { subject: Subject::Zone(zone), by: {Subject::Account} }`, once (decision [370]),
-//!   and a vendor value with no `secrets` as `Refusal::Unhonored { subject, field, by: By::NoSecrets }`, its subject the account, the machine, or the environment
-//!   that holds it and its field the slot (decision [162])
-//! - `refusal.rs` gains `Subject::Account`, `Subject::Zone(ZoneId)`, `Field::Repository`, `Field::Zones`, `Field::Network`, `Field::Store`, `Field::Capacity`,
-//!   `Field::Forms`, `Field::Backup`, `By::NoSecrets`, and `Rule::Zone`, and `Kind` gains `Machine` and `Environment` (decision [141])
-//! - Every type above derives `Debug` and `PartialEq`, and `ZoneId` derives `Ord`, since `Subject` does
-//!
-//! Text forms these tests hold to:
-//! - A vendor value is tagged by its module, a dot, and its builder, as one key holding its fields, or as that text where it holds no field (decision [197])
-//! - A builder whose one argument is a record of optional fields prints that record, `{}` included, as `postgres()` prints `{"postgres":{}}`
-//! - A zone prints its identity as `id` (decision [374]), its name being its domain
-//! - A member value is tagged by its builder's name alone, a bare word where it takes no field (decision [101]), since decision [197] amends it for vendor modules alone
-//!
-//! Left open by the specs, each a case these tests do not hold:
-//! - Whether a vendor value with no `secrets` is refused once per slot or once per value, for two zones or two forms
-//!
-//! The package `zirbana-tests` takes `zirbana-providers` as a development dependency.
 
 use std::collections::BTreeSet;
 
@@ -52,13 +15,13 @@ use zirbana_types::{By, Field, Kind, Name, Refusal, Rule, Subject, ZoneId};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
-/// The secret store of every document here but those check refuses for its absence (decision [162]).
+/// The secret store of every document here but those check refuses for its absence (decision 162).
 const SECRETS: &str = r#""secrets":{"doppler.project":{"name":"studio"}}"#;
 
-/// The store of state of every document with an environment, since check refuses an environment with machines and no `store` (decision [162]).
+/// The store of state of every document with an environment, since check refuses an environment with machines and no `store` (decision 162).
 const STORE: &str = r#""store":{"backblaze.b2":{"bucket":"studio-state"}}"#;
 
-/// The least environment that decodes: its identity alone, since an environment can hold no machine (decision [166]).
+/// The least environment that decodes: its identity alone, since an environment can hold no machine (decision 166).
 const ENVIRONMENT: &str = r#"{"id":"environment:production"}"#;
 
 /// What this slice reads of one environment: the capacity of each machine, its forms, its members, and its backup.
@@ -124,9 +87,6 @@ fn stated_account(field: &str, value: &str) -> Result<Account, Vec<String>> { fa
 /// What this slice reads of each environment of a document's text.
 fn stated_environments(text: &str) -> Result<Vec<Stated>, Vec<String>> { fault(text).map(|document| stated(document).1) }
 
-/// One environment's reading that holds this one capacity and nothing else.
-fn capacity_alone(capacity: Capacity) -> Vec<Stated> { vec![(vec![capacity], Vec::new(), Vec::new(), None)] }
-
 /// A document whose account holds this store of state beside its secret store, and the path of `store`.
 fn in_store(bucket: &str) -> (String, &'static [&'static str]) { (in_account("store", bucket), &["account", "store"]) }
 
@@ -191,80 +151,32 @@ fn account_stating_no_field_decodes_with_none_of_them() {
 #[rstest]
 #[case::no_option(r#"{"github.repository":{}}"#, github::Repository { visibility: None, merge: None })]
 #[case::public(r#"{"github.repository":{"visibility":"public"}}"#, github::Repository { visibility: Some(github::Visibility::Public), merge: None })]
-#[case::private(r#"{"github.repository":{"visibility":"private"}}"#, github::Repository { visibility: Some(github::Visibility::Private), merge: None })]
 #[case::internal(r#"{"github.repository":{"visibility":"internal"}}"#, github::Repository { visibility: Some(github::Visibility::Internal), merge: None })]
 #[case::merge_commits(r#"{"github.repository":{"merge":"merge"}}"#, github::Repository { visibility: None, merge: Some(github::Merge::Merge) })]
 #[case::squash(r#"{"github.repository":{"merge":"squash"}}"#, github::Repository { visibility: None, merge: Some(github::Merge::Squash) })]
-#[case::rebase(r#"{"github.repository":{"merge":"rebase"}}"#, github::Repository { visibility: None, merge: Some(github::Merge::Rebase) })]
-#[case::the_sketch(
-    r#"{"github.repository":{"visibility":"public","merge":"squash"}}"#,
-    github::Repository { visibility: Some(github::Visibility::Public), merge: Some(github::Merge::Squash) }
-)]
 fn stated_repository_decodes_as_written(#[case] repository: &str, #[case] want: github::Repository) {
-    // Decision [189] gives GitHub's words, rule [08] of `SHAPE.md` section 02 a default to each, and `postgres()` the record of no field a builder of optional fields prints.
+    // Decision [189] gives GitHub's words, rule [08] of `SHAPE.md` section 02 a default to each, and `postgres()` the record of no field a builder of optional fields
+    // prints; `private` with `rebase` is the full golden's.
     assert_eq!(stated_account("repository", repository).map(|account| account.repository), Ok(Some(Repository::Github(want))), "repository: {repository}");
 }
 
 #[rstest]
-#[case::no_zone("[]", &[])]
-#[case::one_zone(r#"[{"cloudflare.zone":{"id":"zone:example.com"}}]"#, &["zone:example.com"])]
-#[case::two_zones(r#"[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.org"}}]"#, &["zone:example.com", "zone:example.org"])]
-fn stated_zones_decode_as_written(#[case] zones: &str, #[case] ids: &[&str]) -> Result<(), Refusal> {
-    let want = ids.iter().map(|id| id.parse().map(|id| Zone::Cloudflare(cloudflare::Zone { id }))).collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(stated_account("zones", zones).map(|account| account.zones), Ok(want), "decisions [142], [197], and [373], an empty list being one left out: zones: {zones}");
-    Ok(())
+#[case::zones(&in_account("zones", "[]"), &with_account(&format!("{{{SECRETS}}}")))]
+#[case::forms(&in_environment("forms", "[]"), &with_environment(ENVIRONMENT))]
+#[case::members(&in_environment("members", "[]"), &with_environment(ENVIRONMENT))]
+fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str) {
+    let absent = fault(absent);
+    assert!(absent.is_ok(), "the document with the list left out decodes: {absent:?}");
+    assert_eq!(fault(empty), absent, "decision [373]: an empty list equals one left out where both mean none: {empty}");
 }
 
 #[test]
-fn tailnet_decodes_from_its_text() {
+fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() {
     assert_eq!(
-        stated_account("network", r#""tailscale.tailnet""#).map(|account| account.network),
-        Ok(Some(Network::Tailscale)),
-        "decision [190]: `tailscale.tailnet()` prints `\"tailscale.tailnet\"`"
+        stated_environments(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#)),
+        Ok(vec![(Vec::new(), vec![Form::Backblaze, Form::Cloudflare], Vec::new(), None)]),
+        "decision [164]: the resolver refuses two forms of one category, and decode holds both as written"
     );
-}
-
-#[test]
-fn secret_store_decodes_with_its_project() {
-    let want = Secrets::Doppler(doppler::Project { name: "tools".to_owned() });
-    let account = fault(&with_account(r#"{"secrets":{"doppler.project":{"name":"tools"}}}"#)).map(|document| stated(document).0.map(|account| account.secrets));
-    assert_eq!(account, Ok(Some(Some(want))), "decisions [191] and [374]: the slug of a project by position, as `name`");
-}
-
-#[rstest]
-#[case::backblaze(r#"{"backblaze.b2":{"bucket":"studio-state"}}"#, Bucket::Backblaze(backblaze::B2 { bucket: "studio-state".to_owned() }))]
-#[case::cloudflare(r#"{"cloudflare.r2":{"bucket":"studio-state"}}"#, Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-state".to_owned() }))]
-fn stated_store_decodes_with_its_bucket(#[case] store: &str, #[case] want: Bucket) {
-    assert_eq!(stated_account("store", store).map(|account| account.store), Ok(Some(want)), "decision [188]: `store` requires a bucket: {store}");
-}
-
-#[rstest]
-#[case::plan_alone(r#"{"hetzner.server":{"size":"<plan>"}}"#, hetzner::Server { size: "<plan>".to_owned(), region: None })]
-#[case::plan_and_region(r#"{"hetzner.server":{"size":"<plan>","region":"<region>"}}"#, hetzner::Server { size: "<plan>".to_owned(), region: Some("<region>".to_owned()) })]
-fn stated_server_decodes_as_written(#[case] capacity: &str, #[case] want: hetzner::Server) {
-    assert_eq!(stated_environments(&in_capacity(capacity)), Ok(capacity_alone(Capacity::Hetzner(want))), "decision [185]: a required `size` and an optional `region`: {capacity}");
-}
-
-#[rstest]
-#[case::no_form("forms", "[]", (Vec::new(), Vec::new(), Vec::new(), None))]
-#[case::form_of_backblaze("forms", r#"["backblaze.b2"]"#, (Vec::new(), vec![Form::Backblaze], Vec::new(), None))]
-#[case::form_of_cloudflare("forms", r#"["cloudflare.r2"]"#, (Vec::new(), vec![Form::Cloudflare], Vec::new(), None))]
-#[case::two_forms_of_one_category("forms", r#"["backblaze.b2","cloudflare.r2"]"#, (Vec::new(), vec![Form::Backblaze, Form::Cloudflare], Vec::new(), None))]
-#[case::no_member("members", "[]", (Vec::new(), Vec::new(), Vec::new(), None))]
-#[case::member_of_object_storage("members", r#"["rustfs"]"#, (Vec::new(), Vec::new(), vec![Member::Rustfs], None))]
-#[case::backup_at_backblaze(
-    "backup",
-    r#"{"backblaze.b2":{"bucket":"studio-backup"}}"#,
-    (Vec::new(), Vec::new(), Vec::new(), Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-backup".to_owned() })))
-)]
-#[case::backup_at_cloudflare(
-    "backup",
-    r#"{"cloudflare.r2":{"bucket":"studio-backup"}}"#,
-    (Vec::new(), Vec::new(), Vec::new(), Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-backup".to_owned() })))
-)]
-fn stated_field_of_an_environment_decodes_as_written(#[case] field: &str, #[case] value: &str, #[case] want: Stated) {
-    // Decision [373] makes an empty list one left out, and decision [164] leaves two forms of one category to the resolver.
-    assert_eq!(stated_environments(&in_environment(field, value)), Ok(vec![want]), "decisions [164], [188], [197], and [373], `SHAPE.md` section 03.2: {field}: {value}");
 }
 
 #[test]
@@ -278,20 +190,13 @@ fn environment_stating_no_form_member_or_backup_decodes_with_none() {
 
 #[rstest]
 #[case::one_label("zone:example")]
-#[case::two_labels("zone:example.com")]
-#[case::three_labels("zone:docs.example.org")]
-#[case::five_labels("zone:a.b.example.co.uk")]
-#[case::label_opening_with_a_digit("zone:1password.com")]
-#[case::label_of_one_digit("zone:0.example.com")]
-#[case::label_of_digits_alone("zone:123.example")]
-#[case::label_with_inner_hyphens("zone:xn--bcher-kva.example")]
 #[case::label_of_one_letter("zone:a.b")]
-#[case::first_label_of_63_characters(&format!("zone:{}.example", "a".repeat(63)))]
 #[case::last_label_of_63_characters(&format!("zone:example.{}", "a".repeat(63)))]
 #[case::domain_of_253_characters(&format!("zone:{}", ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(61)].join(".")))]
 fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(), Refusal> {
     // Decision [142]: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all,
-    // the last row 63 + 63 + 63 + 61 + 3 dots = 253; decision [369] keeps one label and `a.b`, which Cloudflare refuses at planning.
+    // the last row 63 + 63 + 63 + 61 + 3 dots = 253; decision [369] keeps one label and `a.b`, which Cloudflare refuses at planning. The properties below hold
+    // every other domain under the rule.
     assert_eq!(zone.parse::<ZoneId>()?.to_string(), zone, "decisions [142] and [369]: zone: {zone:?}");
     Ok(())
 }
@@ -300,7 +205,6 @@ fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(
 
 #[rstest]
 #[case::capital_letter("zone:Example.com")]
-#[case::capital_letter_in_the_last_label("zone:example.Com")]
 #[case::empty_label("zone:example..com")]
 #[case::leading_dot("zone:.example.com")]
 #[case::trailing_dot("zone:example.com.")]
@@ -309,15 +213,9 @@ fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(
 #[case::label_closing_with_a_hyphen("zone:example-.com")]
 #[case::last_label_closing_with_a_hyphen("zone:example.com-")]
 #[case::underscore("zone:exa_mple.com")]
-#[case::space("zone:exam ple.com")]
 #[case::leading_space(" zone:example.com")]
-#[case::trailing_space("zone:example.com ")]
 #[case::trailing_newline("zone:example.com\n")]
 #[case::letter_outside_ascii("zone:bücher.example")]
-#[case::wildcard("zone:*.example.com")]
-#[case::port("zone:example.com:443")]
-#[case::path("zone:example.com/")]
-#[case::scheme("zone:https://example.com")]
 #[case::no_domain("zone:")]
 #[case::domain_without_its_kind("example.com")]
 #[case::kind_of_a_machine("machine:example.com")]
@@ -325,10 +223,9 @@ fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(
 #[case::another_separator("zone.example.com")]
 #[case::empty("")]
 #[case::first_label_of_64_characters(&format!("zone:{}.example", "a".repeat(64)))]
-#[case::last_label_of_64_characters(&format!("zone:example.{}", "a".repeat(64)))]
 #[case::domain_of_254_characters(&format!("zone:{}", ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62)].join(".")))]
 fn zone_outside_the_domain_rule_is_refused_as_written(#[case] zone: &str) {
-    // The last row is 63 + 63 + 63 + 62 + 3 dots = 254 characters, one past decision [142]'s 253.
+    // The last row is 63 + 63 + 63 + 62 + 3 dots = 254 characters, one past decision [142]'s 253; the properties below hold every other mark and every longer label.
     assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone.to_owned() }), "decision [142]: zone: {zone:?}");
 }
 
@@ -353,11 +250,13 @@ fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[
 #[case::visibility_with_a_trailing_space(r#"{"github.repository":{"visibility":"private "}}"#, &["github.repository", "visibility"])]
 #[case::visibility_outside_githubs_words(r#"{"github.repository":{"visibility":"secret"}}"#, &["github.repository", "visibility"])]
 #[case::visibility_of_empty_text(r#"{"github.repository":{"visibility":""}}"#, &["github.repository", "visibility"])]
+#[case::visibility_of_a_merge_method(r#"{"github.repository":{"visibility":"squash"}}"#, &["github.repository", "visibility"])]
 #[case::visibility_as_a_flag(r#"{"github.repository":{"visibility":true}}"#, &["github.repository", "visibility"])]
 #[case::visibility_as_one_key_holding_null(r#"{"github.repository":{"visibility":{"public":null}}}"#, &["github.repository", "visibility"])]
 #[case::merge_capitalized(r#"{"github.repository":{"merge":"Squash"}}"#, &["github.repository", "merge"])]
 #[case::merge_with_a_trailing_newline(r#"{"github.repository":{"merge":"rebase\n"}}"#, &["github.repository", "merge"])]
 #[case::merge_outside_githubs_words(r#"{"github.repository":{"merge":"fast-forward"}}"#, &["github.repository", "merge"])]
+#[case::merge_of_a_visibility(r#"{"github.repository":{"merge":"public"}}"#, &["github.repository", "merge"])]
 #[case::merge_of_empty_text(r#"{"github.repository":{"merge":""}}"#, &["github.repository", "merge"])]
 #[case::merge_as_one_key_holding_null(r#"{"github.repository":{"merge":{"squash":null}}}"#, &["github.repository", "merge"])]
 #[case::merge_of_two_methods(r#"{"github.repository":{"merge":["squash","rebase"]}}"#, &["github.repository", "merge"])]
@@ -528,18 +427,15 @@ fn domain_stated_more_than_once_in_zones_is_refused_once_by_the_account(#[case] 
 }
 
 #[rstest]
-#[case::repository(&with_account(r#"{"repository":{"github.repository":{}}}"#), || Ok(Subject::Account), Field::Repository)]
-#[case::zones(&with_account(r#"{"zones":[{"cloudflare.zone":{"id":"zone:example.com"}}]}"#), || Ok(Subject::Account), Field::Zones)]
-#[case::network(&with_account(r#"{"network":"tailscale.tailnet"}"#), || Ok(Subject::Account), Field::Network)]
-#[case::store(&with_account(&format!("{{{STORE}}}")), || Ok(Subject::Account), Field::Store)]
-#[case::form(&unsecured(r#"{"id":"environment:production","forms":["cloudflare.r2"]}"#), || thing(Kind::Environment, "production"), Field::Forms)]
-#[case::backup(&unsecured(r#"{"id":"environment:production","backup":{"backblaze.b2":{"bucket":"studio-backup"}}}"#), || thing(Kind::Environment, "production"), Field::Backup)]
-fn vendor_value_with_no_secret_store_is_refused_by_what_holds_it(
-    #[case] document: &str,
-    #[case] subject: fn() -> Result<Subject, Refusal>,
-    #[case] field: Field,
-) -> Result<(), Box<dyn core::error::Error>> {
-    let want = Refusal::Unhonored { subject: subject()?, field, by: By::NoSecrets };
+#[case::repository(&with_account(r#"{"repository":{"github.repository":{}}}"#), Ok(Subject::Account), Field::Repository)]
+#[case::zones(&with_account(r#"{"zones":[{"cloudflare.zone":{"id":"zone:example.com"}}]}"#), Ok(Subject::Account), Field::Zones)]
+#[case::network(&with_account(r#"{"network":"tailscale.tailnet"}"#), Ok(Subject::Account), Field::Network)]
+#[case::store(&with_account(&format!("{{{STORE}}}")), Ok(Subject::Account), Field::Store)]
+#[case::form(&unsecured(r#"{"id":"environment:production","forms":["cloudflare.r2"]}"#), thing(Kind::Environment, "production"), Field::Forms)]
+#[case::backup(&unsecured(r#"{"id":"environment:production","backup":{"backblaze.b2":{"bucket":"studio-backup"}}}"#), thing(Kind::Environment, "production"), Field::Backup)]
+fn vendor_value_with_no_secret_store_is_refused_by_what_holds_it(#[case] document: &str, #[case] subject: Result<Subject, Refusal>, #[case] field: Field) -> Result<(), Box<dyn core::error::Error>> {
+    // Whether two zones or two forms with no `secrets` are refused once or once each is left open by decision [162], and no row here holds it.
+    let want = Refusal::Unhonored { subject: subject?, field, by: By::NoSecrets };
     assert_eq!(broken(document)?, Some(nev![want]), "decision [162]: a vendor value with no `secrets`: {document}");
     Ok(())
 }
@@ -571,12 +467,15 @@ proptest! {
     #[test]
     fn every_text_is_held_as_written_for_its_vendor_to_refuse(text in "(?s).*") {
         let written = serde_json::to_string(&text)?;
-        let size = capacity_alone(Capacity::Hetzner(hetzner::Server { size: text.clone(), region: None }));
-        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))), Ok(size), "decision [183]: size");
-        let region = capacity_alone(Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.clone()) }));
-        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))), Ok(region), "decision [183]: region");
-        let bucket = Bucket::Backblaze(backblaze::B2 { bucket: text.clone() });
-        prop_assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#)).map(|account| account.store), Ok(Some(bucket)), "decision [389]: bucket");
+        let alone = |server| Ok(vec![(vec![Capacity::Hetzner(server)], Vec::new(), Vec::new(), None)]);
+        let size = alone(hetzner::Server { size: text.clone(), region: None });
+        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))), size, "decision [183]: size");
+        let region = alone(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.clone()) });
+        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))), region, "decision [183]: region");
+        let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.clone() });
+        prop_assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#)).map(|account| account.store), Ok(Some(b2)), "decision [389]: B2");
+        let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.clone() });
+        prop_assert_eq!(stated_account("store", &format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#)).map(|account| account.store), Ok(Some(r2)), "decision [389]: R2");
         let project = Secrets::Doppler(doppler::Project { name: text });
         let secrets = fault(&with_account(&format!(r#"{{"secrets":{{"doppler.project":{{"name":{written}}}}}}}"#))).map(|document| document.account.and_then(|account| account.secrets));
         prop_assert_eq!(secrets, Ok(Some(project)), "decision [191]: name");
@@ -615,23 +514,15 @@ proptest! {
         prop_assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone }));
     }
 
-    /// Every text but GitHub's three words of visibility, a control character among them, is refused at `visibility`.
+    /// Every text but GitHub's six words, a control character among them, is refused at `visibility` and at `merge`.
     #[test]
-    fn every_text_outside_githubs_visibility_is_refused_at_its_field(
-        visibility in "(?s).*".prop_filter("a text outside GitHub's words", |text| !["public", "private", "internal"].contains(&text.as_str())),
+    fn every_text_outside_githubs_words_is_refused_at_its_field(
+        text in "(?s).*".prop_filter("a text outside GitHub's words", |text| !["public", "private", "internal", "merge", "squash", "rebase"].contains(&text.as_str())),
     ) {
-        let written = serde_json::to_string(&visibility)?;
-        let document = in_account("repository", &format!(r#"{{"github.repository":{{"visibility":{written}}}}}"#));
-        prop_assert_eq!(fault(&document).map(|_| ()), at(&["account", "repository", "github.repository", "visibility"]));
-    }
-
-    /// Every text but GitHub's three merge methods, a control character among them, is refused at `merge`.
-    #[test]
-    fn every_text_outside_githubs_merge_methods_is_refused_at_its_field(
-        merge in "(?s).*".prop_filter("a text outside GitHub's words", |text| !["merge", "squash", "rebase"].contains(&text.as_str())),
-    ) {
-        let written = serde_json::to_string(&merge)?;
-        let document = in_account("repository", &format!(r#"{{"github.repository":{{"merge":{written}}}}}"#));
-        prop_assert_eq!(fault(&document).map(|_| ()), at(&["account", "repository", "github.repository", "merge"]));
+        let written = serde_json::to_string(&text)?;
+        for field in ["visibility", "merge"] {
+            let document = in_account("repository", &format!(r#"{{"github.repository":{{"{field}":{written}}}}}"#));
+            prop_assert_eq!(fault(&document).map(|_| ()), at(&["account", "repository", "github.repository", field]));
+        }
     }
 }
