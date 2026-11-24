@@ -6,10 +6,13 @@ description = "One Cargo package; fixtures holds golden documents"
 publish = false
 
 [dev-dependencies]
+bytesize.workspace = true
 cargo_metadata.workspace = true
 fs-err.workspace = true
 ignore.workspace = true
 insta.workspace = true
+jiff.workspace = true
+nonempty-collections.workspace = true
 rstest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

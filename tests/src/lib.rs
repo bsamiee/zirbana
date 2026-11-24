@@ -3,3 +3,4 @@
 
 mod census;
 mod document;
+mod shapes;

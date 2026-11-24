@@ -1,13 +1,12 @@
 //! The engine: one program holding every piece of logic, with a command line.
 
-#![feature(error_reporter)]
+#![feature(error_reporter, exit_status_error)]
 
 use std::error::Report;
-use std::io::{self, Write as _};
-use std::process::ExitStatus;
+use std::io::{self, ErrorKind, Write as _};
+use std::process::ExitStatusError;
 
 use clap::Parser;
-use commands::emit::DEFINITION;
 use sysexits::ExitCode;
 
 mod check;
@@ -29,8 +28,8 @@ enum Command {
 enum Operation {
     #[display("read the definition")]
     Read,
-    #[display("start node")]
-    Start,
+    #[display("start {_0}")]
+    Start(&'static str),
     #[display("print the document")]
     Print,
 }
@@ -40,28 +39,33 @@ enum Operation {
 enum EngineError {
     #[error("could not {operation}")]
     Io { operation: Operation, source: io::Error },
-    #[error("the definition failed with {status}")]
-    Failed { status: ExitStatus },
-    #[error("the definition printed no document: {DEFINITION} has no default export, or one JSON cannot hold")]
+    #[error("the definition failed")]
+    Failed(#[from] ExitStatusError),
+    #[error("the definition printed no document: it has no default export, or one JSON cannot hold")]
     Unprinted,
     #[error("the definition printed a document this engine refuses")]
-    Refused { source: serde_path_to_error::Error<serde_json::Error> },
+    Refused(#[from] zirbana_types::DocumentError),
 }
 
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         match value {
             EngineError::Io { operation: Operation::Read | Operation::Print, source } => source.into(),
-            EngineError::Io { operation: Operation::Start, source: _ } => Self::Unavailable,
-            EngineError::Failed { status: _ } | EngineError::Unprinted => Self::Config,
-            EngineError::Refused { source: _ } => Self::DataErr,
+            EngineError::Io { operation: Operation::Start(_), source: _ } => Self::Unavailable,
+            EngineError::Failed(_) | EngineError::Unprinted => Self::Config,
+            EngineError::Refused(_) => Self::DataErr,
         }
     }
 }
 
+/// A write whose reader closed its end before the write, as a write no one needed.
+fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
+
 fn main() -> ExitCode {
-    Command::try_parse().map_or_else(
-        |error| error.print().map_or_else(ExitCode::from, |()| if error.use_stderr() { ExitCode::Usage } else { ExitCode::Ok }),
-        |Command::Emit| commands::emit::run().map_or_else(|error| writeln!(io::stderr(), "error: {}", Report::new(&error)).map_or_else(ExitCode::from, |()| error.into()), |()| ExitCode::Ok),
-    )
+    let reported = |written, status| unread(written).map_or_else(ExitCode::from, |()| status);
+    match Command::try_parse().map(|Command::Emit| commands::emit::run()) {
+        Err(error) => reported(error.print(), if error.use_stderr() { ExitCode::Usage } else { ExitCode::Ok }),
+        Ok(Ok(())) => ExitCode::Ok,
+        Ok(Err(error)) => reported(writeln!(io::stderr(), "error: {}", Report::new(&error)), error.into()),
+    }
 }

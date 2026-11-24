@@ -1,13 +1,12 @@
 //! Documents: what `types` decodes into its model, and what it refuses by field.
 
 use rstest::rstest;
-use serde_path_to_error::Error;
-use zirbana_types::{Name, Refusal, Rule, Schema, decoded};
+use zirbana_types::{DocumentError, Name, Refusal, Rule, Schema, decoded};
 
 const ENGINE: &str = env!("CARGO_PKG_VERSION");
 
 #[test]
-fn smallest_document_decodes_to_its_backend_name() -> Result<(), Error<serde_json::Error>> {
+fn smallest_document_decodes_to_its_backend_name() -> Result<(), DocumentError> {
     let document = decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools"}}"#).as_bytes())?;
     assert_eq!(document.backend.as_ref(), "tools", "the backend name its definition stated");
     Ok(())
@@ -33,23 +32,23 @@ fn name_within_the_rule_is_kept_unchanged(#[case] name: &str) -> Result<(), Refu
 #[case::underscore("to_ols")]
 #[case::non_ascii("töols")]
 fn name_outside_the_rule_is_refused_as_written(#[case] name: &str) {
-    assert_eq!(Name::try_new(name).map(|_| ()), Err(Refusal { rule: Rule::Name, found: name.to_owned() }), "name: {name:?}");
+    assert_eq!(Name::try_new(name).map(|_| ()), Err(Refusal::Value { rule: Rule::Name, found: name.to_owned() }), "name: {name:?}");
 }
 
 #[test]
 fn schema_of_another_release_is_refused_as_written() {
     assert_eq!(Schema::try_from(ENGINE.to_owned()), Ok(Schema), "the engine's own release");
-    assert_eq!(Schema::try_from("9.9.9".to_owned()), Err(Refusal { rule: Rule::Schema, found: "9.9.9".to_owned() }), "a release no engine of this version printed");
+    assert_eq!(Schema::try_from("9.9.9".to_owned()), Err(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), "a release no engine of this version printed");
 }
 
 #[test]
 fn refusal_states_what_was_found_and_what_is_accepted() {
     assert_eq!(
-        Refusal { rule: Rule::Name, found: "Tools".to_owned() }.to_string(),
-        "`Tools` is not a name: a letter, then lowercase letters, digits, and inner hyphens, 63 characters at most",
+        Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() }.to_string(),
+        "`Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most",
         "the rule in words"
     );
-    assert_eq!(Refusal { rule: Rule::Schema, found: "9.9.9".to_owned() }.to_string(), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"), "both releases");
+    assert_eq!(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }.to_string(), format!("`9.9.9` is not the schema of this engine, `{ENGINE}`"), "both releases");
 }
 
 #[rstest]
@@ -62,6 +61,9 @@ fn refusal_states_what_was_found_and_what_is_accepted() {
 #[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
 #[case::input_after_the_document(r#"{"schema":"ENGINE","backend":"tools"} 1"#, ".")]
 fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) {
-    let refused = decoded(document.replace("ENGINE", ENGINE).as_bytes()).map(|_| ()).map_err(|error| error.path().to_string());
-    assert_eq!(refused, Err(path.to_owned()), "document: {document}");
+    let refused = decoded(document.replace("ENGINE", ENGINE).as_bytes()).map(|_| ()).map_err(|error| match error {
+        DocumentError::Shape(source) => Some(source.path().to_string()),
+        DocumentError::Rules(_) => None,
+    });
+    assert_eq!(refused, Err(Some(path.to_owned())), "document: {document}");
 }

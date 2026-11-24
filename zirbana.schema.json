@@ -1,11 +1,753 @@
 {
+  "$defs": {
+    "Attempts": {
+      "anyOf": [
+        {
+          "const": "unlimited",
+          "description": "No limit.",
+          "type": "string"
+        },
+        {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      ],
+      "description": "How many starts a supervisor tries: a count, or no limit."
+    },
+    "Binary": {
+      "description": "Where a daemon's program comes from.",
+      "oneOf": [
+        {
+          "const": "present",
+          "description": "Present on its host.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A file the engine uploads, by its path.",
+          "properties": {
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "file",
+              "positional": [
+                "file"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Container": {
+      "additionalProperties": false,
+      "description": "A Docker container for any purpose, with a lifetime.",
+      "properties": {
+        "command": {
+          "description": "Program and arguments it runs in place of its image's own.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Each variable its image reads, with its value.",
+          "type": "object"
+        },
+        "id": {
+          "$ref": "#/$defs/Id_container",
+          "description": "Identity of this container: `container:` and the name its writer chose.",
+          "x-zirbana": "identity"
+        },
+        "image": {
+          "description": "Image it runs.",
+          "type": "string"
+        },
+        "keep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Keep"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it is kept running."
+        },
+        "lifetime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lifetime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it stops existing."
+        }
+      },
+      "required": [
+        "id",
+        "image"
+      ],
+      "type": "object",
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "container",
+          "positional": [
+            "id"
+          ]
+        }
+      }
+    },
+    "Daemon": {
+      "additionalProperties": false,
+      "description": "A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.",
+      "properties": {
+        "after": {
+          "description": "Daemons it starts after.",
+          "items": {
+            "$ref": "#/$defs/Id_daemon"
+          },
+          "type": "array"
+        },
+        "binary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Binary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where its program comes from."
+        },
+        "command": {
+          "description": "Program and its arguments.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "cwd": {
+          "description": "Folder it runs in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Each variable it reads, with its value.",
+          "type": "object"
+        },
+        "id": {
+          "$ref": "#/$defs/Id_daemon",
+          "description": "Identity of this daemon: `daemon:` and the name its writer chose.",
+          "x-zirbana": "identity"
+        },
+        "keep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Keep"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it is kept running."
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Resources it may hold."
+        },
+        "logs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Logs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its output."
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whose supervisor runs it."
+        },
+        "user": {
+          "description": "User it runs as, under system scope.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "command"
+      ],
+      "type": "object",
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "daemon",
+          "positional": [
+            "id"
+          ]
+        }
+      }
+    },
+    "Docker": {
+      "additionalProperties": false,
+      "description": "Docker of this computer, as a writer departs from the engine's own choices.",
+      "properties": {
+        "cpus": {
+          "description": "Processors of the Linux guest of a Mac.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Size"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Memory of the Linux guest of a Mac."
+        },
+        "start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Start"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When Docker starts."
+        }
+      },
+      "type": "object"
+    },
+    "Duration": {
+      "description": "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nHeld fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.",
+      "type": "string"
+    },
+    "ExecProbe": {
+      "additionalProperties": false,
+      "description": "Ready once a command exits with success.",
+      "properties": {
+        "exec": {
+          "description": "Command that succeeds.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long a start may take to succeed."
+        }
+      },
+      "required": [
+        "exec"
+      ],
+      "type": "object"
+    },
+    "Http": {
+      "description": "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.",
+      "type": "string"
+    },
+    "HttpProbe": {
+      "additionalProperties": false,
+      "description": "Ready once an HTTP request answers.",
+      "properties": {
+        "http": {
+          "$ref": "#/$defs/Http",
+          "description": "Where the request goes."
+        },
+        "within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long a start may take to answer."
+        }
+      },
+      "required": [
+        "http"
+      ],
+      "type": "object"
+    },
+    "Id_container": {
+      "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "container"
+      }
+    },
+    "Id_daemon": {
+      "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
+      "type": "string",
+      "x-zirbana": {
+        "kind": "daemon"
+      }
+    },
+    "Keep": {
+      "additionalProperties": false,
+      "description": "How a daemon, a container, or an app process is kept.",
+      "properties": {
+        "attempts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attempts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How many starts its supervisor tries."
+        },
+        "ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ready"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When a started thing counts as ready."
+        },
+        "restart": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Restart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether it starts again after it exits."
+        },
+        "start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Start"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it starts."
+        },
+        "stop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it is stopped."
+        }
+      },
+      "type": "object"
+    },
+    "Lifetime": {
+      "description": "When a container stops existing.",
+      "oneOf": [
+        {
+          "const": "ephemeral",
+          "description": "Removed when it stops, or when its session's last connection closes.",
+          "type": "string",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "ephemeral",
+              "positional": []
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "description": "Removed once a time passes, which a stated condition renews.",
+          "properties": {
+            "expiring": {
+              "additionalProperties": false,
+              "properties": {
+                "renew": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Renew"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "What renews that time."
+                },
+                "time": {
+                  "$ref": "#/$defs/Duration",
+                  "description": "Time until it is removed."
+                }
+              },
+              "required": [
+                "time"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "expiring"
+          ],
+          "type": "object",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "expiring",
+              "positional": [
+                "time"
+              ]
+            }
+          }
+        },
+        {
+          "const": "stable",
+          "description": "Removed by a stated act of a person alone.",
+          "type": "string",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "stable",
+              "positional": []
+            }
+          }
+        }
+      ]
+    },
+    "Limits": {
+      "additionalProperties": false,
+      "description": "Resources a daemon may hold.",
+      "properties": {
+        "cpus": {
+          "description": "Processors it may use.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "files": {
+          "description": "Files it may hold open.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Size"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Memory it may hold."
+        }
+      },
+      "type": "object"
+    },
+    "Local": {
+      "additionalProperties": false,
+      "description": "What runs on this computer, the one implied machine of the environment every backend has.",
+      "properties": {
+        "containers": {
+          "description": "Containers this computer runs.",
+          "items": {
+            "$ref": "#/$defs/Container"
+          },
+          "type": "array"
+        },
+        "daemons": {
+          "description": "Programs the supervisor of this computer runs directly.",
+          "items": {
+            "$ref": "#/$defs/Daemon"
+          },
+          "type": "array"
+        },
+        "docker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Docker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts."
+        }
+      },
+      "type": "object"
+    },
+    "Logs": {
+      "additionalProperties": false,
+      "description": "Output of a daemon, written to a file `tend` rotates.",
+      "properties": {
+        "max": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Size"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Size at which the file rotates."
+        }
+      },
+      "type": "object"
+    },
+    "Ready": {
+      "anyOf": [
+        {
+          "const": "notify",
+          "description": "The program tells systemd itself.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/HttpProbe"
+        },
+        {
+          "$ref": "#/$defs/TcpProbe"
+        },
+        {
+          "$ref": "#/$defs/ExecProbe"
+        }
+      ],
+      "description": "When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers."
+    },
+    "Renew": {
+      "description": "What renews an expiring container's time.",
+      "oneOf": [
+        {
+          "const": "activity",
+          "description": "An act through the engine, or traffic of the container.",
+          "type": "string"
+        }
+      ]
+    },
+    "Restart": {
+      "description": "Whether a kept thing starts again after it exits.",
+      "oneOf": [
+        {
+          "const": "never",
+          "description": "Not after any exit.",
+          "type": "string"
+        },
+        {
+          "const": "on-failure",
+          "description": "After it exits with a failure.",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "After any exit.",
+          "type": "string"
+        }
+      ]
+    },
+    "Scope": {
+      "description": "Whose supervisor runs a daemon.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Its user's, as that user.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "The system's.",
+          "type": "string"
+        }
+      ]
+    },
+    "Signal": {
+      "description": "A signal that asks a program to stop, by its name without `SIG`.",
+      "enum": [
+        "HUP",
+        "INT",
+        "QUIT",
+        "KILL",
+        "USR1",
+        "USR2",
+        "TERM",
+        "WINCH"
+      ],
+      "type": "string"
+    },
+    "Size": {
+      "description": "A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).",
+      "type": "string"
+    },
+    "Start": {
+      "description": "When a kept thing starts.",
+      "oneOf": [
+        {
+          "const": "boot",
+          "description": "With its computer.",
+          "type": "string"
+        },
+        {
+          "const": "login",
+          "description": "With its user's login.",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "At a stated act alone.",
+          "type": "string"
+        }
+      ]
+    },
+    "Stop": {
+      "additionalProperties": false,
+      "description": "How a kept thing is stopped.",
+      "properties": {
+        "signal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Signal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Signal sent first."
+        },
+        "within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long it may take to exit before it is killed."
+        }
+      },
+      "type": "object"
+    },
+    "TcpProbe": {
+      "additionalProperties": false,
+      "description": "Ready once a port accepts a connection.",
+      "properties": {
+        "tcp": {
+          "description": "Port that accepts.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long a start may take to accept."
+        }
+      },
+      "required": [
+        "tcp"
+      ],
+      "type": "object"
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "One backend as its definition printed it.",
+  "description": "One backend as its definition printed it, holding what its writer stated and nothing else.",
   "properties": {
     "backend": {
       "description": "Name of the backend, which marks everything made for it.",
       "type": "string"
+    },
+    "local": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Local"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "This computer, an environment every backend has whether or not it is stated."
     },
     "schema": {
       "description": "Release that printed this document.",
@@ -22,10 +764,12 @@
   "title": "Document",
   "type": "object",
   "x-zirbana": {
-    "builder": "backend",
-    "module": "zirbana",
-    "positional": [
-      "backend"
-    ]
+    "builder": {
+      "module": "zirbana",
+      "name": "backend",
+      "positional": [
+        "backend"
+      ]
+    }
   }
 }

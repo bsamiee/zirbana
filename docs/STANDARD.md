@@ -6,17 +6,18 @@ How Rust is written in this repository, and how work on it is ordered. `ARCHITEC
 
 One command runs every check, and a change lands only when it passes: `mise run gate`.
 
-| [INDEX] | [CHECK]                                | [HOLDS]                                                                                          | [STATED_IN]                       |
-| :-----: | :------------------------------------- | :----------------------------------------------------------------------------------------------- | :-------------------------------- |
-|  [01]   | `cargo fmt --all --check`              | One layout: width 200, style edition 2027, imports grouped by module                             | `rustfmt.toml`                    |
-|  [02]   | `cargo clippy --workspace`             | `warnings`, `all`, `pedantic`, `nursery`, and `cargo` at deny, with the restriction lints named  | `Cargo.toml`, `[workspace.lints]` |
-|  [03]   | The same run                           | Calls and types this repository refuses by name, each with the member that replaces it           | `clippy.toml`                     |
-|  [04]   | `cargo dylint --all`                   | Duplicate bodies and types, discarded and stringified errors, detached tasks, blocking calls     | Rasm `tools/dylint`, read by Git  |
-|  [05]   | `cargo deny check`                     | Which crate may name which dependency, crates refused outright, licenses, and sources            | `deny.toml`                       |
-|  [06]   | `cargo xtask check`                    | `zirbana.schema.json`, generated builders, and the version of each manifest match the Rust types | `xtask`                           |
-|  [07]   | `pnpm exec tsc --build tests/fixtures` | Every definition of a golden document type-checks against the built declaring package            | `tests/fixtures/tsconfig.json`    |
-|  [08]   | `cargo nextest run --workspace`        | Every test, with a leak and a slow limit                                                         | `.config/nextest.toml`            |
-|  [09]   | The census, a test of that same run    | What each crate holds: files, lines, types, variants, functions, `pub` markers, dependencies     | `tests/fixtures/census.snap`      |
+| [INDEX] | [CHECK]                                   | [HOLDS]                                                                                          | [STATED_IN]                               |
+| :-----: | :---------------------------------------- | :----------------------------------------------------------------------------------------------- | :---------------------------------------- |
+|  [01]   | `cargo fmt --all --check`                 | One layout: width 200, style edition 2027, imports grouped by module                             | `rustfmt.toml`                            |
+|  [02]   | `cargo clippy --workspace --all-features` | `warnings`, `all`, `pedantic`, `nursery`, and `cargo` at deny, with the restriction lints named  | `Cargo.toml`, `[workspace.lints]`         |
+|  [03]   | The same run                              | Calls and types this repository refuses by name, each with the member that replaces it           | `clippy.toml`                             |
+|  [04]   | `cargo dylint --all`                      | Duplicate bodies and types, discarded and stringified errors, detached tasks, blocking calls     | Rasm `tools/dylint`, read by Git          |
+|  [05]   | `cargo doc --workspace --all-features`    | Every crate documents itself, with no broken link and no undocumented crate root                 | `Cargo.toml`, `[workspace.lints.rustdoc]` |
+|  [06]   | `cargo deny check`                        | Which crate may name which dependency, crates refused outright, licenses, and sources            | `deny.toml`                               |
+|  [07]   | `cargo xtask check`                       | `zirbana.schema.json`, generated builders, and the version of each manifest match the Rust types | `xtask`                                   |
+|  [08]   | `pnpm exec tsc --build tests/fixtures`    | Every definition of a golden document type-checks against the built declaring package            | `tests/fixtures/tsconfig.json`            |
+|  [09]   | `cargo nextest run --workspace`           | Every test, with a leak and a slow limit                                                         | `.config/nextest.toml`                    |
+|  [10]   | The census, a test of that same run       | What each crate holds: files, lines, types, variants, functions, `pub` markers, dependencies     | `tests/fixtures/census.snap`              |
 
 - The toolchain is one dated nightly in `rust-toolchain.toml`, the date Rasm's lint library builds on, and a bump lands in Rasm first
 - A crate enables each feature gate it uses at its root, and a gate enters with the code that reads it
@@ -142,7 +143,7 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [00]   | Wall                 | Toolchain, lints, bans, the gate, the census, one worker crate, members as one file                                       | Landed               | Landed         |          |
 |  [01]   | Kernel               | The document envelope, names, the refusal, and decode with each failure at its field                                      | Landed               | Landed         |          |
 |  [02]   | Description          | The entry point, emit, `zirbana.schema.json`, the TypeScript kernel and builders, Python builders on the same goldens     | Open                 | Landed         |          |
-|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors |                      |                |          |
+|  [03]   | Shapes               | Four slices, sketch to types to golden document, with ids and references: container and daemon, app, environment, vendors | Open, slice 1 landed |                |          |
 |  [04]   | Catalog and resolver | Member interface, four members as data, form choice, placement, refusals                                                  |                      |                |          |
 |  [05]   | This computer        | Docker driver, Colima, labels and hash, lifetimes, supervisor, session, `tend`                                            |                      |                |          |
 |  [06]   | Parts                | PostgreSQL, Valkey, SeaweedFS, shares, `up`, `exec`, fixtures, accessors                                                  |                      |                |          |
@@ -178,8 +179,6 @@ The ledger of work. A cell names the lane's standing for that phase: open, lande
 |  [04]   | pgschema refuses a PostgreSQL 19 server at its version check, and no released pgBackRest supports 19.0                                 | Trials [10] and [11], phase [06]         |
 |  [06]   | A snapshot commit's id differs per computer, so a laptop and CI can miss each other's build cache                                      | Phase [07], with trial [30]              |
 |  [09]   | `nutype` appends "Expected valid Name" to a refused name's text in a decode error                                                      | Deepen, phase [01]                       |
-|  [12]   | `deny_unknown_fields` refuses `flatten`, so a tagged shape is one record per variant                                                   | Phase [03], with the first tagged shape  |
-|  [13]   | Rules across fields need a pass after decode and an error enum of `types`, where `decoded` returns one foreign error                   | Phase [03], with the first such rule     |
 |  [14]   | `Refusal` holds what it found as text, where a typed subject per rule would let a caller match it                                      | Phase [04], with the resolver's refusals |
 |  [15]   | pgmq dedups nothing, so `send`'s `key` and one enqueue per schedule slot need a table and SQL of the worker's own                      | Owner decision, before phase [W2]        |
 |  [16]   | pgmq's `set_vt`, `delete`, and `archive` match a message id alone, so a handler whose lease lapsed can remove a later reader's message | Owner decision, before phase [W2]        |

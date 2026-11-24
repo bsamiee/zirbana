@@ -1,0 +1,393 @@
+//! Shapes of `local`: what a writer states for this computer decodes into the model unchanged, and what a document alone breaks is refused by its subject.
+
+use core::num::NonZero;
+use std::collections::BTreeMap;
+
+use bytesize::ByteSize;
+use jiff::ToSpan as _;
+use nonempty_collections::{NEVec, nev};
+use rstest::rstest;
+use zirbana_types::{
+    Attempts, Binary, Container, Daemon, Docker, Document, DocumentError, Duration, ExecProbe, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Limits, Local, Logs, Name, Ready, Refusal, Renew,
+    Restart, Schema, Scope, Signal, Size, Start, Stop, TcpProbe, decoded,
+};
+
+const ENGINE: &str = env!("CARGO_PKG_VERSION");
+
+/// A golden document with `<version>` written as the engine's, decoded.
+fn golden(document: &str) -> Result<Document, Box<dyn core::error::Error>> { Ok(decoded(document.replace("<version>", ENGINE).as_bytes())?) }
+
+#[test]
+fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let want = Document {
+        schema: Schema,
+        backend: Name::try_new("tools")?,
+        local: Some(Local {
+            docker: Some(Docker { cpus: NonZero::new(4), memory: Some(Size::try_from(ByteSize::b(8 * 1024 * 1024 * 1024))?), start: Some(Start::Login) }),
+            containers: vec![Container {
+                id: Id { name: Name::try_new("scratch")? },
+                image: "<image>".to_owned(),
+                command: None,
+                env: BTreeMap::new(),
+                lifetime: Some(Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) }),
+                keep: None,
+            }],
+            daemons: vec![Daemon {
+                id: Id { name: Name::try_new("sync")? },
+                command: nev!["/opt/sync/sync".to_owned(), "--watch".to_owned()],
+                binary: None,
+                scope: None,
+                env: BTreeMap::new(),
+                cwd: None,
+                user: None,
+                limits: None,
+                after: Vec::new(),
+                logs: None,
+                keep: Some(Keep { start: Some(Start::Login), restart: Some(Restart::OnFailure), attempts: None, ready: None, stop: None }),
+            }],
+        }),
+    };
+    assert_eq!(golden(include_str!("../fixtures/local/document.json"))?, want, "the first sketch of `SHAPE.md` section 03.4");
+    Ok(())
+}
+
+#[test]
+fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let want = Document {
+        schema: Schema,
+        backend: Name::try_new("tools")?,
+        local: Some(Local {
+            docker: None,
+            containers: vec![Container {
+                id: Id { name: Name::try_new("search")? },
+                image: "<image>".to_owned(),
+                command: None,
+                env: BTreeMap::new(),
+                lifetime: None,
+                keep: Some(Keep {
+                    start: None,
+                    restart: Some(Restart::Always),
+                    attempts: None,
+                    ready: Some(Ready::Http(HttpProbe { http: Http { port: None, path: HttpPath::try_new("/health")? }, within: None })),
+                    stop: None,
+                }),
+            }],
+            daemons: vec![Daemon {
+                id: Id { name: Name::try_new("exporter")? },
+                command: nev!["exporter".to_owned()],
+                binary: Some(Binary::File("./bin/exporter".to_owned())),
+                scope: None,
+                env: BTreeMap::new(),
+                cwd: None,
+                user: None,
+                limits: None,
+                after: Vec::new(),
+                logs: None,
+                keep: Some(Keep {
+                    start: None,
+                    restart: Some(Restart::Always),
+                    attempts: None,
+                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Some(Duration::try_from(30.seconds())?) })),
+                    stop: None,
+                }),
+            }],
+        }),
+    };
+    assert_eq!(golden(include_str!("../fixtures/kept/document.json"))?, want, "the rows of the second sketch of `SHAPE.md` section 03.4, under `local`");
+    Ok(())
+}
+
+/// A document whose `local` holds these fields, decoded.
+fn with_local(fields: &str) -> Result<Document, DocumentError> { decoded(format!(r#"{{"schema":"{ENGINE}","backend":"tools","local":{fields}}}"#).as_bytes()) }
+
+/// The path of the field a document of these `local` fields is refused at, or what it decoded into.
+fn fault(fields: &str) -> Result<Document, String> {
+    with_local(fields).map_err(|error| match error {
+        DocumentError::Shape(source) => source.path().to_string(),
+        DocumentError::Rules(refusals) => format!("no field, and rules across fields: {refusals:?}"),
+    })
+}
+
+/// `keep` of a daemon that states this one, decoded.
+fn kept(keep: &str) -> Result<Option<Keep>, String> {
+    fault(&format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{keep}}}]}}"#))
+        .map(|document| document.local.and_then(|local| local.daemons.into_iter().next()).and_then(|daemon| daemon.keep))
+}
+
+#[rstest]
+#[case::field_local_does_not_hold(r#"{"machines":[]}"#, "local.machines")]
+#[case::docker_field_it_does_not_hold(r#"{"docker":{"mounts":[]}}"#, "local.docker.mounts")]
+#[case::docker_start_outside_its_words(r#"{"docker":{"start":"always"}}"#, "local.docker.start")]
+#[case::no_processors(r#"{"docker":{"cpus":0}}"#, "local.docker.cpus")]
+#[case::fraction_of_a_processor(r#"{"docker":{"cpus":1.5}}"#, "local.docker.cpus")]
+#[case::container_without_image(r#"{"containers":[{"id":"container:search"}]}"#, "local.containers[0]")]
+#[case::container_with_a_daemons_identity(r#"{"containers":[{"id":"daemon:search","image":"<image>"}]}"#, "local.containers[0].id")]
+#[case::identity_without_its_kind(r#"{"containers":[{"id":"search","image":"<image>"}]}"#, "local.containers[0].id")]
+#[case::identity_with_its_kind_capitalized(r#"{"containers":[{"id":"Container:search","image":"<image>"}]}"#, "local.containers[0].id")]
+#[case::identity_with_a_refused_name(r#"{"containers":[{"id":"container:Search","image":"<image>"}]}"#, "local.containers[0].id")]
+#[case::container_with_an_empty_command(r#"{"containers":[{"id":"container:search","image":"<image>","command":[]}]}"#, "local.containers[0].command")]
+#[case::container_on_a_machine(r#"{"containers":[{"id":"container:search","image":"<image>","on":"machine:box"}]}"#, "local.containers[0].on")]
+#[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
+#[case::expiring_without_its_time(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"renew":"activity"}}}]}"#, "local.containers[0].lifetime.expiring")]
+#[case::renew_outside_its_words(
+    r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":"traffic"}}}]}"#,
+    "local.containers[0].lifetime.expiring.renew"
+)]
+#[case::expiring_with_a_field_it_does_not_hold(
+    r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","after":"1d"}}}]}"#,
+    "local.containers[0].lifetime.expiring.after"
+)]
+#[case::daemon_without_command(r#"{"daemons":[{"id":"daemon:sync"}]}"#, "local.daemons[0]")]
+#[case::daemon_with_an_empty_command(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command")]
+#[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime")]
+#[case::daemon_with_a_containers_identity(r#"{"daemons":[{"id":"container:sync","command":["sync"]}]}"#, "local.daemons[0].id")]
+#[case::binary_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"absent"}]}"#, "local.daemons[0].binary")]
+#[case::scope_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"root"}]}"#, "local.daemons[0].scope")]
+#[case::after_a_container(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["container:sync"]}]}"#, "local.daemons[0].after[0]")]
+#[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
+#[case::no_open_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":0}}]}"#, "local.daemons[0].limits.files")]
+#[case::logs_of_no_size(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"0 MB"}}]}"#, "local.daemons[0].logs.max")]
+fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
+    assert_eq!(fault(fields).map(|_| ()), Err(path.to_owned()), "local: {fields}");
+}
+
+#[rstest]
+#[case::start_outside_its_words(r#"{"start":"reboot"}"#, "local.daemons[0].keep.start")]
+#[case::restart_in_snake_case(r#"{"restart":"on_failure"}"#, "local.daemons[0].keep.restart")]
+#[case::no_attempts(r#"{"attempts":0}"#, "local.daemons[0].keep.attempts")]
+#[case::attempts_outside_its_words(r#"{"attempts":"infinite"}"#, "local.daemons[0].keep.attempts")]
+#[case::ready_outside_its_words(r#"{"ready":"started"}"#, "local.daemons[0].keep.ready")]
+#[case::ready_with_two_probes(r#"{"ready":{"http":"/health","tcp":9100}}"#, "local.daemons[0].keep.ready")]
+#[case::ready_with_no_probe(r#"{"ready":{"within":"30s"}}"#, "local.daemons[0].keep.ready")]
+#[case::tcp_on_no_port(r#"{"ready":{"tcp":0}}"#, "local.daemons[0].keep.ready")]
+#[case::exec_of_no_command(r#"{"ready":{"exec":[]}}"#, "local.daemons[0].keep.ready")]
+#[case::probe_with_a_refused_within(r#"{"ready":{"http":"/health","within":"0s"}}"#, "local.daemons[0].keep.ready")]
+#[case::signal_with_its_prefix(r#"{"stop":{"signal":"SIGTERM"}}"#, "local.daemons[0].keep.stop.signal")]
+#[case::signal_in_lowercase(r#"{"stop":{"signal":"term"}}"#, "local.daemons[0].keep.stop.signal")]
+#[case::field_keep_does_not_hold(r#"{"backoff":"10s"}"#, "local.daemons[0].keep.backoff")]
+fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) {
+    assert_eq!(kept(keep), Err(path.to_owned()), "keep: {keep}");
+}
+
+#[rstest]
+#[case::unlimited_attempts(r#"{"attempts":"unlimited"}"#, Keep { attempts: Some(Attempts::Unlimited), ..KEEP })]
+#[case::count_of_attempts(r#"{"attempts":3}"#, Keep { attempts: Some(Attempts::Count(const { NonZero::new(3).unwrap() })), ..KEEP })]
+#[case::ready_on_notice(r#"{"ready":"notify"}"#, Keep { ready: Some(Ready::Notify), ..KEEP })]
+#[case::ready_on_a_port(r#"{"ready":{"tcp":5432}}"#, Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(5432).unwrap() }, within: None })), ..KEEP })]
+#[case::ready_on_a_command(r#"{"ready":{"exec":["pg_isready","-q"]}}"#, Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "-q".to_owned()], within: None })), ..KEEP })]
+#[case::stop_by_signal(r#"{"stop":{"signal":"INT"}}"#, Keep { stop: Some(Stop { signal: Some(Signal::Int), within: None }), ..KEEP })]
+#[case::every_start_word(r#"{"start":"manual","restart":"never"}"#, Keep { start: Some(Start::Manual), restart: Some(Restart::Never), ..KEEP })]
+fn stated_keep_decodes_as_written(#[case] keep: &str, #[case] want: Keep) {
+    assert_eq!(kept(keep), Ok(Some(want)), "keep: {keep}");
+}
+
+/// A `keep` that states nothing, for rows to state one field over.
+const KEEP: Keep = Keep { start: None, restart: None, attempts: None, ready: None, stop: None };
+
+#[rstest]
+#[case::seconds("30s", 30.seconds())]
+#[case::days("2d", 2.days())]
+#[case::words("2 days", 2.days())]
+#[case::weeks("1w", 1.week())]
+#[case::units_together("1h 30m", 1.hour().minutes(30))]
+#[case::fraction_of_the_smallest_unit("1.5s", 1.second().milliseconds(500))]
+#[case::iso_8601("PT30S", 30.seconds())]
+fn time_reads_as_jiff_reads_it(#[case] text: &str, #[case] want: jiff::Span) -> Result<(), Box<dyn core::error::Error>> {
+    let within = kept(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#))?.and_then(|keep| keep.stop).and_then(|stop| stop.within);
+    assert_eq!(within, Some(Duration::try_from(want)?), "within: {text}");
+    Ok(())
+}
+
+#[rstest]
+#[case::zero("0s")]
+#[case::negative("-30s")]
+#[case::in_the_past("30s ago")]
+#[case::number_without_unit("30")]
+#[case::unit_jiff_does_not_know("30 parsecs")]
+#[case::empty("")]
+fn time_outside_the_grammar_or_not_above_zero_is_refused(#[case] text: &str) {
+    assert_eq!(kept(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)), Err("local.daemons[0].keep.stop.within".to_owned()), "within: {text}");
+}
+
+#[rstest]
+#[case::iec_unit("8GiB", 8 * 1024 * 1024 * 1024)]
+#[case::si_unit_after_a_space("50 MB", 50_000_000)]
+#[case::unit_in_lowercase("50mb", 50_000_000)]
+#[case::unit_of_one_letter("2K", 2_000)]
+#[case::iec_unit_of_two_letters("2Ki", 2_048)]
+#[case::fraction("1.5GiB", 1_610_612_736)]
+#[case::bytes_without_unit("512", 512)]
+fn size_reads_as_bytesize_reads_it(#[case] text: &str, #[case] bytes: u64) -> Result<(), Box<dyn core::error::Error>> {
+    let memory = fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#))?.local.and_then(|local| local.docker).and_then(|docker| docker.memory);
+    assert_eq!(memory, Some(Size::try_from(ByteSize::b(bytes))?), "memory: {text}");
+    Ok(())
+}
+
+#[rstest]
+#[case::zero_bytes("0")]
+#[case::zero_of_a_unit("0 GiB")]
+#[case::unit_bytesize_does_not_know("8 GiBs")]
+#[case::unit_alone("GiB")]
+#[case::negative("-1GiB")]
+#[case::space_before("  8GiB")]
+#[case::space_after("8GiB ")]
+#[case::comma_as_the_decimal_mark("1,5GiB")]
+fn size_outside_the_grammar_or_not_above_zero_is_refused(#[case] text: &str) {
+    assert_eq!(fault(&format!(r#"{{"docker":{{"memory":"{text}"}}}}"#)).map(|_| ()), Err("local.docker.memory".to_owned()), "memory: {text}");
+}
+
+#[rstest]
+#[case::path_alone("/health", None, "/health")]
+#[case::port_and_path(":9100/metrics", Some(9100), "/metrics")]
+#[case::highest_port_and_root(":65535/", Some(65_535), "/")]
+#[case::path_with_a_query("/health?full=1", None, "/health?full=1")]
+fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] port: Option<u16>, #[case] path: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let want = Http { port: port.and_then(NonZero::new), path: HttpPath::try_new(path)? };
+    assert_eq!(kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#))?, Some(Keep { ready: Some(Ready::Http(HttpProbe { http: want, within: None })), ..KEEP }), "http: {text}");
+    Ok(())
+}
+
+#[rstest]
+#[case::port_zero(":0/health")]
+#[case::port_above_the_highest(":65536/health")]
+#[case::port_without_path(":9100")]
+#[case::path_without_slash("health")]
+#[case::empty("")]
+#[case::port_of_letters(":http/health")]
+#[case::port_with_a_sign(":+9100/health")]
+#[case::colon_without_port(":/health")]
+#[case::space_in_the_path("/he alth")]
+fn http_probe_outside_the_grammar_is_refused(#[case] text: &str) {
+    assert_eq!(kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#)), Err("local.daemons[0].keep.ready".to_owned()), "http: {text}");
+}
+
+#[rstest]
+#[case::ephemeral(r#""ephemeral""#, Lifetime::Ephemeral)]
+#[case::stable(r#""stable""#, Lifetime::Stable)]
+fn lifetime_word_decodes_as_written(#[case] lifetime: &str, #[case] want: Lifetime) -> Result<(), String> {
+    let decoded = fault(&format!(r#"{{"containers":[{{"id":"container:search","image":"<image>","lifetime":{lifetime}}}]}}"#))?;
+    assert_eq!(decoded.local.and_then(|local| local.containers.into_iter().next()).and_then(|container| container.lifetime), Some(want), "lifetime: {lifetime}");
+    Ok(())
+}
+
+#[test]
+fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#"{"daemons":[
+        {"id":"daemon:sync","command":["sync"],"binary":"present","scope":"system","env":{"LOG":"warn"},"cwd":"/srv/sync","user":"sync",
+         "limits":{"memory":"1GiB","cpus":2,"files":4096},"after":["daemon:net"],"logs":{"max":"50 MB"},"keep":{"start":"boot"}},
+        {"id":"daemon:net","command":["net"]}
+    ]}"#;
+    let want = Daemon {
+        id: Id { name: Name::try_new("sync")? },
+        command: nev!["sync".to_owned()],
+        binary: Some(Binary::Present),
+        scope: Some(Scope::System),
+        env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
+        cwd: Some("/srv/sync".to_owned()),
+        user: Some("sync".to_owned()),
+        limits: Some(Limits { memory: Some(Size::try_from(ByteSize::b(1024 * 1024 * 1024))?), cpus: NonZero::new(2), files: NonZero::new(4096) }),
+        after: vec![Id { name: Name::try_new("net")? }],
+        logs: Some(Logs { max: Some(Size::try_from(ByteSize::b(50_000_000))?) }),
+        keep: Some(Keep { start: Some(Start::Boot), ..KEEP }),
+    };
+    assert_eq!(fault(fields)?.local.and_then(|local| local.daemons.into_iter().next()), Some(want), "local: {fields}");
+    Ok(())
+}
+
+/// Each rule across fields a document of these `local` fields breaks, or `None` when it breaks none.
+fn broken(fields: &str) -> Result<Option<NEVec<Refusal>>, Box<dyn core::error::Error>> {
+    match with_local(fields) {
+        Ok(_) => Ok(None),
+        Err(DocumentError::Rules(refusals)) => Ok(Some(refusals)),
+        Err(DocumentError::Shape(source)) => Err(source.into()),
+    }
+}
+
+#[rstest]
+#[case::containers("containers", r#"{"id":"container:search","image":"<image>"}"#, Kind::Container)]
+#[case::daemons("daemons", r#"{"id":"daemon:search","command":["search"]}"#, Kind::Daemon)]
+fn one_identity_declared_twice_is_refused_by_its_kind_and_name(#[case] field: &str, #[case] row: &str, #[case] kind: Kind) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = format!(r#"{{"{field}":[{row},{row}]}}"#);
+    assert_eq!(broken(&fields)?, Some(nev![Refusal::Repeated { kind, name: Name::try_new("search")? }]), "local: {fields}");
+    Ok(())
+}
+
+#[test]
+fn container_and_daemon_may_share_a_name() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#"{"containers":[{"id":"container:search","image":"<image>"}],"daemons":[{"id":"daemon:search","command":["search"]}]}"#;
+    assert_eq!(broken(fields)?, None, "local: {fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::always("always", Restart::Always)]
+#[case::on_failure("on-failure", Restart::OnFailure)]
+fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &str, #[case] restart: Restart) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{{"restart":"{word}"}}}}]}}"#);
+    assert_eq!(broken(&fields)?, Some(nev![Refusal::Restarts { container: Id { name: Name::try_new("scratch")? }, restart }]), "local: {fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::ephemeral_that_never_restarts(r#""ephemeral""#, r#"{"restart":"never"}"#)]
+#[case::ephemeral_with_restart_unstated(r#""ephemeral""#, r#"{"start":"manual"}"#)]
+#[case::stable_that_always_restarts(r#""stable""#, r#"{"restart":"always"}"#)]
+#[case::expiring_that_always_restarts(r#"{"expiring":{"time":"2d"}}"#, r#"{"restart":"always"}"#)]
+fn container_whose_lifetime_admits_its_restart_is_kept(#[case] lifetime: &str, #[case] keep: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":{lifetime},"keep":{keep}}}]}}"#);
+    assert_eq!(broken(&fields)?, None, "local: {fields}");
+    Ok(())
+}
+
+#[test]
+fn daemon_naming_a_user_under_user_scope_is_refused_by_its_identity() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]}"#;
+    assert_eq!(broken(fields)?, Some(nev![Refusal::User { daemon: Id { name: Name::try_new("sync")? }, user: "backup".to_owned() }]), "local: {fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::under_system_scope(r#","scope":"system","user":"backup""#)]
+#[case::with_scope_unstated(r#","user":"backup""#)]
+#[case::under_user_scope_with_no_user(r#","scope":"user""#)]
+fn daemon_whose_scope_admits_its_user_is_kept(#[case] stated: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let fields = format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"]{stated}}}]}}"#);
+    assert_eq!(broken(&fields)?, None, "local: {fields}");
+    Ok(())
+}
+
+#[test]
+fn daemon_after_a_daemon_local_does_not_declare_is_refused_by_both() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]},{"id":"daemon:net","command":["net"]}]}"#;
+    assert_eq!(broken(fields)?, Some(nev![Refusal::Undeclared { daemon: Id { name: Name::try_new("sync")? }, after: Id { name: Name::try_new("vpn")? } }]), "local: {fields}");
+    Ok(())
+}
+
+#[test]
+fn every_broken_rule_is_reported_together() -> Result<(), Box<dyn core::error::Error>> {
+    let fields = r#"{
+        "containers":[{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"always"}},{"id":"container:scratch","image":"<image>"}],
+        "daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup","after":["daemon:vpn"]}]
+    }"#;
+    let (scratch, sync) = (Id { name: Name::try_new("scratch")? }, Id { name: Name::try_new("sync")? });
+    let want = [
+        Refusal::Repeated { kind: Kind::Container, name: Name::try_new("scratch")? },
+        Refusal::Restarts { container: scratch, restart: Restart::Always },
+        Refusal::User { daemon: sync.clone(), user: "backup".to_owned() },
+        Refusal::Undeclared { daemon: sync, after: Id { name: Name::try_new("vpn")? } },
+    ];
+    let got = broken(fields)?.map_or_default(Vec::from);
+    assert!(got.len() == want.len() && want.iter().all(|refusal| got.contains(refusal)), "each rule broken, in any order: got {got:?}");
+    Ok(())
+}
+
+#[test]
+fn broken_rules_print_one_line_each() {
+    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]}]}"#;
+    let printed = with_local(fields).map(|_| ()).map_err(|error| error.to_string());
+    assert_eq!(
+        printed,
+        Err("`daemon:sync` starts after `daemon:net`, which `local` does not declare\n`daemon:sync` starts after `daemon:vpn`, which `local` does not declare".to_owned()),
+        "local: {fields}"
+    );
+}

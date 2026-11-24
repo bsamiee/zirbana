@@ -1,0 +1,8 @@
+{
+    "schema": "<version>",
+    "backend": "tools",
+    "local": {
+        "containers": [{ "id": "container:search", "image": "<image>" }],
+        "daemons": [{ "id": "daemon:sync", "command": ["sync"] }]
+    }
+}

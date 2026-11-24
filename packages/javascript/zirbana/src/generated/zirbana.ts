@@ -2,11 +2,274 @@
 
 import {version} from "../kernel.ts";
 
+/** How many starts a supervisor tries: a count, or no limit. */
+export type Attempts = "unlimited" | number;
+
+/** Where a daemon's program comes from. */
+export type Binary = "present" | {
+    readonly file: string;
+};
+
+/** A Docker container for any purpose, with a lifetime. */
+export type Container = {
+    /** Program and arguments it runs in place of its image's own. */
+    readonly command?: readonly [string, ...ReadonlyArray<string>];
+    /** Each variable its image reads, with its value. */
+    readonly env?: { readonly [key: string]: string };
+    /** Identity of this container: `container:` and the name its writer chose. */
+    readonly id: `container:${string}`;
+    /** Image it runs. */
+    readonly image: string;
+    /** How it is kept running. */
+    readonly keep?: Keep;
+    /** When it stops existing. */
+    readonly lifetime?: Lifetime;
+};
+
+/** A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux. */
+export type Daemon = {
+    /** Daemons it starts after. */
+    readonly after?: ReadonlyArray<`daemon:${string}`>;
+    /** Where its program comes from. */
+    readonly binary?: Binary;
+    /** Program and its arguments. */
+    readonly command: readonly [string, ...ReadonlyArray<string>];
+    /** Folder it runs in. */
+    readonly cwd?: string;
+    /** Each variable it reads, with its value. */
+    readonly env?: { readonly [key: string]: string };
+    /** Identity of this daemon: `daemon:` and the name its writer chose. */
+    readonly id: `daemon:${string}`;
+    /** How it is kept running. */
+    readonly keep?: Keep;
+    /** Resources it may hold. */
+    readonly limits?: Limits;
+    /** Its output. */
+    readonly logs?: Logs;
+    /** Whose supervisor runs it. */
+    readonly scope?: Scope;
+    /** User it runs as, under system scope. */
+    readonly user?: string;
+};
+
+/** Docker of this computer, as a writer departs from the engine's own choices. */
+export type Docker = {
+    /** Processors of the Linux guest of a Mac. */
+    readonly cpus?: number;
+    /** Memory of the Linux guest of a Mac. */
+    readonly memory?: Size;
+    /** When Docker starts. */
+    readonly start?: Start;
+};
+
+/** One backend as its definition printed it, holding what its writer stated and nothing else. */
+export type Document = {
+    /** Name of the backend, which marks everything made for it. */
+    readonly backend: string;
+    /** This computer, an environment every backend has whether or not it is stated. */
+    readonly local?: Local;
+    /** Release that printed this document. */
+    readonly schema: string;
+};
+
 /**
- * One backend as its definition printed it.
+ * A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
+ *
+ * Held fieldwise, as written: `'2d'` and `'48h'` are two values, since a calendar day is not always 24 hours.
+ */
+export type Duration = string;
+
+/** Ready once a command exits with success. */
+export type ExecProbe = {
+    /** Command that succeeds. */
+    readonly exec: readonly [string, ...ReadonlyArray<string>];
+    /** How long a start may take to succeed. */
+    readonly within?: Duration;
+};
+
+/** Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`. */
+export type Http = string;
+
+/** Ready once an HTTP request answers. */
+export type HttpProbe = {
+    /** Where the request goes. */
+    readonly http: Http;
+    /** How long a start may take to answer. */
+    readonly within?: Duration;
+};
+
+/** How a daemon, a container, or an app process is kept. */
+export type Keep = {
+    /** How many starts its supervisor tries. */
+    readonly attempts?: Attempts;
+    /** When a started thing counts as ready. */
+    readonly ready?: Ready;
+    /** Whether it starts again after it exits. */
+    readonly restart?: Restart;
+    /** When it starts. */
+    readonly start?: Start;
+    /** How it is stopped. */
+    readonly stop?: Stop;
+};
+
+/** When a container stops existing. */
+export type Lifetime = "ephemeral" | {
+    readonly expiring: {
+        /** What renews that time. */
+        readonly renew?: Renew;
+        /** Time until it is removed. */
+        readonly time: Duration;
+    };
+} | "stable";
+
+/** Resources a daemon may hold. */
+export type Limits = {
+    /** Processors it may use. */
+    readonly cpus?: number;
+    /** Files it may hold open. */
+    readonly files?: number;
+    /** Memory it may hold. */
+    readonly memory?: Size;
+};
+
+/** What runs on this computer, the one implied machine of the environment every backend has. */
+export type Local = {
+    /** Containers this computer runs. */
+    readonly containers?: ReadonlyArray<Container>;
+    /** Programs the supervisor of this computer runs directly. */
+    readonly daemons?: ReadonlyArray<Daemon>;
+    /** Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts. */
+    readonly docker?: Docker;
+};
+
+/** Output of a daemon, written to a file `tend` rotates. */
+export type Logs = {
+    /** Size at which the file rotates. */
+    readonly max?: Size;
+};
+
+/** When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
+export type Ready = "notify" | HttpProbe | TcpProbe | ExecProbe;
+
+/** What renews an expiring container's time. */
+export type Renew = "activity";
+
+/** Whether a kept thing starts again after it exits. */
+export type Restart = "never" | "on-failure" | "always";
+
+/** Whose supervisor runs a daemon. */
+export type Scope = "user" | "system";
+
+/** A signal that asks a program to stop, by its name without `SIG`. */
+export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
+
+/** A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`). */
+export type Size = string;
+
+/** When a kept thing starts. */
+export type Start = "boot" | "login" | "manual";
+
+/** How a kept thing is stopped. */
+export type Stop = {
+    /** Signal sent first. */
+    readonly signal?: Signal;
+    /** How long it may take to exit before it is killed. */
+    readonly within?: Duration;
+};
+
+/** Ready once a port accepts a connection. */
+export type TcpProbe = {
+    /** Port that accepts. */
+    readonly tcp: number;
+    /** How long a start may take to accept. */
+    readonly within?: Duration;
+};
+
+/** A file the engine uploads, by its path. */
+export function file(file: string): Binary {
+    return { file: file };
+}
+
+/**
+ * A Docker container for any purpose, with a lifetime.
+ *
+ * @param name Identity of this container: `container:` and the name its writer chose.
+ */
+export function container(name: string, options: {
+    /** Program and arguments it runs in place of its image's own. */
+    readonly command?: readonly [string, ...ReadonlyArray<string>];
+    /** Each variable its image reads, with its value. */
+    readonly env?: { readonly [key: string]: string };
+    /** Image it runs. */
+    readonly image: string;
+    /** How it is kept running. */
+    readonly keep?: Keep;
+    /** When it stops existing. */
+    readonly lifetime?: Lifetime;
+}): Container {
+    return { ...options, id: `container:${name}` };
+}
+
+/**
+ * A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
+ *
+ * @param name Identity of this daemon: `daemon:` and the name its writer chose.
+ */
+export function daemon(name: string, options: {
+    /** Daemons it starts after. */
+    readonly after?: ReadonlyArray<Daemon>;
+    /** Where its program comes from. */
+    readonly binary?: Binary;
+    /** Program and its arguments. */
+    readonly command: readonly [string, ...ReadonlyArray<string>];
+    /** Folder it runs in. */
+    readonly cwd?: string;
+    /** Each variable it reads, with its value. */
+    readonly env?: { readonly [key: string]: string };
+    /** How it is kept running. */
+    readonly keep?: Keep;
+    /** Resources it may hold. */
+    readonly limits?: Limits;
+    /** Its output. */
+    readonly logs?: Logs;
+    /** Whose supervisor runs it. */
+    readonly scope?: Scope;
+    /** User it runs as, under system scope. */
+    readonly user?: string;
+}): Daemon {
+    return { ...options, id: `daemon:${name}`, after: options.after?.map((value) => value.id) };
+}
+
+/**
+ * One backend as its definition printed it, holding what its writer stated and nothing else.
  *
  * @param backend Name of the backend, which marks everything made for it.
  */
-export function backend(backend: string) {
-    return { backend: backend, schema: version };
+export function backend(backend: string, options: {
+    /** This computer, an environment every backend has whether or not it is stated. */
+    readonly local?: Local;
+} = {}): Document {
+    return { ...options, backend: backend, schema: version };
+}
+
+/** Removed when it stops, or when its session's last connection closes. */
+export function ephemeral(): Lifetime {
+    return "ephemeral";
+}
+
+/**
+ * Removed once a time passes, which a stated condition renews.
+ *
+ * @param time Time until it is removed.
+ */
+export function expiring(time: Duration, options: {
+    /** What renews that time. */
+    readonly renew?: Renew;
+} = {}): Lifetime {
+    return { expiring: { ...options, time: time } };
+}
+
+/** Removed by a stated act of a person alone. */
+export function stable(): Lifetime {
+    return "stable";
 }

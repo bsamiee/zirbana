@@ -1,0 +1,15 @@
+{
+    "schema": "<version>",
+    "backend": "tools",
+    "local": {
+        "daemons": [
+            {
+                "id": "daemon:exporter",
+                "command": ["exporter"],
+                "binary": { "file": "./bin/exporter" },
+                "keep": { "restart": "always", "ready": { "http": ":9100/metrics", "within": "30s" } }
+            }
+        ],
+        "containers": [{ "id": "container:search", "image": "<image>", "keep": { "restart": "always", "ready": { "http": "/health" } } }]
+    }
+}
