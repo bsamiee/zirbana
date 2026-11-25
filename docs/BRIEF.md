@@ -75,30 +75,31 @@ Problems of present practice that it removes:
 
 Choices that are stated once:
 
-| [INDEX] | [CHOICE]                   | [STATED_AT]               | [EFFECT]                                                                  |
-| :-----: | :------------------------- | :------------------------ | :------------------------------------------------------------------------ |
-|  [01]   | Self-hosted or hosted      | Environment, `hosting`    | Every part takes that form, and `forms` names another per category        |
-|  [02]   | Machines or a cluster      | Environment, `scheduling` | Every self-hosted part takes its form for that choice                     |
-|  [03]   | Which machine              | Environment, `on`         | Everything lands there, and one field or one row places a thing elsewhere |
-|  [04]   | Which member of a category | Environment, `members`    | Catalog defaults serve until `members` names another                      |
+| [INDEX] | [CHOICE]                   | [STATED_AT]                      | [EFFECT]                                                                                                         |
+| :-----: | :------------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Self-hosted or hosted      | Backend and environment, `forms` | Each category takes the backend's form in every environment, and an environment's `forms` names one that differs |
+|  [02]   | Machines or a cluster      | Environment, `scheduling`        | Every self-hosted part takes its form for that choice                                                            |
+|  [03]   | Which machine              | Environment, `place`             | The engine places and records what no row constrains, and one `place` row places a thing elsewhere               |
+|  [04]   | Which member of a category | Environment, `members`           | Catalog defaults serve until `members` names another                                                             |
+|  [05]   | Private network            | Backend, `network`               | Every machine and CI join it                                                                                     |
 
 ## [05]-[KINDS]
 
 What a consumer can declare or use:
 
-| [INDEX] | [KIND]      | [IS]                                                                           | [CONSUMER_STATES]                              | [PLANE] |
-| :-----: | :---------- | :----------------------------------------------------------------------------- | :--------------------------------------------- | :------ |
-|  [01]   | Account     | Code host repository, DNS zones, private network, secret store, store of state | One value per vendor                           | Declare |
-|  [02]   | Machine     | Rented or owned computer, as capacity alone                                    | Vendor value of plan and region, or an address | Declare |
-|  [03]   | Environment | Machines with the choices of section 04                                        | Machines, and choices that differ              | Declare |
-|  [04]   | Part        | Ready backend part from the catalog, self-hosted or hosted                     | Part name, with optional values                | Declare |
-|  [05]   | App         | Program in its project folder, its processes, settings, and parts it needs     | Source and needs                               | Declare |
-|  [06]   | Container   | Docker container for any purpose, with a lifetime                              | Image and values                               | Declare |
-|  [07]   | Daemon      | Program a host's own supervisor runs directly                                  | Command, and how it is kept                    | Declare |
-|  [08]   | Operation   | Connect, read logs, run a command, make a sandbox                              | A name                                         | Act     |
-|  [09]   | Fixture     | Catalog part started for one test                                              | Part value, or a key of `needs`                | Test    |
-|  [10]   | Worker      | Background work of any program: queue, stream, schedule                        | Handler and its source                         | Run     |
-|  [11]   | Vendor      | One module per vendor a consumer uses                                          | Its credential, once                           | Declare |
+| [INDEX] | [KIND]      | [IS]                                                                                                                                      | [CONSUMER_STATES]                              | [PLANE] |
+| :-----: | :---------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------- | :------ |
+|  [01]   | Backend     | Private network, each category's form, apps, and environments, with repository, zones, secret store, store of state, and registry derived | `network` with machines, and `forms`           | Declare |
+|  [02]   | Machine     | Rented or owned computer, as capacity alone                                                                                               | Vendor value of plan and region, or an address | Declare |
+|  [03]   | Environment | Machines with the choices of section 04                                                                                                   | Machines, and choices that differ              | Declare |
+|  [04]   | Part        | Ready backend part from the catalog, self-hosted or hosted                                                                                | Part name, with optional values                | Declare |
+|  [05]   | App         | Program in its project folder, its processes, settings, and parts it needs                                                                | Source and needs                               | Declare |
+|  [06]   | Container   | Docker container for any purpose, with a lifetime                                                                                         | Image and values                               | Declare |
+|  [07]   | Daemon      | Program a host's own supervisor runs directly                                                                                             | Command, and how it is kept                    | Declare |
+|  [08]   | Operation   | Connect, read logs, run a command, make a sandbox                                                                                         | A name                                         | Act     |
+|  [09]   | Fixture     | Catalog part started for one test                                                                                                         | Part value, or a key of `needs`                | Test    |
+|  [10]   | Worker      | Background work of any program: queue, stream, schedule                                                                                   | Handler and its source                         | Run     |
+|  [11]   | Vendor      | One module per vendor a consumer uses                                                                                                     | Its credential, once                           | Declare |
 
 `SHAPE.md` states the four planes and draws each kind as a consumer writes it. Rules that hold across kinds:
 - Machine rows name no service, and app rows name no machine, vendor, port of a part, or credential
@@ -118,13 +119,13 @@ What a consumer can declare or use:
 - Container lifetime is ephemeral, expiring with an optional renewing condition, or stable
 - Daemon and keep are two words: a daemon is a program that launchd on a Mac or systemd on Linux runs directly, and keep is the value that states how any continuously running thing is kept
 - App and worker processes are containers that Docker keeps, and a daemon holds a worker only on a host with no Docker
-- Under `scheduling: 'cluster'` an app process and a container are workloads, and a daemon stays a systemd unit on the node its `on` names
+- Under `scheduling: 'cluster'` an app process and a container are workloads, and a daemon stays a systemd unit on each node its `place` row names
 - Workers are neutral: one builder serves any kind of background work, in a backend or outside one, and knows nothing of infrastructure
 - The worker library is for self-hosted backends and for general worker creation in any program
 - Vendor integrations belong to this product, and no consumer writes an adapter for one
-- An app reaches every part, every other app's process, and its environment's telemetry by a key of its declaration, and the engine holds the address behind that key under every `scheduling` and `hosting` value
-- A field valid under one `scheduling` or `hosting` value and refused under the other is a gap of a form, which the product closes, and never a rewrite left to a consumer
-- A move of stored data is a declared value with its own shape, and a plan carries it out
+- An app reaches every part, every other app's process, and its environment's telemetry by a key of its declaration, and the engine holds the address behind that key under every `scheduling` value and form
+- A field valid under one `scheduling` value or form and refused under another is a gap of a form, which the product closes, and never a rewrite left to a consumer
+- A move of stored data is derived by the plan from a changed machine or form and carried out after the merge, and `move` of an instance states another method
 
 ## [06]-[PEERS]
 
@@ -190,26 +191,26 @@ Outside:
 
 ## [08]-[SUCCESS]
 
-| [INDEX] | [ACT]                                 | [COST_TO_A_CONSUMER]                                                          |
-| :-----: | :------------------------------------ | :---------------------------------------------------------------------------- |
-|  [01]   | Add a machine                         | One line                                                                      |
-|  [02]   | Add an app                            | One file in that app's folder, one line at root                               |
-|  [03]   | Move a part to a vendor               | One value where both forms hold its options, and a stated move of stored data |
-|  [04]   | Move a part to another machine        | One value, and a stated move of stored data                                   |
-|  [05]   | Run a container on a Mac and on Linux | One declaration, no configuration per computer                                |
-|  [06]   | Keep a process running                | One declaration, no file per operating system                                 |
-|  [07]   | Deliver a change                      | One merge                                                                     |
-|  [08]   | Try something in a sandbox            | One command, removed as its lifetime states                                   |
-|  [09]   | Test against a real part              | One line, with production's own image                                         |
-|  [10]   | Reach a machine                       | Its name                                                                      |
-|  [11]   | Use the product from another language | Same declarations, same result                                                |
-|  [12]   | Grow to several machines              | One machine row, and no other row changes                                     |
-|  [13]   | Grow to a cluster                     | One word, and a stated move of stored data                                    |
-|  [14]   | Observe the whole backend             | No row: every app, part, and machine reports, with dashboards and alerts made |
-|  [15]   | Reach another app                     | One key under `needs`                                                         |
-|  [16]   | Receive or send a webhook             | One value naming its vendor or its subscribers                                |
-|  [17]   | Send mail from a domain               | One request, with its records written into the zone                           |
-|  [18]   | Add a region                          | One environment or one value, and a stated move of stored data                |
+| [INDEX] | [ACT]                                 | [COST_TO_A_CONSUMER]                                                                 |
+| :-----: | :------------------------------------ | :----------------------------------------------------------------------------------- |
+|  [01]   | Add a machine                         | One line                                                                             |
+|  [02]   | Add an app                            | One file in that app's folder, one line at root                                      |
+|  [03]   | Move a part to a vendor               | One value where both forms hold its options, and the move the plan derives and shows |
+|  [04]   | Move a part to another machine        | One value, and the move the plan derives and shows                                   |
+|  [05]   | Run a container on a Mac and on Linux | One declaration, no configuration per computer                                       |
+|  [06]   | Keep a process running                | One declaration, no file per operating system                                        |
+|  [07]   | Deliver a change                      | One merge                                                                            |
+|  [08]   | Try something in a sandbox            | One command, removed as its lifetime states                                          |
+|  [09]   | Test against a real part              | One line, with production's own image                                                |
+|  [10]   | Reach a machine                       | Its name                                                                             |
+|  [11]   | Use the product from another language | Same declarations, same result                                                       |
+|  [12]   | Grow to several machines              | One machine row, and no other row changes                                            |
+|  [13]   | Grow to a cluster                     | One word, and the move the plan derives and shows                                    |
+|  [14]   | Observe the whole backend             | No row: every app, part, and machine reports, with dashboards and alerts made        |
+|  [15]   | Reach another app                     | One key under `needs`                                                                |
+|  [16]   | Receive or send a webhook             | One value naming its vendor or its subscribers                                       |
+|  [17]   | Send mail from a domain               | One request, with its records written into the zone                                  |
+|  [18]   | Add a region                          | One environment or one value, and the move the plan derives and shows                |
 
 ## [09]-[NEWEST_ONLY]
 
@@ -240,11 +241,11 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [06]   | Container lifetime is ephemeral, expiring with optional renewal, or stable                                                                                                                                             | 2026-11-12                                                                                                      |
 |  [07]   | No dependence on a consumer's tool manager                                                                                                                                                                             | 2026-11-12                                                                                                      |
 |  [08]   | Machines or a cluster is one `scheduling` choice of an environment, and a cluster is part of the model from the first build                                                                                            | Owner, 2026-11-14                                                                                               |
-|  [09]   | Machines are declared in any number and selected by one field                                                                                                                                                          | 2026-11-12                                                                                                      |
-|  [10]   | Self-hosted or hosted is one choice at environment level with a default                                                                                                                                                | 2026-11-12                                                                                                      |
+|  [09]   | Machines are declared in any number, and the engine places what no `place` row constrains and records each placement                                                                                                   | 2026-11-12; owner, 2026-11-25: `on` leaves for derived placement (`DESIGN.md` decisions [623] and [630])        |
+|  [10]   | Each category's form is one value of `forms`, stated on the backend for every environment with machines and on an environment only where it differs, the member's self-hosted form its default                         | 2026-11-12; owner, 2026-11-25: `hosting` leaves (`DESIGN.md` decisions [620] and [631])                         |
 |  [11]   | Each part is complete by default, and each category holds members the product integrates                                                                                                                               | 2026-11-12                                                                                                      |
 |  [12]   | Parts default to newest, and the product performs upgrades of stored data                                                                                                                                              | 2026-11-12                                                                                                      |
-|  [13]   | Reverse proxy members are Traefik and nginx, one instance on each machine a route lands on without a cluster, and Traefik is the default and is built first                                                            | Owner, 2026-11-14; placement by `DESIGN.md` decision [529], 2026-11-24                                          |
+|  [13]   | Reverse proxy members are Traefik and nginx, one instance on every machine of an environment without a cluster, over every replica, and Traefik is the default and is built first                                      | Owner, 2026-11-14; placement by `DESIGN.md` decision [635], 2026-11-25                                          |
 |  [14]   | Static sites run as file-server containers under every reverse proxy member                                                                                                                                            | 2026-11-13                                                                                                      |
 |  [15]   | Response caching is one `responseCache` value of a reverse proxy member, outside the first build                                                                                                                       | Builder review, 2026-11-14                                                                                      |
 |  [16]   | Engine is written in Rust, and every builder of a declaring package is generated from its types                                                                                                                        | 2026-11-13                                                                                                      |
@@ -260,7 +261,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [26]   | A definition is a module whose backend value its declaring package's runner writes as one document, and declaring needs no live protocol                                                                               | Council review, 2026-11-14, and owner, 2026-11-24: "proper/real approach no unusual workarounds for py or ts"   |
 |  [27]   | Declaring is built for TypeScript first, then Python and C#, then Rust                                                                                                                                                 | Owner, 2026-11-14                                                                                               |
 |  [28]   | App code reads the names and types its declaration requested in its own language, and no project commits generated output for it                                                                                       | Owner, 2026-11-24                                                                                               |
-|  [29]   | One store holds everything stored: files under a user's home for `local` alone, and one bucket for any environment with machines                                                                                       | Builder review, 2026-11-14                                                                                      |
+|  [29]   | One store holds everything stored: files under a user's home for `local` alone, and for a backend with machines one bucket at the object storage form of its `forms`, derived and recorded at the first apply          | Builder review, 2026-11-14; owner, 2026-11-25: the store derived (`DESIGN.md` decision [620])                   |
 |  [30]   | Daemon is a kind a host's supervisor runs, and keep is the value of how a thing is kept                                                                                                                                | Council review, 2026-11-14                                                                                      |
 |  [31]   | A machine is rented or owned, holds a fixed baseline, and sits in one environment                                                                                                                                      | Council review, 2026-11-14                                                                                      |
 |  [32]   | Two packages per language, named by role: `zirbana` and the worker package                                                                                                                                             | Owner, 2026-11-14                                                                                               |
@@ -279,7 +280,7 @@ The owner's reason, in the owner's words: "the point is we land day one on the n
 |  [45]   | Connection values and settings reach a process under one prefix, `ZIRBANA_`                                                                                                                                            | Builder review, 2026-11-14                                                                                      |
 |  [46]   | An app's source is its project folder on a named base, and the engine builds its image inside a container                                                                                                              | Builder review, 2026-11-14                                                                                      |
 |  [47]   | The product assumes no build tool, tool manager, or orchestrator of a consumer, and a base knows its own ecosystem's package manager                                                                                   | Builder review, 2026-11-14                                                                                      |
-|  [48]   | Every app image is a registry reference by digest: tunnelled over SSH to a machine, and an account resource under a cluster                                                                                            | Builder review, 2026-11-14                                                                                      |
+|  [48]   | Every app image is a registry reference by digest: tunnelled over SSH to a machine, and held by a registry the engine derives under a cluster                                                                          | Builder review, 2026-11-14; owner, 2026-11-25: the registry derived                                             |
 |  [49]   | Reconciliation is push, from a person's computer or from CI                                                                                                                                                            | Builder review, 2026-11-14                                                                                      |
 |  [50]   | Worker sources are `queue`, `stream`, and `schedule`, and `memory()` is a queue with no store                                                                                                                          | Builder review, 2026-11-14                                                                                      |
 |  [51]   | Fixture and ephemeral cleanup belong to one detached engine process per user                                                                                                                                           | Builder review, 2026-11-14                                                                                      |

@@ -61,7 +61,7 @@ Rule [04] in practice:
 - Daemon is a kind and keep is a value, as section 03.4 draws
 - Base is what an app's source names: `node`, `python`, `dotnet`, `rust`, or `files`
 - `queue` is one concept on two planes: the declaring package requests one, and the worker library reads from it and sends to it
-- Two double uses of a word are accepted: `machine` is a kind and a value of `scheduling`, and `store` is an account's store of state and the member that holds a queue
+- One double use of a word is accepted: `machine` is a kind and a value of `scheduling`
 
 ## [03]-[DECLARE]
 
@@ -72,95 +72,88 @@ A project holds one backend definition where it starts, as a program holds one l
 ```typescript
 // backend.ts
 import { backend, environment, machine } from 'zirbana';
-import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
 import { digitalocean } from 'zirbana/digitalocean';
-import { doppler } from 'zirbana/doppler';
-import { github } from 'zirbana/github';
 import { tailscale } from 'zirbana/tailscale';
 import { portfolio } from './apps/portfolio/app.ts';
 
-const web = machine('web', digitalocean.server({ size: '<plan>', region: '<region>' }));
-const zone = cloudflare.zone('<domain>');
-
 export default backend('<name>', {
-    account: {
-        repository: github.repository({ visibility: 'public', merge: 'squash' }),
-        zones: [zone],
-        network: tailscale.tailnet(),
-        secrets: doppler.project('<name>'),
-        store: cloudflare.r2('<bucket>'),
-    },
+    network: tailscale.tailnet(),
+    forms: [cloudflare.r2()],
     apps: [portfolio],
-    environments: [environment('production', { machines: [web] })],
+    environments: [
+        environment('production', {
+            zone: cloudflare.zone('<domain>'),
+            machines: [machine('web', digitalocean.server({ size: '<plan>', region: '<region>' }))],
+        }),
+    ],
 });
 ```
 
-- One file states account, machines, and environments, and imports each app's own declaration
+- One file states the backend's network and forms and its environments with their machines, and imports each app's own declaration
 - `machine` takes a value its vendor's module produces, whose plan (`size`) and region (`region`) each complete from known names and accept any string
 - A machine a project already owns takes `ssh({ host, user })` in that place, as section 03.4 draws
 - A second machine is one more `machine(...)` line, and a hundred are a hundred lines of one form
 - A name a writer chooses is a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most, since it becomes a host name, a unit name, and a label
-- `network` of `account` names the private network machines join, the tailnet its credential owns
-- `network` is optional: with none, machines are reached at their public address
-- `secrets` of `account` names the secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine
-- A vendor's credential is held under the variable names its provider reads (`DIGITALOCEAN_TOKEN`, or `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`)
-- No field of `account` repeats a vendor's credential
-- `repository` of `account` is the repository the definition sits in, read from its remote, and no field repeats its name
-- `store` of `account` names the bucket that holds stored state, and any environment with machines needs it
-- A backend with `local` alone needs no `account`: its stored state sits in files under the user's home
-- Under `scheduling: 'cluster'` an account states `registry`, the registry that holds app images
+- `network` names the tailnet every machine and CI join, which its credential owns, and a backend with machines states it with its first machine, so a second machine adds no row (decision [621])
+- `forms` names each category's form in every environment with machines, and an environment's own `forms` states only a form that differs (decision [620])
+- A category's form is a value of the environment's `forms`, else of the backend's, else its member's self-hosted form, and no form follows from which vendors a definition names
+- A backend with machines states its object storage form in `forms` with its first machine, and that form holds stored state and each environment's first backup target
+- The secret store holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine, as records in the state bucket encrypted by age to each operator's key, or at Doppler where `forms` names `doppler.project()` (decision [622])
+- A vendor's credential is held under the variable names its provider reads (`DIGITALOCEAN_TOKEN`, or `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`), and no field repeats one
+- The repository is the one the definition sits in, read from its Git remote, and the registry is derived, so no field names either, and DNS zones are each environment's `zone`
+- Each slot's form is recorded at the first apply and printed by that plan, and a later change of one is a move the plan shows
+- A backend with `local` alone states neither field: its stored state sits in files under the user's home
 
 ### [03.2]-[ENVIRONMENT]
 
 ```typescript
-environment('production', {
+environment('staging', {
+    zone,
+    label: 'staging',
     machines: [web, box],
-    on: web,
-    hosting: 'self',
     scheduling: 'machine',
-    forms: [cloudflare.r2()],
-    members: [rustfs()],
     backup: backblaze.b2('<bucket>'),
-    instances: [instance(postgres, 'main', { on: box, major: 19 })],
+    instances: [instance(postgres, 'main', { major: 19 })],
+    place: [place(postgres, { on: box })],
 });
 ```
 
-| [INDEX] | [FIELD]      | [VALUES]                          | [DEFAULT]        | [EFFECT]                                                             |
-| :-----: | :----------- | :-------------------------------- | :--------------- | :------------------------------------------------------------------- |
-|  [01]   | `machines`   | Machine values                    | None             | Capacity this environment can place things on                        |
-|  [02]   | `on`         | Machine value                     | Its one machine  | Where everything lands unless a field or a `place` row names another |
-|  [03]   | `hosting`    | `'self'`, `'vendor'`              | `'self'`         | Form every part takes unless `forms` names another                   |
-|  [04]   | `scheduling` | `'machine'`, `'cluster'`          | `'machine'`      | Docker per machine, or one K3s cluster across those machines         |
-|  [05]   | `servers`    | Machine values                    | Its one machine  | Under `'cluster'`, the machines that run the control plane           |
-|  [06]   | `forms`      | Form values                       | None             | One part category takes that form, against `hosting`                 |
-|  [07]   | `members`    | Member values                     | Catalog defaults | A category is served by that member, with its values                 |
-|  [08]   | `backup`     | Form value of a store             | None, plan warns | Where every stateful part of this environment backs up               |
-|  [09]   | `instances`  | `instance(part, name, {...})`     | Derived          | A tuned, second, or placed instance, named by its writer             |
-|  [10]   | `apps`       | App values                        | Every app        | Narrows which apps of this backend run here                          |
-|  [11]   | `place`      | `place(process, machine)` rows    | None             | One app process runs on a machine other than `on`                    |
-|  [12]   | `routes`     | `route(zone, target, {...})` rows | Derived          | Host names and paths that reach a process or a container             |
-|  [13]   | `settings`   | `set(app, {...})` rows            | Each app's own   | Values of an app's settings in this environment                      |
-|  [14]   | `containers` | Container values                  | None             | Containers of this environment, each placed by `on`                  |
-|  [15]   | `daemons`    | Daemon values                     | None             | Programs a host's supervisor runs here, each placed by `on`          |
+| [INDEX] | [FIELD]      | [VALUES]                                      | [DEFAULT]                     | [EFFECT]                                                                                              |
+| :-----: | :----------- | :-------------------------------------------- | :---------------------------- | :---------------------------------------------------------------------------------------------------- |
+|  [01]   | `zone`       | Zone value                                    | None                          | Zone its routes, directory, and mail answer under (decision [627])                                    |
+|  [02]   | `label`      | Name                                          | None                          | Prefix of each of its names, so it shares a zone and routes with another environment (decision [625]) |
+|  [03]   | `machines`   | Machine values                                | None                          | Capacity this environment can place things on                                                         |
+|  [04]   | `scheduling` | `'machine'`, `'cluster'`                      | `'machine'`                   | Docker per machine, or one K3s cluster across those machines                                          |
+|  [05]   | `forms`      | Form values                                   | The backend's                 | One category takes that form here, where it differs from the backend's                                |
+|  [06]   | `members`    | Member values                                 | Catalog defaults              | A category is served by that member, with its values                                                  |
+|  [07]   | `backup`     | Form value of a store                         | None, plan warns              | Where every stateful part of this environment backs up                                                |
+|  [08]   | `instances`  | `instance(part, name, {...})`                 | Derived                       | A tuned or second instance, named by its writer                                                       |
+|  [09]   | `apps`       | App values                                    | Every app                     | Narrows which apps of this backend run here                                                           |
+|  [10]   | `place`      | `place(thing, { on, replicas })` rows         | Derived, recorded             | Where a process, container, daemon, or instance runs, and how many copies (decision [623])            |
+|  [11]   | `routes`     | `route(target, {...})` rows                   | Derived                       | Host names and paths that reach a process or a container                                              |
+|  [12]   | `settings`   | `set(app, {...})` rows                        | Each app's own                | Values of an app's settings in this environment                                                       |
+|  [13]   | `containers` | Container values                              | None                          | Containers of this environment                                                                        |
+|  [14]   | `daemons`    | Daemon values                                 | None                          | Programs a host's supervisor runs here                                                                |
+|  [15]   | `oncall`     | Destination values (`pagerduty.service(...)`) | None: the repository's issues | Where an alert of severity `page` goes, beside one issue per alert group (decision [586])             |
 
 - Every app of a backend runs in every environment, and `apps` narrows that to a list of at least one
-- Instances are derived: a first request for PostgreSQL in an environment creates one shared server there, and no row states it
-- `instances` exists for an instance that needs its own values or its own machine, and `instance` is one builder for every part
+- Instances are derived: a first request for PostgreSQL in an environment creates one shared server there, `main`, and no row states it
+- `instances` exists for an instance that needs its own values, and `instance` is one builder for every part
 - `instance` names its part by a request builder passed uncalled (`postgres`, `cache`), which the declaring package prints as that builder's word
+- Every environment holds its telemetry with no row, and `place(telemetry, { on: <machine> })` places its instance, `telemetry` passed uncalled as `postgres` is (decision [579])
 - An explicit instance replaces the derived one for its member in that environment
 - Only a second instance of one member states `serves: [...]`, which takes apps or named requests as values
-- `major` of an instance is the one place consumer code names a version: it holds or raises the major of a part that stores data
+- `major` of an instance is the one place consumer code names a version: it holds or raises the major of a part that stores data, and a hosted form serves it where its vendor serves that major (decision [638])
 - A machine is in one environment
 - `scheduling` is stated once per environment, never per machine, instance, or app, and separate environments can differ
 - Under `'machine'` each machine runs Docker Engine, and an environment places each instance on one machine
 - Under `'cluster'` the machines of an environment are the nodes of one K3s cluster, and a scheduler places, restarts, and replaces containers
 - App rows are identical under both values of `scheduling`
-- `hosting: 'vendor'` resolves each category to the one vendor of this backend that offers it, and two candidates fail planning by name
-- A category that no vendor of the backend offers under `hosting: 'vendor'` is refused at planning by name
+- Every category with no form in the environment's or the backend's `forms` takes its member's self-hosted form
 - `members` names a member other than its category's default, and a member takes its own values there
 - A major upgrade of a stateful part in an environment with no `backup` is refused
-- Sections 03.5 and 03.6 draw `on`, `place`, `servers`, `routes`, and `settings`
+- Sections 03.5 and 03.6 draw `place`, `routes`, and `settings`
 
 ### [03.3]-[APP]
 
@@ -178,8 +171,8 @@ export const portfolio = app('portfolio', node('./apps/portfolio'), {
     },
     settings: { logLevel: setting('info'), stripeKey: secret() },
     processes: {
-        web: { entry: 'dist/server.js', port: 3000 },
-        work: { entry: 'dist/work.js', replicas: 2 },
+        web: { entry: ['dist/server.js'], port: 3000 },
+        work: { entry: ['dist/work.js'] },
     },
 });
 ```
@@ -224,6 +217,7 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `files(folder)` is a folder that needs no build, and `files(folder, base)` serves the named output folder of that base's build
 - `image(reference)` names an image by digest for anything the bases cannot build, and no Dockerfile field exists
 - `needs` requests a share of a part, or names another app's process by its reference, under a key this app chose, and that key names what app code reads
+- `alerts` of an app is a record of `alert(when, { by, severity })` values, each condition `count`, `ratio`, `percentile`, `current`, or `absent` over one of its OpenTelemetry instruments, beside the rules the engine derives (decision [589])
 - An unnamed request under `needs` is private to its app, and its id is `<app>.<key>` (`portfolio.db`)
 - A named request (`queue('uploads')`) belongs to the backend, and a second app shares it by passing that same value
 - One name declared twice with different options fails at check, and a request takes no type argument
@@ -235,13 +229,12 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `bucket` takes `public`, `cors`, `expire`, and `versions`, which the engine sets with its own admin rights, and an app's key changes none of them
 - `public: true` lets anyone read each object at its address with no key, while listing and writing stay signed
 - `cors` lists the origins a browser sends from, `expire` is a time in whole days after which an object is deleted, and `versions: true` keeps each version of an object
-- Fields a hosting form cannot honor are refused at planning by name, as `public` and `versions` are under R2
+- Fields a form cannot honor are refused at planning by name, as `public` and `versions` are under R2
 - Streams are logs, each in a database of its own on the environment's PostgreSQL instance, within a share of its volume the engine derives
 - `retention` of a `stream` request states how long its entries are kept, 7 days by default, and a worker that falls further behind loses what it did not read
 - `kv()` requests key-value data that is kept and never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
 - Each `kv()` request sits on a server of its own that no other request shares, and a write past its limit is refused and never evicts a kept key
-- `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
-- `replicas` of a process row is how many copies run in total, with a default of one, and under `'machine'` of one per machine its `place` rows name
+- `entry` of a process row is an argument list whose first item is a program or a file of app code inside the built app, and what that code does is section 05 (decision [629])
 - A process with no `port` receives the same connection values and no route
 - An app names no machine, vendor, port of a part, or credential
 - Leaving `processes` out declares one `web` process with no port, and no place row or route can name it
@@ -269,12 +262,13 @@ On a machine a project owns:
 ```typescript
 import { backend, container, daemon, environment, file, machine, ssh } from 'zirbana';
 import { cloudflare } from 'zirbana/cloudflare';
-import { doppler } from 'zirbana/doppler';
+import { tailscale } from 'zirbana/tailscale';
 
 const box = machine('box', ssh({ host: '<address>', user: '<user>' }));
 
 export default backend('tools', {
-    account: { secrets: doppler.project('tools'), store: cloudflare.r2('<bucket>') },
+    network: tailscale.tailnet(),
+    forms: [cloudflare.r2()],
     environments: [environment('home', {
         machines: [box],
         daemons: [daemon('exporter', { command: ['exporter'], binary: file('./bin/exporter'),
@@ -289,7 +283,7 @@ export default backend('tools', {
 - No machine value stands for this computer: a thing declared in `local` runs here
 - Docker works on a Mac and on Linux with no `local` row at all: the engine prepares it on first use
 - `docker` of `local` sizes the Linux guest of a Mac, and `start: 'login'` states that Docker starts with its user
-- An owned machine is `machine(name, ssh({ host, user }))`, and its SSH key comes from the account's secret store by machine name
+- An owned machine is `machine(name, ssh({ host, user }))`, and its SSH key comes from the secret store by machine name
 - The `user` of `ssh` holds passwordless sudo on that machine
 - A daemon is a program that a host's own supervisor runs directly: launchd on a Mac, systemd on Linux
 - Daemons are declared in an environment only, `local` or a named one, and `daemon` is an import of the declaring package
@@ -299,8 +293,8 @@ export default backend('tools', {
 - `keep` is one value for a daemon, a container, and an app process, and an instance whose form is a self-hosted container takes it
 - `keep` on a hosted or embedded form of a part is refused
 - Under `scheduling: 'cluster'` a container and an app process are workloads, and a `keep` value a workload controller cannot honor is refused by name
-- Under `scheduling: 'cluster'` a daemon stays a systemd unit on the node its `on` names, with every field honored, and one with no `on` is refused
-- `containers` and `daemons` are fields of any environment, and each takes `on` to land on a machine other than its environment's
+- Under `scheduling: 'cluster'` a daemon stays a systemd unit on each node its `place` row names, with every field honored, and one no row places is refused (decision [155])
+- `containers` and `daemons` are fields of any environment, and a `place` row lands one on a machine of its environment
 - A container states `port` where a route reaches it, and a route to a container with no `port` is refused by name
 - `env` of a container maps each variable name its image reads to a value or to an output of a part
 - A container of `local` reaches an app run by `exec` at `host.docker.internal`, and on Linux that app binds every address
@@ -315,46 +309,44 @@ export default backend('tools', {
 
 ```typescript
 environment('production', {
+    zone,
     machines: [web, box],
-    on: web,
     containers: [search],
-    place: [place(portfolio.processes.work, box)],
-    instances: [instance(postgres, 'main', { on: box })],
-    routes: [route(zone, portfolio.processes.web),
-             route(zone, search, { subdomain: 'search' })],
+    place: [place(portfolio.processes.work, { on: box }), place(postgres, { on: box })],
+    routes: [route(portfolio.processes.web), route(search, { subdomain: 'search' })],
 });
 ```
 
-Under a cluster:
+The same environment grown to three machines, then to a cluster, with no app row changed:
 
 ```typescript
-environment('fleet', {
-    machines: [one, two, three],
+const box = (name: string) => machine(name, digitalocean.server({ size: '<plan>', region: '<region>' }));
+
+environment('production', {
+    zone,
+    machines: ['one', 'two', 'three'].map(box),
     scheduling: 'cluster',
-    servers: [one],
-    instances: [instance(postgres, 'main', { on: two })],
+    place: [place(portfolio.processes.web)],
 });
 ```
 
-- Under `'machine'`, `on` of an environment is its default machine: implied with one machine, and required with several
-- An environment of several machines under `'machine'` with no `on` fails planning, with that environment named
-- `on` is a field of each thing an environment declares: an instance, a container, a daemon
-- An app names no machine, and an app process that runs elsewhere is one `place(process, machine)` row
-- The process of a `place` row prints as its app's identity and its name
-- Under `'machine'` replicas of a process spread evenly over the machines its `place` rows name, in name order, and a stated `replicas` fewer than those machines is refused
-- Replicas of a routed process on two machines are refused under `'machine'`
-- Parts and processes on two machines of one environment reach each other over the account's private network, and with no `network` such a placement is refused at planning
-- Under `'cluster'` an environment's `on` is refused, since the scheduler places what no row constrains
-- Under `'cluster'`, `on` of an instance or a container and a `place` row are a required node constraint, never a preference
-- `servers` names the machines of a cluster that run its control plane: one machine implies it, and an even count is refused
-- A cluster of several machines with no `servers` stated is refused
-- A stateful instance whose machine or form changes with no move stated is refused at planning by name
-- `route(zone, target, { subdomain, path })` takes a zone value and a process or container value, never a host name as text alone
-- `subdomain` of a route is a label under its zone, the zone's apex when absent, and `path` starts at `/`
-- A route is derived only when an app has one process with a port and the account has one zone
+- `place(thing, { on, replicas })` is the one placement word, and `thing` is a process, a container, a daemon, an instance value, or a part's builder passed uncalled for its derived instance, `main` for `postgres` (decision [623])
+- `on` is a machine, a list of machines, or a hosted form value, and a hard constraint under both values of `scheduling`, a node selector under `'cluster'`
+- `replicas` is the total copies of its thing, a stateful instance's being its primary and its standbys
+- A row that states neither runs one copy on every machine of its environment, one per node under `'cluster'`, so a machine row adds a copy with no edit, and `on` alone narrows the machines that count
+- What no row places, the engine places on a machine whose memory, CPUs, and GPUs hold what it states, and records each placement at the apply that makes it, so a later machine or engine release moves nothing running (decision [630])
+- An app names no machine, and the process of a `place` row prints as its app's identity and its name
+- Every machine runs the reverse proxy over every replica of each process, so a routed process runs on several machines (decision [635])
+- Parts and processes on two machines of one environment reach each other over the backend's tailnet at their container addresses (decisions [632] and [633])
+- Under `'cluster'` the servers are derived: the machines of the location holding most machines, three where it holds three or more, else one (decision [637])
+- A changed machine or form of a stateful instance is a move the plan derives, shows, and carries out after the merge, and `instance(<part>, <name>, { move })` states another method (decision [624])
+- `route(target, { subdomain, path, timeout, zone })` takes a process, a container, or `identity` passed uncalled, never a host name as text alone
+- `subdomain` of a route is a label under its environment's `zone`, or under its own `zone` where it names another, the zone's apex when absent, and `path` starts at `/`
+- A route is derived for each app with one process holding a port, under its environment's own `zone` (decision [627])
 - Every other route is declared: a second zone, a second process with a port, or a container
+- `label` of an environment prefixes each of its names, `<label>` or `<label>-<subdomain>`, so two environments share one route list, and one name a zone holds twice is refused (decision [625])
 - A path inside one port is app code, and a path that splits one host name across processes is a declared route
-- Each route receives a certificate and a DNS record
+- Each route's name takes its zone's edge form: an A and AAAA record per machine with a public address and a certificate the engine orders by DNS-01, or a Cloudflare Tunnel under `cloudflare.zone(name, { proxy: true })` (decision [636])
 
 ### [03.6]-[SETTINGS_AND_SECRETS]
 
@@ -373,7 +365,7 @@ environment('production', {
 
 - An app declares each setting it reads: `setting(default)` for a plain value, and `secret()` for one that is never written in code
 - An environment overrides a setting with `set(app, {...})`
-- Secret values sit in the account's secret store, and under `local` in the invoking environment's `ZIRBANA_<SETTING>`
+- Secret values sit in the secret store, and under `local` in the invoking environment's `ZIRBANA_<SETTING>`
 - Plans refuse a missing secret by name
 - Both reach app code as variables beside connection values, as section 05.1 draws
 - A setting that `env` of the app's source names reaches its build, at its value in that environment
@@ -398,17 +390,17 @@ const search = part('search', {
 
 Acts take a name and nothing else. Addresses, keys, and users come from state:
 
-| [INDEX] | [COMMAND]                          | [DOES]                                                               |
-| :-----: | :--------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | `zirbana plan [environment]`       | Shows what applying would change, and changes nothing                |
-|  [02]   | `zirbana apply [environment]`      | Makes reality match the definition                                   |
-|  [03]   | `zirbana up`                       | Starts the local environment for a working session                   |
-|  [04]   | `zirbana emit`                     | Prints the document a definition produces                            |
-|  [05]   | `zirbana generate`                 | Writes the workflow file                                             |
-|  [06]   | `zirbana connect <name>`           | Opens a shell on a machine, or a client on a part                    |
-|  [07]   | `zirbana logs <name>`              | Reads logs of a machine, part, app, or daemon                        |
-|  [08]   | `zirbana exec <name> -- <command>` | Runs one command there, or on this computer with an app's values set |
-|  [09]   | `zirbana sandbox <part or image>`  | Makes a container outside every environment                          |
+| [INDEX] | [COMMAND]                          | [DOES]                                                                                           |
+| :-----: | :--------------------------------- | :----------------------------------------------------------------------------------------------- |
+|  [01]   | `zirbana plan [environment]`       | Shows what applying would change, and changes nothing                                            |
+|  [02]   | `zirbana apply [environment]`      | Makes reality match the definition                                                               |
+|  [03]   | `zirbana up`                       | Starts the local environment for a working session                                               |
+|  [04]   | `zirbana emit`                     | Prints the document a definition produces                                                        |
+|  [05]   | `zirbana generate`                 | Writes the workflow file                                                                         |
+|  [06]   | `zirbana connect <name>`           | Opens a shell on a machine, a client on a part, or the dashboards under `connect telemetry`      |
+|  [07]   | `zirbana logs <name>`              | Reads logs of a machine, part, app, or daemon through the observation interface (decision [591]) |
+|  [08]   | `zirbana exec <name> -- <command>` | Runs one command there, or on this computer with an app's values set                             |
+|  [09]   | `zirbana sandbox <part or image>`  | Makes a container outside every environment                                                      |
 
 - `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect` start from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `sandbox` and a bare `fixture(postgres())` need no definition
@@ -417,7 +409,9 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 - Every command logs warnings to standard error, `-v` adds information, `-vv` debugging, `-q` silences it, and `ZIRBANA_LOG` holds filter directives that replace that level
 - `zirbana exec <app> -- <command>` runs a command on this computer with that app's connection values and settings set, and no `.env` file is written
 - `exec` starts the parts its app needs for the command's life where no `up` holds them
+- `exec` holds its command's output on two raw pseudo-terminals and exports each line as a log record (decision [594])
 - `up` starts the parts the apps need and runs no app: a person runs each app through `exec` with its own command, and images are built at apply
+- `up` and `exec` start the telemetry of `local` beside the parts, Grafana apart until `connect telemetry` (decision [593])
 - Two processes that state one `port` are refused under `up`, since each runs on this computer
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size ("HEAD <rev> and 3 changed files", listed)
 - Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
@@ -453,6 +447,7 @@ db.poolURL;                // compile error
 - A setting reaches it as `ZIRBANA_<SETTING>` (`ZIRBANA_LOG_LEVEL`)
 - A key or a setting name is written in upper case with an underscore at each word boundary (`logLevel` is `LOG_LEVEL`)
 - The prefix keeps every name clear of `PATH`, `HOME`, and an app's own variables
+- Every process also receives OpenTelemetry's own variables under their standard names, which the engine sets (decision [580])
 - Each category has one fixed list of properties that every member of it emits
 - `postgres` requests give `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
 - `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
@@ -820,7 +815,7 @@ Everything of this product inside a consuming repository:
 
 ```text
 <repository>
-├── backend.ts                        # account, machines, environments
+├── backend.ts                        # network, forms, environments
 ├── <manifest>                        # zirbana as a development dependency
 ├── apps
 │   └── <app>
@@ -833,7 +828,7 @@ Everything of this product inside a consuming repository:
     └── actions.lock                  # lockfile of that workflow's actions
 ```
 
-Absent from that repository: a container build file, an ignore file for builds, a Compose file, a service file, hand-written YAML, a shell script that deploys, a `.env` file, a per-computer setting, and an adapter for any vendor.
+Absent from that repository: a container build file, an ignore file for builds, a Compose file, a service file, hand-written YAML, a shell script that deploys, a `.env` file, a per-computer setting, an adapter for any vendor, a collector file, dashboard JSON, alert rules, and a probe list.
 
 Lines each language adds. TypeScript, at the root and then in an app with workers:
 
@@ -890,8 +885,8 @@ Each owner statement of `ORIGIN.md`, and the sketch that answers it:
 | [INDEX] | [OWNER_STATEMENT]                                                | [ANSWERED_BY]                                              |
 | :-----: | :--------------------------------------------------------------- | :--------------------------------------------------------- |
 |  [01]   | An app "only needs to just simply lists" its rows                | `needs` of section 03.3                                    |
-|  [02]   | "a filed to set a host", even with 100 defined                   | `machines` and `on`, sections 03.2 and 03.5                |
-|  [03]   | Self-hosted or hosted "not a per line item thing"                | `hosting` with `forms`, section 03.2                       |
+|  [02]   | "a filed to set a host", even with 100 defined                   | `machines` and `place`, sections 03.2 and 03.5             |
+|  [03]   | Self-hosted or hosted "not a per line item thing"                | `forms` of the backend, section 03.1                       |
 |  [04]   | Cluster or not as "the highest level thing"                      | `scheduling`, section 03.2                                 |
 |  [05]   | "create a container for w/e i want"                              | `container` and `sandbox`, sections 03.4 and 04            |
 |  [06]   | A daemon made "like a logger", accepted by shapes                | `daemon` as an import, and `keep` as a field, section 03.4 |
