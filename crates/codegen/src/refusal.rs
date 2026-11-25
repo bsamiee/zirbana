@@ -41,6 +41,12 @@ pub enum CodegenError {
     Format { module: String },
     #[error("key `{key}` takes the name `{name}` in C#, which its app's file declares a member by already")]
     Reserved { key: Key, name: String },
+    /// A key of `needs` or a setting that no Rust identifier spells as a field, plain or raw, as `syn` parses one.
+    #[error("key `{key}` spells no field of Rust, plain or raw")]
+    Unspelled { key: Key, source: syn::Error },
+    /// `genco`'s, where it refuses the tokens of an app's file as a stream it cannot format.
+    #[error(transparent)]
+    Unformatted(#[from] core::fmt::Error),
     #[error("`{}` names no project file, whose name the C# file takes its namespace from", project.display())]
     Unnamed { project: PathBuf },
 }

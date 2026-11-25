@@ -11,6 +11,7 @@ pub mod csharp;
 mod description;
 pub mod python;
 mod refusal;
+pub mod rust;
 mod schema;
 pub mod typescript;
 

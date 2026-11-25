@@ -5303,6 +5303,7 @@ name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
  "bollard-stubs",
+ "cargo_metadata",
  "clap",
  "clap-verbosity-flag",
  "derive_more",
@@ -5351,6 +5352,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "syn 3.0.10",
  "thiserror",
  "toml",
  "zirbana-catalog",

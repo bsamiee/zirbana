@@ -775,3 +775,144 @@ fn python_app_file_is_refused_by_its_project_file(#[case] pyproject: Option<&str
     assert!(!fs_err::exists(root.path().join("apps/ingest/ingest"))?, "no file is written");
     Ok(())
 }
+
+/// A backend of one Rust app with a database, a secret, and a plain setting, its folder `apps/tiler`, its source stating the binary `bin` where
+/// `<bin>` is replaced (`SHAPE.md` section 03.3).
+const TILER: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:tiler", source: { rust: { folder: "./apps/tiler"<bin> } },
+    needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
+
+/// The manifest of package `tiler`, a workspace of its own, under the lints decision 499 names an app's module passing, beside `<more>`.
+const MANIFEST: &str = r#"[workspace]
+
+[package]
+name = "tiler"
+version = "0.1.0"
+edition = "2024"
+<more>
+[lints.rust]
+missing_docs = "deny"
+warnings = "deny"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+nursery = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+"#;
+
+/// Writes each of `files`, a path under `folder` and its text, with each folder it sits in.
+fn laid<'file>(folder: &Path, files: impl IntoIterator<Item = (&'file str, &'file str)>) -> io::Result<()> {
+    files.into_iter().try_for_each(|(file, text)| {
+        let path = folder.join(file);
+        fs_err::create_dir_all(path.parent().unwrap_or(folder))?;
+        fs_err::write(path, text)
+    })
+}
+
+/// A definition of app `tiler` in a fresh directory, beside each of `files` under `apps/tiler`, its manifest stating `more`.
+fn tiler(bin: Option<&str>, more: &str, files: &[(&str, &str)]) -> io::Result<TempDir> {
+    let stated = match bin {
+        Some(bin) => TILER.replace("<bin>", &format!(r#", bin: "{bin}""#)),
+        None => TILER.replace("<bin>", ""),
+    };
+    let root = folder(&[("backend.ts", &stated)])?;
+    let manifest = MANIFEST.replace("<more>", more);
+    laid(&root.path().join("apps/tiler"), iter::once(("Cargo.toml", manifest.as_str())).chain(files.iter().copied()))?;
+    Ok(root)
+}
+
+/// `SHAPE.md` section 05.1, decisions 344, 347, and 499: a command that starts from the definition writes `backend/mod.rs` beside the root of the app's
+/// library, in a folder that ignores itself, which the app's binary and its integration tests reach, and which passes `cargo fmt --check` under
+/// `#[rustfmt::skip]` and `clippy` under `-D warnings`, `missing_docs`, `pedantic`, and `nursery` on Rust's newest stable release, its binary failing at
+/// its first line, naming every variable unset, as `main` prints `Unset`.
+#[test]
+fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root() -> io::Result<()> {
+    let files = [
+        ("src/lib.rs", "//! Tiles.\n#[rustfmt::skip] pub mod backend;\n"),
+        ("src/main.rs", "//! Serves tiles.\nfn main() -> Result<(), tiler::backend::Unset> {\n    tiler::backend::resources().map(drop)\n}\n"),
+        ("tests/fixture.rs", "//! Reads a fixture's request.\n#[test]\nfn request() {\n    assert!(tiler::backend::fixtures::DB.contains(\"vector\"), \"`db`\");\n}\n"),
+    ];
+    let root = tiler(None, "", &files)?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    let within = root.path().join("apps/tiler/src/backend");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    let module = fs_err::read_to_string(within.join("mod.rs"))?;
+    // `cargo` of Rust's newest stable release in the app, as a consumer's app builds, with none of this test's toolchain or flags.
+    let cargo = |folder: &Path, arguments: &[&str]| {
+        let mut command = Command::new("rustup");
+        command.args(["run", "stable", "cargo"]).args(arguments).current_dir(folder);
+        for variable in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+            command.env_remove(variable);
+        }
+        command.output()
+    };
+    // The app copied outside this repository, whose `.cargo/config.toml` names this toolchain's unstable settings.
+    let app = TempDir::new()?;
+    let manifest = MANIFEST.replace("<more>", "");
+    laid(app.path(), iter::once(("Cargo.toml", manifest.as_str())).chain(files).chain([("src/backend/mod.rs", module.as_str())]))?;
+    for checked in [&["fmt", "--check"][..], &["clippy", "--all-targets", "--offline", "--quiet"], &["test", "--offline", "--quiet"]] {
+        let built = cargo(app.path(), checked)?;
+        assert!(built.status.success(), "decision 499: `cargo {}` of the app: {}{}", checked.join(" "), String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+    }
+    let ran = cargo(app.path(), &["run", "--offline", "--quiet"])?;
+    let unset = ["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"].map(|property| format!("ZIRBANA_DB_{property} is not set")).join(", ");
+    let want = format!("Error: app tiler cannot read its resources: {unset}, ZIRBANA_LOG_LEVEL is not set, ZIRBANA_STRIPE_KEY is not set: start it with `zirbana exec tiler -- <command>`\n");
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(1), want), "decisions 297 and 499: `main` prints `Unset` as its sentence");
+    Ok(())
+}
+
+/// A binary's root file at `src/main.rs`, and another at `src/bin/import.rs`, each a `main` alone.
+const MAIN: (&str, &str) = ("src/main.rs", "fn main() {}\n");
+const IMPORT: (&str, &str) = ("src/bin/import.rs", "fn main() {}\n");
+
+/// Decision 347: the module sits beside the root of the library where the package holds one, or else of the binary its source's `bin` names, or else
+/// of the one `cargo run` picks, its `default-run` or its one binary.
+#[rstest]
+#[case::binary_alone(None, "", &[MAIN], "src/backend/mod.rs")]
+#[case::binary_bin_names(Some("import"), "", &[MAIN, IMPORT], "src/bin/backend/mod.rs")]
+#[case::binary_default_run_names(None, "default-run = \"import\"\n", &[MAIN, IMPORT], "src/bin/backend/mod.rs")]
+#[case::library_over_the_binary_bin_names(Some("import"), "[lib]\npath = \"src/core/lib.rs\"\n", &[("src/core/lib.rs", ""), IMPORT], "src/core/backend/mod.rs")]
+#[case::folder_the_engine_wrote(None, "", &[MAIN, ("src/backend/.gitignore", "*\n"), ("src/backend/mod.rs", "// stale\n")], "src/backend/mod.rs")]
+fn rust_module_sits_beside_the_root_its_package_reads_it_from(#[case] bin: Option<&str>, #[case] more: &str, #[case] files: &[(&str, &str)], #[case] module: &str) -> io::Result<()> {
+    let root = tiler(bin, more, files)?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    let written = fs_err::read_to_string(root.path().join("apps/tiler").join(module))?;
+    assert!(written.starts_with("// Generated by zirbana from the declaration of app `tiler`"), "decision 347: the module at `{module}`: {written}");
+    Ok(())
+}
+
+/// Decision 499: a package, a dependency, or a module of the crate root holding the name `backend` is refused before the file is written, naming it,
+/// as a package with no root the module can sit beside is.
+#[rstest]
+#[case::package_named_backend("[package]\nname = \"tiler\"", "[package]\nname = \"backend\"", None, &[MAIN], &["app `tiler`", "its package takes the name `backend`"])]
+#[case::dependency_named_backend("[lints.rust]", "[dependencies]\nbackend = \"1\"\n\n[lints.rust]", None, &[MAIN], &["app `tiler`", "its dependency `backend`"])]
+#[case::dependency_renamed_backend("[lints.rust]", "[dependencies]\nbackend = { package = \"tiles\", version = \"1\" }\n\n[lints.rust]", None, &[MAIN], &["app `tiler`", "its dependency `tiles`"])]
+#[case::module_file_of_its_own("", "", None, &[("src/main.rs", "mod backend;\nfn main() {}\n"), ("src/backend.rs", "")], &["app `tiler`", "src/backend.rs`"])]
+#[case::module_folder_of_its_own("", "", None, &[("src/main.rs", "mod backend;\nfn main() {}\n"), ("src/backend/mod.rs", "")], &["app `tiler`", "src/backend`"])]
+#[case::binaries_and_none_named("", "", None, &[MAIN, IMPORT], &["app `tiler`", "no one binary, which `bin` must name"])]
+#[case::bin_naming_no_binary("", "", Some("tiles"), &[MAIN], &["app `tiler`", "no binary `tiles`"])]
+fn rust_module_is_refused_where_its_package_cannot_hold_it(#[case] from: &str, #[case] to: &str, #[case] bin: Option<&str>, #[case] files: &[(&str, &str)], #[case] named: &[&str]) -> io::Result<()> {
+    let root = tiler(bin, "", files)?;
+    let manifest = root.path().join("apps/tiler/Cargo.toml");
+    fs_err::write(&manifest, fs_err::read_to_string(&manifest)?.replacen(from, to, 1))?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::DataErr), "emit: {stderr}");
+    assert_named_in_order(&stderr, named);
+    for file in ["src/backend/.gitignore", "src/bin/backend/.gitignore"] {
+        assert!(!fs_err::exists(root.path().join("apps/tiler").join(file))?, "no file is written, `{file}` among them");
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_app_folder_with_no_manifest_is_no_input_naming_it() -> io::Result<()> {
+    let root = folder(&[("backend.ts", &TILER.replace("<bin>", ""))])?;
+    fs_err::create_dir_all(root.path().join("apps/tiler/src"))?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::NoInput), "emit: {stderr}");
+    assert_named_in_order(&stderr, &["apps/tiler/Cargo.toml"]);
+    Ok(())
+}

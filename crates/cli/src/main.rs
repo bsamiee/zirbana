@@ -30,6 +30,8 @@ use zirbana_planner::docker::HeldError;
 use zirbana_planner::guest::Unplanned;
 use zirbana_types::Name;
 
+use crate::resources::cargo::Unrooted;
+
 mod commands;
 mod resources;
 
@@ -188,6 +190,9 @@ enum EngineError {
     /// An app's file of its resources, whose folder its own configs give.
     #[error("could not place the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
+    /// A Rust app's package, which holds no root file to place its module beside, or holds the name the module takes.
+    #[error("could not place the module app `{app}` reads its resources through")]
+    Module { app: Name, source: Unrooted },
     #[error("another session process holds `{}`", lock.display())]
     Locked { lock: PathBuf },
     #[error("the session process sent a line past the limit or none")]
@@ -281,6 +286,15 @@ impl From<EngineError> for ExitCode {
                 Unread::Io(source) => source.into(),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
+            EngineError::Module { app: _, source } => match source {
+                Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
+                Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::CargoMetadata { stderr: _ } }
+                | Unrooted::Unpackaged { manifest: _ }
+                | Unrooted::Backend { holder: _ }
+                | Unrooted::Rootless { bin: _ } => Self::DataErr,
+                Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Utf8(_) | cargo_metadata::Error::ErrUtf8(_) | cargo_metadata::Error::Json(_) | cargo_metadata::Error::NoJson } =>
+                    Self::Protocol,
+            },
         }
     }
 }

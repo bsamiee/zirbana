@@ -8,18 +8,20 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use zirbana_catalog::Base;
-use zirbana_codegen::{App, Need, Needed, Setting, csharp, python, typescript};
+use zirbana_codegen::{App, Need, Needed, Setting, csharp, python, rust, typescript};
 use zirbana_document::{Document, Source, given, variable};
 
 use crate::{EngineError, Operation};
 
+pub(crate) mod cargo;
+
 /// Writes the file of each app of `document` whose folder or project file this directory holds, from the document alone, `bytes` being the
 /// document as its definition wrote it, which holds each request in the form a fixture takes.
 ///
-/// A TypeScript app takes `zirbana/resources.ts` where its configs place it, and a .NET app `zirbana/Zirbana.g.cs` beside its project file, each
-/// beside a `.gitignore` of `*`, each written by rename where its bytes differ, so an editor reads no half-written file. An app whose folder or
-/// project file this directory lacks takes none, as one of another repository does, and an app of another base takes none until its language's
-/// writer enters.
+/// A TypeScript app takes `zirbana/resources.ts` where its configs place it, a .NET app `zirbana/Zirbana.g.cs` beside its project file, and a
+/// Rust app `backend/mod.rs` beside the root file of its library or binary, each beside a `.gitignore` of `*`, each written by rename where its
+/// bytes differ, so an editor reads no half-written file. An app whose folder or project file this directory lacks takes none, as one of another
+/// repository does, and an app of another base takes none until its language's writer enters.
 pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let raw = Value::deserialize(&mut json)?;
@@ -59,6 +61,11 @@ pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError>
             Source::Base(Base::Dotnet(dotnet)) if fs_err::exists(&dotnet.project)? => {
                 let project = Path::new(&dotnet.project);
                 (csharp::path(project), csharp::written(&record, project).map_err(refused)?)
+            }
+            Source::Base(Base::Rust(source)) if fs_err::exists(&source.folder)? => {
+                let text = rust::written(&record).map_err(refused)?;
+                let file = cargo::module(Path::new(&source.folder), source.bin.as_deref()).map_err(|source| EngineError::Module { app: app.id.name.clone(), source })?;
+                (file, text)
             }
             Source::Base(Base::Node(_) | Base::Python(_) | Base::Dotnet(_) | Base::Rust(_)) | Source::Files(_) | Source::Image(_) => {
                 tracing::debug!(app = %app.id.name, "the app takes no file: this directory holds no folder or project file of it, or its base has no writer");

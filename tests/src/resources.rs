@@ -1,7 +1,8 @@
 //! Each app's file (decision 344): the golden of each case written byte for byte from its app's record in each language, the folder the
 //! TypeScript file takes in its app, read from every `tsconfig*.json` of that app's folder through each relative `extends`, with each refusal by its
-//! config, the namespace of the C# file, with each key it refuses, and the package the Python file takes in its app, read from its `pyproject.toml`,
-//! with each refusal by that file.
+//! config, the namespace of the C# file, with each key it refuses, the package the Python file takes in its app, read from its `pyproject.toml`,
+//! with each refusal by that file, and the Rust module compiled into this crate as an app compiles it, read from a fixture's lookup and printed
+//! with no secret, with each key no Rust field spells.
 
 use core::assert_matches;
 use std::collections::BTreeMap;
@@ -646,4 +647,197 @@ fn python_project_file_that_names_no_one_package_is_refused_at_its_path(#[case] 
 fn python_package_folder_that_cannot_be_read_is_refused_at_its_path() {
     let refused = python::resources::path(Path::new(API), |_| Ok("[project]\nname = \"api\"".to_owned()), |_| Err(io::ErrorKind::PermissionDenied.into()));
     assert_matches!(refused, Err(CodegenError::Unread { config, source }) if config == Path::new("/repo/apps/api/src/api") && source.kind() == io::ErrorKind::PermissionDenied);
+}
+
+// --- [RUST]
+
+#[rstest]
+#[case::every_category_and_setting(portfolio(), include_str!("../fixtures/portfolio/backend/mod.rs"))]
+#[case::process_of_another_app(web(), include_str!("../fixtures/resources-process.rs"))]
+#[case::no_need_or_setting(bare(), include_str!("../fixtures/app/backend/mod.rs"))]
+fn rust_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(zirbana_codegen::rust::written(&app?)?, golden, "decisions [296], [297], [376], [495], [499] to [503], and [533]");
+    Ok(())
+}
+
+#[test]
+fn rust_key_spelled_as_a_keyword_takes_its_raw_identifier() -> Result<(), Box<dyn core::error::Error>> {
+    let app = App { settings: BTreeMap::from_iter([setting("type", "ZIRBANA_TYPE", false)?]), ..bare()? };
+    let file = zirbana_codegen::rust::written(&app)?;
+    let spelled = file.lines().filter(|line| line.contains("type")).collect::<Vec<_>>();
+    let want = ["    /// Setting `type`, read from `ZIRBANA_TYPE`.", "    pub r#type: String,", "        r#type: read.text(\"\", \"ZIRBANA_TYPE\"),"];
+    assert_eq!(spelled, want, "The Rust Reference, Keywords: a strict keyword is a field only as a raw identifier");
+    Ok(())
+}
+
+/// Each keyword no raw identifier spells (The Rust Reference, Identifiers), as a key of `needs` and as a setting.
+#[rstest]
+fn rust_key_that_no_identifier_spells_is_refused(#[values("crate", "self", "super")] key: &str, #[values(true, false)] needed: bool) -> Result<(), Refusal> {
+    let app = if needed {
+        App { needs: BTreeMap::from([(Key::try_new(key)?, Need { needed: Needed::Process, variables: vec![(Property::Host, "ZIRBANA_X_HOST".to_owned())] })]), ..bare()? }
+    } else {
+        App { settings: BTreeMap::from_iter([setting(key, "ZIRBANA_X", false)?]), ..bare()? }
+    };
+    assert_matches!(zirbana_codegen::rust::written(&app), Err(CodegenError::Unspelled { key: refused, source: _ }) if refused.as_ref() == key);
+    Ok(())
+}
+
+/// App `portfolio`'s golden as a module of this crate, compiled as an app compiles it, under `#[rustfmt::skip]` (decision 499); each lint it expects is
+/// one of this repository's that an app's own lints leave out.
+#[rustfmt::skip]
+#[expect(clippy::disallowed_methods, clippy::inline_trait_bounds, clippy::std_instead_of_core, unreachable_pub, reason = "Lints of this repository alone, which an app does not run")]
+#[cfg_attr(
+    dylint_lib = "rasm_lints",
+    expect(discarded_error, empty_string_default, manual_error_impl, parameterizable_body, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet")
+)]
+#[path = "../fixtures/portfolio/backend/mod.rs"]
+mod backend;
+
+/// A lookup answering each value of `values` by its property's name, as a fixture of crate `zirbana` answers (decision 503).
+fn lookup<'values>(values: &'values [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'values { |name| values.iter().find(|(property, _)| *property == name).map(|(_, value)| (*value).to_owned()) }
+
+/// Every value app `portfolio`'s records read, by property name, each secret holding `hush`, a queue's store `postgres`, and one variable of the
+/// engine's beside them, which no lookup by property reads.
+const VALUES: [(&str, &str); 17] = [
+    ("ACCESS_KEY_ID", "fk"),
+    ("BUCKET", "portfolio-files"),
+    ("DATABASE", "portfolio"),
+    ("ENDPOINT", "http://127.0.0.1:8333"),
+    ("HOST", "127.0.0.1"),
+    ("NAME", "portfolio_jobs"),
+    ("PASSWORD", "hush-db"),
+    ("POOL_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db"),
+    ("PORT", "5432"),
+    ("PREFIX", "portfolio.cache:"),
+    ("REGION", "us-east-1"),
+    ("RETENTION", "3d"),
+    ("SECRET_ACCESS_KEY", "hush-files"),
+    ("STORE", "postgres"),
+    ("URL", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db"),
+    ("USER", "portfolio_db"),
+    ("ZIRBANA_DB_HOST", "10.0.0.9"),
+];
+
+#[test]
+fn rust_record_read_from_a_lookup_holds_each_value_by_its_property() -> Result<(), backend::Unset> {
+    let db = backend::RelationalDatabase::read(lookup(&VALUES))?;
+    let read = (db.host.as_str(), db.port.get(), db.user.as_str(), db.password.as_str(), db.database.as_str(), db.url.as_str(), db.pool_url.as_str());
+    let want =
+        ("127.0.0.1", 5432, "portfolio_db", "hush-db", "portfolio", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db", "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db");
+    assert_eq!(read, want, "decision [503]: each value by its property's name, each secret as the plain text it is (decision [500])");
+    let files = backend::ObjectStorage::read(lookup(&VALUES))?;
+    assert!(files.force_path_style, "decision [502]: path-style addressing, a literal of the file");
+    Ok(())
+}
+
+#[test]
+fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<(), backend::Unset> {
+    let stream = [("STORE", "valkey"), ("URL", "redis://e:hush-events@127.0.0.1:6381"), ("NAME", "portfolio.events"), ("RETENTION", "3d")];
+    let resources = backend::Resources {
+        cache: backend::Cache::read(lookup(&VALUES))?,
+        db: backend::RelationalDatabase::read(lookup(&VALUES))?,
+        events: backend::Stream::read(lookup(&stream))?,
+        files: backend::ObjectStorage::read(lookup(&VALUES))?,
+        jobs: backend::Queue::read(lookup(&VALUES))?,
+        media: backend::ObjectStorage::read(lookup(&VALUES))?,
+        sessions: backend::KeyValue::read(lookup(&VALUES))?,
+        uploads: backend::Queue::read(lookup(&VALUES))?,
+        api_url: "https://api.example.com".to_owned(),
+        log_level: "warn".to_owned(),
+        stripe_key: "sk_test_hush".to_owned(),
+    };
+    let want = [
+        r#"Resources { cache: Cache { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", .. }, "#,
+        r#"db: RelationalDatabase { host: "127.0.0.1", port: 5432, user: "portfolio_db", database: "portfolio", .. }, "#,
+        r#"events: Stream { store: Valkey, name: "portfolio.events", retention: "3d", .. }, "#,
+        r#"files: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", force_path_style: true, .. }, "#,
+        r#"jobs: Queue { store: Postgres, name: "portfolio_jobs", .. }, "#,
+        r#"media: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", force_path_style: true, .. }, "#,
+        r#"sessions: KeyValue { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", .. }, "#,
+        r#"uploads: Queue { store: Postgres, name: "portfolio_jobs", .. }, api_url: "https://api.example.com", log_level: "warn", .. }"#,
+    ];
+    assert_eq!(format!("{resources:?}"), want.concat(), "decision [500]: each record's own `Debug`, ending in `..` where it hides a field");
+    Ok(())
+}
+
+/// Each port value a record refuses, and none it takes: a whole number from 1 to 65535, written as one (decision 297), as the TypeScript file reads it.
+#[rstest]
+#[case::missing(None, "PORT is not set")]
+#[case::zero(Some("0"), r#"PORT holds "0", not a port from 1 to 65535"#)]
+#[case::past_its_range(Some("65536"), r#"PORT holds "65536", not a port from 1 to 65535"#)]
+#[case::leading_zero(Some("05432"), r#"PORT holds "05432", not a port from 1 to 65535"#)]
+#[case::signed(Some("+5432"), r#"PORT holds "+5432", not a port from 1 to 65535"#)]
+#[case::empty(Some(""), r#"PORT holds "", not a port from 1 to 65535"#)]
+#[case::not_a_number(Some("http"), r#"PORT holds "http", not a port from 1 to 65535"#)]
+fn rust_record_read_refuses_a_port_unset_or_malformed(#[case] port: Option<&str>, #[case] fault: &str) {
+    let values = [("HOST", "127.0.0.1"), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380")];
+    let values = core::iter::chain(values, port.map(|port| ("PORT", port))).collect::<Vec<_>>();
+    let want = format!("app portfolio cannot read its resources: {fault}: start it with `zirbana exec portfolio -- <command>`");
+    assert_matches!(backend::Cache::read(lookup(&values)), Err(unset) if unset.to_string() == want, "decision [297], `PORT` {port:?}");
+}
+
+#[rstest]
+#[case::lowest("1", 1)]
+#[case::highest("65535", 65535)]
+fn rust_record_read_takes_a_port_at_each_end_of_its_range(#[case] port: &str, #[case] want: u16) -> Result<(), backend::Unset> {
+    let values = [("HOST", "127.0.0.1"), ("PORT", port), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380")];
+    assert_eq!(backend::KeyValue::read(lookup(&values))?.port.get(), want, "decision [297]: 1 to 65535 inclusive");
+    Ok(())
+}
+
+#[test]
+fn rust_queue_whose_store_is_another_member_is_refused_with_each_value_unset() {
+    let read = backend::Queue::<backend::Postgres>::read(lookup(&[("STORE", "valkey")]));
+    let want = r#"app portfolio cannot read its resources: STORE holds "valkey", not "postgres", URL is not set, NAME is not set: start it with `zirbana exec portfolio -- <command>`"#;
+    assert_matches!(read, Err(unset) if format!("{unset:?}") == want, "decisions [297] and [376], printed by `Debug` as `main` prints it (decision [499])");
+}
+
+#[test]
+fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
+    let named = [
+        "ZIRBANA_CACHE_HOST",
+        "ZIRBANA_CACHE_PORT",
+        "ZIRBANA_CACHE_USER",
+        "ZIRBANA_CACHE_PASSWORD",
+        "ZIRBANA_CACHE_PREFIX",
+        "ZIRBANA_CACHE_URL",
+        "ZIRBANA_DB_HOST",
+        "ZIRBANA_DB_PORT",
+        "ZIRBANA_DB_USER",
+        "ZIRBANA_DB_PASSWORD",
+        "ZIRBANA_DB_DATABASE",
+        "ZIRBANA_DB_URL",
+        "ZIRBANA_DB_POOL_URL",
+        "ZIRBANA_EVENTS_STORE",
+        "ZIRBANA_EVENTS_URL",
+        "ZIRBANA_EVENTS_NAME",
+        "ZIRBANA_EVENTS_RETENTION",
+        "ZIRBANA_FILES_ENDPOINT",
+        "ZIRBANA_FILES_REGION",
+        "ZIRBANA_FILES_BUCKET",
+        "ZIRBANA_FILES_ACCESS_KEY_ID",
+        "ZIRBANA_FILES_SECRET_ACCESS_KEY",
+        "ZIRBANA_JOBS_STORE",
+        "ZIRBANA_JOBS_URL",
+        "ZIRBANA_JOBS_NAME",
+        "ZIRBANA_MEDIA_ENDPOINT",
+        "ZIRBANA_MEDIA_REGION",
+        "ZIRBANA_MEDIA_BUCKET",
+        "ZIRBANA_MEDIA_ACCESS_KEY_ID",
+        "ZIRBANA_MEDIA_SECRET_ACCESS_KEY",
+        "ZIRBANA_SESSIONS_HOST",
+        "ZIRBANA_SESSIONS_PORT",
+        "ZIRBANA_SESSIONS_USER",
+        "ZIRBANA_SESSIONS_PASSWORD",
+        "ZIRBANA_SESSIONS_PREFIX",
+        "ZIRBANA_SESSIONS_URL",
+        "ZIRBANA_UPLOADS_STORE",
+        "ZIRBANA_UPLOADS_URL",
+        "ZIRBANA_UPLOADS_NAME",
+        "ZIRBANA_API_URL",
+        "ZIRBANA_LOG_LEVEL",
+        "ZIRBANA_STRIPE_KEY",
+    ];
+    let want = format!("app portfolio cannot read its resources: {} is not set: start it with `zirbana exec portfolio -- <command>`", named.join(" is not set, "));
+    assert_matches!(backend::resources(), Err(unset) if unset.to_string() == want, "decision [297]: every variable of the app, read at the call, in one failure");
 }
