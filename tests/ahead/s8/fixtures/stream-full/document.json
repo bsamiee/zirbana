@@ -1,0 +1,16 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:portfolio",
+            "source": { "node": { "folder": "./apps/portfolio" } },
+            "needs": { "events": { "stream": { "retention": "3d" } } }
+        },
+        {
+            "id": "app:tracker",
+            "source": { "node": { "folder": "./apps/tracker" } },
+            "needs": { "clicks": { "stream": { "retention": "PT36H" } } }
+        }
+    ]
+}
