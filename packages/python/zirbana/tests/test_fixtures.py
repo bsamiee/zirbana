@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,7 +17,7 @@ RELEASE = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package
 FOLDERS = sorted(folder for folder in FIXTURES.iterdir() if (folder / "document.json").is_file())
 
 
-def _defined(folder: Path, /) -> tuple[int, str, str, object, object]:
+def _defined(folder: Path, /) -> tuple[int, str, str, Any, Any]:
     """Runs `backend.py` of `folder` as the engine runs it, `python3 -m zirbana.definition backend.py` with a folder of its own named in `ZIRBANA_OUTDIR`: its status, stdout, stderr, and the document and the sites the runner wrote there."""
     written = folder / "written"
     written.mkdir()

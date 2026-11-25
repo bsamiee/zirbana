@@ -65,6 +65,10 @@ slow-timeout   = { period = "120s", terminate-after = 15 } # A build from nothin
 success-output = "immediate"                               # The cases write each build's digest and time and the image's compressed size
 test-group     = "image"
 
+[[profile.live.overrides]]
+filter         = "binary_id(zirbana-live-tests::bucket_lock_refuses_a_second_holder)"
+success-output = "immediate" # The case writes each vendor's answers to the race, the compare, and the delete, and its time
+
 [test-groups]
 image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of trial [03] hold their runner's one label, and the parts of slice S6 hold a session label no session process holds, so none of them overlaps another
