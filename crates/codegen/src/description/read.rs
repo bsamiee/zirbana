@@ -71,24 +71,25 @@ impl<'description> Builder<'description> {
         (shape, node, union): (&'description str, &'shape Node<'description>, &[Node<'description>]),
         (name, positional): (&'description str, &[&'description str]),
     ) -> Result<Built<'shape, 'description>, CodegenError> {
-        /// A map marked with a role that reads a builder, the key it sits under, each key from the builder's record to it where no list or map stands between,
-        /// and the record of each other builder crossed on the way.
-        type Mark<'shape, 'description> = (&'description str, Option<Vec<&'description str>>, &'shape Node<'description>, Vec<&'shape Fields<'description>>);
-        /// Each map marked with a role that reads a builder at or below `node`, the value of `key` of a record where it is one, through records, unions, and named
-        /// shapes but those of `named`, and through lists and maps with no path, into `marked`. `node` is a form of a union where `variant`, and its record
+        /// A node marked with a role that reads a builder, the key it sits under, each step from the builder's record to it where no list stands between, a
+        /// key or each value of a map, a marked map's own values last, and the record of each other builder crossed on the way.
+        type Mark<'shape, 'description> = (&'description str, Option<Vec<Option<&'description str>>>, &'shape Node<'description>, Vec<&'shape Fields<'description>>);
+        /// Each node marked with a role that reads a builder at or below `node`, the value of `key` of a record where it is one, through records, unions, named
+        /// shapes but those of `named`, and maps, and through lists with no path, into `marked`. `node` is a form of a union where `variant`, and its record
         /// joins `crossed` where it is a builder's.
         fn marks<'shape, 'description>(
             shapes: &'shape BTreeMap<&'description str, Node<'description>>,
             (key, node, variant): (Option<&'description str>, &'shape Node<'description>, bool),
-            mut path: Option<&mut Vec<&'description str>>,
+            mut path: Option<&mut Vec<Option<&'description str>>>,
             crossed: &mut Vec<&'shape Fields<'description>>,
             named: &mut Vec<&'description str>,
             marked: &mut Vec<Mark<'shape, 'description>>,
         ) {
-            path.as_deref_mut().into_iter().for_each(|path| path.extend(key));
+            path.as_deref_mut().into_iter().for_each(|path| path.extend(key.map(Some)));
             let builder = match (key, &node.role) {
                 (Some(key), Some(Role::Key(_) | Role::Attach(_))) => {
-                    marked.push((key, path.as_deref().cloned(), node, crossed.clone()));
+                    let each = matches!((&node.role, &node.shape), (Some(Role::Key(_)), Shape::Map(_))).then_some(None);
+                    marked.push((key, path.as_deref().map(|path| iter::chain(path.iter().copied(), each).collect()), node, crossed.clone()));
                     None
                 }
                 (_, Some(Role::Builder { name: _, module: _, positional: _ })) => placed(shapes, node, variant).map(|(_, record)| record),
@@ -106,7 +107,12 @@ impl<'description> Builder<'description> {
                     marks(shapes, (None, target, false), path.as_deref_mut(), crossed, named, marked);
                     named.pop();
                 }
-                Shape::List { item, non_empty: _ } | Shape::Map(item) => marks(shapes, (None, item, false), None, crossed, named, marked),
+                Shape::List { item, non_empty: _ } => marks(shapes, (None, item, false), None, crossed, named, marked),
+                Shape::Map(item) => {
+                    path.as_deref_mut().into_iter().for_each(|path| path.push(None));
+                    marks(shapes, (None, item, false), path.as_deref_mut(), crossed, named, marked);
+                    path.as_deref_mut().into_iter().for_each(|path| path.truncate(path.len() - 1));
+                }
                 Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Named(_) => (),
             }
             crossed.truncate(crossed.len() - usize::from(builder.is_some()));
@@ -240,9 +246,9 @@ impl<'description> Builder<'description> {
         for (key, field) in record {
             marks(shapes, (Some(key), &field.node, false), Some(&mut Vec::new()), &mut Vec::new(), &mut vec![shape], &mut marked);
         }
-        let (mut keyed, mut attached, mut served, mut near) = (Vec::<(&str, &str, Vec<Vec<&str>>)>::new(), Vec::new(), Vec::new(), Vec::new());
-        // A path to a map below `above` whose values print keys of `by`, where one prints, beside each other path below `above` to such a map.
-        let mut run = |by: &'description str, printed: Option<(&'description str, &[&'description str])>| {
+        let (mut keyed, mut attached, mut served, mut near) = (Vec::<(&str, &str, Vec<Vec<Option<&str>>>)>::new(), Vec::new(), Vec::new(), Vec::new());
+        // A path to a node below `above` whose values print keys of `by`, where one prints, beside each other path below `above` to such a node.
+        let mut run = |by: &'description str, printed: Option<(&'description str, &[Option<&'description str>])>| {
             let Some((above, steps)) = printed else { return };
             match keyed.iter_mut().find(|(last, of, _)| (*last, *of) == (above, by)) {
                 Some((_, _, runs)) => runs.push(steps.to_vec()),
@@ -254,13 +260,13 @@ impl<'description> Builder<'description> {
                 (Some(Role::Key(by)), path) => {
                     near.extend(crossed.is_empty().then_some((field, map)));
                     let open = !crossed.iter().any(|other| values(other, by).is_some());
-                    let printed = path.as_deref().filter(|_| open).and_then(<[_]>::split_first).zip(values(record, by));
+                    let printed = path.as_deref().filter(|_| open).and_then(<[_]>::split_first).and_then(|(above, steps)| Some((above.as_ref()?, steps))).zip(values(record, by));
                     served.extend(printed.map(|(_, held)| (field, map, *by, held)));
                     run(by, printed.map(|((above, steps), _)| (*above, steps)));
                 }
                 (Some(Role::Attach(reference)), Some(path))
                     if crossed.is_empty()
-                        && path == [field]
+                        && path == [Some(field)]
                         && let Some(attach) = attachment(map, reference) =>
                     attached.push((field, attach)),
                 (Some(Role::Attach(_)), _) if crossed.is_empty() => return Err(refused(field, Fault::Unattached)),

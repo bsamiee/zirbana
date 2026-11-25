@@ -39,6 +39,10 @@ name = "postgres_store_keeps_its_work"
 path = "tests/postgres_store_keeps_its_work.rs"
 
 [[test]]
+name = "queue_share_sends_once"
+path = "tests/queue_share_sends_once.rs"
+
+[[test]]
 name = "shares_of_valkey_and_seaweedfs"
 path = "tests/shares_of_valkey_and_seaweedfs.rs"
 

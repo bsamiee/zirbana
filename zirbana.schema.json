@@ -2070,11 +2070,14 @@
       "type": "object",
       "properties": {
         "database": {
-          "description": "Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's\nreceiver states its own.",
+          "description": "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key (decision 559): a private queue's alone, since a named queue's receiver states its own.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-zirbana": {
+            "key": "needs"
+          }
         },
         "name": {
           "description": "Name of the queue, under which the backend owns it.",
@@ -2114,11 +2117,14 @@
       "type": "object",
       "properties": {
         "database": {
-          "description": "Key of the PostgreSQL request of this app its work commits in, where it holds several.",
+          "description": "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key (decision 559).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-zirbana": {
+            "key": "needs"
+          }
         },
         "queue": {
           "description": "The queue, as `needs` prints its value.",

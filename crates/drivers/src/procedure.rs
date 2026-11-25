@@ -42,6 +42,9 @@ pub enum ShareError {
     /// The plan refuses a share, each refusal named.
     #[error("the shares are refused")]
     Refused(NEVec<Refusal>),
+    /// A database holding the work schema at another version than the engine's, whose rows no step of this release changes (decision 560).
+    #[error("database `{database}` holds version {installed} of the work schema, where this engine installs version {}", zirbana_catalog::WORK_VERSION)]
+    Version { database: String, installed: i32 },
     #[error("PostgreSQL refused `{role}` on database `{database}`")]
     Postgres { role: String, database: String, source: sqlx::Error },
     /// A file of a share's folder whose bytes are no UTF-8, which PostgreSQL takes no statement in.

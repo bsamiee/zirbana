@@ -63,8 +63,8 @@ pub enum Fault {
     /// It is required, and follows a field the builder takes by position and may leave out, which no language writes before a required parameter.
     #[display("is required, and follows a field taken by position that may be left out")]
     Order,
-    /// It is a map marked to print the key a field holds each of its values under, and no builder whose record holds it holds that field as a map, with no list
-    /// or map between.
+    /// It is a value or a map marked to print the key a field holds it, or each of its values, under, and no builder whose record holds it, with no list
+    /// between, holds that field as a map.
     #[display("is marked to print keys of a field, and no builder whose record holds it holds that field as a map")]
     Unkeyed,
     /// It is a map marked to print the keys of a field that two builders hold as maps of different values, so a writer's map takes no one type.

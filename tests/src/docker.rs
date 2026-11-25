@@ -2,7 +2,7 @@
 //! and the plan of each container from what is wanted and what a driver observed, with no Docker and no clock.
 //!
 //! Interface these tests are written against, in `zirbana_planner::docker`, over `bollard_stubs::models`:
-//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, base: ContainerCreateBody, system: Os, digest: &str,
+//! - `wanted(project: &str, container: &zirbana_document::Container<zirbana_resolver::Keep>, base: ContainerCreateBody, system: Os, digest: &str,
 //!   deadline: Option<Timestamp>) -> Result<Wanted, _>`: the name and create body of one resolved container of `local` over the fields of `base` it
 //!   leaves, which a declared container passes empty, pulled at `digest`, an expiring one carrying its deadline as the label `zirbana.deadline`, in
 //!   RFC 3339 in UTC (decision 226), and a stated `renew` its time as `zirbana.time`, in jiff's friendly form (decision 212)
@@ -12,8 +12,8 @@
 //! - `Wanted { name: String, body: ContainerCreateBody, started: bool, helper: Option<ContainerCreateBody>, uploads: Vec<Upload>, routes: NEVec<Route> }`,
 //!   a declared container's one route the pull of its image (decision 217)
 //! - `config_hash(body: &ContainerCreateBody) -> Result<String, _>`: decisions 214 and 215 of `DESIGN.md` section 16
-//! - `network(backend: &Name) -> NetworkCreateRequest`: the bridge network of `local`
-//! - `planned(backend: &Name, wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &[ContainerInspectResponse], networks: &[Network], listed:
+//! - `network(project: &str) -> NetworkCreateRequest`: the bridge network of a Docker project
+//! - `planned(project: &str, wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &[ContainerInspectResponse], networks: &[Network], listed:
 //!   &[ContainerSummary], volumes: &[Volume]) -> Result<Steps, NEVec<HeldError>>`: the changes in their steps, each run after the one before
 //!   it ends, in no stated order inside a step, or each wanted name a container outside the project holds; `parts.rs` tests a part's
 //! - `Steps { prepared: Vec<Change>, wanted: Vec<Change>, pooled: Vec<Change>, cleared: Vec<Change> }`, the steps of decisions 399 and 460, empty by
@@ -54,7 +54,7 @@ use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_document::{Container, Document, DocumentError};
-use zirbana_planner::docker::{Change, HeldError, Holder, Image, PartError, Route, Steps, Wanted, carried, config_hash, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Holder, Image, PartError, Route, Steps, Wanted, carried, config_hash, network, planned, project, wanted};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
@@ -131,7 +131,7 @@ pub(crate) fn resolved_of(document: &Document, system: Os) -> Result<Container<K
 /// What the driver wants for the one container the resolver gives a document, under the document's backend, on a system, pulled at a digest, with a
 /// deadline.
 fn wanted_of(document: &Document, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, Failure> {
-    Ok(wanted(&document.backend, &resolved_of(document, system)?, ContainerCreateBody::default(), system, digest, deadline)?)
+    Ok(wanted(&project(&document.backend), &resolved_of(document, system)?, ContainerCreateBody::default(), system, digest, deadline)?)
 }
 
 /// What the driver wants for a container of backend `tools` on Linux, pulled at `DIGEST`, with a deadline.
@@ -254,7 +254,7 @@ pub(crate) fn sorted(mut changes: Vec<Change>) -> Vec<Change> {
 
 /// The steps of backend `tools` for these wanted and observed containers and these listed networks, each settled.
 fn steps(wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network]) -> Result<Steps, Failure> {
-    let Steps { prepared, wanted, pooled, cleared } = planned(&Name::try_new("tools")?, wanted, &[], observed, networks, &[], &[]).map_err(Failure::Held)?;
+    let Steps { prepared, wanted, pooled, cleared } = planned(&project(&Name::try_new("tools")?), wanted, &[], observed, networks, &[], &[]).map_err(Failure::Held)?;
     Ok(Steps { prepared: sorted(prepared), wanted: sorted(wanted), pooled: sorted(pooled), cleared: sorted(cleared) })
 }
 
@@ -599,7 +599,7 @@ fn backend_names_each_container_its_project_label_its_network_and_its_plan() -> 
     let networks = [listed(Some("shop.local"), "zirbana.shop.local"), listed_network()];
     let want =
         Steps { prepared: vec![Change::Remove { name: "zirbana.shop.local.old".to_owned() }], wanted: vec![Change::Unchanged { name: "zirbana.shop.local.search".to_owned() }], ..Steps::default() };
-    assert_eq!(planned(&Name::try_new("shop")?, slice::from_ref(&shop), &[], &observed, &networks, &[], &[]), Ok(want), "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`");
+    assert_eq!(planned(&project(&Name::try_new("shop")?), slice::from_ref(&shop), &[], &observed, &networks, &[], &[]), Ok(want), "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`");
     Ok(())
 }
 
@@ -711,7 +711,7 @@ fn probe_through_the_helper_states_no_health_check(#[case] fields: &str) -> Resu
 #[case::shop("shop")]
 fn network_of_local_is_a_bridge_labelled_by_its_project_alone(#[case] backend: Name) {
     // DESIGN [213] and [216]: named for its project, a bridge, the project label and no other, and no field past these.
-    assert_eq!(network(&backend), bridge(backend.as_ref()), "backend {backend}");
+    assert_eq!(network(&project(&backend)), bridge(backend.as_ref()), "backend {backend}");
 }
 
 // --- [PLAN]
@@ -917,7 +917,7 @@ fn wanted_name_a_container_outside_its_project_holds_fails_the_plan_naming_that_
     let wanted = [named("search")?, named("cache")?];
     let id = "48468e13a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
     let listed = [summary(&[SEARCH], id, labelled.clone()), summary(&["zirbana.tools.local.other"], "77aa", Some(HashMap::new()))];
-    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &[], &listed, &[]);
+    let refused = planned(&project(&Name::try_new("tools")?), &wanted, &[], &[], &[], &listed, &[]);
     // DESIGN [435]: a name held outside the project is refused before any change, naming its holder, and a held name no row wants is left as it is.
     assert_eq!(refused, Err(nev![HeldError { name: SEARCH.to_owned(), holder: Holder::Container(Some("48468e13a0b1".to_owned())) }]), "`search` held by a container labelled {labelled:?}");
     Ok(())
@@ -937,7 +937,7 @@ fn every_wanted_name_held_outside_its_project_is_named_whichever_name_of_its_hol
         HeldError { name: SEARCH.to_owned(), holder: Holder::Container(Some("ab23456789ab".to_owned())) },
         HeldError { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Container(Some("bc3456789abc".to_owned())) }
     ];
-    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &[], &listed, &[]);
+    let refused = planned(&project(&Name::try_new("tools")?), &wanted, &[], &[], &[], &listed, &[]);
     // DESIGN [435]: every held wanted name is refused in one plan, in the order of its rows, each naming its holder and what a person does.
     assert_eq!(refused, Err(want), "`search` and `cache` held, `indexer` listed");
     let words = "the name `zirbana.tools.local.search` is held by the container `ab23456789ab`, which the engine did not make: remove or rename it, and run again";
@@ -949,7 +949,7 @@ fn every_wanted_name_held_outside_its_project_is_named_whichever_name_of_its_hol
 fn wanted_name_held_by_an_object_docker_gives_no_id_still_fails_the_plan() -> Result<(), Failure> {
     let listed = [ContainerSummary { names: Some(vec![format!("/{SEARCH}")]), ..ContainerSummary::default() }];
     let network = Network { labels: None, ..listed_network() };
-    let refused = planned(&Name::try_new("tools")?, &[named("search")?], &[], &[], &[network], &listed, &[]);
+    let refused = planned(&project(&Name::try_new("tools")?), &[named("search")?], &[], &[], &[network], &listed, &[]);
     let want = nev![HeldError { name: SEARCH.to_owned(), holder: Holder::Container(None) }, HeldError { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(None) }];
     // DESIGN [435] and [478]: a held name fails the plan whatever its holder's answer lacks, so no apply meets Docker's 409.
     assert_eq!(refused, Err(want), "`search` and the network held by objects with no id");
@@ -968,8 +968,8 @@ fn network_name_a_network_outside_its_project_holds_fails_the_plan_where_a_conta
     // DESIGN [435]: Docker refuses a create of a held network name with 409 from API 1.44 (moby `daemon/libnetwork/controller.go:510-518`), so a
     // plan refuses it before an apply removes any orphan, and a backend with no row wants no network.
     let want = nev![HeldError { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(Some("abcdef012345".to_owned())) }];
-    assert_eq!(planned(&backend, &[named("search")?], &[], &[], slice::from_ref(&held), &[], &[]), Err(want), "network labelled {labelled:?}");
-    assert_eq!(planned(&backend, &[], &[], &[], &[held], &[], &[]), Ok(Steps::default()), "network labelled {labelled:?}, and no row");
+    assert_eq!(planned(&project(&backend), &[named("search")?], &[], &[], slice::from_ref(&held), &[], &[]), Err(want), "network labelled {labelled:?}");
+    assert_eq!(planned(&project(&backend), &[], &[], &[], &[held], &[], &[]), Ok(Steps::default()), "network labelled {labelled:?}, and no row");
     Ok(())
 }
 
@@ -979,7 +979,7 @@ fn wanted_name_its_own_project_holds_is_planned_from_what_is_observed() -> Resul
     let held = holding(&search);
     let listed = [summary(&[SEARCH], "id-zirbana.tools.local.search", held.config.clone().and_then(|config| config.labels))];
     // DESIGN [435]: the container the engine made under its project's label holds its own name.
-    assert_eq!(planned(&Name::try_new("tools")?, slice::from_ref(&search), &[], &[held], &[listed_network()], &listed, &[]), Ok(kept()), "`search` held as wanted");
+    assert_eq!(planned(&project(&Name::try_new("tools")?), slice::from_ref(&search), &[], &[held], &[listed_network()], &listed, &[]), Ok(kept()), "`search` held as wanted");
     Ok(())
 }
 

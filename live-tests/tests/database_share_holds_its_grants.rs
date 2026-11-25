@@ -31,7 +31,7 @@ use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, re
 use zirbana_drivers::postgres::{Address, created, read};
 use zirbana_drivers::procedure::ShareError;
 use zirbana_executor::applied;
-use zirbana_planner::docker::{HeldError, PartError, network, part, planned, published};
+use zirbana_planner::docker::{HeldError, PartError, Project, network, part, planned, project, published};
 use zirbana_planner::share::{Bound, Server, Step, Wanted};
 use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Generated, Name, Os, Owner, Refusal};
@@ -79,7 +79,7 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
-    let project = network(backend).name;
+    let project = network(&project(backend)).name;
     for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
         gone(docker.remove_network(name).await)?;
     }
@@ -115,7 +115,15 @@ struct Share {
 async fn plan(address: &Address<'_>, wanted: &[&Share], also: &[&str], passwords: &BTreeMap<String, SecretString>) -> Result<Vec<Step>, Unstarted> {
     let spellings = wanted.iter().map(|share| share.spelling).chain(also.iter().copied()).collect::<BTreeSet<_>>();
     let seen: Server = zirbana_drivers::postgres::observed(address, spellings, passwords).await?;
-    let wanted = wanted.iter().map(|share| Wanted { owner: &share.owner, spelling: share.spelling, extensions: &share.extensions, folder: share.folder.as_ref(), replicas: share.replicas });
+    let wanted = wanted.iter().map(|share| Wanted {
+        owner: &share.owner,
+        spelling: share.spelling,
+        extensions: &share.extensions,
+        folder: share.folder.as_ref(),
+        replicas: share.replicas,
+        work: &[],
+        senders: &[],
+    });
     let wanted = wanted.collect::<Vec<_>>();
     zirbana_planner::share::planned(&wanted, &seen).map_err(Unstarted::Planned)
 }
@@ -175,8 +183,8 @@ async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started,
     let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
     let formed = machine(category, member, &instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
     let image = zirbana_planner::docker::image(member, &daemon(&docker).await?)?;
-    let part = part(&backend, &instance, &image, formed, &kept.ports, &[], SYSTEM)?;
-    let steps = planned(&backend, &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
+    let part = part(&Project { name: &project(&backend), session: &project(&backend) }, &instance, &image, formed, &kept.ports, &[], SYSTEM)?;
+    let steps = planned(&project(&backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
     Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Applied)?;
     Ok(Started { docker, backend, record, _store: store })
 }
@@ -281,6 +289,10 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         | Step::Own { database: _, owner: _ }
         | Step::Grant { database: _, owner: _ }
         | Step::CreateExtension { database: _, name: _ }
+        | Step::Install { database: _, mover: _ }
+        | Step::Queue { database: _, row: _ }
+        | Step::Use { database: _, role: _ }
+        | Step::Send { database: _, role: _ }
         | Step::Apply { database: _, files: _, hash: _ } => None,
     });
     let temp = temp.unwrap_or_default();

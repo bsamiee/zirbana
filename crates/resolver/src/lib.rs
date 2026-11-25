@@ -16,12 +16,12 @@ mod secrets;
 pub use environment::{Placement, placed};
 pub use local::resolved;
 use nonempty_collections::NEVec;
-pub use parts::{Form, Instance, Placed, Share, ShareKind, spelled};
+pub use parts::{Form, Home, Instance, Placed, Share, ShareKind, Work, spelled};
 pub use processes::Run;
 pub use secrets::secrets;
 use zirbana_catalog::{Category, Member, interface};
-use zirbana_document::{App, Container, Daemon, Environment, On, Place, Scope, shared};
-use zirbana_types::{By, Field, Id, Kind, Name, Restart, Start, Thing};
+use zirbana_document::{App, Container, Daemon, Environment, On, Place, Scope};
+use zirbana_types::{By, Field, Id, Kind, Restart, Start, Thing};
 
 /// What an environment runs: each container and daemon as stated with its `keep` and its machine resolved, and each instance the requests of its
 /// apps derive or its writer states.
@@ -88,9 +88,6 @@ fn landed_on(environment: &Environment, row: Option<&Place>) -> Result<Id<{ Kind
         (_, _) => Err(Some((Field::Place, By::Copies))),
     }
 }
-
-/// Whether an app sends to or receives the queue the backend owns under `name` (SHAPE 03.3, decision 559).
-fn passes(app: &App, name: &Name) -> bool { app.needs.values().any(|request| shared(request) == Some(name)) }
 
 /// Each app an environment runs: every app of the backend, unless its `apps` narrows them.
 fn runs<'document>(apps: &'document [App], environment: &Environment) -> Vec<&'document App> { apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect() }

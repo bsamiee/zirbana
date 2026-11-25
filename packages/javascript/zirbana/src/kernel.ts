@@ -36,17 +36,18 @@ export function attach<Rows extends { readonly [key: string]: object }, Referenc
 }
 
 /**
- * A copy of `value` in which each value of the map at the end of each path of keys is the key of `keys` whose value is that same object, where one key
- * alone holds it, and the value as passed otherwise, which the document refuses at its path.
+ * A copy of `value` in which the value at the end of each path of steps, a key of a record or `null` for each value of a map, is the key of `keys` whose
+ * value is that same object, where one key alone holds it, and the value as passed otherwise, which the document refuses at its path.
  */
-export function keyed<Value>(value: Value, keys: { readonly [key: string]: unknown } | undefined, paths: ReadonlyArray<ReadonlyArray<string>>): Value {
+export function keyed<Value>(value: Value, keys: { readonly [key: string]: unknown } | undefined, paths: ReadonlyArray<ReadonlyArray<string | null>>): Value {
     const named = (held: unknown): unknown => {
         const [only, ...more] = Object.entries(keys ?? {}).filter(([, kept]) => kept === held);
         return only !== undefined && more.length === 0 ? only[0] : held;
     };
-    const at = (held: unknown, [step, ...rest]: ReadonlyArray<string>): unknown => {
+    const at = (held: unknown, [step, ...rest]: ReadonlyArray<string | null>): unknown => {
+        if (step === undefined) return named(held);
         if (typeof held !== 'object' || held === null) return held;
-        if (step === undefined) return Object.fromEntries(Object.entries(held).map(([key, item]) => [key, named(item)]));
+        if (step === null) return Object.fromEntries(Object.entries(held).map(([key, item]) => [key, at(item, rest)]));
         return step in held ? { ...held, [step]: at(Reflect.get(held, step), rest) } : held;
     };
     return paths.reduce<unknown>(at, value) as Value;

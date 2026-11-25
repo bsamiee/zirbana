@@ -14,7 +14,7 @@ use crate::{Refusal, Rule};
 /// A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
 ///
 /// A day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::AsRef)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::AsRef)]
 #[serde(try_from = "Span")]
 #[schemars(with = "String")]
 pub struct Duration(pub(crate) SignedDuration);

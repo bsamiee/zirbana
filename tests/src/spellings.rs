@@ -40,28 +40,19 @@ fn refused(owner: Owner, field: Field, by: By) -> Refusal { Refusal::Unhonored {
 fn planned(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, Shape> { checked(text).map(|checked| checked.and_then(|document| resolved(&document, system))) }
 
 /// Each share planning in `local` keeps, as the name of its instance (decision 270) and `spell` of the share.
-fn kept(text: &str, system: Os, spell: impl Fn(&Owner, &ShareKind, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> {
+fn kept(text: &str, system: Os, spell: impl Fn(&Owner, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> {
     planned(text, system).map(|planned| {
         planned.map(|Resources { containers: _, daemons: _, instances }| {
-            instances.iter().flat_map(|Instance { category, shares, placed }| shares.iter().map(|share| (instance(*category, *placed), spell(&share.owner, &share.kind, *category)))).collect()
+            instances.iter().flat_map(|Instance { category, shares, placed }| shares.iter().map(|share| (instance(*category, *placed), spell(&share.owner, *category)))).collect()
         })
     })
 }
 
 /// Each share planning in `local` keeps, as the name of its instance and the text of its owner.
-fn held(text: &str, system: Os) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> { kept(text, system, |owner, _, _| owner.to_string()) }
+fn held(text: &str, system: Os) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> { kept(text, system, |owner, _| owner.to_string()) }
 
-/// Each share planning in `local` keeps, as the name of its instance and its spelling in its category, a queue's on PostgreSQL's instance in
-/// the queue's own.
-fn spellings(text: &str, system: Os) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> {
-    kept(text, system, |owner, kind, category| {
-        let category = match kind {
-            ShareKind::Queue => Category::Queue,
-            ShareKind::Database { extensions: _, structure: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Stream | ShareKind::Project => category,
-        };
-        spelled(owner, category)
-    })
-}
+/// Each share planning in `local` keeps, as the name of its instance and its spelling in its category.
+fn spellings(text: &str, system: Os) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> { kept(text, system, spelled) }
 
 /// Pairs of literals as `held` and `spellings` give them.
 fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> BTreeSet<(String, String)> { pairs.into_iter().map(|(one, other)| (one.to_owned(), other.to_owned())).collect() }
@@ -153,14 +144,13 @@ fn bare_golden_derives_the_instance_postgres_holding_its_spelled_database(#[valu
 }
 
 /// Decisions 109, 270, 271, 484, and 572 over the full golden: each instance is named by its member's word, Valkey's with its category's since it
-/// serves two, a stream on PostgreSQL's, and each share is spelled inside it, a named queue one app sends to and another receives once.
+/// serves two, a stream's database on PostgreSQL's, and each share is spelled inside it, each queue a row of its app's database and no share
+/// (decisions 559 and 560).
 #[rstest]
 fn full_golden_names_each_instance_and_spells_each_share_inside_it(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Shape> {
     let want = pairs([
         ("postgres", "photo-desk_maindb"),
         ("postgres", "ingest2_db"),
-        ("postgres", "photo-desk_uploadqueue"),
-        ("postgres", "uploads-in"),
         ("seaweedfs", "photo-desk-files"),
         ("seaweedfs", "ingest2-thumbs"),
         ("valkey-cache", "photo-desk_sessioncache"),
@@ -183,13 +173,12 @@ fn full_golden_names_each_instance_and_spells_each_share_inside_it(#[values(Os::
 #[case::database_ending_with_it("x", r#"{"s3alias":{"postgres":{}}}"#, &[("postgres", "x.s3alias")])]
 #[case::cache_ending_with_it("x", r#"{"S3alias":"cache"}"#, &[("valkey-cache", "x.S3alias")])]
 #[case::database_of_an_app_ending_with_it("x-s3alias", r#"{"db":{"postgres":{}}}"#, &[("postgres", "x-s3alias.db")])]
-#[case::named_queue_ending_with_it("portfolio", r#"{"inbox":{"receive":{"queue":{"queue":{"name":"x-s3alias"}}}}}"#, &[("postgres", "x-s3alias")])]
+#[case::named_queue_ending_with_it("portfolio", r#"{"inbox":{"receive":{"queue":{"queue":{"name":"x-s3alias"}}}}}"#, &[("postgres", "portfolio.inbox")])]
 #[case::hyphens_apart_in_every_share(
     "photo-desk-2",
     r#"{"db":{"postgres":{}},"files":{"bucket":{}},"cache":"cache","state":"kv","events":{"stream":{}},"jobs":"queue"}"#,
     &[
         ("postgres", "photo-desk-2.db"),
-        ("postgres", "photo-desk-2.jobs"),
         ("seaweedfs", "photo-desk-2.files"),
         ("valkey-cache", "photo-desk-2.cache"),
         ("valkey-key-value", "photo-desk-2.state"),
@@ -215,8 +204,8 @@ fn database_creating_every_extension_the_members_image_holds_is_kept() -> Result
             .into_iter()
             .flat_map(|Instance { category: _, shares, placed: _ }| shares)
             .flat_map(|share| match share.kind {
-                ShareKind::Database { extensions, structure: _ } => extensions,
-                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => BTreeSet::new(),
+                ShareKind::Database { extensions, structure: _, work: _, senders: _ } => extensions,
+                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => BTreeSet::new(),
             })
             .collect::<BTreeSet<_>>()
     });
@@ -224,11 +213,11 @@ fn database_creating_every_extension_the_members_image_holds_is_kept() -> Result
     Ok(())
 }
 
-/// decision 560: a queue's name is a value of the work schema's job table, which nothing cuts, so pgmq's 47 is gone from a
-/// private queue and a named one, where a named queue's request, whose role takes its owner text, still holds 63 (decision 273).
+/// decision 560: a queue's name is a value of the work schema's job table, which nothing cuts, so pgmq's 47 is gone from a private queue and a
+/// named one, each a row of the database its app holds or of one of its own (decision 559).
 #[rstest]
-#[case::private_queue_past_47("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(80)), "postgres", &format!("portfolio.{}", "q".repeat(80)))]
-#[case::named_queue_of_63("portfolio", &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"{}"}}}}}}}}}}"#, "u".repeat(63)), "postgres", &"u".repeat(63))]
+#[case::private_queue_past_47("portfolio", &format!(r#"{{"db":{{"postgres":{{}}}},"{}":"queue"}}"#, "q".repeat(80)), "postgres", "portfolio.db")]
+#[case::named_queue_of_63("portfolio", &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"{}"}}}}}}}}}}"#, "u".repeat(63)), "postgres", "portfolio.inbox")]
 fn queue_past_pgmqs_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] instance: &str, #[case] owner: &str) -> Result<(), Shape> {
     assert_eq!(held(&document(&[app(name, needs)]), Os::Linux)?, Ok(pairs([(instance, owner)])), "app `{name}`, needs: {needs}");
     Ok(())

@@ -27,8 +27,8 @@ use zirbana_drivers::docker::{changed, daemon, observed};
 use zirbana_drivers::postgres::read;
 use zirbana_drivers::procedure::{ShareError, carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{PartError, image, name, part, project, published};
-use zirbana_planner::share::Wanted;
+use zirbana_planner::docker::{PartError, Project, image, name, part, project, published};
+use zirbana_planner::share::{Wanted, mover, worked};
 use zirbana_resolver::{Instance, Keep, Resources, ShareKind, resolved, spelled};
 use zirbana_store::{Asked, Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Generated, Name, Owner};
@@ -61,23 +61,25 @@ struct Wanting {
 /// Starts the parts `local` runs for `instances` on this computer's Docker beside its declared `containers`, at most `bound` changes at once,
 /// and makes their shares, once the session process holds `<backend>.local` for this command.
 ///
-/// A queue's and a stream's share refuse the command before it changes anything, since no share procedure makes either yet. Each part's
-/// secrets, loopback ports, and shares are drawn and kept under the store's lock, a kept port another process holds replaced (decisions 332,
-/// 360, 455, 456, 459, and 463), and each share is made through its member's share procedure once its part is ready (decision 461).
+/// Each part's secrets, loopback ports, and shares are drawn and kept under the store's lock, a kept port another process holds replaced
+/// (decisions 332, 360, 455, 456, 459, and 463), a database holding the work schema asking its mover's login and each sender's beside its own
+/// (decision 283), and each share is made through its member's share procedure once its part is ready, its work schema's rows among it (decisions
+/// 461, 559, and 560).
 pub(crate) async fn started(document: &Document, host: &Host, containers: &[Container<Keep>], instances: &[Instance], bound: NonZero<usize>) -> Result<Started, EngineError> {
     let backend = &document.backend;
-    let unshared = instances.iter().flat_map(|instance| &instance.shares).find_map(|share| match share.kind {
-        ShareKind::Queue => Some((share.owner.clone(), Category::Queue)),
-        ShareKind::Stream => Some((share.owner.clone(), Category::Stream)),
-        ShareKind::Project => Some((share.owner.clone(), Category::Identity)),
-        ShareKind::Database { extensions: _, structure: _ } | ShareKind::Bucket | ShareKind::Prefix => None,
-    });
-    if let Some((owner, category)) = unshared {
-        return Err(EngineError::Unshared { owner, category });
+    // A project of the directory, which no share procedure makes yet, refuses the command before it changes anything.
+    let unshared = instances.iter().flat_map(|instance| &instance.shares).find_map(|share| matches!(share.kind, ShareKind::Project).then(|| share.owner.clone()));
+    if let Some(owner) = unshared {
+        return Err(EngineError::Unshared { owner, category: Category::Identity });
     }
+    // The rows and senders' roles of each share, the work schema's where it is a database (decisions 283 and 560).
+    let work = |kind: &ShareKind| match kind {
+        ShareKind::Database { extensions: _, structure: _, work, senders } => worked(work, senders),
+        ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => (Vec::new(), Vec::new()),
+    };
     let holding = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: Some(_) } => Holds::Migrated,
-        ShareKind::Database { extensions: _, structure: None } | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => Holds::Login,
+        ShareKind::Database { extensions: _, structure: Some(_), work: _, senders: _ } => Holds::Migrated,
+        ShareKind::Database { extensions: _, structure: None, work: _, senders: _ } | ShareKind::Prefix | ShareKind::Project => Holds::Login,
         ShareKind::Bucket => Holds::Key,
     };
     let wanting = instances
@@ -85,8 +87,13 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         .map(|Instance { category, shares, placed: member }| {
             let instance = Name::try_new(zirbana_catalog::instance(*category, *member)).map_err(|refusal| PartError::Refused(NEVec::new(refusal)))?;
             let secrets = secrets(*category, *member).ok_or(ShareError::Unshared { member: *member })?;
-            let asked = shares.iter().map(|share| (spelled(&share.owner, *category), holding(&share.kind))).collect();
-            let volume = name(backend, &instance);
+            let asked = shares.iter().flat_map(|share| {
+                let (spelling, (rows, senders)) = (spelled(&share.owner, *category), work(&share.kind));
+                let logins = iter::chain((!rows.is_empty()).then(|| mover(&spelling)), senders).map(|role| (role, Holds::Login));
+                iter::once((spelling, holding(&share.kind))).chain(logins).collect::<Vec<_>>()
+            });
+            let asked = asked.collect();
+            let volume = name(&project(backend), &instance);
             Ok::<_, EngineError>(Wanting { instance, member: *member, volume, secrets, asked })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -121,7 +128,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         .map(|(Instance { category, shares: _, placed: member }, instance)| {
             let kept = record_of(instance)?;
             let formed = machine(*category, *member, instance, &kept.secrets).ok_or_else(|| EngineError::Unkept { instance: instance.clone() })?;
-            Ok::<_, EngineError>(part(backend, instance, &image(*member, &daemon)?, formed, &kept.ports, containers, SYSTEM)?)
+            Ok::<_, EngineError>(part(&Project { name: &project(backend), session: &project(backend) }, instance, &image(*member, &daemon)?, formed, &kept.ports, containers, SYSTEM)?)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let steps = steps(&docker, backend, containers, &machines, bound).await?;
@@ -143,16 +150,17 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             .shares
             .iter()
             .map(|share| match &share.kind {
-                ShareKind::Database { extensions: _, structure: Some(structure) } => read(&structure.folder).map(Some),
-                ShareKind::Database { extensions: _, structure: None } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => Ok(None),
+                ShareKind::Database { extensions: _, structure: Some(structure), work: _, senders: _ } => read(&structure.folder).map(Some),
+                ShareKind::Database { extensions: _, structure: None, work: _, senders: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let wanted = iter::zip(&instance.shares, iter::zip(&spellings, &folders)).map(|(share, (spelling, folder))| {
+        let works = instance.shares.iter().map(|share| work(&share.kind)).collect::<Vec<_>>();
+        let wanted = iter::zip(&instance.shares, iter::zip(&spellings, iter::zip(&folders, &works))).map(|(share, (spelling, (folder, (rows, senders))))| {
             let extensions = match &share.kind {
-                ShareKind::Database { extensions, structure: _ } => extensions,
-                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => &none,
+                ShareKind::Database { extensions, structure: _, work: _, senders: _ } => extensions,
+                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => &none,
             };
-            Wanted { owner: &share.owner, spelling, extensions, folder: folder.as_ref(), replicas: replicas(&share.owner) }
+            Wanted { owner: &share.owner, spelling, extensions, folder: folder.as_ref(), replicas: replicas(&share.owner), work: rows, senders }
         });
         let plan = planned(instance.placed, kept, &wanted.collect::<Vec<_>>()).await?;
         carried(kept, &plan).await?;

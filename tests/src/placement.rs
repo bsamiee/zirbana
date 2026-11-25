@@ -9,7 +9,7 @@ use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nebts, nev};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member};
 use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, Limits, Logs, Program, Route, Scope, Target};
-use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, Resources, Run, Share, ShareKind, placed};
+use zirbana_resolver::{Form, Home, Instance, Keep, Placed, Placement, Resources, Run, Share, ShareKind, Work, placed};
 use zirbana_types::{
     Attempts, By, Domain, Duration, Field, Form as Vendor, HttpProbe, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Size, Start, Stop, Subject, Supervisor, ZoneId,
 };
@@ -627,8 +627,8 @@ fn instance_major_the_catalog_does_not_name_is_refused(#[case] part: &str, #[cas
 
 // --- [INSTANCES]
 
-/// Decisions 484, 568, and 572: a `kv()` derives a Valkey instance of its own, and a `stream()` sits on the PostgreSQL instance, so no stream's
-/// entries share its memory.
+/// Decisions 484, 568, and 572: a `kv()` derives a Valkey instance of its own, and a `stream()` is a database of its own on the PostgreSQL
+/// instance, holding its row, so no stream's entries share its memory.
 #[test]
 fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
     let text = document("", &portfolio(r#","needs":{"sessions":"kv","events":{"stream":{}}}"#), ONE);
@@ -637,7 +637,19 @@ fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
     let held = planned(&text)?
         .map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.category, instance.shares, instance.placed.form)).collect::<Vec<_>>());
     let want = vec![
-        (Category::RelationalDatabase, vec![Share { owner: owner("events")?, kind: ShareKind::Stream }], on_web(Member::Postgres)?),
+        (
+            Category::RelationalDatabase,
+            vec![Share {
+                owner: owner("events")?,
+                kind: ShareKind::Database {
+                    extensions: BTreeSet::new(),
+                    structure: None,
+                    work: BTreeSet::from([Work { name: owner("events")?, stream: true, home: Home::Here(Duration::try_from(7.days())?) }]),
+                    senders: BTreeSet::new(),
+                },
+            }],
+            on_web(Member::Postgres)?,
+        ),
         (Category::KeyValue, vec![Share { owner: owner("sessions")?, kind: ShareKind::Prefix }], on_web(Member::Valkey)?),
     ];
     assert_eq!(held, Ok(want), "decisions 568 and 572: Valkey for the `kv()`, PostgreSQL for the `stream()`");
@@ -651,7 +663,7 @@ fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
     let apps = [portfolio(r#","needs":{"db":{"postgres":{}}}"#), r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}}}"#.to_owned()].join(",");
     let text = document("", &apps, &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:own","serves":["app:resize"]}}]"#));
     let database = |app: &str| -> Result<Share, Refusal> {
-        Ok(Share { owner: Owner::App { app: Id { name: Name::try_new(app)? }, key: "db".parse()? }, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None } })
+        Ok(Share { owner: Owner::App { app: Id { name: Name::try_new(app)? }, key: "db".parse()? }, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, .. } })
     };
     let on_web = || -> Result<Form, Refusal> { Ok(Form::Machine { member: Member::Postgres, on: Id { name: Name::try_new("web")? }, keep: always()? }) };
     let placed = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).collect::<Vec<_>>());
@@ -663,17 +675,16 @@ fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
     Ok(())
 }
 
-/// Decisions 153 and 371: an instance whose `serves` names a queue the backend owns holds that queue, and no instance is derived for it.
+/// Decisions 153 and 559: a queue's home is the database of the app that receives it, so an instance whose `serves` names a queue is refused by
+/// name.
 #[test]
-fn instance_serving_a_named_queue_holds_it() -> Outcome {
+fn instance_serving_a_named_queue_is_refused() -> Outcome {
     let text = document(
         "",
         &portfolio(r#","needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#),
         &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:main"}},{{"part":"postgres","id":"instance:jobs","serves":[{{"queue":{{"name":"uploads"}}}}]}}]"#),
     );
-    let held = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.placed.id, instance.shares)).collect::<Vec<_>>());
-    let uploads = Share { owner: Owner::Backend { name: Name::try_new("uploads")? }, kind: ShareKind::Queue };
-    assert_eq!(held, Ok(vec![(Some(Id { name: Name::try_new("jobs")? }), vec![uploads]), (Some(Id { name: Name::try_new("main")? }), Vec::new())]), "decisions 153 and 371");
+    assert_planned_refuses(&text, &[unhonored(thing(Kind::Instance, "jobs")?, Field::Serves, By::Homed)], "decisions 153 and 559");
     Ok(())
 }
 
@@ -695,7 +706,7 @@ fn second_instance_of_one_member_stating_no_serves_is_refused(#[case] instances:
     Ok(())
 }
 
-/// The app `portfolio` holding the database `db` and passing the queue `uploads`, beside the app `resize` of no request, in an environment of
+/// The app `portfolio` holding the database `db` and receiving the queue `uploads`, beside the app `resize` of no request, in an environment of
 /// these instances.
 fn passing(instances: &str) -> String {
     let apps =
@@ -703,33 +714,31 @@ fn passing(instances: &str) -> String {
     document("", &apps.join(","), &format!(r#"{ONE},"instances":[{instances}]"#))
 }
 
-/// Decision 153: a share two of a writer's instances take alike is refused by them, a shared queue its app passes among them.
+/// Decision 153: a share two of a writer's instances take alike is refused by them, a queue its app receives no share of its own beside it.
 #[test]
 fn share_two_instances_take_alike_is_refused_by_both() -> Outcome {
     let text = passing(r#"{"part":"postgres","id":"instance:one","serves":["app:portfolio"]},{"part":"postgres","id":"instance:two","serves":["app:portfolio"]}"#);
-    let (db, uploads) = (Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? }, Owner::Backend { name: Name::try_new("uploads")? });
+    let db = Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? };
     let both = nebts![thing(Kind::Instance, "one")?, thing(Kind::Instance, "two")?];
-    assert_planned_refuses(&text, &[Refusal::Duplicate { subject: Subject::Owner(db), by: both.clone() }, Refusal::Duplicate { subject: Subject::Owner(uploads), by: both }], "decision 153");
+    assert_planned_refuses(&text, &[Refusal::Duplicate { subject: Subject::Owner(db), by: both }], "decision 153");
     Ok(())
 }
 
-/// Decision 153: an instance that names a shared queue takes it before one that names an app passing it, which holds that app's own share, and
-/// one that names an app passing no queue takes neither, which stay on the instance that states no `serves` or on the derived one.
+/// Decisions 153 and 559: a named queue is a row of its receiver's database, so it sits on whichever instance holds that database: the one that
+/// states no `serves`, the one naming its app, or the derived one where a writer's instance names another app.
 #[rstest]
-#[case::one_stating_no_serves_replaces_the_derived(r#"{"part":"postgres","id":"instance:main"}"#, &[(Some("main"), &["db", "uploads"][..])])]
-#[case::one_names_the_queue_and_one_its_app(
-    r#"{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"uploads"}}]},{"part":"postgres","id":"instance:own","serves":["app:portfolio"]}"#,
-    &[(Some("jobs"), &["uploads"][..]), (Some("own"), &["db"][..])]
-)]
-#[case::one_names_an_app_passing_no_queue(r#"{"part":"postgres","id":"instance:own","serves":["app:resize"]}"#, &[(None, &["db", "uploads"][..]), (Some("own"), &[][..])])]
-fn named_queue_goes_where_it_is_named(#[case] instances: &str, #[case] held: &[(Option<&str>, &[&str])]) -> Outcome {
+#[case::one_stating_no_serves_replaces_the_derived(r#"{"part":"postgres","id":"instance:main"}"#, &[(Some("main"), &["db"][..])])]
+#[case::one_names_its_app(r#"{"part":"postgres","id":"instance:own","serves":["app:portfolio"]}"#, &[(Some("own"), &["db"][..])])]
+#[case::one_names_another_app(r#"{"part":"postgres","id":"instance:own","serves":["app:resize"]}"#, &[(None, &["db"][..]), (Some("own"), &[][..])])]
+fn named_queue_sits_in_its_home_database_wherever_that_lands(#[case] instances: &str, #[case] held: &[(Option<&str>, &[&str])]) -> Outcome {
     let (db, uploads) = (Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? }, Owner::Backend { name: Name::try_new("uploads")? });
-    // A share by the word a case names it: the database `db` of `portfolio`, or the queue `uploads` it passes.
-    let share = |word: &&str| {
-        if *word == "db" { Share { owner: db.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None } } } else { Share { owner: uploads.clone(), kind: ShareKind::Queue } }
+    // The database `db` of `portfolio`, homing the queue `uploads` it receives.
+    let share = |_: &&str| -> Result<Share, Refusal> {
+        let row = Work { name: uploads.clone(), stream: false, home: Home::Here(Duration::try_from(7.days())?) };
+        Ok(Share { owner: db.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, work: BTreeSet::from([row]), senders: BTreeSet::new() } })
     };
-    let held =
-        held.iter().map(|(name, shares)| Ok((name.map(Name::try_new).transpose()?.map(|name| Id { name }), shares.iter().map(share).collect::<Vec<_>>()))).collect::<Result<Vec<_>, Refusal>>()?;
+    let held = held.iter().map(|(name, shares)| Ok((name.map(Name::try_new).transpose()?.map(|name| Id { name }), shares.iter().map(share).collect::<Result<Vec<_>, _>>()?)));
+    let held = held.collect::<Result<Vec<_>, Refusal>>()?;
     let got =
         planned(&passing(instances))?.map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.placed.id, instance.shares)).collect::<Vec<_>>());
     assert_eq!(got, Ok(held), "instances: {instances}");

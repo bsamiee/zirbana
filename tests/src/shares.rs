@@ -144,7 +144,11 @@ fn transacted(step: Step) -> Option<(Vec<(PathBuf, Vec<u8>)>, String)> {
         | Step::Own { database: _, owner: _ }
         | Step::Grant { database: _, owner: _ }
         | Step::Bound { database: _, bound: _ }
-        | Step::CreateExtension { database: _, name: _ } => None,
+        | Step::CreateExtension { database: _, name: _ }
+        | Step::Install { database: _, mover: _ }
+        | Step::Queue { database: _, row: _ }
+        | Step::Use { database: _, role: _ }
+        | Step::Send { database: _, role: _ } => None,
     }
 }
 
@@ -181,7 +185,7 @@ fn seen(roles: Vec<(&str, Login)>, database: Option<Database>) -> Observed { Obs
 /// A database `pg_database` holds under this owner, with this comment, a relation or none, and these extensions, its grants as decisions 277,
 /// 329, and 330 give them, and its runtime role bounded as one share alone under `FREE`.
 fn held(owner: &str, comment: Option<&str>, related: bool, extensions: &[&str]) -> Database {
-    Database { owner: owner.to_owned(), comment: comment.map(str::to_owned), related, extensions: names(extensions), public: false, granted: true, bound: Some(ALONE) }
+    Database { owner: owner.to_owned(), comment: comment.map(str::to_owned), related, extensions: names(extensions), public: false, granted: true, bound: Some(ALONE), work: None }
 }
 
 /// What a driver observed of a share whose every role logs in, over this database.
@@ -196,8 +200,9 @@ fn plan_of(asks: &[Ask], observed: Vec<(&str, Observed)>) -> Result<Result<Vec<S
 /// The steps of these requests over what was observed of each spelling, on a volume of `free` bytes free.
 fn plan_free(asks: &[Ask], observed: Vec<(&str, Observed)>, free: u64) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     let owned = asks.iter().map(|ask| Ok((owner(ask.app, ask.key)?, names(ask.extensions), ask.folder.map(folder)))).collect::<Result<Vec<_>, Refusal>>()?;
-    let wanted =
-        iter::zip(asks, &owned).map(|(ask, (owner, extensions, files))| Wanted { owner, spelling: ask.spelling, extensions, folder: files.as_ref(), replicas: ask.replicas }).collect::<Vec<_>>();
+    let wanted = iter::zip(asks, &owned)
+        .map(|(ask, (owner, extensions, files))| Wanted { owner, spelling: ask.spelling, extensions, folder: files.as_ref(), replicas: ask.replicas, work: &[], senders: &[] })
+        .collect::<Vec<_>>();
     Ok(planned(&wanted, &Server { free, shares: observed.into_iter().map(|(spelling, seen)| (spelling.to_owned(), seen)).collect() }))
 }
 
@@ -268,8 +273,8 @@ fn databases(text: &str) -> Result<Vec<(BTreeSet<String>, Option<Structure>)>, F
         .into_iter()
         .flat_map(|instance| instance.shares)
         .filter_map(|share| match share.kind {
-            ShareKind::Database { extensions, structure } => Some((extensions, structure)),
-            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => None,
+            ShareKind::Database { extensions, structure, work: _, senders: _ } => Some((extensions, structure)),
+            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
         })
         .collect())
 }
@@ -457,28 +462,46 @@ fn a_sql_file_no_transaction_runs_is_refused_by_its_path(
 #[case::unstructured_database_holding_relations_under_its_former_migrator(SHOP, Some(held("shop_db_owner", None, true, &[])), vec![])]
 #[case::fresh_database_of_its_runtime_role_gaining_structure(
     PORTFOLIO,
-    Some(Database { owner: "portfolio_db".to_owned(), comment: None, related: false, extensions: BTreeSet::new(), public: false, granted: false, bound: Some(ALONE) }),
+    Some(Database { owner: "portfolio_db".to_owned(), comment: None, related: false, extensions: BTreeSet::new(), public: false, granted: false, bound: Some(ALONE), work: None }),
     vec![owned("portfolio_db", "portfolio_db_owner"), grant("portfolio_db", "portfolio_db_owner"), create_extension("portfolio_db", "vector"), apply("portfolio_db", &SAMPLE, FRAMED)]
 )]
 #[case::fresh_database_of_its_migrator_losing_structure(SHOP, Some(held("shop_db_owner", None, false, &[])), vec![owned("shop_db", "shop_db")])]
 #[case::structured_runtime_role_lacking_its_grants(
     PORTFOLIO,
-    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: false, granted: false, bound: Some(ALONE) }),
+    Some(Database {
+        owner: "portfolio_db_owner".to_owned(),
+        comment: Some(FRAMED.to_owned()),
+        related: true,
+        extensions: names(&["vector"]),
+        public: false,
+        granted: false,
+        bound: Some(ALONE),
+        work: None,
+    }),
     vec![grant("portfolio_db", "portfolio_db_owner")]
 )]
 #[case::public_holding_a_privilege_on_a_structured_database(
     PORTFOLIO,
-    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: true, granted: true, bound: Some(ALONE) }),
+    Some(Database {
+        owner: "portfolio_db_owner".to_owned(),
+        comment: Some(FRAMED.to_owned()),
+        related: true,
+        extensions: names(&["vector"]),
+        public: true,
+        granted: true,
+        bound: Some(ALONE),
+        work: None,
+    }),
     vec![grant("portfolio_db", "portfolio_db_owner")]
 )]
 #[case::public_holding_a_privilege_on_an_unstructured_database(
     SHOP,
-    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: true, granted: false, bound: Some(ALONE) }),
+    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: true, granted: false, bound: Some(ALONE), work: None }),
     vec![grant("shop_db", "shop_db")]
 )]
 #[case::unstructured_database_whose_runtime_role_holds_no_migrators_grants(
     SHOP,
-    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: false, granted: false, bound: Some(ALONE) }),
+    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: false, granted: false, bound: Some(ALONE), work: None }),
     vec![]
 )]
 #[case::extensions_in_byte_order(
@@ -677,7 +700,7 @@ proptest! {
         let (owner, extensions) = (owner("portfolio", "db")?, BTreeSet::new());
         let hashed = |stated: &BTreeMap<String, Vec<u8>>| -> Result<String, Failure> {
             let folder = stated.iter().map(|(path, bytes)| (PathBuf::from(path), bytes.clone())).collect::<BTreeMap<_, _>>();
-            let wanted = Wanted { owner: &owner, spelling: "portfolio_db", extensions: &extensions, folder: Some(&folder), replicas: 1 };
+            let wanted = Wanted { owner: &owner, spelling: "portfolio_db", extensions: &extensions, folder: Some(&folder), replicas: 1, work: &[], senders: &[] };
             let steps = planned(&[wanted], &Server { free: FREE, shares: BTreeMap::new() });
             steps.map_err(Failure::Every)?.into_iter().find_map(transacted).map(|(_, hash)| hash).ok_or(Failure::Unapplied)
         };
@@ -749,7 +772,7 @@ proptest! {
                 let owner = if *owned { format!("{spelling}_owner") } else { spelling.clone() };
                 let extensions = extensions.iter().map(|name| (*name).to_owned()).collect();
                 let bound = bounded.then_some(Bound { connections: 1, temp: 1 });
-                databases.insert(spelling, Database { owner, comment, related: *related, extensions, public: *public, granted: *granted, bound });
+                databases.insert(spelling, Database { owner, comment, related: *related, extensions, public: *public, granted: *granted, bound, work: None });
             }
         }
         let owners = shares.keys().map(|app| owner(app, "db")).collect::<Result<Vec<_>, Refusal>>()?;
@@ -757,7 +780,7 @@ proptest! {
             let extensions = extensions.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
             (owner, format!("{app}_db"), extensions, folder.map(self::folder))
         }).collect::<Vec<_>>();
-        let wanted = asks.iter().map(|(owner, spelling, extensions, files)| Wanted { owner, spelling, extensions, folder: files.as_ref(), replicas: 1 }).collect::<Vec<_>>();
+        let wanted = asks.iter().map(|(owner, spelling, extensions, files)| Wanted { owner, spelling, extensions, folder: files.as_ref(), replicas: 1, work: &[], senders: &[] }).collect::<Vec<_>>();
         let observe = |logins: &BTreeMap<String, Login>, made: &BTreeMap<String, Database>| -> Server {
             let shares = shares.keys().map(|app| {
                 let spelling = format!("{app}_db");
@@ -779,7 +802,8 @@ proptest! {
                 Step::Grant { database, owner: _ } => (*database == spelling, 2, None),
                 Step::Bound { database, bound: _ } => (*database == spelling, 3, None),
                 Step::CreateExtension { database, name: _ } => (*database == spelling, 4, None),
-                Step::Apply { database, files: _, hash: _ } => (*database == spelling, 5, None),
+                Step::Install { database, mover: _ } | Step::Queue { database, row: _ } | Step::Use { database, role: _ } | Step::Send { database, role: _ } => (*database == spelling, 5, None),
+                Step::Apply { database, files: _, hash: _ } => (*database == spelling, 6, None),
             };
             let mine = first.iter().map(placed).filter(|(touches, _, _)| *touches).collect::<Vec<_>>();
             prop_assert!(mine.is_sorted_by_key(|(_, rank, _)| *rank), "`{}` runs roles, database, grants, bounds, extensions, folder: {:?}", spelling, first);
@@ -823,6 +847,8 @@ proptest! {
                     held.comment = Some(hash.clone());
                     held.related |= !files.is_empty();
                 }
+                // No share of these cases names a queue, so none takes a step of the work schema.
+                Step::Install { database: _, mover: _ } | Step::Queue { database: _, row: _ } | Step::Use { database: _, role: _ } | Step::Send { database: _, role: _ } => {}
             }
         }
         let second = planned(&wanted, &observe(&roles, &databases));

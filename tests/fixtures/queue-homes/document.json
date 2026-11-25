@@ -1,0 +1,21 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:billing",
+            "source": { "node": { "folder": "./apps/billing" } },
+            "needs": {
+                "ledger": { "postgres": { "structure": "./sql/ledger" } },
+                "warehouse": { "postgres": { "structure": "./sql/warehouse" } },
+                "invoices": { "receive": { "queue": { "queue": { "name": "invoices" } }, "database": "ledger" } },
+                "imports": { "queue": { "database": "warehouse" } }
+            }
+        },
+        {
+            "id": "app:shop",
+            "source": { "node": { "folder": "./apps/shop" } },
+            "needs": { "db": { "postgres": {} }, "invoices": { "queue": { "name": "invoices" } } }
+        }
+    ]
+}

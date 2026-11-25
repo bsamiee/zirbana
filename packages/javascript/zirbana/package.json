@@ -17,6 +17,10 @@
       "types": "./dist/definition.d.ts",
       "default": "./dist/definition.js"
     },
+    "./test": {
+      "types": "./dist/test.d.ts",
+      "default": "./dist/test.js"
+    },
     "./*": {
       "types": "./dist/generated/zirbana/*.d.ts",
       "default": "./dist/generated/zirbana/*.js"

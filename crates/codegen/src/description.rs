@@ -49,9 +49,9 @@ pub(crate) struct Builder<'description> {
     /// The form with fields of that shape's union it makes, where it makes one.
     pub(crate) form: Option<Node<'description>>,
     pub(crate) made: Made<'description>,
-    /// Each run of maps below one field of its record whose values it prints as keys of one of its fields: the field above them, the field whose
-    /// keys it prints, and the keys from the field above to each map.
-    pub(crate) keyed: Vec<(&'description str, &'description str, Vec<Vec<&'description str>>)>,
+    /// Each run of values below one field of its record it prints as keys of one of its fields: the field above them, the field whose keys it prints,
+    /// and the steps from the field above to each value, a key of a record or each value of a map, a keyed map's own values last.
+    pub(crate) keyed: Vec<(&'description str, &'description str, Vec<Vec<Option<&'description str>>>)>,
     /// Each map of its record it attaches a reference to each value of, with that reference.
     pub(crate) attached: Vec<(&'description str, Attach<'description>)>,
 }

@@ -116,6 +116,11 @@ pub(super) fn named(module: &str, home: Option<&str>, name: String) -> python::T
 /// list or a map takes it with `Item` or `Value` after it. A list of at least one is a sequence as every other list, whose emptiness the engine refuses.
 pub(super) fn typed<'description>(read: &Description<'_>, module: &str, owner: Option<&str>, node: &Node<'description>, referred: bool, name: &str) -> python::Tokens {
     let inner = |item, referring, suffix| typed(read, module, owner, item, referring, &format!("{name}{suffix}"));
+    // A value a key role marks outside a map: the value of the field that role names where a writer passes it, beside its own where a document holds it.
+    if let Some(passed) = description::valued(read, node).filter(|_| !matches!(node.shape, Shape::Map(_))) {
+        let own = typed(read, module, owner, &Node { role: None, ..node.clone() }, false, name);
+        return if referred { inner(passed, false, "") } else { quote!($own | $(inner(passed, false, ""))) };
+    }
     match &node.shape {
         Shape::Null => quote!(None),
         Shape::String => quote!(str),

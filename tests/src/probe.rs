@@ -5,7 +5,7 @@
 //! [359], [377], [379], [381], and [408] to [410] of its section 16, and the picks of `research/phase-05-plan.md` section 04.3 rows [01] to [03],
 //! [06], and [08], with the trials of `research/ready-probes.md` section 02 rows [18] to [26]. The interface these tests call, in
 //! `zirbana_planner::docker`, over `bollard_stubs::models`:
-//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, base: ContainerCreateBody, system: Os, digest: &str,
+//! - `wanted(project: &str, container: &zirbana_document::Container<zirbana_resolver::Keep>, base: ContainerCreateBody, system: Os, digest: &str,
 //!   deadline: Option<Timestamp>)`, whose `helper: Option<ContainerCreateBody>` is the helper that probes one resolved container of `local`, where
 //!   its `ready` is `{ http }` or `{ tcp }`, and `None` for `{ exec }`; `parts.rs` holds the helper of a part's container
 //!
@@ -29,7 +29,7 @@ use bollard_stubs::models::{ContainerCreateBody, HostConfig};
 use proptest::prelude::{prop_assert_eq, proptest};
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana_planner::docker::wanted;
+use zirbana_planner::docker::{project, wanted};
 use zirbana_types::Os;
 
 use crate::docker::{Failure, PIN, document, logs, nanoseconds, resolved_of};
@@ -37,7 +37,7 @@ use crate::docker::{Failure, PIN, document, logs, nanoseconds, resolved_of};
 /// The helper of the one container of a backend's `local`, written as a document writes it, on a system, whatever its image's digest.
 fn helped(backend: &str, row: &str, system: Os) -> Result<Option<ContainerCreateBody>, Failure> {
     let document = document(backend, row)?;
-    Ok(wanted(&document.backend, &resolved_of(&document, system)?, ContainerCreateBody::default(), system, "sha256:unread", None)?.helper)
+    Ok(wanted(&project(&document.backend), &resolved_of(&document, system)?, ContainerCreateBody::default(), system, "sha256:unread", None)?.helper)
 }
 
 /// The helper on a system of the container `search` of image `<image>` of backend `tools` whose `keep.ready` is this value.

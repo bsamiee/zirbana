@@ -25,7 +25,7 @@ use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reac
 use zirbana_drivers::secrets::downloaded;
 use zirbana_drivers::supervisor::{self, On, contents, same, timed};
 use zirbana_planner::access::endpoint;
-use zirbana_planner::docker::{Steps, Wanted, carried, planned, wanted};
+use zirbana_planner::docker::{Steps, Wanted, carried, planned, project, wanted};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
@@ -149,12 +149,12 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
     let wanted = stream::iter(containers)
         .map(async |container| {
             let deadline = carried(backend, container, &held, now)?;
-            Ok::<_, EngineError>(wanted(backend, container, ContainerCreateBody::default(), SYSTEM, &digest(docker, &container.image).await?, deadline)?)
+            Ok::<_, EngineError>(wanted(&project(backend), container, ContainerCreateBody::default(), SYSTEM, &digest(docker, &container.image).await?, deadline)?)
         })
         .buffered(bound.get())
         .try_collect::<Vec<_>>()
         .await?;
-    planned(backend, &wanted, parts, &held, &networks, &listed, &volumes).map_err(EngineError::Held)
+    planned(&project(backend), &wanted, parts, &held, &networks, &listed, &volumes).map_err(EngineError::Held)
 }
 
 /// What `apply` of `local` installs of this engine under the user's home, against the copy and the timer's files this computer holds and whether

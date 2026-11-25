@@ -35,7 +35,7 @@ use tokio::time::{self, Instant};
 use zirbana_catalog::{Category, Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, HeldError, Image, PartError, Steps, Wanted, network, part, planned, published};
+use zirbana_planner::docker::{Change, HeldError, Image, PartError, Project, Steps, Wanted, network, part, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
 use zirbana_types::{Generated, Name, Os};
 
@@ -128,8 +128,8 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
         let kept = record.instances.get(instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = machine(category, member, instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
         let image = zirbana_planner::docker::image(member, &daemon(docker).await?)?;
-        let part = part(backend, instance, &image, formed, &kept.ports, &[], SYSTEM)?;
-        let steps = planned(backend, &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
+        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, &image, formed, &kept.ports, &[], SYSTEM)?;
+        let steps = planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
         Ok((record, part, steps))
     }
 
@@ -182,7 +182,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
         for name in named {
             gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
         }
-        let project = network(backend).name;
+        let project = network(&project(backend)).name;
         for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
             gone(docker.remove_network(name).await)?;
         }

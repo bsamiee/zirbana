@@ -5,7 +5,7 @@
 //! Interface these tests are written against, in `zirbana_planner::docker`, beside the one `tests/src/docker.rs` states:
 //! - `image(member: Member, daemon: &Daemon) -> Result<Image, PartError>`: the image a part of `member` runs on a Docker of this platform and image
 //!   store, and its routes in order (decision 482)
-//! - `part(backend: &Name, instance: &Name, image: &Image, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os)
+//! - `part(project: &Project, instance: &Name, image: &Image, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os)
 //!   -> Result<Machine<Wanted>, PartError>`: each container of the part as `wanted` gives a declared one, created from `image`, under the
 //!   secrets its `machine` holds, the files it reads at its first start with their hash as its label `zirbana.uploads`, and the loopback port
 //!   the store kept for each container port, or each declared container that takes one of its names
@@ -40,7 +40,7 @@ use rstest::rstest;
 use secrecy::SecretString;
 use zirbana_catalog::{Category, Machine, Member, Server, Upload, machine};
 use zirbana_document::Container;
-use zirbana_planner::docker::{Change, Daemon, HeldError, Holder, Image, PartError, Route, Steps, Store, Wanted, image, part, planned};
+use zirbana_planner::docker::{Change, Daemon, HeldError, Holder, Image, PartError, Project, Route, Steps, Store, Wanted, image, part, planned, project};
 use zirbana_resolver::Keep;
 use zirbana_types::{ExecProbe, Generated, Kind, Name, Os, Ready, Refusal, Rule, Subject};
 
@@ -89,7 +89,15 @@ fn built_routes(platform: &str, manifest: &str) -> NEVec<Route> {
 fn planned_part(category: Category, member: Member, instance: &str, ports: &[(u16, u16)], containers: &[Container<Keep>]) -> Result<Machine<Wanted>, Failure> {
     let instance = Name::try_new(instance)?;
     let machine = machine(category, member, &instance, &kept()).ok_or(Failure::Unformed)?;
-    Ok(part(&Name::try_new("tools")?, &instance, &image(member, &amd64())?, machine, &ports.iter().copied().collect(), containers, Os::Linux)?)
+    Ok(part(
+        &Project { name: &project(&Name::try_new("tools")?), session: &project(&Name::try_new("tools")?) },
+        &instance,
+        &image(member, &amd64())?,
+        machine,
+        &ports.iter().copied().collect(),
+        containers,
+        Os::Linux,
+    )?)
 }
 
 /// Each refusal of the part `planned_part` plans with a port kept for each container port of every member, or none where it plans one.
@@ -97,7 +105,7 @@ fn refused_of(category: Category, member: Member, instance: &str, containers: &[
     let ports = [(5432, 49153), (6432, 49154), (6379, 49155), (8333, 49160)].into_iter().collect();
     let instance = Name::try_new(instance)?;
     let machine = machine(category, member, &instance, &kept()).ok_or(Failure::Unformed)?;
-    match part(&Name::try_new("tools")?, &instance, &image(member, &amd64())?, machine, &ports, containers, Os::Linux) {
+    match part(&Project { name: &project(&Name::try_new("tools")?), session: &project(&Name::try_new("tools")?) }, &instance, &image(member, &amd64())?, machine, &ports, containers, Os::Linux) {
         Ok(Machine { server: _, pooler: _ }) => Ok(None),
         Err(PartError::Refused(refused)) => Ok(Some(refused)),
         Err(failed @ (PartError::Unported { container: _, port: _ } | PartError::Unbuilt { platform: _ } | PartError::Pin(_) | PartError::Hash(_))) => Err(failed.into()),
@@ -449,7 +457,16 @@ fn part_on_a_mac_reaches_this_computer_through_its_guest_alone() -> Result<(), F
     let instance = Name::try_new("valkey-cache")?;
     let on = |system| -> Result<Wanted, Failure> {
         let form = machine(Category::Cache, Member::Valkey, &instance, &kept()).ok_or(Failure::Unformed)?;
-        Ok(part(&Name::try_new("tools")?, &instance, &image(Member::Valkey, &amd64())?, form, &BTreeMap::from([(6379, 49155)]), &[], system)?.server)
+        Ok(part(
+            &Project { name: &project(&Name::try_new("tools")?), session: &project(&Name::try_new("tools")?) },
+            &instance,
+            &image(Member::Valkey, &amd64())?,
+            form,
+            &BTreeMap::from([(6379, 49155)]),
+            &[],
+            system,
+        )?
+        .server)
     };
     let (linux, mac) = (on(Os::Linux)?, on(Os::Macos)?);
     let host = |wanted: &Wanted| wanted.body.host_config.clone().unwrap_or_default();
@@ -466,7 +483,15 @@ fn part_whose_body_the_canonicalizer_refuses_fails_as_a_hash() -> Result<(), Fai
     // written over by hand.
     let within = serde_path_to_error::deserialize(serde_json::Value::from("104d 5h 59m 59s 254ms 740us 993ns"))?;
     let form = Machine { server: Server { ready: Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within }), ..form.server }, ..form };
-    let refused = part(&Name::try_new("tools")?, &instance, &image(Member::Valkey, &amd64())?, form, &BTreeMap::from([(6379, 49155)]), &[], Os::Linux);
+    let refused = part(
+        &Project { name: &project(&Name::try_new("tools")?), session: &project(&Name::try_new("tools")?) },
+        &instance,
+        &image(Member::Valkey, &amd64())?,
+        form,
+        &BTreeMap::from([(6379, 49155)]),
+        &[],
+        Os::Linux,
+    );
     assert_matches!(refused, Err(PartError::Hash(error)) if error.classify() == serde_json::error::Category::Data, "a start period of 2^53 + 1 ns");
     Ok(())
 }
@@ -521,7 +546,7 @@ fn held_volume(instance: &str) -> Volume {
 
 /// The steps of backend `tools` for these declared containers and parts over what Docker holds, each step sorted by name.
 fn steps(wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &[ContainerInspectResponse], networks: &[Network], volumes: &[Volume]) -> Result<Steps, Failure> {
-    let Steps { prepared, wanted, pooled, cleared } = planned(&Name::try_new("tools")?, wanted, parts, observed, networks, &[], volumes).map_err(Failure::Held)?;
+    let Steps { prepared, wanted, pooled, cleared } = planned(&project(&Name::try_new("tools")?), wanted, parts, observed, networks, &[], volumes).map_err(Failure::Held)?;
     let sort = |changes: Vec<Change>| crate::docker::sorted(changes);
     Ok(Steps { prepared: sort(prepared), wanted: sort(wanted), pooled: sort(pooled), cleared: sort(cleared) })
 }
@@ -589,7 +614,7 @@ fn volume_of_a_wanted_name_held_outside_the_project_refuses_the_plan(#[case] hel
     let volume = Volume { name: "zirbana.tools.local.valkey-cache".to_owned(), labels: held.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(), ..Volume::default() };
     let want = NEVec::new(HeldError { name: "zirbana.tools.local.valkey-cache".to_owned(), holder: Holder::Volume });
     // DESIGN section 13 and [435]: the engine mounts no data it did not make, and a volume holds no id but its name; [216]: its project label.
-    let refused = planned(&Name::try_new("tools")?, &[], &[cache], &[], &[listed()], &[], &[volume]);
+    let refused = planned(&project(&Name::try_new("tools")?), &[], &[cache], &[], &[listed()], &[], &[volume]);
     assert_eq!(refused, Err(want), "volume labelled {held:?}");
     // DESIGN [270]: the volume shares its container's name, so the words name a volume, which Docker never renames.
     let words = "the name `zirbana.tools.local.valkey-cache` is held by a volume, which the engine did not make: remove it, and run again";

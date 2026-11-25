@@ -24,7 +24,7 @@ use tokio::time;
 use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::probe::{Unready, ready};
 use zirbana_drivers::docker::{Docker, DriverError, reached};
-use zirbana_planner::docker::{network, wanted};
+use zirbana_planner::docker::{network, project, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::Os;
 
@@ -81,7 +81,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let wanted = wanted(&document.backend, &container, ContainerCreateBody::default(), Os::Linux, "unread", None)?;
+    let wanted = wanted(&project(&document.backend), &container, ContainerCreateBody::default(), Os::Linux, "unread", None)?;
     // The helper's image by its pin, which a plan pulls before its create.
     if let Some(pin) = wanted.helper.as_ref().and_then(|helper| helper.image.clone()) {
         docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
@@ -98,7 +98,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         ..ContainerCreateBody::default()
     };
     let made = async {
-        docker.create_network(network(&document.backend)).await?;
+        docker.create_network(network(&project(&document.backend))).await?;
         docker.create_container(Some(CreateContainerOptions { name: Some(wanted.name.clone()), ..CreateContainerOptions::default() }), wanted.body.clone()).await?;
         docker.start_container(&wanted.name, None).await?;
         docker.create_container(Some(CreateContainerOptions { name: Some(ports.clone()), ..CreateContainerOptions::default() }), server).await?;
@@ -125,7 +125,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     };
     let gate = made.await;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
-    let removed = (docker.remove_container(&ports, forced()).await, docker.remove_container(&wanted.name, forced()).await, docker.remove_network(&network(&document.backend).name).await);
+    let removed = (docker.remove_container(&ports, forced()).await, docker.remove_container(&wanted.name, forced()).await, docker.remove_network(&network(&project(&document.backend)).name).await);
     let (gate, left) = gate?;
     removed.0?;
     removed.1?;

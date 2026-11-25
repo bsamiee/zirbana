@@ -1314,6 +1314,68 @@ fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_i
 }
 
 #[rstest]
+#[case::typescript(TYPESCRIPT, r#"
+import { app, postgres, receive } from "./generated/zirbana.ts";
+const [ledger, warehouse] = [postgres(), postgres()];
+export const document = [
+    app("billing", { needs: { ledger, warehouse, invoices: receive({ database: ledger }), imports: receive({ database: warehouse }), bare: receive() } }),
+    app("lone", { needs: { invoices: receive({ database: postgres() }) } }),
+];
+"#, "import { receive } from \"./generated/zirbana.ts\";\nreceive({ database: \"ledger\" });\n", &[2])]
+#[case::python(PYTHON, r#"
+ledger, warehouse = g.postgres(), g.postgres()
+document = [
+    g.app("billing", needs={"ledger": ledger, "warehouse": warehouse, "invoices": g.receive(database=ledger), "imports": g.receive(database=warehouse), "bare": g.receive()}),
+    g.app("lone", needs={"invoices": g.receive(database=g.postgres())}),
+]
+"#, "\ng.receive(database=\"ledger\")\n", &[2])]
+fn builder_prints_the_key_of_the_one_value_of_its_map_a_field_below_another_value_of_it_holds(
+    #[case] runner: Runner,
+    #[case] calls: &str,
+    #[case] wrong: &str,
+    #[case] refused: &[u32],
+) -> Result<(), Unran> {
+    let form = |name: &str, fields: Value| json!({ "type": "object", "properties": { name: { "type": "object", "properties": fields } }, "required": [name], "x-zirbana": { "builder": { "name": name, "module": "zirbana", "positional": [] } } });
+    let description = rooted(
+        &json!({ "apps": { "type": "array", "items": { "$ref": "#/$defs/App" } } }),
+        &json!([]),
+        &json!({
+            "App": {
+                "type": "object",
+                "properties": { "id": { "$ref": "#/$defs/Id_app", "x-zirbana": "identity" }, "needs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Request" } } },
+                "required": ["id"],
+                "x-zirbana": { "builder": { "name": "app", "module": "zirbana", "positional": ["id"] } },
+            },
+            "Id_app": { "type": "string", "x-zirbana": { "kind": "app" } },
+            "Request": { "oneOf": [form("postgres", json!({})), form("receive", json!({ "database": { "type": "string", "x-zirbana": { "key": "needs" } } }))] },
+        }),
+    );
+    let received = |database: Value| json!({ "receive": { "database": database } });
+    assert_eq!(
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                {
+                    "id": "app:billing",
+                    "needs": {
+                        "ledger": { "postgres": {} },
+                        "warehouse": { "postgres": {} },
+                        "invoices": received(json!("ledger")),
+                        "imports": received(json!("warehouse")),
+                        "bare": { "receive": {} },
+                    },
+                },
+                { "id": "app:lone", "needs": { "invoices": received(json!({ "postgres": {} })) } },
+            ]),
+            refused.to_vec()
+        ),
+        "decision [559]: a field below a value of the map of its key role holds the key of the one value that is the same object, and the value as passed where no \
+         key holds it, which the document refuses at its path, and of the wrong calls, a key as text, where the value is wanted, refused"
+    );
+    Ok(())
+}
+
+#[rstest]
 #[case::typescript(
     TYPESCRIPT,
     r#"
@@ -2066,16 +2128,6 @@ fn builder_name_repeated_in_one_module_is_refused_naming_module_and_builder(#[ca
     rooted(&json!({
         "settings": { "type": "object", "additionalProperties": { "type": "string" } },
         "sources": { "type": "array", "items": {
-            "type": "object",
-            "properties": { "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } } },
-        } },
-    }), &json!([]), &json!({})),
-    ("backend", "env", Fault::Unkeyed),
-)]
-#[case::key_below_a_map(
-    rooted(&json!({
-        "settings": { "type": "object", "additionalProperties": { "type": "string" } },
-        "sources": { "type": "object", "additionalProperties": {
             "type": "object",
             "properties": { "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } } },
         } },

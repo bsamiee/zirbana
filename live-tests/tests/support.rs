@@ -1,12 +1,12 @@
 //! What the cases of this binary share: a program's exit read as a result, the daemon the `docker` program reaches and an older daemon run on
 //! it, the daemons a backend's `local` resolves to, a reading and a job's status awaited, and a target Cargo builds in this workspace, the
-//! engine or this binary for static musl Linux, by its executable.
+//! engine or this binary for static musl Linux, by its executable, and a home whose engine endpoint is that daemon's socket.
 
 use core::future;
 use core::pin::pin;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use bollard::errors::Error;
@@ -16,6 +16,7 @@ use cargo_metadata::Message;
 use cargo_metadata::camino::Utf8PathBuf;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
@@ -23,6 +24,7 @@ use tokio::time;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::supervisor::{On, observed_status};
+use zirbana_planner::access::endpoint;
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::Os;
@@ -34,6 +36,22 @@ pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     } else {
         Err(io::Error::other(format!("exited {}: {}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))))
     }
+}
+
+/// A home of its own whose engine folder's endpoint links to `socket`, and that folder.
+pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
+    let home = TempDir::new()?;
+    let folder = home.path().join(".zirbana");
+    let system = cfg_select! {
+        target_os = "macos" => Os::Macos,
+        _ => Os::Linux,
+    };
+    let endpoint = endpoint(system, &folder);
+    if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
+        fs_err::tokio::create_dir_all(parent).await?;
+        fs_err::tokio::symlink(socket, &endpoint).await?;
+    }
+    Ok((home, folder))
 }
 
 /// The socket of the daemon the `docker` program reaches, which its current context names: a Lima guest's or Colima's on a Mac.

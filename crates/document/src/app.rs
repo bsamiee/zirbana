@@ -174,9 +174,9 @@ pub struct Queue {
     pub name: Option<Name> = None,
     /// How long finished and dead work is kept: 7 days unless stated.
     pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
-    /// Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-    /// receiver states its own.
-    #[schemars(with = "Option<String>")]
+    /// The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+    /// its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+    #[schemars(with = "Option<String>", extend("x-zirbana" = { "key": "needs" }))]
     pub database: Option<Key> = None,
 }
 
@@ -213,8 +213,9 @@ pub struct Receive {
     #[serde_as(deserialize_as = "ExternallyTagged<Named>")]
     #[schemars(schema_with = "valued")]
     pub queue: Named,
-    /// Key of the PostgreSQL request of this app its work commits in, where it holds several.
-    #[schemars(with = "Option<String>")]
+    /// The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+    /// its key (decision 559).
+    #[schemars(with = "Option<String>", extend("x-zirbana" = { "key": "needs" }))]
     pub database: Option<Key> = None,
 }
 

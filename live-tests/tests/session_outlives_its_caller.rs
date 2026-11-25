@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::fs::TryLockError;
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Output, Stdio};
 
 use bollard::Docker;
@@ -31,17 +31,14 @@ use cargo_metadata::camino::Utf8PathBuf;
 use futures::TryStreamExt as _;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::Deserialize;
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::reached;
-use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{ENGINE, SESSION};
 use zirbana_planner::tend::listed;
-use zirbana_types::Os;
 
-use crate::support::{built, socket};
+use crate::support::{built, home, socket};
 
 /// The answer `attach` prints to its hold, whose result is the label it holds.
 #[derive(Debug, Deserialize)]
@@ -64,22 +61,6 @@ enum Untried {
 
 /// A failure naming what ran and what it wrote to its error stream.
 fn failed(what: &str, output: &Output) -> io::Error { io::Error::other(format!("{what} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))) }
-
-/// A home of its own whose engine folder's endpoint links to `socket`, and that folder.
-async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
-    let home = TempDir::new()?;
-    let folder = home.path().join(".zirbana");
-    let system = cfg_select! {
-        target_os = "macos" => Os::Macos,
-        _ => Os::Linux,
-    };
-    let endpoint = endpoint(system, &folder);
-    if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
-        fs_err::tokio::create_dir_all(parent).await?;
-        fs_err::tokio::symlink(socket, &endpoint).await?;
-    }
-    Ok((home, folder))
-}
 
 /// `attach` under a home, in a process group of its own, and the label it printed.
 async fn attached(engine: &Utf8PathBuf, home: &Path) -> Result<(Child, String), Untried> {

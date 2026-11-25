@@ -7,7 +7,9 @@
 //! child, which starts `serve` where none answers, reads the one line `serve` writes once it listens or fails, and keeps its connection until
 //! its own input closes.
 
+use core::cell::{Cell, RefCell};
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::env;
 use std::error::Report;
 use std::fs::TryLockError;
@@ -16,14 +18,18 @@ use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use derive_more::FromStrError;
 use futures::future::OptionFuture;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Response, ResponsePayload, TwoPointZero};
 use nonempty_collections::NEVec;
+use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use serde_with::serde_as;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -39,12 +45,14 @@ use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::session::{Counts, label};
-use zirbana_types::read;
+use zirbana_types::{ExternallyTagged, read};
 
 use crate::{EngineError, Home, Operation, SYSTEM, runtime};
 
 /// The one method of the session process: a connection holds a label (decision 423).
 const HOLD: &str = "hold";
+
+mod fixture;
 
 /// `zirbana session`, each in the engine's folder of user scope (decision 205).
 #[derive(Debug, clap::Subcommand)]
@@ -61,6 +69,37 @@ pub(crate) enum Session {
 #[serde(deny_unknown_fields)]
 struct Hold {
     label: String,
+}
+
+/// The methods `attach` answers on its standard streams (decision 475).
+#[derive(Debug, Clone, Copy, derive_more::FromStr)]
+#[from_str(rename_all = "lowercase")]
+enum Method {
+    Fixture,
+    Release,
+}
+
+/// Parameters of `fixture`: a request in its document form, and the server it runs on (decision 475).
+#[serde_as]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fixture {
+    #[serde_as(deserialize_as = "ExternallyTagged<zirbana_document::Request>")]
+    request: zirbana_document::Request,
+    instance: fixture::Instance,
+}
+
+/// The request of `fixture` as its caller wrote it.
+#[derive(Debug, Deserialize)]
+struct Formed {
+    request: Box<RawValue>,
+}
+
+/// Parameters of `release`: the handle a `fixture` answered with.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    handle: u64,
 }
 
 /// What a connection tells the task that owns the counts: a hold of a label, answered once no removal of that label runs, and its close, with
@@ -298,11 +337,13 @@ pub(crate) async fn held(home: &Path, label: &str) -> Result<(Framed<UnixStream,
     }
 }
 
-/// Holds the label of the caller's test runner on the session process, started where none answers, prints the answer to its hold, and keeps
-/// its connection until its own input closes (decisions 243 to 246 and 534).
+/// Holds the label of the caller's test runner on the session process, started where none answers, prints the answer to its hold, and answers
+/// each line of its input as JSON-RPC 2.0 until that input closes (decisions 243 to 246, 475, and 534).
 ///
 /// The caller is the process that started `attach`, its test runner is that caller's parent, and the label joins `attach`'s own process group,
-/// which separates each run a shell under job control starts.
+/// which separates each run a shell under job control starts. `fixture` takes `{ request, instance }`, the request in its document form, and is
+/// answered by a handle and the fixture's values by property, and `release` takes that handle at its scope's end; lines are answered as each
+/// ends, every one before `attach` ends once its input closes, and a fixture never released stays until the session process removes its label.
 pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let caller = Pid::from_u32(parent_id());
     let unlisted = |pid: Pid, source| EngineError::System { operation: Operation::Process(pid.as_u32()), source };
@@ -316,18 +357,70 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
     let runtime = runtime()?;
     let outcome = runtime.block_on(async {
-        let (mut framed, answer) = held(home, &mine).await?;
+        let (mut framed, hold) = held(home, &mine).await?;
+        let docker = reached(&endpoint(SYSTEM, &located(home).0)).map_err(|source| EngineError::from(DriverError::from(source)))?;
         let mut stdout = tokio::io::stdout();
-        crate::unread(try {
-            stdout.write_all(format!("{answer}\n").as_bytes()).await?;
-            stdout.flush().await?
-        })
-        .map_err(relaying)?;
-        let (mut input, mut sink) = (tokio::io::stdin(), tokio::io::sink());
-        tokio::select! {
-            copied = tokio::io::copy(&mut input, &mut sink) => copied.map(drop).map_err(relaying),
-            Some(_) | None = framed.next() => Err(EngineError::Closed),
+        let mut written = async |line: String| {
+            crate::unread(try {
+                stdout.write_all(format!("{line}\n").as_bytes()).await?;
+                stdout.flush().await?
+            })
+        };
+        written(hold).await.map_err(relaying)?;
+        let (fixtures, next) = (RefCell::new(BTreeMap::new()), Cell::new(1));
+        let invalid =
+            |refused: serde_path_to_error::Error<serde_json::Error>| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some(refused.path().to_string()));
+        let failed = |error: EngineError| ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(&error).to_string(), None::<()>);
+        // A fixture's handle and values by property, the request's document form naming its template beside its structure's files (decision 363).
+        let fixed = async |params: &str| -> Result<Value, ErrorObjectOwned> {
+            let (Fixture { request, instance }, Formed { request: form }) =
+                read::<Fixture>(params.as_bytes()).and_then(|fixture| Ok((fixture, read::<Formed>(params.as_bytes())?))).map_err(invalid)?;
+            let handle = next.replace(next.get() + 1);
+            let (taken, values) = Box::pin(fixture::started(&docker, home, &mine, handle, &request, form.get(), instance)).await.map_err(failed)?;
+            fixtures.borrow_mut().insert(handle, taken);
+            let values = values.iter().map(|(property, value)| (property.to_string(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
+            Ok(json!({ "handle": handle, "values": values }))
+        };
+        let released = async |params: &str| -> Result<Value, ErrorObjectOwned> {
+            let Release { handle } = read::<Release>(params.as_bytes()).map_err(invalid)?;
+            let kept = fixtures.borrow_mut().remove(&handle).ok_or_else(|| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some("handle")))?;
+            Box::pin(fixture::released(&docker, kept)).await.map(|()| Value::Null).map_err(failed)
+        };
+        // One line's answer by its id: `null` where the line is no request, as `serve` answers its own.
+        let answered = async |line: Result<String, ErrorCode>| -> String {
+            let request = match line.and_then(|line| {
+                read::<Request<'_>>(line.as_bytes())
+                    .map(|request| (request.id().into_owned(), request.method_name().to_owned(), request.params.as_deref().map_or("null", RawValue::get).to_owned()))
+                    .map_err(|error| match error.into_inner().classify() {
+                        Category::Data => ErrorCode::InvalidRequest,
+                        Category::Io | Category::Syntax | Category::Eof => ErrorCode::ParseError,
+                    })
+            }) {
+                Ok(request) => request,
+                Err(code) => return Response::new(ResponsePayload::<Value>::error(ErrorObjectOwned::from(code)), Id::Null).to_string(),
+            };
+            let (id, method, params) = request;
+            let outcome = match method.parse::<Method>() {
+                Ok(Method::Fixture) => fixed(&params).await,
+                Ok(Method::Release) => released(&params).await,
+                Err(FromStrError { .. }) => Err(ErrorCode::MethodNotFound.into()),
+            };
+            Response::new(outcome.map_or_else(ResponsePayload::error, ResponsePayload::success), id).to_string()
+        };
+        let (mut lines, mut answers, mut open) = (BufReader::new(tokio::io::stdin()).lines(), FuturesUnordered::new(), true);
+        while open || !answers.is_empty() {
+            tokio::select! {
+                line = lines.next_line(), if open => match line {
+                    Ok(None) => open = false,
+                    Ok(Some(line)) => answers.push(answered(Ok(line))),
+                    Err(error) if error.kind() == ErrorKind::InvalidData => answers.push(answered(Err(ErrorCode::ParseError))),
+                    Err(error) => return Err(relaying(error)),
+                },
+                Some(answer) = answers.next() => written(answer).await.map_err(relaying)?,
+                Some(_) | None = framed.next() => return Err(EngineError::Closed),
+            }
         }
+        Ok(())
     });
     // A read of stdin runs on a blocking thread no drop of a runtime ends while the caller's input stays open, so the runtime leaves it behind.
     runtime.shutdown_background();

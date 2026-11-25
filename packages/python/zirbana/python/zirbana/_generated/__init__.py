@@ -482,9 +482,9 @@ class ProcessReference(TypedDict):
 class Queue(TypedDict):
     """A queue an app requests by its name, its retention, its database, or more: the backend's where it states a name, and its app's alone otherwise."""
 
-    database: NotRequired[str | None]
-    """Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-    receiver states its own.
+    database: NotRequired[str | Request | None]
+    """The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+    its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
     """
     name: NotRequired[str | None]
     """Name of the queue, under which the backend owns it."""
@@ -499,8 +499,10 @@ class Receive(TypedDict):
     (decision 559).
     """
 
-    database: NotRequired[str | None]
-    """Key of the PostgreSQL request of this app its work commits in, where it holds several."""
+    database: NotRequired[str | Request | None]
+    """The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+    its key (decision 559).
+    """
     queue: ReceiveQueue
     """The queue, as `needs` prints its value."""
 
@@ -676,7 +678,7 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = N
         processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
-    return _kernel.written({"id": AppId(_kernel.named("app", name, "app")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), "needs": needs, "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(_kernel.named("app", name, "app")), "process": key})) for key, row in processes.items()}, "settings": settings})
+    return _kernel.written({"id": AppId(_kernel.named("app", name, "app")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), "needs": _kernel.keyed(needs, needs, [[None, "queue", "database"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"]]), "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(_kernel.named("app", name, "app")), "process": key})) for key, row in processes.items()}, "settings": settings})
 
 def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseNode:
     """A package folder of a pnpm workspace.
@@ -897,41 +899,42 @@ def stream(*, retention: Duration | None = None) -> RequestStream:
 def queue() -> Literal["queue"]:
     """A queue its app alone holds, kept at its default retention."""
 @overload
-def queue(name: str, /, *, database: str | None = None, retention: Duration | None = None) -> RequestQueue:
+def queue(name: str, /, *, database: Request | None = None, retention: Duration | None = None) -> RequestQueue:
     """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
 
     Args:
         name: Name of the queue, under which the backend owns it.
-        database: Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-            receiver states its own.
+        database: The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+            its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
 @overload
-def queue(*, database: str, retention: Duration | None = None) -> RequestQueue:
+def queue(*, database: Request, retention: Duration | None = None) -> RequestQueue:
     ...
 @overload
-def queue(*, database: str | None = None, retention: Duration) -> RequestQueue:
+def queue(*, database: Request | None = None, retention: Duration) -> RequestQueue:
     ...
 @overload
-def queue(*, database: str | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+def queue(*, database: Request | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     ...
-def queue(name: str | None = None, /, *, database: str | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+def queue(name: str | None = None, /, *, database: Request | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
 
     Args:
         name: Name of the queue, under which the backend owns it.
-        database: Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-            receiver states its own.
+        database: The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+            its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
     return _kernel.written("queue" if name is None and database is None and retention is None else {"queue": {"name": name, "database": database, "retention": retention}})
 
-def receive(queue: ReceiveQueue, /, *, database: str | None = None) -> RequestReceive:
+def receive(queue: ReceiveQueue, /, *, database: Request | None = None) -> RequestReceive:
     """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
 
     Args:
         queue: The queue, as `needs` prints its value.
-        database: Key of the PostgreSQL request of this app its work commits in, where it holds several.
+        database: The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+            its key (decision 559).
     """
     return _kernel.written({"receive": {"queue": queue, "database": database}})
 

@@ -6,6 +6,7 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nebts, nev};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
@@ -13,8 +14,8 @@ use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Built, Category, Digests, Member, Pin, Structure, major, pin, ports};
 use zirbana_document::Reference;
-use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved};
-use zirbana_types::{By, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
+use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
+use zirbana_types::{By, Duration, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 
@@ -60,16 +61,32 @@ fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app
 /// Identity of a named request, which belongs to the backend (SHAPE 03.3).
 fn backend(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
 
-/// A database share of an unnamed request, creating these extensions.
+/// A database share of an unnamed request, creating these extensions, holding no row of the work schema.
 fn database(app: &str, key: &str, extensions: &[&str]) -> Result<Share, Refusal> {
-    Ok(Share { owner: private(app, key)?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect(), structure: None } })
+    Ok(Share { owner: private(app, key)?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect(), structure: None, .. } })
 }
+
+/// A database share holding these rows of its work schema (decision 560).
+fn holding(share: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<Work, Refusal>>) -> Result<Share, Refusal> {
+    let (Share { owner, kind }, rows) = (share?, rows.into_iter().collect::<Result<BTreeSet<_>, _>>()?);
+    let kind = match kind {
+        ShareKind::Database { extensions, structure, work: _, senders } => ShareKind::Database { extensions, structure, work: rows, senders },
+        other @ (ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project) => other,
+    };
+    Ok(Share { owner, kind })
+}
+
+/// A queue's or a stream's row homed in the database holding it for seven days, the default retention (decisions 340, 541, and 560).
+fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::Here(Duration::try_from(7.days())?) }) }
+
+/// A queue's or a stream's outbox row, homed in the database of `home` (decisions 559 and 572).
+fn sent(name: Result<Owner, Refusal>, stream: bool, home: Result<Owner, Refusal>) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::There(home?) }) }
 
 /// The database share `portfolio.db` of the goldens, creating `vector`, its `structure` of `./sql` allowing `<hazard>` read from its app's
 /// folder `./apps/portfolio` (decision 337).
 fn portfolio_db() -> Result<Share, Refusal> {
     let structure = Structure { folder: Folder::try_from(PathBuf::from("./apps/portfolio/./sql"))?, allow: vec!["<hazard>".to_owned()] };
-    Ok(Share { owner: private("portfolio", "db")?, kind: ShareKind::Database { extensions: BTreeSet::from(["vector".to_owned()]), structure: Some(structure) } })
+    Ok(Share { owner: private("portfolio", "db")?, kind: ShareKind::Database { extensions: BTreeSet::from(["vector".to_owned()]), structure: Some(structure), .. } })
 }
 
 /// `needs` of a named queue `uploads` received under the key `inbox`.
@@ -189,9 +206,9 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os:
     Ok(())
 }
 
-/// DESIGN 06.1, 06.5, 06.6, and decisions 109 and 572: each request lands on its category's default member, one instance per category and member,
-/// a queue and a stream on PostgreSQL beside each database, a key two apps state takes two shares, a named queue two apps pass under two keys
-/// takes one, and each database keeps its own extensions.
+/// DESIGN 06.1, 06.5, 06.6, and decisions 109, 559, 560, and 572: each request lands on its category's default member, one instance per category
+/// and member, a key two apps state takes two shares, each database keeps its own extensions, a queue is a row of each database of each app naming
+/// it, homed in its receiver's, and a stream is a database of its own on PostgreSQL's.
 #[rstest]
 fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let buckets = [Share { owner: private("portfolio", "files")?, kind: ShareKind::Bucket }, Share { owner: private("resize", "thumbs")?, kind: ShareKind::Bucket }];
@@ -201,11 +218,12 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
             Category::RelationalDatabase,
             Member::Postgres,
             [
-                portfolio_db()?,
-                database("resize", "db", &["pg_partman", "postgis"])?,
-                Share { owner: private("portfolio", "jobs")?, kind: ShareKind::Queue },
-                Share { owner: backend("uploads")?, kind: ShareKind::Queue },
-                Share { owner: private("portfolio", "events")?, kind: ShareKind::Stream },
+                holding(
+                    portfolio_db(),
+                    [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, private("resize", "db")), sent(private("portfolio", "events"), true, private("portfolio", "events"))],
+                )?,
+                holding(database("resize", "db", &["pg_partman", "postgis"]), [homed(backend("uploads"), false)])?,
+                holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?,
             ],
         ),
         machine(Category::ObjectStorage, Member::Seaweedfs, buckets),
@@ -218,12 +236,16 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 }
 
 /// Decisions 109, 484, and 572 over the portfolio golden: its `sessions: kv()` takes an instance of its own, a Valkey server apart from the cache's,
-/// its stream sits on PostgreSQL's beside its database and queues, and one instance holds each other category its requests name.
+/// its stream is a database of its own on PostgreSQL's, its queues rows of its database, and one instance holds each other category its requests
+/// name.
 #[rstest]
 fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let share = |key: &str, kind: ShareKind| -> Result<Share, Refusal> { Ok(Share { owner: private("portfolio", key)?, kind }) };
     let want = sorted(vec![
-        postgres([portfolio_db()?, share("jobs", ShareKind::Queue)?, Share { owner: backend("uploads")?, kind: ShareKind::Queue }, share("events", ShareKind::Stream)?]),
+        postgres([
+            holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, private("portfolio", "events"))])?,
+            holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?,
+        ]),
         machine(Category::ObjectStorage, Member::Seaweedfs, [share("files", ShareKind::Bucket)?, share("media", ShareKind::Bucket)?]),
         machine(Category::Cache, Member::Valkey, [share("cache", ShareKind::Prefix)?]),
         machine(Category::KeyValue, Member::Valkey, [share("sessions", ShareKind::Prefix)?]),
@@ -250,29 +272,30 @@ fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Resul
     Ok(())
 }
 
-/// Decisions 109 and 121: a queue has no server of its own, so one requested where no app requests a database still derives the PostgreSQL
-/// instance, with that queue as its one share.
+/// Decisions 109, 121, and 559: a queue has no server of its own, so one an app holding no database holds or receives commits in a database of the
+/// queue's own on the PostgreSQL instance, holding its row alone.
 #[rstest]
-#[case::private(r#"{"jobs":"queue"}"#, || private("portfolio", "jobs"))]
-#[case::named(INBOX, || backend("uploads"))]
-fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &str, #[case] owner: fn() -> Result<Owner, Refusal>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(alone(vec![postgres([Share { owner: owner()?, kind: ShareKind::Queue }])])), "needs: {needs}");
+#[case::private(r#"{"jobs":"queue"}"#, "jobs", || private("portfolio", "jobs"))]
+#[case::named(INBOX, "inbox", || backend("uploads"))]
+fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs: &str, #[case] key: &str, #[case] name: fn() -> Result<Owner, Refusal>) -> Result<(), Box<dyn Error>> {
+    let want = alone(vec![postgres([holding(database("portfolio", key, &[]), [homed(name(), false)])?])]);
+    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want), "needs: {needs}");
     Ok(())
 }
 
-/// Decisions 111, 273, and 327: a database's owner text runs to 57 so that its migrator's role fits in 63 bytes, and a bucket's owner text and a
-/// named queue's request, whose role takes its owner text, run to 63, so a name at its member's limit is kept, an app's name and its `.` counted,
-/// where a queue's own name is a value of the work schema, which nothing cuts (decision 560).
+/// Decisions 111, 273, 327, 559, and 572: a database's owner text runs to 57 so that its migrator's and its mover's roles fit in 63 bytes, a
+/// stream's database and a queue's own among them, and a bucket's owner text runs to 63, so a name at its member's limit is kept, an app's name
+/// and its `.` counted, where a queue's own name is a value of the work schema, which nothing cuts (decision 560).
 #[rstest]
 #[case::named_queue_of_the_longest_name(
     "portfolio",
     &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"{}"}}}}}}}}}}"#, "u".repeat(63)),
-    || Ok(postgres([Share { owner: backend(&"u".repeat(63))?, kind: ShareKind::Queue }]))
+    || Ok(postgres([holding(database("portfolio", "inbox", &[]), [homed(backend(&"u".repeat(63)), false)])?]))
 )]
 #[case::private_queue_past_pgmqs_47(
     "portfolio",
-    &format!(r#"{{"{}":"queue"}}"#, "q".repeat(70)),
-    || Ok(postgres([Share { owner: private("portfolio", &"q".repeat(70))?, kind: ShareKind::Queue }]))
+    &format!(r#"{{"db":{{"postgres":{{}}}},"{}":"queue"}}"#, "q".repeat(70)),
+    || Ok(postgres([holding(database("portfolio", "db", &[]), [homed(private("portfolio", &"q".repeat(70)), false)])?]))
 )]
 #[case::database(
     "portfolio",
@@ -284,16 +307,16 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
     &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(53)),
     || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [Share { owner: private("portfolio", &"f".repeat(53))?, kind: ShareKind::Bucket }]))
 )]
-#[case::named_queue_request(&"p".repeat(57), INBOX, || Ok(postgres([Share { owner: backend("uploads")?, kind: ShareKind::Queue }])))]
+#[case::received_queue_database(&"p".repeat(51), INBOX, || Ok(postgres([holding(database(&"p".repeat(51), "inbox", &[]), [homed(backend("uploads"), false)])?])))]
 #[case::cache_past_63(
     "portfolio",
     &format!(r#"{{"{}":"cache"}}"#, "c".repeat(60)),
     || Ok(machine(Category::Cache, Member::Valkey, [Share { owner: private("portfolio", &"c".repeat(60))?, kind: ShareKind::Prefix }]))
 )]
-#[case::stream_past_63(
+#[case::stream_database(
     "portfolio",
-    &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(60)),
-    || Ok(postgres([Share { owner: private("portfolio", &"s".repeat(60))?, kind: ShareKind::Stream }]))
+    &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(47)),
+    || Ok(postgres([holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])?]))
 )]
 fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Result<(), Box<dyn Error>> {
     assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(vec![seen()?])), "app `{name}`, needs: {needs}");
@@ -336,7 +359,7 @@ fn extension_this_repositorys_image_adds_is_kept(#[case] extension: &str) -> Res
 #[rstest]
 #[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), || private("portfolio", &"d".repeat(48)), 57)]
 #[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
-#[case::named_queue_request(&"p".repeat(58), INBOX, || private(&"p".repeat(58), "inbox"), 63)]
+#[case::received_queue_database(&"p".repeat(52), INBOX, || private(&"p".repeat(52), "inbox"), 57)]
 fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
     #[case] name: &str,
     #[case] needs: &str,
@@ -409,25 +432,40 @@ fn written(need: &Need, receives: bool, home: Option<&str>) -> String {
     }
 }
 
-/// The instance a request lands on and the share it takes there, by the default member of DESIGN 06.1, the queue's place of decision 109, kept
-/// key-value data's instance of its own of decision 484, and the stream's place on PostgreSQL's of decision 572.
-fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Share), Refusal> {
+/// The instance a request lands on and the share it takes there, none for a queue whose row sits in a database of its app, by the default member of
+/// DESIGN 06.1, kept key-value data's instance of its own of decision 484, a stream's database of its own of decision 572, and a database of its
+/// own of a queue its app holds or receives where it holds no database (decision 559), each database's rows of `work` left to `tests/src/homes.rs`.
+fn placed(need: &Need, app: &str, key: &str, databases: bool, receives: bool) -> Result<Option<((Category, Member), Share)>, Refusal> {
+    let postgres = (Category::RelationalDatabase, Member::Postgres);
     Ok(match need {
-        Need::Postgres(extensions) => ((Category::RelationalDatabase, Member::Postgres), database(app, key, extensions)?),
-        Need::Bucket => ((Category::ObjectStorage, Member::Seaweedfs), Share { owner: private(app, key)?, kind: ShareKind::Bucket }),
-        Need::Cache => ((Category::Cache, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
-        Need::Kv => ((Category::KeyValue, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
-        Need::Stream => ((Category::RelationalDatabase, Member::Postgres), Share { owner: private(app, key)?, kind: ShareKind::Stream }),
-        Need::Queue => ((Category::RelationalDatabase, Member::Postgres), Share { owner: private(app, key)?, kind: ShareKind::Queue }),
-        Need::Shared(name) => ((Category::RelationalDatabase, Member::Postgres), Share { owner: backend(name)?, kind: ShareKind::Queue }),
+        Need::Postgres(extensions) => Some((postgres, database(app, key, extensions)?)),
+        Need::Bucket => Some(((Category::ObjectStorage, Member::Seaweedfs), Share { owner: private(app, key)?, kind: ShareKind::Bucket })),
+        Need::Cache => Some(((Category::Cache, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix })),
+        Need::Kv => Some(((Category::KeyValue, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix })),
+        Need::Stream => Some((postgres, database(app, key, &[])?)),
+        Need::Queue | Need::Shared(_) if !databases && (receives || matches!(need, Need::Queue)) => Some((postgres, database(app, key, &[])?)),
+        Need::Queue | Need::Shared(_) => None,
     })
 }
 
+/// Resources with each database's rows and senders left out.
+fn unworked(resources: Resources) -> Resources {
+    let unworked = |Share { owner, kind }: Share| {
+        let kind = match kind {
+            ShareKind::Database { extensions, structure, work: _, senders: _ } => ShareKind::Database { extensions, structure, .. },
+            other @ (ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project) => other,
+        };
+        Share { owner, kind }
+    };
+    let instances = resources.instances.into_iter().map(|Instance { category, shares, placed }| machine(category, placed, shares.into_iter().map(unworked))).collect();
+    Resources { instances, ..resources }
+}
+
 proptest! {
-    /// Decision 109 and SHAPE 03.3: every document of apps whose requests the resolver accepts derives, on a Mac and on Linux alike, one instance
-    /// per category and member its requests land on, holding one share per unnamed request and one per named request however many apps pass it,
-    /// an unnamed queue under a key that a named queue's name spells kept apart from it; the first app naming a named queue receives it, and an app
-    /// of several databases names the first as the home of each queue it receives (decision 559).
+    /// Decisions 109, 559, and 572 and SHAPE 03.3: every document of apps whose requests the resolver accepts derives, on a Mac and on Linux alike,
+    /// one instance per category and member its requests land on, holding one share per request of a part, one database per stream, and one per
+    /// queue an app holding no database holds or receives; the first app naming a named queue receives it, and an app of several databases names
+    /// the first as the home of each queue it receives.
     #[test]
     fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
         apps in vec(
@@ -445,31 +483,39 @@ proptest! {
         ),
     ) {
         const APPS: [&str; 3] = ["portfolio", "resize", "ingest"];
-        let mut received = BTreeSet::new();
+        let (mut received, mut receiving) = (BTreeSet::new(), BTreeSet::new());
+        let databased = |needs: &BTreeMap<&str, Need>| needs.values().any(|need| matches!(need, Need::Postgres(_)));
         let text = document(&iter::zip(APPS, &apps).map(|(name, needs)| {
             let databases = needs.iter().filter(|(_, need)| matches!(need, Need::Postgres(_))).map(|(key, _)| *key).collect::<Vec<_>>();
             let home = databases.first().copied().filter(|_| databases.len() > 1);
             let requests = needs.iter().map(|(key, need)| {
                 let receives = matches!(need, Need::Shared(queue) if received.insert(*queue));
+                if receives {
+                    receiving.insert((name, *key));
+                }
                 format!(r#""{key}":{}"#, written(need, receives, home))
             });
             app(name, &format!("{{{}}}", requests.collect::<Vec<_>>().join(",")))
         }).collect::<Vec<_>>());
         // A model: one instance per category and member some request lands on, holding each distinct share once.
-        let landed = iter::zip(APPS, &apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key))).collect::<Result<Vec<_>, _>>()?;
-        let by = landed.into_iter().fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
+        let landed = iter::zip(APPS, &apps).flat_map(|(app, needs)| {
+            let receiving = &receiving;
+            needs.iter().map(move |(key, need)| placed(need, app, key, databased(needs), receiving.contains(&(app, *key))))
+        });
+        let landed = landed.collect::<Result<Vec<_>, _>>()?.into_iter().flatten();
+        let by = landed.fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
             by.entry(at).or_default().insert(share);
             by
         });
         let want = alone(sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect()));
         let mac = derived(&text, Os::Macos)?;
         prop_assert_eq!(&mac, &derived(&text, Os::Linux)?, "a Mac and Linux alike: {}", text);
-        prop_assert_eq!(mac, Ok(want), "{}", text);
+        prop_assert_eq!(mac.map(unworked), Ok(want), "{}", text);
     }
 
-    /// Decisions 111, 273, and 327: every request of an app of any name under a key of any length is kept while its owner's text is within its
-    /// limit, and refused by its owner one character past, where a cache's prefix, a stream, and a private queue take no limit and the request
-    /// receiving a named queue is limited by the role its owner text names.
+    /// Decisions 111, 273, 327, 559, and 572: every request of an app of any name under a key of any length is kept while its owner's text is
+    /// within its limit, and refused by its owner one character past, where a cache's prefix takes no limit, and a stream and a queue of an app
+    /// holding no database each take a database of its own, of a database's limit.
     #[test]
     fn every_request_is_kept_within_the_limit_of_its_owners_text_and_refused_past_it(
         need in need(),
@@ -478,19 +524,17 @@ proptest! {
         key in "[A-Za-z][A-Za-z0-9]{0,79}".prop_filter("a key every language's file spells (decision 104)", |key| Key::try_new(key.as_str()).is_ok()),
     ) {
         let limit = match &need {
-            Need::Postgres(_) => Some(57),
-            Need::Bucket | Need::Shared(_) => Some(63),
-            Need::Queue | Need::Cache | Need::Kv | Need::Stream => None,
+            Need::Postgres(_) | Need::Stream | Need::Queue | Need::Shared(_) => Some(57),
+            Need::Bucket => Some(63),
+            Need::Cache | Need::Kv => None,
         };
         let want = match limit {
             Some(limit) if name.len() + 1 + key.len() > limit => {
                 Err(nev![Refusal::Unhonored { subject: Subject::Owner(private(&name, &key)?), field: Field::Name, by: By::Limit(limit) }])
             }
-            Some(_) | None => {
-                let ((category, member), share) = placed(&need, &name, &key)?;
-                Ok(alone(vec![machine(category, member, [share])]))
-            }
+            Some(_) | None => Ok(alone(placed(&need, &name, &key, false, true)?.into_iter().map(|((category, member), share)| machine(category, member, [share])).collect())),
         };
-        prop_assert_eq!(derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need, true, None)))]), Os::Linux)?, want, "app `{}`, key `{}`", name, key);
+        let got = derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need, true, None)))]), Os::Linux)?;
+        prop_assert_eq!(got.map(unworked), want, "app `{}`, key `{}`", name, key);
     }
 }

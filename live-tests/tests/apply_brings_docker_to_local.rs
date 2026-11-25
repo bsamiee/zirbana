@@ -26,7 +26,7 @@ use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, decoded};
 use zirbana_drivers::docker::{Docker, DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, HeldError, Image, Route, Steps, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Image, Route, Steps, planned, project, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
 
@@ -82,7 +82,7 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
     };
     let containers = resolved(document, system).map_err(Unapplied::Resolved)?.containers;
     let wanted = stream::iter(containers)
-        .then(async |container| Ok::<_, Unapplied>(wanted(&document.backend, &container, ContainerCreateBody::default(), system, &digest(docker, &container.image).await?, None)?))
+        .then(async |container| Ok::<_, Unapplied>(wanted(&project(&document.backend), &container, ContainerCreateBody::default(), system, &digest(docker, &container.image).await?, None)?))
         .try_collect::<Vec<_>>()
         .await?;
     let (held, networks, listed, volumes) = observed(docker, &document.backend).await?;
@@ -100,7 +100,7 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
         });
         step
     };
-    let Steps { prepared, wanted: kept, pooled, cleared } = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unapplied::Held)?;
+    let Steps { prepared, wanted: kept, pooled, cleared } = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unapplied::Held)?;
     Ok(Steps { prepared: sorted(prepared), wanted: sorted(kept), pooled: sorted(pooled), cleared: sorted(cleared) })
 }
 

@@ -35,7 +35,7 @@ use zirbana_catalog::{Category, Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{HeldError, PartError, network, part, published};
+use zirbana_planner::docker::{HeldError, PartError, Project, network, part, project, published};
 use zirbana_planner::share::{Acl, Call, Wanted};
 use zirbana_store::{Asked, Holds, Instance, Part, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Generated, Name, Os, Owner, Refusal};
@@ -94,7 +94,7 @@ async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
     if volumes_too {
-        let project = network(backend).name;
+        let project = network(&project(backend)).name;
         for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
             gone(docker.remove_network(name).await)?;
         }
@@ -144,8 +144,8 @@ impl Case<'_> {
         let kept = record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = machine(category, member, instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
         let image = zirbana_planner::docker::image(member, &daemon(docker).await?)?;
-        let part = part(backend, instance, &image, formed, &kept.ports, &[], SYSTEM)?;
-        let steps = zirbana_planner::docker::planned(backend, &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
+        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, &image, formed, &kept.ports, &[], SYSTEM)?;
+        let steps = zirbana_planner::docker::planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
         Box::pin(applied(async |change| Box::pin(changed(docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Applied)?;
         Ok(kept)
     }
@@ -153,7 +153,7 @@ impl Case<'_> {
     /// The plan of the shares `wanted` over what the procedure observes of them and of every other share the record holds.
     async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<Plan, Unstarted> {
         let (owner, none) = (Owner::App { app: "app:portfolio".parse()?, key: "share".parse()? }, BTreeSet::new());
-        let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None, replicas: 1 }).collect::<Vec<_>>();
+        let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None, replicas: 1, work: &[], senders: &[] }).collect::<Vec<_>>();
         Ok(planned(self.member, held, &wanted).await?)
     }
 

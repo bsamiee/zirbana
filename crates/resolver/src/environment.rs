@@ -47,10 +47,10 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     // The machine a container or a daemon lands on, by the place row of its thing.
     let machine = |thing: &Thing| landed_on(environment, row(environment, |placed| placed == thing));
     let (containers, daemons, kept) = kept(&environment.containers, &environment.daemons, Systemd, Scope::System, machine);
-    let (instances, placing) = instances(document, environment, &here, shares);
+    let (instances, placing) = instances(document, environment, shares);
     let (routes, clashes) = routes(document, environment);
     let (processes, running) = processes(environment, &here).map_err(|refusal| nev![refusal])?;
-    let collided = collided(&instances, &processes, &here);
+    let collided = collided(&instances, &processes);
     let refused = broken.chain(kept).chain(requested).chain(placing).chain(clashes).chain(running).chain(collided).collect();
     let instances = iter::chain(instances, proxies(environment, &routes, &processes, &containers)).collect();
     NEVec::try_from_vec(refused).map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes }), Err)

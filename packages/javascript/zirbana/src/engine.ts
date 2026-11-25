@@ -4,23 +4,14 @@
 // through, and a signal that ended the engine ends this process alike.
 
 import { spawnSync } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { engine as found, platform } from './platform.ts';
 
-const platform = `@zirbana/cli-${process.platform}-${process.arch}`;
-const found = (): string | undefined => {
-    try {
-        return dirname(createRequire(import.meta.url).resolve(`${platform}/package.json`));
-    } catch {
-        return undefined;
-    }
-};
-const folder = found();
-if (folder === undefined) {
+const binary = found();
+if (binary === undefined) {
     console.error(`zirbana: ${platform} is not installed, and this computer's engine arrives in it`);
     process.exit(69);
 }
-const engine = spawnSync(join(folder, 'zirbana'), process.argv.slice(2), { stdio: 'inherit' });
+const engine = spawnSync(binary, process.argv.slice(2), { stdio: 'inherit' });
 if (engine.error !== undefined) {
     console.error(`zirbana: could not start the engine: ${engine.error.message}`);
     process.exit(69);

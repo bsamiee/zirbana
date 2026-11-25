@@ -255,6 +255,12 @@ enum EngineError {
     Part(#[from] PartError),
     #[error(transparent)]
     Share(#[from] ShareError),
+    /// A file of a fixture's structure folder whose name is no UTF-8, which no template's name hashes (decision 363).
+    #[error("a file of the structure folder is named in no UTF-8")]
+    Unfolded,
+    /// A fixture of a category no fixture takes a share of yet (decisions 291 and 570).
+    #[error("this engine makes no fixture of a {category} yet")]
+    Unfixed { category: Category },
     /// A share no procedure of the engine makes yet, which a request of an app holds.
     #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
     Unshared { owner: Owner, category: Category },
@@ -328,7 +334,10 @@ impl From<EngineError> for ExitCode {
                 source,
             }
             | EngineError::File(source) => source.into(),
-            EngineError::Io { operation: Operation::Start(_), source: _ } | EngineError::Unplaced { environment: _ } | EngineError::Unshared { owner: _, category: _ } => Self::Unavailable,
+            EngineError::Io { operation: Operation::Start(_), source: _ }
+            | EngineError::Unplaced { environment: _ }
+            | EngineError::Unshared { owner: _, category: _ }
+            | EngineError::Unfixed { category: _ } => Self::Unavailable,
             EngineError::Io { operation: Operation::Render | Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ }
             | EngineError::Deadline(_)
             | EngineError::Encode(_) => Self::Software,
@@ -339,7 +348,7 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unwritten(_)
             | EngineError::Unplanned(Unplanned::Home { home: _, bytes: _, longest: _ })
             | EngineError::Unset(_) => Self::Config,
-            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } | EngineError::Unkept { instance: _ } => Self::DataErr,
+            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } | EngineError::Unkept { instance: _ } | EngineError::Unfolded => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
             EngineError::Decode { operation: _, source: _ }
             | EngineError::Unplanned(Unplanned::Listed(_))
@@ -403,6 +412,7 @@ impl From<EngineError> for ExitCode {
                 | ShareError::Refused(_)
                 | ShareError::Text { file: _, source: _ }
                 | ShareError::Folder { folder: _, source: _ }
+                | ShareError::Version { database: _, installed: _ }
                 | ShareError::Bucket { share: _, source: _ } => Self::DataErr,
                 ShareError::Postgres { role: _, database: _, source: _ }
                 | ShareError::Valkey { user: _, command: _, source: _ }

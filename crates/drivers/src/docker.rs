@@ -35,7 +35,7 @@ use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
 use zirbana_planner::deadline::RenewalError;
-use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, Untunnelled, Wanted, network};
+use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, Untunnelled, Wanted, network, project};
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
@@ -209,7 +209,7 @@ fn transported(reach: Reach) -> Result<Docker, Error> {
 /// of the project, and the planner compares whole names. Docker reads a volume's name filter as text the name holds, labelled or not, so the
 /// planner refuses a part's volume another writer made (decision 435). The four listings run at once.
 pub async fn observed(docker: &Docker, backend: &Name) -> Result<(Vec<ContainerInspectResponse>, Vec<Network>, Vec<ContainerSummary>, Vec<Volume>), DriverError> {
-    let NetworkCreateRequest { name, labels, .. } = network(backend);
+    let NetworkCreateRequest { name, labels, .. } = network(&project(backend));
     let listed = async |filter: &str, values: Vec<String>| {
         let filters = Some(HashMap::from([(filter.to_owned(), values)]));
         docker.list_containers(Some(ListContainersOptions { all: true, filters, ..ListContainersOptions::default() })).await
@@ -281,6 +281,9 @@ pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&s
         source => DriverError::Registry { image: reference.to_owned(), source },
     })
 }
+
+/// The container Docker holds under `name`, or none (decision 476).
+pub async fn inspected(docker: &Docker, name: &str) -> Result<Option<ContainerInspectResponse>, DriverError> { Ok(gone(docker.inspect_container(name, None).await)?) }
 
 /// A call on an object Docker answers 404, which finds the object gone already, as a container with `AutoRemove` is once it stops.
 pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, Error> {

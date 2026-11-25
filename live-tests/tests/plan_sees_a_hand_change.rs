@@ -25,7 +25,7 @@ use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, decoded};
 use zirbana_drivers::docker::{Docker, DriverError, observed, reached};
-use zirbana_planner::docker::{Change, HeldError, Holder, Image, Route, Steps, Wanted, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Holder, Image, Route, Steps, Wanted, network, planned, project, wanted};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
@@ -77,19 +77,19 @@ fn search(case: &str) -> Result<(Name, Wanted), Unplanned> {
     };
     let resources = resolved(&document, system).map_err(Unplanned::Resolved)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
-    Ok((document.backend.clone(), wanted(&document.backend, &container, ContainerCreateBody::default(), system, DIGEST, None)?))
+    Ok((document.backend.clone(), wanted(&project(&document.backend), &container, ContainerCreateBody::default(), system, DIGEST, None)?))
 }
 
 /// The plan of the container `search` of a backend, from what the driver observes of a daemon.
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
     let (containers, networks, listed, volumes) = observed(docker, backend).await?;
-    Ok(planned(backend, slice::from_ref(search), &[], &containers, &networks, &listed, &volumes))
+    Ok(planned(&project(backend), slice::from_ref(search), &[], &containers, &networks, &listed, &volumes))
 }
 
 /// Creates the network and the container `search` of backend `zirbana-trial-<case>` on a daemon from the planner's bodies, its image pulled.
 async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-    docker.create_network(network(backend)).await?;
+    docker.create_network(network(&project(backend))).await?;
     docker.create_container(Some(CreateContainerOptions { name: Some(search.name.clone()), ..CreateContainerOptions::default() }), search.body.clone()).await?;
     Ok(())
 }
@@ -98,7 +98,7 @@ async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(),
 /// returns what the change printed and the plan before and after it, with that container and network removed.
 async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
     let (docker, (backend, search)) = (reached(&socket().await?)?, search(case)?);
-    let name = network(&backend).name;
+    let name = network(&project(&backend)).name;
     let planned = async {
         created(&docker, &backend, &search).await?;
         let before = plan(&docker, &backend, &search).await?;
@@ -201,7 +201,7 @@ async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder(
 #[tokio::test]
 async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
     let (docker, (backend, search)) = (reached(&socket().await?)?, search("hand-network")?);
-    let name = network(&backend).name;
+    let name = network(&project(&backend)).name;
     let id = cli(&["network", "create", &name]).await?;
     let planned = plan(&docker, &backend, &search).await;
     let removed = cli(&["network", "rm", &name]).await;

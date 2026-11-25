@@ -21,7 +21,7 @@ use zirbana_drivers::docker::deadline::renewed;
 use zirbana_drivers::docker::{DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::deadline::Record;
-use zirbana_planner::docker::{HeldError, carried, planned, wanted};
+use zirbana_planner::docker::{HeldError, carried, planned, project, wanted};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
@@ -87,9 +87,9 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
         let wanted = containers
             .iter()
-            .map(|container| Ok(wanted(&document.backend, container, ContainerCreateBody::default(), system, &pulled, carried(&document.backend, container, &held, now)?)?))
+            .map(|container| Ok(wanted(&project(&document.backend), container, ContainerCreateBody::default(), system, &pulled, carried(&document.backend, container, &held, now)?)?))
             .collect::<Result<Vec<_>, Unrenewed>>()?;
-        let steps = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unrenewed::Held)?;
+        let steps = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unrenewed::Held)?;
         applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
     };
     // The `zirbana.deadline` label of the container `search`.

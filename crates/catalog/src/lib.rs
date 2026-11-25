@@ -21,7 +21,7 @@ mod relational_database;
 mod valkey;
 
 pub use bases::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Files, Images, Package, Roll, bases, closure, dockerfile, rebuild};
-pub use relational_database::postgres::{Postgres, Structure};
+pub use relational_database::postgres::{Postgres, Structure, WORK, WORK_VERSION};
 
 /// A category of part, by the rows of DESIGN 06.1 that have a first member, written as its words joined by hyphens: one an app requests a share
 /// of, or the reverse proxy an environment holds.

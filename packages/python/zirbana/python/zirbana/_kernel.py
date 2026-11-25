@@ -52,8 +52,8 @@ def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
     return cast(V, kind(value)) if isinstance(value, dict) else value
 
 
-def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str]], /) -> V:
-    """`value` copied so each value of the map at the end of each path of keys is the key of `keys` whose value is that same object, where one key alone holds it, and the value as passed otherwise, which the document refuses at its path."""
+def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str | None]], /) -> V:
+    """`value` copied so the value at the end of each path of steps, a key of a record or `None` for each value of a map, is the key of `keys` whose value is that same object, where one key alone holds it, and the value as passed otherwise, which the document refuses at its path."""
 
     def named(held: object) -> object:
         match [key for key, kept in (keys or {}).items() if kept is held]:
@@ -62,12 +62,14 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
             case _:
                 return held
 
-    def at(held: object, path: Sequence[str]) -> object:
-        if not isinstance(held, Mapping):
-            return held
+    def at(held: object, path: Sequence[str | None]) -> object:
         match path:
             case []:
-                return {key: named(item) for key, item in held.items()}
+                return named(held)
+            case _ if not isinstance(held, Mapping):
+                return held
+            case [None, *rest]:
+                return {key: at(item, rest) for key, item in held.items()}
             case [step, *rest] if step in held:
                 # A copy of a record a builder returned keeps its type and its site.
                 copied = copy.copy(held) if isinstance(held, dict) else dict(held)

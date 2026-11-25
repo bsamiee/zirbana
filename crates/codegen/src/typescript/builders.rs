@@ -90,6 +90,11 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
             Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => false,
         }
     }
+    // A value a key role marks outside a map: the value of the field that role names where a writer passes it, beside its own where a document holds it.
+    if let Some(passed) = description::valued(read, node).filter(|_| !matches!(node.shape, Shape::Map(_))) {
+        let own = typed(read, module, &Node { role: None, ..node.clone() }, false);
+        return if referred { typed(read, module, passed, false) } else { quote!($own | $(typed(read, module, passed, false))) };
+    }
     match &node.shape {
         Shape::Null => quote!(null),
         Shape::String => quote!(string),
@@ -245,7 +250,7 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
     // What the builder prints for `field`, which the writer passes as `value`: none where it prints that value as passed.
     let printed = |field: &str, placed: &Field<'_>, value: &js::Tokens| {
         let through = keyed.iter().filter(|(above, _, _)| *above == field).fold(stepped(field, placed, value), |printed, (_, by, paths)| {
-            Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(by)), [$(for path in paths join (, ) => [$(for step in path join (, ) => $(quoted(*step)))])])))
+                        Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(by)), [$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => null }))])])))
         });
         let Some((_, attach)) = attaching.iter().find(|(attached, _)| *attached == field) else { return through };
         let reference = quote!({ $(key(attach.identity)): $(own.clone()), $(key(attach.name)): key });

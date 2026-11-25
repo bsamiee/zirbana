@@ -445,10 +445,10 @@ export type ProcessReference = {
 /** A queue an app requests by its name, its retention, its database, or more: the backend's where it states a name, and its app's alone otherwise. */
 export type Queue = {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database?: string;
+    readonly database?: string | Request;
     /** Name of the queue, under which the backend owns it. */
     readonly name?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -463,8 +463,11 @@ export type Ready = "notify" | HttpProbe | TcpProbe | ExecProbe;
  * (decision 559).
  */
 export type Receive = {
-    /** Key of the PostgreSQL request of this app its work commits in, where it holds several. */
-    readonly database?: string;
+    /**
+     * The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559).
+     */
+    readonly database?: string | Request;
     /** The queue, as `needs` prints its value. */
     readonly queue: {
         readonly queue: Queue;
@@ -627,8 +630,8 @@ export function app(name: string, source: Source, options: {
     /** Each setting this app reads, under its key. */
     readonly settings?: { readonly [key: string]: Setting };
 } = {}): App {
-    const { processes: _0, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("app", name, "app"), source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env"], ["files", "from", "python", "env"], ["files", "from", "dotnet", "env"], ["files", "from", "rust", "env"], ["node", "env"], ["python", "env"], ["dotnet", "env"], ["rust", "env"]]), ...(_0 !== undefined && { processes: _kernel.attach(_0, (key): ProcessReference => ({ app: _kernel.named("app", name, "app"), process: key })) }) });
+    const { needs: _0, processes: _1, ..._options } = options;
+    return _kernel.written({ ..._options, id: _kernel.named("app", name, "app"), source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: _kernel.keyed(_0, options.needs, [[null, "queue", "database"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"]]) }), ...(_1 !== undefined && { processes: _kernel.attach(_1, (key): ProcessReference => ({ app: _kernel.named("app", name, "app"), process: key })) }) });
 }
 
 /**
@@ -982,10 +985,10 @@ export function queue(): "queue";
  */
 export function queue(name: string, options?: {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database?: string;
+    readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }): {
@@ -993,10 +996,10 @@ export function queue(name: string, options?: {
 };
 export function queue(options: {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database: string;
+    readonly database: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }): {
@@ -1004,10 +1007,10 @@ export function queue(options: {
 };
 export function queue(options: {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database?: string;
+    readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention: Duration;
 }): {
@@ -1015,10 +1018,10 @@ export function queue(options: {
 };
 export function queue(options: {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database?: string;
+    readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }): "queue" | {
@@ -1026,18 +1029,18 @@ export function queue(options: {
 };
 export function queue(name?: string | {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database?: string;
+    readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }, options: {
     /**
-     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
-     * receiver states its own.
+     * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
      */
-    readonly database?: string;
+    readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 } = {}): "queue" | {
@@ -1055,8 +1058,11 @@ export function queue(name?: string | {
 export function receive(queue: {
     readonly queue: Queue;
 }, options: {
-    /** Key of the PostgreSQL request of this app its work commits in, where it holds several. */
-    readonly database?: string;
+    /**
+     * The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
+     * its key (decision 559).
+     */
+    readonly database?: Request;
 } = {}): {
     readonly receive: Receive;
 } {

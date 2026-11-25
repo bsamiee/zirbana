@@ -61,6 +61,14 @@ impl<'de> Tagged<'de> for Structure {
     }
 }
 
+/// The work schema the engine installs in each database whose app names a queue or a stream (decisions 299 and 560).
+///
+/// It is the worker crate's own file, read here with no crate edge between them, and a stream's database holds it too.
+pub const WORK: &str = include_str!("../../../worker/src/postgres.sql");
+
+/// The version of the work schema `WORK` writes in `zirbana.self`, which the engine installs and reads back (decision 560).
+pub const WORK_VERSION: i32 = 1;
+
 /// Ports PostgreSQL and `PgBouncer` listen on in their network.
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 

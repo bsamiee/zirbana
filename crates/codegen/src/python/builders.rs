@@ -234,7 +234,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
     // What the builder prints for `field`, which the writer passes as `parameter`: none where it prints that parameter as passed.
     let printed = |field: &str, placed: &Field<'description>, parameter: &str| {
         let through = keyed.iter().filter(|(above, _, _)| *above == field).fold(stepped(field, placed, parameter), |printed, (_, by, paths)| {
-            let paths = quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(quoted(*step)))])]);
+            let paths = quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => None }))])]);
             Some(quote!($(kernel("keyed"))($(printed.unwrap_or_else(|| quote!($parameter))), $(spelled(by)), $paths)))
         });
         let Some((_, attach)) = attaching.iter().find(|(attached, _)| *attached == field) else { return through };

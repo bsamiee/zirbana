@@ -43,6 +43,13 @@ struct Fault {
     code: i64,
 }
 
+/// An answer `attach` refuses a line with: the line's id, `null` where it is no request, and its error.
+#[derive(Debug, Deserialize)]
+struct Refused {
+    id: Option<u64>,
+    error: Fault,
+}
+
 /// What a request `attach` sends asks: the label of its hold.
 #[derive(Debug, Deserialize)]
 struct Asked {
@@ -367,5 +374,43 @@ fn attach_refuses_an_answer_that_holds_nothing_and_a_close_while_it_holds(#[case
     let ended = attach.wait_with_output()?;
     drop((input, kept));
     assert_eq!(ExitCode::try_from(ended.status), Ok(ExitCode::Protocol), "{answer}: {}", String::from_utf8_lossy(&ended.stderr));
+    Ok(())
+}
+
+/// Decisions 242 and 475: once it holds its label, `attach` answers each line of its input on its output as JSON-RPC 2.0, `fixture` with
+/// `{ request, instance }` and `release` with a handle it gave, each refusal of a line answered by its error and its id, `null` where the line is
+/// no request, before it reaches Docker: a request its document form refuses, an instance outside `shared` and `own`, a category no fixture
+/// takes a share of yet, and a handle it never gave, and it ends with status 0 once its input closes.
+#[test]
+fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() -> io::Result<()> {
+    let home = TempDir::new()?;
+    fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
+    let listener = UnixListener::bind(session(home.path(), "sock"))?;
+    let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (connection, _) = listener.accept()?;
+    let mut request = String::new();
+    BufReader::new(&connection).read_line(&mut request)?;
+    let Asked { params: Held { label } } = decoded(&request)?;
+    (&connection).write_all(&line(json!({ "jsonrpc": "2.0", "id": 0, "result": label }).to_string()))?;
+    let lines = [
+        line("not json"),
+        line(json!({ "jsonrpc": "2.0", "id": 1, "method": "open" }).to_string()),
+        line(json!({ "jsonrpc": "2.0", "id": 2, "method": "fixture", "params": { "request": { "postgres": { "bogus": true } }, "instance": "shared" } }).to_string()),
+        line(json!({ "jsonrpc": "2.0", "id": 3, "method": "fixture", "params": { "request": "cache", "instance": "every" } }).to_string()),
+        line(json!({ "jsonrpc": "2.0", "id": 4, "method": "fixture", "params": { "request": { "stream": {} }, "instance": "shared" } }).to_string()),
+        line(json!({ "jsonrpc": "2.0", "id": 5, "method": "fixture", "params": { "request": "queue", "instance": "own" } }).to_string()),
+        line(json!({ "jsonrpc": "2.0", "id": 6, "method": "release", "params": { "handle": 7 } }).to_string()),
+    ];
+    // Its input closes after its last line, and each line is answered before it ends.
+    let mut input = attach.stdin.take().ok_or_else(|| io::Error::other("no input"))?;
+    lines.iter().try_for_each(|line| input.write_all(line))?;
+    drop(input);
+    let ended = attach.wait_with_output()?;
+    drop(connection);
+    // The hold's answer comes first, then one answer per line in any order, each refusal by its code.
+    let mut answers = ended.stdout.lines().skip(1).map(|answer| decoded::<Refused>(&answer?).map(|Refused { id, error: Fault { code } }| (id, code))).collect::<io::Result<Vec<_>>>()?;
+    answers.sort_unstable();
+    let expected = vec![(None, -32700), (Some(1), -32601), (Some(2), -32602), (Some(3), -32602), (Some(4), -32603), (Some(5), -32603), (Some(6), -32602)];
+    assert_eq!((answers, ExitCode::try_from(ended.status)), (expected, Ok(ExitCode::Ok)), "decision 475: {}", String::from_utf8_lossy(&ended.stderr));
     Ok(())
 }

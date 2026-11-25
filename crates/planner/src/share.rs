@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
 use itertools::{Either, Itertools as _};
+use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
+use zirbana_catalog::Category;
 use zirbana_types::{By, Field, Owner, Refusal, Subject};
 
 /// The `idle_in_transaction_session_timeout` each runtime role takes in its database, as `pg_db_role_setting` holds it (decision 566).
@@ -31,6 +33,26 @@ pub struct Wanted<'wanted> {
     pub extensions: &'wanted BTreeSet<String>,
     pub folder: Option<&'wanted BTreeMap<PathBuf, Vec<u8>>>,
     pub replicas: u16,
+    /// The work schema's row of each queue and stream its app names, none where it names none (decision 560).
+    pub work: &'wanted [Row],
+    /// The login role of each sender holding no PostgreSQL request, granted `send` and `emit` alone in it (decision 283).
+    pub senders: &'wanted [String],
+}
+
+/// A row of the work schema's `zirbana.queue`: a queue or a stream by its name inside the schema, and where it commits (decisions 560 and 572).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Row {
+    pub name: String,
+    pub stream: bool,
+    pub home: Home,
+}
+
+/// Where a row's queue or stream commits: in its database, its finished and dead work or its entries kept for that long, or in the database of
+/// the app named, the row an outbox (decision 562).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Home {
+    Here(SignedDuration),
+    There { receiver: String },
 }
 
 /// What a driver observed of one PostgreSQL server: the bytes free on the volume of its data, and each share by spelling.
@@ -72,6 +94,18 @@ pub struct Database {
     pub public: bool,
     pub granted: bool,
     pub bound: Option<Bound>,
+    pub work: Option<Work>,
+}
+
+/// The work schema of a share's database as a driver observed it.
+///
+/// It holds each row of `zirbana.queue`, whether the runtime role of the database's name holds every table, sequence, and function of the
+/// schema, and each role granted `CONNECT`, the schema's `USAGE`, and `send` and `emit`.
+#[derive(Debug, Clone, Default)]
+pub struct Work {
+    pub rows: BTreeSet<Row>,
+    pub used: bool,
+    pub senders: BTreeSet<String>,
 }
 
 /// A runtime role's `CONNECTION LIMIT` and its `temp_file_limit` in kB, each in PostgreSQL's own `int4` (decision 566).
@@ -106,6 +140,17 @@ pub enum Step {
     Bound { database: String, bound: Bound },
     /// `CREATE EXTENSION IF NOT EXISTS`.
     CreateExtension { database: String, name: String },
+    /// `GRANT CONNECT, CREATE` on the database to its mover, which then runs the work schema's SQL where the database holds none, so the mover
+    /// owns every object of it (decisions 560 and 562).
+    Install { database: String, mover: String },
+    /// The row of `zirbana.queue` of a queue or a stream, `zirbana.home` of one homed there and an upsert of an outbox row.
+    Queue { database: String, row: Row },
+    /// `USAGE` of the work schema, every right on its tables' rows and its sequences, and `EXECUTE` of its functions, for the runtime role of the
+    /// database's name.
+    Use { database: String, role: String },
+    /// `CONNECT` on the database, `USAGE` of the work schema, and `EXECUTE` of `send` and `emit` alone, which run with their definer's rights,
+    /// for a sender's role (decision 283).
+    Send { database: String, role: String },
     /// The folder's `.sql` files in byte order of their names, in one transaction ending with `COMMENT ON DATABASE` of their hash.
     Apply { database: String, files: Vec<(PathBuf, Vec<u8>)>, hash: String },
 }
@@ -113,6 +158,28 @@ pub enum Step {
 /// The migrator of a share whose request states `structure`, beside its runtime role of its spelling's own name (decision 329).
 #[must_use]
 pub fn migrator(spelling: &str) -> String { format!("{spelling}_owner") }
+
+/// The rows of a resolved database share's work schema and the login role of each sender it admits, each as PostgreSQL holds it.
+///
+/// A queue or a stream is named by its spelling, an outbox row's home by the app whose database it is, and a role by its sender's spelling
+/// (decisions 271 and 283).
+#[must_use]
+pub fn worked(work: &BTreeSet<zirbana_resolver::Work>, senders: &BTreeSet<Owner>) -> (Vec<Row>, Vec<String>) {
+    let rows = work.iter().map(|zirbana_resolver::Work { name, stream, home }| {
+        let home = match home {
+            zirbana_resolver::Home::Here(retention) => Home::Here(*retention.as_ref()),
+            zirbana_resolver::Home::There(Owner::App { app, key: _ }) => Home::There { receiver: app.name.to_string() },
+            zirbana_resolver::Home::There(Owner::Backend { name: receiver }) => Home::There { receiver: receiver.to_string() },
+        };
+        Row { name: zirbana_resolver::spelled(name, if *stream { Category::Stream } else { Category::Queue }), stream: *stream, home }
+    });
+    (rows.collect(), senders.iter().map(|sender| zirbana_resolver::spelled(sender, Category::RelationalDatabase)).collect())
+}
+
+/// The mover's role in a share's database that holds the work schema, which takes from its outbox, admits into its homes, and keeps its
+/// retention (decisions 283 and 562).
+#[must_use]
+pub fn mover(spelling: &str) -> String { format!("{spelling}_mover") }
 
 /// The steps of one instance's database shares over what was observed of its server, or every refusal of their folders together.
 ///
@@ -135,8 +202,8 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
     };
     let (steps, refused) = wanted
         .iter()
-        .map(|&Wanted { owner, spelling, extensions, folder, replicas }| {
-            let (seen, migrator) = (shares.get(spelling).unwrap_or(&nothing), migrator(spelling));
+        .map(|&Wanted { owner, spelling, extensions, folder, replicas, work, senders }| {
+            let (seen, migrator, mover) = (shares.get(spelling).unwrap_or(&nothing), migrator(spelling), mover(spelling));
             let bound = Bound { connections: limit(replicas), temp };
             let refusal = |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by };
             let sql = folder.into_iter().flatten().filter(|(path, _)| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")));
@@ -171,7 +238,9 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
                     iter::chain(own, (held.public || (folder.is_some() && !held.granted)).then(|| grant.clone())).collect()
                 },
             );
-            let roles = [Some(spelling.to_owned()), folder.map(|_| migrator.clone())].into_iter().flatten().filter_map(|role| match seen.roles.get(&role) {
+            let worked = !work.is_empty();
+            let roles = [Some(spelling.to_owned()), folder.map(|_| migrator.clone()), worked.then(|| mover.clone())].into_iter().flatten().chain(senders.iter().cloned()).collect::<BTreeSet<_>>();
+            let roles = roles.into_iter().filter_map(|role| match shares.values().find_map(|held| held.roles.get(&role)) {
                 None => Some(Step::CreateRole { role }),
                 Some(Login::Passed) => None,
                 Some(Login::Refused) => Some(Step::ResetPassword { role }),
@@ -179,16 +248,29 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
             });
             // A migrator no `structure` wants keeps no login (decision 551).
             let stray = seen.roles.get_key_value(&migrator).filter(|_| folder.is_none()).and_then(retired);
+            // A mover no row wants keeps no login.
+            let unmoved = seen.roles.get_key_value(&mover).filter(|_| work.is_empty()).and_then(retired);
             let held = seen.database.as_ref();
             let bounded = (held.and_then(|held| held.bound) != Some(bound)).then(|| Step::Bound { database: spelling.to_owned(), bound });
             let created =
                 extensions.iter().filter(|name| held.is_none_or(|held| !held.extensions.contains(*name))).map(|name| Step::CreateExtension { database: spelling.to_owned(), name: name.clone() });
+            // The work schema where its rows ask for one, each row it lacks, and each grant of it its runtime role and its senders lack.
+            let schema = held.and_then(|held| held.work.as_ref()).filter(|_| worked);
+            let installed = (worked && schema.is_none()).then(|| Step::Install { database: spelling.to_owned(), mover });
+            let rows = work.iter().filter(|row| schema.is_none_or(|schema| !schema.rows.contains(*row))).map(|row| Step::Queue { database: spelling.to_owned(), row: row.clone() });
+            let used = (worked && schema.is_none_or(|schema| !schema.used)).then(|| Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });
+            let sending = senders.iter().filter(|role| schema.is_none_or(|schema| !schema.senders.contains(*role))).map(|role| Step::Send { database: spelling.to_owned(), role: role.clone() });
             let folded = hash.filter(|_| apply).map(|hash| Step::Apply { database: spelling.to_owned(), files: applied.clone(), hash });
             let refused = iter::chain(unrun, changed.then(|| refusal(Field::Structure, By::Changed))).collect::<Vec<_>>();
-            (roles.chain(stray).chain(database).chain(bounded).chain(created).chain(folded).collect::<Vec<_>>(), refused)
+            let steps = roles.chain(stray).chain(unmoved).chain(database).chain(bounded).chain(created).chain(installed).chain(rows).chain(used).chain(sending).chain(folded);
+            (steps.collect::<Vec<_>>(), refused)
         })
         .unzip::<_, _, Vec<_>, Vec<_>>();
-    let unasked = shares.iter().filter(|(spelling, _)| wanted.iter().all(|share| share.spelling != spelling.as_str()));
+    // A share the record holds as a mover's or a sender's login is asked where a wanted database takes that role.
+    let roled = |spelling: &str| {
+        wanted.iter().any(|share| share.spelling == spelling || (!share.work.is_empty() && mover(share.spelling) == spelling) || share.senders.iter().any(|sender| sender == spelling))
+    };
+    let unasked = shares.iter().filter(|(spelling, _)| !roled(spelling));
     let steps = steps.into_iter().flatten().chain(unasked.flat_map(|(_, seen)| seen.roles.iter().filter_map(retired))).collect();
     NEVec::try_from_vec(refused.into_iter().flatten().collect()).map_or(Ok(steps), Err)
 }
