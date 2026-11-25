@@ -15,9 +15,9 @@ use zirbana_types::{Command, Generated, Name, Ready};
 
 mod bases;
 mod cache;
+mod key_value;
 mod object_storage;
 mod relational_database;
-mod stream;
 mod valkey;
 
 pub use bases::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Files, Images, Package, Roll, bases, closure, dockerfile, rebuild};
@@ -31,10 +31,15 @@ pub enum Category {
     RelationalDatabase,
     ObjectStorage,
     Cache,
-    /// Key-value data kept and never evicted, on an instance of its own that a stream's server settings keep (decision 484).
+    /// Key-value data kept and never evicted, each request on a Valkey server of its own (decisions 484 and 568).
     KeyValue,
     Queue,
+    /// A log in a database of its own on the environment's PostgreSQL instance (decision 572).
     Stream,
+    /// The directory an app checks tokens of and signs people in through, a project of its own per app (decision 626).
+    Identity,
+    /// A private queue of its app whose one worker, the relay, submits each message through the category's member (decision 596).
+    Mail,
     /// Public traffic of an environment's routes, with its TLS, which an environment holds for every app and no app requests (DESIGN 06.3).
     ReverseProxy,
 }
@@ -48,6 +53,8 @@ pub enum Member {
     Seaweedfs,
     Rustfs,
     Traefik,
+    /// The directory of the identity category (decision 596, `research/integrations.md` section 04.1).
+    Zitadel,
 }
 
 /// What a category states, as data the resolver and the document read.
@@ -87,14 +94,34 @@ pub enum Property {
     Name,
     /// How long a stream keeps an entry no group read, as its request states it (decisions 333 and 470).
     Retention,
+    /// A database's URL as a role whose every transaction is read-only, at a standby once one exists, so its reads may lag (decision 628).
+    ReadUrl,
+    /// Whether a connection takes TLS, `true` or `false`, which each URL of the record names in its own form (decision 628).
+    Tls,
+    /// The address a mail request sends from (decision 596, `research/integrations.md` section 02.2 row 05).
+    From,
+    /// The directory's issuer, each token's `iss` (decision 626).
+    Issuer,
+    /// The directory's `/.well-known/openid-configuration` (decision 626).
+    DiscoveryUrl,
+    /// The keys each token's signature is checked by (decision 626).
+    JwksUrl,
+    /// The app's project, each token's `aud` (decision 626).
+    Audience,
+    /// The sign-in client of an identity request stating `callback` (decision 626).
+    ClientId,
+    /// The sign-in client's secret, on an app with a process alone (decision 626).
+    ClientSecret,
+    /// The path the directory redirects a person back to (decision 626).
+    Callback,
 }
 
-/// Whether a property's value holds a credential, which a record of an app's file printed or logged hides: a password, each URL holding it, and an
-/// S3 secret key (decision 500).
+/// Whether a property's value holds a credential, which a record of an app's file printed or logged hides: a password, each URL holding it, an S3
+/// secret key, and a client's secret (decision 500).
 #[must_use]
 pub const fn secret(property: Property) -> bool {
     match property {
-        Property::Password | Property::Url | Property::PoolUrl | Property::SecretAccessKey => true,
+        Property::Password | Property::Url | Property::PoolUrl | Property::ReadUrl | Property::SecretAccessKey | Property::ClientSecret => true,
         Property::Host
         | Property::Port
         | Property::User
@@ -106,38 +133,57 @@ pub const fn secret(property: Property) -> bool {
         | Property::Prefix
         | Property::Store
         | Property::Name
-        | Property::Retention => false,
+        | Property::Retention
+        | Property::Tls
+        | Property::From
+        | Property::Issuer
+        | Property::DiscoveryUrl
+        | Property::JwksUrl
+        | Property::Audience
+        | Property::ClientId
+        | Property::Callback => false,
     }
 }
 
 /// What each category states:
-/// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
+/// - A share sits on an instance of its category's default member, and a queue's, a mail request's, and a stream's on the environment's
+///   PostgreSQL instance (decisions 559, 572, and 596)
 /// - PostgreSQL cuts an identifier past `MAX_IDENTIFIER_LENGTH` bytes, so a database's owner text stops short of it by `_owner`, leaving its migrator
-///   `<owner>_owner` whole (decision 327), and a bucket's name holds 63 characters at most (decision 273), where a queue's name is a value of the
-///   work schema's job table, which nothing cuts (decision 560), and the login role of a named queue's request holds 63
+///   `<owner>_owner` whole (decision 327), and a bucket's name holds 63 characters at most (decision 273), where a queue's and a stream's name is a
+///   value of the work schema's tables, which nothing cuts (decisions 560 and 572), and the login role of a named queue's request holds 63
 ///   (decision 273)
 /// - A share's spelling writes `.` as `_`, and as `-` in a bucket, which holds no `_`, and a bucket's never ends `-s3alias`, which SeaweedFS 4.55
 ///   refuses (`weed/s3api/s3bucket/s3api_bucket.go:41-43`, decisions 271 and 274)
-/// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue its store, URL, and name, and a stream those and its retention
+/// - Each category gives the vocabulary of DESIGN 05 and decisions 333 and 564: a queue and a mail request their store, URL, and name, a
+///   stream those and its retention, a database its read-only `READ_URL` beside its pooled one, and a mail request its address (decision 596)
+/// - An identity request gives the four values a token check reads (decision 626), and every list ends in `TLS` (decision 628)
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
-    use Property::{AccessKeyId, Bucket, Database, Endpoint, Host, Name, Password, PoolUrl, Port, Prefix, Region, Retention, SecretAccessKey, Store, Url, User};
-    const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl];
-    const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey];
-    const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url];
-    const QUEUE: &[Property] = &[Store, Url, Name];
-    const STREAM: &[Property] = &[Store, Url, Name, Retention];
+    use Property::{
+        AccessKeyId, Audience, Bucket, Database, DiscoveryUrl, Endpoint, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region, Retention, SecretAccessKey, Store, Tls,
+        Url, User,
+    };
+    const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls];
+    const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls];
+    const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url, Tls];
+    const QUEUE: &[Property] = &[Store, Url, Name, Tls];
+    const STREAM: &[Property] = &[Store, Url, Name, Retention, Tls];
+    const MAIL: &[Property] = &[Store, Url, Name, From, Tls];
+    const IDENTITY: &[Property] = &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls];
+    let postgres = (Category::RelationalDatabase, Member::Postgres);
     let (instance, limit, properties): (_, _, &[Property]) = match category {
-        Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
+        Category::RelationalDatabase => (postgres, Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache | Category::KeyValue => ((category, Member::Valkey), None, CACHE),
-        Category::Queue => ((Category::RelationalDatabase, Member::Postgres), None, QUEUE),
-        Category::Stream => ((category, Member::Valkey), None, STREAM),
+        Category::Queue => (postgres, None, QUEUE),
+        Category::Stream => (postgres, None, STREAM),
+        Category::Mail => (postgres, None, MAIL),
+        Category::Identity => ((category, Member::Zitadel), None, IDENTITY),
         Category::ReverseProxy => ((category, Member::Traefik), None, &[]),
     };
     let (dot, endings): (_, &[&str]) = match category {
         Category::ObjectStorage => ('-', &["-s3alias"]),
-        Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy => ('_', &[]),
+        Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => ('_', &[]),
     };
     Interface { instance, limit, dot, endings, properties }
 }
@@ -154,6 +200,7 @@ pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
         Member::Seaweedfs => &[object_storage::seaweedfs::S3],
         Member::Rustfs => const { &[NonZero::new(9000).unwrap()] },
         Member::Traefik => const { &[NonZero::new(80).unwrap(), NonZero::new(443).unwrap()] },
+        Member::Zitadel => const { &[NonZero::new(8080).unwrap()] },
     }
 }
 
@@ -202,7 +249,7 @@ pub struct Digests {
 /// The definition of the PostgreSQL member's image (decision 443).
 const fn postgres_dockerfile() -> &'static str { include_str!("postgres.Dockerfile") }
 
-/// The pin of a member's image: one pin per product, so Valkey's serves a cache and a stream alike.
+/// The pin of a member's image: one pin per product, so Valkey's serves a cache and kept key-value data alike.
 ///
 /// # Errors
 /// The decoder's, where `postgres.pin` holds no record of a built image.
@@ -213,6 +260,7 @@ pub fn pin(member: Member) -> Result<Pin, serde_path_to_error::Error<serde_json:
         Member::Seaweedfs => Ok(Pin::Published(include_str!("seaweedfs.pin").trim_ascii_end())),
         Member::Rustfs => Ok(Pin::Published(include_str!("rustfs.pin").trim_ascii_end())),
         Member::Traefik => Ok(Pin::Published(include_str!("traefik.pin").trim_ascii_end())),
+        Member::Zitadel => Ok(Pin::Published(include_str!("zitadel.pin").trim_ascii_end())),
     }
 }
 
@@ -300,8 +348,8 @@ impl PartialEq for Upload {
 
 /// The name of a derived instance of a member serving a category (decision 270).
 ///
-/// It is the member's word, with the category's appended where the member serves more than one category, so Valkey's are `valkey-cache`,
-/// `valkey-key-value`, and `valkey-stream`.
+/// It is the member's word, with the category's appended where the member serves more than one category, so Valkey's are `valkey-cache` and
+/// `valkey-key-value`.
 #[must_use]
 pub fn instance(category: Category, member: Member) -> String {
     match FORMS.iter().filter(|(_, by, ..)| *by == member).count() {
@@ -312,13 +360,12 @@ pub fn instance(category: Category, member: Member) -> String {
 
 /// Each member's `machine` form by the category it serves: the secrets its containers read, and its containers under the secrets the store kept.
 ///
-/// A queue's share sits on PostgreSQL's instance (decision 109), kept key-value data runs the stream's server (decision 484), and `RustFS` and
-/// Traefik state no `machine` form yet.
-const FORMS: [(Category, Member, &[Generated], fn(&Name, &BTreeMap<Generated, SecretString>) -> Option<Machine>); 5] = [
+/// A queue's, a mail request's, and a stream's share sit on PostgreSQL's instance (decisions 109, 572, and 596), kept key-value data runs a
+/// Valkey server that evicts nothing (decision 568), and `RustFS`, Traefik, and Zitadel state no `machine` form yet.
+const FORMS: [(Category, Member, &[Generated], fn(&Name, &BTreeMap<Generated, SecretString>) -> Option<Machine>); 4] = [
     (Category::RelationalDatabase, Member::Postgres, &[Generated::Password], relational_database::postgres::machine),
     (Category::Cache, Member::Valkey, &[Generated::Password], cache::valkey::machine),
-    (Category::KeyValue, Member::Valkey, &[Generated::Password], stream::valkey::machine),
-    (Category::Stream, Member::Valkey, &[Generated::Password], stream::valkey::machine),
+    (Category::KeyValue, Member::Valkey, &[Generated::Password], key_value::valkey::machine),
     (Category::ObjectStorage, Member::Seaweedfs, &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], object_storage::seaweedfs::machine),
 ];
 

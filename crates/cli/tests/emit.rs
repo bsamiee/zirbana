@@ -639,8 +639,19 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
     let file = fs_err::read_to_string(within.join("resources.ts"))?;
     // Each property of a `postgres` request and each setting, as SHAPE 05.1 names its variable, and the request in its document form.
-    let named =
-        ["ZIRBANA_DB_HOST", "ZIRBANA_DB_PORT", "ZIRBANA_DB_USER", "ZIRBANA_DB_PASSWORD", "ZIRBANA_DB_DATABASE", "ZIRBANA_DB_URL", "ZIRBANA_DB_POOL_URL", "ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY"];
+    let named = [
+        "ZIRBANA_DB_HOST",
+        "ZIRBANA_DB_PORT",
+        "ZIRBANA_DB_USER",
+        "ZIRBANA_DB_PASSWORD",
+        "ZIRBANA_DB_DATABASE",
+        "ZIRBANA_DB_URL",
+        "ZIRBANA_DB_POOL_URL",
+        "ZIRBANA_DB_READ_URL",
+        "ZIRBANA_DB_TLS",
+        "ZIRBANA_LOG_LEVEL",
+        "ZIRBANA_STRIPE_KEY",
+    ];
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
     assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
     assert!(file.contains(r#"{"postgres":{"extensions":["vector"]}}"#), "decision 471: the request of `db` in its document form, which a fixture takes, in {file}");
@@ -695,8 +706,19 @@ fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_fil
     let within = root.path().join("apps/api/zirbana");
     assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
     let file = fs_err::read_to_string(within.join("Zirbana.g.cs"))?;
-    let named =
-        ["ZIRBANA_DB_HOST", "ZIRBANA_DB_PORT", "ZIRBANA_DB_USER", "ZIRBANA_DB_PASSWORD", "ZIRBANA_DB_DATABASE", "ZIRBANA_DB_URL", "ZIRBANA_DB_POOL_URL", "ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY"];
+    let named = [
+        "ZIRBANA_DB_HOST",
+        "ZIRBANA_DB_PORT",
+        "ZIRBANA_DB_USER",
+        "ZIRBANA_DB_PASSWORD",
+        "ZIRBANA_DB_DATABASE",
+        "ZIRBANA_DB_URL",
+        "ZIRBANA_DB_POOL_URL",
+        "ZIRBANA_DB_READ_URL",
+        "ZIRBANA_DB_TLS",
+        "ZIRBANA_LOG_LEVEL",
+        "ZIRBANA_STRIPE_KEY",
+    ];
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
     assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
     assert!(file.contains("\nnamespace Api;\n"), "decision 295: the namespace its project file names, in {file}");
@@ -755,16 +777,20 @@ fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[ca
         ("ZIRBANA_DB_DATABASE", "ingest_db"),
         ("ZIRBANA_DB_URL", "postgresql://ingest_db:hush-db@127.0.0.1:5432/ingest_db"),
         ("ZIRBANA_DB_POOL_URL", "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db"),
+        ("ZIRBANA_DB_READ_URL", "postgresql://ingest_db_read:hush-db-read@127.0.0.1:5432/ingest_db"),
+        ("ZIRBANA_DB_TLS", "false"),
         ("ZIRBANA_JOBS_STORE", "postgres"),
         ("ZIRBANA_JOBS_URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"),
         ("ZIRBANA_JOBS_NAME", "ingest_jobs"),
+        ("ZIRBANA_JOBS_TLS", "true"),
         ("ZIRBANA_LOG_LEVEL", "info"),
         ("ZIRBANA_STRIPE_KEY", "sk_test_hush"),
     ];
     let read = "from ingest.zirbana import fixtures, resources\nr = resources()\nprint(r, r.db.pool_url, r.stripe_key, fixtures.db.request)";
     let ran = Command::new("python3").args(["-c", read]).current_dir(root.path().join(imported)).env("PATH", path()?).envs(variables).output()?;
     let want = concat!(
-        "Resources(db=RelationalDatabase(host='127.0.0.1', port=5432, user='ingest_db', database='ingest_db'), jobs=Queue(store='postgres', name='ingest_jobs'), log_level='info') ",
+        "Resources(db=RelationalDatabase(host='127.0.0.1', port=5432, user='ingest_db', database='ingest_db', tls=False), ",
+        "jobs=Queue(store='postgres', name='ingest_jobs', tls=True), log_level='info') ",
         "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db sk_test_hush {\"postgres\":{\"extensions\":[\"vector\"]}}\n",
     );
     assert_eq!((String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)), (want.into(), "".into()), "decisions 497 and 500: `from <package>.zirbana import resources`");
@@ -866,7 +892,7 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
         assert!(built.status.success(), "decision 499: `cargo {}` of the app: {}{}", checked.join(" "), String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
     }
     let ran = cargo(app.path(), &["run", "--offline", "--quiet"]).env("ZIRBANA_LOG_LEVEL", OsStr::from_bytes(b"in\xFFfo")).output()?;
-    let unset = ["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"].map(|property| format!("ZIRBANA_DB_{property} is not set")).join(", ");
+    let unset = ["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL", "READ_URL", "TLS"].map(|property| format!("ZIRBANA_DB_{property} is not set")).join(", ");
     let malformed = "ZIRBANA_LOG_LEVEL holds \"in\u{FFFD}fo\", not UTF-8 text";
     let want = format!("Error: app tiler cannot read its resources: {unset}, {malformed}, ZIRBANA_STRIPE_KEY is not set: start it with `zirbana exec tiler -- <command>`\n");
     assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(1), want), "decisions 297 and 499: `main` prints `Unset` as its sentence");

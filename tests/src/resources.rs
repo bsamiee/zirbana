@@ -88,13 +88,15 @@ try {
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-/// Every variable of app `portfolio`'s golden file, each secret holding `hush`, which no printed form of a record may show.
-const PORTFOLIO: [(&str, &str); 42] = [
+/// Every variable of app `portfolio`'s golden file, each secret holding `hush`, which no printed form of a record may show, and each TLS `false`
+/// but `media`'s, which an S3 vendor's endpoint takes (decision 628).
+const PORTFOLIO: [(&str, &str); 51] = [
     ("ZIRBANA_API_URL", "https://api.example.com"),
     ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
     ("ZIRBANA_CACHE_PASSWORD", "hush-cache"),
     ("ZIRBANA_CACHE_PORT", "6380"),
     ("ZIRBANA_CACHE_PREFIX", "portfolio.cache:"),
+    ("ZIRBANA_CACHE_TLS", "false"),
     ("ZIRBANA_CACHE_URL", "redis://portfolio.cache:hush-cache@127.0.0.1:6380"),
     ("ZIRBANA_CACHE_USER", "portfolio.cache"),
     ("ZIRBANA_DB_DATABASE", "portfolio_db"),
@@ -102,19 +104,24 @@ const PORTFOLIO: [(&str, &str); 42] = [
     ("ZIRBANA_DB_PASSWORD", "hush-db"),
     ("ZIRBANA_DB_POOL_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db"),
     ("ZIRBANA_DB_PORT", "5432"),
+    ("ZIRBANA_DB_READ_URL", "postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db"),
+    ("ZIRBANA_DB_TLS", "false"),
     ("ZIRBANA_DB_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db"),
     ("ZIRBANA_DB_USER", "portfolio_db"),
     ("ZIRBANA_EVENTS_NAME", "portfolio.events"),
     ("ZIRBANA_EVENTS_RETENTION", "3d"),
-    ("ZIRBANA_EVENTS_STORE", "valkey"),
-    ("ZIRBANA_EVENTS_URL", "redis://e:hush-events@127.0.0.1:6381"),
+    ("ZIRBANA_EVENTS_STORE", "postgres"),
+    ("ZIRBANA_EVENTS_TLS", "false"),
+    ("ZIRBANA_EVENTS_URL", "postgresql://portfolio_events:hush-events@127.0.0.1:5432/stream"),
     ("ZIRBANA_FILES_ACCESS_KEY_ID", "fk"),
     ("ZIRBANA_FILES_BUCKET", "portfolio-files"),
     ("ZIRBANA_FILES_ENDPOINT", "http://127.0.0.1:8333"),
     ("ZIRBANA_FILES_REGION", "us-east-1"),
     ("ZIRBANA_FILES_SECRET_ACCESS_KEY", "hush-files"),
+    ("ZIRBANA_FILES_TLS", "false"),
     ("ZIRBANA_JOBS_NAME", "portfolio_jobs"),
     ("ZIRBANA_JOBS_STORE", "postgres"),
+    ("ZIRBANA_JOBS_TLS", "false"),
     ("ZIRBANA_JOBS_URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"),
     ("ZIRBANA_LOG_LEVEL", "warn"),
     ("ZIRBANA_MEDIA_ACCESS_KEY_ID", "mk"),
@@ -122,15 +129,18 @@ const PORTFOLIO: [(&str, &str); 42] = [
     ("ZIRBANA_MEDIA_ENDPOINT", "http://127.0.0.1:8333"),
     ("ZIRBANA_MEDIA_REGION", "us-east-1"),
     ("ZIRBANA_MEDIA_SECRET_ACCESS_KEY", "hush-media"),
+    ("ZIRBANA_MEDIA_TLS", "true"),
     ("ZIRBANA_SESSIONS_HOST", "127.0.0.1"),
     ("ZIRBANA_SESSIONS_PASSWORD", "hush-sessions"),
     ("ZIRBANA_SESSIONS_PORT", "6382"),
     ("ZIRBANA_SESSIONS_PREFIX", "portfolio.sessions:"),
+    ("ZIRBANA_SESSIONS_TLS", "false"),
     ("ZIRBANA_SESSIONS_URL", "redis://s:hush-sessions@127.0.0.1:6382"),
     ("ZIRBANA_SESSIONS_USER", "portfolio.sessions"),
     ("ZIRBANA_STRIPE_KEY", "sk_test_hush"),
     ("ZIRBANA_UPLOADS_NAME", "uploads"),
     ("ZIRBANA_UPLOADS_STORE", "postgres"),
+    ("ZIRBANA_UPLOADS_TLS", "false"),
     ("ZIRBANA_UPLOADS_URL", "postgresql://u:hush-uploads@127.0.0.1:5432/queue"),
 ];
 
@@ -156,10 +166,17 @@ const EACH_UNSET_OR_MALFORMED: Refused = (
 /// A port past its range.
 const PORT_PAST_ITS_RANGE: Refused = (&[("ZIRBANA_SESSIONS_PORT", Some("65536"))], "ZIRBANA_SESSIONS_PORT holds <65536>, not a port from 1 to 65535");
 
+/// A TLS of neither `true` nor `false`, each in the case another language writes a boolean, and one unset (decision 628).
+const FLAG_NEITHER_TRUE_NOR_FALSE: Refused = (
+    &[("ZIRBANA_DB_TLS", Some("True")), ("ZIRBANA_EVENTS_TLS", None), ("ZIRBANA_MEDIA_TLS", Some("1"))],
+    "ZIRBANA_DB_TLS holds <True>, not true or false, ZIRBANA_EVENTS_TLS is not set, ZIRBANA_MEDIA_TLS holds <1>, not true or false",
+);
+
 #[rstest]
 #[case::one_unset(ONE_UNSET)]
 #[case::each_unset_or_malformed(EACH_UNSET_OR_MALFORMED)]
 #[case::port_past_its_range(PORT_PAST_ITS_RANGE)]
+#[case::flag_neither_true_nor_false(FLAG_NEITHER_TRUE_NOR_FALSE)]
 fn file_fails_once_naming_every_variable_unset_or_malformed(#[case] (changes, refused): Refused) -> io::Result<()> {
     let want = format!("app portfolio cannot read its resources: {}: start it with `zirbana exec portfolio -- <command>`", refused.replace(['<', '>'], "\""));
     assert_eq!(ran("portfolio/resources.ts", &changed(changes), "found")?, want, "decision [297]: a port is a whole number from 1 to 65535, written as one");
@@ -174,21 +191,28 @@ fn file_reads_a_port_as_a_number_at_each_call() -> io::Result<()> {
 }
 
 #[test]
+fn file_reads_tls_as_a_boolean() -> io::Result<()> {
+    let read = "`${typeof found.media.tls} ${found.media.tls} ${found.db.tls}`";
+    assert_eq!(ran("portfolio/resources.ts", &PORTFOLIO, read)?, "boolean true false", "decision [628]: `true` and `false` alone, read as a boolean");
+    Ok(())
+}
+
+#[test]
 fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::Result<()> {
-    let found = ran("portfolio/resources.ts", &PORTFOLIO, "[JSON.stringify(found), found.db.poolUrl, found.files.secretAccessKey, found.stripeKey].join(' ')")?;
+    let found = ran("portfolio/resources.ts", &PORTFOLIO, "[JSON.stringify(found), found.db.poolUrl, found.db.readUrl, found.files.secretAccessKey, found.stripeKey].join(' ')")?;
     let want = [
-        r#"{"cache":{"host":"127.0.0.1","port":6380,"user":"portfolio.cache","prefix":"portfolio.cache:","password":"<hidden>","url":"<hidden>"},"#,
-        r#""db":{"host":"127.0.0.1","port":5432,"user":"portfolio_db","database":"portfolio_db","password":"<hidden>","url":"<hidden>","poolUrl":"<hidden>"},"#,
-        r#""events":{"store":"valkey","name":"portfolio.events","retention":"3d","url":"<hidden>"},"#,
-        r#""files":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-files","accessKeyId":"fk","forcePathStyle":true,"#,
-        r#""requestChecksumCalculation":"WHEN_REQUIRED","secretAccessKey":"<hidden>"},"jobs":{"store":"postgres","name":"portfolio_jobs","url":"<hidden>"},"#,
-        r#""media":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-media","accessKeyId":"mk","forcePathStyle":true,"#,
+        r#"{"cache":{"host":"127.0.0.1","port":6380,"user":"portfolio.cache","prefix":"portfolio.cache:","tls":false,"password":"<hidden>","url":"<hidden>"},"#,
+        r#""db":{"host":"127.0.0.1","port":5432,"user":"portfolio_db","database":"portfolio_db","tls":false,"password":"<hidden>","url":"<hidden>","poolUrl":"<hidden>","#,
+        r#""readUrl":"<hidden>"},"events":{"store":"postgres","name":"portfolio.events","retention":"3d","tls":false,"url":"<hidden>"},"#,
+        r#""files":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-files","accessKeyId":"fk","tls":false,"forcePathStyle":true,"#,
+        r#""requestChecksumCalculation":"WHEN_REQUIRED","secretAccessKey":"<hidden>"},"jobs":{"store":"postgres","name":"portfolio_jobs","tls":false,"url":"<hidden>"},"#,
+        r#""media":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-media","accessKeyId":"mk","tls":true,"forcePathStyle":true,"#,
         r#""requestChecksumCalculation":"WHEN_REQUIRED","secretAccessKey":"<hidden>"},"#,
-        r#""sessions":{"host":"127.0.0.1","port":6382,"user":"portfolio.sessions","prefix":"portfolio.sessions:","password":"<hidden>","url":"<hidden>"},"#,
-        r#""uploads":{"store":"postgres","name":"uploads","url":"<hidden>"},"apiUrl":"https://api.example.com","logLevel":"warn","stripeKey":"<hidden>"} "#,
-        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db hush-files sk_test_hush",
+        r#""sessions":{"host":"127.0.0.1","port":6382,"user":"portfolio.sessions","prefix":"portfolio.sessions:","tls":false,"password":"<hidden>","url":"<hidden>"},"#,
+        r#""uploads":{"store":"postgres","name":"uploads","tls":false,"url":"<hidden>"},"apiUrl":"https://api.example.com","logLevel":"warn","stripeKey":"<hidden>"} "#,
+        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db hush-files sk_test_hush",
     ];
-    assert_eq!(found, want.concat(), "decision [500]: each password, URL, secret key, and secret setting, and no other value");
+    assert_eq!(found, want.concat(), "decisions [500] and [628]: each password, URL, secret key, and secret setting, and no other value");
     Ok(())
 }
 
@@ -424,7 +448,7 @@ fn rust_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case
 #[expect(clippy::disallowed_methods, clippy::inline_trait_bounds, clippy::std_instead_of_core, unreachable_pub, reason = "Lints of this repository alone, which an app does not run")]
 #[cfg_attr(
     dylint_lib = "rasm_lints",
-    expect(discarded_error, empty_string_default, manual_error_impl, parameterizable_body, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet")
+    expect(discarded_error, empty_string_default, manual_error_impl, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet")
 )]
 #[path = "../fixtures/portfolio/backend/mod.rs"]
 mod backend;
@@ -432,9 +456,9 @@ mod backend;
 /// A lookup answering each value of `values` by its property's name, as a fixture of crate `zirbana` answers (decision 503).
 fn lookup<'values>(values: &'values [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'values { |name| values.iter().find(|(property, _)| *property == name).map(|(_, value)| (*value).to_owned()) }
 
-/// Every value app `portfolio`'s records read, by property name, each secret holding `hush`, a queue's store `postgres`, and one variable of the
-/// engine's beside them, which no lookup by property reads.
-const VALUES: [(&str, &str); 17] = [
+/// Every value app `portfolio`'s records read, by property name, each secret holding `hush`, a queue's store `postgres`, TLS `true`, and one
+/// variable of the engine's beside them, which no lookup by property reads.
+const VALUES: [(&str, &str); 19] = [
     ("ACCESS_KEY_ID", "fk"),
     ("BUCKET", "portfolio-files"),
     ("DATABASE", "portfolio"),
@@ -445,10 +469,12 @@ const VALUES: [(&str, &str); 17] = [
     ("POOL_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db"),
     ("PORT", "5432"),
     ("PREFIX", "portfolio.cache:"),
+    ("READ_URL", "postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db"),
     ("REGION", "us-east-1"),
     ("RETENTION", "3d"),
     ("SECRET_ACCESS_KEY", "hush-files"),
     ("STORE", "postgres"),
+    ("TLS", "true"),
     ("URL", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db"),
     ("USER", "portfolio_db"),
     ("ZIRBANA_DB_HOST", "10.0.0.9"),
@@ -457,10 +483,19 @@ const VALUES: [(&str, &str); 17] = [
 #[test]
 fn rust_record_read_from_a_lookup_holds_each_value_by_its_property() -> Result<(), backend::Unset> {
     let db = backend::RelationalDatabase::read(lookup(&VALUES))?;
-    let read = (db.host.as_str(), db.port.get(), db.user.as_str(), db.password.as_str(), db.database.as_str(), db.url.as_str(), db.pool_url.as_str());
-    let want =
-        ("127.0.0.1", 5432, "portfolio_db", "hush-db", "portfolio", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db", "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db");
-    assert_eq!(read, want, "decision [503]: each value by its property's name, each secret as the plain text it is (decision [500])");
+    let read = (db.host.as_str(), db.port.get(), db.user.as_str(), db.password.as_str(), db.database.as_str(), db.url.as_str(), db.pool_url.as_str(), db.read_url.as_str(), db.tls);
+    let want = (
+        "127.0.0.1",
+        5432,
+        "portfolio_db",
+        "hush-db",
+        "portfolio",
+        "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db",
+        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db",
+        "postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db",
+        true,
+    );
+    assert_eq!(read, want, "decisions [503] and [628]: each value by its property's name, each secret as the plain text it is (decision [500])");
     let files = backend::ObjectStorage::read(lookup(&VALUES))?;
     assert!(files.force_path_style, "decision [502]: path-style addressing, a literal of the file");
     Ok(())
@@ -468,7 +503,7 @@ fn rust_record_read_from_a_lookup_holds_each_value_by_its_property() -> Result<(
 
 #[test]
 fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<(), backend::Unset> {
-    let stream = [("STORE", "valkey"), ("URL", "redis://e:hush-events@127.0.0.1:6381"), ("NAME", "portfolio.events"), ("RETENTION", "3d")];
+    let stream = [("STORE", "postgres"), ("URL", "postgresql://portfolio_events:hush-events@127.0.0.1:5432/stream"), ("NAME", "portfolio.events"), ("RETENTION", "3d"), ("TLS", "false")];
     let resources = backend::Resources {
         cache: backend::Cache::read(lookup(&VALUES))?,
         db: backend::RelationalDatabase::read(lookup(&VALUES))?,
@@ -483,14 +518,14 @@ fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<
         stripe_key: "sk_test_hush".to_owned(),
     };
     let want = [
-        r#"Resources { cache: Cache { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", .. }, "#,
-        r#"db: RelationalDatabase { host: "127.0.0.1", port: 5432, user: "portfolio_db", database: "portfolio", .. }, "#,
-        r#"events: Stream { store: Valkey, name: "portfolio.events", retention: "3d", .. }, "#,
-        r#"files: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", force_path_style: true, .. }, "#,
-        r#"jobs: Queue { store: Postgres, name: "portfolio_jobs", .. }, "#,
-        r#"media: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", force_path_style: true, .. }, "#,
-        r#"sessions: KeyValue { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", .. }, "#,
-        r#"uploads: Queue { store: Postgres, name: "portfolio_jobs", .. }, api_url: "https://api.example.com", log_level: "warn", .. }"#,
+        r#"Resources { cache: Cache { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", tls: true, .. }, "#,
+        r#"db: RelationalDatabase { host: "127.0.0.1", port: 5432, user: "portfolio_db", database: "portfolio", tls: true, .. }, "#,
+        r#"events: Stream { store: Postgres, name: "portfolio.events", retention: "3d", tls: false, .. }, "#,
+        r#"files: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", tls: true, force_path_style: true, .. }, "#,
+        r#"jobs: Queue { store: Postgres, name: "portfolio_jobs", tls: true, .. }, "#,
+        r#"media: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", tls: true, force_path_style: true, .. }, "#,
+        r#"sessions: KeyValue { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", tls: true, .. }, "#,
+        r#"uploads: Queue { store: Postgres, name: "portfolio_jobs", tls: true, .. }, api_url: "https://api.example.com", log_level: "warn", .. }"#,
     ];
     assert_eq!(format!("{resources:?}"), want.concat(), "decision [500]: each record's own `Debug`, ending in `..` where it hides a field");
     Ok(())
@@ -506,7 +541,7 @@ fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<
 #[case::empty(Some(""), r#"PORT holds "", not a port from 1 to 65535"#)]
 #[case::not_a_number(Some("http"), r#"PORT holds "http", not a port from 1 to 65535"#)]
 fn rust_record_read_refuses_a_port_unset_or_malformed(#[case] port: Option<&str>, #[case] fault: &str) {
-    let values = [("HOST", "127.0.0.1"), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380")];
+    let values = [("HOST", "127.0.0.1"), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380"), ("TLS", "false")];
     let values = core::iter::chain(values, port.map(|port| ("PORT", port))).collect::<Vec<_>>();
     let want = format!("app portfolio cannot read its resources: {fault}: start it with `zirbana exec portfolio -- <command>`");
     assert_matches!(backend::Cache::read(lookup(&values)), Err(unset) if unset.to_string() == want, "decision [297], `PORT` {port:?}");
@@ -516,15 +551,37 @@ fn rust_record_read_refuses_a_port_unset_or_malformed(#[case] port: Option<&str>
 #[case::lowest("1", 1)]
 #[case::highest("65535", 65535)]
 fn rust_record_read_takes_a_port_at_each_end_of_its_range(#[case] port: &str, #[case] want: u16) -> Result<(), backend::Unset> {
-    let values = [("HOST", "127.0.0.1"), ("PORT", port), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380")];
+    let values = [("HOST", "127.0.0.1"), ("PORT", port), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380"), ("TLS", "false")];
     assert_eq!(backend::KeyValue::read(lookup(&values))?.port.get(), want, "decision [297]: 1 to 65535 inclusive");
+    Ok(())
+}
+
+/// Each TLS value a record refuses: `true` and `false` alone, in this case (decision 628).
+#[rstest]
+#[case::missing(None, "TLS is not set")]
+#[case::capitalized(Some("True"), r#"TLS holds "True", not true or false"#)]
+#[case::digit(Some("1"), r#"TLS holds "1", not true or false"#)]
+#[case::empty(Some(""), r#"TLS holds "", not true or false"#)]
+fn rust_record_read_refuses_a_tls_neither_true_nor_false(#[case] tls: Option<&str>, #[case] fault: &str) {
+    let values = [("STORE", "postgres"), ("URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"), ("NAME", "portfolio_jobs")];
+    let values = core::iter::chain(values, tls.map(|tls| ("TLS", tls))).collect::<Vec<_>>();
+    let want = format!("app portfolio cannot read its resources: {fault}: start it with `zirbana exec portfolio -- <command>`");
+    assert_matches!(backend::Queue::read(lookup(&values)), Err(unset) if unset.to_string() == want, "decision [628], `TLS` {tls:?}");
+}
+
+#[rstest]
+#[case::on("true", true)]
+#[case::off("false", false)]
+fn rust_record_read_takes_tls_as_a_bool(#[case] tls: &str, #[case] want: bool) -> Result<(), backend::Unset> {
+    let values = [("STORE", "postgres"), ("URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"), ("NAME", "portfolio_jobs"), ("TLS", tls)];
+    assert_eq!(backend::Queue::read(lookup(&values))?.tls, want, "decision [628]");
     Ok(())
 }
 
 #[test]
 fn rust_queue_whose_store_is_another_member_is_refused_with_each_value_unset() {
     let read = backend::Queue::read(lookup(&[("STORE", "valkey")]));
-    let want = r#"app portfolio cannot read its resources: STORE holds "valkey", not "postgres", URL is not set, NAME is not set: start it with `zirbana exec portfolio -- <command>`"#;
+    let want = r#"app portfolio cannot read its resources: STORE holds "valkey", not "postgres", URL is not set, NAME is not set, TLS is not set: start it with `zirbana exec portfolio -- <command>`"#;
     assert_matches!(read, Err(unset) if format!("{unset:?}") == want, "decisions [297] and [376], printed by `Debug` as `main` prints it (decision [499])");
 }
 
@@ -537,6 +594,7 @@ fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
         "ZIRBANA_CACHE_PASSWORD",
         "ZIRBANA_CACHE_PREFIX",
         "ZIRBANA_CACHE_URL",
+        "ZIRBANA_CACHE_TLS",
         "ZIRBANA_DB_HOST",
         "ZIRBANA_DB_PORT",
         "ZIRBANA_DB_USER",
@@ -544,32 +602,40 @@ fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
         "ZIRBANA_DB_DATABASE",
         "ZIRBANA_DB_URL",
         "ZIRBANA_DB_POOL_URL",
+        "ZIRBANA_DB_READ_URL",
+        "ZIRBANA_DB_TLS",
         "ZIRBANA_EVENTS_STORE",
         "ZIRBANA_EVENTS_URL",
         "ZIRBANA_EVENTS_NAME",
         "ZIRBANA_EVENTS_RETENTION",
+        "ZIRBANA_EVENTS_TLS",
         "ZIRBANA_FILES_ENDPOINT",
         "ZIRBANA_FILES_REGION",
         "ZIRBANA_FILES_BUCKET",
         "ZIRBANA_FILES_ACCESS_KEY_ID",
         "ZIRBANA_FILES_SECRET_ACCESS_KEY",
+        "ZIRBANA_FILES_TLS",
         "ZIRBANA_JOBS_STORE",
         "ZIRBANA_JOBS_URL",
         "ZIRBANA_JOBS_NAME",
+        "ZIRBANA_JOBS_TLS",
         "ZIRBANA_MEDIA_ENDPOINT",
         "ZIRBANA_MEDIA_REGION",
         "ZIRBANA_MEDIA_BUCKET",
         "ZIRBANA_MEDIA_ACCESS_KEY_ID",
         "ZIRBANA_MEDIA_SECRET_ACCESS_KEY",
+        "ZIRBANA_MEDIA_TLS",
         "ZIRBANA_SESSIONS_HOST",
         "ZIRBANA_SESSIONS_PORT",
         "ZIRBANA_SESSIONS_USER",
         "ZIRBANA_SESSIONS_PASSWORD",
         "ZIRBANA_SESSIONS_PREFIX",
         "ZIRBANA_SESSIONS_URL",
+        "ZIRBANA_SESSIONS_TLS",
         "ZIRBANA_UPLOADS_STORE",
         "ZIRBANA_UPLOADS_URL",
         "ZIRBANA_UPLOADS_NAME",
+        "ZIRBANA_UPLOADS_TLS",
         "ZIRBANA_API_URL",
         "ZIRBANA_LOG_LEVEL",
         "ZIRBANA_STRIPE_KEY",
@@ -615,6 +681,7 @@ except LookupError as error:
 #[case::one_unset(ONE_UNSET)]
 #[case::each_unset_or_malformed(EACH_UNSET_OR_MALFORMED)]
 #[case::port_past_its_range(PORT_PAST_ITS_RANGE)]
+#[case::flag_neither_true_nor_false(FLAG_NEITHER_TRUE_NOR_FALSE)]
 fn python_file_fails_once_naming_every_variable_unset_or_malformed(#[case] (changes, refused): Refused) -> io::Result<()> {
     let want = format!("app portfolio cannot read its resources: {}: start it with `zirbana exec portfolio -- <command>`", refused.replace(['<', '>'], "'"));
     assert_eq!(evaluated("portfolio/resources.py", &changed(changes), "file.resources()")?, want, "decision [297]: every variable unset or malformed, in one failure");
@@ -643,18 +710,28 @@ fn python_file_reads_a_port_as_an_int_at_each_call() -> io::Result<()> {
 }
 
 #[test]
+fn python_file_reads_tls_as_a_bool() -> io::Result<()> {
+    let read = "(lambda found: ' '.join((type(found.media.tls).__name__, str(found.media.tls), str(found.db.tls))))(file.resources())";
+    assert_eq!(evaluated("portfolio/resources.py", &PORTFOLIO, read)?, "bool True False", "decision [628]: `true` and `false` alone, read as a `bool`");
+    Ok(())
+}
+
+#[test]
 fn python_printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::Result<()> {
-    let found = evaluated("portfolio/resources.py", &PORTFOLIO, "(lambda found: ' '.join((str(found), found.db.pool_url, found.files.secret_access_key, found.stripe_key)))(file.resources())")?;
+    let read = "(lambda found: ' '.join((str(found), found.db.pool_url, found.db.read_url, found.files.secret_access_key, found.stripe_key)))(file.resources())";
+    let found = evaluated("portfolio/resources.py", &PORTFOLIO, read)?;
     let want = [
-        "Resources(cache=Cache(host='127.0.0.1', port=6380, user='portfolio.cache', prefix='portfolio.cache:'), ",
-        "db=RelationalDatabase(host='127.0.0.1', port=5432, user='portfolio_db', database='portfolio_db'), events=Stream(store='valkey', name='portfolio.events', retention='3d'), ",
-        "files=ObjectStorage(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-files', access_key_id='fk'), jobs=Queue(store='postgres', name='portfolio_jobs'), ",
-        "media=ObjectStorage(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-media', access_key_id='mk'), ",
-        "sessions=KeyValue(host='127.0.0.1', port=6382, user='portfolio.sessions', prefix='portfolio.sessions:'), uploads=Queue(store='postgres', name='uploads'), ",
+        "Resources(cache=Cache(host='127.0.0.1', port=6380, user='portfolio.cache', prefix='portfolio.cache:', tls=False), ",
+        "db=RelationalDatabase(host='127.0.0.1', port=5432, user='portfolio_db', database='portfolio_db', tls=False), ",
+        "events=Stream(store='postgres', name='portfolio.events', retention='3d', tls=False), ",
+        "files=ObjectStorage(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-files', access_key_id='fk', tls=False), ",
+        "jobs=Queue(store='postgres', name='portfolio_jobs', tls=False), ",
+        "media=ObjectStorage(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-media', access_key_id='mk', tls=True), ",
+        "sessions=KeyValue(host='127.0.0.1', port=6382, user='portfolio.sessions', prefix='portfolio.sessions:', tls=False), uploads=Queue(store='postgres', name='uploads', tls=False), ",
         "api_url='https://api.example.com', log_level='warn') ",
-        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db hush-files sk_test_hush",
+        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db hush-files sk_test_hush",
     ];
-    assert_eq!(found, want.concat(), "decision [500]: each password, URL, secret key, and secret setting, and no other value, left out of `repr`");
+    assert_eq!(found, want.concat(), "decisions [500] and [628]: each password, URL, secret key, and secret setting, and no other value, left out of `repr`");
     Ok(())
 }
 

@@ -4,8 +4,10 @@ import { fixtures, resources, type RelationalDatabase } from "./resources.ts";
 const { db, events, files, jobs } = resources();
 const port: number = db.port;
 const pooled: string = db.poolUrl;
+const replica: string = db.readUrl;
+const encrypted: boolean = db.tls;
 const store: "postgres" = jobs.store;
-const streamed: "valkey" = events.store;
+const streamed: "postgres" = events.store;
 const retention: string = events.retention;
 const { endpoint, region, forcePathStyle, requestChecksumCalculation } = files;
 const addressed: { readonly forcePathStyle: true; readonly requestChecksumCalculation: "WHEN_REQUIRED" } = { forcePathStyle, requestChecksumCalculation };
@@ -16,4 +18,4 @@ db.poolURL;
 // @ts-expect-error: a record's field is read alone
 db.port = 1;
 
-export const read: readonly unknown[] = [port, pooled, store, streamed, retention, endpoint, region, addressed, reached(db), extension];
+export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, retention, endpoint, region, addressed, reached(db), extension];

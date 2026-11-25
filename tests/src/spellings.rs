@@ -93,7 +93,7 @@ fn share_is_spelled_as_its_owner_text_in_lower_case_with_the_dot_its_category_wr
     Ok(())
 }
 
-/// Decision 270: a derived instance is named by its member's word, and Valkey's, which serves three categories, with its category's.
+/// Decision 270: a derived instance is named by its member's word, and Valkey's, which serves two categories, with its category's.
 #[rstest]
 #[case::postgres(Category::RelationalDatabase, zirbana_catalog::Member::Postgres, "postgres")]
 #[case::queue_on_postgres(Category::Queue, zirbana_catalog::Member::Postgres, "postgres")]
@@ -101,7 +101,6 @@ fn share_is_spelled_as_its_owner_text_in_lower_case_with_the_dot_its_category_wr
 #[case::rustfs_in_place_of_seaweedfs(Category::ObjectStorage, zirbana_catalog::Member::Rustfs, "rustfs")]
 #[case::valkey_cache(Category::Cache, zirbana_catalog::Member::Valkey, "valkey-cache")]
 #[case::valkey_kept_data(Category::KeyValue, zirbana_catalog::Member::Valkey, "valkey-key-value")]
-#[case::valkey_stream(Category::Stream, zirbana_catalog::Member::Valkey, "valkey-stream")]
 fn derived_instance_is_named_by_its_member_and_where_it_serves_several_its_category(#[case] category: Category, #[case] member: zirbana_catalog::Member, #[case] want: &str) {
     assert_eq!(instance(category, member), want, "{member} serving {category}");
 }
@@ -121,7 +120,17 @@ proptest! {
         let owner = |(app, key, name, named): (&str, &str, &str, bool)| match (category, named) {
             (Category::Queue, true) => backend(name),
             (Category::Queue, false)
-            | (Category::RelationalDatabase | Category::ObjectStorage | Category::Cache | Category::KeyValue | Category::Stream | Category::ReverseProxy, _) => private(app, key),
+            | (
+                Category::RelationalDatabase
+                | Category::ObjectStorage
+                | Category::Cache
+                | Category::KeyValue
+                | Category::Stream
+                | Category::Identity
+                | Category::Mail
+                | Category::ReverseProxy,
+                _,
+            ) => private(app, key),
         };
         let [one, other] = drawn;
         let (one, other) = (owner(one)?, owner(other)?);
@@ -143,8 +152,8 @@ fn bare_golden_derives_the_instance_postgres_holding_its_spelled_database(#[valu
     Ok(())
 }
 
-/// Decisions 109, 270, 271, and 484 over the full golden: each instance is named by its member's word, Valkey's with its category's since it
-/// serves three, and each share is spelled inside it, a named queue one app sends to and another receives once.
+/// Decisions 109, 270, 271, 484, and 572 over the full golden: each instance is named by its member's word, Valkey's with its category's since it
+/// serves two, a stream on PostgreSQL's, and each share is spelled inside it, a named queue one app sends to and another receives once.
 #[rstest]
 fn full_golden_names_each_instance_and_spells_each_share_inside_it(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Shape> {
     let want = pairs([
@@ -156,7 +165,7 @@ fn full_golden_names_each_instance_and_spells_each_share_inside_it(#[values(Os::
         ("seaweedfs", "ingest2-thumbs"),
         ("valkey-cache", "photo-desk_sessioncache"),
         ("valkey-key-value", "photo-desk_loginstate"),
-        ("valkey-stream", "photo-desk_orderevents"),
+        ("postgres", "photo-desk_orderevents"),
     ]);
     assert_eq!(spellings(include_str!("../fixtures/spellings-full/document.json"), system)?, Ok(want), "on {system:?}");
     Ok(())
@@ -184,7 +193,7 @@ fn full_golden_names_each_instance_and_spells_each_share_inside_it(#[values(Os::
         ("seaweedfs", "photo-desk-2.files"),
         ("valkey-cache", "photo-desk-2.cache"),
         ("valkey-key-value", "photo-desk-2.state"),
-        ("valkey-stream", "photo-desk-2.events"),
+        ("postgres", "photo-desk-2.events"),
     ]
 )]
 fn spelling_its_member_takes_is_kept(#[case] name: &str, #[case] needs: &str, #[case] want: &[(&str, &str)]) -> Result<(), Shape> {
@@ -285,7 +294,7 @@ fn bucket_spelling_its_member_refuses_is_refused_in_a_self_hosted_environment() 
     Ok(())
 }
 
-/// A request a generated app states, each placed by decisions 109 and 484.
+/// A request a generated app states, each placed by decisions 109, 484, and 572.
 #[derive(Debug, Clone, Copy)]
 enum Need {
     Bucket,
@@ -314,7 +323,7 @@ proptest! {
             Need::Database => (format!(r#"{{"{key}":{{"postgres":{{}}}}}}"#), "postgres"),
             Need::Cache => (format!(r#"{{"{key}":"cache"}}"#), "valkey-cache"),
             Need::Kv => (format!(r#"{{"{key}":"kv"}}"#), "valkey-key-value"),
-            Need::Stream => (format!(r#"{{"{key}":{{"stream":{{}}}}}}"#), "valkey-stream"),
+            Need::Stream => (format!(r#"{{"{key}":{{"stream":{{}}}}}}"#), "postgres"),
         };
         let owner = private(&name, &key)?;
         // The rule restated over the owner's text, apart from `spelled`: a bucket's `.` is `-`, and case folds.

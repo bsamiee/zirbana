@@ -49,13 +49,14 @@ pub struct Setting {
     pub secret: bool,
 }
 
-/// How a file reads a variable: as text, as a port, or as the word of the member a share sits on (decision 376), in the order a file writes the
-/// helper of each.
+/// How a file reads a variable: as text, as a port, as the word of the member a share sits on (decision 376), or as `true` or `false` (decision
+/// 628), in the order a file writes the helper of each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Read {
     Text,
     Port,
     Word(Member),
+    Flag,
 }
 
 /// One value of a record: its property, the variable holding it, how the file reads it, and whether a printed record hides it.
@@ -66,12 +67,13 @@ pub(crate) struct Valued<'app> {
     pub(crate) hidden: bool,
 }
 
-/// Each value of `need`, in its category's order: `PORT` a port, `STORE` the member's word, and every other property text.
+/// Each value of `need`, in its category's order: `PORT` a port, `STORE` the member's word, `TLS` a flag, and every other property text.
 pub(crate) fn valued(need: &Need) -> impl Iterator<Item = Valued<'_>> {
     need.variables.iter().map(|(property, variable)| {
         let read = match property {
             Property::Port => Read::Port,
             Property::Store => Read::Word(need.member),
+            Property::Tls => Read::Flag,
             Property::Host
             | Property::User
             | Property::Password
@@ -85,7 +87,16 @@ pub(crate) fn valued(need: &Need) -> impl Iterator<Item = Valued<'_>> {
             | Property::SecretAccessKey
             | Property::Prefix
             | Property::Name
-            | Property::Retention => Read::Text,
+            | Property::Retention
+            | Property::ReadUrl
+            | Property::From
+            | Property::Issuer
+            | Property::DiscoveryUrl
+            | Property::JwksUrl
+            | Property::Audience
+            | Property::ClientId
+            | Property::ClientSecret
+            | Property::Callback => Read::Text,
         };
         Valued { property: *property, variable, read, hidden: secret(*property) }
     })

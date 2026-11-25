@@ -9,7 +9,7 @@ use jiff::ToSpan as _;
 use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
 use proptest::collection::vec;
 use proptest::sample::select;
-use proptest::{prop_assert_eq, prop_oneof, proptest};
+use proptest::{prop_assert_eq, prop_assume, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
 use zirbana_document::{App, Document, DocumentError, Image, Named, Objects, Process, Queue, Receive, Reference, Request, Schema, Setting, Source, Stream};
@@ -626,7 +626,8 @@ fn keys_of_one_app_that_yield_one_variable_are_refused_by_it(#[case] needs: &str
 
 #[rstest]
 #[case::need_and_setting(r#"{"db":{"postgres":{}}}"#, r#"{"Db":{"setting":"main"}}"#, "Db", ["Db", "db"])]
-#[case::two_needs_of_two_categories(r#"{"DB":{"bucket":{}},"Db":"cache"}"#, "{}", "DB", ["DB", "Db"])]
+// Keys whose variables differ, `ZIRBANA_D_B_<PROPERTY>` and `ZIRBANA_DB_<PROPERTY>`, since every category gives `TLS` (decision [628]).
+#[case::two_needs_of_two_categories(r#"{"dB":{"bucket":{}},"Db":"cache"}"#, "{}", "Db", ["Db", "dB"])]
 fn keys_of_one_app_equal_but_for_case_are_refused_by_the_first_of_them(#[case] needs: &str, #[case] settings: &str, #[case] first: &str, #[case] keys: [&str; 2]) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
     let [one, two] = keys;
@@ -651,9 +652,9 @@ fn two_keys_of_one_category_are_refused_for_each_variable_they_share() -> Result
         Ok(Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable.to_owned() }, by: nebts![owner("Jobs")?, owner("jobs")?] })
     };
     let cased = Refusal::Duplicate { subject: owner("Jobs")?, by: nebts![owner("Jobs")?, owner("jobs")?] };
-    let want = [refused("ZIRBANA_JOBS_STORE")?, refused("ZIRBANA_JOBS_URL")?, refused("ZIRBANA_JOBS_NAME")?, cased];
+    let want = [refused("ZIRBANA_JOBS_STORE")?, refused("ZIRBANA_JOBS_URL")?, refused("ZIRBANA_JOBS_NAME")?, refused("ZIRBANA_JOBS_TLS")?, cased];
     let text = portfolio(r#""needs":{"jobs":"queue","Jobs":"queue"}"#);
-    assert_refusals(&text, checked, &want, "`DESIGN.md` section 05: a queue gives `STORE`, `URL`, and `NAME`, and decision [272] refuses the two keys, in any order");
+    assert_refusals(&text, checked, &want, "decisions [564] and [628]: a queue gives `STORE`, `URL`, `NAME`, and `TLS`, and decision [272] refuses the two keys, in any order");
     Ok(())
 }
 
@@ -802,11 +803,23 @@ proptest! {
     fn every_setting_of_a_database_key_and_its_property_is_refused_by_their_variable(
         head in "[a-z]{1,6}",
         rest in vec("[A-Z][a-z]{1,5}", 0..=2),
-        (property, word) in select(&[("HOST", "Host"), ("PORT", "Port"), ("USER", "User"), ("PASSWORD", "Password"), ("DATABASE", "Database"), ("URL", "Url"), ("POOL_URL", "PoolUrl")][..]),
+        (property, word) in select(&[
+            ("HOST", "Host"),
+            ("PORT", "Port"),
+            ("USER", "User"),
+            ("PASSWORD", "Password"),
+            ("DATABASE", "Database"),
+            ("URL", "Url"),
+            ("POOL_URL", "PoolUrl"),
+            ("READ_URL", "ReadUrl"),
+            ("TLS", "Tls"),
+        ][..]),
     ) {
         let words = iter::once(head).chain(rest).collect::<Vec<_>>();
         let (key, variable) = (words.concat(), format!("ZIRBANA_{}_{property}", words.join("_").to_ascii_uppercase()));
         let setting = format!("{key}{word}");
+        // A key that is a keyword or a member of a file (`or`, `toString`) is refused as a key, which `text_no_key_holds_is_refused_as_a_key` holds.
+        prop_assume!(![key.as_str(), setting.as_str()].into_iter().any(|text| matches!(Key::try_new(text), Err(Refusal::Value { .. }))));
         let text = portfolio(&format!(r#""needs":{{"{key}":{{"postgres":{{}}}}}},"settings":{{"{setting}":{{"setting":"<value>"}}}}"#));
         let by = nebts![owner(&key)?, owner(&setting)?];
         let want = Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable }, by };

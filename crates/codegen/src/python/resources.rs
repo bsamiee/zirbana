@@ -28,6 +28,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     const NOT_SET: &str = r#"f"{name} is not set""#;
     const NOT_PORT: &str = r#"f"{name} holds {value!r}, not a port from 1 to 65535""#;
     const NOT_WORD: &str = r#"f"{name} holds {value!r}, not {member!r}""#;
+    const NOT_FLAG: &str = r#"f"{name} holds {value!r}, not true or false""#;
     let dataclass = &quote!(@$(python::import("dataclasses", "dataclass"))(frozen=True, slots=True, kw_only=True));
     let field = &python::import("dataclasses", "field");
     let literal = &python::import("typing", "Literal").qualified();
@@ -41,6 +42,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 Read::Text => text(&name, hidden),
                 Read::Port => quote!($name: int),
                 Read::Word(member) => quote!($name: $literal[$(quoted(member.to_string()))]),
+                Read::Flag => quote!($name: bool),
             }
         });
         quote! {
@@ -53,6 +55,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         Read::Text => quote!(text($(quoted(variable)))),
         Read::Port => quote!(port($(quoted(variable)))),
         Read::Word(member) => quote!(word($(quoted(variable)), $(quoted(member.to_string())))),
+        Read::Flag => quote!(flag($(quoted(variable)))),
     };
     let needs = app.needs.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), AsUpperCamelCase(need.category.to_string()).to_string(), need)).collect::<Vec<_>>();
     let settings = app.settings.iter().map(|(key, setting)| (AsSnakeCase(key.as_ref()).to_string(), setting)).collect::<Vec<_>>();
@@ -99,6 +102,18 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                     if (value := read(name)) is not None and value != member:
                         refused.append($NOT_WORD)
                     return member
+            })
+            $(if reading(|held| matches!(held, Read::Flag)) {
+                $['\n']
+                def flag(name: str, /) -> bool:
+                    match read(name):
+                        case None | "false":
+                            return False
+                        case "true":
+                            return True
+                        case value:
+                            refused.append($NOT_FLAG)
+                            return False
             })
             $['\n']
             found = Resources(

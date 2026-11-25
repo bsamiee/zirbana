@@ -420,7 +420,7 @@ fn a_record_holding_other_instances_but_not_this_one_is_lost_alike() -> Result<(
 #[rstest]
 #[case::postgres(Category::RelationalDatabase, Member::Postgres)]
 #[case::cache(Category::Cache, Member::Valkey)]
-#[case::stream(Category::Stream, Member::Valkey)]
+#[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
 fn what_the_store_draws_for_a_part_is_what_its_containers_read(#[case] category: Category, #[case] member: Member) -> Result<(), Failure> {
     // The catalog names each secret a form's containers read, the store draws by those words, and `machine` takes what it kept.

@@ -7,8 +7,10 @@ from resources import RelationalDatabase, fixtures, resources
 r = resources()
 port: int = r.db.port
 pooled: str = r.db.pool_url
+replica: str = r.db.read_url
+encrypted: bool = r.db.tls
 store: typing.Literal["postgres"] = r.jobs.store
-streamed: typing.Literal["valkey"] = r.events.store
+streamed: typing.Literal["postgres"] = r.events.store
 retention: str = r.events.retention
 prefix: str = r.cache.prefix
 secret: str = r.files.secret_access_key

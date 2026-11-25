@@ -14,16 +14,6 @@ impl fmt::Display for Postgres {
     }
 }
 
-/// The word `valkey`, of the member a queue or a stream sits on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Valkey;
-
-impl fmt::Display for Valkey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("valkey")
-    }
-}
-
 /// What a key of `needs` requesting a share of `cache` gives.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cache {
@@ -39,6 +29,8 @@ pub struct Cache {
     pub prefix: String,
     /// Property `URL`.
     pub url: String,
+    /// Property `TLS`.
+    pub tls: bool,
 }
 
 impl Cache {
@@ -61,13 +53,14 @@ impl Cache {
             password: read.text(prefix, "PASSWORD"),
             prefix: read.text(prefix, "PREFIX"),
             url: read.text(prefix, "URL"),
+            tls: read.flag(prefix, "TLS"),
         }
     }
 }
 
 impl fmt::Debug for Cache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Cache").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).finish_non_exhaustive()
+        f.debug_struct("Cache").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -86,6 +79,8 @@ pub struct KeyValue {
     pub prefix: String,
     /// Property `URL`.
     pub url: String,
+    /// Property `TLS`.
+    pub tls: bool,
 }
 
 impl KeyValue {
@@ -108,13 +103,14 @@ impl KeyValue {
             password: read.text(prefix, "PASSWORD"),
             prefix: read.text(prefix, "PREFIX"),
             url: read.text(prefix, "URL"),
+            tls: read.flag(prefix, "TLS"),
         }
     }
 }
 
 impl fmt::Debug for KeyValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyValue").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).finish_non_exhaustive()
+        f.debug_struct("KeyValue").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -131,6 +127,8 @@ pub struct ObjectStorage {
     pub access_key_id: String,
     /// Property `SECRET_ACCESS_KEY`.
     pub secret_access_key: String,
+    /// Property `TLS`.
+    pub tls: bool,
     /// Path-style addressing, which an S3 client takes at any host name.
     pub force_path_style: bool,
 }
@@ -154,6 +152,7 @@ impl ObjectStorage {
             bucket: read.text(prefix, "BUCKET"),
             access_key_id: read.text(prefix, "ACCESS_KEY_ID"),
             secret_access_key: read.text(prefix, "SECRET_ACCESS_KEY"),
+            tls: read.flag(prefix, "TLS"),
             force_path_style: true,
         }
     }
@@ -161,7 +160,7 @@ impl ObjectStorage {
 
 impl fmt::Debug for ObjectStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ObjectStorage").field("endpoint", &self.endpoint).field("region", &self.region).field("bucket", &self.bucket).field("access_key_id", &self.access_key_id).field("force_path_style", &self.force_path_style).finish_non_exhaustive()
+        f.debug_struct("ObjectStorage").field("endpoint", &self.endpoint).field("region", &self.region).field("bucket", &self.bucket).field("access_key_id", &self.access_key_id).field("tls", &self.tls).field("force_path_style", &self.force_path_style).finish_non_exhaustive()
     }
 }
 
@@ -174,6 +173,8 @@ pub struct Queue {
     pub url: String,
     /// Property `NAME`.
     pub name: String,
+    /// Property `TLS`.
+    pub tls: bool,
 }
 
 impl Queue {
@@ -193,13 +194,14 @@ impl Queue {
             store: read.word(prefix, "STORE"),
             url: read.text(prefix, "URL"),
             name: read.text(prefix, "NAME"),
+            tls: read.flag(prefix, "TLS"),
         }
     }
 }
 
 impl fmt::Debug for Queue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Queue").field("store", &self.store).field("name", &self.name).finish_non_exhaustive()
+        f.debug_struct("Queue").field("store", &self.store).field("name", &self.name).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -220,6 +222,10 @@ pub struct RelationalDatabase {
     pub url: String,
     /// Property `POOL_URL`.
     pub pool_url: String,
+    /// Property `READ_URL`.
+    pub read_url: String,
+    /// Property `TLS`.
+    pub tls: bool,
 }
 
 impl RelationalDatabase {
@@ -243,13 +249,15 @@ impl RelationalDatabase {
             database: read.text(prefix, "DATABASE"),
             url: read.text(prefix, "URL"),
             pool_url: read.text(prefix, "POOL_URL"),
+            read_url: read.text(prefix, "READ_URL"),
+            tls: read.flag(prefix, "TLS"),
         }
     }
 }
 
 impl fmt::Debug for RelationalDatabase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelationalDatabase").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("database", &self.database).finish_non_exhaustive()
+        f.debug_struct("RelationalDatabase").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("database", &self.database).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -257,13 +265,15 @@ impl fmt::Debug for RelationalDatabase {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Stream {
     /// Property `STORE`.
-    pub store: Valkey,
+    pub store: Postgres,
     /// Property `URL`.
     pub url: String,
     /// Property `NAME`.
     pub name: String,
     /// Property `RETENTION`.
     pub retention: String,
+    /// Property `TLS`.
+    pub tls: bool,
 }
 
 impl Stream {
@@ -284,13 +294,14 @@ impl Stream {
             url: read.text(prefix, "URL"),
             name: read.text(prefix, "NAME"),
             retention: read.text(prefix, "RETENTION"),
+            tls: read.flag(prefix, "TLS"),
         }
     }
 }
 
 impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("retention", &self.retention).finish_non_exhaustive()
+        f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("retention", &self.retention).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -410,6 +421,15 @@ impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
             self.faults.push(format!("{name} holds {text:?}, not \"{word}\""));
         }
         word
+    }
+
+    fn flag(&mut self, prefix: &str, name: &str) -> bool {
+        let name = format!("{prefix}{name}");
+        let held = self.held(&name);
+        if let Some(text) = held.as_ref().filter(|text| *text != "true" && *text != "false") {
+            self.faults.push(format!("{name} holds {text:?}, not true or false"));
+        }
+        held.is_some_and(|text| text == "true")
     }
 
     fn done<T>(self, found: T) -> Result<T, Unset> {

@@ -15,8 +15,10 @@ use zirbana_types::{Generated, Name};
 /// Each is read from the record alone: the loopback port it keeps for each container port of the instance, `ports`, and the share's own secrets
 /// by the name it keeps each under, `secrets` (decisions 279, 287, 331, 333, 334, and 360).
 ///
-/// A database gives its runtime role and its database, its `URL` at the server's port and its `POOL_URL` at `PgBouncer`'s; a bucket its key at
-/// `http://127.0.0.1:<port>` in `us-east-1`; and a cache or kept data its user, the prefix `<spelling>:` its rules hold, and a `redis://` URL.
+/// A database gives its runtime role and its database, its `URL` at the server's port and its `POOL_URL` at `PgBouncer`'s, and its `READ_URL` at
+/// the server's port with every transaction of its session read-only by `default_transaction_read_only`, each URL naming `sslmode=disable`; a
+/// bucket its key at `http://127.0.0.1:<port>` in `us-east-1`; a cache or kept data its user, the prefix `<spelling>:` its rules hold, and a
+/// `redis://` URL; and each its `TLS`, `false`, since no loopback connection takes it (decision 628).
 /// None where the record lacks a value one of them reads, where the member publishes another count of ports than its category's outputs read,
 /// or where no slice makes a share of the category.
 #[must_use]
@@ -29,8 +31,8 @@ pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTree
         Category::RelationalDatabase => {
             let &[server, pooler] = &published else { return None };
             let password = secret(spelling)?;
-            let url = |port: u16| format!("postgresql://{spelling}:{password}@{LOOPBACK}:{port}/{spelling}");
-            let (url, pool_url) = (url(server), url(pooler));
+            let url = |port: u16, options: &str| format!("postgresql://{spelling}:{password}@{LOOPBACK}:{port}/{spelling}?sslmode=disable{options}");
+            let (url, pool_url, read_url) = (url(server, ""), url(pooler, ""), url(server, "&options=-c%20default_transaction_read_only%3Don"));
             vec![
                 (Property::Host, LOOPBACK.to_owned()),
                 (Property::Port, server.to_string()),
@@ -39,6 +41,8 @@ pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTree
                 (Property::Database, spelling.to_owned()),
                 (Property::Url, url),
                 (Property::PoolUrl, pool_url),
+                (Property::ReadUrl, read_url),
+                (Property::Tls, false.to_string()),
             ]
         }
         Category::ObjectStorage => {
@@ -49,6 +53,7 @@ pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTree
                 (Property::Bucket, spelling.to_owned()),
                 (Property::AccessKeyId, secret(&Generated::AccessKeyId.to_string())?),
                 (Property::SecretAccessKey, secret(&Generated::SecretAccessKey.to_string())?),
+                (Property::Tls, false.to_string()),
             ]
         }
         Category::Cache | Category::KeyValue => {
@@ -62,9 +67,10 @@ pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTree
                 (Property::Password, password),
                 (Property::Prefix, format!("{spelling}:")),
                 (Property::Url, url),
+                (Property::Tls, false.to_string()),
             ]
         }
-        Category::Queue | Category::Stream | Category::ReverseProxy => return None,
+        Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => return None,
     };
     Some(outputs.into_iter().map(|(property, value)| (property, SecretString::from(value))).collect())
 }

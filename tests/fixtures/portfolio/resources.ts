@@ -16,6 +16,7 @@ export interface Cache {
     readonly password: string;
     readonly prefix: string;
     readonly url: string;
+    readonly tls: boolean;
 }
 
 export interface KeyValue {
@@ -25,6 +26,7 @@ export interface KeyValue {
     readonly password: string;
     readonly prefix: string;
     readonly url: string;
+    readonly tls: boolean;
 }
 
 export interface ObjectStorage {
@@ -33,6 +35,7 @@ export interface ObjectStorage {
     readonly bucket: string;
     readonly accessKeyId: string;
     readonly secretAccessKey: string;
+    readonly tls: boolean;
     readonly forcePathStyle: true;
     readonly requestChecksumCalculation: "WHEN_REQUIRED";
 }
@@ -41,6 +44,7 @@ export interface Queue {
     readonly store: "postgres";
     readonly url: string;
     readonly name: string;
+    readonly tls: boolean;
 }
 
 export interface RelationalDatabase {
@@ -51,13 +55,16 @@ export interface RelationalDatabase {
     readonly database: string;
     readonly url: string;
     readonly poolUrl: string;
+    readonly readUrl: string;
+    readonly tls: boolean;
 }
 
 export interface Stream {
-    readonly store: "valkey";
+    readonly store: "postgres";
     readonly url: string;
     readonly name: string;
     readonly retention: string;
+    readonly tls: boolean;
 }
 
 export interface Resources {
@@ -93,15 +100,20 @@ export const resources = (): Resources => {
         if (value !== undefined && value !== word) refused.push(`${name} holds ${JSON.stringify(value)}, not ${JSON.stringify(word)}`);
         return word;
     };
+    const flag = (name: string): boolean => {
+        const value = read(name);
+        if (value !== undefined && value !== "true" && value !== "false") refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
+        return value === "true";
+    };
     const found: Resources = sealed({
-        cache: sealed({ host: text("ZIRBANA_CACHE_HOST"), port: port("ZIRBANA_CACHE_PORT"), user: text("ZIRBANA_CACHE_USER"), prefix: text("ZIRBANA_CACHE_PREFIX") }, { password: text("ZIRBANA_CACHE_PASSWORD"), url: text("ZIRBANA_CACHE_URL") }),
-        db: sealed({ host: text("ZIRBANA_DB_HOST"), port: port("ZIRBANA_DB_PORT"), user: text("ZIRBANA_DB_USER"), database: text("ZIRBANA_DB_DATABASE") }, { password: text("ZIRBANA_DB_PASSWORD"), url: text("ZIRBANA_DB_URL"), poolUrl: text("ZIRBANA_DB_POOL_URL") }),
-        events: sealed({ store: word("ZIRBANA_EVENTS_STORE", "valkey"), name: text("ZIRBANA_EVENTS_NAME"), retention: text("ZIRBANA_EVENTS_RETENTION") }, { url: text("ZIRBANA_EVENTS_URL") }),
-        files: sealed({ endpoint: text("ZIRBANA_FILES_ENDPOINT"), region: text("ZIRBANA_FILES_REGION"), bucket: text("ZIRBANA_FILES_BUCKET"), accessKeyId: text("ZIRBANA_FILES_ACCESS_KEY_ID"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_FILES_SECRET_ACCESS_KEY") }),
-        jobs: sealed({ store: word("ZIRBANA_JOBS_STORE", "postgres"), name: text("ZIRBANA_JOBS_NAME") }, { url: text("ZIRBANA_JOBS_URL") }),
-        media: sealed({ endpoint: text("ZIRBANA_MEDIA_ENDPOINT"), region: text("ZIRBANA_MEDIA_REGION"), bucket: text("ZIRBANA_MEDIA_BUCKET"), accessKeyId: text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY") }),
-        sessions: sealed({ host: text("ZIRBANA_SESSIONS_HOST"), port: port("ZIRBANA_SESSIONS_PORT"), user: text("ZIRBANA_SESSIONS_USER"), prefix: text("ZIRBANA_SESSIONS_PREFIX") }, { password: text("ZIRBANA_SESSIONS_PASSWORD"), url: text("ZIRBANA_SESSIONS_URL") }),
-        uploads: sealed({ store: word("ZIRBANA_UPLOADS_STORE", "postgres"), name: text("ZIRBANA_UPLOADS_NAME") }, { url: text("ZIRBANA_UPLOADS_URL") }),
+        cache: sealed({ host: text("ZIRBANA_CACHE_HOST"), port: port("ZIRBANA_CACHE_PORT"), user: text("ZIRBANA_CACHE_USER"), prefix: text("ZIRBANA_CACHE_PREFIX"), tls: flag("ZIRBANA_CACHE_TLS") }, { password: text("ZIRBANA_CACHE_PASSWORD"), url: text("ZIRBANA_CACHE_URL") }),
+        db: sealed({ host: text("ZIRBANA_DB_HOST"), port: port("ZIRBANA_DB_PORT"), user: text("ZIRBANA_DB_USER"), database: text("ZIRBANA_DB_DATABASE"), tls: flag("ZIRBANA_DB_TLS") }, { password: text("ZIRBANA_DB_PASSWORD"), url: text("ZIRBANA_DB_URL"), poolUrl: text("ZIRBANA_DB_POOL_URL"), readUrl: text("ZIRBANA_DB_READ_URL") }),
+        events: sealed({ store: word("ZIRBANA_EVENTS_STORE", "postgres"), name: text("ZIRBANA_EVENTS_NAME"), retention: text("ZIRBANA_EVENTS_RETENTION"), tls: flag("ZIRBANA_EVENTS_TLS") }, { url: text("ZIRBANA_EVENTS_URL") }),
+        files: sealed({ endpoint: text("ZIRBANA_FILES_ENDPOINT"), region: text("ZIRBANA_FILES_REGION"), bucket: text("ZIRBANA_FILES_BUCKET"), accessKeyId: text("ZIRBANA_FILES_ACCESS_KEY_ID"), tls: flag("ZIRBANA_FILES_TLS"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_FILES_SECRET_ACCESS_KEY") }),
+        jobs: sealed({ store: word("ZIRBANA_JOBS_STORE", "postgres"), name: text("ZIRBANA_JOBS_NAME"), tls: flag("ZIRBANA_JOBS_TLS") }, { url: text("ZIRBANA_JOBS_URL") }),
+        media: sealed({ endpoint: text("ZIRBANA_MEDIA_ENDPOINT"), region: text("ZIRBANA_MEDIA_REGION"), bucket: text("ZIRBANA_MEDIA_BUCKET"), accessKeyId: text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), tls: flag("ZIRBANA_MEDIA_TLS"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY") }),
+        sessions: sealed({ host: text("ZIRBANA_SESSIONS_HOST"), port: port("ZIRBANA_SESSIONS_PORT"), user: text("ZIRBANA_SESSIONS_USER"), prefix: text("ZIRBANA_SESSIONS_PREFIX"), tls: flag("ZIRBANA_SESSIONS_TLS") }, { password: text("ZIRBANA_SESSIONS_PASSWORD"), url: text("ZIRBANA_SESSIONS_URL") }),
+        uploads: sealed({ store: word("ZIRBANA_UPLOADS_STORE", "postgres"), name: text("ZIRBANA_UPLOADS_NAME"), tls: flag("ZIRBANA_UPLOADS_TLS") }, { url: text("ZIRBANA_UPLOADS_URL") }),
         apiUrl: text("ZIRBANA_API_URL"),
         logLevel: text("ZIRBANA_LOG_LEVEL"),
     }, { stripeKey: text("ZIRBANA_STRIPE_KEY") });

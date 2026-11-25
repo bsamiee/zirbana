@@ -77,20 +77,21 @@ const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}
 
 // --- [CATALOG]
 
-/// DESIGN 05 and decision 333: each category has one fixed property vocabulary, so a request under `main` yields `ZIRBANA_MAIN_<PROPERTY>`
-/// for each property of its category's and for no other, and a setting beside it that yields one of those variables is refused by both keys.
+/// DESIGN 05 and decisions 333, 564, and 628: each category has one fixed property vocabulary, `TLS` in every one and `READ_URL` in a
+/// database's, so a request under `main` yields `ZIRBANA_MAIN_<PROPERTY>` for each property of its category's and for no other, and a setting
+/// beside it that yields one of those variables is refused by both keys.
 #[rstest]
-#[case::relational_database(r#"{"postgres":{}}"#, &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"])]
-#[case::key_value(r#""kv""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
-#[case::object_storage(r#"{"bucket":{}}"#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"])]
-#[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
-#[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
-#[case::received_queue(r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#, &["STORE", "URL", "NAME"])]
-#[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "RETENTION"])]
+#[case::relational_database(r#"{"postgres":{}}"#, &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL", "READ_URL", "TLS"])]
+#[case::key_value(r#""kv""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL", "TLS"])]
+#[case::object_storage(r#"{"bucket":{}}"#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "TLS"])]
+#[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL", "TLS"])]
+#[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME", "TLS"])]
+#[case::received_queue(r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#, &["STORE", "URL", "NAME", "TLS"])]
+#[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "RETENTION", "TLS"])]
 fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
     /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
     /// yields `ZIRBANA_MAIN_POOL_URL`.
-    const PROPERTIES: [(&str, &str); 16] = [
+    const PROPERTIES: [(&str, &str); 18] = [
         ("HOST", "Host"),
         ("PORT", "Port"),
         ("USER", "User"),
@@ -98,6 +99,8 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
         ("DATABASE", "Database"),
         ("URL", "Url"),
         ("POOL_URL", "PoolUrl"),
+        ("READ_URL", "ReadUrl"),
+        ("TLS", "Tls"),
         ("STORE", "Store"),
         ("NAME", "Name"),
         ("ENDPOINT", "Endpoint"),
@@ -131,13 +134,14 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
 }
 
 /// DESIGN 06.2, 06.3, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: Valkey
-/// 9.2.0, SeaweedFS 4.55, `RustFS` 1.0.6, and Traefik v3.8.0, a tag that opens with `v` (`research/resolver.md` 02.7); decision 524: from the
-/// GitHub Container Registry where its project publishes there.
+/// 9.2.0, SeaweedFS 4.55, `RustFS` 1.0.6, Traefik v3.8.0, and Zitadel v4.20.6, the last two tags opening with `v`
+/// (`research/resolver.md` 02.7); decision 524: from the GitHub Container Registry where its project publishes there.
 #[rstest]
 #[case::valkey(Member::Valkey, "ghcr.io/valkey-io/valkey", 9)]
 #[case::seaweedfs(Member::Seaweedfs, "ghcr.io/chrislusf/seaweedfs", 4)]
 #[case::rustfs(Member::Rustfs, "ghcr.io/rustfs/rustfs", 1)]
 #[case::traefik(Member::Traefik, "ghcr.io/traefik/traefik", 3)]
+#[case::zitadel(Member::Zitadel, "ghcr.io/zitadel/zitadel", 4)]
 fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Box<dyn Error>> {
     let Pin::Published(reference) = pin(member)? else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
     Reference::try_new(reference)?;
@@ -170,6 +174,8 @@ fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest(
 #[case::valkey(Member::Valkey, &[6379])]
 #[case::seaweedfs(Member::Seaweedfs, &[8333])]
 #[case::traefik(Member::Traefik, &[80, 443])]
+// Zitadel v4.20.6 `cmd/defaults.yaml:202`, `Port: 8080`, the identity category's directory (decision 596).
+#[case::zitadel(Member::Zitadel, &[8080])]
 fn member_publishes_the_ports_its_servers_listen_on(#[case] member: Member, #[case] want: &[u16]) {
     assert_eq!(ports(member).iter().map(|port| port.get()).collect::<Vec<_>>(), want, "{member:?}");
 }
@@ -183,9 +189,9 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os:
     Ok(())
 }
 
-/// DESIGN 06.1, 06.5, 06.6, and decision 109: each request lands on its category's default member, one instance per category and member, a queue
-/// on PostgreSQL beside each database and a stream on a Valkey instance apart from the cache's, a key two apps state takes two shares, a named
-/// queue two apps pass under two keys takes one, and each database keeps its own extensions.
+/// DESIGN 06.1, 06.5, 06.6, and decisions 109 and 572: each request lands on its category's default member, one instance per category and member,
+/// a queue and a stream on PostgreSQL beside each database, a key two apps state takes two shares, a named queue two apps pass under two keys
+/// takes one, and each database keeps its own extensions.
 #[rstest]
 fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let buckets = [Share { owner: private("portfolio", "files")?, kind: ShareKind::Bucket }, Share { owner: private("resize", "thumbs")?, kind: ShareKind::Bucket }];
@@ -199,11 +205,11 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
                 database("resize", "db", &["pg_partman", "postgis"])?,
                 Share { owner: private("portfolio", "jobs")?, kind: ShareKind::Queue },
                 Share { owner: backend("uploads")?, kind: ShareKind::Queue },
+                Share { owner: private("portfolio", "events")?, kind: ShareKind::Stream },
             ],
         ),
         machine(Category::ObjectStorage, Member::Seaweedfs, buckets),
         machine(Category::Cache, Member::Valkey, prefixes),
-        machine(Category::Stream, Member::Valkey, [Share { owner: private("portfolio", "events")?, kind: ShareKind::Stream }]),
     ]);
     let planned = derived(include_str!("../fixtures/needs-full/document.json"), system)?;
     let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), resources.instances));
@@ -211,17 +217,16 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
     Ok(())
 }
 
-/// Decisions 109 and 484 over the portfolio golden: its `sessions: kv()` takes an instance of its own, a Valkey server apart from both the cache's
-/// and the stream's, beside one instance of each other category its requests name.
+/// Decisions 109, 484, and 572 over the portfolio golden: its `sessions: kv()` takes an instance of its own, a Valkey server apart from the cache's,
+/// its stream sits on PostgreSQL's beside its database and queues, and one instance holds each other category its requests name.
 #[rstest]
 fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let share = |key: &str, kind: ShareKind| -> Result<Share, Refusal> { Ok(Share { owner: private("portfolio", key)?, kind }) };
     let want = sorted(vec![
-        postgres([portfolio_db()?, share("jobs", ShareKind::Queue)?, Share { owner: backend("uploads")?, kind: ShareKind::Queue }]),
+        postgres([portfolio_db()?, share("jobs", ShareKind::Queue)?, Share { owner: backend("uploads")?, kind: ShareKind::Queue }, share("events", ShareKind::Stream)?]),
         machine(Category::ObjectStorage, Member::Seaweedfs, [share("files", ShareKind::Bucket)?, share("media", ShareKind::Bucket)?]),
         machine(Category::Cache, Member::Valkey, [share("cache", ShareKind::Prefix)?]),
         machine(Category::KeyValue, Member::Valkey, [share("sessions", ShareKind::Prefix)?]),
-        machine(Category::Stream, Member::Valkey, [share("events", ShareKind::Stream)?]),
     ]);
     assert_eq!(derived(include_str!("../fixtures/portfolio/document.json"), system)?, Ok(alone(want)), "the portfolio golden on {system:?}");
     Ok(())
@@ -288,7 +293,7 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
 #[case::stream_past_63(
     "portfolio",
     &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(60)),
-    || Ok(machine(Category::Stream, Member::Valkey, [Share { owner: private("portfolio", &"s".repeat(60))?, kind: ShareKind::Stream }]))
+    || Ok(postgres([Share { owner: private("portfolio", &"s".repeat(60))?, kind: ShareKind::Stream }]))
 )]
 fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Result<(), Box<dyn Error>> {
     assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(vec![seen()?])), "app `{name}`, needs: {needs}");
@@ -404,15 +409,15 @@ fn written(need: &Need, receives: bool, home: Option<&str>) -> String {
     }
 }
 
-/// The instance a request lands on and the share it takes there, by the default member of DESIGN 06.1, the queue's place of decision 109, and
-/// kept key-value data's instance of its own of decision 484.
+/// The instance a request lands on and the share it takes there, by the default member of DESIGN 06.1, the queue's place of decision 109, kept
+/// key-value data's instance of its own of decision 484, and the stream's place on PostgreSQL's of decision 572.
 fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Share), Refusal> {
     Ok(match need {
         Need::Postgres(extensions) => ((Category::RelationalDatabase, Member::Postgres), database(app, key, extensions)?),
         Need::Bucket => ((Category::ObjectStorage, Member::Seaweedfs), Share { owner: private(app, key)?, kind: ShareKind::Bucket }),
         Need::Cache => ((Category::Cache, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
         Need::Kv => ((Category::KeyValue, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
-        Need::Stream => ((Category::Stream, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Stream }),
+        Need::Stream => ((Category::RelationalDatabase, Member::Postgres), Share { owner: private(app, key)?, kind: ShareKind::Stream }),
         Need::Queue => ((Category::RelationalDatabase, Member::Postgres), Share { owner: private(app, key)?, kind: ShareKind::Queue }),
         Need::Shared(name) => ((Category::RelationalDatabase, Member::Postgres), Share { owner: backend(name)?, kind: ShareKind::Queue }),
     })

@@ -60,6 +60,14 @@ impl Read {
             if (value is not null && value != word) refused.Add($"{name} holds \"{value}\", not \"{word}\"");
             return word;
         }"#,
+            Self::Flag =>
+                r#"bool Flag(string name)
+        {
+            string? value = Read(name);
+            if (value is "true") return true;
+            if (value is not null and not "false") refused.Add($"{name} holds \"{value}\", not true or false");
+            return false;
+        }"#,
         }
     }
 
@@ -68,6 +76,7 @@ impl Read {
         match self {
             Self::Text | Self::Word(_) => "string",
             Self::Port => "int",
+            Self::Flag => "bool",
         }
     }
 
@@ -77,6 +86,7 @@ impl Read {
             Self::Text => quote!(Text($(quoted(variable)))),
             Self::Port => quote!(Port($(quoted(variable)))),
             Self::Word(member) => quote!(Word($(quoted(variable)), $(quoted(member.to_string())))),
+            Self::Flag => quote!(Flag($(quoted(variable)))),
         }
     }
 }
@@ -100,39 +110,50 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
             if (value is null) refused.Add($"{name} is not set");
             return value;
         }"#;
-    const KEYWORDS: &str = r#"private static string Keywords(string url)
+    const KEYWORDS: &str = r#"private static string Keywords(string url, bool tls)
     {
         global::System.Uri uri = new(url);
         string[] user = uri.UserInfo.Split(':', 2);
-        return new global::System.Data.Common.DbConnectionStringBuilder
+        global::System.Data.Common.DbConnectionStringBuilder keywords = new()
         {
             ["Host"] = uri.Host,
             ["Port"] = uri.Port,
             ["Username"] = global::System.Uri.UnescapeDataString(user[0]),
             ["Password"] = global::System.Uri.UnescapeDataString(user[1]),
             ["Database"] = global::System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
-        }.ConnectionString;
+            ["SSL Mode"] = tls ? "VerifyFull" : "Disable",
+        };
+        if (global::System.Web.HttpUtility.ParseQueryString(uri.Query)["options"] is string options) keywords["Options"] = options;
+        return keywords.ConnectionString;
     }"#;
-    /// Each member the record of `category` computes, and whether one reads `Keywords`: the keyword strings `Npgsql`
-    /// reads of a database's and a queue's URLs, with a pool's reset left to `PgBouncer`, a cache's configuration both Valkey clients parse, a
-    /// bucket's path-style addressing, and a queue's tuple the worker binding takes (decisions 498 and 502, `research/accessors-csharp.md` section 09).
+    /// Each member the record of `category` computes, and whether one reads `Keywords`: the keyword strings `Npgsql` reads of each PostgreSQL URL
+    /// with its TLS as `SSL Mode` and its query's `options`, which hold a read-only session's setting, as `Options`, with a pool's reset left to
+    /// `PgBouncer`, a cache's configuration both Valkey clients parse with its TLS as `ssl`, which `StackExchange.Redis` 3.4.35 and `Valkey.Glide`
+    /// 1.2.0 each read from `True` and `False`, a bucket's path-style addressing, and the tuple of a queue's, a stream's, and a mail request's link
+    /// the worker binding takes (decisions 498, 502, 564, and 628, `research/accessors-csharp.md` section 09).
     const fn computed(category: Category) -> (&'static [Computed], bool) {
+        const KEYED: Computed = Computed { text: "public string ConnectionString => Keywords(Url, Tls);", shown: None };
         const DATABASE: &[Computed] = &[
-            Computed { text: "public string ConnectionString => Keywords(Url);", shown: None },
-            Computed { text: r#"public string PoolConnectionString => $"{Keywords(PoolUrl)};No Reset On Close=true";"#, shown: None },
+            KEYED,
+            Computed { text: r#"public string PoolConnectionString => $"{Keywords(PoolUrl, Tls)};No Reset On Close=true";"#, shown: None },
+            Computed { text: "public string ReadConnectionString => Keywords(ReadUrl, Tls);", shown: None },
         ];
-        const CACHE: &[Computed] = &[Computed { text: r#"public string Configuration => $"{Host}:{Port},user={User},password={Password}";"#, shown: None }];
+        const CACHE: &[Computed] = &[Computed { text: r#"public string Configuration => $"{Host}:{Port},user={User},password={Password},ssl={Tls}";"#, shown: None }];
         const BUCKET: &[Computed] = &[Computed { text: "public bool ForcePathStyle => true;", shown: Some("ForcePathStyle") }];
-        const QUEUE: &[Computed] = &[
-            Computed { text: "public string ConnectionString => Keywords(Url);", shown: None },
-            Computed { text: "public static implicit operator (string Store, string Url, string Name)(QueueValues queue) => (queue.Store, queue.Url, queue.Name);", shown: None },
-        ];
+        const QUEUE: &[Computed] =
+            &[KEYED, Computed { text: "public static implicit operator (string Store, string Url, string Name)(QueueValues queue) => (queue.Store, queue.Url, queue.Name);", shown: None }];
+        const STREAM: &[Computed] =
+            &[KEYED, Computed { text: "public static implicit operator (string Store, string Url, string Name)(StreamValues stream) => (stream.Store, stream.Url, stream.Name);", shown: None }];
+        const MAIL: &[Computed] =
+            &[KEYED, Computed { text: "public static implicit operator (string Store, string Url, string Name)(MailValues mail) => (mail.Store, mail.Url, mail.Name);", shown: None }];
         match category {
             Category::RelationalDatabase => (DATABASE, true),
             Category::Queue => (QUEUE, true),
+            Category::Stream => (STREAM, true),
+            Category::Mail => (MAIL, true),
             Category::Cache | Category::KeyValue => (CACHE, false),
             Category::ObjectStorage => (BUCKET, false),
-            Category::Stream | Category::ReverseProxy => (&[], false),
+            Category::Identity | Category::ReverseProxy => (&[], false),
         }
     }
     /// `PrintMembers` of a record that writes each of `shown` alone, as its generated one writes every member (decision 500).

@@ -69,6 +69,11 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         if (value !== undefined && value !== word) refused.push(`${name} holds ${JSON.stringify(value)}, not ${JSON.stringify(word)}`);
         return word;
     };";
+    const FLAG: &str = r#"const flag = (name: string): boolean => {
+        const value = read(name);
+        if (value !== undefined && value !== "true" && value !== "false") refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
+        return value === "true";
+    };"#;
     /// A block of these lines, one to a line, or `{}` for none.
     fn block(lines: impl IntoIterator<Item = js::Tokens>) -> js::Tokens {
         match &lines.into_iter().collect::<Vec<_>>() {
@@ -95,19 +100,21 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
             hidden => quote!(sealed($open, $(object(hidden, false)))),
         }
     }
-    // Each field of the record of `need`, by its property in the case a client's option names it (`accessKeyId`), a port a number and a store the
-    // word of its member, then a bucket's path-style addressing and the checksum setting of a presigned upload as literals (decision 502).
+    // Each field of the record of `need`, by its property in the case a client's option names it (`accessKeyId`), a port a number, a store the
+    // word of its member, and `tls` a boolean, then a bucket's path-style addressing and the checksum setting of a presigned upload as literals
+    // (decision 502).
     let fields = |need: &Need| -> Vec<Field> {
         let literal = |name: &str, literal: &'static str| Field { name: name.to_owned(), typed: quote!($literal), read: quote!($literal), hidden: false };
         let addressed = match need.category {
             Category::ObjectStorage => vec![literal("forcePathStyle", "true"), literal("requestChecksumCalculation", r#""WHEN_REQUIRED""#)],
-            Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy => Vec::new(),
+            Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => Vec::new(),
         };
         let read = valued(need).map(|Valued { property, variable, read, hidden }| {
             let (typed, read) = match read {
                 Read::Text => (quote!(string), quote!(text($(quoted(variable))))),
                 Read::Port => (quote!(number), quote!(port($(quoted(variable))))),
                 Read::Word(member) => (quote!($(quoted(member.to_string()))), quote!(word($(quoted(variable)), $(quoted(member.to_string()))))),
+                Read::Flag => (quote!(boolean), quote!(flag($(quoted(variable))))),
             };
             Field { name: AsLowerCamelCase(property.to_string()).to_string(), typed, read, hidden }
         });
@@ -121,9 +128,10 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         Read::Text => TEXT,
         Read::Port => PORT,
         Read::Word(_) => WORD,
+        Read::Flag => FLAG,
     });
     let helpers = reads.collect::<BTreeSet<_>>();
-    let helpers = [TEXT, PORT, WORD].into_iter().filter(|helper| helpers.contains(helper));
+    let helpers = [TEXT, PORT, WORD, FLAG].into_iter().filter(|helper| helpers.contains(helper));
     let hidden = needs.iter().flat_map(|(_, _, held)| held).chain(&settings).any(|field| field.hidden);
     let typed = needs.iter().map(|(key, interface, _)| quote!(readonly $(*key): $interface;)).chain(settings.iter().map(|field| quote!(readonly $(&field.name): $(&field.typed);)));
     let found = needs.iter().map(|(key, _, held)| (*key, literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), false), false));

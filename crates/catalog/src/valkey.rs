@@ -1,5 +1,5 @@
-//! Valkey, the member of the cache, key-value, and stream categories, by what both its forms share: one image, port, folder, probe, variable,
-//! and ACL file.
+//! Valkey, the member of the cache and key-value categories, by what both its forms share: one image, port, folder, probe, variable, and ACL
+//! file.
 
 use core::iter;
 use core::num::NonZero;

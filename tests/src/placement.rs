@@ -718,19 +718,20 @@ fn instance_major_the_catalog_does_not_name_is_refused(#[case] part: &str, #[cas
 
 // --- [INSTANCES]
 
-/// Decisions 109 and 484: a `kv()` derives an instance of its own beside a `stream()`'s, so no stream's entries share its memory.
+/// Decisions 484, 568, and 572: a `kv()` derives a Valkey instance of its own, and a `stream()` sits on the PostgreSQL instance, so no stream's
+/// entries share its memory.
 #[test]
-fn kv_derives_an_instance_of_its_own_beside_a_streams() -> Outcome {
+fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
     let text = document("", &portfolio(r#","needs":{"sessions":"kv","events":{"stream":{}}}"#), ONE);
     let owner = |key: &str| -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: key.parse()? }) };
-    let on_web = || -> Result<Form, Refusal> { Ok(Form::Machine { member: Member::Valkey, on: Id { name: Name::try_new("web")? }, keep: always()? }) };
+    let on_web = |member| -> Result<Form, Refusal> { Ok(Form::Machine { member, on: Id { name: Name::try_new("web")? }, keep: always()? }) };
     let held = planned(&text)?
         .map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.category, instance.shares, instance.placed.form)).collect::<Vec<_>>());
     let want = vec![
-        (Category::KeyValue, vec![Share { owner: owner("sessions")?, kind: ShareKind::Prefix }], on_web()?),
-        (Category::Stream, vec![Share { owner: owner("events")?, kind: ShareKind::Stream }], on_web()?),
+        (Category::RelationalDatabase, vec![Share { owner: owner("events")?, kind: ShareKind::Stream }], on_web(Member::Postgres)?),
+        (Category::KeyValue, vec![Share { owner: owner("sessions")?, kind: ShareKind::Prefix }], on_web(Member::Valkey)?),
     ];
-    assert_eq!(held, Ok(want), "decision 484: one instance for the `kv()`, one for the `stream()`");
+    assert_eq!(held, Ok(want), "decisions 568 and 572: Valkey for the `kv()`, PostgreSQL for the `stream()`");
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 //! Each member's `machine` form as data (slice S3 of `docs/research/phase-06-plan.md`): the command, variables, user, port, volume, `ready`, and
-//! uploaded files of every container a development part runs, PostgreSQL with its `PgBouncer`, Valkey as a cache and as a stream, and SeaweedFS,
+//! uploaded files of every container a development part runs, PostgreSQL with its `PgBouncer`, Valkey as a cache and as kept key-value data, and SeaweedFS,
 //! so one function turns an instance and the secrets the store kept for it into each container's create body, which prints none of them.
 //!
 //! Expected values are literals of decisions 259 to 269, 452, 453, 493, and 494 of `DESIGN.md` section 16 as amended on 2026-11-24, and of each
@@ -108,7 +108,6 @@ const PING: &str = r#"{"exec":["valkey-cli","-e","ping"]}"#;
     true
 )]
 #[case::cache((Category::Cache, Member::Valkey), 6379, "/data", PING, &[("VALKEYCLI_AUTH", Generated::Password)], ACL, false)]
-#[case::stream((Category::Stream, Member::Valkey), 6379, "/data", PING, &[("VALKEYCLI_AUTH", Generated::Password)], ACL, false)]
 #[case::key_value((Category::KeyValue, Member::Valkey), 6379, "/data", PING, &[("VALKEYCLI_AUTH", Generated::Password)], ACL, false)]
 #[case::seaweedfs(
     (Category::ObjectStorage, Member::Seaweedfs),
@@ -153,11 +152,13 @@ fn each_form_runs_the_server_its_decisions_state(
     Ok(())
 }
 
-/// Plan section 06.2 row 08 and DESIGN 06.5: `RustFS`'s `machine` form waits on phase 10, and a queue's share sits on PostgreSQL's instance, so
-/// neither has containers of its own or a secret for the store to draw.
+/// Plan section 06.2 row 08 and DESIGN 06.5: `RustFS`'s `machine` form waits on phase 10, a queue's share sits on PostgreSQL's instance, and a
+/// stream is a log in a database on that instance, which Valkey serves no longer (decisions 568 and 572), so none has containers of its own or a
+/// secret for the store to draw.
 #[rstest]
 #[case::rustfs(Category::ObjectStorage, Member::Rustfs)]
 #[case::queue(Category::Queue, Member::Postgres)]
+#[case::stream(Category::Stream, Member::Valkey)]
 fn category_and_member_with_no_instance_form_have_no_containers_and_read_no_secret(#[case] category: Category, #[case] member: Member) -> Outcome {
     let formed = machine(category, member, &Name::try_new(INSTANCE)?, &kept(PASSWORD));
     assert!(formed.is_none() && secrets(category, member).is_none(), "{category:?} of {member:?}: {formed:?}");
@@ -178,12 +179,11 @@ fn postgres_runs_its_images_server_with_the_settings_of_decision_268_alone() -> 
     Ok(())
 }
 
-/// Decisions 262, 263, 264, and 484: Valkey runs `valkey-server` with its ACL file and folder on `/data`, a cache bounded at 512 MB evicting any
-/// key with no snapshot and no append-only file, and a stream, and kept key-value data on a server of its own, bounded at 1 GB evicting nothing,
-/// appending each second, with no snapshot.
+/// Decisions 262, 263, 264, 484, and 568: Valkey runs `valkey-server` with its ACL file and folder on `/data`, a cache bounded at 512 MB evicting
+/// any key with no snapshot and no append-only file, and kept key-value data on a server of its own, bounded at 1 GB evicting nothing, appending
+/// each second, with no snapshot.
 #[rstest]
 #[case::cache(Category::Cache, &[("--maxmemory", "512mb"), ("--maxmemory-policy", "allkeys-lru"), ("--save", ""), ("--appendonly", "no")])]
-#[case::stream(Category::Stream, &[("--appendonly", "yes"), ("--appendfsync", "everysec"), ("--maxmemory-policy", "noeviction"), ("--maxmemory", "1gb"), ("--save", "")])]
 #[case::key_value(Category::KeyValue, &[("--appendonly", "yes"), ("--appendfsync", "everysec"), ("--maxmemory-policy", "noeviction"), ("--maxmemory", "1gb"), ("--save", "")])]
 fn valkey_runs_the_settings_of_its_category(#[case] category: Category, #[case] settings: &[(&str, &str)]) -> Outcome {
     let server = machine_of(category, Member::Valkey, PASSWORD)?.server;

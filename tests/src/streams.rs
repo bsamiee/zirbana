@@ -100,7 +100,7 @@ fn refused_stream_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) 
 
 // --- [VARIABLES]
 
-/// Decision 333: a stream gives `STORE`, `URL`, `NAME`, and `RETENTION`, so a setting beside it that yields its `RETENTION` variable is refused
+/// Decisions 333, 564, and 628: a stream gives `STORE`, `URL`, `NAME`, `RETENTION`, and `TLS`, so a setting beside it that yields its `RETENTION` variable is refused
 /// by both keys, where a queue gives no `RETENTION` and the same setting beside it is kept.
 #[rstest]
 #[case::stream_at_its_default(r#"{"events":{"stream":{}}}"#, r#"{"eventsRetention":{"setting":"3d"}}"#, Some(("ZIRBANA_EVENTS_RETENTION", ["events", "eventsRetention"])))]
@@ -111,7 +111,7 @@ fn refused_stream_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) 
 fn a_streams_retention_is_a_variable_of_its_key(#[case] needs: &str, #[case] settings: &str, #[case] refused: Option<(&str, [&str; 2])>) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
     let want = refused.map(|(variable, keys)| shared(variable, keys)).transpose()?;
-    assert_refusals(&text, checked, want.as_slice(), "decision [333]: a stream's four properties and a queue's three");
+    assert_refusals(&text, checked, want.as_slice(), "decisions [333] and [564]: a stream's `RETENTION`, which no queue gives");
     Ok(())
 }
 

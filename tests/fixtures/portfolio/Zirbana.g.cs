@@ -45,15 +45,22 @@ public sealed record Resources(
             if (value is not null && value != word) refused.Add($"{name} holds \"{value}\", not \"{word}\"");
             return word;
         }
+        bool Flag(string name)
+        {
+            string? value = Read(name);
+            if (value is "true") return true;
+            if (value is not null and not "false") refused.Add($"{name} holds \"{value}\", not true or false");
+            return false;
+        }
         Resources found = new(
-            new(Text("ZIRBANA_CACHE_HOST"), Port("ZIRBANA_CACHE_PORT"), Text("ZIRBANA_CACHE_USER"), Text("ZIRBANA_CACHE_PASSWORD"), Text("ZIRBANA_CACHE_PREFIX"), Text("ZIRBANA_CACHE_URL")),
-            new(Text("ZIRBANA_DB_HOST"), Port("ZIRBANA_DB_PORT"), Text("ZIRBANA_DB_USER"), Text("ZIRBANA_DB_PASSWORD"), Text("ZIRBANA_DB_DATABASE"), Text("ZIRBANA_DB_URL"), Text("ZIRBANA_DB_POOL_URL")),
-            new(Word("ZIRBANA_EVENTS_STORE", "valkey"), Text("ZIRBANA_EVENTS_URL"), Text("ZIRBANA_EVENTS_NAME"), Text("ZIRBANA_EVENTS_RETENTION")),
-            new(Text("ZIRBANA_FILES_ENDPOINT"), Text("ZIRBANA_FILES_REGION"), Text("ZIRBANA_FILES_BUCKET"), Text("ZIRBANA_FILES_ACCESS_KEY_ID"), Text("ZIRBANA_FILES_SECRET_ACCESS_KEY")),
-            new(Word("ZIRBANA_JOBS_STORE", "postgres"), Text("ZIRBANA_JOBS_URL"), Text("ZIRBANA_JOBS_NAME")),
-            new(Text("ZIRBANA_MEDIA_ENDPOINT"), Text("ZIRBANA_MEDIA_REGION"), Text("ZIRBANA_MEDIA_BUCKET"), Text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), Text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY")),
-            new(Text("ZIRBANA_SESSIONS_HOST"), Port("ZIRBANA_SESSIONS_PORT"), Text("ZIRBANA_SESSIONS_USER"), Text("ZIRBANA_SESSIONS_PASSWORD"), Text("ZIRBANA_SESSIONS_PREFIX"), Text("ZIRBANA_SESSIONS_URL")),
-            new(Word("ZIRBANA_UPLOADS_STORE", "postgres"), Text("ZIRBANA_UPLOADS_URL"), Text("ZIRBANA_UPLOADS_NAME")),
+            new(Text("ZIRBANA_CACHE_HOST"), Port("ZIRBANA_CACHE_PORT"), Text("ZIRBANA_CACHE_USER"), Text("ZIRBANA_CACHE_PASSWORD"), Text("ZIRBANA_CACHE_PREFIX"), Text("ZIRBANA_CACHE_URL"), Flag("ZIRBANA_CACHE_TLS")),
+            new(Text("ZIRBANA_DB_HOST"), Port("ZIRBANA_DB_PORT"), Text("ZIRBANA_DB_USER"), Text("ZIRBANA_DB_PASSWORD"), Text("ZIRBANA_DB_DATABASE"), Text("ZIRBANA_DB_URL"), Text("ZIRBANA_DB_POOL_URL"), Text("ZIRBANA_DB_READ_URL"), Flag("ZIRBANA_DB_TLS")),
+            new(Word("ZIRBANA_EVENTS_STORE", "postgres"), Text("ZIRBANA_EVENTS_URL"), Text("ZIRBANA_EVENTS_NAME"), Text("ZIRBANA_EVENTS_RETENTION"), Flag("ZIRBANA_EVENTS_TLS")),
+            new(Text("ZIRBANA_FILES_ENDPOINT"), Text("ZIRBANA_FILES_REGION"), Text("ZIRBANA_FILES_BUCKET"), Text("ZIRBANA_FILES_ACCESS_KEY_ID"), Text("ZIRBANA_FILES_SECRET_ACCESS_KEY"), Flag("ZIRBANA_FILES_TLS")),
+            new(Word("ZIRBANA_JOBS_STORE", "postgres"), Text("ZIRBANA_JOBS_URL"), Text("ZIRBANA_JOBS_NAME"), Flag("ZIRBANA_JOBS_TLS")),
+            new(Text("ZIRBANA_MEDIA_ENDPOINT"), Text("ZIRBANA_MEDIA_REGION"), Text("ZIRBANA_MEDIA_BUCKET"), Text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), Text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY"), Flag("ZIRBANA_MEDIA_TLS")),
+            new(Text("ZIRBANA_SESSIONS_HOST"), Port("ZIRBANA_SESSIONS_PORT"), Text("ZIRBANA_SESSIONS_USER"), Text("ZIRBANA_SESSIONS_PASSWORD"), Text("ZIRBANA_SESSIONS_PREFIX"), Text("ZIRBANA_SESSIONS_URL"), Flag("ZIRBANA_SESSIONS_TLS")),
+            new(Word("ZIRBANA_UPLOADS_STORE", "postgres"), Text("ZIRBANA_UPLOADS_URL"), Text("ZIRBANA_UPLOADS_NAME"), Flag("ZIRBANA_UPLOADS_TLS")),
             Text("ZIRBANA_API_URL"),
             Text("ZIRBANA_LOG_LEVEL"),
             Text("ZIRBANA_STRIPE_KEY"));
@@ -61,18 +68,21 @@ public sealed record Resources(
         return found;
     }
 
-    private static string Keywords(string url)
+    private static string Keywords(string url, bool tls)
     {
         global::System.Uri uri = new(url);
         string[] user = uri.UserInfo.Split(':', 2);
-        return new global::System.Data.Common.DbConnectionStringBuilder
+        global::System.Data.Common.DbConnectionStringBuilder keywords = new()
         {
             ["Host"] = uri.Host,
             ["Port"] = uri.Port,
             ["Username"] = global::System.Uri.UnescapeDataString(user[0]),
             ["Password"] = global::System.Uri.UnescapeDataString(user[1]),
             ["Database"] = global::System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
-        }.ConnectionString;
+            ["SSL Mode"] = tls ? "VerifyFull" : "Disable",
+        };
+        if (global::System.Web.HttpUtility.ParseQueryString(uri.Query)["options"] is string options) keywords["Options"] = options;
+        return keywords.ConnectionString;
     }
 
     private bool PrintMembers(global::System.Text.StringBuilder builder)
@@ -81,70 +91,76 @@ public sealed record Resources(
         return true;
     }
 
-    public sealed record CacheValues(string Host, int Port, string User, string Password, string Prefix, string Url)
+    public sealed record CacheValues(string Host, int Port, string User, string Password, string Prefix, string Url, bool Tls)
     {
-        public string Configuration => $"{Host}:{Port},user={User},password={Password}";
+        public string Configuration => $"{Host}:{Port},user={User},password={Password},ssl={Tls}";
 
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Prefix = {Prefix}");
+            builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Prefix = {Prefix}, Tls = {Tls}");
             return true;
         }
     }
 
-    public sealed record KeyValueValues(string Host, int Port, string User, string Password, string Prefix, string Url)
+    public sealed record KeyValueValues(string Host, int Port, string User, string Password, string Prefix, string Url, bool Tls)
     {
-        public string Configuration => $"{Host}:{Port},user={User},password={Password}";
+        public string Configuration => $"{Host}:{Port},user={User},password={Password},ssl={Tls}";
 
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Prefix = {Prefix}");
+            builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Prefix = {Prefix}, Tls = {Tls}");
             return true;
         }
     }
 
-    public sealed record ObjectStorageValues(string Endpoint, string Region, string Bucket, string AccessKeyId, string SecretAccessKey)
+    public sealed record ObjectStorageValues(string Endpoint, string Region, string Bucket, string AccessKeyId, string SecretAccessKey, bool Tls)
     {
         public bool ForcePathStyle => true;
 
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Endpoint = {Endpoint}, Region = {Region}, Bucket = {Bucket}, AccessKeyId = {AccessKeyId}, ForcePathStyle = {ForcePathStyle}");
+            builder.Append($"Endpoint = {Endpoint}, Region = {Region}, Bucket = {Bucket}, AccessKeyId = {AccessKeyId}, Tls = {Tls}, ForcePathStyle = {ForcePathStyle}");
             return true;
         }
     }
 
-    public sealed record QueueValues(string Store, string Url, string Name)
+    public sealed record QueueValues(string Store, string Url, string Name, bool Tls)
     {
-        public string ConnectionString => Keywords(Url);
+        public string ConnectionString => Keywords(Url, Tls);
 
         public static implicit operator (string Store, string Url, string Name)(QueueValues queue) => (queue.Store, queue.Url, queue.Name);
 
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Store = {Store}, Name = {Name}");
+            builder.Append($"Store = {Store}, Name = {Name}, Tls = {Tls}");
             return true;
         }
     }
 
-    public sealed record RelationalDatabaseValues(string Host, int Port, string User, string Password, string Database, string Url, string PoolUrl)
+    public sealed record RelationalDatabaseValues(string Host, int Port, string User, string Password, string Database, string Url, string PoolUrl, string ReadUrl, bool Tls)
     {
-        public string ConnectionString => Keywords(Url);
+        public string ConnectionString => Keywords(Url, Tls);
 
-        public string PoolConnectionString => $"{Keywords(PoolUrl)};No Reset On Close=true";
+        public string PoolConnectionString => $"{Keywords(PoolUrl, Tls)};No Reset On Close=true";
+
+        public string ReadConnectionString => Keywords(ReadUrl, Tls);
 
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Database = {Database}");
+            builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Database = {Database}, Tls = {Tls}");
             return true;
         }
     }
 
-    public sealed record StreamValues(string Store, string Url, string Name, string Retention)
+    public sealed record StreamValues(string Store, string Url, string Name, string Retention, bool Tls)
     {
+        public string ConnectionString => Keywords(Url, Tls);
+
+        public static implicit operator (string Store, string Url, string Name)(StreamValues stream) => (stream.Store, stream.Url, stream.Name);
+
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Store = {Store}, Name = {Name}, Retention = {Retention}");
+            builder.Append($"Store = {Store}, Name = {Name}, Retention = {Retention}, Tls = {Tls}");
             return true;
         }
     }

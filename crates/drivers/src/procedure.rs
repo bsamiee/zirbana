@@ -123,7 +123,7 @@ pub async fn planned(member: Member, held: &Instance, wanted: &[Wanted<'_>]) -> 
             let kept = keys.iter().map(|(spelling, key)| Kept { spelling, key: key.expose_secret() }).collect::<Vec<_>>();
             Ok(Plan::Buckets(zirbana_planner::share::calls(&kept, &observed)))
         }
-        Member::Rustfs | Member::Traefik => Err(ShareError::Unshared { member }),
+        Member::Rustfs | Member::Traefik | Member::Zitadel => Err(ShareError::Unshared { member }),
     }
 }
 

@@ -13,6 +13,7 @@ class Cache:
     password: str = field(repr=False)
     prefix: str
     url: str = field(repr=False)
+    tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class KeyValue:
@@ -22,6 +23,7 @@ class KeyValue:
     password: str = field(repr=False)
     prefix: str
     url: str = field(repr=False)
+    tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ObjectStorage:
@@ -30,12 +32,14 @@ class ObjectStorage:
     bucket: str
     access_key_id: str
     secret_access_key: str = field(repr=False)
+    tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Queue:
     store: typing.Literal["postgres"]
     url: str = field(repr=False)
     name: str
+    tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RelationalDatabase:
@@ -46,13 +50,16 @@ class RelationalDatabase:
     database: str
     url: str = field(repr=False)
     pool_url: str = field(repr=False)
+    read_url: str = field(repr=False)
+    tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Stream:
-    store: typing.Literal["valkey"]
+    store: typing.Literal["postgres"]
     url: str = field(repr=False)
     name: str
     retention: str
+    tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Resources:
@@ -94,15 +101,25 @@ def resources() -> Resources:
             refused.append(f"{name} holds {value!r}, not {member!r}")
         return member
 
+    def flag(name: str, /) -> bool:
+        match read(name):
+            case None | "false":
+                return False
+            case "true":
+                return True
+            case value:
+                refused.append(f"{name} holds {value!r}, not true or false")
+                return False
+
     found = Resources(
-        cache=Cache(host=text("ZIRBANA_CACHE_HOST"), port=port("ZIRBANA_CACHE_PORT"), user=text("ZIRBANA_CACHE_USER"), password=text("ZIRBANA_CACHE_PASSWORD"), prefix=text("ZIRBANA_CACHE_PREFIX"), url=text("ZIRBANA_CACHE_URL")),
-        db=RelationalDatabase(host=text("ZIRBANA_DB_HOST"), port=port("ZIRBANA_DB_PORT"), user=text("ZIRBANA_DB_USER"), password=text("ZIRBANA_DB_PASSWORD"), database=text("ZIRBANA_DB_DATABASE"), url=text("ZIRBANA_DB_URL"), pool_url=text("ZIRBANA_DB_POOL_URL")),
-        events=Stream(store=word("ZIRBANA_EVENTS_STORE", "valkey"), url=text("ZIRBANA_EVENTS_URL"), name=text("ZIRBANA_EVENTS_NAME"), retention=text("ZIRBANA_EVENTS_RETENTION")),
-        files=ObjectStorage(endpoint=text("ZIRBANA_FILES_ENDPOINT"), region=text("ZIRBANA_FILES_REGION"), bucket=text("ZIRBANA_FILES_BUCKET"), access_key_id=text("ZIRBANA_FILES_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_FILES_SECRET_ACCESS_KEY")),
-        jobs=Queue(store=word("ZIRBANA_JOBS_STORE", "postgres"), url=text("ZIRBANA_JOBS_URL"), name=text("ZIRBANA_JOBS_NAME")),
-        media=ObjectStorage(endpoint=text("ZIRBANA_MEDIA_ENDPOINT"), region=text("ZIRBANA_MEDIA_REGION"), bucket=text("ZIRBANA_MEDIA_BUCKET"), access_key_id=text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY")),
-        sessions=KeyValue(host=text("ZIRBANA_SESSIONS_HOST"), port=port("ZIRBANA_SESSIONS_PORT"), user=text("ZIRBANA_SESSIONS_USER"), password=text("ZIRBANA_SESSIONS_PASSWORD"), prefix=text("ZIRBANA_SESSIONS_PREFIX"), url=text("ZIRBANA_SESSIONS_URL")),
-        uploads=Queue(store=word("ZIRBANA_UPLOADS_STORE", "postgres"), url=text("ZIRBANA_UPLOADS_URL"), name=text("ZIRBANA_UPLOADS_NAME")),
+        cache=Cache(host=text("ZIRBANA_CACHE_HOST"), port=port("ZIRBANA_CACHE_PORT"), user=text("ZIRBANA_CACHE_USER"), password=text("ZIRBANA_CACHE_PASSWORD"), prefix=text("ZIRBANA_CACHE_PREFIX"), url=text("ZIRBANA_CACHE_URL"), tls=flag("ZIRBANA_CACHE_TLS")),
+        db=RelationalDatabase(host=text("ZIRBANA_DB_HOST"), port=port("ZIRBANA_DB_PORT"), user=text("ZIRBANA_DB_USER"), password=text("ZIRBANA_DB_PASSWORD"), database=text("ZIRBANA_DB_DATABASE"), url=text("ZIRBANA_DB_URL"), pool_url=text("ZIRBANA_DB_POOL_URL"), read_url=text("ZIRBANA_DB_READ_URL"), tls=flag("ZIRBANA_DB_TLS")),
+        events=Stream(store=word("ZIRBANA_EVENTS_STORE", "postgres"), url=text("ZIRBANA_EVENTS_URL"), name=text("ZIRBANA_EVENTS_NAME"), retention=text("ZIRBANA_EVENTS_RETENTION"), tls=flag("ZIRBANA_EVENTS_TLS")),
+        files=ObjectStorage(endpoint=text("ZIRBANA_FILES_ENDPOINT"), region=text("ZIRBANA_FILES_REGION"), bucket=text("ZIRBANA_FILES_BUCKET"), access_key_id=text("ZIRBANA_FILES_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_FILES_SECRET_ACCESS_KEY"), tls=flag("ZIRBANA_FILES_TLS")),
+        jobs=Queue(store=word("ZIRBANA_JOBS_STORE", "postgres"), url=text("ZIRBANA_JOBS_URL"), name=text("ZIRBANA_JOBS_NAME"), tls=flag("ZIRBANA_JOBS_TLS")),
+        media=ObjectStorage(endpoint=text("ZIRBANA_MEDIA_ENDPOINT"), region=text("ZIRBANA_MEDIA_REGION"), bucket=text("ZIRBANA_MEDIA_BUCKET"), access_key_id=text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY"), tls=flag("ZIRBANA_MEDIA_TLS")),
+        sessions=KeyValue(host=text("ZIRBANA_SESSIONS_HOST"), port=port("ZIRBANA_SESSIONS_PORT"), user=text("ZIRBANA_SESSIONS_USER"), password=text("ZIRBANA_SESSIONS_PASSWORD"), prefix=text("ZIRBANA_SESSIONS_PREFIX"), url=text("ZIRBANA_SESSIONS_URL"), tls=flag("ZIRBANA_SESSIONS_TLS")),
+        uploads=Queue(store=word("ZIRBANA_UPLOADS_STORE", "postgres"), url=text("ZIRBANA_UPLOADS_URL"), name=text("ZIRBANA_UPLOADS_NAME"), tls=flag("ZIRBANA_UPLOADS_TLS")),
         api_url=text("ZIRBANA_API_URL"),
         log_level=text("ZIRBANA_LOG_LEVEL"),
         stripe_key=text("ZIRBANA_STRIPE_KEY"),

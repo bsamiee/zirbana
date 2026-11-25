@@ -27,8 +27,8 @@ struct Field {
 }
 
 /// The record of a category, by its name in upper camel case, from `need`, one of its needs: each field by its property in snake case, a port a
-/// `NonZero<u16>` and a store the word of its member, then a bucket's path-style addressing as a literal (decision 502), its `read` over any lookup,
-/// `of`, which `resources()` and `read` build it by, and its `Debug`, written by hand where it hides a field.
+/// `NonZero<u16>`, a store the word of its member, and `tls` a `bool`, then a bucket's path-style addressing as a literal (decision 502), its
+/// `read` over any lookup, `of`, which `resources()` and `read` build it by, and its `Debug`, written by hand where it hides a field.
 fn record(name: &str, need: &Need) -> rust::Tokens {
     let read = valued(need).map(|Valued { property, variable: _, read, hidden }| {
         let named = quoted(property.to_string());
@@ -36,6 +36,7 @@ fn record(name: &str, need: &Need) -> rust::Tokens {
             Read::Text => (quote!(String), quote!(read.text(prefix, $named))),
             Read::Port => (quote!(NonZero<u16>), quote!(read.port(prefix, $named))),
             Read::Word(member) => (quote!($(AsUpperCamelCase(member.to_string()).to_string())), quote!(read.word(prefix, $named))),
+            Read::Flag => (quote!(bool), quote!(read.flag(prefix, $named))),
         };
         Field { doc: format!("/// Property `{property}`."), name: AsSnakeCase(property.to_string()).to_string(), typed, built, hidden }
     });
@@ -138,6 +139,14 @@ struct Read<L> {
         }
         word
     }"#;
+    const FLAG: &str = r#"fn flag(&mut self, prefix: &str, name: &str) -> bool {
+        let name = format!("{prefix}{name}");
+        let held = self.held(&name);
+        if let Some(text) = held.as_ref().filter(|text| *text != "true" && *text != "false") {
+            self.faults.push(format!("{name} holds {text:?}, not true or false"));
+        }
+        held.is_some_and(|text| text == "true")
+    }"#;
     const DONE: &str = "fn done<T>(self, found: T) -> Result<T, Unset> {
         if self.faults.is_empty() { Ok(found) } else { Err(Unset(self.faults)) }
     }";
@@ -160,11 +169,18 @@ struct Read<L> {
     let reads = app.needs.values().flat_map(valued).map(|valued| valued.read).chain(app.settings.keys().map(|_| Read::Text)).collect::<Vec<_>>();
     let reading = |form: fn(&Read) -> bool| reads.iter().any(form);
     let ported = reading(|read| matches!(read, Read::Port));
-    let helpers = [(HELD, !entries.is_empty()), (TEXT, reading(|read| matches!(read, Read::Text))), (PORT, ported), (WORD, reading(|read| matches!(read, Read::Word(_)))), (DONE, true)];
+    let helpers = [
+        (HELD, !entries.is_empty()),
+        (TEXT, reading(|read| matches!(read, Read::Text))),
+        (PORT, ported),
+        (WORD, reading(|read| matches!(read, Read::Word(_)))),
+        (FLAG, reading(|read| matches!(read, Read::Flag))),
+        (DONE, true),
+    ];
     let helpers = helpers.into_iter().filter_map(|(helper, read)| read.then_some(helper));
     let words = reads.iter().filter_map(|read| match read {
         Read::Word(member) => Some(*member),
-        Read::Text | Read::Port => None,
+        Read::Text | Read::Port | Read::Flag => None,
     });
     let words = words.collect::<BTreeSet<_>>();
     let hidden = entries.iter().any(|entry| entry.hidden);
