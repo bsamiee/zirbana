@@ -84,6 +84,7 @@ fn files(server: &Server) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Erro
 #[case::postgres(Category::RelationalDatabase, Member::Postgres, 5432, "/var/lib/postgresql")]
 #[case::cache(Category::Cache, Member::Valkey, 6379, "/data")]
 #[case::stream(Category::Stream, Member::Valkey, 6379, "/data")]
+#[case::key_value(Category::KeyValue, Member::Valkey, 6379, "/data")]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, 8333, "/data")]
 fn server_listens_on_its_images_port_and_keeps_its_data_at_one_volume(#[case] category: Category, #[case] member: Member, #[case] port: u16, #[case] volume: &str) -> Outcome {
     let Machine { server, pooler: _ } = machine_of(category, member, PASSWORD)?;
@@ -96,6 +97,7 @@ fn server_listens_on_its_images_port_and_keeps_its_data_at_one_volume(#[case] ca
 #[case::postgres(Category::RelationalDatabase, Member::Postgres, r#"{"exec":["pg_isready","--host=127.0.0.1","--port=5432"]}"#)]
 #[case::cache(Category::Cache, Member::Valkey, r#"{"exec":["valkey-cli","-e","ping"]}"#)]
 #[case::stream(Category::Stream, Member::Valkey, r#"{"exec":["valkey-cli","-e","ping"]}"#)]
+#[case::key_value(Category::KeyValue, Member::Valkey, r#"{"exec":["valkey-cli","-e","ping"]}"#)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, r#"{"http":":8333/healthz"}"#)]
 fn server_is_ready_by_the_probe_its_decision_writes(#[case] category: Category, #[case] member: Member, #[case] ready: &str) -> Outcome {
     assert_eq!(Some(machine_of(category, member, PASSWORD)?.server.ready), stated(ready)?, "{category:?} of {member:?}: {ready}");
@@ -108,6 +110,7 @@ fn server_is_ready_by_the_probe_its_decision_writes(#[case] category: Category, 
 #[case::postgres(Category::RelationalDatabase, Member::Postgres)]
 #[case::cache(Category::Cache, Member::Valkey)]
 #[case::stream(Category::Stream, Member::Valkey)]
+#[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
 fn server_runs_as_its_images_own_user(#[case] category: Category, #[case] member: Member) -> Outcome {
     assert_eq!(machine_of(category, member, PASSWORD)?.server.user, None, "{category:?} of {member:?}");
@@ -120,6 +123,7 @@ fn server_runs_as_its_images_own_user(#[case] category: Category, #[case] member
 #[case::postgres(Category::RelationalDatabase, Member::Postgres, "POSTGRES_PASSWORD")]
 #[case::cache(Category::Cache, Member::Valkey, "VALKEYCLI_AUTH")]
 #[case::stream(Category::Stream, Member::Valkey, "VALKEYCLI_AUTH")]
+#[case::key_value(Category::KeyValue, Member::Valkey, "VALKEYCLI_AUTH")]
 fn server_holds_its_password_in_the_one_variable_its_decision_names(#[case] category: Category, #[case] member: Member, #[case] name: &str) -> Outcome {
     let server = machine_of(category, member, PASSWORD)?.server;
     assert_eq!(variables(&server), BTreeMap::from([(name, PASSWORD)]), "{category:?} of {member:?}");
@@ -135,11 +139,10 @@ fn seaweedfs_holds_its_admin_key_and_its_key_encryption_key() -> Outcome {
     Ok(())
 }
 
-/// Plan section 06.2 row 08, decision 484, and DESIGN 06.5: `RustFS`'s `machine` form waits on phase 10, a `kv` share sits on the stream instance,
-/// and a queue on PostgreSQL's, so none of the three has containers of its own or a secret for the store to draw.
+/// Plan section 06.2 row 08 and DESIGN 06.5: `RustFS`'s `machine` form waits on phase 10, and a queue's share sits on PostgreSQL's instance, so
+/// neither has containers of its own or a secret for the store to draw.
 #[rstest]
 #[case::rustfs(Category::ObjectStorage, Member::Rustfs)]
-#[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::queue(Category::Queue, Member::Postgres)]
 fn category_and_member_with_no_instance_form_have_no_containers_and_read_no_secret(#[case] category: Category, #[case] member: Member) -> Outcome {
     let formed = machine(category, member, &Name::try_new(INSTANCE)?, &kept(PASSWORD));
@@ -153,6 +156,7 @@ fn category_and_member_with_no_instance_form_have_no_containers_and_read_no_secr
 #[case::postgres(Category::RelationalDatabase, Member::Postgres, &[Generated::Password])]
 #[case::cache(Category::Cache, Member::Valkey, &[Generated::Password])]
 #[case::stream(Category::Stream, Member::Valkey, &[Generated::Password])]
+#[case::key_value(Category::KeyValue, Member::Valkey, &[Generated::Password])]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey])]
 fn each_form_names_the_secrets_its_decisions_give_its_containers(#[case] category: Category, #[case] member: Member, #[case] want: &[Generated]) {
     assert_eq!(secrets(category, member), Some(want), "{category:?} of {member:?}");
@@ -163,6 +167,7 @@ fn each_form_names_the_secrets_its_decisions_give_its_containers(#[case] categor
 #[case::postgres(Category::RelationalDatabase, Member::Postgres)]
 #[case::cache(Category::Cache, Member::Valkey)]
 #[case::stream(Category::Stream, Member::Valkey)]
+#[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
 fn a_form_under_secrets_lacking_one_it_reads_has_no_containers(#[case] category: Category, #[case] member: Member) -> Outcome {
     for lacked in secrets(category, member).ok_or(Failure::Unformed)? {
@@ -194,11 +199,13 @@ fn postgres_runs_its_images_server_with_the_settings_of_decision_268_alone() -> 
     Ok(())
 }
 
-/// Decisions 262, 263, and 264: Valkey runs `valkey-server` with its ACL file and folder on `/data`, a cache bounded at 512 MB evicting any key
-/// with no snapshot and no append-only file, and a stream bounded at 1 GB evicting nothing, appending each second, with no snapshot.
+/// Decisions 262, 263, 264, and 484: Valkey runs `valkey-server` with its ACL file and folder on `/data`, a cache bounded at 512 MB evicting any
+/// key with no snapshot and no append-only file, and a stream, and kept key-value data on a server of its own, bounded at 1 GB evicting nothing,
+/// appending each second, with no snapshot.
 #[rstest]
 #[case::cache(Category::Cache, &[("--maxmemory", "512mb"), ("--maxmemory-policy", "allkeys-lru"), ("--save", ""), ("--appendonly", "no")])]
 #[case::stream(Category::Stream, &[("--appendonly", "yes"), ("--appendfsync", "everysec"), ("--maxmemory-policy", "noeviction"), ("--maxmemory", "1gb"), ("--save", "")])]
+#[case::key_value(Category::KeyValue, &[("--appendonly", "yes"), ("--appendfsync", "everysec"), ("--maxmemory-policy", "noeviction"), ("--maxmemory", "1gb"), ("--save", "")])]
 fn valkey_runs_the_settings_of_its_category(#[case] category: Category, #[case] settings: &[(&str, &str)]) -> Outcome {
     let server = machine_of(category, Member::Valkey, PASSWORD)?.server;
     let words = argv(&server);
@@ -244,6 +251,7 @@ fn seaweedfs_runs_one_node_with_the_flags_of_decision_265_alone() -> Outcome {
 #[case::postgres(Category::RelationalDatabase, Member::Postgres, 0)]
 #[case::cache(Category::Cache, Member::Valkey, 1)]
 #[case::stream(Category::Stream, Member::Valkey, 1)]
+#[case::key_value(Category::KeyValue, Member::Valkey, 1)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, 0)]
 fn server_receives_the_files_decision_452_names_and_no_other(#[case] category: Category, #[case] member: Member, #[case] count: usize) -> Outcome {
     assert_eq!(machine_of(category, member, PASSWORD)?.server.uploads.len(), count, "{category:?} of {member:?}");
@@ -253,7 +261,7 @@ fn server_receives_the_files_decision_452_names_and_no_other(#[case] category: C
 /// Decisions 262, 452, and 493: Valkey's ACL file sits at `/data/users.acl`, owned by the image's `valkey`, holding the default user alone under the
 /// SHA-256 of the instance's password, its line ended by a newline.
 #[rstest]
-fn valkey_acl_file_holds_the_default_user_alone_under_the_digest_of_its_password(#[values(Category::Cache, Category::Stream)] category: Category) -> Outcome {
+fn valkey_acl_file_holds_the_default_user_alone_under_the_digest_of_its_password(#[values(Category::Cache, Category::KeyValue, Category::Stream)] category: Category) -> Outcome {
     /// Uid and gid of `valkey`: `groupadd -r -g 999 valkey`, `useradd -r -g valkey -u 999 valkey` (valkey-container `9.2/debian/Dockerfile:92-93`).
     const VALKEY: (u32, u32) = (999, 999);
     /// The file under `PASSWORD`, whose SHA-256 in lowercase hex is, by hand, `printf '%s' 'k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0' | shasum -a 256`.
@@ -269,6 +277,7 @@ fn valkey_acl_file_holds_the_default_user_alone_under_the_digest_of_its_password
 #[case::postgres(Category::RelationalDatabase, Member::Postgres, true)]
 #[case::cache(Category::Cache, Member::Valkey, false)]
 #[case::stream(Category::Stream, Member::Valkey, false)]
+#[case::key_value(Category::KeyValue, Member::Valkey, false)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, false)]
 fn postgres_alone_runs_a_pooler(#[case] category: Category, #[case] member: Member, #[case] pooled: bool) -> Outcome {
     assert_eq!(machine_of(category, member, PASSWORD)?.pooler.is_some(), pooled, "{category:?} of {member:?}");
@@ -331,6 +340,7 @@ fn pgbouncer_auth_file_doubles_each_quote_of_the_password() -> Outcome {
 #[case::postgres(Category::RelationalDatabase, Member::Postgres)]
 #[case::cache(Category::Cache, Member::Valkey)]
 #[case::stream(Category::Stream, Member::Valkey)]
+#[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
 fn a_form_printed_shows_no_secret(#[case] category: Category, #[case] member: Member) -> Outcome {
     #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What `Debug` prints is the behavior under test: no secret in it"))]

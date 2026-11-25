@@ -29,7 +29,7 @@ pub enum Category {
     RelationalDatabase,
     ObjectStorage,
     Cache,
-    /// Key-value data kept and never evicted, whose share sits on the stream instance (decision 484).
+    /// Key-value data kept and never evicted, on an instance of its own that a stream's server settings keep (decision 484).
     KeyValue,
     Queue,
     Stream,
@@ -70,8 +70,7 @@ pub const fn interface(category: Category) -> Interface {
     let (instance, limit, properties) = match category {
         Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
-        Category::Cache => ((category, Member::Valkey), None, CACHE),
-        Category::KeyValue => ((Category::Stream, Member::Valkey), None, CACHE),
+        Category::Cache | Category::KeyValue => ((category, Member::Valkey), None, CACHE),
         Category::Queue => ((Category::RelationalDatabase, Member::Postgres), Some(47), QUEUE),
         Category::Stream => ((category, Member::Valkey), None, QUEUE),
     };
@@ -148,10 +147,12 @@ pub struct Upload {
 
 /// Each member's `machine` form by the category it serves: the secrets its containers read, and its containers under the secrets the store kept.
 ///
-/// A key-value or a queue share sits on another category's instance (decisions 109 and 484), and `RustFS` states no `machine` form yet.
-const FORMS: [(Category, Member, &[Generated], fn(&Name, &BTreeMap<Generated, SecretString>) -> Option<Machine>); 4] = [
+/// A queue's share sits on PostgreSQL's instance (decision 109), kept key-value data runs the stream's server (decision 484), and `RustFS` states
+/// no `machine` form yet.
+const FORMS: [(Category, Member, &[Generated], fn(&Name, &BTreeMap<Generated, SecretString>) -> Option<Machine>); 5] = [
     (Category::RelationalDatabase, Member::Postgres, &[Generated::Password], relational_database::postgres::machine),
     (Category::Cache, Member::Valkey, &[Generated::Password], cache::valkey::machine),
+    (Category::KeyValue, Member::Valkey, &[Generated::Password], stream::valkey::machine),
     (Category::Stream, Member::Valkey, &[Generated::Password], stream::valkey::machine),
     (Category::ObjectStorage, Member::Seaweedfs, &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], object_storage::seaweedfs::machine),
 ];

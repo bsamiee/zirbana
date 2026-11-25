@@ -293,6 +293,7 @@ fn daemon_of_an_environment_runs_under_the_systems_supervisor_unless_it_states_i
 #[rstest]
 #[case::user_under_user_scope(r#","daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]"#, Kind::Daemon, "sync", Field::User, Supervisor::Systemd)]
 #[case::login_under_system_scope(r#","daemons":[{"id":"daemon:sync","command":["sync"],"keep":{"start":"login"}}]"#, Kind::Daemon, "sync", Field::Start, Supervisor::Systemd)]
+#[case::boot_under_user_scope(r#","daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","keep":{"start":"boot"}}]"#, Kind::Daemon, "sync", Field::Start, Supervisor::Systemd)]
 #[case::container_at_login(r#","containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]"#, Kind::Container, "search", Field::Start, Supervisor::Docker)]
 #[case::instance_at_login(r#","instances":[{"part":"cache","id":"instance:sessions","keep":{"start":"login"}}]"#, Kind::Instance, "sessions", Field::Start, Supervisor::Docker)]
 fn field_the_supervisor_of_a_machine_cannot_honor_is_refused(#[case] fields: &str, #[case] kind: Kind, #[case] name: &str, #[case] field: Field, #[case] supervisor: Supervisor) -> Outcome {
@@ -391,12 +392,14 @@ fn bucket_takes_the_form_and_member_its_environment_gives(#[case] zones: &str, #
     Ok(())
 }
 
-/// Decision 110 and SHAPE 03.2: under `hosting: 'vendor'` a category no vendor of the backend offers, or two offer, is refused by each request.
+/// Decisions 110, 450, and 484 and SHAPE 03.2: under `hosting: 'vendor'` a category no vendor of the backend offers, or two offer, is refused by
+/// each request, and kept key-value data is refused as a stream is.
 #[rstest]
 #[case::database_no_vendor_offers("", "", r#""db":{"postgres":{}}"#, "db", By::NoVendor)]
 #[case::queue_on_a_database_no_vendor_offers("", "", r#""jobs":"queue""#, "jobs", By::NoVendor)]
 #[case::cache_no_vendor_offers("", "", r#""sessions":"cache""#, "sessions", By::NoVendor)]
 #[case::stream_no_vendor_offers("", "", r#""events":"stream""#, "events", By::NoVendor)]
+#[case::kv_no_vendor_offers("", "", r#""sessions":"kv""#, "sessions", By::NoVendor)]
 #[case::bucket_two_vendors_offer(ZONE, "", r#""files":{"bucket":{}}"#, "files", By::Vendors)]
 #[case::bucket_beside_a_backup_of_another_vendor("", r#","backup":{"cloudflare.r2":{"bucket":"studio-backup"}}"#, r#""files":{"bucket":{}}"#, "files", By::Vendors)]
 fn category_under_vendor_hosting_with_no_one_vendor_is_refused_by_its_request(#[case] zones: &str, #[case] backup: &str, #[case] needs: &str, #[case] key: &str, #[case] by: By) -> Outcome {
@@ -431,10 +434,12 @@ fn two_forms_or_members_of_one_category_are_refused(#[case] fields: &str, #[case
     Ok(())
 }
 
-/// Decisions 169, 172, and 174 and DESIGN 05: an instance at a vendor's form refuses a `keep`, an `on`, and a `major` it states, since that form
-/// serves its category in place of a member and lacks each, and one that leaves each out is kept.
+/// Decisions 169, 172, and 174 and DESIGN 05: an instance at a vendor's form refuses a `keep`, an `on`, and a `major` it states, whatever values
+/// a stated `keep` holds, since that form serves its category in place of a member and lacks each, and one that leaves each out is kept.
 #[rstest]
 #[case::keep_stated(r#","keep":{"restart":"always"}"#, &[Field::Keep])]
+#[case::keep_of_its_defaults(r#","keep":{"attempts":"unlimited","stop":{"within":"10s"}}"#, &[Field::Keep])]
+#[case::keep_of_no_field(r#","keep":{}"#, &[Field::Keep])]
 #[case::keep_of_a_start_and_a_probe(r#","keep":{"start":"boot","ready":{"tcp":9000}}"#, &[Field::Keep])]
 #[case::keep_of_a_stop_time(r#","keep":{"stop":{"within":"30s"}}"#, &[Field::Keep])]
 #[case::on_stated(r#","on":"machine:web""#, &[Field::On])]
@@ -467,6 +472,22 @@ fn instance_major_the_catalog_does_not_name_is_refused(#[case] part: &str, #[cas
 }
 
 // --- [INSTANCES]
+
+/// Decisions 109 and 484: a `kv()` derives an instance of its own beside a `stream()`'s, so no stream's entries share its memory.
+#[test]
+fn kv_derives_an_instance_of_its_own_beside_a_streams() -> Outcome {
+    let text = document("", &portfolio(r#","needs":{"sessions":"kv","events":"stream"}"#), ONE);
+    let owner = |key: &str| -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: key.parse()? }) };
+    let on_web = || -> Result<Form, Refusal> { Ok(Form::Machine { member: Member::Valkey, on: Id { name: Name::try_new("web")? }, keep: always()? }) };
+    let held = planned(&text)?
+        .map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.category, instance.shares, instance.placed.form)).collect::<Vec<_>>());
+    let want = vec![
+        (Category::KeyValue, vec![Share { owner: owner("sessions")?, kind: ShareKind::Prefix }], on_web()?),
+        (Category::Stream, vec![Share { owner: owner("events")?, kind: ShareKind::Stream }], on_web()?),
+    ];
+    assert_eq!(held, Ok(want), "decision 484: one instance for the `kv()`, one for the `stream()`");
+    Ok(())
+}
 
 /// SHAPE 03.2 and decisions 153 and 154: a second instance whose `serves` names an app holds that app's share, and the derived instance holds the
 /// rest, both on the environment's one machine.

@@ -20,7 +20,7 @@ expression: members
   "zirbana-catalog": {
     "dependencies": 9,
     "files": 11,
-    "lines": 491,
+    "lines": 493,
     "wide_lines": 8,
     "structs": 10,
     "enums": 3,
@@ -145,17 +145,17 @@ expression: members
   },
   "zirbana-resolver": {
     "dependencies": 4,
-    "files": 1,
-    "lines": 458,
-    "wide_lines": 22,
+    "files": 6,
+    "lines": 552,
+    "wide_lines": 20,
     "structs": 6,
     "enums": 3,
     "variants": 9,
     "traits": 0,
     "aliases": 1,
-    "functions": 9,
-    "long_functions": 1,
-    "public": 28
+    "functions": 13,
+    "long_functions": 0,
+    "public": 32
   },
   "zirbana-store": {
     "dependencies": 14,
@@ -174,14 +174,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 27,
     "files": 22,
-    "lines": 10093,
-    "wide_lines": 662,
+    "lines": 10144,
+    "wide_lines": 668,
     "structs": 1,
     "enums": 12,
-    "variants": 53,
+    "variants": 54,
     "traits": 0,
     "aliases": 7,
-    "functions": 601,
+    "functions": 603,
     "long_functions": 1,
     "public": 0
   },

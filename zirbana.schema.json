@@ -1198,8 +1198,15 @@
           "x-zirbana": "identity"
         },
         "keep": {
-          "description": "How it is kept running, which a hosted or embedded form refuses.",
-          "$ref": "#/$defs/Keep"
+          "description": "How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Keep"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "major": {
           "description": "Major version it holds or raises, the one place a writer names a version.",

@@ -148,10 +148,10 @@ pub struct Instance {
     /// Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.
     #[schemars(with = "Option<Vec<Serve>>", length(min = 1))]
     pub serves: Option<NEVec<Serve>> = None,
-    /// How it is kept running, which a hosted or embedded form refuses.
-    #[serde_as(deserialize_as = "Object<Keep>")]
+    /// How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form.
+    #[serde_as(deserialize_as = "Option<Object<Keep>>")]
     #[serde(default)]
-    pub keep: Keep = Keep { start: None, restart: None, .. },
+    pub keep: Option<Keep> = None,
 }
 
 /// Part an instance runs, which a queue is not, since its share sits on PostgreSQL.

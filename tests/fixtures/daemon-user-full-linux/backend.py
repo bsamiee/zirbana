@@ -15,7 +15,7 @@ tools = backend(
                 limits={"memory": "1GiB", "cpus": 2, "files": 4096},
                 after=[net],
                 logs={"maxSize": "100 MB"},
-                keep={"start": "boot", "restart": "always", "attempts": 5, "ready": "notify", "stop": {"signal": "HUP", "within": "45s"}},
+                keep={"start": "login", "restart": "always", "attempts": 5, "ready": "notify", "stop": {"signal": "HUP", "within": "45s"}},
             ),
             net,
         ]

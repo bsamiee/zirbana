@@ -174,6 +174,22 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
     Ok(())
 }
 
+/// Decisions 109 and 484 over the portfolio golden: its `sessions: kv()` takes an instance of its own, a Valkey server apart from both the cache's
+/// and the stream's, beside one instance of each other category its requests name.
+#[rstest]
+fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
+    let share = |key: &str, kind: ShareKind| -> Result<Share, Refusal> { Ok(Share { owner: private("portfolio", key)?, kind }) };
+    let want = sorted(vec![
+        postgres([database("portfolio", "db", &["vector"])?, share("jobs", ShareKind::Queue)?, Share { owner: backend("uploads")?, kind: ShareKind::Queue }]),
+        machine(Category::ObjectStorage, Member::Seaweedfs, [share("files", ShareKind::Bucket)?, share("media", ShareKind::Bucket)?]),
+        machine(Category::Cache, Member::Valkey, [share("cache", ShareKind::Prefix)?]),
+        machine(Category::KeyValue, Member::Valkey, [share("sessions", ShareKind::Prefix)?]),
+        machine(Category::Stream, Member::Valkey, [share("events", ShareKind::Stream)?]),
+    ]);
+    assert_eq!(derived(include_str!("../fixtures/portfolio/document.json"), system)?, Ok(alone(want)), "the portfolio golden on {system:?}");
+    Ok(())
+}
+
 // --- [ACCEPTED]
 
 /// DESIGN 05: categories left out of every app and every environment create nothing.
@@ -310,6 +326,7 @@ enum Need {
     Postgres(Vec<&'static str>),
     Bucket,
     Cache,
+    Kv,
     Stream,
     Queue,
     Shared(&'static str),
@@ -321,6 +338,7 @@ fn need() -> impl Strategy<Value = Need> {
         subsequence(&["vector", "postgis", "pg_partman"][..], 0..=3).prop_map(Need::Postgres),
         Just(Need::Bucket),
         Just(Need::Cache),
+        Just(Need::Kv),
         Just(Need::Stream),
         Just(Need::Queue),
         select(&["uploads", "inbox"][..]).prop_map(Need::Shared),
@@ -333,18 +351,21 @@ fn written(need: &Need) -> String {
         Need::Postgres(extensions) => format!(r#"{{"postgres":{{"extensions":{}}}}}"#, serde_json::Value::from(extensions.clone())),
         Need::Bucket => r#"{"bucket":{}}"#.to_owned(),
         Need::Cache => r#""cache""#.to_owned(),
+        Need::Kv => r#""kv""#.to_owned(),
         Need::Stream => r#""stream""#.to_owned(),
         Need::Queue => r#""queue""#.to_owned(),
         Need::Shared(name) => format!(r#"{{"queue":{{"name":"{name}"}}}}"#),
     }
 }
 
-/// The instance a request lands on and the share it takes there, by the default member of DESIGN 06.1 and the queue's place of decision 109.
+/// The instance a request lands on and the share it takes there, by the default member of DESIGN 06.1, the queue's place of decision 109, and
+/// kept key-value data's instance of its own of decision 484.
 fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Share), Refusal> {
     Ok(match need {
         Need::Postgres(extensions) => ((Category::RelationalDatabase, Member::Postgres), database(app, key, extensions)?),
         Need::Bucket => ((Category::ObjectStorage, Member::Seaweedfs), Share { owner: private(app, key)?, kind: ShareKind::Bucket }),
         Need::Cache => ((Category::Cache, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
+        Need::Kv => ((Category::KeyValue, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Prefix }),
         Need::Stream => ((Category::Stream, Member::Valkey), Share { owner: private(app, key)?, kind: ShareKind::Stream }),
         Need::Queue => ((Category::RelationalDatabase, Member::Postgres), Share { owner: private(app, key)?, kind: ShareKind::Queue }),
         Need::Shared(name) => ((Category::RelationalDatabase, Member::Postgres), Share { owner: backend(name)?, kind: ShareKind::Queue }),
@@ -364,7 +385,7 @@ proptest! {
                 .prop_filter("an app passes each named request once", |needs| {
                     let names = needs.values().filter_map(|need| match need {
                         Need::Shared(name) => Some(*name),
-                        Need::Postgres(_) | Need::Bucket | Need::Cache | Need::Stream | Need::Queue => None,
+                        Need::Postgres(_) | Need::Bucket | Need::Cache | Need::Kv | Need::Stream | Need::Queue => None,
                     }).collect::<Vec<_>>();
                     names.iter().collect::<BTreeSet<_>>().len() == names.len()
                 }),
@@ -400,7 +421,7 @@ proptest! {
             Need::Postgres(_) => Some(57),
             Need::Bucket | Need::Shared(_) => Some(63),
             Need::Queue => Some(47),
-            Need::Cache | Need::Stream => None,
+            Need::Cache | Need::Kv | Need::Stream => None,
         };
         let want = match limit {
             Some(limit) if name.len() + 1 + key.len() > limit => {

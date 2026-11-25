@@ -10,7 +10,7 @@
 //!   `containers: Vec<Container>`, and `daemons: Vec<Daemon>`, beside the vendors slice's `forms`, `members`, and `backup` (decisions [147], [156], [167], [373])
 //! - `Hosting` of `SelfHosted` (`self`) and `Vendor`, and `Scheduling` of `Machine` and `Cluster` (decision [156])
 //! - `Machine { id, capacity: Capacity }`, with `Capacity::Ssh(Ssh { host: Host, user: Option<String> })` beside the vendors slice's forms (decisions [148], [186])
-//! - `Instance { part: Part, id: Id<Instance>, on, major: Option<NonZero<u16>>, serves: Option<NEVec<Serve>>, keep: Keep }`, `Part` of `Postgres`, `Bucket`, `Cache`, and
+//! - `Instance { part: Part, id: Id<Instance>, on, major: Option<NonZero<u16>>, serves: Option<NEVec<Serve>>, keep: Option<Keep> }`, `Part` of `Postgres`, `Bucket`, `Cache`, and
 //!   `Stream`, and `Serve` of `App(Id<App>)` and `Shared(Name)` (decisions [153], [171] to [174], [371], [373])
 //! - `Place { process: ProcessReference, machine: Id<Machine> }`, `Route { zone: ZoneId, target: Target, subdomain: Option<Domain>, path: Option<HttpPath> }`, `Target` of
 //!   `Process(ProcessReference)` and `Container(Id<Container>)`, and `Set { app: Id<App>, values: BTreeMap<Key, String> }` (decisions [146], [150] to [152], [176])
@@ -173,7 +173,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
                 id: Id { name: Name::try_new("main")? },
                 on: Some(machine("box")?),
                 major: NonZero::new(19),
-                keep: Keep { stop: Stop { within: Duration::try_from(1.minute())?, .. }, ..Keep::default() },
+                keep: Some(Keep { stop: Stop { within: Duration::try_from(1.minute())?, .. }, ..Keep::default() }),
                 ..
             },
             Instance { part: Part::Postgres, id: Id { name: Name::try_new("jobs")? }, serves: Some(nev![Serve::App(app("resize")?), Serve::Shared(Name::try_new("uploads")?)]), .. },

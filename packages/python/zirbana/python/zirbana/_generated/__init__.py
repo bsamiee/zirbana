@@ -347,7 +347,7 @@ class Instance(TypedDict):
     id: InstanceId
     """Identity of this instance: `instance:` and the name its writer chose, its part no part of it."""
     keep: NotRequired[Keep | None]
-    """How it is kept running, which a hosted or embedded form refuses."""
+    """How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form."""
     major: NotRequired[int | None]
     """Major version it holds or raises, the one place a writer names a version."""
     on: NotRequired[MachineId | None]
@@ -769,7 +769,7 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
     Args:
         part: Part it runs, by the word of its request's builder.
         name: Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
-        keep: How it is kept running, which a hosted or embedded form refuses.
+        keep: How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form.
         major: Major version it holds or raises, the one place a writer names a version.
         on: Machine of its environment it runs on, where it runs on its environment's own otherwise.
         serves: Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.

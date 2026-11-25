@@ -432,11 +432,6 @@ fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
 }
 
 #[rstest]
-#[case::boot_under_user_scope_left_out(
-    r#","keep":{"start":"boot"}"#,
-    Field::Start,
-    |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
-)]
 #[case::count_of_one_attempt(
     r#","keep":{"attempts":1}"#,
     Field::Attempts,
@@ -511,10 +506,13 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
     r#","user":"backup","keep":{"start":"boot"}"#,
     vec![(Field::Start, Supervisor::Launchd), (Field::User, Supervisor::Launchd)]
 )]
-#[case::boot_and_user_on_linux(Os::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::User, Supervisor::Systemd)])]
+#[case::boot_and_user_on_linux(Os::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Systemd), (Field::User, Supervisor::Systemd)])]
 #[case::login_under_system_scope_on_a_mac(Os::Macos, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Launchd)])]
 #[case::login_under_system_scope_on_linux(Os::Linux, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Systemd)])]
+#[case::boot_under_user_scope_left_out_on_a_mac(Os::Macos, r#","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Launchd)])]
+#[case::boot_under_user_scope_left_out_on_linux(Os::Linux, r#","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Systemd)])]
 #[case::boot_under_stated_user_scope_on_a_mac(Os::Macos, r#","scope":"user","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Launchd)])]
+#[case::boot_under_stated_user_scope_on_linux(Os::Linux, r#","scope":"user","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Systemd)])]
 #[case::request_that_names_no_port_on_a_mac(Os::Macos, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Launchd)])]
 #[case::request_that_names_no_port_on_linux(Os::Linux, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Systemd)])]
 #[case::memory_and_processors_beside_open_files_on_a_mac(
@@ -539,7 +537,7 @@ fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] sy
 
 #[rstest]
 #[case::on_a_mac(Os::Macos, Supervisor::Launchd, vec![Field::Start, Field::Attempts])]
-#[case::on_linux(Os::Linux, Supervisor::Systemd, Vec::new())]
+#[case::on_linux(Os::Linux, Supervisor::Systemd, vec![Field::Start])]
 fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] system: Os, #[case] supervisor: Supervisor, #[case] sync_faults: Vec<Field>) -> Outcome {
     let local = r#"{
         "containers":[
@@ -594,14 +592,15 @@ fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[cas
 // --- [PROPERTIES]
 
 proptest! {
-    /// On Linux every daemon that names no user and starts at no login under system scope resolves, with its scope and each `keep` field it
-    /// states as stated, and each one it leaves out at its default: a start at login under user scope and at boot under system scope.
+    /// On Linux every daemon that names no user, starts at no boot under user scope, and at no login under system scope resolves, with its scope
+    /// and each `keep` field it states as stated, and each one it leaves out at its default: a start at login under user scope and at boot under
+    /// system scope. A boot under user scope is drawn by no case, since systemd refuses it as launchd does (decision 480).
     #[test]
     fn every_daemon_naming_no_user_resolves_on_linux_as_it_states(
         ((scope, unstated), start) in prop_oneof![
             (
                 select(&[(None, Start::Login), (Some(("user", Scope::User)), Start::Login)][..]),
-                option::of(select(&[("boot", Start::Boot), ("login", Start::Login), ("manual", Start::Manual)][..])),
+                option::of(select(&[("login", Start::Login), ("manual", Start::Manual)][..])),
             ),
             (Just((Some(("system", Scope::System)), Start::Boot)), option::of(select(&[("boot", Start::Boot), ("manual", Start::Manual)][..]))),
         ],

@@ -308,7 +308,7 @@ export type Image = {
 export type Instance = {
     /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it. */
     readonly id: `instance:${string}`;
-    /** How it is kept running, which a hosted or embedded form refuses. */
+    /** How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form. */
     readonly keep?: Keep;
     /** Major version it holds or raises, the one place a writer names a version. */
     readonly major?: number;
@@ -787,7 +787,7 @@ export function environment(name: string, options: {
  * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
  */
 export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof stream, name: string, options: {
-    /** How it is kept running, which a hosted or embedded form refuses. */
+    /** How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form. */
     readonly keep?: Keep;
     /** Major version it holds or raises, the one place a writer names a version. */
     readonly major?: number;
