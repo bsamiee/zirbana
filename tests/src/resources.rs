@@ -44,7 +44,7 @@ fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<
         ],
         settings: vec![setting("apiUrl", "ZIRBANA_API_URL", false)?, setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?, setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?],
     };
-    assert_eq!(written(&app), include_str!("../fixtures/portfolio/resources.ts"), "decisions [293], [297], [376], [496], [500] to [502], every category and both settings");
+    assert_eq!(written(&app)?, include_str!("../fixtures/portfolio/resources.ts"), "decisions [293], [297], [376], [496], [500] to [502], every category and both settings");
     Ok(())
 }
 
@@ -52,24 +52,29 @@ fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<
 fn process_of_another_app_gives_its_host_and_port_and_no_fixture() -> Result<(), Box<dyn core::error::Error>> {
     let api = Need { key: Key::try_new("api")?, needed: Needed::Process, variables: vec![(Property::Host, "ZIRBANA_API_HOST".to_owned()), (Property::Port, "ZIRBANA_API_PORT".to_owned())] };
     let app = App { name: Name::try_new("web")?, needs: vec![api], settings: vec![setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?] };
-    assert_eq!(written(&app), include_str!("../fixtures/resources-process.ts"), "decision [533], with no secret to hide");
+    assert_eq!(written(&app)?, include_str!("../fixtures/resources-process.ts"), "decision [533], with no secret to hide");
     Ok(())
 }
 
 #[test]
 fn app_without_needs_or_settings_reads_no_variable() -> Result<(), Box<dyn core::error::Error>> {
     let app = App { name: Name::try_new("portfolio")?, needs: Vec::new(), settings: Vec::new() };
-    assert_eq!(written(&app), include_str!("../fixtures/app/resources.ts"), "the identity and source alone");
+    assert_eq!(written(&app)?, include_str!("../fixtures/app/resources.ts"), "the identity and source alone");
     Ok(())
 }
 
-/// What Node prints of a golden file's `resources()` under these variables and no other of the engine's: its record as `JSON.stringify` writes it beside one
-/// secret read as plain text, or the message it fails with.
+/// What Node prints of a golden file's `resources()` under these variables and no other of the engine's: its record as `JSON.stringify` writes it beside
+/// one read of it, which may call `inspect` of `node:util`, or the message it fails with.
 fn ran(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
     const RUN: &str = r#"
 const [file, read] = process.argv.slice(1);
-const { resources } = await import(file);
-try { const found = resources(); process.stdout.write(`${JSON.stringify(found)} ${new Function("found", `return ${read}`)(found)}`); } catch (error) { process.stdout.write(error.message); }
+const [{ resources }, { inspect }] = await Promise.all([import(file), import("node:util")]);
+try {
+    const found = resources();
+    process.stdout.write(`${JSON.stringify(found)} ${new Function("found", "inspect", `return ${read}`)(found, inspect)}`);
+} catch (error) {
+    process.stdout.write(error.message);
+}
 "#;
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(golden);
     let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
@@ -97,52 +102,54 @@ fn file_reads_a_port_as_a_number_and_hides_no_value_without_a_secret() -> io::Re
     Ok(())
 }
 
+/// Every variable of app `portfolio`'s golden file, each secret holding `hush`, which no printed form of a record may show.
+const PORTFOLIO: [(&str, &str); 41] = [
+    ("ZIRBANA_API_URL", "https://api.example.com"),
+    ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
+    ("ZIRBANA_CACHE_PASSWORD", "hush-cache"),
+    ("ZIRBANA_CACHE_PORT", "6380"),
+    ("ZIRBANA_CACHE_PREFIX", "portfolio.cache:"),
+    ("ZIRBANA_CACHE_URL", "redis://portfolio.cache:hush-cache@127.0.0.1:6380"),
+    ("ZIRBANA_CACHE_USER", "portfolio.cache"),
+    ("ZIRBANA_DB_DATABASE", "portfolio_db"),
+    ("ZIRBANA_DB_HOST", "127.0.0.1"),
+    ("ZIRBANA_DB_PASSWORD", "hush-db"),
+    ("ZIRBANA_DB_POOL_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db"),
+    ("ZIRBANA_DB_PORT", "5432"),
+    ("ZIRBANA_DB_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db"),
+    ("ZIRBANA_DB_USER", "portfolio_db"),
+    ("ZIRBANA_EVENTS_NAME", "portfolio.events"),
+    ("ZIRBANA_EVENTS_STORE", "valkey"),
+    ("ZIRBANA_EVENTS_URL", "redis://e:hush-events@127.0.0.1:6381"),
+    ("ZIRBANA_FILES_ACCESS_KEY_ID", "fk"),
+    ("ZIRBANA_FILES_BUCKET", "portfolio-files"),
+    ("ZIRBANA_FILES_ENDPOINT", "http://127.0.0.1:8333"),
+    ("ZIRBANA_FILES_REGION", "us-east-1"),
+    ("ZIRBANA_FILES_SECRET_ACCESS_KEY", "hush-files"),
+    ("ZIRBANA_JOBS_NAME", "portfolio_jobs"),
+    ("ZIRBANA_JOBS_STORE", "postgres"),
+    ("ZIRBANA_JOBS_URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"),
+    ("ZIRBANA_LOG_LEVEL", "warn"),
+    ("ZIRBANA_MEDIA_ACCESS_KEY_ID", "mk"),
+    ("ZIRBANA_MEDIA_BUCKET", "portfolio-media"),
+    ("ZIRBANA_MEDIA_ENDPOINT", "http://127.0.0.1:8333"),
+    ("ZIRBANA_MEDIA_REGION", "us-east-1"),
+    ("ZIRBANA_MEDIA_SECRET_ACCESS_KEY", "hush-media"),
+    ("ZIRBANA_SESSIONS_HOST", "127.0.0.1"),
+    ("ZIRBANA_SESSIONS_PASSWORD", "hush-sessions"),
+    ("ZIRBANA_SESSIONS_PORT", "6382"),
+    ("ZIRBANA_SESSIONS_PREFIX", "portfolio.sessions:"),
+    ("ZIRBANA_SESSIONS_URL", "redis://s:hush-sessions@127.0.0.1:6382"),
+    ("ZIRBANA_SESSIONS_USER", "portfolio.sessions"),
+    ("ZIRBANA_STRIPE_KEY", "sk_test_hush"),
+    ("ZIRBANA_UPLOADS_NAME", "uploads"),
+    ("ZIRBANA_UPLOADS_STORE", "postgres"),
+    ("ZIRBANA_UPLOADS_URL", "postgresql://u:hush-uploads@127.0.0.1:5432/queue"),
+];
+
 #[test]
 fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::Result<()> {
-    let variables = [
-        ("ZIRBANA_API_URL", "https://api.example.com"),
-        ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
-        ("ZIRBANA_CACHE_PASSWORD", "cp"),
-        ("ZIRBANA_CACHE_PORT", "6380"),
-        ("ZIRBANA_CACHE_PREFIX", "portfolio.cache:"),
-        ("ZIRBANA_CACHE_URL", "redis://portfolio.cache:cp@127.0.0.1:6380"),
-        ("ZIRBANA_CACHE_USER", "portfolio.cache"),
-        ("ZIRBANA_DB_DATABASE", "portfolio_db"),
-        ("ZIRBANA_DB_HOST", "127.0.0.1"),
-        ("ZIRBANA_DB_PASSWORD", "dp"),
-        ("ZIRBANA_DB_POOL_URL", "postgresql://portfolio_db:dp@127.0.0.1:6432/portfolio_db"),
-        ("ZIRBANA_DB_PORT", "5432"),
-        ("ZIRBANA_DB_URL", "postgresql://portfolio_db:dp@127.0.0.1:5432/portfolio_db"),
-        ("ZIRBANA_DB_USER", "portfolio_db"),
-        ("ZIRBANA_EVENTS_NAME", "portfolio.events"),
-        ("ZIRBANA_EVENTS_STORE", "valkey"),
-        ("ZIRBANA_EVENTS_URL", "redis://e:ep@127.0.0.1:6381"),
-        ("ZIRBANA_FILES_ACCESS_KEY_ID", "fk"),
-        ("ZIRBANA_FILES_BUCKET", "portfolio-files"),
-        ("ZIRBANA_FILES_ENDPOINT", "http://127.0.0.1:8333"),
-        ("ZIRBANA_FILES_REGION", "us-east-1"),
-        ("ZIRBANA_FILES_SECRET_ACCESS_KEY", "fs"),
-        ("ZIRBANA_JOBS_NAME", "portfolio_jobs"),
-        ("ZIRBANA_JOBS_STORE", "postgres"),
-        ("ZIRBANA_JOBS_URL", "postgresql://j:jp@127.0.0.1:5432/queue"),
-        ("ZIRBANA_LOG_LEVEL", "warn"),
-        ("ZIRBANA_MEDIA_ACCESS_KEY_ID", "mk"),
-        ("ZIRBANA_MEDIA_BUCKET", "portfolio-media"),
-        ("ZIRBANA_MEDIA_ENDPOINT", "http://127.0.0.1:8333"),
-        ("ZIRBANA_MEDIA_REGION", "us-east-1"),
-        ("ZIRBANA_MEDIA_SECRET_ACCESS_KEY", "ms"),
-        ("ZIRBANA_SESSIONS_HOST", "127.0.0.1"),
-        ("ZIRBANA_SESSIONS_PASSWORD", "sp"),
-        ("ZIRBANA_SESSIONS_PORT", "6382"),
-        ("ZIRBANA_SESSIONS_PREFIX", "portfolio.sessions:"),
-        ("ZIRBANA_SESSIONS_URL", "redis://s:sp@127.0.0.1:6382"),
-        ("ZIRBANA_SESSIONS_USER", "portfolio.sessions"),
-        ("ZIRBANA_STRIPE_KEY", "sk_test"),
-        ("ZIRBANA_UPLOADS_NAME", "uploads"),
-        ("ZIRBANA_UPLOADS_STORE", "postgres"),
-        ("ZIRBANA_UPLOADS_URL", "postgresql://u:up@127.0.0.1:5432/queue"),
-    ];
-    let found = ran("portfolio/resources.ts", &variables, "[found.db.poolUrl, found.files.secretAccessKey, found.stripeKey].join(' ')")?;
+    let found = ran("portfolio/resources.ts", &PORTFOLIO, "[found.db.poolUrl, found.files.secretAccessKey, found.stripeKey].join(' ')")?;
     let want = [
         r#"{"cache":{"host":"127.0.0.1","port":6380,"user":"portfolio.cache","prefix":"portfolio.cache:","password":"<hidden>","url":"<hidden>"},"#,
         r#""db":{"host":"127.0.0.1","port":5432,"user":"portfolio_db","database":"portfolio_db","password":"<hidden>","url":"<hidden>","poolUrl":"<hidden>"},"#,
@@ -153,9 +160,17 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::R
         r#""requestChecksumCalculation":"WHEN_REQUIRED","secretAccessKey":"<hidden>"},"#,
         r#""sessions":{"host":"127.0.0.1","port":6382,"user":"portfolio.sessions","prefix":"portfolio.sessions:","password":"<hidden>","url":"<hidden>"},"#,
         r#""uploads":{"store":"postgres","name":"uploads","url":"<hidden>"},"apiUrl":"https://api.example.com","logLevel":"warn","stripeKey":"<hidden>"} "#,
-        "postgresql://portfolio_db:dp@127.0.0.1:6432/portfolio_db fs sk_test",
+        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db hush-files sk_test_hush",
     ];
     assert_eq!(found, want.concat(), "decision [500]: each password, URL, secret key, and secret setting, and no other value");
+    Ok(())
+}
+
+#[test]
+fn record_printed_by_inspect_shows_each_secret_as_a_getter() -> io::Result<()> {
+    let printed = ran("portfolio/resources.ts", &PORTFOLIO, "inspect(found, { depth: null })")?;
+    assert!(!printed.contains("hush"), "decision [500]: Node's default text form of a record shows no secret: {printed}");
+    assert!(printed.contains("password: [Getter]") && printed.contains("bucket: 'portfolio-files'"), "the record printed whole: {printed}");
     Ok(())
 }
 
@@ -211,8 +226,28 @@ fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
     "/repo/apps/portfolio/src"
 )]
 #[case::root_above_the_app(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "../.." } }"#)], "/repo/apps/portfolio")]
+#[case::empty_config(&[("/repo/apps/portfolio/tsconfig.json", "")], "/repo/apps/portfolio")]
+#[case::config_of_a_comment_alone(&[("/repo/apps/portfolio/tsconfig.json", "// built by tsc\n")], "/repo/apps/portfolio")]
+#[case::options_of_null(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "compilerOptions": null }"#)], "/repo/apps/portfolio")]
+#[case::root_of_null_over_the_extended(
+    &[
+        ("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "./base.json", "compilerOptions": { "rootDir": null } }"#),
+        ("/repo/apps/portfolio/base.json", r#"{ "compilerOptions": { "rootDir": "lib" } }"#),
+    ],
+    "/repo/apps/portfolio"
+)]
+#[case::configs_sharing_a_base_that_states_no_root(
+    &[
+        ("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": ["./src.json", "./a.json", "./b.json"] }"#),
+        ("/repo/apps/portfolio/src.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#),
+        ("/repo/apps/portfolio/a.json", r#"{ "extends": "./base.json" }"#),
+        ("/repo/apps/portfolio/b.json", r#"{ "extends": "./base.json" }"#),
+        ("/repo/apps/portfolio/base.json", r#"{ "compilerOptions": { "strict": true } }"#),
+    ],
+    "/repo/apps/portfolio/src"
+)]
 fn file_sits_in_the_deepest_root_of_every_config(#[case] files: &[(&str, &str)], #[case] folder: &str) -> Result<(), CodegenError> {
-    assert_eq!(placed(files)?, Path::new(folder).join("zirbana/resources.ts"), "decision [344], open row [119]");
+    assert_eq!(placed(files)?, Path::new(folder).join("zirbana/resources.ts"), "decision [344], open row [119], each folder as `tsc --showConfig` of TypeScript 7.1 gives it");
     Ok(())
 }
 

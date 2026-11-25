@@ -81,7 +81,7 @@ expression: members
   "zirbana-codegen": {
     "dependencies": 13,
     "files": 11,
-    "lines": 2212,
+    "lines": 2236,
     "wide_lines": 164,
     "structs": 17,
     "enums": 18,
@@ -231,14 +231,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 24,
-    "lines": 11963,
+    "lines": 11998,
     "wide_lines": 858,
     "structs": 4,
     "enums": 14,
     "variants": 65,
     "traits": 0,
     "aliases": 8,
-    "functions": 722,
+    "functions": 723,
     "long_functions": 1,
     "long_files": 13,
     "public": 0

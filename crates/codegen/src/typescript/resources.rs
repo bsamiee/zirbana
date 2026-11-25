@@ -5,17 +5,21 @@
 //! nothing (decision 496), reads variables through `globalThis` (decision 293), and builds each record holding a password, a URL, a key, or a secret
 //! with that field an enumerable getter over a prototype whose `toJSON` writes `<hidden>` (decision 500).
 
-use core::iter;
+use core::cmp::Reverse;
+use core::fmt;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{io, slice};
 
+use genco::lang::js;
+use genco::quote;
+use genco::tokens::quoted;
 use heck::{AsLowerCamelCase, AsUpperCamelCase};
 use jsonc_parser::ParseOptions;
 use serde::Deserialize;
-use serde_json::Value;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_catalog::{Category, Property, secret};
+use zirbana_catalog::{Category, Member, Property, secret};
 
 use crate::{App, CodegenError, Need, Needed};
 
@@ -23,47 +27,54 @@ use crate::{App, CodegenError, Need, Needed};
 enum Held<'app> {
     Text(&'app str),
     Port(&'app str),
-    Word(&'app str, String),
+    Word(&'app str, Member),
     Literal(&'static str),
 }
 
 /// A field of a record: its name, what it holds, and whether a printed record hides it.
 struct Field<'app> {
-    name: String,
+    name: Cow<'app, str>,
     held: Held<'app>,
     hidden: bool,
 }
 
 impl Field<'_> {
     /// The field's type in its interface, a word of its member being the interface's parameter `Store`.
-    const fn typed(&self) -> &'static str {
+    fn typed(&self) -> js::Tokens {
         match self.held {
-            Held::Text(_) => "string",
-            Held::Port(_) => "number",
-            Held::Word(_, _) => "Store",
-            Held::Literal(literal) => literal,
+            Held::Text(_) => quote!(string),
+            Held::Port(_) => quote!(number),
+            Held::Word(_, _) => quote!(Store),
+            Held::Literal(literal) => quote!($literal),
         }
     }
 
     /// The expression `resources()` builds the field by.
-    fn read(&self) -> String {
-        match &self.held {
-            Held::Text(variable) => format!("text({variable:?})"),
-            Held::Port(variable) => format!("port({variable:?})"),
-            Held::Word(variable, word) => format!("word({variable:?}, {word:?})"),
-            Held::Literal(literal) => (*literal).to_owned(),
+    fn read(&self) -> js::Tokens {
+        match self.held {
+            Held::Text(variable) => quote!(text($(quoted(variable)))),
+            Held::Port(variable) => quote!(port($(quoted(variable)))),
+            Held::Word(variable, member) => quote!(word($(quoted(variable)), $(quoted(member.to_string())))),
+            Held::Literal(literal) => quote!($literal),
         }
     }
 }
 
-/// A key's record: the interface it takes, its category's or a process's (decision 496), that interface as `Resources` types the key, with its
-/// member's word as `Store` where a field holds one, each field, and the request a fixture takes, which a process holds none of.
+/// A key's record: the interface it takes, its category's or a process's (decision 496), and each field.
 struct Record<'app> {
-    key: String,
+    key: &'app str,
     interface: String,
-    typed: String,
     fields: Vec<Field<'app>>,
-    request: Option<&'app Value>,
+}
+
+impl Record<'_> {
+    /// The member whose word a field holds, which the interface takes as its parameter `Store` and `Resources` passes.
+    fn word(&self) -> Option<Member> {
+        self.fields.iter().find_map(|field| match field.held {
+            Held::Word(_, member) => Some(member),
+            Held::Text(_) | Held::Port(_) | Held::Literal(_) => None,
+        })
+    }
 }
 
 /// Each field by its property in the case a client's option names it (`accessKeyId`), then a bucket's path-style addressing and the checksum
@@ -71,19 +82,18 @@ struct Record<'app> {
 impl<'app> From<&'app Need> for Record<'app> {
     fn from(value: &'app Need) -> Self {
         const ADDRESSED: [(&str, &str); 2] = [("forcePathStyle", "true"), ("requestChecksumCalculation", r#""WHEN_REQUIRED""#)];
-        let (category, worded, request, addressed) = match &value.needed {
-            Needed::Share { category: category @ Category::ObjectStorage, member, request } => (Some(*category), Some(member.to_string()), Some(request), ADDRESSED.as_slice()),
-            Needed::Share {
-                category: category @ (Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy),
-                member,
-                request,
-            } => (Some(*category), Some(member.to_string()), Some(request), [].as_slice()),
-            Needed::Process => (None, None, None, [].as_slice()),
+        let shared = match &value.needed {
+            Needed::Share { category, member, request: _ } => Some((*category, *member)),
+            Needed::Process => None,
+        };
+        let literals: &[_] = match shared {
+            Some((Category::ObjectStorage, _)) => &ADDRESSED,
+            Some((Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy, _)) | None => &[],
         };
         let read = value.variables.iter().map(|(property, variable)| {
-            let held = match (property, &worded) {
+            let held = match (property, shared) {
                 (Property::Port, _) => Held::Port(variable),
-                (Property::Store, Some(word)) => Held::Word(variable, word.clone()),
+                (Property::Store, Some((_, member))) => Held::Word(variable, member),
                 (
                     Property::Store
                     | Property::Host
@@ -102,19 +112,19 @@ impl<'app> From<&'app Need> for Record<'app> {
                     _,
                 ) => Held::Text(variable),
             };
-            Field { name: AsLowerCamelCase(property.to_string()).to_string(), held, hidden: secret(*property) }
+            Field { name: AsLowerCamelCase(property.to_string()).to_string().into(), held, hidden: secret(*property) }
         });
-        let fields = read.chain(addressed.iter().map(|(name, literal)| Field { name: (*name).to_owned(), held: Held::Literal(literal), hidden: false })).collect::<Vec<_>>();
-        let interface = category.map_or_else(|| "Process".to_owned(), |category| AsUpperCamelCase(category.to_string()).to_string());
-        let stored = worded.filter(|_| value.variables.iter().any(|(property, _)| *property == Property::Store));
-        let typed = stored.map_or_else(|| interface.clone(), |stored| format!("{interface}<{stored:?}>"));
-        Self { key: value.key.to_string(), interface, typed, fields, request }
+        let fields = read.chain(literals.iter().map(|(name, literal)| Field { name: Cow::Borrowed(name), held: Held::Literal(literal), hidden: false })).collect();
+        let interface = shared.map_or_else(|| "Process".to_owned(), |(category, _)| AsUpperCamelCase(category.to_string()).to_string());
+        Self { key: value.key.as_ref(), interface, fields }
     }
 }
 
 /// The file of `app`, byte for byte: its header, each helper a field reads, each interface, `Resources`, `resources()`, and `fixtures`.
-#[must_use]
-pub fn written(app: &App) -> String {
+///
+/// # Errors
+/// `genco`'s, where it refuses the tokens as a stream it cannot format.
+pub fn written(app: &App) -> Result<String, fmt::Error> {
     // Variables at their one source, which Node, Bun, and Deno each expose, read with no type of `@types/node` (decision 293).
     const ENV: &str = "const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;";
     // A record whose secret fields are enumerable getters over a prototype whose `toJSON` hides them, which Node, Bun, and Deno print as `[Getter]`
@@ -127,121 +137,143 @@ pub fn written(app: &App) -> String {
 
 const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
     Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);"#;
-    /// The body of an interface of these members, each a name and its type, one to a line, or `{}` for none.
-    fn members(members: impl IntoIterator<Item = (String, String)>) -> String {
-        match &members.into_iter().map(|(name, typed)| format!("readonly {name}: {typed};")).collect::<Vec<_>>() {
-            [] => "{}".to_owned(),
-            lines => format!("{{\n    {}\n}}", lines.join("\n    ")),
-        }
-    }
-    /// `resources()`: each helper a field reads, written where one does, since a consumer's `noUnusedLocals` refuses an unread one, the record of
-    /// every key and setting, and the one failure naming each variable it refused.
-    fn body(app: &App, records: &[Record<'_>], settings: &[Field<'_>], every: &[&Field<'_>]) -> String {
-        const READ: &str = "    const refused: string[] = [];
+    // The helpers of `resources()`, each indented as its body sits: `read` beneath every other, then each a field reads, written where one does,
+    // since a consumer's `noUnusedLocals` refuses an unread one.
+    const READ: &str = "const refused: string[] = [];
     const read = (name: string): string | undefined => {
         const value = env[name];
         if (value === undefined) refused.push(`${name} is not set`);
         return value;
     };";
-        const TEXT: &str = r#"    const text = (name: string): string => read(name) ?? "";"#;
-        const PORT: &str = "    const port = (name: string): number => {
+    const TEXT: &str = r#"const text = (name: string): string => read(name) ?? "";"#;
+    const PORT: &str = "const port = (name: string): number => {
         const value = read(name);
         if (value !== undefined && !(/^[1-9][0-9]{0,4}$/.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
         return Number(value);
     };";
-        const WORD: &str = "    const word = <Word extends string>(name: string, word: Word): Word => {
+    const WORD: &str = "const word = <Word extends string>(name: string, word: Word): Word => {
         const value = read(name);
         if (value !== undefined && value !== word) refused.push(`${name} holds ${JSON.stringify(value)}, not ${JSON.stringify(word)}`);
         return word;
     };";
-        /// A record of these fields, each a name, its expression, and whether it is hidden: an object, or `sealed` over its open fields and its
-        /// hidden ones, each open field after `before` and the last before `after`, the hidden ones on one line.
-        fn record(fields: impl IntoIterator<Item = (String, String, bool)>, before: &str, after: &str) -> String {
-            let object = |listed: &[(String, String, bool)], opening: &str, closing: &str| match listed {
-                [] => "{}".to_owned(),
-                listed => format!("{{{}{closing}}}", listed.iter().map(|(name, read, _)| format!("{opening}{name}: {read}")).collect::<Vec<_>>().join(",")),
-            };
-            let (hidden, open) = fields.into_iter().partition::<Vec<_>, _>(|(_, _, hidden)| *hidden);
-            match &hidden {
-                [] => object(&open, before, after),
-                hidden => format!("sealed({}, {})", object(&open, before, after), object(hidden, " ", " ")),
-            }
+    /// A block of these lines, one to a line, or `{}` for none.
+    fn block(lines: impl IntoIterator<Item = js::Tokens>) -> js::Tokens {
+        match &lines.into_iter().collect::<Vec<_>>() {
+            [] => quote!({}),
+            lines => quote! {
+                {
+                    $(for line in lines => $line$['\r'])
+                }
+            },
         }
-        if every.is_empty() {
-            return "(): Resources => ({});".to_owned();
+    }
+    /// A record of these entries, each a name, its expression, and whether it is hidden: an object, or `sealed` over its open entries and its
+    /// hidden ones, the open ones one to a line where `lined`.
+    fn literal<'name>(entries: impl IntoIterator<Item = (&'name str, js::Tokens, bool)>, lined: bool) -> js::Tokens {
+        let object = |listed: &[(&str, js::Tokens, bool)], apart: bool| match listed {
+            [] => quote!({}),
+            listed if apart => block(listed.iter().map(|(name, read, _)| quote!($(*name): $read,))),
+            listed => quote!({ $(for (name, read, _) in listed join (, ) => $(*name): $read) }),
+        };
+        let (hidden, open) = entries.into_iter().partition::<Vec<_>, _>(|(_, _, hidden)| *hidden);
+        let open = object(&open, lined);
+        match &hidden {
+            [] => open,
+            hidden => quote!(sealed($open, $(object(hidden, false)))),
         }
-        let reads = |form: fn(&Held<'_>) -> bool| every.iter().any(|field| form(&field.held));
-        let forms = [(TEXT, reads(|held| matches!(held, Held::Text(_)))), (PORT, reads(|held| matches!(held, Held::Port(_)))), (WORD, reads(|held| matches!(held, Held::Word(_, _))))];
-        let forms = forms.into_iter().filter_map(|(form, read)| read.then_some(form)).collect::<Vec<_>>();
-        let found = records.iter().map(|need| (need.key.clone(), record(need.fields.iter().map(|field| (field.name.clone(), field.read(), field.hidden)), " ", " "), false));
-        let found = record(found.chain(settings.iter().map(|field| (field.name.clone(), field.read(), field.hidden))), "\n        ", ",\n    ");
-        let name = &app.name;
-        let refused = format!("throw new Error(`app {name} cannot read its resources: ${{refused.join(\", \")}}: start it with \\`zirbana exec {name} -- <command>\\``);");
-        format!("(): Resources => {{\n{READ}\n{}\n    const found: Resources = {found};\n    if (refused.length > 0) {refused}\n    return found;\n}};", forms.join("\n"))
     }
     let records = app.needs.iter().map(Record::from).collect::<Vec<_>>();
-    let settings = app.settings.iter().map(|setting| Field { name: setting.key.to_string(), held: Held::Text(&setting.variable), hidden: setting.secret }).collect::<Vec<_>>();
+    let settings = app.settings.iter().map(|setting| Field { name: setting.key.as_ref().into(), held: Held::Text(&setting.variable), hidden: setting.secret }).collect::<Vec<_>>();
     let every = records.iter().flat_map(|record| &record.fields).chain(&settings).collect::<Vec<_>>();
-    let header = format!("// Generated by zirbana from the declaration of app `{}` at each command that starts from the definition: change the declaration, never this file.", app.name);
-    let reading = (!every.is_empty()).then_some(ENV.to_owned());
-    let sealing = every.iter().any(|field| field.hidden).then_some(SEALED.to_owned());
+    let reads = |form: fn(&Held<'_>) -> bool| every.iter().any(|field| form(&field.held));
+    let helpers = [(TEXT, reads(|held| matches!(held, Held::Text(_)))), (PORT, reads(|held| matches!(held, Held::Port(_)))), (WORD, reads(|held| matches!(held, Held::Word(_, _))))];
+    let helpers = helpers.into_iter().filter_map(|(helper, read)| read.then_some(helper));
     // One interface per category the keys request, by name, a field holding a member's word typed by its parameter `Store`.
-    let named = records.iter().map(|record| (&record.interface, &record.fields)).collect::<BTreeMap<_, _>>();
-    let interfaces = named.into_iter().map(|(name, fields)| {
-        let parameter = if fields.iter().any(|field| matches!(field.held, Held::Word(_, _))) { "<Store extends string>" } else { "" };
-        format!("export interface {name}{parameter} {}", members(fields.iter().map(|field| (field.name.clone(), field.typed().to_owned()))))
-    });
-    let typed = records.iter().map(|record| (record.key.clone(), record.typed.clone())).chain(settings.iter().map(|field| (field.name.clone(), "string".to_owned())));
-    let fixtures = records.iter().filter_map(|record| record.request.map(|request| format!("{}: {request},", record.key))).collect::<Vec<_>>();
-    let fixtures = match &fixtures {
-        [] => "export const fixtures = {} as const;".to_owned(),
-        lines => format!("export const fixtures = {{\n    {}\n}} as const;", lines.join("\n    ")),
+    let interfaces = records.iter().map(|record| (record.interface.as_str(), record)).collect::<BTreeMap<_, _>>();
+    let typed = records.iter().map(|record| quote!(readonly $(record.key): $(&record.interface)$(if let Some(member) = record.word() => <$(quoted(member.to_string()))>);));
+    let typed = typed.chain(settings.iter().map(|field| quote!(readonly $(field.name.as_ref()): string;)));
+    let found = records.iter().map(|record| (record.key, literal(record.fields.iter().map(|field| (field.name.as_ref(), field.read(), field.hidden)), false), false));
+    let found = literal(found.chain(settings.iter().map(|field| (field.name.as_ref(), field.read(), field.hidden))), true);
+    let name = &app.name;
+    let refused = format!("throw new Error(`app {name} cannot read its resources: ${{refused.join(\", \")}}: start it with \\`zirbana exec {name} -- <command>\\``);");
+    let body = if every.is_empty() {
+        quote!(({});)
+    } else {
+        quote! {
+            {
+                $READ
+                $(for helper in helpers => $helper$['\r'])
+                const found: Resources = $found;
+                if (refused.length > 0) $refused
+                return found;
+            };
+        }
     };
-    let closing = [format!("export interface Resources {}", members(typed)), format!("export const resources = {}", body(app, &records, &settings, &every)), fixtures];
-    let blocks = iter::once(header).chain(reading).chain(sealing).chain(interfaces).chain(closing);
-    format!("{}\n", blocks.collect::<Vec<_>>().join("\n\n"))
+    let fixtures = app.needs.iter().filter_map(|need| match &need.needed {
+        Needed::Share { category: _, member: _, request } => Some(quote!($(need.key.as_ref()): $(request.to_string()),)),
+        Needed::Process => None,
+    });
+    let tokens: js::Tokens = quote! {
+        $(format!("// Generated by zirbana from the declaration of app `{name}` at each command that starts from the definition: change the declaration, never this file."))
+        $(if !every.is_empty() => $['\n']$ENV)
+        $(if every.iter().any(|field| field.hidden) => $['\n']$SEALED)
+        $(for (interface, record) in interfaces =>
+            $['\n']
+            export interface $interface$(if record.word().is_some() => <Store extends string>) $(block(record.fields.iter().map(|field| quote!(readonly $(field.name.as_ref()): $(field.typed());)))))
+        $['\n']
+        export interface Resources $(block(typed))
+        $['\n']
+        export const resources = (): Resources => $body
+        $['\n']
+        export const fixtures = $(block(fixtures)) as const;
+    };
+    tokens.to_file_string()
 }
 
-/// The compiler options of a `tsconfig.json` that place the app's file, and each config it extends, in order, later over earlier.
+/// The compiler options of a `tsconfig.json` that place the app's file, and each config it extends, in order, later over earlier: an empty file
+/// or one of comments alone, and `compilerOptions` of `null`, state none, as TypeScript reads them.
 #[serde_as]
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Config {
     #[serde_as(as = "OneOrMany<_>")]
     #[serde(default)]
     extends: Vec<String>,
-    #[serde(default, rename = "compilerOptions")]
-    options: Options,
+    #[serde(rename = "compilerOptions")]
+    options: Option<Options>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Options {
-    #[serde(rename = "rootDir")]
-    root: Option<String>,
+    /// The `rootDir` stated, where `null` unsets the one an extended config states, as TypeScript reads it.
+    #[expect(clippy::option_option, reason = "TypeScript reads a `rootDir` of `null` as one unset over each extended config, apart from one left out")]
+    #[serde(default, rename = "rootDir", with = "serde_with::rust::double_option")]
+    root: Option<Option<String>>,
 }
 
 /// Where the file of an app in `folder` sits: `zirbana/resources.ts` inside the deepest `rootDir` of its configs (decision 344, open row 119).
 ///
 /// Its configs are every `tsconfig*.json` among `names`, the files of that folder, each read through `read` with each relative `extends`, and
-/// `${configDir}` naming `folder`. A config stating no `rootDir` keeps its own folder, as TypeScript 6 and later do, so the file sits in the app's
-/// folder where no config states a root inside it, and every root and the app's folder hold the folder it sits in.
+/// `${configDir}` naming `folder`. A config stating no `rootDir`, or one of `null`, keeps the app's folder, as TypeScript 6 and later do, so the file
+/// sits in the deepest root inside the app's folder, the first config's of two as deep, or in that folder where none is inside it, and every root
+/// holds the folder it sits in.
 ///
 /// # Errors
 /// A config `read` fails on, or that holds no object of options, an `extends` into a package, which only Node's resolution finds, a config extending
 /// itself, a path rising above its root, and a root that holds no folder the app's folder or another config keeps the file in.
 pub fn path(folder: &Path, names: impl IntoIterator<Item: AsRef<str>>, mut read: impl FnMut(&Path) -> io::Result<String>) -> Result<PathBuf, CodegenError> {
     /// The `rootDir` `config`, holding `text`, states, or else the last config it extends states, from the folder of the config stating it, with
-    /// `${configDir}` naming `folder`, an `extends` naming no file taking `.json` after it as TypeScript's does.
-    fn rooted(folder: &Path, config: &Path, text: &str, read: &mut impl FnMut(&Path) -> io::Result<String>, seen: &mut Vec<PathBuf>) -> Result<Option<PathBuf>, CodegenError> {
-        let stated = jsonc_parser::parse_to_serde_value::<Config>(text, &ParseOptions::default()).map_err(|source| CodegenError::Config { config: config.to_owned(), source })?;
+    /// `${configDir}` and `null` naming `folder`, an `extends` naming no file taking `.json` after it as TypeScript's does, and `extending` each config
+    /// that extends it, back to the app's.
+    fn rooted(folder: &Path, config: &Path, text: &str, read: &mut impl FnMut(&Path) -> io::Result<String>, extending: &[PathBuf]) -> Result<Option<PathBuf>, CodegenError> {
+        let parsed = jsonc_parser::parse_to_serde_value::<Option<Config>>(text, &ParseOptions::default()).map_err(|source| CodegenError::Config { config: config.to_owned(), source });
+        let Config { extends, options } = parsed?.unwrap_or_default();
         let within = config.parent().unwrap_or(folder);
         let normal = |path: PathBuf| path.normalize_lexically().map_err(|source| CodegenError::Above { config: config.to_owned(), path, source });
-        if let Some(root) = stated.options.root {
-            return normal(root.strip_prefix("${configDir}").map_or_else(|| within.join(&root), |rest| folder.join(rest.trim_start_matches(['/', '\\'])))).map(Some);
+        if let Some(root) = options.and_then(|options| options.root) {
+            let from = |stated: String| stated.strip_prefix("${configDir}").map_or_else(|| within.join(&stated), |rest| folder.join(rest.trim_start_matches(['/', '\\'])));
+            return root.map_or_else(|| Ok(folder.to_owned()), |root| normal(from(root))).map(Some);
         }
-        stated.extends.iter().rev().try_fold(None, |found, extends| {
-            if found.is_some() {
-                return Ok(found);
-            }
+        let mut extended = extends.iter().rev().map(|extends| {
             if !(Path::new(extends).is_absolute() || extends.starts_with("./") || extends.starts_with("../")) {
                 return Err(CodegenError::Package { config: config.to_owned(), extends: extends.clone() });
             }
@@ -255,12 +287,12 @@ pub fn path(folder: &Path, names: impl IntoIterator<Item: AsRef<str>>, mut read:
                 }
                 Err(source) => return Err(CodegenError::Unread { config: named, source }),
             };
-            if seen.contains(&base) {
+            if extending.contains(&base) {
                 return Err(CodegenError::Circular { config: base });
             }
-            seen.push(base.clone());
-            rooted(folder, &base, &extended, read, seen)
-        })
+            rooted(folder, &base, &extended, read, &[extending, slice::from_ref(&base)].concat())
+        });
+        extended.find_map(Result::transpose).transpose()
     }
     let configs = names
         .into_iter()
@@ -268,18 +300,10 @@ pub fn path(folder: &Path, names: impl IntoIterator<Item: AsRef<str>>, mut read:
         .map(|name| folder.join(name.as_ref()));
     let roots = configs.collect::<BTreeSet<_>>().into_iter().map(|config| {
         let text = read(&config).map_err(|source| CodegenError::Unread { config: config.clone(), source })?;
-        Ok((rooted(folder, &config, &text, &mut read, &mut vec![config.clone()])?.unwrap_or_else(|| folder.to_owned()), config))
+        Ok((rooted(folder, &config, &text, &mut read, slice::from_ref(&config))?.unwrap_or_else(|| folder.to_owned()), config))
     });
     let roots = roots.collect::<Result<Vec<_>, CodegenError>>()?;
-    let depth = |root: &Path| root.components().count();
-    // The first of the deepest roots no shallower than the app's folder, so a tie between two names the later one's config.
-    let placed = roots.iter().rev().filter(|(root, _)| root != folder && depth(root) >= depth(folder)).max_by_key(|(root, _)| depth(root));
-    if let Some((root, config)) = placed
-        && !root.starts_with(folder)
-    {
-        return Err(CodegenError::Roots { config: config.clone(), root: root.clone(), place: folder.to_owned() });
-    }
-    let place = placed.map_or(folder, |(root, _)| root.as_path());
+    let place = roots.iter().map(|(root, _)| root).filter(|root| root.starts_with(folder)).min_by_key(|root| Reverse(root.components().count())).map_or(folder, PathBuf::as_path);
     match roots.iter().find(|(root, _)| !place.starts_with(root)) {
         Some((root, config)) => Err(CodegenError::Roots { config: config.clone(), root: root.clone(), place: place.to_owned() }),
         None => Ok(place.join("zirbana/resources.ts")),
