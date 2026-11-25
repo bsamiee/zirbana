@@ -14,6 +14,7 @@ mod docker_answers_at_the_named_version;
 mod docker_installs_on_linux;
 mod guest_starts_under_its_home;
 mod here;
+mod image_builds_over_grpc;
 mod launchd_keeps_a_job;
 mod lima_alone_runs_docker;
 mod plan_reads_the_secret_store;

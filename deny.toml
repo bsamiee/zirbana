@@ -54,7 +54,7 @@ deny                          = [
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     # --- [REFUSED]
-    { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },
+    { crate = "anyhow", wrappers = ["prost-derive"], reason = "Each crate returns its own error enum, the binary included, and prost-derive's macros, which every prost message derives through, name it" },
     { crate = "eyre", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "color-eyre", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "miette", reason = "Each crate returns its own error enum, the binary included" },

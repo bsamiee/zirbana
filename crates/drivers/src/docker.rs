@@ -43,6 +43,10 @@ pub mod guest;
 pub mod install;
 pub mod probe;
 pub mod removal;
+pub mod solve;
+
+/// The `moby` exporter's options of every build: `rewrite-timestamp`, OCI media types, and no unpack (decision 482).
+const EXPORTED: [(&str, &str); 3] = [("rewrite-timestamp", "true"), ("oci-mediatypes", "true"), ("unpack", "false")];
 
 /// What Docker refuses the engine or fails at, and what keeps the engine from Docker on Linux.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +99,12 @@ pub enum DriverError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Machine(Box<MachineError>),
+    /// A build `BuildKit` refused or failed, a wrong checksum of its snapshot's commit among them, boxed, since gRPC's status holds its metadata.
+    #[error("BuildKit failed the build of `{name}`")]
+    Built { name: String, source: Box<tonic::Status> },
+    /// The HTTP/2 connection of a build's gRPC call to Docker.
+    #[error(transparent)]
+    Connection(#[from] hyper::Error),
     #[error(transparent)]
     Docker(Error),
 }
@@ -150,8 +160,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     const HOST_NAME: &str = "api.moby.localhost";
-    const OUTPUTS: &str = r#"[{"Type":"moby","Attrs":{"rewrite-timestamp":"true","oci-mediatypes":"true","unpack":"false"}}]"#;
-    let outputs = Arc::<str>::from(serde_urlencoded::to_string([("outputs", OUTPUTS)])?);
+    let outputs = serde_json::json!([{ "Type": "moby", "Attrs": HashMap::from(EXPORTED) }]).to_string();
+    let outputs = Arc::<str>::from(serde_urlencoded::to_string([("outputs", outputs)])?);
     let transport = move |request: BollardRequest| {
         let (stream, outputs) = (dial(), Arc::clone(&outputs));
         async move {

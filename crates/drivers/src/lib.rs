@@ -1,5 +1,5 @@
 //! Drivers make resources real: each one reads a live system, compares, and changes it.
-#![feature(deref_patterns, error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(deref_patterns, error_reporter, impl_trait_in_assoc_type, nonpoison_mutex, sync_nonpoison)]
 
 pub mod docker;
 pub mod fetch;

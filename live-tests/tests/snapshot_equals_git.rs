@@ -214,12 +214,13 @@ async fn a_snapshot_states_head_and_each_path_it_takes_from_the_index_or_the_dis
     let taken = snapshot(home.path().to_owned(), vec!["apps".to_owned()]).await?;
     let entered = taken.entered.iter().map(|(path, &size)| (path.to_string(), size)).collect::<Vec<_>>();
     assert_eq!(
-        (taken.revision.map(|revision| revision.to_string()), entered),
+        (taken.revision.map(|revision| revision.to_string()), taken.epoch.to_string(), entered),
         (
             Some(git(home.path(), &["rev-parse", "HEAD"]).await?),
+            git(home.path(), &["log", "-1", "--format=%ct", "HEAD"]).await?,
             [("apps/web/index.js", 31), ("apps/web/new.js", 10), ("apps/web/package.json", 30), ("root.txt", 15)].map(|(path, size)| (path.to_owned(), size)).to_vec()
         ),
-        "DESIGN 09.1: `plan` states HEAD and each file a build reads from the index or the disk with its size, the disk's over the index's, and \
+        "DESIGN 09.1: a build's epoch is HEAD's committer time, and `plan` states HEAD and each file a build reads from the index or the disk with its size, the disk's over the index's, and \
          no ignored file or change of the disk outside the paths"
     );
     Ok(())
@@ -353,6 +354,24 @@ async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result
         TcpStream::connect(("127.0.0.1", port)).await,
         Err(refused) if refused.kind() == io::ErrorKind::ConnectionRefused,
         "the port is closed once the engine lets the daemon go"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_repository_keeps_one_port_across_commands_and_two_at_once_share_it() -> Result<(), Failure> {
+    let home = TempDir::new()?;
+    committed(home.path()).await?;
+    let taken = snapshot(home.path().to_owned(), Vec::new()).await?;
+    let first = served(&taken.repository).await?.port;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (again, beside) = (served(&taken.repository).await?, served(&taken.repository).await?);
+    let url = format!("git://127.0.0.1:{}/{}", beside.port, beside.path);
+    let listed = git(home.path(), &["ls-remote", &url, &format!("{SNAPSHOTS}{}", taken.tree)]).await?;
+    assert_eq!(
+        (again.port, beside.port, listed),
+        (first, first, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
+        "decision 578: a later command serves the repository on its first port, and a second command at once serves it there beside it"
     );
     Ok(())
 }

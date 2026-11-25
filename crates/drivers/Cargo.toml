@@ -12,6 +12,7 @@ doctest = false # No doc comment holds an example to run
 [dependencies]
 base64.workspace = true
 bollard.workspace = true
+bollard-buildkit-proto.workspace = true
 derive_more.workspace = true
 flate2.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -20,14 +21,16 @@ gix.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
+hyper = { workspace = true, features = ["http2"] }
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 ignore.workspace = true
 jiff.workspace = true
 md-5.workspace = true
 nonempty-collections.workspace = true
+prost.workspace = true
 quick-xml = { workspace = true, features = ["serialize"] }
+rand = { workspace = true, features = ["sys_rng"] }
 redis.workspace = true
 russh.workspace = true
 rustix.workspace = true
@@ -43,6 +46,9 @@ tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+tonic.workspace = true
+tonic-prost.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 url.workspace = true
 zirbana-catalog.workspace = true

@@ -11,6 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::TcpStream;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -26,7 +27,8 @@ use gix::status::index_worktree::Item;
 use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use gix::status::tree_index::TrackRenames;
 use gix::worktree::stack::state::attributes::Source;
-use tokio::net::TcpListener;
+use hmac_sha256::Hash;
+use tokio::net::TcpSocket;
 use tokio::process::Command;
 use tokio::task::{self, JoinHandle, JoinSet};
 
@@ -43,6 +45,9 @@ pub struct Snapshot {
     pub commit: ObjectId,
     /// HEAD's commit, none in a repository with no commit yet.
     pub revision: Option<ObjectId>,
+    /// The committer time of HEAD, or of `commit` in a repository with no commit yet, in seconds, which a build takes as `SOURCE_DATE_EPOCH`
+    /// (`docs/DESIGN.md` section 09.1).
+    pub epoch: i64,
     /// Each path whose blob enters from the index or the disk in place of HEAD's, with its size, which `plan` and `apply` state.
     pub entered: BTreeMap<BString, u64>,
     /// The repository's own Git folder, which `served` serves.
@@ -181,7 +186,8 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
         }
     };
     repo.reference(name.as_str(), commit, PreviousValue::Any, "zirbana snapshot")?;
-    Ok(Snapshot { tree, commit, revision, entered, repository: repo.common_dir().to_owned() })
+    let epoch = repo.find_commit(revision.unwrap_or(commit))?.time()?.seconds;
+    Ok(Snapshot { tree, commit, revision, epoch, entered, repository: repo.common_dir().to_owned() })
 }
 
 /// `git daemon` serving one repository on a loopback port of this computer for as long as this value lives.
@@ -190,7 +196,7 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
 /// ends each daemon.
 #[derive(Debug)]
 pub struct Served {
-    /// The loopback port, which the system drew, so no two commands meet on one.
+    /// The loopback port, the repository's own across commands (decision 578).
     pub port: u16,
     /// The repository's path in a `git://` URL of that port.
     pub path: String,
@@ -204,10 +210,18 @@ impl Drop for Served {
 
 /// Serves the Git folder `repository` that `snapshot` names, and no other repository of this computer.
 ///
-/// The port is drawn per command and ended with it, as gap 04.7 row 05 of `docs/research/phase-07-plan.md` picks.
+/// Its port is the repository's own across commands, since a builder keeps one repository per remote URL, port included, and a URL of a port
+/// drawn per command fetches the whole snapshot at every build (decision 578). It is one of the 4,096 ports below the ephemeral ranges of
+/// Linux, 32768 to 60999, and macOS, 49152 to 65535, so no outgoing connection holds it, chosen by the SHA-256 of the Git folder's path. Two
+/// commands of one repository share it, each listening with `SO_REUSEPORT`, and a port another program holds is refused as `AddrInUse`.
 pub async fn served(repository: &Path) -> io::Result<Served> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let port = listener.local_addr()?.port();
+    const PORTS: u16 = 4_096;
+    let digest = Hash::hash(fs_err::tokio::canonicalize(repository).await?.as_os_str().as_bytes());
+    let port = 32_768 - PORTS + u16::from_be_bytes([digest[0], digest[1]]) % PORTS;
+    let socket = TcpSocket::new_v4()?;
+    socket.set_reuseport(true)?;
+    socket.bind((Ipv4Addr::LOCALHOST, port).into())?;
+    let listener = socket.listen(1_024)?;
     let path = repository.file_name().and_then(OsStr::to_str).map(str::to_owned).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a Git folder named in UTF-8"))?;
     let mut base = OsString::from("--base-path=");
     base.push(repository.parent().unwrap_or(repository));

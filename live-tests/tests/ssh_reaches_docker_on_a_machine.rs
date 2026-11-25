@@ -63,7 +63,7 @@ const REGISTRY: &str = "zirbana-trial-06-registry";
 
 /// What fails a case before it asserts.
 #[derive(Debug, thiserror::Error)]
-enum Untried {
+pub(crate) enum Untried {
     #[error("`{name}` is unset or not Unicode")]
     Unset { name: &'static str, source: VarError },
     #[error("the machine refused `{USER}` by every method but {remaining:?}")]
@@ -110,7 +110,7 @@ fn host_key() -> Result<PublicKey, Untried> {
 fn drawn() -> Result<PrivateKey, Untried> { Ok(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?) }
 
 /// The driver's connection to the machine, by a key the store would hold, here one the machine never saw.
-async fn machine() -> Result<Machine, Untried> { Ok(connected(&ssh()?, Arc::new(drawn()?), host_key()?).await?) }
+pub(crate) async fn machine() -> Result<Machine, Untried> { Ok(connected(&ssh()?, Arc::new(drawn()?), host_key()?).await?) }
 
 /// Writes one measured line to the run's output.
 async fn written_out(line: String) -> io::Result<()> { tokio::io::stdout().write_all(format!("{line}\n").as_bytes()).await }
@@ -297,7 +297,7 @@ async fn a_container_runs_from_an_image_its_machine_pulled_through_a_remote_forw
         let bytes: u64 = manifest.layers.iter().map(|layer| layer.size).sum();
         let machine = machine().await?;
         let forwarding = Instant::now();
-        let bound = forwarded(&machine, address).await?;
+        let bound = forwarded(&machine, 0, address).await?;
         let forward = forwarding.elapsed();
         let docker = dialed(&machine)?;
         removed(&docker).await?;

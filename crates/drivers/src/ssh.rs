@@ -51,9 +51,10 @@ pub enum Step {
     Connect,
     #[error("refused `{user}` by the key the secret store holds for it")]
     Key { user: String },
-    /// A remote forward, which OpenSSH's `AllowTcpForwarding no` refuses, as Alpine's own `sshd_config` sets it.
-    #[error("refused a remote forward: its SSH server needs `AllowTcpForwarding yes`")]
-    Forward,
+    /// A remote forward of a loopback port, 0 for any, which OpenSSH's `AllowTcpForwarding no` refuses, as Alpine's own `sshd_config` sets it,
+    /// and a port another connection holds.
+    #[error("refused a remote forward of its loopback port {port}: its SSH server needs `AllowTcpForwarding yes`, and that port free")]
+    Forward { port: u32 },
 }
 
 /// How a command on a machine failed.
@@ -218,17 +219,21 @@ pub(crate) fn succeeded(machine: &Machine, command: &str, ran: Ran) -> Result<Ra
     Err(MachineError::Command { host: machine.host.to_string(), command: command.to_owned(), failed })
 }
 
-/// Forwards a port the machine's SSH server binds on its loopback to `local` on this computer, and answers that port.
+/// Forwards `port` of the machine's loopback to `local` on this computer, and answers the port its SSH server bound.
 ///
-/// The port is 0 in the request, so the server binds a free one, two deploys on one machine each holding their own (gap 04.3 row 06), and the
-/// forward lasts as long as the connection.
-pub async fn forwarded(machine: &Machine, local: SocketAddr) -> Result<u32, MachineError> {
-    let port = machine.handle.tcpip_forward("127.0.0.1", 0).await.map_err(|error| match error {
-        russh::Error::RequestDenied => MachineError::Refused { host: machine.host.to_string(), step: Step::Forward },
+/// A port of 0 binds a free one, two deploys on one machine each holding their own (gap 04.3 row 06), as the registry's forward does, and a
+/// repository's `git daemon` takes its own port on the machine too, so its builder's URL stays one (decision 578), forwarded once per
+/// connection. The forward lasts as long as the connection.
+pub async fn forwarded(machine: &Machine, port: u32, local: SocketAddr) -> Result<u32, MachineError> {
+    if machine.forwards.lock().get(&port) == Some(&local) {
+        return Ok(port);
+    }
+    let bound = machine.handle.tcpip_forward("127.0.0.1", port).await.map_err(|error| match error {
+        russh::Error::RequestDenied => MachineError::Refused { host: machine.host.to_string(), step: Step::Forward { port } },
         error => MachineError::Ssh(error),
     })?;
-    machine.forwards.lock().insert(port, local);
-    Ok(port)
+    machine.forwards.lock().insert(bound, local);
+    Ok(bound)
 }
 
 /// A stream to the machine's Docker, `docker system dial-stdio` on an exec channel of its own, as the Docker CLI reaches a daemon over SSH,

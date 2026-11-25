@@ -220,7 +220,7 @@ impl From<EngineError> for ExitCode {
         // The status of a failure of a machine's SSH server or of a command run there.
         let machine = |error: &MachineError| match error {
             MachineError::HostKey { host: _, kept: _, presented: _ } | MachineError::Refused { host: _, step: Step::Key { user: _ } } => Self::NoPerm,
-            MachineError::Refused { host: _, step: Step::Connect | Step::Forward } | MachineError::Command { host: _, command: _, failed: _ } | MachineError::Ssh(_) => Self::Unavailable,
+            MachineError::Refused { host: _, step: Step::Connect | Step::Forward { port: _ } } | MachineError::Command { host: _, command: _, failed: _ } | MachineError::Ssh(_) => Self::Unavailable,
             MachineError::Quote(_) => Self::Software,
         };
         // The status of a failure of Docker or of a container on it.
@@ -231,6 +231,7 @@ impl From<EngineError> for ExitCode {
             | DriverError::Fetch(_)
             | DriverError::Ended { command: _, status: _ }
             | DriverError::Stopped { socket: _ }
+            | DriverError::Connection(_)
             | DriverError::Docker(_) => Self::Unavailable,
             DriverError::Refused { socket: _, source: Unregrouped::Unlisted { user: _ } | Unregrouped::Held } => Self::NoPerm,
             DriverError::Refused { socket: _, source: Unregrouped::Group(_) } => Self::OsFile,
@@ -238,7 +239,7 @@ impl From<EngineError> for ExitCode {
             DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ } => Self::Protocol,
             DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
-            DriverError::Renewal(_) | DriverError::Unreproduced { built: _, pinned: _ } => Self::DataErr,
+            DriverError::Renewal(_) | DriverError::Unreproduced { built: _, pinned: _ } | DriverError::Built { name: _, source: _ } => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
             DriverError::Machine(error) => machine(error),
         };

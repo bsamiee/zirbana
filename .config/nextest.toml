@@ -35,8 +35,9 @@ success-output = "immediate"                               # The case writes eac
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter         = "test(/^bases_build_an_app::/)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # Each case pulls its base's images and builds an app from nothing, the .NET SDK's restore and self-contained publish the longest
+filter         = "test(/^bases_build_an_app::/) | test(/^image_builds_over_grpc::/)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # Each case's solve resolves its base's images and builds an app from nothing, the .NET SDK's restore and self-contained publish the longest
+test-group     = "image"                                   # One build at a time, and the case of a base its daemon lacks overlaps no build that reads one
 
 [[profile.live.overrides]]
 filter         = "test(/^guest_starts_under_its_home::/)"
@@ -102,6 +103,6 @@ slow-timeout   = { period = "60s", terminate-after = 5 } # The machine's pull of
 success-output = "immediate"                               # The cases write the times of a connection, an exec channel, the forward, a ping over `dial-stdio`, and the pull
 
 [test-groups]
-image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time
+image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's of slices S8 and S9 among them
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of trial [03] hold their runner's one label, and the parts of slice S6 hold a session label no session process holds, so none of them overlaps another
 lima  = { max-threads = 1 } # Each case runs a Lima guest, and the cases of the trial of Lima alone each run one of 2 GiB and time it, so none of them overlaps another
