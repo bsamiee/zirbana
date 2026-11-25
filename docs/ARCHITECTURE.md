@@ -484,6 +484,7 @@ flowchart BT
     drivers --> planner
     drivers --> document
     codegen["codegen"] --> types
+    codegen --> catalog
     cli["zirbana-cli, the binary"] --> resolver
     cli --> executor
     cli --> drivers
@@ -502,7 +503,7 @@ flowchart BT
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client `[R]`
 - `drivers` alone names `bollard`, beside the trials of `live-tests`
 - `executor` hands each change of the plan to `drivers` as the planner's own value, whose Docker bodies are `bollard`'s models by re-export, and `drivers` turns it into its calls
-- `codegen` reads the interface description for builders and one record per app for each app's file, so it names `types` alone
+- `codegen` reads the interface description for builders and one record per app for each app's file, so it names `types` and `catalog`, whose `Category`, `Member`, and `Property` a writer branches on
 - `xtask` derives the interface description: `xtask` uses `codegen`, `document`, which names each crate that owns option types, and `types`, whose `read` decodes a package's manifest
 - No worker crate uses an engine crate and the reverse, the `tests` package may use both, and `live-tests` alone uses a worker crate and `drivers`, so a store is tested on real Docker
 
