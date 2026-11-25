@@ -600,12 +600,8 @@ Each row quotes both sides. Where a row can be read without conflict, its readin
 
 ## [09]-[UNVERIFIED]
 
-- Unverified: whether PGDG's `trixie-pgdg` holds `postgresql-19` 19.0 and each confirmed extension for it, settled by reading <https://apt.postgresql.org/pub/repos/apt/dists/trixie-pgdg/Release> and its package lists
-- Unverified: whether pgmq `v1.13.2`, pgschema `v1.15.0`, pgBackRest `2.60.1`, and PgBouncer `1.26.1` run on PostgreSQL 19.0, settled by trial [10] of `ARCHITECTURE.md` section 09
+- Unverified: whether pgschema `v1.15.0` and pgBackRest `2.60.1` run on PostgreSQL 19.0, settled by trial [10] of `ARCHITECTURE.md` section 09, where pgmq `v1.13.2` and PgBouncer `1.26.1` ran on it in trial [12]
 - Unverified: what pgschema `v2.0.0` changes, settled by its release notes and diff against `v1.15.0`
-- Unverified: whether SeaweedFS's `weed mini` or `weed server -s3` is the form a single-machine member runs, where `weed mini` names "small/dev use cases", settled by SeaweedFS's production guidance
-- Unverified: S3 credentials per bucket in SeaweedFS, settled by reading its `s3` identity configuration at `4.55`
-- Unverified: how a Valkey ACL user is limited to a key prefix, settled by reading Valkey 9.2's ACL key patterns
 - Unverified: whether CommunityToolkit for Aspire holds an S3 or MinIO resource, settled by reading `CommunityToolkit/Aspire`
 - Unverified: whether Radius's local-dev PostgreSQL recipe is registered in its default environment, settled by `local-dev/README.md` of `radius-project/recipes` or `rad init`
 - Unverified: whether score-compose's `util.PatchMap` deletes a key set to null in `shared`, settled by reading `internal/util` at `0.50.0`

@@ -208,7 +208,6 @@ What waits on files a rebuild of the binary's commands holds:
 - Restart of the Mac, sleep, and wake under the agent of plain starts, settled by the manual steps of `colima_under_launchd.rs` with `limactl` in place of `colima`
 - Intel Mac, settled by the same cases on one x86_64 Mac
 - Cold first start at low load, settled by the image case on an idle Mac
-- Image built for amd64 in the guest, settled by `docker run --platform linux/amd64` of a small image under the engine's file, with and without Debian's `qemu-user-binfmt`
-- `host.docker.internal` reaching a Mac process under the engine's file with `hostResolver.hosts`, settled by a container's `curl` to a listener on the Mac
+- Image built for amd64 in the guest with Debian's `qemu-user-binfmt`, settled by `docker run --platform linux/amd64` of a small image, where under the engine's file alone an amd64 program exits 255 with `exec format error` (decision [516])
 - Launchd's rerun every 10 seconds of a `limactl start` that exits 0, its cost read over an hour of `ps` samples
 - Guest made by an older engine's file that names a release Docker's repository no longer holds for its system

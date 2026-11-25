@@ -168,7 +168,6 @@ Where peers keep binding crates, schema files, and tasks. `rust-architecture.md`
 
 ## [09]-[UNVERIFIED]
 
-- Unverified: size of the real engine binary against PyPI's 100 MB file limit and nuget.org's package limit
 - Unverified: native-file lookup on Linux and under `dotnet test`, where the trial ran on osx-arm64 with `dotnet run`
 - Unverified: that the released `Aspire.Cli.osx-arm64` 13.6.5 uses `Runner="executable"`, where its project file and nuspec were read
 - Unverified: semantics of Fly.io Machines (restart, lease, autostop)
@@ -185,8 +184,6 @@ Where peers keep binding crates, schema files, and tasks. `rust-architecture.md`
 - Unverified: Apalis cron dedup across replicas, and Dapr's cron binding firing per replica
 - Unverified: Restate's crash recovery by server replay, and Temporal's tracing living in language interceptors
 - Unverified: the exact Docker error for remove-on-stop with a restart policy, and that Docker never restarts an unhealthy container, where no page read states it
-- Unverified: whether cgroup controllers behind `MemoryMax=` and `CPUQuota=` are delegated to a user manager on each distribution
-- Unverified: whether a property list of mode 0600 loads in every launchd domain
 - Unverified: that `newsyslog` cannot rotate a log file launchd holds
 - Unverified: that maturin builds a source distribution when `Cargo.toml` is outside the folder of `pyproject.toml`
 - Unverified: the pages behind section 07, which its readers did not record

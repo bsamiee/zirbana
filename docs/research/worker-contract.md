@@ -517,8 +517,8 @@ Where a crate's or the extension's real behavior differs from a spec line:
 
 ## [18]-[UNVERIFIED]
 
-- Unverified: any behavior by running code; no crate was built, and no SQL was run against PostgreSQL 19
-- Unverified: `jiff-sqlx` 1.0.0 and `postgres-types` 0.2.14, read from crates.io metadata alone, not from source
+- Unverified: any behavior of the worker's own code by running it, since no crate was built here, where the queue's SQL ran on PostgreSQL 19 in `research/queue-store.md` section 15
+- Unverified: `postgres-types` 0.2.14, read from crates.io metadata alone, not from source, where decision [532] read `jiff-sqlx` 1.0.0 in source and its trial passed every check over every target with it
 - Unverified: how `fastrand::Rng::new()` seeds itself, since `fastrand` was not read
 - Unverified: backon's release date beyond the registry's, since the package holds no changelog
 - Unverified: whether `read_with_poll`'s server-side sleep holds its connection for the whole poll under every pool, beyond the loop in `pgmq.sql:567`

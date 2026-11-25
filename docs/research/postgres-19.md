@@ -428,11 +428,10 @@ What this reading ran on 2026-11-24 in `postgres:19-trixie` (19.0-2.pgdg13+1, ar
 
 ## [11]-[UNVERIFIED]
 
-- Unverified: whether PgBouncer 1.26.1, PgDog, and Odyssey pass their suites on 19.0, which a run of each against `postgres:19.0` settles
+- Unverified: whether PgBouncer 1.26.1, PgDog, and Odyssey pass their suites on 19.0, which a run of each against `postgres:19.0` settles, where PgBouncer 1.26.1 took a client to a 19.0 server in trial [12] (`live-tests/tests/postgres_image_holds_its_extensions.rs`)
 - Unverified: Barman 3.21.0 on 19; `rg -n '190000|server_version' src/barman` at its tag settles it
 - Unverified: pgBackRest 2.60.1 against a 19.0 cluster, given `release: false`; a `stanza-create`, `backup`, `check`, and `restore` against `postgres:19.0` settles it
 - Unverified: pg_partman 5.5.1 and pg_cron 1.6.8 on 19.0 beyond their PGDG builds, which a run of each project's tests on 19 settles
-- Unverified: PostGIS 3.7.0 on 19.0 GA, since its `NEWS` names 19beta3
 - Unverified: CloudNativePG 1.30.2 with `imageName: ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie`, outside its stated 15 to 18
 - Unverified: whether PGDG patched `postgresql-19-repack` 1.5.3-2 and `postgresql-19-squeeze` 1.9.4-2 for 19; their changelogs under `pool/main/p/` settle it
 - Unverified: Atlas and Bytebase on 19; their workflows at `v1.4.0` and `3.25.0` were not read

@@ -409,12 +409,9 @@ What runs beside what, with the environment and vendors slices of phase [03] lan
 ## [09]-[UNVERIFIED]
 
 - Unverified: whether Backblaze B2's S3 API honors `If-None-Match: *` on `PutObject`, carried from `builder-review.md` and `environment.md`, now with one 2025 client patch saying it does not; settled by one `PutObject` with that header against a B2 bucket, twice
-- Unverified: whether `object_store` 0.14.2 compiles with `chrono` refused by `deny.toml`; settled by `cargo deny check bans` over a scratch crate naming `object_store` with `aws`
 - Unverified: whether SFTP through `russh-sftp` can write a root-owned path for a sudo user, which it cannot by SFTP's model; settled by one `create` under `/etc/systemd/system` on a Lima guest
 - Unverified: Hetzner Cloud's current system image names (`ubuntu-26.04`, `debian-13`); settled by `GET /v1/images?type=system` with a token
 - Unverified: whether `git daemon` is in Git's package on GitHub's `ubuntu-24.04` runner and on Debian and Fedora; settled by `git daemon --help` on each
 - Unverified: whether Traefik's file provider sees a file replaced by rename inside a watched folder that is a bind mount; settled by a rename into the mounted folder and Traefik's debug log
 - Unverified: whether a `russh` remote forward on port 0 returns the port sshd bound when `GatewayPorts` is `no`; settled by one `tcpip_forward("127.0.0.1", 0)` against a Lima guest
 - Unverified: whether a machine's daemon pulls from `127.0.0.1:<port>` through an SSH remote forward with no `insecure-registries` set, read from source alone (section 03.7); settled by trial [06]
-- Unverified: whether `age` 0.12.1's non-optional `i18n-embed` and `rust-embed` pass `deny.toml`, and their size in the engine binary; settled by `cargo deny check` and `cargo bloat` over a scratch crate
-- Unverified: whether the `russh` 0.65.4 `ring` feature builds without `aws-lc-rs`, which `crates.md` 12[57] lists as a default; settled by a scratch build with `default-features = false, features = ["ring"]`

@@ -704,7 +704,6 @@ Docker's `/build` under BuildKit (`version=2`) with no session, one case per row
 - Secret values enter no `RUN` cache key
 
 Untried, each a case for a later trial:
-- `rewrite-timestamp`, and `SOURCE_DATE_EPOCH` as a build argument
 - `cachefrom` import with no session
 - Linux daemon outside Colima, and Docker 29.10 with BuildKit 0.35
 - Daemon cancelling a build when a timeout drops its client

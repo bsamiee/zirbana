@@ -113,7 +113,7 @@ What a consumer can declare or use:
 - A major release of a part that stores data is held until a writer states it, as `major` of an instance
 - App database structure is declared as a wanted state in a folder of SQL, compared with a live database, and each difference applied
 - An app's source is its project folder on a named base, and the engine builds its image inside a container
-- Docker is the one container engine on a developer computer and on a machine, and on a Mac the product installs, configures, and runs its Linux guest through Colima
+- Docker is the one container engine on a developer computer and on a machine, and on a Mac the product installs, configures, and runs its Linux guest through Lima
 - A cluster is K3s that this product installs on an environment's machines, and no consumer meets its container runtime
 - Container lifetime is ephemeral, expiring with an optional renewing condition, or stable
 - Daemon and keep are two words: a daemon is a program that launchd on a Mac or systemd on Linux runs directly, and keep is the value that states how any continuously running thing is kept
@@ -143,7 +143,7 @@ Products that cover one part of this one. None found matches it whole, and each 
 |  [09]   | Kamal, Coolify, Dokploy, Uncloud  | Apps and databases on a person's own machines                           | YAML, Compose files, or a dashboard, no drift check    | App         |
 |  [10]   | Dokku                             | One app model on plain machines and on K3s                              | Apps alone, by commands typed on a host                | Environment |
 |  [11]   | Dagger                            | Engine, one schema, generated SDK per language                          | Lifetime of one pipeline run                           | Whole form  |
-|  [12]   | Colima                            | Docker on a Mac inside a Linux guest                                    | Configured by each person or project                   | Container   |
+|  [12]   | Lima, Colima                      | Docker on a Mac inside a Linux guest                                    | Configured by each person or project                   | Container   |
 |  [13]   | Incus                             | Containers and VMs, ephemeral on request                                | Imperative commands                                    | Container   |
 |  [14]   | Coder                             | Sandbox from a template, stopped when idle                              | Development workspaces                                 | Operation   |
 |  [15]   | Hosted sandboxes (E2B, Modal)     | Sandbox through an API, stopped when idle                               | Machines of that vendor alone                          | Operation   |

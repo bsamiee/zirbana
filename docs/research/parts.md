@@ -627,6 +627,5 @@ Each row quotes both sides. Where a row can be read without conflict, its readin
 - Unverified: whether a clone starts with no `pg_stat_statements` entries, settled by a run with `shared_preload_libraries=pg_stat_statements` and a query of the clone's `dbid`
 - Unverified: where template objects in a tablespace other than the default land in a clone, settled by `CREATE TABLESPACE`, a clone, and `pg_relation_filepath` in both
 - Unverified: the speed of `file_copy_method = clone` on a file system with reflinks, since only ext4 was timed
-- Unverified: whether a module-local `declare const process` in a TypeScript accessor coexists with `@types/node`, settled by `tsc --noEmit` over one fixture
 - Unverified: whether `encoredotdev/postgres` has a 19 tag, settled by `docker manifest inspect encoredotdev/postgres:19`
-- Unverified: whether Colima's port forward to loopback holds for every published port and protocol a part uses, beyond the one TCP port of section 08
+- Unverified: whether Lima's port forward to loopback holds for every published port and protocol a part uses, beyond the one TCP port `research/lima-alone.md` reached at `127.0.0.1`, settled by trial [36] of `ARCHITECTURE.md` section 09
