@@ -30,6 +30,10 @@ Research files by phase:
 
 ## [02]-[RULES]
 
+- The product is one definition for the whole backend and infrastructure of a company built from nothing (`docs/BRIEF.md` decisions [69] to [72]): every category such a company needs is inside, and a category in doubt is inside
+- A design is held against the ten companies of `docs/research/coverage.md`: one that makes any of them write a second file, or move code as it grows to more machines, a cluster, a region, or a vendor's form, is refused
+- A choice that shapes the product is one proper form found by research, never an optional field or two paradigms side by side, and two requests never share a server, a limit, or a failure in silence
+- A recommendation reaches the owner with each caveat its research states
 - `mise run gate` passes before a change is called done, and a metrics change is accepted in the commit that causes it
 - Test first: a golden document or a live test fails, then the smallest code passes it
 - Before a crate of the ledger (`docs/STANDARD.md` section 03) is first used, read its source at the pinned release under `~/.cargo/registry/src`, and call its member in place of writing one
