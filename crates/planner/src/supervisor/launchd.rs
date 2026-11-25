@@ -4,18 +4,21 @@ use core::iter;
 use std::collections::BTreeMap;
 use std::io;
 
+use itertools::Itertools as _;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
-use zirbana_document::{Daemon, Limits, Scope};
+use zirbana_document::{Daemon, Limits, Logs, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Restart, Stop};
+use zirbana_types::{Restart, Size, Stop};
 
 use crate::tend::MINUTES;
 
 /// One value of a property list.
 enum Value<'job> {
     String(&'job str),
-    Integer(i64),
+    /// An integer as its digits, wide enough for every count and size a job states.
+    Integer(i128),
     Bool(bool),
     Array(Vec<Self>),
     Dict(BTreeMap<&'job str, Self>),
@@ -35,7 +38,7 @@ pub(super) fn job(name: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str
         user,
         limits: Limits { memory: _, cpus: _, files },
         after: _,
-        logs: _,
+        logs: Logs { max_size: Size(limit) },
         keep: Keep { start: _, restart, attempts: _, ready: _, stop: Stop { signal: _, within } },
         on: _,
     } = daemon;
@@ -43,7 +46,7 @@ pub(super) fn job(name: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str
     let variables = iter::once(("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")).chain(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let job = [
         ("EnvironmentVariables", Some(Value::Dict(variables.map(|(key, value)| (key, Value::String(value))).collect()))),
-        ("ExitTimeOut", Some(Value::Integer(within.seconds()))),
+        ("ExitTimeOut", Some(Value::Integer(within.seconds().into()))),
         ("HardResourceLimits", files()),
         (
             "KeepAlive",
@@ -62,8 +65,39 @@ pub(super) fn job(name: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str
         ("StandardOutPath", Some(Value::String(log))),
         ("UserName", user.as_deref().map(Value::String)),
         ("WorkingDirectory", Some(Value::String(cwd))),
+        (LIMIT, Some(Value::Integer(limit.get().into()))),
     ];
     plist(job.into_iter().filter_map(|(key, value)| Some((key, value?))).collect())
+}
+
+/// The key of a job's own dictionary that holds the size in bytes its log rotates past, which launchd loads past as a key it does not know
+/// (decision 485).
+const LIMIT: &str = "ZirbanaLogsMaxSize";
+
+/// The size a property list's own dictionary holds under the key of the limit, none where it holds no integer above zero there.
+///
+/// Every element of that dictionary is read whole, so a key of a nested dictionary, as a variable of `EnvironmentVariables`, is none.
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
+pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    // The first two starts open `plist` and its dictionary, and each element after them is its tag beside its text, an empty one holding none.
+    let mut opened = 0_u8;
+    let elements = iter::from_fn(|| {
+        loop {
+            match reader.read_event().ok()? {
+                Event::Start(_) if opened < 2 => opened += 1,
+                Event::Start(start) => return Some((start.name().as_ref().to_owned(), Some(reader.read_text(start.name()).ok()?))),
+                Event::Empty(empty) => return Some((empty.name().as_ref().to_owned(), None)),
+                Event::End(_) | Event::Eof => return None,
+                Event::Text(_) | Event::CData(_) | Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) | Event::GeneralRef(_) => (),
+            }
+        }
+    });
+    elements.tuple_windows().find_map(|((tag, key), (kind, value))| match (tag.as_str(), key.as_deref(), kind.as_str(), value) {
+        ("key", Some(LIMIT), "integer", Some(value)) => value.parse().ok().map(Size),
+        _ => None,
+    })
 }
 
 /// The job `name` of the `tend` timer: `program` with `tend` at minutes 0, 15, 30, and 45 of each hour (decision 250), at low I/O priority and

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use zirbana_document::{Daemon, Scope};
 use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Name, Refusal, Start};
+use zirbana_types::{Name, Refusal, Size, Start};
 
 /// One change of a host's daemons: its daemon's name, `zirbana.<backend>.<environment>.<name>`, the scope whose supervisor carries it out, and
 /// what it does (decisions 235, 405, 430, and 431).
@@ -263,6 +263,20 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
     }
 }
 
+/// The size in bytes a daemon's log rotates past, as its own supervisor file holds it: a key of a property list on a Mac and of a unit on Linux,
+/// which each module writes and reads by one name (decision 485). A file that holds none, as an environment file, a timer's, or one an engine
+/// before that decision wrote, gives none.
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
+pub(crate) fn limit(os: Os, bytes: &[u8]) -> Option<Size> {
+    match os {
+        Os::Macos => launchd::limit(bytes),
+        Os::Linux => systemd::limit(core::str::from_utf8(bytes).ok()?),
+    }
+}
+
+/// The name of the `tend` timer on every host, its label on a Mac and its units' name on Linux.
+pub const TEND: &str = "zirbana.tend";
+
 /// Every file of the `tend` timer of a host under a scope, by path, with its bytes (section 08.5, decisions 250 and 251).
 ///
 /// Each runs the engine's own copy of `version` with `tend` (decision 241) every 15 minutes, at low priority as Apple's own periodic sweep
@@ -270,13 +284,12 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
 /// property list does, and on Linux the timer `zirbana.tend.timer`, which catches up a run missed while the host was off, and the service
 /// `zirbana.tend.service` it starts, which runs once per start. A home that is no UTF-8 fails.
 pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    const NAME: &str = "zirbana.tend";
     let folder = folder(os, scope, home);
     let copy =
         kept(scope, home, Own::Engine { version }).into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the engine's own copy has a path that is no UTF-8"))?;
     Ok(match os {
-        Os::Macos => BTreeMap::from([(folder.join(format!("{NAME}.plist")), launchd::timer(NAME, scope, &copy)?)]),
-        Os::Linux => systemd::timer(&copy).map(|(extension, text)| (folder.join(format!("{NAME}.{extension}")), text.into_bytes())).into(),
+        Os::Macos => BTreeMap::from([(folder.join(format!("{TEND}.plist")), launchd::timer(TEND, scope, &copy)?)]),
+        Os::Linux => systemd::timer(&copy).map(|(extension, text)| (folder.join(format!("{TEND}.{extension}")), text.into_bytes())).into(),
     })
 }
 

@@ -46,5 +46,7 @@
 	<string>backup</string>
 	<key>WorkingDirectory</key>
 	<string>/srv/sync</string>
+	<key>ZirbanaLogsMaxSize</key>
+	<integer>100000000</integer>
 </dict>
 </plist>

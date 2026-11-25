@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zirbana_document::{Daemon, Limits, Scope};
+use zirbana_document::{Daemon, Limits, Logs, Scope};
 use zirbana_resolver::{Keep, Os};
 use zirbana_types::{Attempts, Ready, Restart, Size, Start, Stop};
 
@@ -17,8 +17,8 @@ use crate::tend::MINUTES;
 /// Each time is in whole seconds, each size in bytes, a signal is `SIG` and its name, and each daemon it starts after is its unit's name (decision
 /// 382), with the backoff of section 08.2 and the quoting of decision 384 in `ExecStart=`. A path or a user is written with `%` doubled, since
 /// systemd expands specifiers in each, and one holding a line break or a carriage return, which ends a line of a unit, fails. `'notify'` waits
-/// the 60 seconds of section 08.2 row 04 for its notice, and a `'manual'` unit has no `[Install]` section, so no `enable` links it (section 08.2
-/// row 01).
+/// the 60 seconds of section 08.2 row 04 for its notice, a `'manual'` unit has no `[Install]` section, so no `enable` links it (section 08.2
+/// row 01), and its last section holds the limit its log rotates past (decision 485).
 pub(super) fn unit(daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = String>, environment: &str, log: &str, cwd: &str) -> io::Result<String> {
     let Daemon {
         id: _,
@@ -30,7 +30,7 @@ pub(super) fn unit(daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = Str
         user,
         limits: Limits { memory, cpus, files },
         after: _,
-        logs: _,
+        logs: Logs { max_size: Size(limit) },
         keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within } },
         on: _,
     } = daemon;
@@ -72,7 +72,19 @@ pub(super) fn unit(daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = Str
         Start::Boot | Start::Login => format!("\n[Install]\nWantedBy={}\n", target(*scope)),
     };
     let unit = ordered.chain([limited]).collect::<Vec<_>>().join("\n");
-    Ok(format!("[Unit]\n{unit}\n\n[Service]\n{}\n{installed}", service.into_iter().flatten().collect::<Vec<_>>().join("\n")))
+    Ok(format!("[Unit]\n{unit}\n\n[Service]\n{}\n{installed}\n[{SECTION}]\n{KEY}={limit}\n", service.into_iter().flatten().collect::<Vec<_>>().join("\n")))
+}
+
+/// The section of a unit, which systemd ignores whole as its name opens with `X-`, and its key that holds the size in bytes the log rotates past
+/// (decision 485, systemd v262.2 `man/systemd.unit.xml:137-141`).
+const SECTION: &str = "X-Zirbana";
+const KEY: &str = "LogsMaxSize";
+
+/// The size a unit's section of the limit holds under its key, none where it holds no count above zero there.
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
+pub(super) fn limit(text: &str) -> Option<Size> {
+    let section = text.lines().skip_while(|line| line.trim().strip_prefix('[').and_then(|line| line.strip_suffix(']')) != Some(SECTION)).skip(1);
+    section.take_while(|line| !line.trim_start().starts_with('[')).find_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == KEY)?.1.trim().parse().ok().map(Size))
 }
 
 /// The environment file of a daemon: each variable with the `PATH` of decision 232 where it states none, in byte order of names, a value bare

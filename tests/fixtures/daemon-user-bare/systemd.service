@@ -16,3 +16,6 @@ TimeoutStopSec=10
 
 [Install]
 WantedBy=default.target
+
+[X-Zirbana]
+LogsMaxSize=50000000

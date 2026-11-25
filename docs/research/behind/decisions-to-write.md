@@ -29,3 +29,13 @@ From the rebuild of slices S3 and S4, with its tests in `tests/src/members.rs` a
 - New: a generated secret is named once, by `Generated` of `types` (`password`, `access-key-id`, `secret-access-key`, `key-encryption-key`); a member's data states which its containers read, the store draws and keeps each by that word in the form decision [286] gives it, and a secret word no member reads is refused where a record is read
 - New: a secret printed by `Debug`, in a container's variables, an uploaded file's bytes, or a record, shows nothing, held as `secrecy`'s types
 - The pins of valkey, seaweedfs, and rustfs name the GitHub Container Registry and the probe's helper names Quay, each at the digest Docker Hub holds, under decision [524]
+
+## [09]-[TEND]
+
+From the slice of what `tend` owes, with its tests in `tests/src/tend.rs` and its live cases under launchd and systemd:
+
+- Amend decision [236]: a log is rotated by a copy and a truncation, since launchd and systemd each open it once with `O_APPEND` and never again (launchd-842.92.1 `src/core.c:5199-5200`, systemd v262.2 `man/systemd.exec.xml:3508-3532`), keeping four rotated files, `.3` to `.1` each moving up one before the copy, a file rotating once its length passes the limit, and what the daemon writes between the copy's end and the truncation lost, as `logrotate` states of `copytruncate`
+- Amend decision [252]: before it reads Docker a sweep trims the engine's folder (own copies no file names, logs it rotates and removes), whatever Docker answers, every failure of both halves reported
+- Amend decision [485]: the key is read in the property list's root dictionary alone, and a value that reads as no count above zero states no limit
+- Amend decision [487]: the file of a container this sweep removes goes at the next sweep, once no listing holds it
+- Amend decision [488]: `plan` names them after the guest as `engine <version>: write|unchanged` and `timer zirbana.tend: load|reload|unchanged`, the copy written by rename at mode 0755 where its bytes differ from the running engine's, and the timer loaded where unloaded and reloaded where loaded with a file of other bytes

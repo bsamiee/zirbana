@@ -1,8 +1,8 @@
 //! `zirbana plan [environment]`: what an apply of an environment would change, printed as text or as JSON, with nothing changed (decisions 424,
 //! 425, and 490).
 //!
-//! Of `local`, the engine runs the definition, resolves `local`, sees what its Colima guest needs on a Mac, and plans its containers on Docker and
-//! its daemons under the supervisor against what each holds. Of a named environment, it places that environment and prints what runs on which
+//! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its Colima guest needs on a Mac, and
+//! plans its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment and prints what runs on which
 //! machine, since no driver reaches a machine before the machine step. The steps `apply` shares sit here, since an apply is this plan carried out.
 
 use core::num::NonZero;
@@ -19,12 +19,13 @@ use tokio::runtime::{Builder, Runtime};
 use zirbana_document::{Container, Daemon, Document, DocumentError, Environment, Scope};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, colima, digest, observed, reached};
-use zirbana_drivers::supervisor;
+use zirbana_drivers::supervisor::{self, timed};
+use zirbana_drivers::tend::{contents, current};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::colima::{Guest, Invocation, guest, start};
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
-use zirbana_planner::plan::Plan;
-use zirbana_planner::supervisor::{Change, Own, kept};
+use zirbana_planner::plan::{Install, Plan, installed};
+use zirbana_planner::supervisor::{Change, Own, TEND, kept, timer};
 use zirbana_resolver::{Keep, Os, Resources, placed, resolved};
 use zirbana_types::{Name, Refusal};
 
@@ -64,7 +65,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
                 (false, false) => None,
             };
             let guest = guest.filter(|guest| !(containers.is_empty() && *guest == Guest::Start));
-            Ok::<_, EngineError>(Plan::Local { guest, containers: steps, daemons: changes(host, &document.backend, environment, daemons).await? })
+            Ok::<_, EngineError>(Plan::Local { guest, install: install(host).await?, containers: steps, daemons: changes(host, &document.backend, environment, daemons).await? })
         })?
     };
     let text = if json { format!("{}\n", serde_json::to_string(&plan)?) } else { plan.to_string() };
@@ -137,6 +138,17 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
         .try_collect::<Vec<_>>()
         .await?;
     planned(backend, &wanted, &held, &networks, &listed).map_err(EngineError::Held)
+}
+
+/// What `apply` of `local` installs of this engine under the user's home, against the copy and the timer's files this computer holds and whether
+/// its supervisor loaded the timer (decision 488).
+pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    let home = &host.home.home;
+    let differs = !current(&std::env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
+    let files = timer(SYSTEM, Scope::User, home, VERSION).map_err(|source| EngineError::Io { operation: Operation::Render, source })?;
+    let held = contents(files.keys().map(PathBuf::as_path)).await?;
+    Ok(installed(VERSION, differs, files, &held, timed(SYSTEM, Scope::User, TEND).await?))
 }
 
 /// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, from the files and jobs it holds

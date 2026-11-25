@@ -109,6 +109,18 @@ pub async fn observed_status(os: Os, scope: Scope, name: &str) -> Result<Status,
     Ok(status(os, name, exit, &output)?)
 }
 
+/// Whether a timer is loaded under a scope's supervisor.
+///
+/// On a Mac it is where `launchctl list <label>` reads as any status but unloaded (decision 233), a calendar job that never ran printing its
+/// `LastExitStatus` as 0, and on Linux where its timer unit is active, as the `enable --now` of its load leaves it (decision 489), a manager that
+/// does not answer holding none.
+pub async fn timed(os: Os, scope: Scope, name: &str) -> Result<bool, JobError> {
+    match os {
+        Os::Macos => Ok(observed_status(os, scope, name).await? != Status::Unloaded),
+        Os::Linux => Ok(ran(systemctl(scope).args(["is-active", "--quiet", &format!("{name}.timer")]), None).await?.1.status.success()),
+    }
+}
+
 /// Carries out one change of a host's daemons in its scope's domain (decisions 234, 239, 405, 430, and 431).
 ///
 /// Each file is written by rename at mode 0600, a unit at 0644 since systemd reads no secret from it. launchd boots out a job while `bootout`

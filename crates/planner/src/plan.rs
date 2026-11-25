@@ -1,28 +1,58 @@
 //! What one `plan` or `apply` does, and the text and the JSON `plan` prints of it.
 //!
-//! A plan of `local` holds three plans in the order `apply` carries them out: the engine's guest on a Mac, the containers on its Docker, and the
-//! daemons under its supervisor (decisions 399, 424, and 425). A plan of a named environment holds what the resolver placed and where each thing
-//! runs, since no driver reaches a machine before the machine step.
+//! A plan of `local` holds four plans in the order `apply` carries them out: the engine's guest on a Mac, the engine's own copy and the `tend`
+//! timer that runs it, the containers on its Docker, and the daemons under its supervisor (decisions 399, 424, 425, and 488). A plan of a named
+//! environment holds what the resolver placed and where each thing runs, since no driver reaches a machine before the machine step.
 
 use core::{fmt, iter};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use serde::{Serialize, Serializer};
+use zirbana_document::Scope;
 use zirbana_resolver::{Form, Placed, Placement, Resources, Run};
 
 use crate::colima::Guest;
 use crate::docker::{self, Steps};
-use crate::supervisor;
+use crate::supervisor::{self, TEND};
 
 /// One plan of one environment, as `plan` prints it and `apply` carries it out.
 #[derive(Debug)]
 pub enum Plan {
-    /// `local` on this computer, each plan carried out once the one before it ends: what its Colima guest needs on a Mac alone, the steps of its
-    /// containers, none while their Docker does not answer, as a guest that needs a start or a replacement, and the changes of its daemons.
-    Local { guest: Option<Guest>, containers: Option<Steps>, daemons: Vec<supervisor::Change> },
+    /// `local` on this computer, each plan carried out once the one before it ends: what its Colima guest needs on a Mac alone, what the engine
+    /// installs of itself, the steps of its containers, none while their Docker does not answer, as a guest that needs a start or a replacement,
+    /// and the changes of its daemons.
+    Local { guest: Option<Guest>, install: Install, containers: Option<Steps>, daemons: Vec<supervisor::Change> },
     /// A named environment as the resolver placed it.
     Placed(Placement),
+}
+
+/// What `apply` of `local` installs of the engine on this computer before its containers and daemons (decision 488).
+///
+/// Its own copy of `version` is written where the copy on disk holds other bytes than the running engine, then the `tend` timer that runs that
+/// copy takes its change.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Install {
+    pub version: String,
+    pub differs: bool,
+    pub timer: supervisor::Change,
+}
+
+/// The install of the engine of `version`, from what a driver read of this computer.
+///
+/// It takes whether the copy differs, the files `timer` renders, the bytes a driver read at those paths, and whether the timer is loaded, which is
+/// then loaded where it is not, reloaded where it is and a file differs, and left as it is otherwise.
+#[must_use]
+pub fn installed(version: &str, differs: bool, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: bool) -> Install {
+    let differ = timer.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
+    let act = match (loaded, differ) {
+        (false, _) => supervisor::Act::Load(timer),
+        (true, true) => supervisor::Act::Reload(timer),
+        (true, false) => supervisor::Act::Unchanged,
+    };
+    Install { version: version.to_owned(), differs, timer: supervisor::Change { name: TEND.to_owned(), scope: Scope::User, act } }
 }
 
 /// What a row names.
@@ -30,6 +60,8 @@ pub enum Plan {
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 enum Thing {
+    Engine,
+    Timer,
     Image,
     Network,
     Container,
@@ -57,6 +89,19 @@ enum Act {
     Write,
 }
 
+/// A change of the supervisor's, a daemon's or the timer's, by what it does.
+impl From<&supervisor::Act> for Act {
+    fn from(value: &supervisor::Act) -> Self {
+        match value {
+            supervisor::Act::Load(_) => Self::Load,
+            supervisor::Act::Reload(_) => Self::Reload,
+            supervisor::Act::Write(_) => Self::Write,
+            supervisor::Act::Unchanged => Self::Unchanged,
+            supervisor::Act::Remove(_) => Self::Remove,
+        }
+    }
+}
+
 /// What a row says of its thing: the change a plan of `local` makes, or where a placed thing runs, on machines or at a vendor.
 #[derive(Debug, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
@@ -78,12 +123,12 @@ struct Row<'plan> {
     said: Said<'plan>,
 }
 
-/// The rows of a plan: of `local`, what its guest needs, each change of its containers in the order of their steps, and each change of its
-/// daemons; of a named environment, each container, daemon, instance, and process it runs.
+/// The rows of a plan: of `local`, what its guest needs, the engine's copy and its timer, each change of its containers in the order of their
+/// steps, and each change of its daemons; of a named environment, each container, daemon, instance, and process it runs.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Rows<'plan> {
-    Local { guest: Option<Act>, containers: Option<Vec<Row<'plan>>>, daemons: Vec<Row<'plan>> },
+    Local { guest: Option<Act>, engine: [Row<'plan>; 2], containers: Option<Vec<Row<'plan>>>, daemons: Vec<Row<'plan>> },
     Placed { placed: Vec<Row<'plan>> },
 }
 
@@ -91,7 +136,9 @@ impl Plan {
     fn rows<'plan>(&'plan self) -> Rows<'plan> {
         let row = |thing, name: &'plan str, said| Row { thing, name: Cow::Borrowed(name), said };
         match self {
-            Self::Local { guest, containers, daemons } => {
+            Self::Local { guest, install: Install { version, differs, timer }, containers, daemons } => {
+                let copied = if *differs { Act::Write } else { Act::Unchanged };
+                let engine = [row(Thing::Engine, version, Said::Change(copied)), row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))];
                 let guest = guest.map(|guest| match guest {
                     Guest::Start => Act::Start,
                     Guest::Unchanged => Act::Unchanged,
@@ -111,17 +158,8 @@ impl Plan {
                     };
                     iter::chain(prepared, wanted).chain(cleared).map(changed).map(|(thing, name, act)| row(thing, name, Said::Change(act))).collect()
                 });
-                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act }| {
-                    let act = match act {
-                        supervisor::Act::Load(_) => Act::Load,
-                        supervisor::Act::Reload(_) => Act::Reload,
-                        supervisor::Act::Write(_) => Act::Write,
-                        supervisor::Act::Unchanged => Act::Unchanged,
-                        supervisor::Act::Remove(_) => Act::Remove,
-                    };
-                    row(Thing::Daemon, name, Said::Change(act))
-                });
-                Rows::Local { guest, containers, daemons: daemons.collect() }
+                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act }| row(Thing::Daemon, name, Said::Change(act.into())));
+                Rows::Local { guest, engine, containers, daemons: daemons.collect() }
             }
             Self::Placed(Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }) => {
                 let containers = containers.iter().map(|container| row(Thing::Container, container.id.name.as_ref(), Said::On(vec![container.on.name.as_ref()])));
@@ -150,16 +188,17 @@ impl Plan {
     }
 }
 
-/// One line per row, `<thing> <name>: <said>`: of `local`, `guest: <change>` first, and a line in place of the containers while their Docker does
-/// not answer.
+/// One line per row, `<thing> <name>: <said>`: of `local`, `guest: <change>` first, then the engine's two rows, and a line in place of the
+/// containers while their Docker does not answer.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let line = |out: &mut fmt::Formatter<'_>, Row { thing, name, said }: &Row<'_>| writeln!(out, "{thing} {name}: {said}");
         match self.rows() {
-            Rows::Local { guest, containers, daemons } => {
+            Rows::Local { guest, engine, containers, daemons } => {
                 if let Some(change) = guest {
                     writeln!(f, "guest: {change}")?;
                 }
+                engine.iter().try_for_each(|row| line(f, row))?;
                 if containers.is_none() {
                     writeln!(f, "containers: planned once Docker answers")?;
                 }
@@ -170,8 +209,8 @@ impl fmt::Display for Plan {
     }
 }
 
-/// The same rows as JSON: of `local`, an object of `guest`, `containers`, and `daemons`, `null` for a guest of no Mac and for containers no plan
-/// reached; of a named environment, an object of `placed`.
+/// The same rows as JSON: of `local`, an object of `guest`, `engine`, `containers`, and `daemons`, `null` for a guest of no Mac and for containers
+/// no plan reached; of a named environment, an object of `placed`.
 impl Serialize for Plan {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {

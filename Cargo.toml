@@ -118,7 +118,7 @@ sha2      = { version = "0.11.1", default-features = false }                    
 
 # --- [PROPERTY_LISTS]
 
-quick-xml = { version = "0.42.0", default-features = false } # Property lists of launchd through its writer and its escaping of text, as `plutil` writes them, in place of `plist`, which requires `time`
+quick-xml = { version = "0.42.0", default-features = false } # Property lists of launchd through its writer and its escaping of text, as `plutil` writes them, and the limit a list holds through its reader, in place of `plist`, which requires `time`
 
 # --- [ASYNC]
 

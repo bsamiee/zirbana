@@ -28,7 +28,7 @@ success-output = "immediate"                               # The case writes the
 
 [[profile.default.overrides]]
 filter         = "binary_id(zirbana-live-tests::systemd_keeps_a_unit)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution builds this file for musl Linux, then its image, and runs seven cases inside, and twenty minutes leave room for a build from nothing
+slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution builds this file for musl Linux, then its image, and runs ten cases inside, and twenty minutes leave room for a build from nothing
 success-output = "immediate"                               # The case writes each distribution's systemd release and what the cases inside it printed
 
 [[profile.default.overrides]]

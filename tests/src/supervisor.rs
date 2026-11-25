@@ -227,8 +227,10 @@ fn golden_document_renders_its_golden_unit_and_environment_file(#[files("fixture
 )]
 #[case::stated_path_replaces_the_default(r#","env":{"PATH":"/opt/bin"}"#, &[("<string>/usr/bin:/bin:/usr/sbin:/sbin</string>", "<string>/opt/bin</string>")])]
 #[case::folder_stated_with_markup(r#","cwd":"/srv/a&b<c>""#, &[("<string>/Users/dev/.zirbana</string>", "<string>/srv/a&amp;b&lt;c&gt;</string>")])]
-// Known wrong: decision [485] writes the limit as `ZirbanaLogsMaxSize`, owed by the `tend` slice of open row [186] of `STANDARD.md`.
-#[case::logs_at_a_stated_size(r#","logs":{"maxSize":"1GiB"}"#, &[])]
+// The limit `tend` rotates the log past, in bytes, as the integer key `ZirbanaLogsMaxSize`, 50 MB where none is stated (DESIGN 08.3[09], [485]).
+#[case::logs_at_a_stated_size(r#","logs":{"maxSize":"1GiB"}"#, &[("<integer>50000000</integer>", "<integer>1073741824</integer>")])]
+// A size past `i64::MAX` bytes is written whole, as no integer of `plutil`'s holds it and no reader but `tend` reads the key.
+#[case::logs_at_the_largest_size(r#","logs":{"maxSize":"18446744073709551615"}"#, &[("<integer>50000000</integer>", "<integer>18446744073709551615</integer>")])]
 fn each_daemon_field_becomes_its_launchd_key(#[case] fields: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Failure> {
     assert_eq!(plist_of(&sync(fields)?)?, edited(MAC_BARE, edits)?, "property list of the daemon `sync` with fields: {fields}");
     Ok(())
@@ -299,8 +301,9 @@ fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home
 #[case::folder_stated(r#","cwd":"/srv/sync""#, &[("WorkingDirectory=/home/dev/.zirbana", "WorkingDirectory=/srv/sync")])]
 // systemd expands specifiers in a path, so `%` is doubled, and the rest of the path is written as stated.
 #[case::folder_with_a_percent_and_a_space(r#","cwd":"/srv/100% \"done\"""#, &[("WorkingDirectory=/home/dev/.zirbana", "WorkingDirectory=/srv/100%% \"done\"")])]
-// Known wrong: decision [485] writes the limit as `LogsMaxSize=` under `[X-Zirbana]`, owed by the `tend` slice of open row [186] of `STANDARD.md`.
-#[case::logs_at_a_stated_size(r#","logs":{"maxSize":"1GiB"}"#, &[])]
+// The limit `tend` rotates the log past, in bytes, as `LogsMaxSize=` of a section `[X-Zirbana]`, which systemd ignores, 50 MB where none is stated
+// (DESIGN 08.3[09], [485]).
+#[case::logs_at_a_stated_size(r#","logs":{"maxSize":"1GiB"}"#, &[("LogsMaxSize=50000000", "LogsMaxSize=1073741824")])]
 fn each_daemon_field_becomes_its_systemd_directive(#[case] fields: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Failure> {
     let [service, environment] = unit_of(&sync(fields)?)?;
     assert_eq!(sections(&service), sections(&edited(LINUX_BARE, edits)?), "unit of the daemon `sync` with fields: {fields}");

@@ -33,5 +33,7 @@
 	<string>/var/lib/zirbana/logs/zirbana.tools.local.sync.log</string>
 	<key>WorkingDirectory</key>
 	<string>/var/lib/zirbana</string>
+	<key>ZirbanaLogsMaxSize</key>
+	<integer>50000000</integer>
 </dict>
 </plist>

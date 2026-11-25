@@ -1,8 +1,9 @@
 //! Open row [160] of `docs/STANDARD.md` section 08: the supervisor driver's systemd half carries out the journey `supervisor_carries_out_a_plan.rs`
 //! runs under launchd, for a user's unit under a lingering user's manager and for a system unit. The files and jobs
 //! `zirbana_drivers::supervisor::observed` reads, the plan `zirbana_planner::supervisor::planned` gives against them, and each change
-//! `zirbana_drivers::supervisor::changed` carries out, until a plan of the same document changes nothing (`docs/DESIGN.md` sections 08.2 and
-//! 08.4, decisions 235, 239, 240, 384, 405, 421, 430, 431, and 489).
+//! `zirbana_drivers::supervisor::changed` carries out, until a plan of the same document changes nothing, with the engine's install of its own
+//! copy and its timer, and a daemon's log rotated as it writes (`docs/DESIGN.md` sections 08.2 and 08.4, decisions 235, 236, 239, 240, 384, 405,
+//! 421, 430, 431, 485, 488, and 489).
 //!
 //! The driver runs `systemctl`, `sh`, `cat`, `mkdir`, and `rm` on the computer that runs it, through `sudo -n` for a path outside the home, and
 //! this computer is a Mac. So the outer case builds this file for static musl Linux on this Mac's architecture, with zig as the C compiler
@@ -26,8 +27,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
-use zirbana_drivers::supervisor::{changed, observed, observed_status};
-use zirbana_planner::supervisor::{Act, Change, Status, files, planned, timer};
+use zirbana_drivers::supervisor::{changed, observed, observed_status, timed};
+use zirbana_drivers::tend::{self, contents, copied, current, tidied};
+use zirbana_planner::plan::installed;
+use zirbana_planner::supervisor::{Act, Change, Own, Status, TEND, files, kept, planned, timer};
+use zirbana_planner::tend::{Trim, trimmed};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -303,6 +307,73 @@ fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_
     })
 }
 
+/// `apply`'s install of the engine under a user's manager, this file's build standing for the engine: a first plan writes the copy and loads the
+/// timer, which runs that copy, a second changes nothing, and the timer's removal leaves no file of it (decision 488).
+#[test]
+#[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
+fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing() -> io::Result<()> {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    let (engine, home) = (env::current_exe()?, Path::new(HOME));
+    let copy = kept(Scope::User, home, Own::Engine { version: VERSION });
+    let files = timer(Os::Linux, Scope::User, home, VERSION)?;
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let install = async || {
+            let held = contents(files.keys().map(PathBuf::as_path)).await?;
+            io::Result::Ok(installed(VERSION, !current(&engine, &copy).await?, files.clone(), &held, timed(Os::Linux, Scope::User, TEND).await.map_err(io::Error::other)?))
+        };
+        let first = install().await?;
+        assert_eq!((first.differs, &first.timer), (true, &change(TEND, Scope::User, Act::Load(files.clone()))), "decision 488: a first plan writes the copy and loads the timer");
+        copied(&engine, &copy).await?;
+        changed(Os::Linux, home, &first.timer).await.map_err(io::Error::other)?;
+        let mode = fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777;
+        let states = [state(Scope::User, "is-enabled", &format!("{TEND}.timer")).await?, state(Scope::User, "is-active", &format!("{TEND}.timer")).await?];
+        assert_eq!((current(&engine, &copy).await?, mode, states), (true, 0o755, ["enabled", "active"].map(str::to_owned)), "decision 488: the copy holds the engine, and its timer runs");
+        let second = install().await?;
+        assert_eq!((second.differs, &second.timer), (false, &change(TEND, Scope::User, Act::Unchanged)), "decision 488: a second plan changes nothing");
+        changed(Os::Linux, home, &change(TEND, Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
+        fs_err::tokio::remove_dir_all(copy.parent().ok_or(io::ErrorKind::NotFound)?).await
+    })
+}
+
+/// A daemon writing one numbered line every 20 milliseconds to its log under a limit of 1 KiB, which systemd opened for it with `append:`, is
+/// rotated by a sweep as it writes: the log is copied to `.1` and truncated in place, and every number it wrote is found once, in order, across
+/// the two files (decisions 236, 485, and 486).
+#[test]
+#[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
+fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Result<()> {
+    const BACKEND: &str = "zirbana-trial-rotate";
+    const NAME: &str = "zirbana.zirbana-trial-rotate.local.writer";
+    let rows = json!([{ "id": "daemon:writer", "command": ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done"], "logs": { "maxSize": "1KiB" } }]);
+    let log = kept(Scope::User, Path::new(HOME), Own::Log { name: NAME });
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        applied(BACKEND, &rows).await?;
+        for _ in 0..300 {
+            // The log is absent until the daemon's first line.
+            if match fs_err::tokio::metadata(&log).await {
+                Err(absent) if absent.kind() == io::ErrorKind::NotFound => 0,
+                metadata => metadata?.len(),
+            } > 1024
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let trim = trimmed(Os::Linux, &tend::held(Os::Linux, Path::new(HOME)).await?);
+        assert_eq!(trim, Trim { rotated: BTreeSet::from([NAME.to_owned()]), ..Trim::default() }, "decision 485: the unit's limit rotates its log past 1 KiB");
+        tidied(Path::new(HOME), trim, core::num::NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        applied(BACKEND, &json!([])).await?;
+        let written = [fs_err::tokio::read_to_string(log.with_added_extension("1")).await?, fs_err::tokio::read_to_string(&log).await?];
+        let numbers = written.iter().flat_map(|text| text.lines()).map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+        assert!(written[0].len() > 1024 && !written[1].is_empty(), "decision 236: `.1` holds the log past its limit, and the live file what came after: {written:?}");
+        assert_eq!(numbers, (1_u64..).take(numbers.len()).collect::<Vec<_>>(), "decision 236: every line is found once, in order, across `.1` and the live file");
+        for file in [log.with_added_extension("1"), log] {
+            fs_err::tokio::remove_file(file).await?;
+        }
+        Ok(())
+    })
+}
+
 /// A container of systemd this case started from an image it built: removed with that image, and with the base the build pulled, when it drops.
 struct Host {
     name: String,
@@ -398,14 +469,16 @@ fn built() -> io::Result<PathBuf> {
 #[case::almalinux_10("zirbana-trial-systemd-unit-almalinux-10", "almalinux:10", "dnf.Dockerfile")]
 #[case::rocky_linux_10("zirbana-trial-systemd-unit-rocky-linux-10", "rockylinux/rockylinux:10", "dnf.Dockerfile")]
 fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] container: &str, #[case] base: &'static str, #[case] dockerfile: &str) -> io::Result<()> {
-    const INSIDE: [&str; 8] = [
+    const INSIDE: [&str; 10] = [
         "inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_1_user",
         "inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_2_system",
         "inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_1_user",
         "inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_2_system",
         "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_1_user",
         "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_2_system",
+        "inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line",
         "inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one",
+        "inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing",
         "inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service",
     ];
     let executable = built()?;

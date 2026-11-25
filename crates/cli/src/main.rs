@@ -72,8 +72,8 @@ enum Command {
     /// The process that removes a test run's fixtures once its last connection closes, and the hold a test process keeps on it
     #[command(subcommand)]
     Session(commands::session::Session),
-    /// Sweeps this computer once: renews expiring containers by traffic, and removes what expired, what a dead session left, old probe helpers, and
-    /// unnamed own copies
+    /// Sweeps this computer once: rotates daemons' logs and removes the logs and own copies no job names, renews expiring containers by traffic, and removes what
+    /// expired, what a dead session left, old probe helpers, and deadline files no container holds
     Tend(Home),
 }
 
