@@ -224,7 +224,7 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - Fields a hosting form cannot honor are refused at planning by name, as `public` and `versions` are under R2
 - `retention` of a `stream` request states how long its entries are kept, 7 days by default, and a worker that falls further behind loses what it did not read
 - `kv()` requests key-value data that is kept and never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
-- `kv()` shares and the backend's streams hold one memory limit, past which writes of both are refused
+- `kv()` data sits on a server of its own, so no stream and no cache shares its memory, and a write past its limit is refused and never evicts a kept key
 - `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
 - `replicas` of a process row is how many copies run in total, with a default of one
 - A process with no `port` receives the same connection values and no route
