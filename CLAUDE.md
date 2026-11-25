@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-Zirbana is a software development kit for a whole backend, with a Rust engine. `docs/BRIEF.md` governs every other file, and `docs/STANDARD.md` governs every line of Rust and the order of work.
+Zirbana is a software development kit for the whole backend and infrastructure of a company built from nothing, with a Rust engine: one definition grows from one machine to a cluster, to more regions, and from self-hosted to hosted with no code moved. `docs/BRIEF.md` governs every other file, and `docs/STANDARD.md` governs every line of Rust and the order of work.
 
 ## [01]-[RESUME]
 
