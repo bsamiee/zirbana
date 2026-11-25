@@ -20,11 +20,13 @@ use bollard::models::VolumeCreateRequest;
 use bollard::query_parameters::{ListVolumesOptions, RemoveVolumeOptions};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
+use secrecy::ExposeSecret;
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::task;
 use zirbana_drivers::docker::reached;
-use zirbana_store::{Lost, Part, Record, Secret, StoreError, decoded, drawn, files, updated};
-use zirbana_types::{Name, Refusal};
+use zirbana_store::{Lost, Part, Record, StoreError, decoded, drawn, files, updated};
+use zirbana_types::{Generated, Name, Refusal};
 
 /// The variable that hands `second_command` the engine's folder it keeps its record in.
 const FOLDER: &str = "ZIRBANA_TRIAL_STORE";
@@ -33,7 +35,7 @@ const FOLDER: &str = "ZIRBANA_TRIAL_STORE";
 const VOLUME: &str = "zirbana-trial-store-postgres";
 
 /// The one secret of PostgreSQL and of Valkey, a password.
-const PASSWORD: &[(&str, Secret)] = &[("password", Secret::Letters)];
+const PASSWORD: &[Generated] = &[Generated::Password];
 
 /// What fails a case before it asserts.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +48,8 @@ enum Untried {
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -66,20 +70,23 @@ async fn read(file: &Path) -> Result<(Record, u32, u64), Untried> {
     Ok((decoded(&fs_err::tokio::read(file).await?)?, metadata.permissions().mode() & 0o777, metadata.ino()))
 }
 
+/// A record as the JSON it is written as, the one form in which two records compare.
+fn json(record: &Record) -> Result<Value, Untried> { Ok(serde_json::to_value(record)?) }
+
 #[tokio::test]
 async fn a_record_is_written_at_mode_0600_by_rename_and_read_back() -> Result<(), Untried> {
     let (folder, backend) = engine()?;
     let [file, lock] = files(folder.path(), &backend);
     let written = kept(folder.path(), &backend, "postgres", BTreeSet::new()).await?;
     let (first, mode, before) = read(&file).await?;
-    let password = written.instances.get(&Name::try_new("postgres")?).and_then(|instance| instance.secrets.get("password"));
-    assert!(password.is_some_and(|secret| secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_alphanumeric())), "decision 286: {written:?}");
-    assert_eq!((first, mode), (written.clone(), 0o600), "decisions 366 and 455: the record as written, at mode 0600");
+    let password = written.instances.get(&Name::try_new("postgres")?).and_then(|instance| instance.secrets.get(&Generated::Password)).map(ExposeSecret::expose_secret);
+    assert!(password.is_some_and(|secret| secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_alphanumeric())), "decision 286: {}", json(&written)?);
+    assert_eq!((json(&first)?, mode), (json(&written)?, 0o600), "decisions 366 and 455: the record as written, at mode 0600");
     let again = updated(folder.path(), &backend, |held| Ok(held.clone())).await?;
     let (second, _, after) = read(&file).await?;
     let store = folder.path().join("store");
     let listed = task::spawn_blocking(move || fs_err::read_dir(store)?.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()).await.map_err(io::Error::from)??;
-    assert_eq!((again, second), (written.clone(), written), "a second command reads the record the first wrote, and writes it whole");
+    assert_eq!((json(&again)?, json(&second)?), (json(&written)?, json(&written)?), "a second command reads the record the first wrote, and writes it whole");
     assert_ne!(before, after, "decision 455: written by rename, a new file in place of the old");
     assert_eq!(listed, BTreeSet::from([file, lock]), "the record and its lock alone, with no staged file left");
     Ok(())
@@ -88,7 +95,7 @@ async fn a_record_is_written_at_mode_0600_by_rename_and_read_back() -> Result<()
 #[tokio::test]
 async fn a_missing_file_reads_as_the_empty_record() -> Result<(), Untried> {
     let (folder, backend) = engine()?;
-    assert_eq!(updated(folder.path(), &backend, |held| Ok(held.clone())).await?, Record::default(), "a backend no command kept a record of");
+    assert_eq!(json(&updated(folder.path(), &backend, |held| Ok(held.clone())).await?)?, json(&Record::default())?, "a backend no command kept a record of");
     Ok(())
 }
 
@@ -124,7 +131,8 @@ async fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> 
     let (record, _, _) = read(&file).await?;
     let postgres = Name::try_new("postgres")?;
     assert!(waiting, "decision 455: the second command still waited {HELD:?} into the first's hold of the lock");
-    assert_eq!(record.instances.get(&postgres), first.instances.get(&postgres), "the second read the first's record after its write, and kept its instance");
+    let instance = |kept: &Record| kept.instances.get(&postgres).map(serde_json::to_value).transpose();
+    assert_eq!(instance(&record)?, instance(&first)?, "the second read the first's record after its write, and kept its instance");
     assert_eq!(record.instances.keys().map(AsRef::<str>::as_ref).collect::<Vec<&str>>(), ["postgres", "valkey-cache"], "each command's instance kept");
     Ok(())
 }

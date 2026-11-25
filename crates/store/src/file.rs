@@ -34,7 +34,9 @@ pub fn files(folder: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].m
 /// Reads the record of `backend`, applies `change` to it, and writes what `change` gives by rename at mode 0600 (decisions 366 and 455).
 ///
 /// The lock of `backend` is held across all three on a blocking task, so a second command waits and wakes at its release to read what the
-/// first wrote. A record no file holds reads as the empty record, and a refused change writes nothing.
+/// first wrote. A record no file holds reads as the empty record, and a refused change writes nothing. The staged file reaches the disk before
+/// its rename and the rename before the lock's release, since `persist` syncs neither (tempfile 3.27.0 `src/file/mod.rs:738-741`), and a crash
+/// between the two would otherwise leave an empty record under the old one's name.
 pub async fn updated<F>(folder: &Path, backend: &Name, change: F) -> Result<Record, StoreError>
 where F: FnOnce(&Record) -> Result<Record, StoreError> + Send + 'static {
     let (store, [file, lock]) = (folder.join(STORE), files(folder, backend));
@@ -50,7 +52,9 @@ where F: FnOnce(&Record) -> Result<Record, StoreError> + Send + 'static {
         let next = change(&record)?;
         let mut staged = NamedTempFile::new_in(&store)?;
         staged.write_all(&serde_json::to_vec_pretty(&next).map_err(io::Error::from)?)?;
+        staged.as_file().sync_all()?;
         staged.persist(&file).map_err(|refused| refused.error)?;
+        fs_err::File::open(&store)?.sync_all()?;
         Ok(next)
     });
     kept.await.map_err(io::Error::from)?

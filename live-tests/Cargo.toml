@@ -25,6 +25,7 @@ nonempty-collections.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rstest.workspace = true
 rustix.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

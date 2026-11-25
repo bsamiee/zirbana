@@ -1,6 +1,6 @@
 //! Each member's `machine` form as data (slice S3 of `docs/research/phase-06-plan.md`): the command, variables, user, port, volume, `ready`, and
 //! uploaded files of every container a development part runs, PostgreSQL with its `PgBouncer`, Valkey as a cache and as a stream, and SeaweedFS,
-//! so one function turns an instance into each container's create body.
+//! so one function turns an instance and the secrets the store kept for it into each container's create body, which prints none of them.
 //!
 //! Expected values are literals of decisions 259 to 269, 452, 453, 493, and 494 of `DESIGN.md` section 16 as amended on 2026-11-24, and of each
 //! member's own source at its pinned release, cited where a test reads it. No container runs here.
@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::{prop_assert, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
-use zirbana_catalog::{Category, Container, Machine, Member, Secrets, machine};
-use zirbana_types::{Keep, Name, Ready, Refusal};
+use secrecy::{ExposeSecret as _, SecretString};
+use zirbana_catalog::{Category, Machine, Member, Server, machine, secrets};
+use zirbana_types::{Generated, Keep, Name, Ready, Refusal};
 
 /// The instance's generated password, 32 letters and digits (decision 286).
 const PASSWORD: &str = "k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0";
@@ -20,7 +21,7 @@ const PASSWORD: &str = "k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0";
 /// SeaweedFS's admin key and secret, each 32 letters and digits, and its key-encryption key, 32 bytes as 64 hex digits (decisions 266 and 286).
 const ACCESS_KEY_ID: &str = "AK7m2Qx9Zr4Vt1Lp8Wc3Nb6Hd5Fs0Gy";
 const SECRET_ACCESS_KEY: &str = "Sk1n6Bm3Vc8Xz0Lk5Jh2Gf7Dd4Sa9Qw";
-const SSE_KEY: &str = "3f9a0c47e1b25d86a4c0f17e93b2d58c6e0a1f4b7c29d83e5f60a7b1c4d92e08";
+const KEY_ENCRYPTION_KEY: &str = "3f9a0c47e1b25d86a4c0f17e93b2d58c6e0a1f4b7c29d83e5f60a7b1c4d92e08";
 
 /// The instance's name, not a derived one of decision 270, so a server alias written as `postgres` by hand is caught.
 const INSTANCE: &str = "main";
@@ -43,19 +44,22 @@ enum Failure {
 /// What a test returns: nothing, or the first fault of its own arrangement.
 type Outcome = Result<(), Failure>;
 
-/// What the store keeps for one instance, under this password.
-fn secrets(password: &str) -> Secrets {
-    Secrets { password: password.to_owned(), access_key_id: ACCESS_KEY_ID.to_owned(), secret_access_key: SECRET_ACCESS_KEY.to_owned(), sse_key: SSE_KEY.to_owned() }
+/// What the store keeps for one instance under this password: a secret of every word, each of its own text.
+fn kept(password: &str) -> BTreeMap<Generated, SecretString> {
+    [(Generated::Password, password), (Generated::AccessKeyId, ACCESS_KEY_ID), (Generated::SecretAccessKey, SECRET_ACCESS_KEY), (Generated::KeyEncryptionKey, KEY_ENCRYPTION_KEY)]
+        .into_iter()
+        .map(|(secret, text)| (secret, text.into()))
+        .collect()
 }
 
 /// The containers of instance `main` of a member in a category, under this password.
-fn machine_of(category: Category, member: Member, password: &str) -> Result<Machine, Failure> { machine(category, member, &Name::try_new(INSTANCE)?, &secrets(password)).ok_or(Failure::Unformed) }
+fn machine_of(category: Category, member: Member, password: &str) -> Result<Machine, Failure> { machine(category, member, &Name::try_new(INSTANCE)?, &kept(password)).ok_or(Failure::Unformed) }
 
 /// A container's command as words.
-fn argv(container: &Container) -> Vec<&str> { container.command.iter().map(String::as_str).collect() }
+fn argv(server: &Server) -> Vec<&str> { server.command.iter().map(String::as_str).collect() }
 
 /// A container's variables as pairs.
-fn variables(container: &Container) -> BTreeMap<&str, &str> { container.env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect() }
+fn variables(server: &Server) -> BTreeMap<&str, &str> { server.env.iter().map(|(name, value)| (*name, value.expose_secret())).collect() }
 
 /// The words after a command's first `head` words in pairs, in no order, or none where they do not pair: a flag and its value.
 fn pairs<'words>(words: &[&'words str], head: usize) -> Option<BTreeSet<(&'words str, &'words str)>> {
@@ -67,8 +71,8 @@ fn pairs<'words>(words: &[&'words str], head: usize) -> Option<BTreeSet<(&'words
 fn stated(ready: &str) -> Result<Option<Ready>, Failure> { Ok(serde_path_to_error::deserialize::<_, Keep>(&mut serde_json::Deserializer::from_str(&format!(r#"{{"ready":{ready}}}"#)))?.ready) }
 
 /// Each file a container receives, by its path, with its owner and its text.
-fn files(container: &Container) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error> {
-    container.uploads.iter().map(|upload| Ok((upload.path, (upload.uid, upload.gid), core::str::from_utf8(&upload.bytes)?))).collect()
+fn files(server: &Server) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error> {
+    server.uploads.iter().map(|upload| Ok((upload.path, (upload.uid, upload.gid), core::str::from_utf8(upload.bytes.expose_secret())?))).collect()
 }
 
 // --- [SERVER]
@@ -126,19 +130,47 @@ fn server_holds_its_password_in_the_one_variable_its_decision_names(#[case] cate
 /// which 4.55 decodes as 64 hex digits (`weed/s3api/s3_sse_s3.go:474`, `:485-492`), and no other variable.
 #[test]
 fn seaweedfs_holds_its_admin_key_and_its_key_encryption_key() -> Outcome {
-    let want = BTreeMap::from([("AWS_ACCESS_KEY_ID", ACCESS_KEY_ID), ("AWS_SECRET_ACCESS_KEY", SECRET_ACCESS_KEY), ("WEED_S3_SSE_KEK", SSE_KEY)]);
+    let want = BTreeMap::from([("AWS_ACCESS_KEY_ID", ACCESS_KEY_ID), ("AWS_SECRET_ACCESS_KEY", SECRET_ACCESS_KEY), ("WEED_S3_SSE_KEK", KEY_ENCRYPTION_KEY)]);
     assert_eq!(variables(&machine_of(Category::ObjectStorage, Member::Seaweedfs, PASSWORD)?.server), want);
     Ok(())
 }
 
 /// Plan section 06.2 row 08, decision 484, and DESIGN 06.5: `RustFS`'s `machine` form waits on phase 10, a `kv` share sits on the stream instance,
-/// and a queue on PostgreSQL's, so none of the three has containers of its own.
+/// and a queue on PostgreSQL's, so none of the three has containers of its own or a secret for the store to draw.
 #[rstest]
 #[case::rustfs(Category::ObjectStorage, Member::Rustfs)]
 #[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::queue(Category::Queue, Member::Postgres)]
-fn category_and_member_with_no_instance_form_have_no_containers(#[case] category: Category, #[case] member: Member) -> Outcome {
-    assert!(machine(category, member, &Name::try_new(INSTANCE)?, &secrets(PASSWORD)).is_none(), "{category:?} of {member:?}");
+fn category_and_member_with_no_instance_form_have_no_containers_and_read_no_secret(#[case] category: Category, #[case] member: Member) -> Outcome {
+    let formed = machine(category, member, &Name::try_new(INSTANCE)?, &kept(PASSWORD));
+    assert!(formed.is_none() && secrets(category, member).is_none(), "{category:?} of {member:?}: {formed:?}");
+    Ok(())
+}
+
+/// Decisions 260, 266, and 268: PostgreSQL and Valkey read their password alone, and SeaweedFS its admin key, its admin secret, and its
+/// key-encryption key, each of which the store draws once for an instance (decision 286).
+#[rstest]
+#[case::postgres(Category::RelationalDatabase, Member::Postgres, &[Generated::Password])]
+#[case::cache(Category::Cache, Member::Valkey, &[Generated::Password])]
+#[case::stream(Category::Stream, Member::Valkey, &[Generated::Password])]
+#[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey])]
+fn each_form_names_the_secrets_its_decisions_give_its_containers(#[case] category: Category, #[case] member: Member, #[case] want: &[Generated]) {
+    assert_eq!(secrets(category, member), Some(want), "{category:?} of {member:?}");
+}
+
+/// A record that lost one secret a form reads gives that form no containers, never a server holding an empty or another secret.
+#[rstest]
+#[case::postgres(Category::RelationalDatabase, Member::Postgres)]
+#[case::cache(Category::Cache, Member::Valkey)]
+#[case::stream(Category::Stream, Member::Valkey)]
+#[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
+fn a_form_under_secrets_lacking_one_it_reads_has_no_containers(#[case] category: Category, #[case] member: Member) -> Outcome {
+    for lacked in secrets(category, member).ok_or(Failure::Unformed)? {
+        let mut held = kept(PASSWORD);
+        held.remove(lacked);
+        let formed = machine(category, member, &Name::try_new(INSTANCE)?, &held);
+        assert!(formed.is_none(), "{category:?} of {member:?} without {lacked:?}: {formed:?}");
+    }
     Ok(())
 }
 
@@ -180,8 +212,8 @@ fn valkey_runs_the_settings_of_its_category(#[case] category: Category, #[case] 
 #[test]
 fn cache_and_stream_instances_differ_in_their_settings_alone() -> Outcome {
     /// What a category does not decide of a Valkey server.
-    fn fixed(server: &Container) -> (u16, Option<&str>, &Ready, Option<&str>, BTreeMap<&str, &str>, Vec<(&str, &[u8])>) {
-        let uploads = server.uploads.iter().map(|upload| (upload.path, upload.bytes.as_slice())).collect();
+    fn fixed(server: &Server) -> (u16, Option<&str>, &Ready, Option<&str>, BTreeMap<&str, &str>, Vec<(&str, &[u8])>) {
+        let uploads = server.uploads.iter().map(|upload| (upload.path, upload.bytes.expose_secret())).collect();
         (server.port.get(), server.volume, &server.ready, server.user, variables(server), uploads)
     }
     let (cache, stream) = (machine_of(Category::Cache, Member::Valkey, PASSWORD)?.server, machine_of(Category::Stream, Member::Valkey, PASSWORD)?.server);
@@ -190,28 +222,18 @@ fn cache_and_stream_instances_differ_in_their_settings_alone() -> Outcome {
     Ok(())
 }
 
-/// Decisions 265 and 454 as amended: SeaweedFS runs one node serving S3 on 8333 with these flags and no other, `-s3.allowedOrigins` keeping its `*`
-/// and `-metricsPort` its 0 by their absence, under `server`, the image entrypoint's own case (SeaweedFS 4.55 `docker/entrypoint.sh:116-122`),
-/// since `weed server` runs as `weed weed server` (`docker/entrypoint.sh:152-153`).
+/// Decisions 265 and 454 as amended: SeaweedFS runs one node serving S3 on 8333 with these flags and no other, under `server`, the image
+/// entrypoint's own case, which passes `-dir=/data`, `-volume.max=0`, and `-master.volumeSizeLimitMB=1024` where the command holds none
+/// (SeaweedFS 4.55 `docker/entrypoint.sh:116-122`), since `weed server` runs as `weed weed server` (`docker/entrypoint.sh:152-153`);
+/// `-s3.allowedOrigins` keeps its `*` and `-metricsPort` its 0 by their absence.
 #[test]
 fn seaweedfs_runs_one_node_with_the_flags_of_decision_265_alone() -> Outcome {
     let server = machine_of(Category::ObjectStorage, Member::Seaweedfs, PASSWORD)?.server;
     let words = argv(&server);
-    let want = BTreeSet::from([
-        "-dir=/data",
-        "-ip=127.0.0.1",
-        "-ip.bind=0.0.0.0",
-        "-s3",
-        "-s3.port=8333",
-        "-volume.max=0",
-        "-volume.preStopSeconds=1",
-        "-master.volumeSizeLimitMB=1024",
-        "-master.telemetry=false",
-        "-s3.autoCreateBucket=false",
-        "-s3.iam.readOnly=false",
-    ]);
+    let want =
+        BTreeSet::from(["-ip=127.0.0.1", "-ip.bind=0.0.0.0", "-s3", "-s3.port=8333", "-volume.preStopSeconds=1", "-master.telemetry=false", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"]);
     let (head, flags) = words.split_at(1.min(words.len()));
-    assert_eq!((head, flags.iter().copied().collect::<BTreeSet<_>>(), flags.len()), (&["server"][..], want, 11), "{words:?}");
+    assert_eq!((head, flags.iter().copied().collect::<BTreeSet<_>>(), flags.len()), (&["server"][..], want, 8), "{words:?}");
     Ok(())
 }
 
@@ -294,6 +316,30 @@ ignore_startup_parameters = extra_float_digits
     Ok(())
 }
 
+/// `PgBouncer` 1.26.1 `doc/config.md:1643`: a `"` inside a field of the auth file is written twice, so a kept password holding one still logs
+/// `auth_user` in.
+#[test]
+fn pgbouncer_auth_file_doubles_each_quote_of_the_password() -> Outcome {
+    let pooler = machine_of(Category::RelationalDatabase, Member::Postgres, r#"k3Rq"8Zt""V1"#)?.pooler.ok_or(Failure::Unpooled)?;
+    let auth = files(&pooler)?.into_iter().find_map(|(path, _, text)| (path == "/etc/pgbouncer/userlist.txt").then_some(text));
+    assert_eq!(auth, Some("\"postgres\" \"k3Rq\"\"8Zt\"\"\"\"V1\"\n"));
+    Ok(())
+}
+
+/// A form printed through `Debug`, as a failed assertion or a log line prints it, shows no secret it was given, in a variable or in a file.
+#[rstest]
+#[case::postgres(Category::RelationalDatabase, Member::Postgres)]
+#[case::cache(Category::Cache, Member::Valkey)]
+#[case::stream(Category::Stream, Member::Valkey)]
+#[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
+fn a_form_printed_shows_no_secret(#[case] category: Category, #[case] member: Member) -> Outcome {
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What `Debug` prints is the behavior under test: no secret in it"))]
+    let printed = format!("{:?}", machine_of(category, member, PASSWORD)?);
+    let shown = [PASSWORD, ACCESS_KEY_ID, SECRET_ACCESS_KEY, KEY_ENCRYPTION_KEY].into_iter().filter(|secret| printed.contains(secret)).collect::<Vec<_>>();
+    assert!(printed.contains("server") && shown.is_empty(), "{category:?} of {member:?} shows {shown:?}: {printed}");
+    Ok(())
+}
+
 // --- [PROPERTIES]
 
 proptest! {
@@ -307,7 +353,7 @@ proptest! {
         let auth = format!("\"postgres\" \"{password}\"\n");
         prop_assert_eq!(variables(&postgres).get("POSTGRES_PASSWORD").copied(), Some(password.as_str()));
         prop_assert_eq!(variables(&valkey).get("VALKEYCLI_AUTH").copied(), Some(password.as_str()));
-        prop_assert!(pooler.ok_or(Failure::Unpooled)?.uploads.iter().any(|upload| upload.bytes == auth.as_bytes()), "{}", password);
+        prop_assert!(pooler.ok_or(Failure::Unpooled)?.uploads.iter().any(|upload| upload.bytes.expose_secret() == auth.as_bytes()), "{}", password);
         let acl = files(&valkey)?;
         let hex = |digest: &str| digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
         let digested = |text: &str| text.strip_prefix("user default on #").and_then(|rest| rest.strip_suffix(" ~* &* +@all\n")).is_some_and(hex);

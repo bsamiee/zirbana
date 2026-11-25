@@ -123,12 +123,13 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
 }
 
 /// DESIGN 06.2, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: PostgreSQL 19,
-/// Valkey 9.2.0, SeaweedFS 4.55, and `RustFS` 1.0.6 (`research/resolver.md` 02.7).
+/// Valkey 9.2.0, SeaweedFS 4.55, and `RustFS` 1.0.6 (`research/resolver.md` 02.7); decision 524: from the GitHub Container Registry where its
+/// project publishes the same digest there, and from Docker Hub for PostgreSQL alone, until slice S1 builds this repository's image.
 #[rstest]
 #[case::postgres(Member::Postgres, "postgres", 19)]
-#[case::valkey(Member::Valkey, "valkey/valkey", 9)]
-#[case::seaweedfs(Member::Seaweedfs, "chrislusf/seaweedfs", 4)]
-#[case::rustfs(Member::Rustfs, "rustfs/rustfs", 1)]
+#[case::valkey(Member::Valkey, "ghcr.io/valkey-io/valkey", 9)]
+#[case::seaweedfs(Member::Seaweedfs, "ghcr.io/chrislusf/seaweedfs", 4)]
+#[case::rustfs(Member::Rustfs, "ghcr.io/rustfs/rustfs", 1)]
 fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Refusal> {
     let pin = image(member);
     Reference::try_new(pin)?;

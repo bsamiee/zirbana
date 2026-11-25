@@ -56,9 +56,9 @@ use zirbana_types::{Name, Refusal};
 
 use crate::document::golden;
 
-/// The image of the helper that probes a container's `{ http }` or `{ tcp }`: `curlimages/curl:8.23.0` of 2026-10-28 by its digest
+/// The image of the helper that probes a container's `{ http }` or `{ tcp }`: `quay.io/curl/curl:8.23.0` of 2026-10-28 by its digest
 /// (`phase-05-plan.md` 04.3[01]), written as `Rule::Reference` writes an image by digest.
-pub(crate) const PIN: &str = "curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
+pub(crate) const PIN: &str = "quay.io/curl/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
 
 /// A digest a pull of `<image>` gave, written by hand.
 const DIGEST: &str = "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";

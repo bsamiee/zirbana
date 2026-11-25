@@ -101,7 +101,7 @@ pub struct Steps {
 /// A `deadline`, which `carried` gives an expiring container, is its label `zirbana.deadline` in RFC 3339 in UTC (decision 226), and a stated
 /// `renew` takes its time beside it as `zirbana.time` in jiff's friendly form, which a sweep renews by (decision 212).
 ///
-/// Its helper runs `curlimages/curl` 8.23.0 by the digest of `probe.pin` in the container's namespace, labelled `probe` for the driver that removes
+/// Its helper runs `quay.io/curl/curl` 8.23.0 by the digest of `probe.pin` in the container's namespace, labelled `probe` for the driver that removes
 /// it (decisions 212, 213, and 223), trying loopback each second until `within` ends in whole seconds rounded up: curl's own retries for
 /// `{ http }` over HTTP alone, with the path as written (decisions 408 and 412), and a loop of `BusyBox`'s `nc` for `{ tcp }` (decision 409). A
 /// `{ http }` that names no port asks the port of its container (decision 224).

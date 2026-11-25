@@ -1619,6 +1619,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "serde",
+ "zeroize",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2556,6 +2566,7 @@ dependencies = [
  "hex",
  "nonempty-collections",
  "schemars",
+ "secrecy",
  "serde",
  "serde_with",
  "sha2",
@@ -2682,6 +2693,7 @@ dependencies = [
  "rand",
  "rstest",
  "rustix",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -2748,6 +2760,7 @@ dependencies = [
  "hex",
  "nonempty-collections",
  "rand",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -2774,6 +2787,7 @@ dependencies = [
  "proptest",
  "rand",
  "rstest",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",

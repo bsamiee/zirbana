@@ -7,7 +7,7 @@ use core::str::FromStr;
 
 use nutype::nutype;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 
 use crate::{Refusal, Rule};
@@ -93,6 +93,21 @@ pub enum Kind {
     Machine,
     Environment,
     Instance,
+}
+
+/// A secret an instance's containers read, which the engine generates once and the store keeps under its word, the one word of it the catalog
+/// and the store agree on (decisions 266, 286, and 455).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Generated {
+    /// Password of the instance's superuser or admin user.
+    Password,
+    /// Key id of SeaweedFS's admin identity.
+    AccessKeyId,
+    /// Secret of SeaweedFS's admin identity.
+    SecretAccessKey,
+    /// SeaweedFS's key-encryption key.
+    KeyEncryptionKey,
 }
 
 /// Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.
