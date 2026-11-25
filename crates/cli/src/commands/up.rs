@@ -69,6 +69,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let unshared = instances.iter().flat_map(|instance| &instance.shares).find_map(|share| match share.kind {
         ShareKind::Queue => Some((share.owner.clone(), Category::Queue)),
         ShareKind::Stream => Some((share.owner.clone(), Category::Stream)),
+        ShareKind::Project => Some((share.owner.clone(), Category::Identity)),
         ShareKind::Database { extensions: _, structure: _ } | ShareKind::Bucket | ShareKind::Prefix => None,
     });
     if let Some((owner, category)) = unshared {
@@ -76,7 +77,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     }
     let holding = |kind: &ShareKind| match kind {
         ShareKind::Database { extensions: _, structure: Some(_) } => Holds::Migrated,
-        ShareKind::Database { extensions: _, structure: None } | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => Holds::Login,
+        ShareKind::Database { extensions: _, structure: None } | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => Holds::Login,
         ShareKind::Bucket => Holds::Key,
     };
     let wanting = instances
@@ -125,12 +126,12 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         .collect::<Result<Vec<_>, _>>()?;
     let steps = steps(&docker, backend, containers, &machines, bound).await?;
     applied(async |change| Box::pin(changed(&docker, change)).await, bound, steps).await.map_err(EngineError::Docker)?;
-    // The copies of the processes that reach a share: each of its app's processes by its replicas, one where it states none, and one where the
-    // app states no process, which `exec` runs as one (decision 306).
+    // The copies of the processes that reach a share: one of each of its app's processes, since a process's copies are a place row's of a named
+    // environment (decision 623), and one where the app states no process, which `exec` runs as one (decision 306).
     let replicas = |owner: &Owner| match owner {
         Owner::App { app, key: _ } => {
             let processes = document.apps.iter().filter(|held| held.id == *app).flat_map(|held| held.processes.values());
-            processes.map(|process| process.replicas.map_or(1, NonZero::get)).fold(0, u16::saturating_add).max(1)
+            processes.fold(0_u16, |copies, _| copies.saturating_add(1)).max(1)
         }
         Owner::Backend { name: _ } => 1,
     };
@@ -143,13 +144,13 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             .iter()
             .map(|share| match &share.kind {
                 ShareKind::Database { extensions: _, structure: Some(structure) } => read(&structure.folder).map(Some),
-                ShareKind::Database { extensions: _, structure: None } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => Ok(None),
+                ShareKind::Database { extensions: _, structure: None } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let wanted = iter::zip(&instance.shares, iter::zip(&spellings, &folders)).map(|(share, (spelling, folder))| {
             let extensions = match &share.kind {
                 ShareKind::Database { extensions, structure: _ } => extensions,
-                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => &none,
+                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => &none,
             };
             Wanted { owner: &share.owner, spelling, extensions, folder: folder.as_ref(), replicas: replicas(&share.owner) }
         });

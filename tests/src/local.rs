@@ -25,7 +25,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
                 image: "<image>".to_owned(),
                 lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) },
                 keep: Keep::default(),
-                on: None,
+                on: (),
                 ..
             }],
             daemons: vec![Daemon {
@@ -33,7 +33,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
                 command: CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--watch".to_owned()] },
                 scope: None,
                 keep: Keep { start: Some(Start::Login), restart: Some(Restart::OnFailure), ..Keep::default() },
-                on: None,
+                on: (),
                 ..
             }],
         }),
@@ -58,7 +58,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                     ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, .. })),
                     ..Keep::default()
                 },
-                on: None,
+                on: (),
                 ..
             }],
             daemons: vec![Daemon {
@@ -71,7 +71,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                     ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Duration::try_from(30.seconds())? })),
                     ..Keep::default()
                 },
-                on: None,
+                on: (),
                 ..
             }],
             ..
@@ -320,7 +320,7 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
         after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
         logs: Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }) },
         keep: Keep { start: Some(Start::Boot), ..Keep::default() },
-        on: None,
+        on: (),
         ..
     };
     assert_eq!(local(fields)?.and_then(|local| local.daemons.into_iter().next()), Some(want), "local: {fields}");

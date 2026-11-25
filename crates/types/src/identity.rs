@@ -4,15 +4,18 @@ use core::marker::ConstParamTy;
 use core::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::str::FromStr;
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use nutype::nutype;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, IntoDeserializer as _, MapAccess, Unexpected};
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 
-use crate::{Refusal, Rule};
+use crate::{Refusal, Rule, Tagged};
 
 /// A name a writer chose for one thing of a backend, which becomes a host name of a route, a unit name, and a label.
 ///
@@ -233,4 +236,80 @@ pub enum Owner {
     App { app: Id<{ Kind::App }>, key: Key },
     #[display("{name}")]
     Backend { name: Name },
+}
+
+/// Part a request names by its builder's word, passed uncalled.
+///
+/// An instance runs one, and a place row places the instance its requests derive. A queue is none, since its share sits on PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Part {
+    /// PostgreSQL.
+    Postgres,
+    /// Object storage.
+    Bucket,
+    /// A cache.
+    Cache,
+    /// Key-value data kept and never evicted.
+    Kv,
+    /// A stream.
+    Stream,
+    /// The environment's directory, which signs its users in (decision 626).
+    Identity,
+}
+
+/// What a place row places (decision 623).
+///
+/// It is an app's process, a container or a daemon of its environment, an instance its writer named, or the instance a part's requests derive,
+/// by its builder passed uncalled.
+///
+/// Its schema sits inline in `thing`, so that a builder takes a process row, a thing, or a builder where each is printed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Thing {
+    #[display("{_0}")]
+    Process(ProcessReference),
+    #[display("`{_0}`")]
+    Container(Id<{ Kind::Container }>),
+    #[display("`{_0}`")]
+    Daemon(Id<{ Kind::Daemon }>),
+    #[display("`{_0}`")]
+    Instance(Id<{ Kind::Instance }>),
+    #[display("`{_0}`")]
+    Part(Part),
+}
+
+impl JsonSchema for Thing {
+    fn inline_schema() -> bool { true }
+
+    fn schema_name() -> Cow<'static, str> { "Thing".into() }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut part = generator.subschema_for::<Part>();
+        part.insert("x-zirbana".to_owned(), serde_json::json!({ "uncalled": "Request" }));
+        let process = generator.subschema_for::<ProcessReference>();
+        let (container, daemon, instance) =
+            (generator.subschema_for::<Id<{ Kind::Container }>>(), generator.subschema_for::<Id<{ Kind::Daemon }>>(), generator.subschema_for::<Id<{ Kind::Instance }>>());
+        json_schema!({ "anyOf": [process, container, daemon, instance, part] })
+    }
+}
+
+impl<'de> Tagged<'de> for Thing {
+    const EXPECTED: &'static str = "a process, one object of `app` and `process`, the identity of a container, a daemon, or an instance, or a part's word";
+
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: de::Error {
+        match word.split_once(':').map(|(kind, _)| kind.parse::<Kind>()) {
+            Some(Ok(Kind::Container)) => Id::deserialize(word.into_deserializer()).map(Self::Container),
+            Some(Ok(Kind::Daemon)) => Id::deserialize(word.into_deserializer()).map(Self::Daemon),
+            Some(Ok(Kind::Instance)) => Id::deserialize(word.into_deserializer()).map(Self::Instance),
+            Some(Ok(Kind::App | Kind::Machine | Kind::Environment) | Err(_)) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
+            None => Part::deserialize(word.into_deserializer()).map(Self::Part),
+        }
+    }
+
+    fn entries<A>(map: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        ProcessReference::deserialize(MapAccessDeserializer::new(map)).map(Self::Process)
+    }
 }

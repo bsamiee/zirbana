@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::identity::reserved;
-use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, ZoneId};
+use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, Thing, ZoneId};
 
 /// A relation a document breaks, with the subjects it names.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -34,7 +34,7 @@ pub enum Refusal {
 
 /// What a refusal names.
 ///
-/// It names the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, a variable an app
+/// It names the backend, `local`, a thing a document declares, a zone, an app's key or the backend's queue, a variable an app
 /// derives, a process of an app, a host port, a daemon's program, a row, a value of the secret store, or the config of Doppler that holds it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Subject {
@@ -42,8 +42,6 @@ pub enum Subject {
     Backend,
     #[display("`local`")]
     Local,
-    #[display("`account`")]
-    Account,
     #[display("`{kind}:{name}`")]
     Thing { kind: Kind, name: Name },
     #[display("`{_0}`")]
@@ -70,7 +68,7 @@ pub enum Subject {
     Config { project: String, config: Name },
 }
 
-/// A value of the account's secret store: one by its name, or a vendor's credential, which any one complete set of the variables its provider
+/// A value of the backend's secret store: one by its name, or a vendor's credential, which any one complete set of the variables its provider
 /// reads serves (decision 192).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Secret {
@@ -95,8 +93,8 @@ pub enum Row {
         path.iter().try_for_each(|path| write!(formatter, "{}", path.as_ref()))
     }))]
     Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
-    #[display("the place row of {process} on `{machine}`")]
-    Place { process: ProcessReference, machine: Id<{ Kind::Machine }> },
+    #[display("the place row of {thing}")]
+    Place { thing: Thing },
     #[display("the set row of `{app}`")]
     Set { app: Id<{ Kind::App }> },
 }
@@ -144,24 +142,12 @@ pub enum Field {
     Program(String),
     #[display("a name")]
     Name,
-    #[display("a `repository`")]
-    Repository,
-    #[display("`zones`")]
-    Zones,
-    #[display("a `network`")]
-    Network,
-    #[display("a `store`")]
-    Store,
-    #[display("a `capacity`")]
-    Capacity,
     #[display("`forms`")]
     Forms,
-    #[display("a `backup`")]
-    Backup,
     #[display("`machines`")]
     Machines,
-    #[display("`servers`")]
-    Servers,
+    #[display("`routes`")]
+    Routes,
     #[display("a `target`")]
     Target,
     #[display("`{_0}` in `values`")]
@@ -170,8 +156,6 @@ pub enum Field {
     On,
     #[display("`members`")]
     Members,
-    #[display("a `hosting`")]
-    Hosting,
     #[display("a `scheduling`")]
     Scheduling,
     #[display("a `keep`")]
@@ -210,12 +194,9 @@ pub enum By {
     Ephemeral,
     #[display("which `settings` holds as a secret, never written in code nor baked into a build")]
     Secret,
-    #[display("with no `secrets` in the account to hold its credential")]
-    NoSecrets,
-    #[display("with no `store` in the account to hold its state")]
+    /// A backend whose `forms` names no object storage form, which holds stored state and each first backup target (decision 620).
+    #[display("with no object storage form in the backend's `forms` to hold its state")]
     NoStore,
-    #[display("where `scheduling` is `'machine'`, which runs no control plane")]
-    Unclustered,
     #[display("whose process or container states no `port`")]
     Port,
     #[display("which no release before the cluster step runs")]
@@ -224,26 +205,25 @@ pub enum By {
     Several,
     #[display("where its environment holds no machine")]
     NoMachine,
-    #[display("with no `network` in the account to join its machines")]
+    /// A backend with machines whose `network` is left out, which every machine joins (decision 621).
+    #[display("with no `network` of the backend to join them")]
     NoNetwork,
+    /// Routes of an environment, stated or derived, where neither it nor a route names a zone to answer under (decision 627).
+    #[display("with no `zone` to answer under")]
+    NoZone,
     #[display("two of which serve one category")]
     Twice,
-    #[display("where no vendor of the backend offers its category")]
-    NoVendor,
-    #[display("where more than one vendor of the backend offers its category")]
-    Vendors,
     #[display("which `{_0}` does not hold")]
     Form(Form),
     #[display("which the catalog does not name")]
     Catalog,
-    #[display("naming more than one machine, where a route reaches it through one machine's proxy")]
-    Routed,
     #[display("left out, where it is a second instance of its member")]
     Second,
     #[display("where `binary` uploads a file of another name")]
     Upload,
-    #[display("fewer than the machines its `place` rows name")]
-    Fewer,
+    /// A place row whose `on` or `replicas` makes more than one copy of a thing other than an app process, which this release runs on one machine.
+    #[display("past one copy, which this release runs of an app process alone")]
+    Copies,
     /// A folder over a database made from another, or holding what no folder made, which only a diff tool changes (decisions 337 and 462).
     #[display("which differs from the folder its database took, a change no command of this release makes")]
     Changed,
@@ -257,6 +237,9 @@ pub enum By {
     /// A queue an app receives among several PostgreSQL requests of its own, none of which `database` names as its home.
     #[display("left out, where its app holds more than one PostgreSQL request")]
     Databases,
+    /// A `serves` naming a queue, whose home is the database of the app that receives it, never an instance's to choose (decisions 153 and 559).
+    #[display("naming a queue, whose home is its receiving app's database")]
+    Homed,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
@@ -296,7 +279,8 @@ pub enum Rule {
     Folder,
 }
 
-/// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.
+/// A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form
+/// after the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
 pub enum Form {
     /// Backblaze B2, for object storage.
@@ -309,6 +293,11 @@ pub enum Form {
     #[display("cloudflare.r2")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
     Cloudflare,
+    /// A Doppler project named for the backend, for the secret store, whose config each environment's name names (decisions 191 and 622).
+    #[serde(rename = "doppler.project")]
+    #[display("doppler.project")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "project", "module": "zirbana/doppler", "positional": [] } }))]
+    Doppler,
 }
 
 /// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.

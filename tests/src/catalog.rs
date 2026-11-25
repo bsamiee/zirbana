@@ -475,7 +475,7 @@ proptest! {
         need in need(),
         // A name of decision 92, two hyphens in a row refused at check, and other than `pg`, which decision 365 refuses there.
         name in "[a-z]([a-z0-9-]{0,61}[a-z0-9])?".prop_filter("a name of its rule", |name| !name.contains("--") && name != "pg"),
-        key in "[A-Za-z][A-Za-z0-9]{0,79}",
+        key in "[A-Za-z][A-Za-z0-9]{0,79}".prop_filter("a key every language's file spells (decision 104)", |key| Key::try_new(key.as_str()).is_ok()),
     ) {
         let limit = match &need {
             Need::Postgres(_) => Some(57),

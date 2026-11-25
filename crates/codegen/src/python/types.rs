@@ -7,8 +7,8 @@ use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
 
-use crate::description::{self, Description};
-use crate::schema::{Node, Shape};
+use crate::description::{self, Builder, Description, Made};
+use crate::schema::{Node, Role, Shape};
 
 /// Whether `word` is a keyword of Python 3.15, as `keyword.kwlist` lists them, which no class field or parameter can be named.
 pub(super) fn keyword(word: &str) -> bool {
@@ -137,8 +137,13 @@ pub(super) fn typed<'description>(read: &Description<'_>, module: &str, owner: O
                 Shape::Word(word) => Some(*word),
                 Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named(_) => None,
             };
-            // Runs of words join, and every other member stands alone.
+            // Runs of words join, and every other member stands alone, one a builder takes uncalled where `referred` as a callable of each of them.
             let members = members.chunk_by(|left, right| spoken(left).is_some() && spoken(right).is_some()).map(|chunk| match chunk {
+                [member] if referred && matches!(member.role, Some(Role::Uncalled(_))) => {
+                    let callable = python::import("collections.abc", "Callable");
+                    let builders = description::uncalled(read, member).unwrap_or_default();
+                    quote!($(for (_, _, other) in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, other))]))
+                }
                 [member] if spoken(member).is_none() => typed(read, module, owner, member, referred, &variant(name, member)),
                 words => quote!($(python::import("typing", "Literal"))[$(for word in words.iter().filter_map(spoken) join (, ) => $(quoted(word)))]),
             });
@@ -150,5 +155,14 @@ pub(super) fn typed<'description>(read: &Description<'_>, module: &str, owner: O
             (_, Some(kind)) => named(module, home(read, kind.shape), identity(kind.word)),
             (_, None) => named(module, home(read, shape), (*shape).to_owned()),
         },
+    }
+}
+
+/// The type of what a builder returns: the word it makes, the form of a union it makes, or its named shape.
+pub(super) fn returned(read: &Description<'_>, module: &str, builder: &Builder<'_>) -> python::Tokens {
+    match (&builder.made, &builder.form) {
+        (Made::Word(word), _) => quote!($(python::import("typing", "Literal"))[$(quoted(*word))]),
+        (Made::Record { tag: _, fields: _ }, Some(member)) => named(module, home(read, builder.shape), variant(builder.shape, member)),
+        (Made::Record { tag: _, fields: _ }, None) => named(module, home(read, builder.shape), builder.shape.to_owned()),
     }
 }

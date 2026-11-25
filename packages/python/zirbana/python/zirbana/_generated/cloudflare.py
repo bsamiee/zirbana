@@ -9,7 +9,7 @@ __all__ = ["Zone", "ZoneCloudflareZone", "ZoneId", "r2", "zone"]
 ZoneId = NewType("ZoneId", str)
 
 type Zone = ZoneCloudflareZone
-"""A zone of the account, at the vendor that serves its names."""
+"""A zone an environment and its routes answer under, at the vendor that serves its names."""
 
 type _ZoneCloudflareZoneCloudflareZone = _generated.CloudflareZone
 ZoneCloudflareZone = TypedDict("ZoneCloudflareZone", {"cloudflare.zone": _ZoneCloudflareZoneCloudflareZone})

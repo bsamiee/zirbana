@@ -2,23 +2,7 @@
 
 import * as _kernel from "../kernel.ts";
 import {type Zone as Zone} from "./zirbana/cloudflare.ts";
-import {type Secrets as Secrets} from "./zirbana/doppler.ts";
-import {type Repository as Repository} from "./zirbana/github.ts";
 import {type Network as Network} from "./zirbana/tailscale.ts";
-
-/** What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account. */
-export type Account = {
-    /** The private network machines join, where they are reached at their public address otherwise. */
-    readonly network?: Network;
-    /** The repository the definition sits in, read from its remote. */
-    readonly repository?: Repository;
-    /** The secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine. */
-    readonly secrets?: Secrets;
-    /** The bucket that holds stored state, which any environment with machines needs. */
-    readonly store?: Bucket;
-    /** Zones whose host names routes answer. */
-    readonly zones?: ReadonlyArray<Zone>;
-};
 
 /** An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs. */
 export type App = {
@@ -59,7 +43,7 @@ export type Binary = "present" | {
     readonly file: string;
 };
 
-/** A bucket a person named at a vendor, as `store` and `backup` hold it. */
+/** A bucket a person named at a vendor, as `backup` holds it. */
 export type Bucket = {
     readonly "backblaze.b2": BackblazeB2;
 } | {
@@ -99,8 +83,6 @@ export type Container = {
     readonly keep?: Keep;
     /** When it stops existing. */
     readonly lifetime?: Lifetime;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
-    readonly on?: `machine:${string}`;
     /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 };
@@ -139,8 +121,6 @@ export type Daemon = {
     readonly limits?: Limits;
     /** Its output. */
     readonly logs?: Logs;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
-    readonly on?: `machine:${string}`;
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
     /** User it runs as, under system scope. */
@@ -177,24 +157,23 @@ export type DockerStart = "login";
 
 /** One backend as its definition printed it, holding what its writer stated and nothing else. */
 export type Document = {
-    /** What the backend holds at its vendors. */
-    readonly account?: Account;
     /** Apps of the backend, each of which every environment runs unless it narrows its apps. */
     readonly apps?: ReadonlyArray<App>;
     /** Name of the backend, which marks everything made for it. */
     readonly backend: string;
     /** Environments of the backend beside `local`. */
     readonly environments?: ReadonlyArray<Environment>;
+    /**
+     * Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
+     * its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+     */
+    readonly forms?: ReadonlyArray<Form>;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
+    /** The private network every machine and CI join, which a backend with machines states with its first machine (decision 621). */
+    readonly network?: Network;
     /** Release that printed this document. */
     readonly schema: string;
-};
-
-/** A project of Doppler a person made before a first apply, which the engine reads and never creates (decision 191). */
-export type DopplerProject = {
-    /** Slug Doppler gives the project, held as written for Doppler to refuse. */
-    readonly name: string;
 };
 
 /** A .NET project file, and how its build departs from `dotnet publish`. */
@@ -222,34 +201,32 @@ export type Environment = {
     readonly apps?: readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>];
     /** Where every stateful part of this environment backs up. */
     readonly backup?: Bucket;
-    /** Containers of this environment, each on `on` unless it names its own. */
+    /** Containers of this environment. */
     readonly containers?: ReadonlyArray<Container>;
-    /** Programs a host's supervisor runs here, each on `on` unless it names its own. */
+    /** Programs a host's supervisor runs here. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Each category that takes a vendor's form, against `hosting`. */
+    /** Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620). */
     readonly forms?: ReadonlyArray<Form>;
-    /** Form every part takes unless `forms` names another: `'self'` unless stated. */
-    readonly hosting?: Hosting;
     /** Identity of this environment: `environment:` and the name its writer chose, which is never `local`. */
     readonly id: `environment:${string}`;
-    /** Instances that need their own values or their own machine, where the requests of the apps derive the rest. */
+    /** Instances that need their own values, where the requests of the apps derive the rest. */
     readonly instances?: ReadonlyArray<Instance>;
+    /** Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625). */
+    readonly label?: string;
     /** Machines this environment can place things on, each of which sits in this environment alone. */
     readonly machines?: ReadonlyArray<Machine>;
     /** Each category served by a member other than its default. */
     readonly members?: ReadonlyArray<Member>;
-    /** Machine everything lands on unless a field or a place row names another: its one machine unless stated. */
-    readonly on?: `machine:${string}`;
-    /** Each process that runs on a machine other than `on`. */
+    /** Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623). */
     readonly place?: ReadonlyArray<Place>;
     /** Host names and paths that reach a process or a container, beside the routes the resolver derives. */
     readonly routes?: ReadonlyArray<Route>;
     /** Docker per machine, or one cluster across them: `'machine'` unless stated. */
     readonly scheduling?: Scheduling;
-    /** Machines that run a cluster's control plane: its one machine unless stated. */
-    readonly servers?: readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>];
     /** Values of an app's settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
+    /** Zone its routes answer under, where a route names no zone of its own (decision 627). */
+    readonly zone?: Zone;
 };
 
 /** Ready once a command exits with success. */
@@ -268,28 +245,11 @@ export type Files = {
     readonly from?: Base;
 };
 
-/** A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form. */
-export type Form = "backblaze.b2" | "cloudflare.r2";
-
-/** How a pull request merges, in GitHub's words. */
-export type GithubMerge = "merge" | "squash" | "rebase";
-
 /**
- * The repository the definition sits in, named by its remote, which the engine imports and never creates, each setting left out leaving
- * GitHub's live value (decision 189).
+ * A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form
+ * after the backend.
  */
-export type GithubRepository = {
-    /** The one method a pull request merges by. */
-    readonly merge?: GithubMerge;
-    /** Who can see it. */
-    readonly visibility?: GithubVisibility;
-};
-
-/** Who can see a repository, in GitHub's words. */
-export type GithubVisibility = "public" | "private" | "internal";
-
-/** Form every part of an environment takes unless `forms` names another. */
-export type Hosting = "self" | "vendor";
+export type Form = "backblaze.b2" | "cloudflare.r2" | "doppler.project";
 
 /** Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`. */
 export type Http = string;
@@ -302,22 +262,31 @@ export type HttpProbe = {
     readonly within?: Duration;
 };
 
+/** The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision 626). */
+export type Identity = {
+    /**
+     * Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a
+     * `files` app.
+     */
+    readonly callback?: string;
+    /** Redirects of a native client, given its own client. */
+    readonly native?: readonly [string, ...ReadonlyArray<string>];
+};
+
 /** An image a consumer builds by its own means, the one escape from the bases. */
 export type Image = {
     /** The image, named by digest. */
     readonly reference: string;
 };
 
-/** An instance a writer names, for a part that needs its own values or its own machine. */
+/** An instance a writer names, for a part that needs its own values. */
 export type Instance = {
     /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it. */
     readonly id: `instance:${string}`;
-    /** How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form. */
-    readonly keep?: Keep;
-    /** Major version it holds or raises, the one place a writer names a version. */
+    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638). */
     readonly major?: number;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
-    readonly on?: `machine:${string}`;
+    /** Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624). */
+    readonly move?: Move;
     /** Part it runs, by the word of its request's builder. */
     readonly part: Part;
     /** Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated. */
@@ -389,6 +358,9 @@ export type Machine = {
 /** A member of the catalog that serves its category in place of the category's default. */
 export type Member = "rustfs";
 
+/** How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624). */
+export type Move = "physical" | "logical" | "copy" | "import";
+
 /**
  * How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
  * (decision 464).
@@ -416,15 +388,24 @@ export type Package = {
     readonly folder: string;
 };
 
-/** Part an instance runs, which a queue is not, since its share sits on PostgreSQL. */
-export type Part = "postgres" | "bucket" | "cache" | "stream";
+/**
+ * Part a request names by its builder's word, passed uncalled.
+ *
+ * An instance runs one, and a place row places the instance its requests derive. A queue is none, since its share sits on PostgreSQL.
+ */
+export type Part = "postgres" | "bucket" | "cache" | "kv" | "stream" | "identity";
 
-/** A process placed on a machine other than its environment's `on`. */
+/** Where a thing of an environment runs, and how many copies run (decision 623). */
 export type Place = {
-    /** Machine of its environment it runs on. */
-    readonly machine: `machine:${string}`;
-    /** The process, by its app and its name. */
-    readonly process: ProcessReference;
+    /**
+     * Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine
+     * of its environment unless stated.
+     */
+    readonly on?: `machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form;
+    /** How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated. */
+    readonly replicas?: number;
+    /** What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance. */
+    readonly thing: ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part;
 };
 
 /** A request of a PostgreSQL database. */
@@ -435,16 +416,22 @@ export type Postgres = {
     readonly structure?: string | Structure;
 };
 
-/** A process of an app, as its writer departs from one copy with no port. */
+/** A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits (decision 629). */
 export type Process = {
-    /** File of app code inside the built app that it runs. */
-    readonly entry?: string;
-    /** How it is kept running. */
-    readonly keep?: Keep;
+    /** Processors one copy needs, and may use: no limit unless stated. */
+    readonly cpus?: number;
+    /** Arguments it runs, the first a program or a file of app code inside the built app. */
+    readonly entry?: readonly [string, ...ReadonlyArray<string>];
+    /** GPUs one copy needs: none unless stated. */
+    readonly gpus?: number;
+    /** When a copy counts as ready, and how it stops. */
+    readonly keep?: Steady;
+    /** Memory one copy needs, and may hold: no limit unless stated. */
+    readonly memory?: Size;
+    /** Whether it runs once per release, to completion, in place of running continuously: `false` unless stated. */
+    readonly once?: boolean;
     /** Port it listens on, which a route reaches. */
     readonly port?: number;
-    /** How many copies run. */
-    readonly replicas?: number;
 };
 
 /** A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it returns. */
@@ -498,21 +485,25 @@ export type Request = {
     readonly queue: Queue;
 } | {
     readonly receive: Receive;
+} | {
+    readonly identity: Identity;
 } | "queue";
 
 /** Whether a kept thing starts again after it exits. */
 export type Restart = "never" | "on-failure" | "always";
 
-/** A host name and path under a zone of the account that reach a process or a container. */
+/** A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory. */
 export type Route = {
     /** Path from `/` it answers under: every path unless stated. */
     readonly path?: string;
-    /** Labels under the zone it answers: the zone's apex unless stated. */
+    /** Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`. */
     readonly subdomain?: string;
     /** What it reaches, at that thing's `port`. */
-    readonly target: ProcessReference | `container:${string}`;
-    /** Zone whose names it answers. */
-    readonly zone: `zone:${string}`;
+    readonly target: ProcessReference | `container:${string}` | "identity";
+    /** How long the reverse proxy waits for an answer: its member's own unless stated. */
+    readonly timeout?: Duration;
+    /** Zone it answers under, where it is another than its environment's. */
+    readonly zone?: Zone;
 };
 
 /** How an environment places what runs on its machines. */
@@ -557,6 +548,18 @@ export type Ssh = {
 
 /** When a kept thing starts. */
 export type Start = "boot" | "login" | "manual";
+
+/**
+ * How an app process is kept, as its writer departs from no probe and a stop's own defaults.
+ *
+ * It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).
+ */
+export type Steady = {
+    /** When a started copy counts as ready, where none makes it ready once started. */
+    readonly ready?: Ready;
+    /** How it is stopped. */
+    readonly stop?: Stop;
+};
 
 /** How a kept thing is stopped. */
 export type Stop = {
@@ -737,13 +740,10 @@ export function container(name: string, options: {
     readonly keep?: Keep;
     /** When it stops existing. */
     readonly lifetime?: Lifetime;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
-    readonly on?: Machine;
     /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 }): Container {
-    const { on: _0, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("container", name, "container"), ...(_0 !== undefined && { on: _kernel.thing(_0, ["machine", "id", []], "container", "on") }) });
+    return _kernel.written({ ...options, id: _kernel.named("container", name, "container") });
 }
 
 /**
@@ -768,15 +768,13 @@ export function daemon(name: string, options: {
     readonly limits?: Limits;
     /** Its output. */
     readonly logs?: Logs;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
-    readonly on?: Machine;
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
     /** User it runs as, under system scope. */
     readonly user?: string;
 }): Daemon {
-    const { after: _0, on: _1, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon"), ...(_0 !== undefined && { after: _0.map((value) => _kernel.thing(value, ["daemon", "id", []], "daemon", "after")) }), ...(_1 !== undefined && { on: _kernel.thing(_1, ["machine", "id", []], "daemon", "on") }) });
+    const { after: _0, ..._options } = options;
+    return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon"), ...(_0 !== undefined && { after: _0.map((value) => _kernel.thing(value, ["daemon", "id", []], "daemon", "after")) }) });
 }
 
 /**
@@ -785,14 +783,19 @@ export function daemon(name: string, options: {
  * @param backend Name of the backend, which marks everything made for it.
  */
 export function backend(backend: string, options: {
-    /** What the backend holds at its vendors. */
-    readonly account?: Account;
     /** Apps of the backend, each of which every environment runs unless it narrows its apps. */
     readonly apps?: ReadonlyArray<App>;
     /** Environments of the backend beside `local`. */
     readonly environments?: ReadonlyArray<Environment>;
+    /**
+     * Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
+     * its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+     */
+    readonly forms?: ReadonlyArray<Form>;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
+    /** The private network every machine and CI join, which a backend with machines states with its first machine (decision 621). */
+    readonly network?: Network;
 } = {}): Document {
     return _kernel.written({ ...options, backend: backend, schema: _kernel.version });
 }
@@ -807,50 +810,46 @@ export function environment(name: string, options: {
     readonly apps?: readonly [App, ...ReadonlyArray<App>];
     /** Where every stateful part of this environment backs up. */
     readonly backup?: Bucket;
-    /** Containers of this environment, each on `on` unless it names its own. */
+    /** Containers of this environment. */
     readonly containers?: ReadonlyArray<Container>;
-    /** Programs a host's supervisor runs here, each on `on` unless it names its own. */
+    /** Programs a host's supervisor runs here. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Each category that takes a vendor's form, against `hosting`. */
+    /** Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620). */
     readonly forms?: ReadonlyArray<Form>;
-    /** Form every part takes unless `forms` names another: `'self'` unless stated. */
-    readonly hosting?: Hosting;
-    /** Instances that need their own values or their own machine, where the requests of the apps derive the rest. */
+    /** Instances that need their own values, where the requests of the apps derive the rest. */
     readonly instances?: ReadonlyArray<Instance>;
+    /** Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625). */
+    readonly label?: string;
     /** Machines this environment can place things on, each of which sits in this environment alone. */
     readonly machines?: ReadonlyArray<Machine>;
     /** Each category served by a member other than its default. */
     readonly members?: ReadonlyArray<Member>;
-    /** Machine everything lands on unless a field or a place row names another: its one machine unless stated. */
-    readonly on?: Machine;
-    /** Each process that runs on a machine other than `on`. */
+    /** Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623). */
     readonly place?: ReadonlyArray<Place>;
     /** Host names and paths that reach a process or a container, beside the routes the resolver derives. */
     readonly routes?: ReadonlyArray<Route>;
     /** Docker per machine, or one cluster across them: `'machine'` unless stated. */
     readonly scheduling?: Scheduling;
-    /** Machines that run a cluster's control plane: its one machine unless stated. */
-    readonly servers?: readonly [Machine, ...ReadonlyArray<Machine>];
     /** Values of an app's settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
+    /** Zone its routes answer under, where a route names no zone of its own (decision 627). */
+    readonly zone?: Zone;
 } = {}): Environment {
-    const { apps: _0, on: _1, servers: _2, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment"), ...(_0 !== undefined && { apps: _kernel.some(_0, (value) => _kernel.thing(value, ["app", "id", []], "environment", "apps")) }), ...(_1 !== undefined && { on: _kernel.thing(_1, ["machine", "id", []], "environment", "on") }), ...(_2 !== undefined && { servers: _kernel.some(_2, (value) => _kernel.thing(value, ["machine", "id", []], "environment", "servers")) }) });
+    const { apps: _0, ..._options } = options;
+    return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment"), ...(_0 !== undefined && { apps: _kernel.some(_0, (value) => _kernel.thing(value, ["app", "id", []], "environment", "apps")) }) });
 }
 
 /**
- * An instance a writer names, for a part that needs its own values or its own machine.
+ * An instance a writer names, for a part that needs its own values.
  *
  * @param part Part it runs, by the word of its request's builder.
  * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
  */
-export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof stream, name: string, options: {
-    /** How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form. */
-    readonly keep?: Keep;
-    /** Major version it holds or raises, the one place a writer names a version. */
+export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, name: string, options: {
+    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638). */
     readonly major?: number;
-    /** Machine of its environment it runs on, where it runs on its environment's own otherwise. */
-    readonly on?: Machine;
+    /** Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624). */
+    readonly move?: Move;
     /** Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated. */
     readonly serves?: readonly [{
         readonly queue: Queue;
@@ -858,8 +857,8 @@ export function instance(part: typeof postgres | typeof bucket | typeof cache | 
         readonly queue: Queue;
     } | App>];
 } = {}): Instance {
-    const { on: _0, serves: _1, ..._options } = options;
-    return _kernel.written({ ..._options, part: _kernel.word(part, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [stream, "stream"]], "instance", "part"), id: _kernel.named("instance", name, "instance"), ...(_0 !== undefined && { on: _kernel.thing(_0, ["machine", "id", []], "instance", "on") }), ...(_1 !== undefined && { serves: _kernel.some(_1, (value) => _kernel.among<{
+    const { serves: _0, ..._options } = options;
+    return _kernel.written({ ..._options, part: _kernel.word(part, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]], "instance", "part"), id: _kernel.named("instance", name, "instance"), ...(_0 !== undefined && { serves: _kernel.some(_0, (value) => _kernel.among<{
         readonly queue: Queue;
     } | `app:${string}`>(value, [["app", "id", []]], false)) }) });
 }
@@ -909,13 +908,21 @@ export function rustfs(): "rustfs" {
 }
 
 /**
- * A process placed on a machine other than its environment's `on`.
+ * Where a thing of an environment runs, and how many copies run (decision 623).
  *
- * @param process The process, by its app and its name.
- * @param machine Machine of its environment it runs on.
+ * @param thing What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
  */
-export function place(process: Process & { readonly [_kernel.reference]: ProcessReference }, machine: Machine): Place {
-    return _kernel.written({ process: _kernel.row(process, "place", "process"), machine: _kernel.thing(machine, ["machine", "id", []], "place", "machine") });
+export function place(thing: Process & { readonly [_kernel.reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: {
+    /**
+     * Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine
+     * of its environment unless stated.
+     */
+    readonly on?: Machine | readonly [Machine, ...ReadonlyArray<Machine>] | Form;
+    /** How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated. */
+    readonly replicas?: number;
+} = {}): Place {
+    const { on: _0, ..._options } = options;
+    return _kernel.written({ ..._options, thing: _kernel.among<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, [["container", "id", []], ["daemon", "id", []], ["instance", "id", []]], true, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]]), ...(_0 !== undefined && { on: _kernel.among<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, [["machine", "id", []]], false) }) });
 }
 
 /** A PostgreSQL database. */
@@ -1057,18 +1064,39 @@ export function receive(queue: {
 }
 
 /**
- * A host name and path under a zone of the account that reach a process or a container.
+ * The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it
+ * states one (decision 626).
+ */
+export function identity(options: {
+    /**
+     * Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a
+     * `files` app.
+     */
+    readonly callback?: string;
+    /** Redirects of a native client, given its own client. */
+    readonly native?: readonly [string, ...ReadonlyArray<string>];
+} = {}): {
+    readonly identity: Identity;
+} {
+    return _kernel.written({ identity: { ...options } });
+}
+
+/**
+ * A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.
  *
- * @param zone Zone whose names it answers.
  * @param target What it reaches, at that thing's `port`.
  */
-export function route(zone: Zone, target: Process & { readonly [_kernel.reference]: ProcessReference } | Container, options: {
+export function route(target: Process & { readonly [_kernel.reference]: ProcessReference } | Container | typeof identity, options: {
     /** Path from `/` it answers under: every path unless stated. */
     readonly path?: string;
-    /** Labels under the zone it answers: the zone's apex unless stated. */
+    /** Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`. */
     readonly subdomain?: string;
+    /** How long the reverse proxy waits for an answer: its member's own unless stated. */
+    readonly timeout?: Duration;
+    /** Zone it answers under, where it is another than its environment's. */
+    readonly zone?: Zone;
 } = {}): Route {
-    return _kernel.written({ ...options, zone: _kernel.thing(zone, ["zone", "id", ["cloudflare.zone"]], "route", "zone"), target: _kernel.among<ProcessReference | `container:${string}`>(target, [["container", "id", []]], true) });
+    return _kernel.written({ ...options, target: _kernel.among<ProcessReference | `container:${string}` | "identity">(target, [["container", "id", []]], true, [[identity, "identity"]]) });
 }
 
 /**

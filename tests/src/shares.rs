@@ -269,7 +269,7 @@ fn databases(text: &str) -> Result<Vec<(BTreeSet<String>, Option<Structure>)>, F
         .flat_map(|instance| instance.shares)
         .filter_map(|share| match share.kind {
             ShareKind::Database { extensions, structure } => Some((extensions, structure)),
-            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => None,
+            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => None,
         })
         .collect())
 }

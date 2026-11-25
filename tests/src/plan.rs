@@ -230,24 +230,24 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
     Ok(())
 }
 
-/// Each thing a named environment runs, on the machine its field, its environment's `on`, or its instance row names, a bucket at the vendor form
-/// `forms` names, the reverse proxy on each machine a route lands on (decision 529), and each process on each machine with its replicas there,
-/// the total of `work` over its two place rows (decision 527), as one line each (decision 490), in an order of their own whatever order the
-/// resolver gives the two proxies.
+/// Each thing a named environment runs, on the machine its place row names (decision 623), a bucket at the vendor form `forms` names, the reverse
+/// proxy on each machine a route lands on (decision 529), and each process on each machine with its replicas there, the total of `work` over
+/// the two machines its row names (decision 630), as one line each (decision 490), in an order of their own whatever order the resolver gives the
+/// two proxies.
 #[test]
 fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(
-        r#"{{"schema":"{}","backend":"studio","account":{{"secrets":{{"doppler.project":{{"name":"studio"}}}},"store":{{"backblaze.b2":{{"bucket":"studio-state"}}}},"network":"tailscale.tailnet",
-        "zones":[{{"cloudflare.zone":{{"id":"zone:example.com"}}}}]}},
+        r#"{{"schema":"{}","backend":"studio","network":"tailscale.tailnet","forms":["doppler.project","backblaze.b2"],
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"files":{{"bucket":{{}}}}}},
-        "processes":{{"web":{{"port":3000}},"work":{{"replicas":3}}}}}}],
-        "environments":[{{"id":"environment:production","on":"machine:web","forms":["cloudflare.r2"],
+        "processes":{{"web":{{"port":3000}},"work":{{}}}}}}],
+        "environments":[{{"id":"environment:production","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"forms":["cloudflare.r2"],
         "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
-        "instances":[{{"part":"postgres","id":"instance:main","on":"machine:box"}}],
-        "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080,"on":"machine:box"}}],
-        "routes":[{{"zone":"zone:example.com","target":"container:search","subdomain":"search"}}],
+        "instances":[{{"part":"postgres","id":"instance:main"}}],
+        "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080}}],
+        "routes":[{{"target":"container:search","subdomain":"search"}}],
         "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
-        "place":[{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:web"}},{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:box"}}]}}]}}"#,
+        "place":[{{"thing":{{"app":"app:portfolio","process":"work"}},"on":["machine:web","machine:box"],"replicas":3}},{{"thing":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},
+                 {{"thing":"instance:main","on":"machine:box"}},{{"thing":"container:search","on":"machine:box"}},{{"thing":"daemon:sync","on":"machine:web"}}]}}]}}"#,
         env!("CARGO_PKG_VERSION"),
         "8".repeat(64),
     );

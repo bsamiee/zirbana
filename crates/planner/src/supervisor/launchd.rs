@@ -42,7 +42,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
         after: _,
         logs: Logs { max_size: Size(limit) },
         keep: Keep { start: _, restart, attempts: _, ready: _, stop: Stop { signal: _, within } },
-        on: _,
+        on: (),
     } = daemon;
     let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles", Value::Integer(files.get().into()))])));
     let variables = iter::once(("PATH", path(Os::Macos))).chain(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));

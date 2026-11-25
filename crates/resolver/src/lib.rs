@@ -15,12 +15,13 @@ mod secrets;
 
 pub use environment::{Placement, placed};
 pub use local::resolved;
+use nonempty_collections::NEVec;
 pub use parts::{Form, Instance, Placed, Share, ShareKind, spelled};
 pub use processes::Run;
 pub use secrets::secrets;
 use zirbana_catalog::{Category, Member, interface};
-use zirbana_document::{App, Container, Daemon, Environment, Scope, shared};
-use zirbana_types::{Id, Kind, Name, Restart, Start};
+use zirbana_document::{App, Container, Daemon, Environment, On, Place, Scope, shared};
+use zirbana_types::{By, Field, Id, Kind, Name, Restart, Start, Thing};
 
 /// What an environment runs: each container and daemon as stated with its `keep` and its machine resolved, and each instance the requests of its
 /// apps derive or its writer states.
@@ -28,9 +29,9 @@ use zirbana_types::{Id, Kind, Name, Restart, Start};
 /// `local` holds each machine as stated, which is none, and a named environment the machine each lands on. A daemon's `env`, `cwd`, and `user`
 /// stay as stated, and the supervisor driver writes a `PATH`, a folder, and a user of the host where they state none (decision 391).
 #[derive(Debug, PartialEq, Eq)]
-pub struct Resources<On = Option<Id<{ Kind::Machine }>>, P = Member> {
-    pub containers: Vec<Container<Keep, On>>,
-    pub daemons: Vec<Daemon<Keep, Scope, On>>,
+pub struct Resources<M = (), P = Member> {
+    pub containers: Vec<Container<Keep, M>>,
+    pub daemons: Vec<Daemon<Keep, Scope, M>>,
     pub instances: Vec<Instance<P>>,
 }
 
@@ -61,10 +62,30 @@ fn serving(members: &[zirbana_document::Member], category: Category) -> (Categor
     members.iter().map(|stated| membered(*stated)).find(|(of, _)| *of == category).unwrap_or_else(|| interface(category).instance)
 }
 
-/// The category a vendor's form value serves (decision 168).
-const fn offered(form: zirbana_types::Form) -> Category {
-    match form {
-        zirbana_types::Form::Backblaze | zirbana_types::Form::Cloudflare => Category::ObjectStorage,
+/// The place row of an environment whose thing `placed` holds: a thing is placed by one row at most, which check holds it to (decision 623).
+fn row(environment: &Environment, placed: impl Fn(&Thing) -> bool) -> Option<&Place> { environment.place.iter().find(|row| placed(&row.thing)) }
+
+/// The machines a place row puts its thing on and the copies it states (decision 623): its `on`'s, every machine of the environment where it states
+/// none, or the environment's one where no row places it, refused by the thing where no row places it among several and by its row where it names a
+/// form, which the form of its part reads.
+fn landing(environment: &Environment, row: Option<&Place>) -> Result<(NEVec<Id<{ Kind::Machine }>>, Option<core::num::NonZero<u16>>), Option<(Field, By)>> {
+    let every = || NEVec::try_from_vec(environment.machines.iter().map(|machine| machine.id.clone()).collect()).ok_or(Some((Field::Machines, By::NoMachine)));
+    match row {
+        Some(Place { thing: _, on: Some(On::Machines(on)), replicas }) => Ok((on.clone(), *replicas)),
+        Some(Place { thing: _, on: None, replicas }) => every().map(|on| (on, *replicas)),
+        Some(Place { thing: _, on: Some(On::Form(_)), replicas: _ }) => Err(None),
+        None if environment.machines.len() > 1 => Err(Some((Field::Place, By::Several))),
+        None => every().map(|on| (on, None)),
+    }
+}
+
+/// The one machine a place row puts a thing other than an app process on, refused where it makes more than one copy, which this release runs of an
+/// app process alone.
+fn landed_on(environment: &Environment, row: Option<&Place>) -> Result<Id<{ Kind::Machine }>, Option<(Field, By)>> {
+    match landing(environment, row)? {
+        (on, None) if on.len().get() == 1 => Ok(on.first().clone()),
+        (on, Some(replicas)) if on.len().get() == 1 && replicas.get() == 1 => Ok(on.first().clone()),
+        (_, _) => Err(Some((Field::Place, By::Copies))),
     }
 }
 

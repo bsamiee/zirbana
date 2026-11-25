@@ -5,7 +5,7 @@ use core::num::NonZero;
 
 use zirbana_document::{Container, Daemon, Scope};
 use zirbana_types::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_types::{Attempts, By, Field, Id, Kind, Lifetime, Ready, Refusal, Restart, Signal, Start, Subject, Supervisor};
+use zirbana_types::{Attempts, By, Field, Lifetime, Ready, Refusal, Restart, Signal, Start, Subject, Supervisor, Thing};
 
 use crate::{Keep, keep, split};
 
@@ -28,7 +28,8 @@ pub(crate) fn unhonored_by(supervisor: Supervisor, keep: &Keep, port: Option<Non
 }
 
 /// The containers and daemons of one environment, each kept by Docker or by `supervisor` with each `keep` field it leaves out at its kept thing's
-/// own, each daemon under `scope` where it states none, and each on the machine `land` lands it on, beside each refusal of a supervisor or of `land`.
+/// own, each daemon under `scope` where it states none, and each on the machine `land` lands its thing on, beside each refusal of a supervisor or of
+/// `land`.
 ///
 /// A daemon starts at its user's login under user scope and with its computer under system scope (DESIGN 08.2 kept thing 01), and a declared
 /// container is kept as section 08.2 keeps one, an ephemeral one as it keeps a sandbox (decision 112).
@@ -37,7 +38,7 @@ pub(crate) fn kept<On>(
     daemons: &[Daemon],
     supervisor: Supervisor,
     scope: Scope,
-    land: impl Fn(Option<&Id<{ Kind::Machine }>>) -> Result<On, Option<(Field, By)>>,
+    land: impl Fn(&Thing) -> Result<On, Option<(Field, By)>>,
 ) -> (Vec<Container<Keep, On>>, Vec<Daemon<Keep, Scope, On>>, Vec<Refusal>) {
     // A field of a daemon its supervisor refuses by more than `keep`, by DESIGN 08.2 and 08.3: a user's supervisor starts nothing at boot, since
     // the engine turns on no lingering (decision 480), and a system's starts nothing at a login.
@@ -56,7 +57,7 @@ pub(crate) fn kept<On>(
             Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable => (Start::Boot, Restart::Always),
         };
         let container = Container { keep: keep(stated.keep, start, restart), ..stated };
-        let (landed, unplaced) = land(container.on.as_ref()).map_or_else(|fault| (None, fault), |on| (Some(on), None));
+        let (landed, unplaced) = land(&Thing::Container(container.id.clone())).map_or_else(|fault| (None, fault), |on| (Some(on), None));
         let faults = unhonored(Subject::from(&container.id), &mut unhonored_by(Docker, &container.keep, container.port).chain(unplaced));
         (landed.map(|on| Container { on, ..container }), faults)
     });
@@ -68,7 +69,7 @@ pub(crate) fn kept<On>(
         };
         let daemon = Daemon { keep: keep(stated.keep, start, Restart::OnFailure), scope, ..stated };
         let beyond = DAEMON.into_iter().filter(|(_, refusing, rule)| refusing.contains(&supervisor) && rule(&daemon)).map(|(field, _, _)| (field, By::Supervisor(supervisor)));
-        let (landed, unplaced) = land(daemon.on.as_ref()).map_or_else(|fault| (None, fault), |on| (Some(on), None));
+        let (landed, unplaced) = land(&Thing::Daemon(daemon.id.clone())).map_or_else(|fault| (None, fault), |on| (Some(on), None));
         let faults = unhonored(Subject::from(&daemon.id), &mut unhonored_by(supervisor, &daemon.keep, None).chain(beyond).chain(unplaced));
         (landed.map(|on| Daemon { on, ..daemon }), faults)
     });

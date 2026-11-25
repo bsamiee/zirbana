@@ -408,9 +408,16 @@ impl<'description> Description<'description> {
         })?;
         let shapes = shapes.into_iter().filter_map(|(name, node)| homes.get(name).map(|module| (name, (*module, node)))).collect();
         let read = Self { root: title, shapes, modules, identities, attached, keys };
-        // A field that takes builders uncalled is refused where a word it holds no builder of that role's shape makes.
-        let mut fields = read.modules.values().flatten().flat_map(|builder| placing(&builder.made).iter().map(move |(field, placed, _)| (builder.name, *field, &placed.node)));
-        if let Some((builder, field, _)) = fields.find(|(_, _, node)| uncalled(&read, node).is_some_and(|found| found.is_empty() || found.len() != words(&read, node).len())) {
+        // A field that takes builders uncalled, or a member of its union that does, is refused where a word it holds no builder of that role's shape makes.
+        let fields = read.modules.values().flatten().flat_map(|builder| placing(&builder.made).iter().map(move |(field, placed, _)| (builder.name, *field, &placed.node)));
+        let mut nodes = fields.flat_map(|(builder, field, node)| {
+            let members = match &node.shape {
+                Shape::Union(members) => members.as_slice(),
+                Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) => &[],
+            };
+            iter::once(node).chain(members).map(move |node| (builder, field, node))
+        });
+        if let Some((builder, field, _)) = nodes.find(|(_, _, node)| uncalled(&read, node).is_some_and(|found| found.is_empty() || found.len() != words(&read, node).len())) {
             return Err(CodegenError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: Fault::Uncalled });
         }
         Ok(read)

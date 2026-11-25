@@ -4,17 +4,6 @@
   "description": "One backend as its definition printed it, holding what its writer stated and nothing else.",
   "type": "object",
   "properties": {
-    "account": {
-      "description": "What the backend holds at its vendors.",
-      "anyOf": [
-        {
-          "$ref": "#/$defs/Account"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
     "apps": {
       "description": "Apps of the backend, each of which every environment runs unless it narrows its apps.",
       "type": "array",
@@ -33,11 +22,29 @@
         "$ref": "#/$defs/Environment"
       }
     },
+    "forms": {
+      "description": "Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:\nits object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Form"
+      }
+    },
     "local": {
       "description": "This computer, an environment every backend has whether or not it is stated.",
       "anyOf": [
         {
           "$ref": "#/$defs/Local"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "network": {
+      "description": "The private network every machine and CI join, which a backend with machines states with its first machine (decision 621).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Network"
         },
         {
           "type": "null"
@@ -67,64 +74,6 @@
     }
   },
   "$defs": {
-    "Account": {
-      "description": "What a backend holds at its vendors, every field optional, since a backend with `local` alone needs no account.",
-      "type": "object",
-      "properties": {
-        "network": {
-          "description": "The private network machines join, where they are reached at their public address otherwise.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Network"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "repository": {
-          "description": "The repository the definition sits in, read from its remote.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Repository"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "secrets": {
-          "description": "The secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Secrets"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "store": {
-          "description": "The bucket that holds stored state, which any environment with machines needs.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Bucket"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "zones": {
-          "description": "Zones whose host names routes answer.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Zone"
-          }
-        }
-      },
-      "additionalProperties": false
-    },
     "App": {
       "description": "An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.",
       "type": "object",
@@ -334,7 +283,7 @@
       ]
     },
     "Bucket": {
-      "description": "A bucket a person named at a vendor, as `store` and `backup` hold it.",
+      "description": "A bucket a person named at a vendor, as `backup` holds it.",
       "oneOf": [
         {
           "description": "A bucket of Backblaze B2.",
@@ -496,17 +445,6 @@
           "description": "When it stops existing.",
           "$ref": "#/$defs/Lifetime"
         },
-        "on": {
-          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id_machine"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "port": {
           "description": "Port it listens on, which a route to it and a `ready` probe naming no port reach.",
           "type": [
@@ -638,17 +576,6 @@
         "logs": {
           "description": "Its output.",
           "$ref": "#/$defs/Logs"
-        },
-        "on": {
-          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id_machine"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "scope": {
           "description": "Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.",
@@ -1088,20 +1015,6 @@
         }
       ]
     },
-    "DopplerProject": {
-      "description": "A project of Doppler a person made before a first apply, which the engine reads and never creates (decision 191).",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Slug Doppler gives the project, held as written for Doppler to refuse.",
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name"
-      ]
-    },
     "Dotnet": {
       "description": "A .NET project file, and how its build departs from `dotnet publish`.",
       "type": "object",
@@ -1176,36 +1089,25 @@
           ]
         },
         "containers": {
-          "description": "Containers of this environment, each on `on` unless it names its own.",
+          "description": "Containers of this environment.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Container"
           }
         },
         "daemons": {
-          "description": "Programs a host's supervisor runs here, each on `on` unless it names its own.",
+          "description": "Programs a host's supervisor runs here.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Daemon"
           }
         },
         "forms": {
-          "description": "Each category that takes a vendor's form, against `hosting`.",
+          "description": "Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Form"
           }
-        },
-        "hosting": {
-          "description": "Form every part takes unless `forms` names another: `'self'` unless stated.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Hosting"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "id": {
           "description": "Identity of this environment: `environment:` and the name its writer chose, which is never `local`.",
@@ -1213,11 +1115,18 @@
           "x-zirbana": "identity"
         },
         "instances": {
-          "description": "Instances that need their own values or their own machine, where the requests of the apps derive the rest.",
+          "description": "Instances that need their own values, where the requests of the apps derive the rest.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Instance"
           }
+        },
+        "label": {
+          "description": "Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "machines": {
           "description": "Machines this environment can place things on, each of which sits in this environment alone.",
@@ -1233,19 +1142,8 @@
             "$ref": "#/$defs/Member"
           }
         },
-        "on": {
-          "description": "Machine everything lands on unless a field or a place row names another: its one machine unless stated.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Id_machine"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "place": {
-          "description": "Each process that runs on a machine other than `on`.",
+          "description": "Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Place"
@@ -1269,23 +1167,23 @@
             }
           ]
         },
-        "servers": {
-          "description": "Machines that run a cluster's control plane: its one machine unless stated.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/Id_machine"
-          },
-          "minItems": 1
-        },
         "settings": {
           "description": "Values of an app's settings here, one row per app.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Set"
           }
+        },
+        "zone": {
+          "description": "Zone its routes answer under, where a route names no zone of its own (decision 627).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Zone"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -1350,7 +1248,7 @@
       ]
     },
     "Form": {
-      "description": "A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.",
+      "description": "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form\nafter the backend.",
       "oneOf": [
         {
           "description": "Backblaze B2, for object storage.",
@@ -1375,68 +1273,18 @@
               "positional": []
             }
           }
-        }
-      ]
-    },
-    "GithubMerge": {
-      "description": "How a pull request merges, in GitHub's words.",
-      "type": "string",
-      "enum": [
-        "merge",
-        "squash",
-        "rebase"
-      ]
-    },
-    "GithubRepository": {
-      "description": "The repository the definition sits in, named by its remote, which the engine imports and never creates, each setting left out leaving\nGitHub's live value (decision 189).",
-      "type": "object",
-      "properties": {
-        "merge": {
-          "description": "The one method a pull request merges by.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/GithubMerge"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "visibility": {
-          "description": "Who can see it.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/GithubVisibility"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "GithubVisibility": {
-      "description": "Who can see a repository, in GitHub's words.",
-      "type": "string",
-      "enum": [
-        "public",
-        "private",
-        "internal"
-      ]
-    },
-    "Hosting": {
-      "description": "Form every part of an environment takes unless `forms` names another.",
-      "oneOf": [
-        {
-          "description": "Each part runs on this environment's machines.",
-          "type": "string",
-          "const": "self"
         },
         {
-          "description": "Each category takes the one vendor of the backend that offers it.",
+          "description": "A Doppler project named for the backend, for the secret store, whose config each environment's name names (decisions 191 and 622).",
           "type": "string",
-          "const": "vendor"
+          "const": "doppler.project",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/doppler",
+              "name": "project",
+              "positional": []
+            }
+          }
         }
       ]
     },
@@ -1504,6 +1352,32 @@
         "kind": "machine"
       }
     },
+    "Identity": {
+      "description": "The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision 626).",
+      "type": "object",
+      "properties": {
+        "callback": {
+          "description": "Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a\n`files` app.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native": {
+          "description": "Redirects of a native client, given its own client.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "Image": {
       "description": "An image a consumer builds by its own means, the one escape from the bases.",
       "type": "object",
@@ -1519,7 +1393,7 @@
       ]
     },
     "Instance": {
-      "description": "An instance a writer names, for a part that needs its own values or its own machine.",
+      "description": "An instance a writer names, for a part that needs its own values.",
       "type": "object",
       "properties": {
         "id": {
@@ -1527,19 +1401,8 @@
           "$ref": "#/$defs/Id_instance",
           "x-zirbana": "identity"
         },
-        "keep": {
-          "description": "How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Keep"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "major": {
-          "description": "Major version it holds or raises, the one place a writer names a version.",
+          "description": "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638).",
           "type": [
             "integer",
             "null"
@@ -1548,11 +1411,11 @@
           "maximum": 65535,
           "minimum": 1
         },
-        "on": {
-          "description": "Machine of its environment it runs on, where it runs on its environment's own otherwise.",
+        "move": {
+          "description": "Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624).",
           "anyOf": [
             {
-              "$ref": "#/$defs/Id_machine"
+              "$ref": "#/$defs/Move"
             },
             {
               "type": "null"
@@ -1853,8 +1716,33 @@
         }
       ]
     },
+    "Move": {
+      "description": "How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624).",
+      "oneOf": [
+        {
+          "description": "A physical standby of the source, promoted.",
+          "type": "string",
+          "const": "physical"
+        },
+        {
+          "description": "Logical replication from the source.",
+          "type": "string",
+          "const": "logical"
+        },
+        {
+          "description": "A copy of the source taken while its writes are fenced.",
+          "type": "string",
+          "const": "copy"
+        },
+        {
+          "description": "The target vendor's import, which carries what its vendor carries and states each kind of record it loses.",
+          "type": "string",
+          "const": "import"
+        }
+      ]
+    },
     "Network": {
-      "description": "The private network machines join.",
+      "description": "The private network every machine of the backend and its CI join (decision 621).",
       "oneOf": [
         {
           "description": "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.",
@@ -1953,7 +1841,7 @@
       ]
     },
     "Part": {
-      "description": "Part an instance runs, which a queue is not, since its share sits on PostgreSQL.",
+      "description": "Part a request names by its builder's word, passed uncalled.\n\nAn instance runs one, and a place row places the instance its requests derive. A queue is none, since its share sits on PostgreSQL.",
       "oneOf": [
         {
           "description": "PostgreSQL.",
@@ -1971,37 +1859,95 @@
           "const": "cache"
         },
         {
+          "description": "Key-value data kept and never evicted.",
+          "type": "string",
+          "const": "kv"
+        },
+        {
           "description": "A stream.",
           "type": "string",
           "const": "stream"
+        },
+        {
+          "description": "The environment's directory, which signs its users in (decision 626).",
+          "type": "string",
+          "const": "identity"
         }
       ]
     },
     "Place": {
-      "description": "A process placed on a machine other than its environment's `on`.",
+      "description": "Where a thing of an environment runs, and how many copies run (decision 623).",
       "type": "object",
       "properties": {
-        "machine": {
-          "description": "Machine of its environment it runs on.",
-          "$ref": "#/$defs/Id_machine"
+        "on": {
+          "description": "Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine\nof its environment unless stated.",
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Id_machine"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Id_machine"
+                  },
+                  "minItems": 1
+                },
+                {
+                  "$ref": "#/$defs/Form"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
-        "process": {
-          "description": "The process, by its app and its name.",
-          "$ref": "#/$defs/ProcessReference"
+        "replicas": {
+          "description": "How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
+        },
+        "thing": {
+          "description": "What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessReference"
+            },
+            {
+              "$ref": "#/$defs/Id_container"
+            },
+            {
+              "$ref": "#/$defs/Id_daemon"
+            },
+            {
+              "$ref": "#/$defs/Id_instance"
+            },
+            {
+              "$ref": "#/$defs/Part",
+              "x-zirbana": {
+                "uncalled": "Request"
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
-        "process",
-        "machine"
+        "thing"
       ],
       "x-zirbana": {
         "builder": {
           "module": "zirbana",
           "name": "place",
           "positional": [
-            "process",
-            "machine"
+            "thing"
           ]
         }
       }
@@ -2033,22 +1979,11 @@
       "additionalProperties": false
     },
     "Process": {
-      "description": "A process of an app, as its writer departs from one copy with no port.",
+      "description": "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits (decision 629).",
       "type": "object",
       "properties": {
-        "entry": {
-          "description": "File of app code inside the built app that it runs.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "keep": {
-          "description": "How it is kept running.",
-          "$ref": "#/$defs/Keep"
-        },
-        "port": {
-          "description": "Port it listens on, which a route reaches.",
+        "cpus": {
+          "description": "Processors one copy needs, and may use: no limit unless stated.",
           "type": [
             "integer",
             "null"
@@ -2057,8 +1992,49 @@
           "maximum": 65535,
           "minimum": 1
         },
-        "replicas": {
-          "description": "How many copies run.",
+        "entry": {
+          "description": "Arguments it runs, the first a program or a file of app code inside the built app.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "gpus": {
+          "description": "GPUs one copy needs: none unless stated.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
+        },
+        "keep": {
+          "description": "When a copy counts as ready, and how it stops.",
+          "$ref": "#/$defs/Steady"
+        },
+        "memory": {
+          "description": "Memory one copy needs, and may hold: no limit unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Size"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "once": {
+          "description": "Whether it runs once per release, to completion, in place of running continuously: `false` unless stated.",
+          "type": "boolean",
+          "default": false
+        },
+        "port": {
+          "description": "Port it listens on, which a route reaches.",
           "type": [
             "integer",
             "null"
@@ -2170,31 +2146,6 @@
           "description": "An act through the engine, or traffic of the container.",
           "type": "string",
           "const": "activity"
-        }
-      ]
-    },
-    "Repository": {
-      "description": "The repository a definition sits in, at its host.",
-      "oneOf": [
-        {
-          "description": "A repository of GitHub.",
-          "type": "object",
-          "properties": {
-            "github.repository": {
-              "$ref": "#/$defs/GithubRepository"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "github.repository"
-          ],
-          "x-zirbana": {
-            "builder": {
-              "module": "zirbana/github",
-              "name": "repository",
-              "positional": []
-            }
-          }
         }
       ]
     },
@@ -2330,6 +2281,26 @@
           }
         },
         {
+          "description": "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it\nstates one (decision 626).",
+          "type": "object",
+          "properties": {
+            "identity": {
+              "$ref": "#/$defs/Identity"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "identity"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "identity",
+              "positional": []
+            }
+          }
+        },
+        {
           "description": "A queue its app alone holds, kept at its default retention.",
           "type": "string",
           "const": "queue"
@@ -2357,7 +2328,7 @@
       ]
     },
     "Route": {
-      "description": "A host name and path under a zone of the account that reach a process or a container.",
+      "description": "A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.",
       "type": "object",
       "properties": {
         "path": {
@@ -2368,7 +2339,7 @@
           ]
         },
         "subdomain": {
-          "description": "Labels under the zone it answers: the zone's apex unless stated.",
+          "description": "Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`.",
           "type": [
             "string",
             "null"
@@ -2382,17 +2353,41 @@
             },
             {
               "$ref": "#/$defs/Id_container"
+            },
+            {
+              "type": "string",
+              "const": "identity",
+              "x-zirbana": {
+                "uncalled": "Request"
+              }
+            }
+          ]
+        },
+        "timeout": {
+          "description": "How long the reverse proxy waits for an answer: its member's own unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
             }
           ]
         },
         "zone": {
-          "description": "Zone whose names it answers.",
-          "$ref": "#/$defs/ZoneId"
+          "description": "Zone it answers under, where it is another than its environment's.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Zone"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
-        "zone",
         "target"
       ],
       "x-zirbana": {
@@ -2400,7 +2395,6 @@
           "module": "zirbana",
           "name": "route",
           "positional": [
-            "zone",
             "target"
           ]
         }
@@ -2433,33 +2427,6 @@
           "description": "The system's.",
           "type": "string",
           "const": "system"
-        }
-      ]
-    },
-    "Secrets": {
-      "description": "The secret store of the account.",
-      "oneOf": [
-        {
-          "description": "A project of Doppler.",
-          "type": "object",
-          "properties": {
-            "doppler.project": {
-              "$ref": "#/$defs/DopplerProject"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "doppler.project"
-          ],
-          "x-zirbana": {
-            "builder": {
-              "module": "zirbana/doppler",
-              "name": "project",
-              "positional": [
-                "name"
-              ]
-            }
-          }
         }
       ]
     },
@@ -2647,6 +2614,28 @@
         }
       ]
     },
+    "Steady": {
+      "description": "How an app process is kept, as its writer departs from no probe and a stop's own defaults.\n\nIt states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).",
+      "type": "object",
+      "properties": {
+        "ready": {
+          "description": "When a started copy counts as ready, where none makes it ready once started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ready"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stop": {
+          "description": "How it is stopped.",
+          "$ref": "#/$defs/Stop"
+        }
+      },
+      "additionalProperties": false
+    },
     "Stop": {
       "description": "How a kept thing is stopped.",
       "type": "object",
@@ -2724,7 +2713,7 @@
       ]
     },
     "Zone": {
-      "description": "A zone of the account, at the vendor that serves its names.",
+      "description": "A zone an environment and its routes answer under, at the vendor that serves its names.",
       "oneOf": [
         {
           "description": "A zone of Cloudflare.",

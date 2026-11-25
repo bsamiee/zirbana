@@ -221,7 +221,7 @@ pub struct Steps {
 /// `renew` takes its time beside it as `zirbana.time` in jiff's friendly form, which a sweep renews by (decision 212). Its `ready` gates it as
 /// `probe::gated` states, and the variables and labels of `base` come before its own.
 pub fn wanted(backend: &Name, container: &Container<Keep>, base: ContainerCreateBody, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, serde_json::Error> {
-    let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, on: _ } = container;
+    let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, on: () } = container;
     let (project, network, name) = (project(backend), network(backend).name, name(backend, &container.id.name));
     let (renew, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),
@@ -301,7 +301,7 @@ pub fn part(backend: &Name, instance: &Name, image: &Image, machine: Machine, po
     let kept = |alias: Name, Server { command, env, user, port, volume, ready, uploads }: Server| -> Result<Wanted, PartError> {
         let host_port = ports.get(&port.get()).ok_or_else(|| PartError::Unported { container: alias.clone(), port })?.to_string();
         let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), .. };
-        let row = Container { id: Id { name: alias }, image: image.name.clone(), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: None, .. };
+        let row = Container { id: Id { name: alias }, image: image.name.clone(), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: (), .. };
         let exposed = format!("{port}/tcp");
         let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(name(backend, &row.id.name)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
         let port_bindings = Some(HashMap::from([(exposed.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(host_port) }]))]));

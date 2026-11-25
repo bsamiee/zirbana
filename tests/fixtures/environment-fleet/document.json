@@ -1,10 +1,8 @@
 {
     "schema": "<version>",
     "backend": "studio",
-    "account": {
-        "secrets": { "doppler.project": { "name": "studio" } },
-        "store": { "backblaze.b2": { "bucket": "studio-state" } }
-    },
+    "network": "tailscale.tailnet",
+    "forms": ["backblaze.b2"],
     "environments": [
         {
             "id": "environment:fleet",
@@ -13,12 +11,15 @@
                 { "id": "machine:two", "capacity": { "ssh": { "host": "two.fleet.example", "user": "ops" } } },
                 { "id": "machine:three", "capacity": { "ssh": { "host": "2001:db8::3" } } }
             ],
-            "hosting": "self",
             "scheduling": "cluster",
-            "servers": ["machine:one"],
-            "instances": [{ "part": "cache", "id": "instance:sessions", "on": "machine:two" }],
-            "containers": [{ "id": "container:search", "image": "<image>", "port": 7700, "on": "machine:two", "lifetime": "stable" }],
-            "daemons": [{ "id": "daemon:exporter", "command": ["exporter"], "on": "machine:three" }]
+            "instances": [{ "part": "cache", "id": "instance:sessions" }],
+            "place": [
+                { "thing": "instance:sessions", "on": "machine:two" },
+                { "thing": "container:search", "on": ["machine:two", "machine:three"], "replicas": 2 },
+                { "thing": "daemon:exporter" }
+            ],
+            "containers": [{ "id": "container:search", "image": "<image>", "port": 7700, "lifetime": "stable" }],
+            "daemons": [{ "id": "daemon:exporter", "command": ["exporter"] }]
         }
     ]
 }

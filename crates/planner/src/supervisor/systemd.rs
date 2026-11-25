@@ -33,7 +33,7 @@ pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iter
         after: _,
         logs: Logs { max_size: Size(limit) },
         keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within } },
-        on: _,
+        on: (),
     } = daemon;
     let ordered = after.flat_map(|before| [format!("After={before}.service"), format!("Wants={before}.service")]);
     let limited = match attempts {

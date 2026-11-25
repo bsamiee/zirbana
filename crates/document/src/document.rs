@@ -14,9 +14,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_path_to_error::Error;
 use serde_with::{DeserializeFromStr, serde_as};
-use zirbana_types::{Name, Object, Refusal, Rule, Subject, read};
+use zirbana_types::{Form, Name, Object, Refusal, Rule, Subject, Word, read};
 
-use crate::{Account, App, Environment, Local, account, app, environment};
+use crate::{App, Environment, Local, Network, app, environment, slots};
 
 /// Mark of a document this release printed: its `schema` equals the engine's version.
 #[derive(Debug, PartialEq, Eq, DeserializeFromStr)]
@@ -40,10 +40,15 @@ pub struct Document {
     /// Name of the backend, which marks everything made for it.
     #[schemars(with = "String")]
     pub backend: Name,
-    /// What the backend holds at its vendors.
-    #[serde_as(deserialize_as = "Option<Object<Account>>")]
+    /// The private network every machine and CI join, which a backend with machines states with its first machine (decision 621).
+    #[serde_as(deserialize_as = "Option<Word<Network>>")]
     #[serde(default)]
-    pub account: Option<Account> = None,
+    pub network: Option<Network> = None,
+    /// Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
+    /// its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+    #[serde_as(deserialize_as = "Vec<Word<Form>>")]
+    #[serde(default)]
+    pub forms: Vec<Form> = Vec::new(),
     /// This computer, an environment every backend has whether or not it is stated.
     #[serde_as(deserialize_as = "Option<Object<Local>>")]
     #[serde(default)]
@@ -80,8 +85,8 @@ pub enum DocumentError {
 /// document, or else every rule across fields the document breaks.
 pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let document = read::<Document>(text)?;
-    let vendors = account::broken(document.account.as_ref(), &document.environments);
-    let local = document.local.iter().flat_map(|local| environment::kept(Subject::Local, &[], &local.containers, &local.daemons));
+    let vendors = slots::broken(document.network, &document.forms, &document.environments);
+    let local = document.local.iter().flat_map(|local| environment::kept(&Subject::Local, &local.containers, &local.daemons));
     let rules = app::broken(&document.apps).chain(vendors).chain(local).chain(environment::broken(&document)).collect();
     NEVec::try_from_vec(rules).map_or(Ok(document), |rules| Err(DocumentError::Rules(rules)))
 }

@@ -16,12 +16,12 @@ use sysexits::ExitCode;
 use sysexits::error::TryFromExitStatusError;
 use tempfile::TempDir;
 
-/// A definition of one environment `production` beside `local`, whose container lands on its one machine, under an account that holds the
-/// secrets and the store a machine needs, and whose `local` the resolver refuses, so a command that reached `local` ends before this computer.
+/// A definition of one environment `production` beside `local`, whose container lands on its one machine, under a backend that holds the
+/// tailnet, the secret store, and the state store a machine needs, and whose `local` the resolver refuses, so a command that reached `local` ends before this computer.
 const PLACED: &str = concat!(
     r#"export default { schema: "<version>", backend: "tools", "#,
     r#"local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6", keep: { start: "login" } }] }, "#,
-    r#"account: { secrets: { "doppler.project": { name: "tools" } }, store: { "backblaze.b2": { bucket: "tools-state" } } }, "#,
+    r#"network: "tailscale.tailnet", forms: ["doppler.project", "backblaze.b2"], "#,
     r#"environments: [{ id: "environment:production", "#,
     r#"machines: [{ id: "machine:web", capacity: { ssh: { host: "203.0.113.7" } } }], containers: [{ id: "container:search", image: "busybox@sha256:"#,
     r#"80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] }] };"#,
@@ -74,7 +74,7 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
 
 #[rstest]
 // Decision 490 and gap 04.2 02 of `research/phase-07-plan.md`: a named environment placed wants its machine's key, the root key, and B2's
-// credential of its account's store, read from Doppler with `DOPPLER_TOKEN` alone, so with none it is refused naming that variable, as text and as
+// credential of its backend's store, read from Doppler with `DOPPLER_TOKEN` alone, so with none it is refused naming that variable, as text and as
 // JSON; `live-tests/tests/plan_reads_the_secret_store.rs` plans one with Doppler's answer.
 #[case::plan_of_a_named_environment(
     &["plan", "production"],

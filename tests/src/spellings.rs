@@ -57,7 +57,7 @@ fn spellings(text: &str, system: Os) -> Result<Result<BTreeSet<(String, String)>
     kept(text, system, |owner, kind, category| {
         let category = match kind {
             ShareKind::Queue => Category::Queue,
-            ShareKind::Database { extensions: _, structure: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Stream => category,
+            ShareKind::Database { extensions: _, structure: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Stream | ShareKind::Project => category,
         };
         spelled(owner, category)
     })
@@ -216,7 +216,7 @@ fn database_creating_every_extension_the_members_image_holds_is_kept() -> Result
             .flat_map(|Instance { category: _, shares, placed: _ }| shares)
             .flat_map(|share| match share.kind {
                 ShareKind::Database { extensions, structure: _ } => extensions,
-                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => BTreeSet::new(),
+                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => BTreeSet::new(),
             })
             .collect::<BTreeSet<_>>()
     });
@@ -285,9 +285,10 @@ fn every_spelling_extension_and_limit_refusal_is_reported_at_once(#[values(Os::M
 #[test]
 fn bucket_spelling_its_member_refuses_is_refused_in_a_self_hosted_environment() -> Result<(), Box<dyn Error>> {
     let text = r#"{"schema":"<version>","backend":"studio",
-        "account":{"secrets":{"doppler.project":{"name":"studio"}},"store":{"backblaze.b2":{"bucket":"studio-state"}}},
+        "network":"tailscale.tailnet","forms":["backblaze.b2"],
         "apps":[{"id":"app:lab","source":{"node":{"folder":"./apps/lab"}},"needs":{"s3alias":{"bucket":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}}],
-        "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"deploy"}}}]}]}"#;
+        "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"deploy"}}}],
+                         "place":[{"thing":"bucket","on":"machine:web"}]}]}"#;
     let document = checked(text)?.map_err(|refusals| refusals.first().clone())?;
     let environment = document.environments.first().ok_or("one environment")?;
     assert_eq!(placed(&document, environment).err().map(Vec::from), Some(vec![refused(private("lab", "s3alias")?, Field::Name, By::Spelling)]), "environment `production`");

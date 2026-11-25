@@ -7,13 +7,13 @@ use std::path::Path;
 
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
 use zirbana_catalog::{Base, Category, Crate, Files, MAX_IDENTIFIER_LENGTH, Member, Package, Postgres, Structure, creatable, interface, major, ports};
-use zirbana_document::{App, Bucket, Document, Environment, Hosting, Named, Part, Queue, Receive, Request, Serve, Source, Zone};
+use zirbana_document::{App, Document, Environment, Named, On, Place, Queue, Receive, Request, Serve, Source, offered};
 use zirbana_types::Supervisor::Docker;
-use zirbana_types::{By, Field, Folder, Id, Kind, Owner, Refusal, Restart, Start, Subject, grouped};
+use zirbana_types::{By, Field, Folder, Id, Kind, Owner, Refusal, Restart, Start, Subject, Thing, grouped};
 
 use crate::processes::Run;
 use crate::rules::unhonored_by;
-use crate::{Keep, keep, offered, passes, serving, split};
+use crate::{Keep, keep, landed_on, passes, row, serving, split};
 
 /// A running part, one per category and member the requests of the apps derive where no writer states one, holding each share placed on it.
 ///
@@ -46,6 +46,8 @@ pub enum ShareKind {
     Prefix,
     Queue,
     Stream,
+    /// A project of the directory, its app's audience, holding its clients (decision 626).
+    Project,
 }
 
 /// An instance of a named environment: its writer's, by its identity, or the one its requests derive, and the form it takes.
@@ -66,52 +68,37 @@ pub enum Form {
 /// Each instance of a named environment in its form, beside each refusal of its shares or of its form, a writer's named by its identity and a
 /// derived one by each request it holds.
 ///
-/// A category takes a value of `forms`, or under `hosting: 'vendor'` the one vendor of the backend that offers it, where none is its member's own
-/// (decision 110), and a vendor is one of the backend's when a value of its module sits anywhere in the document (decision 170). A vendor's form
-/// lacks the `keep`, `on`, and `major` of a self-hosted instance, each refused as stated (decisions 169, 172, and 174), and a self-hosted one runs in
-/// a container of its member on the machine `machine` lands it on, kept at boot, always (DESIGN 08.2 kept thing 05), at the major its member's pin
-/// names.
-pub(crate) fn instances(
-    document: &Document,
-    environment: &Environment,
-    runs: &[&App],
-    shares: BTreeSet<(Category, Share)>,
-    machine: impl Fn(Option<&Id<{ Kind::Machine }>>) -> Result<Id<{ Kind::Machine }>, Option<(Field, By)>>,
-) -> (Vec<Instance<Placed>>, Vec<Refusal>) {
-    use zirbana_types::Form as Vendor;
-    let Document { schema: _, backend: _, account, local: _, apps: _, environments } = document;
-    let bucket = |bucket: &Bucket| match bucket {
-        Bucket::Backblaze(_) => Vendor::Backblaze,
-        Bucket::Cloudflare(_) => Vendor::Cloudflare,
-    };
-    let accounted = account.iter().flat_map(|account| account.store.iter().map(bucket).chain(account.zones.iter().map(|Zone::Cloudflare(_)| Vendor::Cloudflare)));
-    let vendors = accounted.chain(environments.iter().flat_map(|other| other.backup.iter().map(bucket).chain(other.forms.iter().copied()))).collect::<BTreeSet<_>>();
-    let form = |category: Category| match (environment.forms.iter().find(|form| offered(**form) == category), environment.hosting) {
-        (Some(form), Some(Hosting::SelfHosted | Hosting::Vendor) | None) => Ok(Some(*form)),
-        (None, Some(Hosting::Vendor)) => match &vendors.iter().filter(|form| offered(**form) == category).collect::<Vec<_>>() {
-            [one] => Ok(Some(**one)),
-            [] => Err(By::NoVendor),
-            [_, _, ..] => Err(By::Vendors),
-        },
-        (None, Some(Hosting::SelfHosted) | None) => Ok(None),
-    };
+/// An instance takes the form its place row's `on` names, its member's own where that row names machines, else its category's value of the
+/// environment's `forms`, else of the backend's, else its member's own (decisions 620 and 623). A vendor's form serves no `major` its vendor does
+/// not, refused as stated (decision 638), and a self-hosted instance runs in a container of its member on the machine its place row puts it on,
+/// kept at boot, always (DESIGN 08.2 kept thing 05), at the major its member's pin names.
+pub(crate) fn instances(document: &Document, environment: &Environment, runs: &[&App], shares: BTreeSet<(Category, Share)>) -> (Vec<Instance<Placed>>, Vec<Refusal>) {
     let (found, served) = landed(shares, &environment.members, &environment.instances, runs);
     let instances = found.map(|((category, member), stated, held)| {
         let subjects = stated.map_or_else(|| held.iter().map(|share| Subject::Owner(share.owner.clone())).collect(), |instance| vec![Subject::from(&instance.id)]);
-        let (stated_on, raised) = (stated.and_then(|instance| instance.on.as_ref()), stated.and_then(|instance| instance.major));
-        let (form, faults) = match form(category) {
-            Err(by) => (None, vec![(Field::Hosting, by)]),
-            Ok(Some(vendor)) => {
-                let lacked = [(stated.is_some_and(|instance| instance.keep.is_some()), Field::Keep), (stated_on.is_some(), Field::On), (raised.is_some(), Field::Major)];
-                (Some(Form::Vendor(vendor)), lacked.into_iter().filter(|(lacks, _)| *lacks).map(|(_, field)| (field, By::Form(vendor))).collect())
-            }
-            Ok(None) => {
-                let keep = keep(stated.and_then(|instance| instance.keep.clone()).unwrap_or_default(), Start::Boot, Restart::Always);
-                let (landed, unplaced) = machine(stated_on).map_or_else(|fault| (None, fault), |on| (Some(on), None));
-                let older = raised.filter(|raised| !major(member).is_ok_and(|major| major == *raised)).map(|_| (Field::Major, By::Catalog));
-                let faults = iter::chain(older, unhonored_by(Docker, &keep, None)).chain(unplaced).collect();
-                (landed.map(|on| Form::Machine { member, on, keep }), faults)
-            }
+        // The place row of a writer's instance by its identity, and of a derived one by its part's word (decision 623).
+        let placing = row(environment, |thing| match (thing, stated) {
+            (Thing::Instance(id), Some(instance)) => *id == instance.id,
+            (Thing::Part(part), None) => zirbana_document::category(*part) == category,
+            (Thing::Instance(_), None) | (Thing::Part(_), Some(_)) | (Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_), _) => false,
+        });
+        // A row's form, or none where its row names machines, a hard constraint that holds it self-hosted, else its category's form of the
+        // environment's `forms` or the backend's.
+        let stated_form = |forms: &[zirbana_types::Form]| forms.iter().find(|form| offered(**form) == Some(category)).copied();
+        let vendor = match placing {
+            Some(Place { thing: _, on: Some(On::Form(form)), replicas: _ }) => Some(*form),
+            Some(Place { thing: _, on: Some(On::Machines(_)), replicas: _ }) => None,
+            Some(Place { thing: _, on: None, replicas: _ }) | None => stated_form(&environment.forms).or_else(|| stated_form(&document.forms)),
+        };
+        let raised = stated.and_then(|instance| instance.major);
+        let (form, faults) = if let Some(vendor) = vendor {
+            (Some(Form::Vendor(vendor)), raised.map(|_| (Field::Major, By::Form(vendor))).into_iter().collect())
+        } else {
+            let keep = keep(zirbana_types::Keep::default(), Start::Boot, Restart::Always);
+            let (landed, unplaced) = landed_on(environment, placing).map_or_else(|fault| (None, fault), |on| (Some(on), None));
+            let older = raised.filter(|raised| !major(member).is_ok_and(|major| major == *raised)).map(|_| (Field::Major, By::Catalog));
+            let faults = iter::chain(older, unhonored_by(Docker, &keep, None)).chain(unplaced).collect::<Vec<_>>();
+            (landed.map(|on| Form::Machine { member, on, keep }), faults)
         };
         let refused = subjects.iter().flat_map(|subject| faults.iter().map(|(field, by)| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: *by })).collect();
         (form.map(|form| Instance { category, shares: held, placed: Placed { id: stated.map(|instance| instance.id.clone()), form } }), refused)
@@ -157,13 +144,7 @@ pub(crate) fn landed<'environment>(
     written: &'environment [zirbana_document::Instance],
     runs: &[&App],
 ) -> (impl Iterator<Item = ((Category, Member), Option<&'environment zirbana_document::Instance>, Vec<Share>)>, Vec<Refusal>) {
-    let part = |part: Part| match part {
-        Part::Postgres => Category::RelationalDatabase,
-        Part::Bucket => Category::ObjectStorage,
-        Part::Cache => Category::Cache,
-        Part::Stream => Category::Stream,
-    };
-    let written = written.iter().map(|instance| (serving(members, part(instance.part)), instance)).collect::<Vec<_>>();
+    let written = written.iter().map(|instance| (serving(members, zirbana_document::category(instance.part)), instance)).collect::<Vec<_>>();
     let unserved = |index: usize| written.iter().take(index).filter(|(_, instance)| instance.serves.is_none());
     let second = written.iter().enumerate().filter(|(index, (key, instance))| instance.serves.is_none() && unserved(*index).any(|(earlier, _)| earlier == key));
     let second = second.map(|(_, (_, instance))| Refusal::Unhonored { subject: Subject::from(&instance.id), field: Field::Serves, by: By::Second });
@@ -250,6 +231,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
                 Request::Bucket(_) => Ok((ShareKind::Bucket, owner, None)),
                 Request::Cache | Request::Kv => Ok((ShareKind::Prefix, owner, None)),
                 Request::Stream(_) => Ok((ShareKind::Stream, owner, None)),
+                Request::Identity(_) => Ok((ShareKind::Project, owner, None)),
                 Request::Queue(Queue { name: None, retention: _, database: _ }) => Ok((ShareKind::Queue, owner, None)),
                 Request::Queue(Queue { name: Some(name), retention: _, database: _ }) | Request::Receive(Receive { queue: Named { name, retention: _ }, database: _ }) =>
                     Ok((ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner))),
@@ -264,7 +246,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
     let forced = placed.iter().flat_map(|(category, Share { owner, kind })| {
         let extensions = match kind {
             ShareKind::Database { extensions, structure: _ } => Some(extensions),
-            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => None,
+            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream | ShareKind::Project => None,
         };
         let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
         let uninstallable = uninstallable.map(|extension| (Field::Extension(extension.clone()), By::Postgres));

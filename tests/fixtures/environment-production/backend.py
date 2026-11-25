@@ -1,4 +1,4 @@
-from zirbana import app, backblaze, backend, cloudflare, container, daemon, doppler, environment, file, files, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh
+from zirbana import app, backblaze, backend, bucket, cloudflare, container, daemon, doppler, environment, file, files, identity, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh, tailscale
 
 uploads = queue("uploads", retention="7d")
 
@@ -7,35 +7,48 @@ portfolio = app(
     node("./apps/portfolio"),
     needs={"uploads": uploads},
     settings={"logLevel": setting("info"), "stripeKey": secret()},
-    processes={"web": {"entry": "dist/server.js", "port": 3000}, "work": {"entry": "dist/work.js", "replicas": 2}},
+    processes={"web": {"entry": ["dist/server.js"], "port": 3000}, "work": {"entry": ["dist/work.js"]}},
 )
-resize = app("resize", node("./apps/resize"), needs={"inbox": receive(uploads)}, processes={"work": {"entry": "dist/work.js"}})
+resize = app("resize", node("./apps/resize"), needs={"inbox": receive(uploads)}, processes={"work": {"entry": ["dist/work.js"]}})
 docs = app("docs", files("./apps/docs/public"))
 
 web = machine("web", ssh(host="203.0.113.7", user="deploy"))
 box = machine("box", ssh(host="box.example.com", user="ops"))
-site = cloudflare.zone("example.com")
-org = cloudflare.zone("example.org")
-search = container("search", image="<image>", port=8080, on=box, keep={"restart": "always", "ready": {"http": "/health"}})
+search = container("search", image="<image>", port=8080, keep={"restart": "always", "ready": {"http": "/health"}})
+exporter = daemon("exporter", command=["exporter"], binary=file("./bin/exporter"), keep={"restart": "always", "ready": {"http": ":9100/metrics", "within": "30s"}})
+main = instance(postgres, "main", major=19, move="logical")
 
 studio = backend(
     "studio",
-    account={"zones": [site, org], "secrets": doppler.project("studio"), "store": backblaze.b2("studio-state")},
+    network=tailscale.tailnet(),
+    forms=[backblaze.b2(), doppler.project()],
     apps=[portfolio, resize, docs],
     environments=[
         environment(
             "production",
+            zone=cloudflare.zone("example.com"),
+            label="live",
             machines=[web, box],
-            on=web,
-            hosting="vendor",
             scheduling="machine",
-            instances=[instance(postgres, "main", on=box, major=19, keep={"stop": {"within": "1m"}}), instance(postgres, "jobs", serves=[resize, uploads])],
+            instances=[main, instance(postgres, "jobs", serves=[resize, uploads])],
             apps=[portfolio, resize],
-            place=[place(portfolio["processes"]["work"], box)],
-            routes=[route(site, portfolio["processes"]["web"]), route(site, search, subdomain="search"), route(org, portfolio["processes"]["web"], subdomain="www.app", path="/portfolio")],
+            place=[
+                place(portfolio["processes"]["work"], on=[web, box], replicas=3),
+                place(search, on=box),
+                place(exporter, on=box),
+                place(main, on=box),
+                place(bucket, on=backblaze.b2()),
+                place(identity),
+            ],
+            routes=[
+                route(portfolio["processes"]["web"]),
+                route(search, subdomain="search"),
+                route(portfolio["processes"]["web"], subdomain="www.app", path="/portfolio", timeout="1m", zone=cloudflare.zone("example.org")),
+                route(identity, subdomain="login"),
+            ],
             settings=[set(portfolio, {"logLevel": "warn"})],
             containers=[search],
-            daemons=[daemon("exporter", command=["exporter"], binary=file("./bin/exporter"), on=box, keep={"restart": "always", "ready": {"http": ":9100/metrics", "within": "30s"}})],
+            daemons=[exporter],
         )
     ],
 )

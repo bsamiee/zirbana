@@ -88,11 +88,14 @@ export function row<Reference>(value: { readonly [reference]: Reference }, build
 
 /**
  * `value` as its document prints it, of the type `Printed`, the field holding it states: the reference attached to it where `rows` and it is a row, the
- * identity of the thing it is where it is one of `kinds`, and itself otherwise, a value of the union printed whole.
+ * identity of the thing it is where it is one of `kinds`, the word of the builder it is where it is one of `words`, passed uncalled, each item alike
+ * where it is a list, and itself otherwise, a value of the union printed whole.
  */
-export function among<Printed>(value: unknown, kinds: ReadonlyArray<Kind>, rows: boolean): Printed {
+export function among<Printed>(value: unknown, kinds: ReadonlyArray<Kind>, rows: boolean, words: ReadonlyArray<readonly [builder: unknown, word: string]> = []): Printed {
+    if (Array.isArray(value)) return value.map((item: unknown) => among<unknown>(item, kinds, rows, words)) as Printed;
     const attached = rows && typeof value === 'object' && value !== null && reference in value ? Reflect.get(value, reference) : undefined;
-    return (attached ?? kinds.map((kind) => identity(value, kind)).find((id) => id !== undefined) ?? value) as Printed;
+    const said = words.find(([taken]) => taken === value)?.[1];
+    return (attached ?? kinds.map((kind) => identity(value, kind)).find((id) => id !== undefined) ?? said ?? value) as Printed;
 }
 
 /** The word of the builder `value` is among `words`, the builders `field` of `builder` takes uncalled: refused where it is none of them. */

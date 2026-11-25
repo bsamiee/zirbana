@@ -1,16 +1,12 @@
 {
     "schema": "<version>",
     "backend": "studio",
-    "account": {
-        "repository": { "github.repository": { "visibility": "private", "merge": "rebase" } },
-        "zones": [{ "cloudflare.zone": { "id": "zone:example.com" } }, { "cloudflare.zone": { "id": "zone:docs.example.org" } }],
-        "network": "tailscale.tailnet",
-        "secrets": { "doppler.project": { "name": "studio" } },
-        "store": { "cloudflare.r2": { "bucket": "studio-state" } }
-    },
+    "network": "tailscale.tailnet",
+    "forms": ["cloudflare.r2", "doppler.project"],
     "environments": [
         {
             "id": "environment:production",
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
             "machines": [{ "id": "machine:web", "capacity": { "digitalocean.server": { "size": "<plan>", "region": "<region>" } } }],
             "forms": ["backblaze.b2"],
             "members": ["rustfs"],

@@ -182,7 +182,7 @@ pub fn agent(home: &Path) -> io::Result<Daemon<Keep, Scope>> {
         scope: Scope::User,
         env: BTreeMap::from([("LIMA_HOME".to_owned(), format!("{folder}/lima")), ("PATH".to_owned(), format!("{folder}/bin:{}", path(Os::Macos)))]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },
-        on: None,
+        on: (),
         ..
     })
 }

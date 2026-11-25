@@ -3,7 +3,7 @@
 import * as _kernel from "../../kernel.ts";
 import {type CloudflareR2 as CloudflareR2, type CloudflareZone as CloudflareZone} from "../zirbana.ts";
 
-/** A zone of the account, at the vendor that serves its names. */
+/** A zone an environment and its routes answer under, at the vendor that serves its names. */
 export type Zone = {
     readonly "cloudflare.zone": CloudflareZone;
 };

@@ -1,25 +1,27 @@
-//! An environment of the backend: the machines it places things on, how it hosts and schedules, the instances, rows, containers, and daemons it
-//! holds, and the rules across them, which `local` takes as the environment of this computer, one that holds no machine.
+//! An environment of the backend: its zone, its label, the machines it places things on, how it schedules, the instances, rows, containers, and
+//! daemons it holds, and the rules across them, which `local` takes as the environment of this computer, one that holds no machine.
 
 use core::iter;
 use core::marker::PhantomData;
 use core::num::NonZero;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use nonempty_collections::NEVec;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess};
+use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, SeqAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
+use zirbana_catalog::Category;
 use zirbana_types::{
-    By, Domain, ExternallyTagged, Field, Form, Host, HttpPath, Id, Keep, Key, Kind, Lifetime, Name, Object, Owner, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Word, ZoneId, grouped,
-    repeated,
+    By, Domain, Duration, ExternallyTagged, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Object, Owner, Part, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Thing, Word,
+    ZoneId, grouped, repeated,
 };
 
 use crate::document::duplicates;
-use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Process, Program, Queue, Setting, Zone, shared};
+use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Process, Program, Queue, Setting, Zone, offered, shared};
 
 /// An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.
 #[serde_as]
@@ -30,22 +32,19 @@ pub struct Environment {
     /// Identity of this environment: `environment:` and the name its writer chose, which is never `local`.
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Environment }>,
+    /// Zone its routes answer under, where a route names no zone of its own (decision 627).
+    pub zone: Option<Zone> = None,
+    /// Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625).
+    #[schemars(with = "Option<String>")]
+    pub label: Option<Name> = None,
     /// Machines this environment can place things on, each of which sits in this environment alone.
     #[serde_as(deserialize_as = "Vec<Object<Machine>>")]
     #[serde(default)]
     pub machines: Vec<Machine> = Vec::new(),
-    /// Machine everything lands on unless a field or a place row names another: its one machine unless stated.
-    pub on: Option<Id<{ Kind::Machine }>> = None,
-    /// Form every part takes unless `forms` names another: `'self'` unless stated.
-    #[serde_as(deserialize_as = "Option<Word<Hosting>>")]
-    pub hosting: Option<Hosting> = None,
     /// Docker per machine, or one cluster across them: `'machine'` unless stated.
     #[serde_as(deserialize_as = "Option<Word<Scheduling>>")]
     pub scheduling: Option<Scheduling> = None,
-    /// Machines that run a cluster's control plane: its one machine unless stated.
-    #[schemars(with = "Option<Vec<Id<{ Kind::Machine }>>>", length(min = 1))]
-    pub servers: Option<NEVec<Id<{ Kind::Machine }>>> = None,
-    /// Each category that takes a vendor's form, against `hosting`.
+    /// Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620).
     #[serde_as(deserialize_as = "Vec<Word<Form>>")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),
@@ -55,14 +54,14 @@ pub struct Environment {
     pub members: Vec<Member> = Vec::new(),
     /// Where every stateful part of this environment backs up.
     pub backup: Option<Bucket> = None,
-    /// Instances that need their own values or their own machine, where the requests of the apps derive the rest.
+    /// Instances that need their own values, where the requests of the apps derive the rest.
     #[serde_as(deserialize_as = "Vec<Object<Instance>>")]
     #[serde(default)]
     pub instances: Vec<Instance> = Vec::new(),
     /// Apps of the backend that run here: every app unless stated.
     #[schemars(with = "Option<Vec<Id<{ Kind::App }>>>", length(min = 1))]
     pub apps: Option<NEVec<Id<{ Kind::App }>>> = None,
-    /// Each process that runs on a machine other than `on`.
+    /// Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623).
     #[serde_as(deserialize_as = "Vec<Object<Place>>")]
     #[serde(default)]
     pub place: Vec<Place> = Vec::new(),
@@ -74,11 +73,11 @@ pub struct Environment {
     #[serde_as(deserialize_as = "Vec<Object<Set>>")]
     #[serde(default)]
     pub settings: Vec<Set> = Vec::new(),
-    /// Containers of this environment, each on `on` unless it names its own.
+    /// Containers of this environment.
     #[serde_as(deserialize_as = "Vec<Object<Container>>")]
     #[serde(default)]
     pub containers: Vec<Container> = Vec::new(),
-    /// Programs a host's supervisor runs here, each on `on` unless it names its own.
+    /// Programs a host's supervisor runs here.
     #[serde_as(deserialize_as = "Vec<Object<Daemon>>")]
     #[serde(default)]
     pub daemons: Vec<Daemon> = Vec::new(),
@@ -108,17 +107,6 @@ pub struct Ssh {
     pub user: Option<String> = None,
 }
 
-/// Form every part of an environment takes unless `forms` names another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Hosting {
-    /// Each part runs on this environment's machines.
-    #[serde(rename = "self")]
-    SelfHosted,
-    /// Each category takes the one vendor of the backend that offers it.
-    Vendor,
-}
-
 /// How an environment places what runs on its machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -129,7 +117,7 @@ pub enum Scheduling {
     Cluster,
 }
 
-/// An instance a writer names, for a part that needs its own values or its own machine.
+/// An instance a writer names, for a part that needs its own values.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -142,31 +130,29 @@ pub struct Instance {
     /// Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Instance }>,
-    /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
-    pub on: Option<Id<{ Kind::Machine }>> = None,
-    /// Major version it holds or raises, the one place a writer names a version.
+    /// Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638).
     pub major: Option<NonZero<u16>> = None,
     /// Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.
     #[schemars(with = "Option<Vec<Serve>>", length(min = 1))]
     pub serves: Option<NEVec<Serve>> = None,
-    /// How it is kept running: as a self-hosted part is unless stated, and refused as stated at a hosted or embedded form.
-    #[serde_as(deserialize_as = "Option<Object<Keep>>")]
+    /// Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624).
+    #[serde_as(deserialize_as = "Option<Word<Move>>")]
     #[serde(default)]
-    pub keep: Option<Keep> = None,
+    pub r#move: Option<Move> = None,
 }
 
-/// Part an instance runs, which a queue is not, since its share sits on PostgreSQL.
+/// How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum Part {
-    /// PostgreSQL.
-    Postgres,
-    /// Object storage.
-    Bucket,
-    /// A cache.
-    Cache,
-    /// A stream.
-    Stream,
+pub enum Move {
+    /// A physical standby of the source, promoted.
+    Physical,
+    /// Logical replication from the source.
+    Logical,
+    /// A copy of the source taken while its writes are fenced.
+    Copy,
+    /// The target vendor's import, which carries what its vendor carries and states each kind of record it loses.
+    Import,
 }
 
 /// What an instance serves: an app by its identity, or a named request as `needs` prints it.
@@ -212,54 +198,120 @@ impl<'de> Deserialize<'de> for Serve {
     }
 }
 
-/// A process placed on a machine other than its environment's `on`.
+/// Where a thing of an environment runs, and how many copies run (decision 623).
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "place", "module": "zirbana", "positional": ["process", "machine"] } }))]
+#[schemars(extend("x-zirbana" = { "builder": { "name": "place", "module": "zirbana", "positional": ["thing"] } }))]
 pub struct Place {
-    /// The process, by its app and its name.
-    #[serde_as(deserialize_as = "Object<ProcessReference>")]
-    pub process: ProcessReference,
-    /// Machine of its environment it runs on.
-    pub machine: Id<{ Kind::Machine }>,
+    /// What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
+    #[serde_as(deserialize_as = "ExternallyTagged<Thing>")]
+    pub thing: Thing,
+    /// Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine
+    /// of its environment unless stated.
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<On>>")]
+    #[serde(default)]
+    pub on: Option<On> = None,
+    /// How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
+    pub replicas: Option<NonZero<u16>> = None,
 }
 
-/// A host name and path under a zone of the account that reach a process or a container.
+/// Where a place row puts its thing: on machines of its environment, one or a list, or at a vendor's form.
+///
+/// Its schema sits inline in `on`, so that a builder takes a machine, a list of them, or a form where each is printed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum On {
+    Machines(NEVec<Id<{ Kind::Machine }>>),
+    Form(Form),
+}
+
+impl JsonSchema for On {
+    fn inline_schema() -> bool { true }
+
+    fn schema_name() -> Cow<'static, str> { "On".into() }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let (machine, form) = (generator.subschema_for::<Id<{ Kind::Machine }>>(), generator.subschema_for::<Form>());
+        json_schema!({ "anyOf": [machine, { "type": "array", "items": machine, "minItems": 1 }, form] })
+    }
+}
+
+/// Where a place row puts its thing reads a machine's identity, a list of them, each refused at its own index, or a vendor's form.
+impl<'de> Tagged<'de> for On {
+    const EXPECTED: &'static str = "a machine's identity, a list of at least one, or a vendor's form";
+
+    fn word<E>(word: &str) -> Result<Self, E>
+    where E: de::Error {
+        match word.split_once(':') {
+            Some(_) => Id::deserialize(word.into_deserializer()).map(|machine| Self::Machines(NEVec::new(machine))),
+            None => Form::deserialize(word.into_deserializer()).map(Self::Form),
+        }
+    }
+
+    fn entries<A>(_: A) -> Result<Self, A::Error>
+    where A: MapAccess<'de> {
+        Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED))
+    }
+
+    fn items<A>(mut seq: A) -> Result<Self, A::Error>
+    where A: SeqAccess<'de> {
+        let machines = iter::from_fn(|| seq.next_element().transpose()).try_collect::<Vec<_>>()?;
+        NEVec::try_from_vec(machines).map(Self::Machines).ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))
+    }
+}
+
+/// A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "route", "module": "zirbana", "positional": ["zone", "target"] } }))]
+#[schemars(extend("x-zirbana" = { "builder": { "name": "route", "module": "zirbana", "positional": ["target"] } }))]
 pub struct Route {
-    /// Zone whose names it answers.
-    pub zone: ZoneId,
     /// What it reaches, at that thing's `port`.
     #[serde_as(deserialize_as = "ExternallyTagged<Target>")]
     pub target: Target,
-    /// Labels under the zone it answers: the zone's apex unless stated.
+    /// Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`.
     #[schemars(with = "Option<String>")]
     pub subdomain: Option<Domain> = None,
     /// Path from `/` it answers under: every path unless stated.
     #[schemars(with = "Option<String>")]
     pub path: Option<HttpPath> = None,
+    /// How long the reverse proxy waits for an answer: its member's own unless stated.
+    pub timeout: Option<Duration> = None,
+    /// Zone it answers under, where it is another than its environment's.
+    pub zone: Option<Zone> = None,
 }
 
-/// What a route reaches: a process of an app, or a container of its environment.
+/// What a route reaches: a process of an app, a container of its environment, or the environment's directory.
 ///
-/// Its schema sits inline in `target`, so that a builder takes a process row or a container where each is printed by reference.
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(inline, untagged)]
+/// Its schema sits inline in `target`, so that a builder takes a process row, a container, or `identity` uncalled where each is printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Process(ProcessReference),
     Container(Id<{ Kind::Container }>),
+    /// The directory, whose host users see and its passkeys bind to (decision 625).
+    Identity,
+}
+
+impl JsonSchema for Target {
+    fn inline_schema() -> bool { true }
+
+    fn schema_name() -> Cow<'static, str> { "Target".into() }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let (process, container) = (generator.subschema_for::<ProcessReference>(), generator.subschema_for::<Id<{ Kind::Container }>>());
+        json_schema!({ "anyOf": [process, container, { "type": "string", "const": "identity", "x-zirbana": { "uncalled": "Request" } }] })
+    }
 }
 
 impl<'de> Tagged<'de> for Target {
-    const EXPECTED: &'static str = "a process, one object of `app` and `process`, or a container's identity";
+    const EXPECTED: &'static str = "a process, one object of `app` and `process`, a container's identity, or `identity`";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
-        Id::deserialize(word.into_deserializer()).map(Self::Container)
+        match word {
+            "identity" => Ok(Self::Identity),
+            _ => Id::deserialize(word.into_deserializer()).map(Self::Container),
+        }
     }
 
     fn entries<A>(map: A) -> Result<Self, A::Error>
@@ -282,27 +334,44 @@ pub struct Set {
     pub values: BTreeMap<Key, String>,
 }
 
-/// A route, as a refusal names it: by the address it answers.
-impl From<&Route> for Subject {
-    fn from(value: &Route) -> Self { Self::from(Row::Route { zone: value.zone.clone(), subdomain: value.subdomain.clone(), path: value.path.clone() }) }
+/// The name a route of `environment` answers: its zone and its labels under that zone, with the environment's `label` before them (decision 625).
+///
+/// It is `<label>` at the apex, `<label>-<subdomain>` under it, and `auth-<label>` for the directory's host where the route states none, and none
+/// where neither the route nor its environment names a zone.
+///
+/// # Errors
+/// A name the label makes that is no domain, its first label past 63 characters.
+pub fn answered(environment: &Environment, route: &Route) -> Result<Option<(ZoneId, Option<Domain>)>, Refusal> {
+    let Some(Zone::Cloudflare(zone)) = route.zone.as_ref().or(environment.zone.as_ref()) else { return Ok(None) };
+    let subdomain = match (&environment.label, &route.subdomain, &route.target) {
+        (None, Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(subdomain.clone()),
+        (None, None, Target::Identity) => Some(Domain::try_new("auth")?),
+        (None, None, Target::Process(_) | Target::Container(_)) => None,
+        (Some(label), Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(Domain::try_new(format!("{label}-{subdomain}"))?),
+        (Some(label), None, Target::Identity) => Some(Domain::try_new(format!("auth-{label}"))?),
+        (Some(label), None, Target::Process(_) | Target::Container(_)) => Some(Domain::try_new(label.as_ref())?),
+    };
+    Ok(Some((zone.id.clone(), subdomain)))
 }
 
-/// What names a machine outside `machines` of its environment, `within`.
-fn outside(within: &Subject, machines: &[Machine], (subject, on): (Subject, &Id<{ Kind::Machine }>)) -> Option<Refusal> {
-    (!machines.iter().any(|machine| machine.id == *on)).then(|| Refusal::Unresolved { subject, names: Subject::from(on), within: Box::new(within.clone()) })
+/// The category of the instance a part's word names (decision 623).
+#[must_use]
+pub const fn category(part: Part) -> Category {
+    match part {
+        Part::Postgres => Category::RelationalDatabase,
+        Part::Bucket => Category::ObjectStorage,
+        Part::Cache => Category::Cache,
+        Part::Kv => Category::KeyValue,
+        Part::Stream => Category::Stream,
+        Part::Identity => Category::Identity,
+    }
 }
 
-/// Each rule across the containers and daemons of one environment, `local` or a named one, that they break: an identity declared twice, an `on`
-/// outside `machines`, an ephemeral container that restarts, a bare program other than the name of the file its `binary` uploads (decision 383), a
-/// daemon after one the environment does not declare, and a daemon after itself through `after`. A user under user scope is the resolver's to refuse,
-/// since its refusal names the supervisor.
-pub(crate) fn kept<'environment>(
-    within: Subject,
-    machines: &'environment [Machine],
-    containers: &'environment [Container],
-    daemons: &'environment [Daemon],
-) -> impl Iterator<Item = Refusal> + 'environment {
-    let placed = iter::chain(containers.iter().map(|container| (Subject::from(&container.id), &container.on)), daemons.iter().map(|daemon| (Subject::from(&daemon.id), &daemon.on)));
+/// Each rule across the containers and daemons of one environment, `local` or a named one, that they break: an identity declared twice, an
+/// ephemeral container that restarts, a bare program other than the name of the file its `binary` uploads (decision 383), a daemon after one the
+/// environment does not declare, and a daemon after itself through `after`. A user under user scope is the resolver's to refuse, since its refusal
+/// names the supervisor.
+pub(crate) fn kept<'environment>(within: &Subject, containers: &'environment [Container], daemons: &'environment [Daemon]) -> impl Iterator<Item = Refusal> + use<'environment> {
     let repeats = duplicates(containers.iter().map(|container| &container.id), within.clone()).chain(duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
     let ephemeral = containers.iter().filter(|container| container.lifetime == Lifetime::Ephemeral);
     let restarts = ephemeral.filter_map(|container| container.keep.restart.filter(|restart| *restart != Restart::Never).map(|restart| (&container.id, restart)));
@@ -326,14 +395,13 @@ pub(crate) fn kept<'environment>(
     });
     let ordering = undeclared.chain(after.keys().filter(|daemon| reached(**daemon).is_some_and(|reached| reached.contains(**daemon))).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone() }));
     let ordering = ordering.collect::<Vec<_>>();
-    let unplaced = placed.filter_map(move |(subject, on)| outside(&within, machines, (subject, on.as_ref()?)));
-    repeats.chain(ordering).chain(restarts).chain(renamed).chain(unplaced)
+    repeats.chain(ordering).chain(restarts).chain(renamed)
 }
 
-/// Each rule across the environments, and the apps and account they name, that a document breaks: an environment or a machine declared twice in the
-/// backend, one zone and subdomain routed from two environments, and each rule of each environment (decisions 141 to 162).
-pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ {
-    let Document { schema: _, backend: _, account, local: _, apps, environments } = document;
+/// Each rule across the environments, and the apps they name, that a document breaks: an environment or a machine declared twice in the backend,
+/// one name of a zone routed from two environments, and each rule of each environment (decisions 141 to 161, 623, 625, and 627).
+pub(crate) fn broken<'document>(document: &'document Document) -> impl Iterator<Item = Refusal> + 'document {
+    let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments } = document;
     // The app a row of an environment names, or its refusal by that row: an app the backend does not declare, or one its `apps` leaves out.
     let found = move |environment: &Environment, subject: &Subject, app: &Id<{ Kind::App }>| -> Result<&App, Refusal> {
         let declared =
@@ -348,19 +416,23 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
         app.processes.get(&reference.process).ok_or_else(|| Refusal::Unresolved { subject, names: Subject::Process(reference.clone()), within: Box::new(Subject::from(&app.id)) })
     };
     let requested = move |name: &Name| apps.iter().flat_map(|app| app.needs.values()).any(|request| shared(request) == Some(name));
-    let zones = account.iter().flat_map(|account| account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id)).collect::<BTreeSet<_>>();
-    // Each rule of one environment past its containers and daemons: a field naming a machine outside `machines`, once however many fields name it,
-    // `servers` under a stated `'machine'`, an instance declared twice, an app the backend does not declare or `apps` leaves out, once however
-    // often `apps` lists it, a named queue no app requests, a row's process its app does not declare, a set row's key its app does not set or holds
-    // as a secret, a second set row of one app, and a route whose zone `account.zones` lacks, whose target its environment lacks or states no
-    // `port`, or whose zone, subdomain, and path another route states (decisions 143, 147, 152, 158, 160, 161, and 196).
-    let each = move |environment: &Environment| -> Vec<Refusal> {
+    // Each route of an environment with the name it answers, none where no zone holds it, beside the refusal of each name its label makes no domain.
+    let naming = |environment: &'document Environment| {
+        environment.routes.iter().fold((Vec::new(), Vec::new()), |(mut named, mut refused), route| {
+            match answered(environment, route) {
+                Ok(name) => named.push((route, name)),
+                Err(refusal) => refused.push(refusal),
+            }
+            (named, refused)
+        })
+    };
+    // Each rule of one environment past its containers and daemons: an instance declared twice, an app the backend does not declare or `apps`
+    // leaves out, once however often `apps` lists it, a named queue no app requests, a place row naming what its environment lacks, a machine
+    // outside `machines`, or a form of another category than its thing's, a thing placed by two rows, a set row's key its app does not set or holds
+    // as a secret, a second set row of one app, routes under no zone, and a route whose target its environment lacks or states no `port`, whose
+    // name its label makes no domain, or whose name and path another route states (decisions 143, 152, 160, 161, 196, 623, 625, and 627).
+    let each = move |environment: &'document Environment| -> Vec<Refusal> {
         let within = Subject::from(&environment.id);
-        let own = iter::chain(&environment.on, environment.servers.iter().flatten()).collect::<BTreeSet<_>>().into_iter().map(|on| (within.clone(), on));
-        let instances = environment.instances.iter().filter_map(|instance| Some((Subject::from(&instance.id), instance.on.as_ref()?)));
-        let unplaced = own.chain(instances).filter_map(|placed| outside(&within, &environment.machines, placed));
-        let clustered = environment.scheduling == Some(Scheduling::Machine) && environment.servers.is_some();
-        let unclustered = clustered.then(|| Refusal::Unhonored { subject: within.clone(), field: Field::Servers, by: By::Unclustered });
         let named = environment.apps.iter().flatten().collect::<BTreeSet<_>>().into_iter().filter_map(|app| found(environment, &within, app).err());
         let serving = environment.instances.iter().flat_map(|instance| {
             instance.serves.iter().flatten().collect::<BTreeSet<_>>().into_iter().filter_map(move |serve| match serve {
@@ -372,9 +444,29 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
                 }),
             })
         });
-        let placing = environment.place.iter().flat_map(|Place { process, machine }| {
-            let row = Subject::from(Row::Place { process: process.clone(), machine: machine.clone() });
-            iter::chain(outside(&within, &environment.machines, (row.clone(), machine)), process_of(environment, row, process).err())
+        let placing = environment.place.iter().flat_map(|Place { thing, on, replicas: _ }| {
+            let row = Subject::from(Row::Place { thing: thing.clone() });
+            let lacked = |names: Subject| Refusal::Unresolved { subject: row.clone(), names, within: Box::new(within.clone()) };
+            // The thing a row names, or its refusal, and the category of the instance it places, none for a thing no form serves.
+            let (missing, of) = match thing {
+                Thing::Process(reference) => (process_of(environment, row.clone(), reference).err(), None),
+                Thing::Container(id) => ((!environment.containers.iter().any(|container| container.id == *id)).then(|| lacked(Subject::from(id))), None),
+                Thing::Daemon(id) => ((!environment.daemons.iter().any(|daemon| daemon.id == *id)).then(|| lacked(Subject::from(id))), None),
+                Thing::Instance(id) => match environment.instances.iter().find(|instance| instance.id == *id) {
+                    Some(instance) => (None, Some(category(instance.part))),
+                    None => (Some(lacked(Subject::from(id))), None),
+                },
+                Thing::Part(part) => (None, Some(category(*part))),
+            };
+            let placed = match on {
+                Some(On::Machines(machines)) => {
+                    let outside = machines.iter().collect::<BTreeSet<_>>().into_iter().filter(|machine| !environment.machines.iter().any(|held| held.id == **machine));
+                    outside.map(|machine| Refusal::Unresolved { subject: row.clone(), names: Subject::from(machine), within: Box::new(within.clone()) }).collect()
+                }
+                Some(On::Form(form)) if offered(*form).is_none() || offered(*form) != of => vec![Refusal::Unhonored { subject: row.clone(), field: Field::On, by: By::Form(*form) }],
+                Some(On::Form(_)) | None => Vec::new(),
+            };
+            iter::chain(missing, placed)
         });
         let set = environment.settings.iter().flat_map(|Set { app, values }| {
             let subject = Subject::from(Row::Set { app: app.clone() });
@@ -387,28 +479,34 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
             });
             iter::chain(declared.err(), keys)
         });
-        let routes = environment.routes.iter().flat_map(|route| {
-            let address = Subject::from(route);
-            let unzoned = (!zones.contains(&route.zone)).then(|| Refusal::Unresolved { subject: address.clone(), names: Subject::Zone(route.zone.clone()), within: Box::new(Subject::Account) });
+        let (named_routes, unnamed) = naming(environment);
+        let addressed = named_routes.into_iter().map(|(route, name)| (route, name.map(|(zone, subdomain)| Subject::from(Row::Route { zone, subdomain, path: route.path.clone() }))));
+        let addressed = addressed.collect::<Vec<_>>();
+        let zoneless = addressed.iter().any(|(_, address)| address.is_none()).then(|| Refusal::Unhonored { subject: within.clone(), field: Field::Routes, by: By::NoZone });
+        let routes = addressed.iter().filter_map(|(route, address)| Some((*route, address.clone()?))).flat_map(|(route, address)| {
             let ported = match &route.target {
-                Target::Process(reference) => process_of(environment, address.clone(), reference).map(|process| process.port),
-                Target::Container(id) => environment.containers.iter().find(|container| container.id == *id).map(|container| container.port).ok_or_else(|| Refusal::Unresolved {
+                Target::Process(reference) => process_of(environment, address.clone(), reference).map(|process| process.port.map(|_| ())),
+                Target::Container(id) => environment.containers.iter().find(|container| container.id == *id).map(|container| container.port.map(|_| ())).ok_or_else(|| Refusal::Unresolved {
                     subject: address.clone(),
                     names: Subject::from(id),
                     within: Box::new(within.clone()),
                 }),
+                Target::Identity => Ok(Some(())),
             };
-            iter::chain(unzoned, ported.map_or_else(Some, |port| port.is_none().then_some(Refusal::Unhonored { subject: address, field: Field::Target, by: By::Port })))
+            ported.map_or_else(|refused| vec![refused], |port| port.is_none().then_some(Refusal::Unhonored { subject: address, field: Field::Target, by: By::Port }).into_iter().collect())
         });
         let twice = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
+            .chain(duplicates(environment.place.iter().map(|row| Subject::from(Row::Place { thing: row.thing.clone() })), within.clone()))
             .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Set { app: row.app.clone() })), within.clone()))
-            .chain(duplicates(environment.routes.iter().map(Subject::from), within.clone()));
-        let rules = unplaced.chain(unclustered).chain(named).chain(serving).chain(placing).chain(set).chain(routes).chain(twice);
-        iter::chain(kept(within.clone(), &environment.machines, &environment.containers, &environment.daemons), rules).collect()
+            .chain(duplicates(addressed.iter().filter_map(|(_, address)| address.clone()), within.clone()));
+        let rules = named.chain(serving).chain(placing).chain(set).chain(zoneless).chain(unnamed).chain(routes).chain(twice);
+        iter::chain(kept(&within, &environment.containers, &environment.daemons), rules).collect()
     };
-    // Each zone and subdomain by the environments that route it, one DNS record however many paths each states.
+    // Each name of a zone by the environments that route it, one DNS record however many paths each states.
     let records = environments.iter().flat_map(|environment| {
-        environment.routes.iter().map(|route| (Subject::from(Row::Route { zone: route.zone.clone(), subdomain: route.subdomain.clone(), path: None }), Subject::from(&environment.id)))
+        // A name its label makes no domain is its environment's refusal, which its own rules report.
+        let names = naming(environment).0.into_iter().filter_map(|(_, name)| name).collect::<BTreeSet<_>>();
+        names.into_iter().map(|(zone, subdomain)| (Subject::from(Row::Route { zone, subdomain, path: None }), Subject::from(&environment.id)))
     });
     let records = repeated(records).into_iter().map(|(subject, by)| Refusal::Duplicate { subject, by });
     let named = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);

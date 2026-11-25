@@ -53,12 +53,13 @@ pub enum DockerStart {
 /// A Docker container for any purpose, with a lifetime.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Deserialize<'de> + Default"))]
-#[schemars(rename = "Container", bound = "K: JsonSchema + Default, O: JsonSchema + Default")]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default"))]
+#[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } }))]
-// `K` and `O` are its `keep` and its machine as a stage holds them: as stated, or as the resolver decides them (decision 386).
+// `K` and `O` are its `keep` and its machine as a stage holds them: as stated, or as the resolver decides them, a place row stating the machine
+// of a named environment's (decisions 386 and 623).
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, and the tests of decode construct every one")]
-pub struct Container<K = Keep, O = Option<Id<{ Kind::Machine }>>> {
+pub struct Container<K = Keep, O = ()> {
     /// Identity of this container: `container:` and the name its writer chose.
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Container }>,
@@ -80,20 +81,22 @@ pub struct Container<K = Keep, O = Option<Id<{ Kind::Machine }>>> {
     pub keep: K,
     /// Port it listens on, which a route to it and a `ready` probe naming no port reach.
     pub port: Option<NonZero<u16>> = None,
-    /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
-    #[serde(default)]
+    /// Machine it runs on, which the resolver decides.
+    #[serde(skip)]
+    #[schemars(skip)]
     pub on: O,
 }
 
 /// A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
-// `K`, `S`, and `O` are its `keep`, its scope, and its machine as a stage holds them: as stated, or as the resolver decides them (decision 386).
+// `K`, `S`, and `O` are its `keep`, its scope, and its machine as a stage holds them: as stated, or as the resolver decides them, a place row
+// stating the machine of a named environment's (decisions 386 and 623).
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Default, Option<Word<Scope>>: serde_with::DeserializeAs<'de, S>, O: Deserialize<'de> + Default"))]
-#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default, O: JsonSchema + Default")]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Default, Option<Word<Scope>>: serde_with::DeserializeAs<'de, S>, O: Default"))]
+#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "daemon", "module": "zirbana", "positional": ["id"] } }))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, and the tests of decode construct every one")]
-pub struct Daemon<K = Keep, S = Option<Scope>, O = Option<Id<{ Kind::Machine }>>> {
+pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     /// Identity of this daemon: `daemon:` and the name its writer chose.
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Daemon }>,
@@ -132,8 +135,9 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = Option<Id<{ Kind::Machine }>>
     #[serde_as(deserialize_as = "Object<K>")]
     #[serde(default)]
     pub keep: K,
-    /// Machine of its environment it runs on, where it runs on its environment's own otherwise.
-    #[serde(default)]
+    /// Machine it runs on, which the resolver decides.
+    #[serde(skip)]
+    #[schemars(skip)]
     pub on: O,
 }
 

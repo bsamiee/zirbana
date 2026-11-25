@@ -13,7 +13,7 @@ pub const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
 pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN], &["CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"], &["CLOUDFLARE_API_USER_SERVICE_KEY"]];
 
 /// A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369).
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "CloudflareZone")]
 pub struct Zone {

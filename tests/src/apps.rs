@@ -12,8 +12,8 @@ use proptest::sample::select;
 use proptest::{prop_assert_eq, prop_assume, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
-use zirbana_document::{App, Document, DocumentError, Image, Named, Objects, Process, Queue, Receive, Reference, Request, Schema, Setting, Source, Stream};
-use zirbana_types::{Attempts, By, Days, Duration, Field, Folder, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Origin, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
+use zirbana_document::{App, Document, DocumentError, Identity, Image, Named, Objects, Process, Queue, Receive, Reference, Request, Schema, Setting, Source, Steady, Stream, given};
+use zirbana_types::{By, Days, Duration, Field, Folder, Http, HttpPath, HttpProbe, Id, Key, Kind, Name, Origin, Owner, Ready, Refusal, Rule, Signal, Size, Stop, Subject};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden};
 
@@ -108,19 +108,18 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (
                     Name::try_new("web")?,
                     Process {
-                        entry: Some("dist/server.js".to_owned()),
+                        entry: Some(nev!["dist/server.js".to_owned()]),
                         port: NonZero::new(3000),
-                        replicas: NonZero::new(2),
-                        keep: Keep {
-                            start: Some(Start::Manual),
-                            restart: Some(Restart::OnFailure),
-                            attempts: Attempts::Count(const { NonZero::new(3).unwrap() }),
+                        memory: Some(Size(const { NonZero::new(536_870_912).unwrap() })),
+                        cpus: NonZero::new(2),
+                        keep: Steady {
                             ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(3000), path: HttpPath::try_new("/health")? }, within: Duration::try_from(30.seconds())? })),
                             stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(20.seconds())? },
                         },
+                        ..
                     },
                 ),
-                (Name::try_new("work")?, Process { entry: Some("dist/work.js".to_owned()), replicas: NonZero::new(2), .. }),
+                (Name::try_new("work")?, Process { entry: Some(nev!["node".to_owned(), "dist/work.js".to_owned()]), once: true, gpus: NonZero::new(1), .. }),
             ]),
         }],
         ..
@@ -316,18 +315,23 @@ fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Sp
 }
 
 #[rstest]
-// `DESIGN.md` section 08.2 rows [03] and [05]: unlimited attempts, and 10 seconds to stop.
+// `DESIGN.md` section 08.2 row [05] and decision 629: 10 seconds to stop, no probe, a process that runs continuously with no limit.
 #[case::stating_nothing(
     "{}",
     Process {
         entry: None,
         port: None,
-        replicas: None,
-        keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::try_from(10.seconds())? } },
+        once: false,
+        gpus: None,
+        memory: None,
+        cpus: None,
+        keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::try_from(10.seconds())? } },
     }
 )]
 #[case::highest_port(r#"{"port":65535}"#, Process { port: NonZero::new(65_535), .. })]
-#[case::most_replicas(r#"{"replicas":65535}"#, Process { replicas: Some(NonZero::<u16>::MAX), .. })]
+#[case::most_gpus_and_cpus(r#"{"gpus":65535,"cpus":65535}"#, Process { gpus: Some(NonZero::<u16>::MAX), cpus: Some(NonZero::<u16>::MAX), .. })]
+#[case::entry_of_a_program_and_its_arguments(r#"{"entry":["python","-m","api"]}"#, Process { entry: Some(nev!["python".to_owned(), "-m".to_owned(), "api".to_owned()]), .. })]
+#[case::run_once(r#"{"once":true}"#, Process { once: true, .. })]
 fn stated_process_decodes_as_written(#[case] process: &str, #[case] want: Process) -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(stated_processes(&format!(r#"{{"web":{process}}}"#))?, [want], "process: {process}");
     Ok(())
@@ -459,7 +463,40 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::database_of_no_key_rule(r#"{"jobs":{"queue":{"database":"main-db"}}}"#, "apps[0].needs.jobs.queue.database")]
 #[case::retention_of_zero(r#"{"jobs":{"queue":{"retention":"0s"}}}"#, "apps[0].needs.jobs.queue.retention")]
 #[case::no_part_under_a_key(r#"{"db":{}}"#, "apps[0].needs.db")]
+// Decision 626: an identity request is one key holding its roles, a bare word holding none.
+#[case::identity_as_a_bare_word(r#"{"auth":"identity"}"#, "apps[0].needs.auth")]
+#[case::callback_of_no_path(r#"{"auth":{"identity":{"callback":"auth/callback"}}}"#, "apps[0].needs.auth.identity.callback")]
+#[case::native_of_no_redirect(r#"{"auth":{"identity":{"native":[]}}}"#, "apps[0].needs.auth.identity.native")]
+#[case::identity_of_a_field_it_does_not_hold(r#"{"auth":{"identity":{"logins":["passkey"]}}}"#, "apps[0].needs.auth.identity.logins")]
 fn refused_request_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) { assert_refused_at(needs, stated_requests, path, "needs"); }
+
+/// Decision 626: a resource server, a sign-in client with a native client, and a sign-in client of a `files` app.
+#[test]
+fn identity_requests_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
+    let needs = golden(include_str!("../fixtures/identity/document.json"))?.apps.into_iter().flat_map(|app| app.needs.into_values()).collect::<Vec<_>>();
+    let want = [
+        Request::Identity(Identity { callback: Some(HttpPath::try_new("/auth/callback")?), native: Some(nev!["com.example.tally:/callback".to_owned()]) }),
+        Request::Identity(Identity { callback: None, native: None }),
+        Request::Identity(Identity { callback: Some(HttpPath::try_new("/callback")?), native: None }),
+    ];
+    assert_eq!(needs, want, "decision [626]: each role by its field");
+    Ok(())
+}
+
+/// Decisions 626 and 628: every identity request gives its issuer, discovery and key set URLs, audience, and TLS mode, a callback adds a client's
+/// id and callback, and a client's secret where its app is no `files` app, whose public client holds none.
+#[rstest]
+#[case::sign_in_client_of_a_process("web", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS", "CLIENT_ID", "CLIENT_SECRET", "CALLBACK"])]
+#[case::resource_server("api", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS"])]
+#[case::public_client_of_files("docs", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS", "CLIENT_ID", "CALLBACK"])]
+fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
+    let document = golden(include_str!("../fixtures/identity/document.json"))?;
+    let stated = document.apps.iter().find(|stated| stated.id.name.as_ref() == app).ok_or("the app of the case")?;
+    let given = given(stated).flat_map(|(_, _, _, variables)| variables.into_iter().map(|(_, variable)| variable)).collect::<BTreeSet<_>>();
+    let want = properties.iter().map(|property| format!("ZIRBANA_AUTH_{property}")).collect::<BTreeSet<_>>();
+    assert_eq!(given, want, "decisions [626] and [628]: {app}");
+    Ok(())
+}
 
 #[rstest]
 #[case::default_without_its_word(r#"{"logLevel":"info"}"#, "apps[0].settings.logLevel")]
@@ -482,10 +519,19 @@ fn second_key_of_a_value_with_forms_is_refused_by_what_the_value_expects() {
 #[rstest]
 #[case::port_zero(r#"{"web":{"port":0}}"#, "apps[0].processes.web.port")]
 #[case::port_above_the_highest(r#"{"web":{"port":65536}}"#, "apps[0].processes.web.port")]
-#[case::no_replicas(r#"{"work":{"replicas":0}}"#, "apps[0].processes.work.replicas")]
-#[case::replicas_past_the_most(r#"{"work":{"replicas":65536}}"#, "apps[0].processes.work.replicas")]
-#[case::process_as_a_list(r#"{"web":[null,3000,1,{}]}"#, "apps[0].processes.web")]
-#[case::keep_as_a_list(r#"{"web":{"keep":[null,"always","unlimited",null,{}]}}"#, "apps[0].processes.web.keep")]
+// Decisions 623 and 629: `replicas` sits on a place row, `entry` is an argument list, and a process keeps `ready` and `stop` alone, since it restarts
+// whenever it exits.
+#[case::replicas(r#"{"work":{"replicas":2}}"#, "apps[0].processes.work.replicas")]
+#[case::entry_as_text(r#"{"work":{"entry":"dist/work.js"}}"#, "apps[0].processes.work.entry")]
+#[case::entry_of_no_argument(r#"{"work":{"entry":[]}}"#, "apps[0].processes.work.entry")]
+#[case::keep_start(r#"{"web":{"keep":{"start":"manual"}}}"#, "apps[0].processes.web.keep.start")]
+#[case::keep_restart(r#"{"web":{"keep":{"restart":"on-failure"}}}"#, "apps[0].processes.web.keep.restart")]
+#[case::keep_attempts(r#"{"web":{"keep":{"attempts":3}}}"#, "apps[0].processes.web.keep.attempts")]
+#[case::no_gpu(r#"{"work":{"gpus":0}}"#, "apps[0].processes.work.gpus")]
+#[case::memory_of_no_unit_rule(r#"{"work":{"memory":"lots"}}"#, "apps[0].processes.work.memory")]
+#[case::once_as_text(r#"{"work":{"once":"yes"}}"#, "apps[0].processes.work.once")]
+#[case::process_as_a_list(r#"{"web":[null,3000,false,null,null,null,{}]}"#, "apps[0].processes.web")]
+#[case::keep_as_a_list(r#"{"web":{"keep":[null,{}]}}"#, "apps[0].processes.web.keep")]
 #[case::process_on_a_machine(r#"{"web":{"on":"machine:web"}}"#, "apps[0].processes.web.on")]
 #[case::name_in_camel_case(r#"{"logLevel":{}}"#, "apps[0].processes.logLevel")]
 fn refused_process_is_named_by_its_path(#[case] processes: &str, #[case] path: &str) { assert_refused_at(processes, stated_processes, path, "processes"); }
@@ -769,6 +815,8 @@ proptest! {
     /// Every text of a letter, then letters and digits, of any length to past a thousand characters, is a key, kept as written (decision 104).
     #[test]
     fn every_letter_then_letters_and_digits_is_a_key(key in "[A-Za-z][A-Za-z0-9]{0,1100}") {
+        // A key that is a keyword or a member of a file (`or`, `toString`) is refused as a key, which `text_no_key_holds_is_refused_as_a_key` holds.
+        prop_assume!(!iter::once(key.as_str()).any(|text| matches!(Key::try_new(text), Err(Refusal::Value { .. }))));
         prop_assert_eq!(Key::try_new(key.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(key));
     }
 

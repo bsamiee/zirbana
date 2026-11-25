@@ -1,12 +1,8 @@
 {
     "schema": "<version>",
     "backend": "studio",
-    "account": {
-        "zones": [{ "cloudflare.zone": { "id": "zone:example.com" } }],
-        "network": "tailscale.tailnet",
-        "secrets": { "doppler.project": { "name": "studio" } },
-        "store": { "backblaze.b2": { "bucket": "studio-state" } }
-    },
+    "network": "tailscale.tailnet",
+    "forms": ["backblaze.b2"],
     "environments": [
         {
             "id": "environment:production",

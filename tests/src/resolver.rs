@@ -82,7 +82,7 @@ fn kept_search() -> Result<Container<Keep>, Refusal> {
     let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id { name: Name::try_new("search")? };
-    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, on: None })
+    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, on: () })
 }
 
 /// The daemon `sync` stating its command alone, resolved: its program present on the host (DESIGN 08.3 row 02), user scope on `local`
@@ -103,7 +103,7 @@ fn kept_sync() -> Result<Resolved, Refusal> {
         after: BTreeSet::new(),
         logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
-        on: None,
+        on: (),
     })
 }
 
@@ -133,7 +133,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
             stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(1.minute())? },
         },
         port: None,
-        on: None,
+        on: (),
     };
     let five = Attempts::Count(const { NonZero::new(5).unwrap() });
     let stop = Stop { signal: Some(Signal::Hup), within: Duration::try_from(30.seconds())? };
@@ -149,7 +149,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
         logs: Logs { max_size: Size(const { NonZero::new(100_000_000).unwrap() }) },
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
-        on: None,
+        on: (),
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: CommandLine { program: Program::Bare("net".to_owned()), arguments: Vec::new() }, ..kept_sync()? };
     assert_eq!(sorted(resolved(&document, Os::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");

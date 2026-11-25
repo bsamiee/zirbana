@@ -1,9 +1,5 @@
-from zirbana import backblaze, backend, doppler, environment, machine, ssh
+from zirbana import backblaze, backend, environment, machine, ssh, tailscale
 
 box = machine("box", ssh(host="203.0.113.7"))
 
-tools = backend(
-    "tools",
-    account={"secrets": doppler.project("tools"), "store": backblaze.b2("tools-state")},
-    environments=[environment("home", machines=[box])],
-)
+tools = backend("tools", network=tailscale.tailnet(), forms=[backblaze.b2()], environments=[environment("home", machines=[box])])

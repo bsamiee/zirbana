@@ -1,22 +1,25 @@
-from zirbana import backblaze, backend, cache, container, daemon, doppler, environment, instance, machine, ssh, stable
+from zirbana import backblaze, backend, cache, container, daemon, environment, instance, machine, place, ssh, stable, tailscale
 
 one = machine("one", ssh(host="10.0.0.1"))
 two = machine("two", ssh(host="two.fleet.example", user="ops"))
 three = machine("three", ssh(host="2001:db8::3"))
+sessions = instance(cache, "sessions")
+search = container("search", image="<image>", port=7700, lifetime=stable())
+exporter = daemon("exporter", command=["exporter"])
 
 studio = backend(
     "studio",
-    account={"secrets": doppler.project("studio"), "store": backblaze.b2("studio-state")},
+    network=tailscale.tailnet(),
+    forms=[backblaze.b2()],
     environments=[
         environment(
             "fleet",
             machines=[one, two, three],
-            hosting="self",
             scheduling="cluster",
-            servers=[one],
-            instances=[instance(cache, "sessions", on=two)],
-            containers=[container("search", image="<image>", port=7700, on=two, lifetime=stable())],
-            daemons=[daemon("exporter", command=["exporter"], on=three)],
+            instances=[sessions],
+            place=[place(sessions, on=two), place(search, on=[two, three], replicas=2), place(exporter)],
+            containers=[search],
+            daemons=[exporter],
         )
     ],
 )

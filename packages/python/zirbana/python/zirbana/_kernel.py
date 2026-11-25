@@ -146,11 +146,16 @@ def row(value: object, builder: str, field: str, /) -> object:
     return cast(Row[object], value).reference
 
 
-def among(value: object, kinds: Sequence[_Kind], rows: bool, /) -> object:
-    """`value` as its document prints it: the reference attached to it where `rows` and it is a row, the identity of the thing it is where it is one of `kinds`, and itself otherwise, a value of the union printed whole."""
-    if rows and isinstance(value, Row):
-        return cast(Row[object], value).reference
-    return next((found for kind in kinds if (found := _identity(value, kind)) is not None), value)
+def among(value: object, kinds: Sequence[_Kind], rows: bool, words: Sequence[tuple[Callable[..., object], str]] = (), /) -> object:
+    """`value` as its document prints it: the reference attached to it where `rows` and it is a row, the identity of the thing it is where it is one of `kinds`, the word of the builder it is where it is one of `words`, passed uncalled, each item alike where it is a list, and itself otherwise, a value of the union printed whole."""
+    match value:
+        case Row() if rows:
+            return cast(Row[object], value).reference
+        case [*items]:
+            return [among(item, kinds, rows, words) for item in items]
+        case _:
+            found = next((found for kind in kinds if (found := _identity(value, kind)) is not None), None)
+            return found if found is not None else next((said for taken, said in words if taken is value), value)
 
 
 def word(value: object, words: Sequence[tuple[Callable[..., object], str]], builder: str, field: str, /) -> str:

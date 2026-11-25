@@ -1,10 +1,8 @@
 {
     "schema": "<version>",
     "backend": "tools",
-    "account": {
-        "secrets": { "doppler.project": { "name": "tools" } },
-        "store": { "backblaze.b2": { "bucket": "tools-state" } }
-    },
+    "network": "tailscale.tailnet",
+    "forms": ["backblaze.b2"],
     "environments": [
         {
             "id": "environment:home",

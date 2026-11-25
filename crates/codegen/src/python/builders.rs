@@ -10,7 +10,7 @@ use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
 use serde_json::Value;
 
-use super::types::{child, docstring, dotted, home, identity, named, spelled, spoken, typed, variant};
+use super::types::{child, docstring, dotted, home, identity, named, returned, spelled, spoken, typed, variant};
 use crate::description::{self, Builder, Count, Description, Held, Kind, Made, ParameterKind, Stand, Step, Tag};
 use crate::refusal::{CodegenError, Fault, Named};
 use crate::schema::{Field, Node, Role, Shape};
@@ -147,12 +147,6 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
 fn function<'description>(read: &Description<'description>, module: &str, built: &Builder<'description>) -> python::Tokens {
     let Builder { name, doc, shape, form, made, keyed, attached: attaching } = built;
     let fields = description::placing(made);
-    // The type of what a builder returns: the word it makes, the form of a union it makes, or its named shape.
-    let returned = |builder: &Builder<'_>| match (&builder.made, &builder.form) {
-        (Made::Word(word), _) => quote!($(python::import("typing", "Literal"))[$(quoted(*word))]),
-        (Made::Record { tag: _, fields: _ }, Some(member)) => named(module, home(read, builder.shape), variant(builder.shape, member)),
-        (Made::Record { tag: _, fields: _ }, None) => named(module, home(read, builder.shape), builder.shape.to_owned()),
-    };
     let truth = |value: bool| if value { "True" } else { "False" };
     // A tuple of these items, which Python writes with a comma after one.
     let tuple = |items: Vec<python::Tokens>| match &items {
@@ -215,13 +209,15 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
                 let picked = match &held {
                     Held::Alone(Stand::Thing(thing)) => quote!($printed($(kernel("thing"))($item, $(kind(thing)), $at))),
                     Held::Alone(Stand::Row) => quote!($(&cast)($printed, $(kernel("row"))($item, $at))),
-                    Held::Among(stands) => {
+                    Held::Among(stands, words) => {
                         let rows = truth(stands.iter().any(|stand| matches!(stand, Stand::Row)));
                         let kinds = stands.iter().filter_map(|stand| match stand {
                             Stand::Thing(thing) => Some(kind(thing)),
                             Stand::Row => None,
                         });
-                        quote!($(&cast)($printed, $(kernel("among"))($item, $(tuple(kinds.collect())), $rows)))
+                        let words = (!words.is_empty())
+                            .then(|| quote!(, $(tuple(words.iter().map(|(word, home, other)| quote!(($(named(module, Some(home), spelled(other.name))), $(quoted(*word))))).collect()))));
+                        quote!($(&cast)($printed, $(kernel("among"))($item, $(tuple(kinds.collect())), $rows$words)))
                     }
                 };
                 (picked, count)
@@ -254,7 +250,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
             let ty = match description::step(read, &placed.node) {
                 Some(Step::Uncalled(builders)) => {
                     let callable = python::import("collections.abc", "Callable");
-                    quote!($(for (_, _, other) in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(other))]))
+                    quote!($(for (_, _, other) in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, other))]))
                 }
                 Some(Step::Refer(_, _)) | None => accepted(&placed.node, true, field),
             };
@@ -305,7 +301,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
             quote!($(kernel("written"))($tagged$(if built.shape == read.root { , $(kernel("Declared")) })))
         }
     };
-    let returns = returned(built);
+    let returns = returned(read, module, built);
     let overload = python::import("typing", "overload");
     let body = |lines: Vec<&str>| if lines.is_empty() { quote!(...) } else { docstring(lines) };
     // A builder that returns a word where its argument and options are absent takes an overload for each way it is called, each with its doc. One that

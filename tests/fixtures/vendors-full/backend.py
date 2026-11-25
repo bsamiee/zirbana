@@ -1,17 +1,13 @@
-from zirbana import backblaze, backend, cloudflare, digitalocean, doppler, environment, github, machine, rustfs, tailscale
+from zirbana import backblaze, backend, cloudflare, digitalocean, doppler, environment, machine, rustfs, tailscale
 
 studio = backend(
     "studio",
-    account={
-        "repository": github.repository(visibility="private", merge="rebase"),
-        "zones": [cloudflare.zone("example.com"), cloudflare.zone("docs.example.org")],
-        "network": tailscale.tailnet(),
-        "secrets": doppler.project("studio"),
-        "store": cloudflare.r2("studio-state"),
-    },
+    network=tailscale.tailnet(),
+    forms=[cloudflare.r2(), doppler.project()],
     environments=[
         environment(
             "production",
+            zone=cloudflare.zone("example.com"),
             machines=[machine("web", digitalocean.server(size="<plan>", region="<region>"))],
             forms=[backblaze.b2()],
             members=[rustfs()],

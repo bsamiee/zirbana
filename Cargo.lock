@@ -6163,7 +6163,6 @@ version = "0.0.0"
 dependencies = [
  "schemars",
  "serde",
- "serde_with",
  "zirbana-types",
 ]
 

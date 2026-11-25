@@ -78,7 +78,8 @@ fn comment<'line>(lines: impl IntoIterator<Item = &'line str>) -> js::Tokens {
 fn key(name: &str) -> js::Tokens { if description::identifier(name) { quote!($name) } else { quote!($(quoted(name))) } }
 
 /// The type of the values `node` admits, as a document holds them, or as a writer passes them where `referred`: there an identity, alone, as the item of a list,
-/// or as a member of a union, takes the value of the thing it names. Text beside known words is `string & {}`, which an editor completes no word over.
+/// or as a member of a union, takes the value of the thing it names, and a member of a union a builder takes uncalled takes that builder. Text beside known
+/// words is `string & {}`, which an editor completes no word over.
 fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) -> js::Tokens {
     /// Whether `node` admits words alone: a word, a union of words, or a shape named for either, none of which holds itself once `read` refused each that does.
     fn known(read: &Description<'_>, node: &Node<'_>) -> bool {
@@ -110,18 +111,34 @@ fn typed(read: &Description<'_>, module: &str, node: &Node<'_>, referred: bool) 
         Shape::Record(fields) => record(fields.iter().map(|(name, field)| (*name, field.node.doc, field.required, typed(read, module, &field.node, false)))),
         Shape::Union(members) => {
             let open = members.iter().any(|member| known(read, member));
-            let members = members.iter().map(|member| match member.shape {
-                Shape::String if open => quote!((string & {})),
-                Shape::Null
-                | Shape::String
-                | Shape::Integer
-                | Shape::Boolean
-                | Shape::Word(_)
-                | Shape::List { item: _, non_empty: _ }
-                | Shape::Map(_)
-                | Shape::Record(_)
-                | Shape::Union(_)
-                | Shape::Named(_) => typed(read, module, member, referred),
+            let members = members.iter().map(|member| match (description::uncalled(read, member).filter(|_| referred), &member.shape) {
+                (
+                    Some(builders),
+                    Shape::Null
+                    | Shape::String
+                    | Shape::Integer
+                    | Shape::Boolean
+                    | Shape::Word(_)
+                    | Shape::List { item: _, non_empty: _ }
+                    | Shape::Map(_)
+                    | Shape::Record(_)
+                    | Shape::Union(_)
+                    | Shape::Named(_),
+                ) => quote!($(for (_, home, other) in builders join ($[' ']|$[' ']) => typeof $(builder(module, home, other.name)))),
+                (None, Shape::String) if open => quote!((string & {})),
+                (
+                    None,
+                    Shape::Null
+                    | Shape::String
+                    | Shape::Integer
+                    | Shape::Boolean
+                    | Shape::Word(_)
+                    | Shape::List { item: _, non_empty: _ }
+                    | Shape::Map(_)
+                    | Shape::Record(_)
+                    | Shape::Union(_)
+                    | Shape::Named(_),
+                ) => typed(read, module, member, referred),
             });
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }
@@ -150,6 +167,9 @@ fn path(module: &str, home: &str) -> String {
         depth => format!("{}{home}.ts", "../".repeat(depth)),
     }
 }
+
+/// A builder as a value `module` reads, imported from `home`, the module that exports it, where that is another.
+fn builder(module: &str, home: &str, exported: &str) -> js::Tokens { if home == module { quote!($exported) } else { quote!($(js::import(path(module, home), exported))) } }
 
 /// The kernel of the package, as `module` imports it.
 fn kernel(module: &str) -> js::Import { js::import(format!("{}kernel.ts", "../".repeat(module.split('/').count())), "_kernel").into_wildcard() }
@@ -181,14 +201,12 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
     let fields = description::placing(made);
     let kernel = kernel(module);
     let truth = |value: bool| if value { "true" } else { "false" };
-    // A builder as a value this module reads, imported from the module that exports it where that is another.
-    let builder = |home: &str, exported: &str| if home == module { quote!($exported) } else { quote!($(js::import(path(module, home), exported))) };
     // The kernel's step for the field `placed`, which the writer passes as `value`: none where it prints that value as passed.
     let stepped = |field: &str, placed: &Field<'_>, value: &js::Tokens| {
         let at = quote!($(quoted(*name)), $(quoted(field)));
         let kind = |kind: &Kind<'_>| quote!([$(quoted(kind.word)), $(quoted(kind.field)), [$(for tag in &kind.tags join (, ) => $(quoted(*tag)))]]);
         Some(match description::step(read, &placed.node)? {
-            Step::Uncalled(builders) => quote!($(&kernel).word($value, [$(for (word, home, other) in builders join (, ) => [$(builder(home, other.name)), $(quoted(word))])], $at)),
+            Step::Uncalled(builders) => quote!($(&kernel).word($value, [$(for (word, home, other) in builders join (, ) => [$(builder(module, home, other.name)), $(quoted(word))])], $at)),
             Step::Refer(held, count) => {
                 let each = match &placed.node.shape {
                     Shape::List { item, non_empty: _ } => &**item,
@@ -197,13 +215,14 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
                 let pick = |item: &js::Tokens| match &held {
                     Held::Alone(Stand::Thing(thing)) => quote!($(&kernel).thing($item, $(kind(thing)), $(&at))),
                     Held::Alone(Stand::Row) => quote!($(&kernel).row($item, $(&at))),
-                    Held::Among(stands) => {
+                    Held::Among(stands, words) => {
                         let rows = truth(stands.iter().any(|stand| matches!(stand, Stand::Row)));
                         let kinds = stands.iter().filter_map(|stand| match stand {
                             Stand::Thing(thing) => Some(kind(thing)),
                             Stand::Row => None,
                         });
-                        quote!($(&kernel).among<$(typed(read, module, each, false))>($item, [$(for listed in kinds join (, ) => $listed)], $rows))
+                        let words = (!words.is_empty()).then(|| quote!(, [$(for (word, home, other) in words join (, ) => [$(builder(module, home, other.name)), $(quoted(*word))])]));
+                        quote!($(&kernel).among<$(typed(read, module, each, false))>($item, [$(for listed in kinds join (, ) => $listed)], $rows$words))
                     }
                 };
                 match count {
@@ -288,7 +307,7 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
     // uncalled, or the value it refers to.
     let accepted = |field: &str, placed: &Field<'_>, narrowed: &[&str]| match description::step(read, &placed.node) {
         _ if narrowed.contains(&field) => quote!($(kept(field))),
-        Some(Step::Uncalled(builders)) => quote!($(for (_, home, other) in builders join ($[' ']|$[' ']) => typeof $(builder(home, other.name)))),
+        Some(Step::Uncalled(builders)) => quote!($(for (_, home, other) in builders join ($[' ']|$[' ']) => typeof $(builder(module, home, other.name)))),
         Some(Step::Refer(_, _)) | None => typed(read, module, &placed.node, true),
     };
     let documented = {

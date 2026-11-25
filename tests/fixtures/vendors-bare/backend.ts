@@ -2,16 +2,11 @@ import { backend, environment, machine, rustfs } from 'zirbana';
 import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
 import { digitalocean } from 'zirbana/digitalocean';
-import { doppler } from 'zirbana/doppler';
 import { tailscale } from 'zirbana/tailscale';
 
 export default backend('studio', {
-    account: {
-        zones: [cloudflare.zone('example.com')],
-        network: tailscale.tailnet(),
-        secrets: doppler.project('studio'),
-        store: backblaze.b2('studio-state'),
-    },
+    network: tailscale.tailnet(),
+    forms: [backblaze.b2()],
     environments: [
         environment('production', {
             machines: [machine('web', digitalocean.server({ size: '<plan>' }))],

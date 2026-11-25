@@ -22,7 +22,7 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
     };
     let (containers, daemons) = document.local.as_ref().map_or((&[][..], &[][..]), |local| (&local.containers, &local.daemons));
     // A daemon of `local` runs under its user's supervisor unless it states the system's (DESIGN 08.3), and every thing on this computer.
-    let (containers, daemons, mut refused) = kept(containers, daemons, supervisor, Scope::User, |on| Ok(on.cloned()));
+    let (containers, daemons, mut refused) = kept(containers, daemons, supervisor, Scope::User, |_| Ok(()));
     let (shares, requested) = requested(&document.apps);
     let instances = landed(shares, &[], &[], &[]).0.map(|((category, member), _, shares)| Instance { category, shares, placed: member }).collect();
     let ported = document

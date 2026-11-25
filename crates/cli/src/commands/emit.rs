@@ -16,7 +16,7 @@ use serde_json::Value;
 use serde_path_to_error::Segment;
 use tempfile::TempDir;
 use zirbana_document::{Document, DocumentError};
-use zirbana_types::{Owner, ProcessReference, Refusal, Row, Subject};
+use zirbana_types::{Owner, ProcessReference, Refusal, Row, Subject, Thing};
 
 use crate::{EngineError, Operation};
 
@@ -42,21 +42,28 @@ impl Written {
         self.nearest(&path.unwrap_or_default(), DocumentError::Rules(refusals))
     }
 
-    /// The path of each record that holds `subject` in the document, in the document's order: `local`, `account`, or each record its identity opens.
+    /// The path of each record that holds `subject` in the document, in the document's order: `local`, or each record its identity opens.
     fn holders(&self, subject: &Subject) -> Vec<Vec<Value>> {
         let identity = match subject {
             Subject::Local => return vec![vec![Value::from("local")]],
-            Subject::Account => return vec![vec![Value::from("account")]],
             Subject::Thing { kind, name } => format!("{kind}:{name}"),
             Subject::Zone(zone) | Subject::Row(Row::Route { zone, subdomain: _, path: _ }) => zone.to_string(),
             Subject::Owner(Owner::App { app, key: _ })
             | Subject::Variable { app, name: _ }
             | Subject::Process(ProcessReference { app, process: _ })
-            | Subject::Row(Row::Place { process: ProcessReference { app, process: _ }, machine: _ } | Row::Set { app }) => app.to_string(),
-            // The backend and its queue are the document's own, and a port, a daemon's program, a secret, and the store's config are held by no
-            // record of their own.
-            Subject::Backend | Subject::Owner(Owner::Backend { name: _ }) | Subject::Port(_) | Subject::Program(_) | Subject::Secret(_) | Subject::Config { project: _, config: _ } =>
-                return Vec::new(),
+            | Subject::Row(Row::Place { thing: Thing::Process(ProcessReference { app, process: _ }) } | Row::Set { app }) => app.to_string(),
+            Subject::Row(Row::Place { thing: Thing::Container(id) }) => id.to_string(),
+            Subject::Row(Row::Place { thing: Thing::Daemon(id) }) => id.to_string(),
+            Subject::Row(Row::Place { thing: Thing::Instance(id) }) => id.to_string(),
+            // The backend and its queue are the document's own, and a port, a daemon's program, a secret, the store's config, and a part's word are held
+            // by no record of their own.
+            Subject::Backend
+            | Subject::Owner(Owner::Backend { name: _ })
+            | Subject::Port(_)
+            | Subject::Program(_)
+            | Subject::Secret(_)
+            | Subject::Config { project: _, config: _ }
+            | Subject::Row(Row::Place { thing: Thing::Part(_) }) => return Vec::new(),
         };
         match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&self.bytes)) {
             Ok(document) => Node::found(&document, &identity),

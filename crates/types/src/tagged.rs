@@ -1,11 +1,12 @@
-//! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields; a record of
+//! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields, or a list where a
+//! form holds one; a record of
 //! named fields, read from an object alone, and one JSON object read whole; and a word, read from a bare word alone.
 
 use core::fmt;
 use core::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
+use serde::de::{self, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer as _, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_path_to_error::{Error, Track};
 use serde_with::DeserializeAs;
@@ -24,6 +25,12 @@ pub trait Tagged<'de>: Sized {
     /// The value the entries of `map` state.
     fn entries<A>(map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de>;
+
+    /// The value the items of a list state, or the refusal of a list.
+    fn items<A>(_: A) -> Result<Self, A::Error>
+    where A: SeqAccess<'de> {
+        Err(A::Error::invalid_type(Unexpected::Seq, &Self::EXPECTED))
+    }
 }
 
 /// Reads a value with forms, as the field conversion of each field that holds one.
@@ -47,6 +54,11 @@ where T: Tagged<'de>
         let value = T::entries(&mut map)?;
         // A key past those the form read is refused by what the form expects, where serde_json names it a trailing comma.
         map.next_key::<IgnoredAny>()?.map_or(Ok(value), |IgnoredAny| Err(A::Error::invalid_length(2, &self)))
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<T, A::Error>
+    where A: SeqAccess<'de> {
+        T::items(seq)
     }
 }
 

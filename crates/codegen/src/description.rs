@@ -100,20 +100,24 @@ pub(crate) enum Stand<'read> {
     Row,
 }
 
+/// A builder a field takes uncalled, with the word of the field it prints and the module that exports it.
+pub(crate) type Uncalled<'read, 'description> = (&'description str, &'description str, &'read Builder<'description>);
+
 /// Which values of a field stand for what a document prints.
-pub(crate) enum Held<'read> {
+pub(crate) enum Held<'read, 'description> {
     /// Each value.
     Alone(Stand<'read>),
-    /// Each value that is one of these, rows first, beside values of a union printed whole.
-    Among(Vec<Stand<'read>>),
+    /// Each value that is one of these, rows first, or one of these builders passed uncalled, beside values of a union printed whole, each item of a
+    /// list among them printed alike.
+    Among(Vec<Stand<'read>>, Vec<Uncalled<'read, 'description>>),
 }
 
 /// What a builder prints of a field a writer passes: the step each language's kernel takes for it, which refuses a value no builder of its kind returned.
 pub(crate) enum Step<'read, 'description> {
     /// The thing or the row each value stands for, alone or beside values of a union printed whole, and how many the field holds.
-    Refer(Held<'read>, Count),
+    Refer(Held<'read, 'description>, Count),
     /// The word of the builder passed uncalled, one of these, each with the module that exports it.
-    Uncalled(Vec<(&'description str, &'description str, &'read Builder<'description>)>),
+    Uncalled(Vec<Uncalled<'read, 'description>>),
 }
 
 /// The description as each generator reads it.
@@ -143,7 +147,8 @@ pub(crate) fn valued<'read, 'description>(read: &'read Description<'description>
 }
 
 /// The step a builder takes for a field of `node`: the word of each builder it takes uncalled, else what it refers to, alone, as the item of a list, or
-/// beside values of a union printed whole, rows first, and how many it holds, none where it prints the value a writer passes as passed.
+/// beside values of a union printed whole, rows first, and each builder a member of that union takes uncalled, and how many it holds, none where it
+/// prints the value a writer passes as passed.
 pub(crate) fn step<'read, 'description>(read: &'read Description<'description>, node: &Node<'description>) -> Option<Step<'read, 'description>> {
     let stand = |member: &Shape<'_>| match member {
         Shape::Named(name) =>
@@ -161,7 +166,9 @@ pub(crate) fn step<'read, 'description>(read: &'read Description<'description>, 
     let held = match each {
         Shape::Union(members) => {
             let (rows, things): (Vec<_>, Vec<_>) = members.iter().filter_map(|member| stand(&member.shape)).partition(|stand| matches!(stand, Stand::Row));
-            Some(iter::chain(rows, things).collect::<Vec<_>>()).filter(|stands| !stands.is_empty()).map(Held::Among)
+            let words = members.iter().filter_map(|member| uncalled(read, member)).flatten().collect::<Vec<_>>();
+            let stands = iter::chain(rows, things).collect::<Vec<_>>();
+            (!stands.is_empty() || !words.is_empty()).then_some(Held::Among(stands, words))
         }
         Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Named(_) =>
             stand(each).map(Held::Alone),
@@ -181,7 +188,7 @@ fn words<'description>(read: &Description<'description>, node: &Node<'descriptio
 
 /// The builders a field `node` takes uncalled, where an uncalled role marks it, each with the word of the field it prints and the module that exports
 /// it, in the order the field holds its words: none where no uncalled role marks it, and each word no builder of that role's shape makes left out.
-fn uncalled<'read, 'description>(read: &'read Description<'description>, node: &Node<'description>) -> Option<Vec<(&'description str, &'description str, &'read Builder<'description>)>> {
+pub(crate) fn uncalled<'read, 'description>(read: &'read Description<'description>, node: &Node<'description>) -> Option<Vec<Uncalled<'read, 'description>>> {
     let Some(Role::Uncalled(shape)) = node.role else { return None };
     let makes = |builder: &Builder<'_>, word: &str| match &builder.made {
         Made::Word(made) => *made == word,

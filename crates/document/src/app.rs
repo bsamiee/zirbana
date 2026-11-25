@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, Property, interface};
-use zirbana_types::{By, Days, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Origin, Owner, Refusal, Rule, Subject, Tagged, grouped, repeated};
+use zirbana_types::{By, Command, Days, Duration, ExternallyTagged, Field, HttpPath, Id, Key, Kind, Name, Object, Origin, Owner, Ready, Refusal, Rule, Size, Stop, Subject, Tagged, grouped, repeated};
 
 use crate::document::duplicates;
 
@@ -114,6 +114,10 @@ pub enum Request {
     /// A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "receive", "module": "zirbana", "positional": ["queue"] } }))]
     Receive(Receive),
+    /// The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it
+    /// states one (decision 626).
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "identity", "module": "zirbana", "positional": [] } }))]
+    Identity(Identity),
 }
 
 /// The word `queue` among the forms of a request, a queue its app alone holds at its default retention, which no variant of `Request` derives.
@@ -122,6 +126,19 @@ fn worded(schema: &mut Schema) {
     if let Some(Value::Array(forms)) = schema.get_mut("oneOf") {
         forms.push(json!({ "description": "A queue its app alone holds, kept at its default retention.", "type": "string", "const": "queue" }));
     }
+}
+
+/// The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision 626).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Identity {
+    /// Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a
+    /// `files` app.
+    #[schemars(with = "Option<String>")]
+    pub callback: Option<HttpPath> = None,
+    /// Redirects of a native client, given its own client.
+    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
+    pub native: Option<NEVec<String>> = None,
 }
 
 /// How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
@@ -221,7 +238,8 @@ impl<'de> Tagged<'de> for Named {
         match Request::entries(map)? {
             Request::Queue(Queue { name: Some(name), retention, database: _ }) => Ok(Self { name, retention }),
             Request::Queue(Queue { name: None, retention: _, database: _ }) => Err(A::Error::missing_field("name")),
-            Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Receive(_) => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+            Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Receive(_) | Request::Identity(_) =>
+                Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
 }
@@ -238,21 +256,44 @@ pub enum Setting {
     Secret,
 }
 
-/// A process of an app, as its writer departs from one copy with no port.
+/// A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits (decision 629).
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Process {
-    /// File of app code inside the built app that it runs.
-    pub entry: Option<String> = None,
+    /// Arguments it runs, the first a program or a file of app code inside the built app.
+    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
+    pub entry: Option<Command> = None,
     /// Port it listens on, which a route reaches.
     pub port: Option<NonZero<u16>> = None,
-    /// How many copies run.
-    pub replicas: Option<NonZero<u16>> = None,
-    /// How it is kept running.
-    #[serde_as(deserialize_as = "Object<Keep>")]
+    /// Whether it runs once per release, to completion, in place of running continuously: `false` unless stated.
     #[serde(default)]
-    pub keep: Keep = Keep { start: None, restart: None, .. },
+    pub once: bool = false,
+    /// GPUs one copy needs: none unless stated.
+    pub gpus: Option<NonZero<u16>> = None,
+    /// Memory one copy needs, and may hold: no limit unless stated.
+    pub memory: Option<Size> = None,
+    /// Processors one copy needs, and may use: no limit unless stated.
+    pub cpus: Option<NonZero<u16>> = None,
+    /// When a copy counts as ready, and how it stops.
+    #[serde_as(deserialize_as = "Object<Steady>")]
+    #[serde(default)]
+    pub keep: Steady = Steady { .. },
+}
+
+/// How an app process is kept, as its writer departs from no probe and a stop's own defaults.
+///
+/// It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Steady {
+    /// When a started copy counts as ready, where none makes it ready once started.
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Ready>>")]
+    pub ready: Option<Ready> = None,
+    /// How it is stopped.
+    #[serde_as(deserialize_as = "Object<Stop>")]
+    pub stop: Stop = Stop { .. },
 }
 
 /// Word of each form of a source, the key of its one entry.
@@ -278,6 +319,7 @@ enum RequestTag {
     Stream,
     Queue,
     Receive,
+    Identity,
 }
 
 /// Word of each form of a setting, bare or as the key of its one entry.
@@ -306,7 +348,7 @@ impl<'de> Tagged<'de> for Source {
 }
 
 impl<'de> Tagged<'de> for Request {
-    const EXPECTED: &'static str = "a request: `cache`, `kv`, or `queue`, or one key of `postgres`, `bucket`, `stream`, `queue`, or `receive` holding its fields";
+    const EXPECTED: &'static str = "a request: `cache`, `kv`, or `queue`, or one key of `postgres`, `bucket`, `stream`, `queue`, `receive`, or `identity` holding its fields";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
@@ -314,7 +356,7 @@ impl<'de> Tagged<'de> for Request {
             RequestTag::Cache => Ok(Self::Cache),
             RequestTag::Kv => Ok(Self::Kv),
             RequestTag::Queue => Ok(Self::Queue(Queue::default())),
-            RequestTag::Postgres | RequestTag::Bucket | RequestTag::Stream | RequestTag::Receive => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
+            RequestTag::Postgres | RequestTag::Bucket | RequestTag::Stream | RequestTag::Receive | RequestTag::Identity => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
 
@@ -327,6 +369,7 @@ impl<'de> Tagged<'de> for Request {
             RequestTag::Bucket => map.next_value_seed(Object(PhantomData)).map(Self::Bucket),
             RequestTag::Stream => map.next_value_seed(Object(PhantomData)).map(Self::Stream),
             RequestTag::Receive => map.next_value_seed(Object(PhantomData)).map(Self::Receive),
+            RequestTag::Identity => map.next_value_seed(Object(PhantomData)).map(Self::Identity),
             RequestTag::Cache | RequestTag::Kv => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
@@ -342,6 +385,7 @@ impl From<&Request> for Category {
             Request::Kv => Self::KeyValue,
             Request::Stream(_) => Self::Stream,
             Request::Queue(_) | Request::Receive(_) => Self::Queue,
+            Request::Identity(_) => Self::Identity,
         }
     }
 }
@@ -372,7 +416,7 @@ impl<'de> Tagged<'de> for Setting {
 pub const fn shared(request: &Request) -> Option<&Name> {
     match request {
         Request::Queue(Queue { name: Some(name), retention: _, database: _ }) | Request::Receive(Receive { queue: Named { name, retention: _ }, database: _ }) => Some(name),
-        Request::Queue(Queue { name: None, retention: _, database: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) => None,
+        Request::Queue(Queue { name: None, retention: _, database: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) => None,
     }
 }
 
@@ -385,12 +429,28 @@ pub fn variable(key: &Key) -> String { format!("ZIRBANA_{}", AsShoutySnakeCase(k
 /// What each key of an app's `needs` gives its code, which the binary hands each language's writer of the app's file (decision 471).
 ///
 /// Each key comes with the category its request asks of, the member its category's share sits on, and each property it gives with the variable
-/// holding it.
+/// holding it: its category's, and a sign-in client's `CLIENT_ID` and `CALLBACK` where an identity request states a callback, with
+/// `CLIENT_SECRET` beside them where its app is no `files` app, whose public client holds no secret (decision 626).
 pub fn given(app: &App) -> impl Iterator<Item = (&Key, Category, zirbana_catalog::Member, Vec<(Property, String)>)> {
     app.needs.iter().map(|(key, request)| {
         let (category, need) = (Category::from(request), variable(key));
         let stated = interface(category);
-        (key, category, stated.instance.1, stated.properties.iter().map(|property| (*property, format!("{need}_{property}"))).collect())
+        let client: &[Property] = match (request, &app.source) {
+            (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Files(_)) => &[Property::ClientId, Property::Callback],
+            (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Base(_) | Source::Image(_)) => &[Property::ClientId, Property::ClientSecret, Property::Callback],
+            (
+                Request::Identity(Identity { callback: None, native: _ })
+                | Request::Postgres(_)
+                | Request::Bucket(_)
+                | Request::Cache
+                | Request::Kv
+                | Request::Stream(_)
+                | Request::Queue(_)
+                | Request::Receive(_),
+                Source::Base(_) | Source::Files(_) | Source::Image(_),
+            ) => &[],
+        };
+        (key, category, stated.instance.1, iter::chain(stated.properties, client).map(|property| (*property, format!("{need}_{property}"))).collect())
     })
 }
 
@@ -434,7 +494,13 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
                 None if databases.len() > 1 => Some(Refusal::Unhonored { subject: owner(key), field: Field::Database, by: By::Databases }),
                 Some(_) | None => None,
             },
-            Request::Queue(Queue { name: Some(_), retention: _, database: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) => None,
+            Request::Queue(Queue { name: Some(_), retention: _, database: _ })
+            | Request::Postgres(_)
+            | Request::Bucket(_)
+            | Request::Cache
+            | Request::Kv
+            | Request::Stream(_)
+            | Request::Identity(_) => None,
         });
         shared.chain(both).chain(cased).chain(unbuilt).chain(homed)
     });
@@ -445,7 +511,13 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             match request {
                 Request::Queue(Queue { name: Some(name), retention, database: _ }) => Some((name, [(retention, owner(), false)])),
                 Request::Receive(Receive { queue: Named { name, retention }, database: _ }) => Some((name, [(retention, owner(), true)])),
-                Request::Queue(Queue { name: None, retention: _, database: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) => None,
+                Request::Queue(Queue { name: None, retention: _, database: _ })
+                | Request::Postgres(_)
+                | Request::Bucket(_)
+                | Request::Cache
+                | Request::Kv
+                | Request::Stream(_)
+                | Request::Identity(_) => None,
             }
         })
     });
