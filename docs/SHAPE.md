@@ -401,6 +401,7 @@ Acts take a name and nothing else. Addresses, keys, and users come from state:
 |  [07]   | `zirbana logs <name>`              | Reads logs of a machine, part, app, or daemon through the observation interface (decision [591]) |
 |  [08]   | `zirbana exec <name> -- <command>` | Runs one command there, or on this computer with an app's values set                             |
 |  [09]   | `zirbana sandbox <part or image>`  | Makes a container outside every environment                                                      |
+|  [10]   | `zirbana unlock <unit>`            | Removes a crashed run's lock on that unit's stored state, naming its holder (decision [658])     |
 
 - `plan`, `apply`, `up`, `emit`, `generate`, `exec`, `logs`, and `connect` start from the definition: the engine runs it, reads its document, and keeps no copy between commands
 - `sandbox` and a bare `fixture(postgres())` need no definition
@@ -455,7 +456,8 @@ db.poolURL;                // compile error
 - Any language reads those variables with no library, and each app's file types them from what its declaration requested
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
 - Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, `backend` for Rust, which holds a `.gitignore` of `*`
-- Each file exports `resources()`, one record per `needs` key and setting read at its call, and `fixtures`, each key's declared part value
+- Each file exports `resources()`, read at its call, one record per category its app requests, a `Resources` holding each `needs` key and setting, and `fixtures`, each key's declared part value
+- Keys whose names any language's file reserves are refused at check for every app in any language, so no file marks or renames a key (decision [500])
 - Records hold values alone, and app code builds each client it chooses from them, owns it, and closes it
 - `resources()` fails once, naming every variable missing or malformed
 - Records printed or logged show no password, URL, key, or secret, and app code reads each as plain text
@@ -494,7 +496,7 @@ const jobs = queue<Job>(r.jobs);
 const drafts = memory<Draft>();
 
 const resize = worker('resize', { source: uploads, handle: shrink, timeout: '2m',
-                                  retry: { attempts: 5, cap: '5m', dead: 'keep' } });
+                                  retry: { attempts: 5, cap: '5m' } });
 const audit = worker('audit', { source: stream<Event>(r.events, { from: 'start' }), handle: record });
 const nightly = worker('nightly', { source: schedule('0 3 * * *', { into: jobs }), handle: cleanup });
 const thumbs = worker('thumbs', { source: drafts, handle: draw, concurrency: 4 });
@@ -515,14 +517,14 @@ await send(uploads, { id: '<id>' }, { key: '<id>', delay: '10s' });
 
 Fields of a worker:
 
-| [INDEX] | [FIELD]       | [STATES]                                                                                      |
-| :-----: | :------------ | :-------------------------------------------------------------------------------------------- |
-|  [01]   | `source`      | Where work comes from                                                                         |
-|  [02]   | `handle`      | The function that does one piece of work, given that work and a context of its id and attempt |
-|  [03]   | `concurrency` | How many pieces run at once                                                                   |
-|  [04]   | `timeout`     | Time one piece can take, ended through each language's own cancellation                       |
-|  [05]   | `retry`       | `attempts`, `cap` of a delay, and `dead`, the place work goes after its attempts              |
-|  [06]   | Hooks         | Functions called around each piece of work                                                    |
+| [INDEX] | [FIELD]       | [STATES]                                                                                                 |
+| :-----: | :------------ | :------------------------------------------------------------------------------------------------------- |
+|  [01]   | `source`      | Where work comes from                                                                                    |
+|  [02]   | `handle`      | The function that does one piece of work, given that work and a context of its id, delivery, and attempt |
+|  [03]   | `concurrency` | How many pieces run at once                                                                              |
+|  [04]   | `timeout`     | Time one piece can take, ended through each language's own cancellation                                  |
+|  [05]   | `retry`       | `attempts` and `cap` of a delay, work past its attempts kept dead for its queue's `retention`            |
+|  [06]   | Hooks         | Functions called around each piece of work                                                               |
 
 - The worker library is its own package: `@zirbana/worker` on npm, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` on NuGet
 - It depends on nothing else of this product, and its link to a backend is plain data
@@ -562,6 +564,7 @@ One builder serves every kind of worker. What differs is one field, `source`:
 - A webhook is a route of the app's own server that calls `send`, and no source listens for HTTP
 - Durable multi-step work enters the first build as `ctx.step`, `ctx.sleep`, `ctx.wait`, and `ctx.key` of a handler's context, each finished step saved
 - `zirbana.step` saves a step in app SQL, and `emit` wakes a waiting run as `send` enqueues
+- `ctx.wait(name, { timeout })` takes its `timeout` in every language, and a sleep or a wait that suspends its run ends its handler with no completion (decision [640])
 
 Where a worker runs is a second choice, and handlers never change with it:
 
@@ -876,7 +879,7 @@ C#, in an app's project file and in its test project:
 - Precedent: Prisma, Drizzle, and Trigger.dev place a tool package in development dependencies and a library package in production dependencies of one manifest, Dagster does so in a Python `dev` group, and Temporal names its packages by role, as `research/packaging-and-workers.md` records
 - The workflow file is one GitHub Actions file that plans on a pull request and applies on a merge, in YAML because GitHub accepts no other form
 - `generate` writes the workflow file, and the plan run of delivery fails when it is stale
-- `actions.lock` is the workflow lockfile of GitHub Actions, and it pins each action that workflow uses
+- `actions.lock` is the workflow lockfile of GitHub Actions, and `generate` writes it from the catalog's pin of each action's commit and ids (decision [645])
 
 ## [10]-[COVERAGE]
 
