@@ -1,458 +1,560 @@
 # [INTEGRATIONS]
 
-Facts behind the integrations every new company wires by hand today, which `BRIEF.md` decisions [71] and [72] bring inside the product: a user identity provider, mail, webhooks arriving and leaving, push, payment events, and SMS, with secrets and machine identity under them. Specs and code were read at `HEAD` `18801d2` through `git show` on 2026-11-24. Releases, licenses, APIs, and prices were read that day from GitHub's release API, registries, source at the tag named, and vendor documents, by this file's author and four research agents whose notes sit under `<scratchpad>/agents/integrations/` as `notes-identity.md`, `notes-mail.md`, `notes-webhooks.md`, and `notes-secrets-vendors.md`, each fact there citing its address or `path:line` at a tag; a second reader's faults and runs sit beside them as `round-two.md` and `r2/`. Trials ran that day on this Mac's Docker (Colima, 4 processors, 5.77 GiB) in containers named `zirbana-trial-integrations-*` on one network, against one `postgres:19` container (19.0-2.pgdg13+1, arm64), each removed after; memory is `docker stats` after 60 seconds idle past the member's first ready answer, with no limit set. Every vendor is designed on its full plan, and a free tier stands as a number in section 02's costs. Section 06 drafts rows for `DESIGN.md` section 16 as `[new-N]`, and this file decides nothing.
+Design of a company's integrations as one form, third round: a directory of users, mail sent and received, events from the vendors it pays, webhooks to its customers, and push to devices, which `BRIEF.md` decisions [71] and [72] bring inside the product. This round answers the eleven faults of `behind/second-round-integrations.md` (`overturn`), fault F9 of `behind/second-round-shape-whole.md`, and findings F11 and F14 of `behind/product.md`, each landed or refused in section 05.2, and it states Tally of `shape-whole.md` in that file's settled form (`network` and `forms` on the backend, `zone` on an environment, `route(identity, ...)`, `label`, `place`) and `work-model.md`'s queues (a home database per queue, `receive`, the transfer with receipts), read uncommitted at its start and again before its second round. Specs, research, and code were read at `BASE` `01a8f6b` on 2026-11-25. Releases were read that day from GitHub's release API, and source at each tag named by three research agents whose notes, each fact citing `path:line` at its tag or a quoted page, sit under `<scratchpad>/agents/design-integrations-2/` as `notes-identity.md`, `notes-webhooks.md`, and `notes-mail-push.md`. Trials ran that day on this Mac's Colima guest (Docker 29.5.2, 4 CPUs, 5.77 GiB) in containers named `zirbana-trial-design-integrations-2-*` on one network, every image already present and none pulled, all removed after, with scripts and outputs under `trial/` of that folder; memory is `docker stats` working set, three minutes after start and again after the functional checks and a Keycloak run. Drafted rows of section 06 use `[new-N]` and replace this file's round-two rows whole, and this file decides nothing.
 
-Citations take these forms:
-- `SHAPE:line`, `DESIGN:line`, `BRIEF:line`, `ARCH:line` cite the governing files at `HEAD`
-- `[I]`, `[M]`, `[W]`, `[V]` cite the identity, mail, webhooks, and secrets-and-vendors notes by their section, as `[M 1.3]`, and `[2R n]` cites fault `n` of `round-two.md`
-- `[R]` cites a trial of section 04.5 by its row
+## [01]-[TOPIC]
 
-## [01]-[PURPOSE]
-
-A company built from nothing signs its users in, sends and receives mail on its own domain, takes events from the vendors it pays (Stripe, GitHub, a mail vendor), sends events to its own customers, and pushes to phones and browsers, and every one of those today is a vendor console, a key copied into each app, DNS records typed by hand, and verification, retry, and dedup code in each app: `research/coverage.md` section 02 counts an identity provider in ten of ten first years, mail in nine, outbound webhooks in seven, payment events in seven, inbound webhooks in six, and push or SMS in four. Here each is one request under an app's `needs` or one row of an environment, and the engine holds every join between the two sides: the identity provider and each app that trusts it, a mail domain and its records in the zone, a vendor's endpoint and the queue it fills, a customer's endpoint and its signing secret, and each key behind them.
+A company built from nothing signs its users in with passkeys, sends receipts and replies from its own domain, takes payment outcomes as vendor events, sends events to its customers' endpoints, and pushes to phones and browsers. Today each is a vendor console, a key pasted into each app, DNS records typed by hand, and verification, retry, dedup, and suppression code in each app (`coverage.md` section 02: a directory in ten of ten first years, mail in nine, outbound webhooks and payment events in seven, inbound webhooks in six, push in four). Here each is one request under an app's `needs`, and one engine process, the relay, holds the other side: it receives every vendor's event and commits it before answering, submits every send through the member's own interface, and moves both through the queues of `work-model.md`, so a send commits with the order that caused it and an event reaches its handler's transaction. What no rule derives stays a person's: the event types an app takes, a sender's local part, a sign-in path, the logins users see, and each vendor's root credential.
 
 ## [02]-[DEFINITION]
 
 ### [02.1]-[NO_MONEY]
 
-Three people, one Hetzner machine, free tiers. What the topic adds to `SHAPE.md` section 03 is the requests `identity`, `mail`, `webhooks`, `push`, and a vendor's `events`, the instance values of `identity`, and the `resend` form:
+Tally, three people, one machine, free tiers. `backend.ts` is `shape-whole.md` section 02.1's with no integration line beyond `resend.mail()` and the directory's route:
 
 ```typescript
 // backend.ts
-import { backend, environment, identity, instance, machine } from 'zirbana';
-import { backblaze } from 'zirbana/backblaze';
+import { backend, environment, identity, machine, route } from 'zirbana';
 import { cloudflare } from 'zirbana/cloudflare';
-import { doppler } from 'zirbana/doppler';
-import { github } from 'zirbana/github';
-import { hetzner } from 'zirbana/hetzner';
 import { resend } from 'zirbana/resend';
-import { shop } from './apps/shop/app.ts';
+import { tailscale } from 'zirbana/tailscale';
+import { <vendor> } from 'zirbana/<vendor>';
+import { api } from './apps/api/app.ts';
+import { web } from './apps/web/app.ts';
 
-const web = machine('web', hetzner.server({ size: '<plan>' }));
-const zone = cloudflare.zone('<domain>');
-const users = instance(identity, 'users', { logins: ['passkey', 'password', 'google', 'apple'], subdomain: 'auth' });
-
-export default backend('<name>', {
-    account: { repository: github.repository(), zones: [zone], secrets: doppler.project('<name>'), store: backblaze.b2('<bucket>') },
-    apps: [shop],
-    environments: [environment('production', { machines: [web], forms: [resend.mail()], instances: [users] })],
+export default backend('tally', {
+    network: tailscale.tailnet(),
+    forms: [cloudflare.r2(), resend.mail()],
+    apps: [web, api],
+    environments: [
+        environment('production', {
+            zone: cloudflare.zone('tally.example'),
+            machines: [machine('one', <vendor>.server({ size: '<plan>', region: '<region>' }))],
+            routes: [route(web.processes.web), route(api.processes.web, { subdomain: 'api' }), route(identity, { subdomain: 'auth' })],
+        }),
+    ],
 });
 ```
 
 ```typescript
-// apps/shop/app.ts
-import { app, identity, mail, node, postgres, push, webhooks } from 'zirbana';
+// apps/web/app.ts
+import { app, identity, kv, node } from 'zirbana';
+import { api } from '../api/app.ts';
+
+export const web = app('web', node('./apps/web'), {
+    needs: { api: api.processes.web, auth: identity({ callback: '/auth/callback' }), sessions: kv() },
+    processes: { web: { entry: ['build/server.js'], port: 3000 } },
+});
+```
+
+```typescript
+// apps/api/app.ts
+import { app, bucket, identity, mail, postgres, push, python, queue, webhooks } from 'zirbana';
 import { stripe } from 'zirbana/stripe';
 
-export const shop = app('shop', node('./apps/shop'), {
+export const api = app('api', python('./apps/api'), {
     needs: {
-        db: postgres(),
-        auth: identity({ callback: '/auth/callback', events: ['user.created', 'user.removed'] }),
-        mail: mail({ from: 'orders', receive: true }),
-        payments: stripe.events(['checkout.session.completed', 'invoice.paid']),
-        hooks: webhooks({ events: ['order.paid', 'order.shipped'] }),
-        push: push({ web: true, apple: { bundle: '<bundle id>' } }),
+        db: postgres({ structure: './sql' }),
+        files: bucket(),
+        jobs: queue(),
+        auth: identity({ events: ['user.removed'] }),
+        mail: mail({ from: 'hello', events: ['received', 'bounced'] }),
+        payments: stripe.events(['v1.checkout.session.completed', 'v1.invoice.paid']),
+        hooks: webhooks(),
+        push: push({ apple: 'example.tally.ios' }),
     },
-    processes: { web: { entry: 'dist/server.js', port: 3000 }, work: { entry: 'dist/work.js' } },
+    processes: { web: { entry: ['api/main.py'], port: 8000 }, work: { entry: ['api/work.py'] } },
 });
 ```
 
-App code reads each as it reads a database, through the file the engine writes, and hands each value to its own framework or client:
+App code, as `work-model.md` section 02.1 draws it, each send joining the transaction that marks the order paid:
 
-```typescript
-// apps/shop/src/work.ts
-import { queue, run, send, worker } from '@zirbana/worker';
-import Stripe from 'stripe';
-import { resources } from './zirbana/resources.ts';
+```python
+# apps/api/api/work.py
+from psycopg.types.json import Jsonb
+from stripe import StripeClient
+from zirbana_worker import queue, run, worker
+from api.zirbana import resources
 
-const r = resources();
-const stripe = new Stripe(r.payments.apiKey);
-const paid = worker('paid', { source: queue<Stripe.ThinEvent>(r.payments), handle: async (thin) => {
-    const event = await stripe.v2.core.events.retrieve(thin.id);
-    await markPaid(event);
-    await send(r.hooks, { type: 'order.paid', data: { order: orderOf(event) } }, { to: tenantOf(event), key: thin.id });
-} });
-await run(paid);
+r = resources()
+stripe = StripeClient(r.payments.api_key)
+
+async def paid(thin: dict, ctx) -> None:
+    event = stripe.v2.core.events.retrieve(thin["id"])
+    async with pool.connection() as conn, conn.transaction():
+        order = await mark_paid(conn, event)
+        await conn.execute("select zirbana.send(%s, %s, %s)", (r.hooks.name, Jsonb({"to": order.tenant, "type": "order.paid", "data": {"order": order.id}}), f"paid:{order.id}"))
+        await conn.execute("select zirbana.send(%s, %s, %s)", (r.mail.name, Jsonb({"to": order.email, "subject": f"Order {order.number}", "text": receipt(order)}), f"receipt:{order.id}"))
+        await conn.execute("select zirbana.complete(%s, %s)", (ctx.id, ctx.delivery))
+
+await run(worker("paid", source=queue(r.payments, dict), handle=paid),
+          worker("mail", source=queue(r.mail.events, dict), handle=on_mail),
+          worker("users", source=queue(r.auth.events, dict), handle=on_user))
 ```
 
-- `r.auth` holds `issuer`, `discoveryUrl`, `jwksUrl`, `clientId`, `clientSecret`, `callback`, and `audience`, which `openid-client` 6.9.1's `discovery(issuer, clientId, clientSecret)`, ASP.NET Core 11's `Authority` and `CallbackPath`, and Authlib 1.9.10's `server_metadata_url` take, the app building each redirect from its request's host [I 8]
-- `r.auth` is also a queue of the directory's events the request names, and an app that names another app's process under `needs` reads that app's `audience` beside its host and port
-- `r.mail` holds `url` (`smtp://` with user and password on port 587), `host`, `port`, `user`, `password`, and `from`, which nodemailer, `smtplib`, and MailKit take as they are, and with `receive` it is also a queue of received messages
-- `r.payments` is a queue of Stripe's thin events, with `apiKey` of the Stripe credential the secret store holds, so the app pastes no second Stripe key and fetches each object with its own SDK at its own API version
-- `r.hooks` is a link `send` writes to inside the sender's own transaction, and holds `url` and `token` of the webhook server, which Svix's SDK of each language takes to add a customer's endpoint and read its attempts
-- `r.push` holds `vapidPublicKey`, which a browser's `pushManager.subscribe` takes, and is a link `send` writes to with a device's subscription or token
+- `events` of an integration request lists which of its events the app receives as a queue at `<key>.events`, in its category's closed set, and `stripe.events([...])` is the same concept for a vendor module, by the vendor's own names
+- No app holds a mail, APNs, or FCM credential: the relay holds each, and `r.mail`, `r.hooks`, and `r.push` are private queues homed in the app's own database, which the relay leases as their one worker
+- An app stating `webhooks()` holds the webhook server's `URL` and `TOKEN` to manage its customers' endpoints, the one integration credential an app holds
+- `push({ apple })` names the bundle id APNs takes as its topic; Web Push needs no line, since the engine makes its VAPID key pair
+- `web` names `api.processes.web` and both hold `identity`, so `web` receives under `api` that app's `AUDIENCE` and a credential of its own for calls made with no user, and its own `auth` record holds `scopes` naming `api`'s audience, so a user's token passes `api`'s check (section 06 row [new-3])
+- Lines added for the five integrations: 6 in `api`, 1 in `web`, and `resend.mail()` with the directory's route in `backend.ts`
 
-What it costs that company, by a run here where a run could show it:
+### [02.2]-[RECORDS]
 
-| [INDEX] | [THING]           | [DOLLARS]                                              | [MEMORY_ON_THE_MACHINE]                                                                                            | [SIGN_UPS_AND_PASTES]                                                               |
-| :-----: | :---------------- | :----------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
-|  [01]   | Identity, Zitadel | 0                                                      | 150 MiB in two containers [R 01], PostgreSQL 32 MiB [R 06]                                                         | Google: one OAuth client, 2 values, and the callback `plan` prints; Apple: 4 values |
-|  [02]   | Mail, Resend      | 0 to 3,000 a month and 100 a day, 3 domains, 3 inboxes | None on the machine                                                                                                | Resend account, one full-access key pasted                                          |
-|  [03]   | Payment events    | 0 beyond Stripe's fees                                 | Share of the relay, row [05]                                                                                       | Stripe account, its secret key pasted; a sandbox key for each other environment     |
-|  [04]   | Outbound webhooks | 0                                                      | Svix 14.0 MiB, its Valkey 9.5 MiB [R 04]                                                                           | None                                                                                |
-|  [05]   | Relay             | 0                                                      | Unmeasured: no build exists; Svix's Rust server idled at 14.0 MiB; PostgreSQL 32 MiB beside Svix's database [R 06] | None                                                                                |
-|  [06]   | Push              | 0 for Web Push, Apple's $99 a year for iOS             | Share of the relay                                                                                                 | Apple: one `.p8` key per key environment, its key id, and team id                   |
-|  [07]   | Secrets, Doppler  | 0 for 3 users, 10 projects, 50 service tokens          | None                                                                                                               | Doppler account and one token pasted; CI stores no key                              |
-|  [08]   | Local development | 0                                                      | Mailpit 12.3 MiB [R 03], Zitadel 150 MiB                                                                           | None                                                                                |
+What app code, tests, and operators read, every name typed in the app's file:
 
-On the machine the topic adds about 270 MiB at idle: Zitadel's two containers, Svix with its Valkey, two PostgreSQL instances of their own, and the relay, whose figure no build yet gives.
+| [INDEX] | [KEY]                     | [RECORD]                                                                                | [READ_BY]                                                                    |
+| :-----: | :------------------------ | :-------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | `identity()`              | `issuer`, `discoveryUrl`, `jwksUrl`, `audience`                                         | A JWT check: `jose` 6, Authlib 1.9, ASP.NET Core `Authority`                 |
+|  [02]   | `identity({ callback })`  | Row [01], `clientId`, `callback`, `scopes`, and `clientSecret` on an app with a process | `openid-client` 6.9 `discovery`, Authlib `server_metadata_url`, ASP.NET Core |
+|  [03]   | `identity({ native })`    | Row [01], `nativeClientId`                                                              | The native app's AppAuth, through the backend's own configuration route      |
+|  [04]   | Another app's process     | `host`, `port`, and where both hold `identity`, `audience`, `clientId`, `clientSecret`  | A token request by client credentials at the issuer                          |
+|  [05]   | `mail({ from })`          | `store`, `url`, `name` of the send link, `from` as `hello@mail.tally.example`           | `zirbana.send` in the app's transaction, or `send` of the worker library     |
+|  [06]   | `<vendor>.events([...])`  | `store`, `url`, `name`, `senders` of the queue, `apiKey` of the vendor's credential     | `queue(link)` of the worker library, the vendor's SDK at its own version     |
+|  [07]   | `webhooks()`              | Send link, and `url` and `token` of the webhook server                                  | `zirbana.send`, and Svix's SDK to add a customer's endpoint or read attempts |
+|  [08]   | `push({ apple, google })` | Send link, `vapidPublicKey`                                                             | A browser's `pushManager.subscribe`, `zirbana.send`                          |
+|  [09]   | Any of them with `events` | `events`, a queue link received by the app, its sender the relay's database             | `queue(r.<key>.events)`                                                      |
 
-### [02.2]-[GROWN]
+Messages a send link takes and events a queue holds, each plain JSON the category defines:
 
-Fifty people, a cluster of three machines, a second region on one directory, and vendors' hosted forms for identity and outbound webhooks. The app file stays byte for byte; the root changes in environment rows:
+| [INDEX] | [OF]     | [SENT]                                                                               | [EVENTS]                                                                                                                                                                                                                             |
+| :-----: | :------- | :----------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Identity | None                                                                                 | `user.created`, `user.changed`, `user.deactivated`, `user.reactivated`, `user.removed`, `organization.created`, `organization.removed`, `grant.changed`, each `{ id, type, user, organization, at, claims }`                         |
+|  [02]   | Mail     | `{ to, cc, bcc, replyTo, subject, text, html, headers, attachments }`                | `received` with sender, recipient, subject, text, HTML, headers, attachments to 1 MiB inline and larger ones as links valid seven days; `delivered`, `delayed`, `bounced`, `complained`, `failed`, each naming the send's id and key |
+|  [03]   | Webhooks | `{ to, type, data }`, `to` the customer's tenant id; a key names one logical send    | `failing`, `exhausted`, `disabled`, `recovered`, each naming `to`, the endpoint, and the send's id                                                                                                                                   |
+|  [04]   | Push     | `{ to, title, body, data, badge }`, `to` one of `{ web }`, `{ apple }`, `{ google }` | `gone`, naming `to`                                                                                                                                                                                                                  |
+
+- `claims` of an identity event holds OIDC's standard claim names (`email`, `email_verified`, `name`, `given_name`, `family_name`), so a member change changes no handler
+- Tests read `sent(fixture, query)` for what an app sent through a mail, webhooks, or push fixture, `deliver(fixture, event)` to put a signed vendor event, received mail, or directory event into the app's queue, and `token(fixture, user)` for a user's access token with no browser (section 06 row [new-14])
+- Operators read `zirbana logs relay`, each integration's counts as metrics beside the queues' (accepted, refused by signature, submitted, outcomes by kind), and alerts on the relay's queue age, dead work, refused signatures, and bounce and complaint rates (`observation.md` [new-7])
+
+### [02.3]-[GROWN]
+
+Fifty people, staging before production, a cluster, PostgreSQL at Neon, and Svix's hosted form. Every app file stays byte for byte; `environments/production.ts` of `shape-whole.md` section 02.2 gains one form, and staging changes nothing of this topic:
 
 ```typescript
-// backend.ts, the environments alone
-const production = environment('production', { machines: [one, two, three], scheduling: 'cluster', servers: [one],
-                                                forms: [resend.mail(), zitadel.cloud(), svix.cloud()], instances: [users] });
-const eu = environment('eu', { machines: [four, five, six], scheduling: 'cluster', servers: [four],
-                               forms: [resend.mail({ region: 'eu-west-1' }), svix.cloud()],
-                               instances: [instance(identity, 'users', { of: production })] });
+// environments/production.ts, the forms line alone
+    forms: [neon.postgres(), grafana.cloud(), svix.cloud()],
 ```
 
-Difference, line by line:
-- `forms` gains `zitadel.cloud()` and `svix.cloud()`, the same member's and the same API's hosted forms, so every user id, passkey, client, endpoint, and secret is the one an app already holds once the stated move of their stores is carried out
-- `machines`, `scheduling`, and `servers` change as `SHAPE.md` section 03.5 draws, and the relay follows `scheduling` as section 03 row [13] states
-- `eu` reaches the production directory by `of`, so one sign-in serves both regions as Linear's global auth does (`research/coverage.md` 01.2), and leaving `of` out gives `eu` a directory of its own
-- `eu` sends from its own subdomain at Resend's EU region, where Resend keeps account data in the United States whatever the region, so residency of mail logs is unavailable at Resend [2R 31]
-- `eu` holds its own Stripe account under its environment's credential, since one live account's events reach every endpoint of that account [2R 27]
+- `svix.cloud()` moves outbound webhooks by a move the plan derives: each application and endpoint copied by Svix's API with its signing secret, so no customer changes a verifier, and each attempt log stays readable at the source until its retention ends
+- `neon.postgres()` moves the `identity` and `relay` instances with `main` by logical replication, so every user, passkey, client, and accepted event stays where Zitadel and the relay read it (`shape-whole.md` [new-5])
+- No `zitadel.cloud()` enters: a move into Zitadel Cloud loses every passkey and changes every client id (section 04.1), so the grown directory keeps its member and moves its store
+- Staging, a `label`ed environment, has its own directory, relay, and Stripe sandbox under its own credential, and captures mail in Mailpit on its machine, since `mail.tally.example` belongs to production (section 06 row [new-7])
+- A second region serving the same users takes the same VAPID key pair and APNs key, which belong to the request and not to an environment; a cell on production's Stripe account stays refused until a send between environments has a form (`shape-whole.md` section 05.3 row [05])
+- A cell is a `label`ed environment, so it names `resend.mail()` in its own `forms` to send, and its customers read `hello@mail-<label>.tally.example`, an environment row and no app edit
 
-What the grown company pays for this topic, by vendors' pages of 2026-11-24:
+### [02.4]-[COST]
 
-| [INDEX] | [THING]          | [MONTHLY]                                                   |
-| :-----: | :--------------- | :---------------------------------------------------------- |
-|  [01]   | Doppler Team     | $21 a user, about $1,050 for fifty                          |
-|  [02]   | Svix Cloud Basic | $20, the first plan holding white-label `webhook-*` headers |
-|  [03]   | Resend Pro       | $20 for 50,000 messages, $0.90 per 1,000 past it            |
-|  [04]   | Zitadel Cloud    | Unread: its calculator renders in a browser                 |
-|  [05]   | Machines         | Outside this topic                                          |
+What the company with no money pays, signs up for, and holds in memory, from the trial and the vendors' pages of 2026-11-25:
 
-## [03]-[JOINS]
+| [INDEX] | [THING]           | [DOLLARS]                                       | [MEMORY_MIB]                                                               | [SIGN_UPS_AND_PASTES]                                        |
+| :-----: | :---------------- | :---------------------------------------------- | :------------------------------------------------------------------------- | :----------------------------------------------------------- |
+|  [01]   | Directory         | 0                                               | Zitadel 75.2 to 81.8, login UI 74.9 to 77.4, its PostgreSQL 76.9 to 90.2   | None; Google 2 values and Apple 4 per social login           |
+|  [02]   | Relay             | 0                                               | Its PostgreSQL 30.7 fresh; its process unmeasured, since no build exists   | None                                                         |
+|  [03]   | Mail, Resend      | 0 to 3,000 a month and 100 a UTC day, 3 domains | None on the machine                                                        | Resend account, one full-access key                          |
+|  [04]   | Payment events    | Stripe's fees alone                             | Share of the relay                                                         | Stripe live key; a sandbox per other environment, Dashboard  |
+|  [05]   | Outbound webhooks | 0                                               | Svix 13.6 to 21.8, its Valkey 4.5 to 5.8, its PostgreSQL 46.4 to 50.4      | None                                                         |
+|  [06]   | Push              | 0; Apple's developer program for iOS            | Share of the relay                                                         | Apple `.p8` key, key id, team id; a Firebase service account |
+|  [07]   | Mail capture      | 0                                               | Mailpit 10.0 to 10.7, on `local`, in tests, and in a `label`ed environment | None                                                         |
 
-Each place two services must agree, what states it, and what the engine makes from it:
+- Day one on the machine adds about 260 to 280 MiB for the directory and the relay's instance, and about 75 MiB more once an app states `webhooks()`, beside the relay's own process
+- `shape-whole.md`'s trial of 2026-11-24 read the same Zitadel images at 179.3 and 140.6 MiB and their PostgreSQL at 100.9, so the directory spans about 230 to 420 MiB across two days' idle readings
+- Keycloak 26.8.2 idled at 617 MiB alone on this guest, and enters as a member only with joins of its own drafted
+- Grown: Resend Pro $20 a month for 50,000 messages, 5 webhook endpoints, and 10 domains; Svix Cloud's price was not read this round
 
-| [INDEX] | [JOIN]                       | [STATED_BY]                                 | [ENGINE_MAKES]                                                                                                                                 |
-| :-----: | :--------------------------- | :------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Identity provider and app    | `identity()` under `needs`                  | One Zitadel project and client per app, by its v2 API, read back by name; its values in the app's variables                                    |
-|  [02]   | Client and routes            | Each route reaching the app, and `callback` | Redirect list `https://<host><callback>` of each route, updated as routes change, `http://localhost:<port>` under `local`                      |
-|  [03]   | Client and its kind          | The app's base and its routes               | Confidential client for a routed app of a base, public PKCE client for `files`, native redirects as stated, no client for an app with no route |
-|  [04]   | App and another app's tokens | A process reference under `needs`           | That app's `AUDIENCE`, and the scope `urn:zitadel:iam:org:project:id:<id>:aud` its client may ask                                              |
-|  [05]   | Directory and its address    | Account's zone                              | Route `auth.<environment>.<zone>` or the instance's `subdomain`, its certificate and record, the issuer of that host                           |
-|  [06]   | Directory and its store      | Instance values                             | A PostgreSQL instance of its own, database `identity`, role with `CONNECT, CREATE`                                                             |
-|  [07]   | Directory and mail           | Environment's mail form                     | Zitadel's SMTP settings from a `noreply` identity of row [09], so sign-up and reset mail send                                                  |
-|  [08]   | Directory and social logins  | `logins` of the instance                    | Each login's provider in Zitadel from its credential in the secret store; the callback each vendor's console takes, printed by `plan`          |
-|  [09]   | Mail domain and zone         | `mail()` and the account's zone             | Sending subdomain at the vendor, its DKIM and bounce records, `_dmarc` of that subdomain, polled verification; the apex untouched              |
-|  [10]   | Mail and app                 | `from` of `mail()`                          | A key scoped to sending from that domain, made by the vendor's API, handed as SMTP values                                                      |
-|  [11]   | Received mail and queue      | `receive` of `mail()`                       | MX of the sending subdomain to the vendor's receiving, its `email.received` event to the relay, the body fetched, the app's queue              |
-|  [12]   | Directory events and queue   | `events` of `identity()`                    | A Zitadel Actions v2 target at the relay, each event forwarded into the app's queue                                                            |
-|  [13]   | Vendor event and queue       | `<vendor>.events([...])` under `needs`      | One endpoint per vendor account and mode at `hooks.<environment>.<zone>`, its secret kept, the relay's check, each app's queue                 |
-|  [14]   | Customer endpoint and signer | `webhooks()` under `needs`                  | The app's send forwarded to the relay, then to Svix with `key` as `eventId` and idempotency key, an application per `to`                       |
-|  [15]   | Push and its senders         | `push()`                                    | A VAPID key pair fixed for the environment's life, APNs and FCM credentials from the secret store, the relay's delivery                        |
-|  [16]   | CI and secret store          | `account.secrets` and `account.repository`  | A Doppler service account identity and a Tailscale federated identity trusting GitHub's issuer, so CI stores no key                            |
-|  [17]   | Relay and each app           | Every row [11] to [15]                      | A database of the relay's own; events reach each app's queue, and sends leave each app, through `research/queue-model.md` [new-4]              |
+## [03]-[ENGINE]
 
-- Rows [01] and [02] replace a console's application page, rows [09] and [10] a mail vendor's domain page and the records typed from it, row [13] a vendor's webhook page and each app's verification code, and row [14] each app's own retry loop
-- Every row holds under both values of `scheduling`; rows [05] and [13] are routes, which `SHAPE.md` 03.5 holds under both, and the relay is a daemon under `'machine'` and a workload under `'cluster'`
-- Derived hosts carry the environment's name, so a second environment on one zone renames nothing, and a declared route on a derived host is refused by name [2R 38]
+### [03.1]-[RELAY]
+
+The relay is the engine's binary run as `zirbana relay`, a daemon on the environment's machine under `'machine'` and a two-replica workload under `'cluster'`, routed at `hooks.<zone>` with the environment's `label`:
+- Each app's `mail`, `webhooks`, and `push` link is a private queue homed in the app's own database (`work-model.md` [new-1]), so a send and its completion commit beside the order that caused them, and a backlog waits on that app's own disk
+- The relay is the one worker of those queues, leasing them from each app's database under a role granted `lease`, `renew`, `complete`, and `fail` on those queues alone; an app's worker over one of them is refused by name
+- Its own database, on the `relay` PostgreSQL instance of its own, holds inbound acceptance, each send's vendor id and outcome, gone tokens, and kept points, and is a sending database of every event queue (vendor events, directory events, and each `events` queue)
+- A vendor's request is verified, its event id checked against the relay's record, and the event committed with one outbox row per subscribing queue before the relay answers 2xx (`work-model.md` section 03.1 row [07]); each receiving app's core takes its own row
+- An inbound row no app takes within its queue's `retention` goes to the relay's dead record with an alert, so an app that never runs its worker cannot fill the relay's disk
+- Workers of one relay run with a concurrency of their own per integration, and inbound requests are served apart from them, so a mail backlog never delays an acceptance
+- The relay's leases poll each app's database as any core does, so a scale-to-zero database stays awake, which the plan prices (`work-model.md` [new-9])
+
+After a restore of the relay's instance, each integration recovers what the restore point lost:
+
+| [INDEX] | [INTEGRATION]    | [RECOVERY]                                                                                                                      |
+| :-----: | :--------------- | :------------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | Outbound sends   | Nothing resends: each send's completion sits in its app's database; vendor ids lost read back by idempotency key or `eventId`   |
+|  [02]   | Stripe events    | `GET /v2/core/events` from the restore point's time, up to 30 days back, each event id not in the relay's record accepted again |
+|  [03]   | Directory events | The reader's kept point is restored with the instance, so it reads again from that point                                        |
+|  [04]   | Mail outcomes    | Lost where the vendor's webhook already answered; Resend's `GET /emails/{id}` reads each sent message's state                   |
+|  [05]   | Received mail    | Lost where the vendor's webhook already answered; Resend's receiving list is not filtered by time, so the plan states the gap   |
+
+- A handler can see a recovered event twice, as every queue allows (`SHAPE.md:562`)
+- A restore of an app's own database rolls back its sends' completions with the orders that caused them, so a send completed after the restore point goes again, past Resend's 24 hours and with no dedup at APNs or FCM, which that restore's plan states
+- Under `local` the relay reads its sandbox's event list each few seconds, so a checkout on a laptop fills `payments` with no public host, by the same list call that row [02] uses; each person's `local` holds a sandbox of its own, since a shared one hands every laptop every other laptop's events, and past an account's five sandboxes the plan states that sharing
+
+### [03.2]-[JOINS]
+
+Each place two services must agree, the statement that makes them agree, and what the engine makes from it:
+
+| [INDEX] | [JOIN]                            | [STATED_BY]                                       | [ENGINE_MAKES]                                                                                                      |
+| :-----: | :-------------------------------- | :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | Directory and the app trusting it | `identity()` under `needs`                        | A Zitadel project per app by its v2 API, read back by name; `audience` its id                                       |
+|  [02]   | Sign-in client and routes         | `callback` and each route reaching the app        | A client in that project, redirects `https://<host><callback>` per route, `http://localhost:<port>` under `local`   |
+|  [03]   | Client and its secret             | The app's base                                    | Confidential with code and PKCE on a process, public with PKCE on `files`; every token a JWT                        |
+|  [04]   | App and another app's tokens      | A process reference, both apps holding `identity` | A machine user's token holding the target's project in `aud`; the caller's `scopes` naming it for a user's token    |
+|  [05]   | Directory and its host            | `route(identity, ...)`, or `auth` derived         | Route, certificate, record, and the issuer and passkey domain of that host                                          |
+|  [06]   | Directory and its store           | No line                                           | PostgreSQL instance `identity`                                                                                      |
+|  [07]   | Directory and mail                | No line                                           | An HTTP mail provider at the relay, its signing key kept, the relay's address left out of Zitadel's deny list       |
+|  [08]   | Directory and social logins       | `logins` of `instance(identity, ...)`             | Each provider from its credential in the store; the callback each vendor's console takes, printed by `plan`         |
+|  [09]   | Directory events and queues       | `events` of each `identity()`                     | A reader in the relay over `ListEvents` from a kept point, each event into every subscribing queue                  |
+|  [10]   | Mail domain and zone              | `mail()` and the environment's `zone`             | `mail.<zone>` at the vendor, its DKIM and `send.` records, `_dmarc.mail` at `p=reject; adkim=s`, the apex untouched |
+|  [11]   | Mail and the vendor               | `mail({ from })`                                  | A sending key scoped to that domain, held by the relay alone; submission by the member's own interface              |
+|  [12]   | Received mail and its app         | `received` in one app's `events` for its `from`   | MX of `mail.<zone>`, the vendor's receiving, body and attachments fetched by the full-access key, the app's queue   |
+|  [13]   | Mail outcomes and their send      | Any `events` but `received`                       | One vendor webhook per account at `hooks.<zone>/resend`, each outcome matched to its send by the vendor's id        |
+|  [14]   | Vendor events and queues          | `<vendor>.events([...])`                          | One destination per account and mode at `hooks.<zone>/<vendor>`, its secret kept, each subscribing app's queue      |
+|  [15]   | Customer endpoint and signer      | `webhooks()`                                      | Svix application `<to>` made by a message's `application` field, each send's id as `eventId`                        |
+|  [16]   | Outbound outcomes and their send  | `events` of `webhooks()`                          | Svix's operational webhooks at the relay, each into the app's queue                                                 |
+|  [17]   | Push and its services             | `push({ apple, google })`                         | A VAPID pair for the request's life, an APNs key per environment and FCM's from the store, each token's host        |
+|  [18]   | Partner sender with a certificate | `webhook({ scheme, ca })`                         | A host of its own, `hooks-<key>.<zone>`, under `RequireAndVerifyClientCert` with that CA                            |
+|  [19]   | Relay and every app               | Every row above with a queue                      | The relay as worker of each app's send queues and its database as source of each event queue (section 03.1)         |
+
+- Rows [01] and [02] replace a console's application page, rows [10] and [11] a mail vendor's domain page and the records typed from it, row [14] a vendor's webhook page and each app's verification, and row [15] each app's retry loop
+- Every row holds under both values of `scheduling`, and rows [05], [13], [14], and [18] are routes, which `growth.md` holds under both
+- A preview copy registers its own redirects in its environment's directory by row [02]'s API calls, and shares that environment's relay (`shape-whole.md` [new-16])
+
+### [03.3]-[DERIVED_FACTS]
+
+| [INDEX] | [FACT]                                          | [OWNER]                                      | [WRITTEN]                     | [CHANGED_BY]                                                               |
+| :-----: | :---------------------------------------------- | :------------------------------------------- | :---------------------------- | :------------------------------------------------------------------------- |
+|  [01]   | Project, clients, machine users, redirects      | Zitadel, found again by name                 | Apply                         | An app, a route, a callback, a process reference; a preview copy's opening |
+|  [02]   | Directory issuer and passkey domain             | Store's record                               | The directory's first apply   | Never by a release: a host change of a directory with passkeys is refused  |
+|  [03]   | Relay's address in Zitadel's mail provider      | Zitadel, its signing key in the secret store | Apply                         | The relay's placement                                                      |
+|  [04]   | Directory events' kept point                    | Relay's database                             | Each read                     | A restore of the relay's instance                                          |
+|  [05]   | Mail domain, its region, records, scoped key    | OpenTofu state or the store's record         | The domain's first apply      | A zone change, shown by the plan                                           |
+|  [06]   | Vendor destination and its signing secret       | OpenTofu state or the store's record         | First apply naming the vendor | A changed event list updates it in place; a changed account makes another  |
+|  [07]   | Vendor event ids accepted                       | Relay's database                             | Each acceptance               | Kept 30 days, past every vendor's redelivery window read                   |
+|  [08]   | Each send's vendor id and outcome               | Relay's database                             | Each submission and outcome   | The send queue's `retention`                                               |
+|  [09]   | Svix application per `to`                       | Svix                                         | First send to that `to`       | Never by the engine: a customer's endpoints belong to the app              |
+|  [10]   | VAPID pair, each token's APNs host, gone tokens | Secret store; relay's database               | First need; first send        | Never for the pair; a token's host on its first `BadDeviceToken`           |
+
+### [03.4]-[SHARING]
+
+Where two requests share a server, a limit, or a failure, against `queue-model.md` section 05:
+
+| [INDEX] | [SHARING]                                   | [BOUND]                                                                                   | [HOLDS]                                              |
+| :-----: | :------------------------------------------ | :---------------------------------------------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | Every app's events in the relay's database  | Retention per event queue; disk and restore point none                                    | In part: sends sit in each app's own database        |
+|  [02]   | Relay and Svix                              | An instance and a Valkey of Svix's own                                                    | Yes                                                  |
+|  [03]   | Directory and every app                     | An instance of its own                                                                    | Yes                                                  |
+|  [04]   | Every integration in one relay process      | Concurrency per integration, inbound requests served apart                                | In part: a crash stops all on that machine           |
+|  [05]   | Every app's mail on one Resend account      | Resend's 10 requests a second per team and the free plan's 100 a day                      | No: one app's burst spends another's day             |
+|  [06]   | Environments on one Resend account          | One sending environment per zone by default, the others capturing                         | Yes while capture holds; no once staging sends       |
+|  [07]   | Environments on one Stripe account and mode | Refused at planning: one destination per account and mode                                 | Yes                                                  |
+|  [08]   | Every sender on one Firebase project        | 600,000 messages a minute per project, which the relay keeps under from FCM's 429 answers | No: staging on production's project spends its quota |
+|  [09]   | Customers' endpoints in Svix                | None per endpoint: Svix stores `rateLimit` and enforces none                              | No: one slow endpoint holds its worker's attempts    |
+
+- Row [01]'s disk is the bound left open: one vendor's storm of events or a long outage of every receiving app fills the relay's volume, which the volume's alert names
+- Row [09] is a fact of Svix's open server at `server-v1.105.0` (`src/v1/endpoints/endpoint/mod.rs:148-162`, read by no worker), which Svix Cloud's form changes
 
 ## [04]-[MEMBERS]
 
 ### [04.1]-[IDENTITY]
 
-Each self-hosted member at its newest release, with what a run here measured [I 1-6] [R 01] [R 02]:
+| [INDEX] | [MEMBER]      | [RELEASE]           | [LICENSE]  | [IDLE_HERE]                             | [ROLE]                                      |
+| :-----: | :------------ | :------------------ | :--------- | :-------------------------------------- | :------------------------------------------ |
+|  [01]   | Zitadel       | v4.20.5, 2026-11-18 | AGPL-3.0   | 75.2 to 81.8 MiB, login UI 74.9 to 77.4 | Default member                              |
+|  [02]   | Keycloak      | 26.8.2, 2026-11-05  | Apache-2.0 | 617 MiB                                 | Measured and not designed                   |
+|  [03]   | Zitadel Cloud | Service             | Service    | None                                    | Hosted form, only as an environment's first |
 
-| [INDEX] | [MEMBER]    | [RELEASE]                                  | [LICENSE]                 | [STORE]                   | [IDLE_HERE]                               | [ORGS_SSO_SCIM]                                    | [PROVIDER]                       |
-| :-----: | :---------- | :----------------------------------------- | :------------------------ | :------------------------ | :---------------------------------------- | :------------------------------------------------- | :------------------------------- |
-|  [01]   | Zitadel     | v4.20.5, 2026-11-18                        | AGPL-3.0                  | PostgreSQL alone          | 150 MiB in two containers                 | Orgs, SAML and OIDC per org, SCIM 2.0 in           | `zitadel/zitadel` 3.8.8          |
-|  [02]   | Keycloak    | 26.8.2, 2026-11-05                         | Apache-2.0                | PostgreSQL and four more  | 570.2 MiB                                 | Organizations, brokering, SCIM 2.0 in              | `keycloak/keycloak` 5.11.0       |
-|  [03]   | authentik   | 2026.11.0-rc2 of 2026-11-24; 2026.8.6 run  | MIT outside `enterprise/` | PostgreSQL alone          | 767.5 MiB: server 455.8, worker 311.7     | Brands, no customer orgs                           | `goauthentik/authentik` 2026.8.2 |
-|  [04]   | Logto       | v1.46.0, 2026-11-05                        | MPL-2.0                   | PostgreSQL, role creation | 424.1 MiB                                 | Orgs, 3 SAML apps, no SCIM                         | Community alone                  |
-|  [05]   | Casdoor     | v4.30.0, 2026-11-21                        | Apache-2.0                | PostgreSQL and others     | Not run                                   | Orgs, SAML, SCIM 2.0, WebAuthn by its README       | `casdoor/casdoor` v1.2.0         |
-|  [06]   | SuperTokens | v12.5.0, 2026-11-06                        | Apache-2.0 outside `ee/`  | PostgreSQL alone          | 203.2 MiB, no login UI                    | Multitenancy and SSO paid                          | None                             |
-|  [07]   | Ory Hydra   | v26.2.0, 2026-03-20                        | Apache-2.0                | PostgreSQL                | 14.4 MiB, no login UI                     | Organizations, SAML, SCIM paid; Polis bridges SAML | Ory Network alone                |
-|  [08]   | Rauthy      | v0.37.2, 2026-10-19                        | Apache-2.0                | Embedded Hiqlite          | 39.6 MiB                                  | No SAML, no orgs                                   | Community alone                  |
-|  [09]   | Pocket ID   | v2.19.3, 2026-11-15                        | BSD-2-Clause              | SQLite or PostgreSQL      | 69.5 MiB                                  | Passkeys alone                                     | `pocket-id/pocketid` 2.5.0       |
-|  [10]   | Kanidm      | v1.12.1, 2026-11-13                        | MPL-2.0                   | Embedded SQLite alone     | Not run: TLS files and a recovery command | No SAML, no upstream login                         | Community alone                  |
-|  [11]   | Better Auth | v1.8.0-beta.11 of 2026-11-20; v1.7.28 read | MIT                       | The app's own database    | In the app's own process                  | SSO and SCIM plugins                               | None                             |
-
-- Zitadel and Keycloak each hold orgs, SAML and OIDC per tenant, inbound SCIM 2.0, and passkeys; Zitadel holds them at 150 MiB against Keycloak's 570 MiB and has an Apple login Keycloak lacks [2R 4]
-- Zitadel, Keycloak, authentik, and Svix each ran their first migrations on PostgreSQL 19.0, where each states 14 to 18 or nothing [I 1] [R 01] [R 02] [R 04]
-- Zitadel's v2 `ProjectService/CreateProject` and `ApplicationService/CreateApplication` returned a client id and secret, so a client needs no v1 call [2R 2]
-- Zitadel lists every client of one project in `aud`, so one project per app keeps one app's token from passing at another [2R 1]
-- Kratos and Hydra are headless, SuperTokens needs its SDK in each backend, and Better Auth ships no login screens, so each puts sign-in code in an app [I 2] [2R 11]
-- authentik gives a client its own issuer by default and holds a global mode, and Kanidm gives one per client always [I 4] [2R 12]
-- Rauthy's 39.6 MiB ran 12.5 percent of a processor at idle in its `LOCAL_TEST` form [R 02]
-
-Hosted forms, each a standard OIDC issuer an app trusts by issuer and JWKS [I 7]:
-
-| [INDEX] | [VENDOR]       | [FREE_TIER]                                  | [FIRST_PAID_STEP]                          | [MOVE_FROM_ZITADEL]                                                |
-| :-----: | :------------- | :------------------------------------------- | :----------------------------------------- | :----------------------------------------------------------------- |
-|  [01]   | Zitadel Cloud  | 100 daily active users, 3 identity providers | Unread                                     | Same member, API, and provider: ids, passkeys, and clients kept    |
-|  [02]   | WorkOS AuthKit | 1M MAU                                       | SSO $125 per connection, custom domain $99 | New user ids, passkeys lost, each tenant's SSO set up again [2R 6] |
-|  [03]   | Auth0          | 25,000 MAU, 1 enterprise connection          | From $35 a month                           | New user ids, an issuer of its own                                 |
-|  [04]   | Clerk          | 50,000 retained users per app                | Pro $25 a month                            | New user ids, development instance capped at 100 users             |
-|  [05]   | Stytch B2B     | 10,000 MAU, 5 SSO or SCIM connections        | $125 per added connection                  | Standard issuer only with a custom domain                          |
-|  [06]   | Supabase Auth  | 50,000 MAU, no SAML                          | Pro $25 a month                            | Its provider holds no client resource                              |
+Facts that select and bound the form, each in `notes-identity.md` with its line:
+- Zitadel's migration guide excludes global identity providers, second factors, machine keys, personal access tokens, application keys, and passkeys, and moves objects "without the event stream" (`apps/docs/content/guides/migrate/sources/zitadel.mdx:15-29` at `v4.20.5`)
+- Its import gives every OIDC and API application a new client id and secret (`internal/command/project_application_oidc.go:223,227`), and no import carries a passkey (`guides/migrate/users.mdx:207`)
+- A passkey's relying party is the requested domain (`internal/webauthn/webauthn.go:196-202`), so a new host breaks every passkey even on one instance
+- Zitadel Cloud's free plan holds 100 daily active users and no custom domain, and Pro holds a custom domain at $100 a month (`zitadel.com/pricing`, 2026-11-25), so a free start binds passkeys to a vendor's host that a later custom domain breaks
+- A machine user takes a token by client credentials with its username as client id, and the scope `urn:zitadel:iam:org:project:id:<id>:aud` puts that project in `aud` with no grant checked (`internal/domain/token.go:10-22`); an OIDC application cannot use client credentials (`proto/zitadel/application/v2/oidc.proto:25-29`)
+- `ListEvents` at `POST /admin/v1/events/_search` is served and not deprecated, filtering by event and aggregate types, `from` or a range of creation dates, ascending or not, at most 1,000 a page; it holds no global cursor, since a sequence counts within one aggregate (`proto/zitadel/admin.proto:9484-9563`)
+- Actions v2 targets on an event retry nothing and stop past a 5-minute age (`internal/execution/worker.go:38-58`), so an Actions target is no durable source
+- The HTTP mail provider posts `contextInfo`, `templateData` with its subject, and `args`, never the rendered HTML, signed by `ZITADEL-Signature: t=<unix>,v1=<hex HMAC-SHA256>`, and retries a non-2xx up to ten times in its default mode (`internal/notification/types/user_email.go:48-71`, `cmd/defaults.yaml:568,594`)
+- Its HTTP client refuses every private range by default, `ZITADEL_HTTPCLIENT_DENYLIST` (`cmd/defaults.yaml:1128-1143`)
+- SCIM 2.0 is a preview at `/scim/v2/{orgId}`, users without groups, under a bearer token (`apis/scim2.mdx:2,15`)
+- Zitadel's documents support PostgreSQL 14 to 18 (`self-hosting/manage/database/index.mdx:23`), and it migrated and served on 19.0 here
 
 ### [04.2]-[MAIL]
 
-Hosted senders [M 1]:
+| [INDEX] | [MEMBER_OR_VENDOR] | [RELEASE]           | [LICENSE]               | [INTERFACE_THE_RELAY_SUBMITS_BY]                | [ROLE]                                   |
+| :-----: | :----------------- | :------------------ | :---------------------- | :---------------------------------------------- | :--------------------------------------- |
+|  [01]   | Mailpit            | v1.34.0, 2026-11-17 | MIT                     | `POST /api/v1/send` (`server/apiv1/send.go:51`) | Default member: capture                  |
+|  [02]   | Resend             | Service             | Service                 | `POST /emails` with `Idempotency-Key`           | Hosted form                              |
+|  [03]   | Stalwart           | v1.2.0, 2026-11-23  | AGPL-3.0 and enterprise | SMTP submission over the private network        | Self-hosted delivery where port 25 opens |
 
-| [INDEX] | [VENDOR]                 | [FREE_TIER]                         | [DOMAIN_BY_API]                        | [SCOPED_KEY]                      | [SMTP_PORTS]             | [EVENT_SIGNING]              | [PROVIDER]                     |
-| :-----: | :----------------------- | :---------------------------------- | :------------------------------------- | :-------------------------------- | :----------------------- | :--------------------------- | :----------------------------- |
-|  [01]   | Resend                   | 3,000 a month, 100 a day, 3 domains | `POST /domains` returns records        | `sending_access` with `domain_id` | 25, 587, 2587, 465, 2465 | Svix, Standard Webhooks      | None official                  |
-|  [02]   | Amazon SES v2            | None: $200 of new-account credits   | `aws_sesv2_email_identity` DKIM tokens | IAM key, `ses_smtp_password_v4`   | 25, 587, 2587, 465, 2465 | SNS signature                | `hashicorp/aws` 6.74.0         |
-|  [03]   | Postmark                 | 100 a month                         | `POST /domains`                        | Server token per server           | 25, 2525, 587            | None: Basic Auth and IP list | Community alone                |
-|  [04]   | Mailgun                  | 100 a day, 1 domain, 1 key          | `POST /v4/domains`                     | `POST /v1/keys` per domain        | 25, 587, 2525, 465       | HMAC of timestamp and token  | Community alone                |
-|  [05]   | Cloudflare Email Sending | Verified recipients alone, beta     | `cloudflare_email_sending_subdomain`   | Account token, no domain scope    | 465 alone                | Events to a Cloudflare Queue | `cloudflare/cloudflare` 5.29.0 |
+Resend, read 2026-11-25 (`notes-mail-push.md` items 1 to 7):
+- An idempotency key holds 24 hours; a repeat answers the first email id, and a different body under one key answers 409
+- A `sending_access` key can be scoped to one domain by `domain_id` and created by `POST /api-keys`; received mail and its attachments need `full_access`
+- Receiving takes an MX on the domain's own name, catches every address there, and posts `email.received` with metadata alone; `GET /emails/receiving/{id}` gives body and headers, and attachment links last one hour
+- Sending records sit on `send.<domain>` and receiving on `<domain>`, so one subdomain does both; DMARC is the owner's record, which the engine writes
+- Webhooks are created by `POST /webhooks` and signed with Svix's headers; the free plan holds one endpoint, Pro five
+- Every account's data stays in the United States whatever its sending region, and every plan holds 10 requests a second per team
+- `GET /emails` filters by nothing but paging, so an uncertain send is settled by its idempotency key within 24 hours
 
-- Cloudflare's sending reaches any recipient only on Workers Paid, $5 a month with 3,000 included, and its one SMTP port, 465, is one Hetzner Cloud blocks [M 1.1] [M 4]
-- Every vendor's bounce domain sits on a subdomain (`send.`, `pm-bounces.`, `cf-bounce.`, a custom MAIL FROM), so no vendor's SPF record merges with the apex's, Mailgun's default aside [M 2.2]
-- RFC 9989 of May 2026 replaces RFC 7489: `pct`, `rf`, and `ri` are gone, `np`, `psd`, and `t` added, a tree walk of at most eight queries replaces the public suffix list, a general-purpose mail domain SHOULD NOT publish `p=reject`, and a transactional-only domain is the case it fits [M 2.1]
-- Resend recommends sending from subdomains in place of the root domain (`resend.com/docs/dashboard/domains/introduction.md:31`), and keeps every account's data in the United States whatever its sending region [2R 30] [2R 31]
-- Resend's receiving takes an MX record of the domain and posts `email.received` with metadata alone, the body read through its API [M 5]
-
-Self-hosted members [M 3] [R 03]:
-
-| [INDEX] | [MEMBER] | [RELEASE]           | [LICENSE]               | [IMAGE]                                | [IDLE_HERE]                           | [ROLE]                                                                           |
-| :-----: | :------- | :------------------ | :---------------------- | :------------------------------------- | :------------------------------------ | :------------------------------------------------------------------------------- |
-|  [01]   | Mailpit  | v1.34.0, 2026-11-17 | MIT                     | `ghcr.io/axllent/mailpit:v1.34.0`      | 12.3 MiB                              | Catcher of `local` and tests: SMTP 1025, `GET /api/v1/search`, a receive webhook |
-|  [02]   | Stalwart | v1.2.0, 2026-11-23  | AGPL-3.0 and enterprise | `ghcr.io/stalwartlabs/stalwart:v1.2.0` | 17.8 MiB in bootstrap mode, no domain | Sending and receiving where port 25 opens; JMAP management, `dnsZoneFile`        |
-|  [03]   | Postal   | 3.5.0, 2026-11-20   | MIT                     | `ghcr.io/postalserver/postal:3.5.0`    | Not run                               | Needs MariaDB, and its API manages no domain                                     |
-|  [04]   | maddy    | v0.9.8, 2026-11-19  | GPL-3.0                 | `ghcr.io/foxcpp/maddy:0.9.8`           | Not run                               | One binary of SMTP and IMAP                                                      |
-
-Outbound port 25 from each vendor's own page [M 4]:
-
-| [INDEX] | [VENDOR]           | [PORT_25_FOR_A_NEW_ACCOUNT]                        | [UNBLOCK]                                              |
-| :-----: | :----------------- | :------------------------------------------------- | :----------------------------------------------------- |
-|  [01]   | Hetzner Cloud      | Blocked, 465 too                                   | A limit request after a month and a first paid invoice |
-|  [02]   | Hetzner dedicated  | Blocked for the first month                        | Self-service after it                                  |
-|  [03]   | DigitalOcean       | Blocked, 465 and 587 too                           | None                                                   |
-|  [04]   | Vultr              | Blocked                                            | A ticket, case by case                                 |
-|  [05]   | Linode             | Blocked for some accounts, 465 and 587 too         | A ticket                                               |
-|  [06]   | OVHcloud           | Blocked on Public Cloud, open on VPS and dedicated | A ticket, never on Local Zones                         |
-|  [07]   | Scaleway           | Blocked, 465 and 587 too                           | A security group setting after identity checks         |
-|  [08]   | AWS EC2, Lightsail | Blocked                                            | A form per region                                      |
-|  [09]   | Google Cloud       | Blocked                                            | Removed once a project is judged low risk              |
-|  [10]   | Azure              | Blocked outside EA and MCA-E                       | None for most subscriptions                            |
-|  [11]   | Oracle Cloud       | Blocked                                            | A limits request                                       |
-|  [12]   | Fly.io             | Open                                               | Not needed, but no reverse DNS of a customer's own     |
+Ports a mail form meets, from each vendor's page that day:
+- DigitalOcean blocks 25, 465, and 587 on every Droplet with no unblock, so SMTP from an app is no contract the product can hold
+- Google Compute Engine and Vultr block 25 alone, Linode 25, 465, and 587 on some new accounts, and Scaleway SMTP by default
+- No page read blocks outbound 443, so the relay's HTTPS submission reaches every hosted sender from every machine vendor
 
 ### [04.3]-[WEBHOOKS]
 
-Outbound members [W 4] [R 04]:
+| [INDEX] | [MEMBER]         | [RELEASE]                     | [LICENSE]  | [IDLE_HERE]                         | [ROLE]                               |
+| :-----: | :--------------- | :---------------------------- | :--------- | :---------------------------------- | :----------------------------------- |
+|  [01]   | Svix server      | `server-v1.105.0`, 2026-11-11 | MIT        | 13.6 to 21.8 MiB, Valkey 4.5 to 5.8 | Default member                       |
+|  [02]   | Svix Cloud       | Service                       | Service    | None                                | Hosted form, one API with row [01]   |
+|  [03]   | Hookdeck Outpost | v1.11.1, 2026-11-24           | Apache-2.0 | Not run this round                  | Candidate with an open tenant portal |
 
-| [INDEX] | [MEMBER]         | [RELEASE]                     | [LICENSE]   | [NEEDS]                                         | [IDLE_HERE]                           | [PORTAL]               | [SIGNING]                                 |
-| :-----: | :--------------- | :---------------------------- | :---------- | :---------------------------------------------- | :------------------------------------ | :--------------------- | :---------------------------------------- |
-|  [01]   | Svix server      | `server-v1.105.0`, 2026-11-11 | MIT         | PostgreSQL, and Redis for queue and idempotency | 23.5 MiB with Valkey                  | Enterprise image alone | Standard Webhooks by `whitelabel_headers` |
-|  [02]   | Hookdeck Outpost | v1.11.1, 2026-11-24           | Apache-2.0  | Redis, PostgreSQL or ClickHouse, and a broker   | 30.0 MiB with Valkey and NATS         | Built in               | Standard Webhooks in `standard` mode      |
-|  [03]   | Convoy           | v26.10.0, 2026-11-19          | Elastic 2.0 | PostgreSQL and Redis                            | Not run: license fails the entry rule | Built in               | Own header                                |
-|  [04]   | Hook0            | v2.0.8                        | SSPL-1.0    | PostgreSQL                                      | Not run: license fails the entry rule | Built in               | Unread                                    |
+Svix's server at `server-v1.105.0`, under `server/svix-server/` (`notes-webhooks.md` items 1 to 7):
+- A message commits to PostgreSQL before its enqueue (`src/v1/endpoints/message.rs:430-458`); a failed enqueue answers 500 and leaves the row, and no sweep or startup recovery schedules it
+- An app with no matching endpoint, cached 30 seconds, skips the enqueue, so an endpoint added after a message never receives it
+- `eventId` is unique per application with no window (`migrations/20220123205937_initial.up.sql:74`), and `GET .../msg/{msg_id}` takes an `eventId` (`message.rs:508`)
+- Idempotency keys sit in the configured cache for 12 hours, caching 2xx answers alone (`src/core/idempotency.rs:32-34,321-350`)
+- Queues are memory, Redis forms, or RabbitMQ, a Redis queue surviving a restart only with Redis persistence; a task is redelivered after 45 seconds and dead after three receives (`src/queue/redis.rs:255-262`)
+- Operational webhooks emit `endpoint.disabled`, `message.attempt.failing`, `.exhausted`, and `.recovered` among seven (`src/core/operational_webhooks.rs:95-110`)
+- Payloads expire at 90 days by default while message rows stay until `svix-server prune` (`config.default.toml:118-121`)
+- Private addresses are refused unless `whitelist_subnets` names them, `endpoint_https_only` and `whitelabel_headers` are off by default, the retry schedule spans about 27.6 hours, and a 3xx is a failure
+- The server sends no Standard Webhooks endpoint challenge
 
-- `DESIGN.md` 06.2 admits a member with "an open license", which Elastic 2.0 and SSPL are not
-- Svix's in-memory queue loses pending deliveries on a restart, and its in-memory cache lost an idempotency key across one, so a resent key made a second message; a repeated `eventId` answered 409 after a restart, checked in PostgreSQL for one day (`src/v1/endpoints/message.rs:335` at `server-v1.105.0`) [W 4] [2R 16] [2R 17]
-- Svix's server refuses delivery to a private address unless `whitelist_subnets` names it (`config.default.toml:126-129`), accepts `http://` endpoints unless `endpoint_https_only` is on (`:103`), retries on `[5,300,1800,7200,18000,36000,36000]` seconds, about 27.6 hours (`:63`), and keeps message rows until `svix-server prune` runs (`:118-121`) [R 04] [2R 19] [2R 15]
-- Svix's server sends no Standard Webhooks endpoint challenge, which only Svix Cloud's SDK models name [2R 18]
-- Svix Cloud's free plan sends `svix-*` headers, and white-label `webhook-*` headers start at Basic, $20 a month [2R 20]
-- Outpost's open source holds a tenant portal, where Svix's portal is an enterprise image or Svix Cloud's; Hookdeck's hosted Outpost was not read against Outpost's API [2R 21]
+Standard Webhooks v1.3.0 (`spec/standard-webhooks.md:258-281`): its example retries span 75 hours 35 minutes, a 3xx is a failure, a 410 disables the endpoint, and the challenge is an optional extension.
 
-Standard Webhooks v1.3.0 of 2026-11-17, the form an outbound endpoint receives [W 1]:
-- Headers `webhook-id`, `webhook-timestamp`, `webhook-signature`, the signature `v1,<base64>` of HMAC-SHA256 over `id.timestamp.body` under a `whsec_` key of 24 to 64 bytes, signatures space-separated for rotation
-- Endpoint verification: a `POST` with `webhook-challenge` answered by `webhook-challenge-response: v1,<sig>` under a key derived as HMAC of `wev-v1`
-- A 410 disables an endpoint, 429, 502, and 504 slow it, `retry-after` is honored, and redirects are failures
-- Retries back off over days, the example schedule 0, 5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h, about 75 hours
-- `standardwebhooks` 1.3.0 on crates.io, npm, PyPI, and NuGet signs, verifies, and answers challenges, with no `v1a` ed25519
+### [04.4]-[PAYMENT_EVENTS_AND_PUSH]
 
-Inbound schemes reduce to five shapes, each a vendor module's data [W 2]:
+Stripe, read 2026-11-25 (`notes-webhooks.md` items 8 to 12):
+- Thin events for v1 resources are named `v1.checkout.session.completed` and `v1.invoice.paid`, each holding `related_object` and `context`, and the SDK's `fetchEvent` and `fetchRelatedObject` read each at the handler's own API version
+- `GET /v2/core/events` lists 30 days back by `created`, `object_id`, and up to 20 `types`, with no delivery filter, so a replay lists a time range and drops event ids already accepted
+- An account holds 16 event destinations per mode, one destination takes connected accounts by `events_from`, and its signing secret returns only on creation with `include`
+- An account holds up to five sandboxes, made in the Dashboard alone
+- Live mode retries for three days, a sandbox three times over a few hours, under `Stripe-Signature: t=...,v1=...`
 
-| [INDEX] | [SHAPE]                     | [VENDORS]                                                          | [ENDPOINT_BY_API]                                 | [SECRET_PICKED_BY]       |
-| :-----: | :-------------------------- | :----------------------------------------------------------------- | :------------------------------------------------ | :----------------------- |
-|  [01]   | `id.timestamp.body`, base64 | Standard Webhooks, Svix, Polar, Resend, Clerk                      | Polar, Resend; Clerk unverified                   | Vendor                   |
-|  [02]   | `timestamp<sep>body`, hex   | Stripe `.`, Paddle `:`, Slack `v0:ts:`, WorkOS `.` in milliseconds | Stripe, Paddle, WorkOS; Slack by a console token  | Vendor                   |
-|  [03]   | Body alone                  | GitHub hex, Lemon Squeezy hex, Shopify base64                      | GitHub, Lemon Squeezy; Shopify's key is its app's | Caller; Shopify's vendor |
-|  [04]   | URL and sorted parameters   | Twilio, HMAC-SHA1 or SHA-256 by SharedKeys                         | Twilio                                            | Vendor                   |
-|  [05]   | Asymmetric or a JWT         | Telnyx ed25519, Vonage HS256 JWT, SW `v1a`                         | Unread                                            | Vendor key pair          |
-
-- Every vendor read delivers at least once and none promises order: Stripe retries 3 days, Paddle 60 times over 2 days, Shopify deletes an API subscription after 8 failures, and GitHub never retries, redelivering only on `POST /repos/{owner}/{repo}/hooks/{hook_id}/deliveries/{delivery_id}/attempts` within 3 days [2R 24]
-- Stripe can send two Event objects for one change, telling them apart by `data.object` and `type` (`docs.stripe.com/webhooks.md:611`), and recommends thin events for a new integration (`:39`, `:168`) [2R 25] [2R 26]
-- `stripe/stripe` 0.3.1 of 2026-11-13, generated from Stripe's OpenAPI, holds `stripe_v2_core_event_destination` with `event_payload` and `events_from`, whose signing secret is includable on creation alone and sits in state; an account holds at most 16 event destinations (`webhooks.md:15`) [V B2] [2R 26] [2R 27] [2R 40]
-- Traefik v3.8.0 holds no open webhook verifier: its `hmac` middleware is Traefik Hub's and signs another scheme, and catalog plugins verify GitHub or Svix alone, unmaintained [W 7]
-
-### [04.4]-[PUSH_SMS_PAYMENTS]
-
-Which of these is a category, and which a case of section 03 rows [13] to [15] [W 5] [W 6]:
-
-| [INDEX] | [THING]                              | [CONSOLE_STEP]                                                   | [SENT_BY]                                                   | [STANDING]                                                        |
-| :-----: | :----------------------------------- | :--------------------------------------------------------------- | :---------------------------------------------------------- | :---------------------------------------------------------------- |
-|  [01]   | Web Push                             | None: RFC 8292 VAPID keys are made by the engine                 | HTTP to the browser's push service, RFC 8291                | Case of row [15]                                                  |
-|  [02]   | APNs                                 | A `.p8` key per key environment from developer.apple.com, no API | HTTP/2 to `api.push.apple.com` with the bundle id as topic  | Case of row [15], key pasted                                      |
-|  [03]   | FCM HTTP v1                          | A service account key, or federation unverified                  | One `POST` naming the project, a `firebase.messaging` token | Case of row [15], key pasted                                      |
-|  [04]   | Stripe, Paddle, Polar, Lemon Squeezy | None: endpoints by API, Stripe's by OpenTofu                     | The vendor, to the relay                                    | Case of row [13], a vendor module each                            |
-|  [05]   | Twilio SMS                           | US A2P 10DLC brand and campaign vetted by carriers               | The app through Twilio's SDK; status callbacks to the relay | Vendor module, callbacks a case of row [13]                       |
-|  [06]   | Gorush, Expo push, ntfy, Novu        | Each needs the same APNs and FCM keys; Novu MongoDB 8 and Redis  | Their own servers and queues                                | Outside: a second queue and process, and Gorush sends no Web Push |
-
-- Mail and identity hold a standard interface (SMTP, OIDC), self-hosted members, and hosted forms, so each is a category, and outbound webhooks hold Svix's API across its two forms; push, payments, and SMS hold none, so each is a vendor module over the relay
-- RFC 8292 has a push service reject a message whose VAPID key differs from its subscription's (section 4.2), so a new key pair orphans every subscription [2R 35]
-- `apns-h2` 0.11.0 is the maintained APNs client, `web-push-native` 0.5.0 holds RFC 8291 and 8292 without a transport, and FCM is one `POST` beside a token from `gcp_auth` 0.13.0, where the `fcm` crate is dead [W 5]
+Push (`notes-mail-push.md` items 9 to 11):
+- Apple's team keys are restricted to the sandbox or production environment, two per environment, while keys made before keep both; a token of the other environment answers `400 BadDeviceToken`, a gone one `410 Unregistered`
+- FCM holds 600,000 messages a minute per project, answers `429 RESOURCE_EXHAUSTED` with a `retry-after` it may omit, and a gone token `404 UNREGISTERED`
+- RFC 8292 section 4.2 has a push service refuse a message signed by a key other than its subscription's, so a new VAPID pair orphans every subscription, and RFC 8030 section 7.3 answers 404 for an expired one
+- `apns-h2` 0.11.0, `web-push-native` 0.5.0, and FCM's one `POST` beside a token from `gcp_auth` 0.13.0 are the round-two picks, not read again this round
 
 ### [04.5]-[TRIALS]
 
-| [INDEX] | [TRIAL]                                    | [RESULT]                                                                                                                                                                                                                                                                                                   |
-| :-----: | :----------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Zitadel v4.20.5 on PostgreSQL 19.0         | `start-from-init` migrated and served discovery in 18 s; API 76.3 MiB and login UI 73.6 MiB after 60 s idle; a second run read the API at 129.6 MiB                                                                                                                                                        |
-|  [02]   | Every other identity member, one at a time | Keycloak ready in 75 s at 570.2 MiB (`runs-keycloak.txt`); authentik in 108 s at 455.8 and 311.7 MiB; Logto 424.1; Hydra 14.4; Rauthy 39.6; SuperTokens 203.2; Pocket ID 69.5 once `APP_URL` named `localhost`, since its passkey party id refused a host with no dot                                      |
-|  [03]   | Mailpit catches a sent message             | A message sent over SMTP to port 1025 came back from `GET /api/v1/search?query=subject:"Order 42"` with subject, sender, and recipient                                                                                                                                                                     |
-|  [04]   | Svix and Outpost on PostgreSQL 19          | Svix migrated beside Valkey 9.2.0, made an app, an endpoint, and a message, and refused delivery to a private address; Outpost migrated beside Valkey and NATS 2.15.3; across a Svix restart a repeated `eventId` answered 409 and a repeated idempotency key without a Valkey cache made a second message |
-|  [05]   | An OIDC client per app from values alone   | Through Zitadel's API: registered redirect 302 to the login UI, unregistered 400, an added address 400 until the redirect list was updated and 302 after, the client found again by name, no registration endpoint in discovery; v2 services alone did the same                                            |
-|  [06]   | One more PostgreSQL 19.0 instance          | A fresh `postgres:19` with default settings idled at 32.1 MiB                                                                                                                                                                                                                                              |
-|  [07]   | A test user's token with no browser        | `POST /v2/users/human`, `/v2/sessions` with a password check, `/v2/oidc/auth_requests/<id>` under the login client's token, then the token endpoint returned a code and a token; the engine's own owner token was refused finishing it                                                                     |
+| [INDEX] | [TRIAL]                                | [RESULT]                                                                                                                                                                                                                                                  |
+| :-----: | :------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Idle members on PostgreSQL 19          | Zitadel, its login UI, Svix, its Valkey, Mailpit, and three PostgreSQL 19 instances served; readings of section 02.4 (`stats-idle.txt`, `stats-second.txt`)                                                                                               |
+|  [02]   | Zitadel's events listed                | `POST /admin/v1/events/_search` answered 200 from `instance.added`, sequence 1, and a filter by type found `user.human.added` and `user.human.email.code.added` of a new user                                                                             |
+|  [03]   | Zitadel's HTTP mail provider           | Refused at a private address under the default deny list; with the deny list narrowed, a new user's code mail reached the catcher as JSON of `templateData` and `args`, signed, and was posted again at about 2-second intervals while the catcher failed |
+|  [04]   | A machine user's token for another app | `POST /v2/users/new`, `/secret`, then client credentials with `urn:zitadel:iam:org:project:id:<api>:aud` returned a JWT whose `aud` was the `api` project's id                                                                                            |
+|  [05]   | Svix by `eventId`                      | A message with `eventId` `order-1` was read back by `GET /msg/order-1`, and a second message with that `eventId` under another idempotency key answered 409                                                                                               |
+|  [06]   | Svix with its Valkey stopped           | A new message answered 500 and wrote no row, since the idempotency lock on the Redis cache failed before the insert; the insert-then-enqueue gap stays a fact of source                                                                                   |
+|  [07]   | Mailpit's send API                     | `POST /api/v1/send` answered an id, and `GET /api/v1/search?query=subject:"Order 42"` returned the message                                                                                                                                                |
+|  [08]   | Keycloak on PostgreSQL 19              | `start-dev` ready in 14.3 s, 617 MiB after three minutes                                                                                                                                                                                                  |
 
 ## [05]-[QUESTIONS]
 
-Each question the topic held, answered by a source or a run, or left open with what closes it:
+### [05.1]-[ANSWERED]
 
-| [INDEX] | [QUESTION]                                             | [ANSWER]                                                                                                                                                                                                                                                              | [BY]                                                |
-| :-----: | :----------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------- |
-|  [01]   | Which identity member serves the company with no money | Zitadel, at 150 MiB against Keycloak's 570 MiB for the same tenant features, with Apple login and a hosted form of itself                                                                                                                                             | 04.1, [R 01], [R 02]                                |
-|  [02]   | Is a directory per app or per environment              | One per environment, which a second environment reaches by `of`; every app is a client of it                                                                                                                                                                          | [I 7], [2R 7]                                       |
-|  [03]   | Where do directory values sit                          | `instance(identity, '<name>', { logins, organizations, subdomain, of })`, since every app shares them and a form change keeps them                                                                                                                                    | `SHAPE:139`                                         |
-|  [04]   | How is a client registered with no console             | A share procedure over Zitadel's v2 services, a project and a client per app, read back by name                                                                                                                                                                       | `DESIGN:254-262`, [R 05]                            |
-|  [05]   | Where do redirect addresses come from                  | Each route reaching the app joined with `callback`, which an app states since frameworks fix different paths; the app builds the redirect from its host                                                                                                               | [I 3], [2R 9]                                       |
-|  [06]   | What does an app trust a token by                      | `issuer` and `jwksUrl`, and `audience` its own project's id                                                                                                                                                                                                           | [I 8], [2R 1]                                       |
-|  [07]   | Does identity share the app's PostgreSQL instance      | No: Zitadel's event store only appends and commits with no app, so it takes an instance of its own at 32 MiB                                                                                                                                                          | `research/queue-model.md` [new-8], [R 06]           |
-|  [08]   | Which mail form serves a machine environment           | A hosted sender, since every cloud vendor read but Fly.io blocks port 25 for a new account; Stalwart where `members` names it on a machine with 25 open                                                                                                               | [M 4], [2R 34]                                      |
-|  [09]   | Which sender serves the company with no money          | Resend: 3,000 a month free, a domain-scoped sending key by API, SMTP on 587, Svix-signed events, inbound mail                                                                                                                                                         | [M 1]                                               |
-|  [10]   | Which domain does mail send from                       | A subdomain the engine owns, `mail.<environment>.<zone>` or the instance's `domain`, with `_dmarc` of `p=reject` there and the apex left as found                                                                                                                     | [M 2.1], [2R 30]                                    |
-|  [11]   | How does a test assert a sent message                  | A `mail` fixture is Mailpit, and `messages(fixture, query)` of `zirbana/test` reads `GET /api/v1/search`                                                                                                                                                              | [R 03]                                              |
-|  [12]   | How do users or endpoints move to a hosted form        | A stated move of stored data, whose shape `research/coverage.md` 05 found absent; Zitadel Cloud and Svix Cloud keep every id, so the move is a copy                                                                                                                   | Open: that shape                                    |
-|  [13]   | Where does a webhook's check run                       | In the relay, the engine's own binary as `zirbana relay`, since Traefik holds no verifier and Svix verifies no inbound scheme                                                                                                                                         | [W 7]                                               |
-|  [14]   | How is an event made to happen once                    | The relay commits it to its own database keyed by the vendor's event id, forwards it, and the handler completes in its own transaction; Stripe's rare twin Events of one change reach the handler, since a key of object and type drops a second change of one object | `research/queue-model.md` [new-4], [new-5], [2R 25] |
-|  [15]   | Who creates a vendor's endpoint and secret             | The engine, one per vendor account and mode, by OpenTofu where an official provider holds it (Stripe, GitHub) and by the vendor's API elsewhere                                                                                                                       | [W 2], [2R 27]                                      |
-|  [16]   | What does a test send for an inbound event             | `deliver(fixtures.payments, event)` of `zirbana/test` signs as the vendor does and posts to the fixture's relay                                                                                                                                                       | Section 07 S3                                       |
-|  [17]   | Which outbound member serves the company with no money | Svix's server at 23.5 MiB with its own Valkey, fed through the relay so a send commits with the order; Svix Cloud shares its API                                                                                                                                      | [W 4], [R 04]                                       |
-|  [18]   | Push, payments, SMS: category or case                  | Cases of rows [13] to [15] with vendor modules, so the categories gain identity, mail, and webhooks alone                                                                                                                                                             | 04.4                                                |
-|  [19]   | Where does a key the engine made sit                   | In OpenTofu state where a provider made it and in the store's record of generated credentials elsewhere, both under the root key                                                                                                                                      | [V B2], `ARCH:132-138`                              |
-|  [20]   | Can CI hold no key                                     | Yes: Doppler's service account identity and Tailscale's federated identity each trust GitHub Actions' token                                                                                                                                                           | [V A2], [V A6]                                      |
-|  [21]   | Is SPIFFE needed                                       | No on a machine: processes reach parts with their own credentials, and machines name each other through the tailnet                                                                                                                                                   | [V A7]                                              |
-|  [22]   | Can a vendor-returned secret stay out of state         | No: write-only attributes carry input and ephemeral resources only read, so OpenTofu 1.7's state encryption protects it                                                                                                                                               | [V B2]                                              |
-|  [23]   | Resend's domain flow end to end                        | Open: one apply against a Resend account and a test zone                                                                                                                                                                                                              | A run with an account                               |
-|  [24]   | Stripe's provider creates a thin event destination     | Open: one apply of `stripe_v2_core_event_destination` 0.3.1 with a sandbox key                                                                                                                                                                                        | A run with an account                               |
-|  [25]   | A test user's token without a browser                  | Zitadel's session API under the login client's token                                                                                                                                                                                                                  | [R 07]                                              |
-|  [26]   | FCM through federation off Google Cloud                | Open: one `messages:send` with `validate_only` under a federated token                                                                                                                                                                                                | A run with an account                               |
-|  [27]   | Svix's server or Outpost                               | Svix, while Hookdeck's hosted Outpost is unread against Outpost's API: Svix's self-hosted and hosted forms are one API, so growth is one row                                                                                                                          | Open: that read                                     |
+| [INDEX] | [QUESTION]                                       | [ANSWER]                                                                                                                                                                | [BY]                    |
+| :-----: | :----------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------- |
+|  [01]   | Which directory member                           | Zitadel: tenants, SAML and OIDC per organization, SCIM in, passkeys, at about 160 MiB against Keycloak's 617                                                            | 04.1, trials [01], [08] |
+|  [02]   | Can a directory move to a hosted form            | No: passkeys, keys, and history stay behind and every client id changes, so the store moves and the member stays                                                        | 04.1                    |
+|  [03]   | What decides a client's kind                     | Fields stated and the base: `callback` on a process is confidential, on `files` public; the IETF's browser-app guidance puts a SPA's client in its backend              | 05.2 F6                 |
+|  [04]   | How does one app call another with no user       | A machine user per caller, its token holding the target's project in `aud`                                                                                              | Trial [04]              |
+|  [05]   | How do directory events arrive once and in order | Read from `ListEvents` by creation date with a minute's overlap and dedup by aggregate id and sequence, at least once and in order per user                             | Trial [02], 04.1        |
+|  [06]   | How does the directory send mail                 | Through the relay: Zitadel's signed HTTP provider, the relay rendering `templateData` into one template of the engine's and sending it as any mail                      | Trial [03]              |
+|  [07]   | What does an app hold to send mail               | A send link and its address; the relay holds the key and submits by the member's own interface                                                                          | 04.2                    |
+|  [08]   | Which mail form is the default                   | Mailpit, capturing: a bare `mail()` is valid everywhere and sends nothing until a form delivers, which `plan` states                                                    | 05.2 F7                 |
+|  [09]   | Who owns a received address                      | The one app whose `mail()` holds that `from` with `received`; two are refused at check, and mail to another address is counted and dropped                              | 05.2 F8                 |
+|  [10]   | Which environment sends from `mail.<zone>`       | The one with no `label`; a `label`ed one captures unless its own `forms` names a sender, then sends from `mail-<label>.<zone>`                                          | 05.2 [SW9]              |
+|  [11]   | Who owns a vendor's destination                  | The environment holding that account's credential in that mode; a second environment on it is refused by name                                                           | 05.2 F2                 |
+|  [12]   | What identifies an outbound webhook              | The send's own id, as `eventId` and idempotency key; a key merges per queue as `work-model.md` [new-3] states                                                           | Trial [05], 05.2 F3     |
+|  [13]   | Whether a Svix message is scheduled              | A 2xx proves the enqueue; a 5xx or a timeout is read back by `eventId` and resent only to endpoints whose filters match                                                 | 04.3, 05.2 F3           |
+|  [14]   | What identifies a push sender                    | Its request: one VAPID pair and the backend's APNs and FCM credentials in every environment and region                                                                  | 05.2 F9                 |
+|  [15]   | Where an mTLS partner lands                      | A host of its own under Traefik's `RequireAndVerifyClientCert`, since TLS options bind per host and `passTLSClientCert` keeps a forged header where no certificate came | 05.2 [P14]              |
+|  [16]   | How a test asserts a send or injects an event    | `sent`, `deliver`, and `token` of `zirbana/test` over Mailpit, the relay, and the directory                                                                             | Trials [03], [04], [07] |
+
+### [05.2]-[FAULTS_OF_THE_SECOND_ROUND]
+
+Each fault of `behind/second-round-integrations.md` (F1 to F11), fault F9 of `behind/second-round-shape-whole.md` ([SW9]), and findings F11 and F14 of `behind/product.md` ([P11], [P14]), tested against its sources:
+
+| [INDEX] | [FAULT]                                       | [TEST]                                                                                                                               | [OUTCOME]                                                                                                               |
+| :-----: | :-------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | F1: a move to Zitadel Cloud keeps nothing     | Holds, and more: client ids change on import, and the free plan's host binds passkeys a custom domain later breaks                   | Landed: no identity move; Zitadel Cloud only as a first form at Pro; the store moves, [new-4]                           |
+|  [02]   | F2: a region took a second Stripe account     | Holds: 16 destinations per mode, `events_from` for connected accounts                                                                | Landed: one owner per account and mode, a second environment refused until a cross-environment send has a form, [new-8] |
+|  [03]   | F3: outbound identity and scheduling          | Holds for scheduling (insert, then enqueue, no sweep); refused for the window, since `eventId` holds with none                       | Landed: send id as `eventId`, merge per `to` and `key`, acceptance and scheduling observed apart, [new-10]              |
+|  [04]   | F4: relay and Svix share one instance         | Holds (`queue-model.md` section 05 rows [05], [06])                                                                                  | Landed: sends homed in each app, Svix's own instance and Valkey, per-integration recovery, section 03.1, [new-9]        |
+|  [05]   | F5: snapshot names on a thin event            | Holds: Stripe's catalog names `v1.` thin events                                                                                      | Landed in `shape-whole.md` and here; an event past 30 days goes dead, [new-8]                                           |
+|  [06]   | F6: a client's kind from its base             | Holds for a native app with no route; refused for a SPA in a server app, which the IETF's browser-app guidance serves by its backend | Landed: roles by field, one request holding several, no secret on `files`, [new-2]                                      |
+|  [07]   | F7: SMTP is no mail contract                  | Holds: DigitalOcean blocks 587 too, and an app's SMTP retry is a retry by hand                                                       | Landed: no SMTP for apps or the directory, submission by the member's interface, [new-6]                                |
+|  [08]   | F8: received mail has no owner                | Holds: Resend catches every address, attachments need `full_access`                                                                  | Landed: one app per address, the relay fetching with the full key, [new-7]                                              |
+|  [09]   | F9: push in a second region                   | Holds: a new VAPID pair orphans subscriptions, APNs keys are per environment, FCM's quota is per project                             | Landed: a sender per request, the token's host derived, the quota kept from 429 answers, [new-11]                       |
+|  [10]   | F10: credential lifecycles and costs          | Holds for Zitadel's master key and Svix's main secret; Doppler's plan tier refused by the owner's ruling of 2026-11-24               | Landed: each credential by its issuer's lifecycle, [new-12]; Zitadel Pro's $100 read, section 04.1                      |
+|  [11]   | F11: directory events are not durable         | Holds: Actions targets retry nothing                                                                                                 | Landed in a stronger form: the events list read from a kept point, [new-5]                                              |
+|  [12]   | [SW9]: roles, received owners, Zitadel's mail | Holds for received owners and Zitadel's HTTP provider; refused for a SPA's role, as row [06]                                         | Landed: [new-2], [new-6], [new-7]; Resend's 24 hours bound only a resubmission, section 03.1                            |
+|  [13]   | [P11]: request shapes across files            | Holds                                                                                                                                | Landed: this file states `shape-whole.md`'s and `work-model.md`'s forms                                                 |
+|  [14]   | [P14]: a partner's mTLS through Traefik       | Holds in part: options bind per host, and a forged header passes `VerifyClientCertIfGiven`                                           | Landed: a host per such sender under `RequireAndVerifyClientCert`, [new-9]                                              |
+
+### [05.3]-[OPEN]
+
+| [INDEX] | [QUESTION]                                                                                                                 | [CLOSED_BY]                                                                                                                                                            |
+| :-----: | :------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Resend's domain, scoped key, webhook, and receiving flow end to end                                                        | One apply against a Resend account and a test zone                                                                                                                     |
+|  [02]   | Stripe's provider making a thin event destination and returning its secret                                                 | One apply of `stripe_v2_core_event_destination` with a sandbox key                                                                                                     |
+|  [03]   | Whether a push that began before a `ListEvents` read and took its advisory lock after it commits more than a minute behind | Concurrent pushes against one reader with the overlap set to zero, counting missed events                                                                              |
+|  [04]   | Whether Svix's operational webhooks reach the relay through a management organization's application                        | One endpoint disabled on a self-hosted server with `operational_webhook_address` set                                                                                   |
+|  [05]   | FCM through federation from a machine off Google Cloud                                                                     | One `messages:send` with `validate_only` under a federated token                                                                                                       |
+|  [06]   | The relay's memory and its lease rate as the worker of every app's sends                                                   | Slice [I2]'s live case                                                                                                                                                 |
+|  [07]   | Which preview copy receives an event of its environment's Stripe sandbox                                                   | `shape-whole.md` section 05.3 row [04]                                                                                                                                 |
+|  [08]   | An environment on another environment's vendor account, for cells                                                          | `shape-whole.md` section 05.3 row [05]                                                                                                                                 |
+|  [09]   | Svix Cloud's price and its idempotency against the open server's                                                           | Svix's pricing page and one message sent twice to a free Svix Cloud application                                                                                        |
+|  [10]   | Whether the project audience scope enters a user's token in a code flow, as it entered a machine user's                    | One authorization request with that scope on a trial instance                                                                                                          |
+|  [11]   | Whether an anonymous sandbox of `stripe sandbox create` serves one laptop past the account's five, for seven days          | Two such sandboxes made and each one's event list read                                                                                                                 |
+|  [12]   | Owner: an environment with no `label` whose directory captures mail, so users can verify no address and reset nothing      | (a) `plan` states it and applies, at no cost to decision [37]; (b) `plan` refuses it, naming the forms that deliver, amending decision [37] for that environment alone |
+
+### [05.4]-[COMPANIES]
+
+The ten companies of `coverage.md` section 01 against these forms:
+
+| [INDEX] | [COMPANY]          | [SERVED_WITH_NO_SECOND_FILE]                                                                       | [GAP]                                                         |
+| :-----: | :----------------- | :------------------------------------------------------------------------------------------------- | :------------------------------------------------------------ |
+|  [01]   | Marketplace        | `stripe.events` with `connect`, payouts sent in the payment's transaction, sellers' mail           | A cell on one Stripe account, row [08] of 05.3                |
+|  [02]   | Tenant SaaS        | Organizations with SAML or OIDC each, SCIM in, `user.removed` replayable, `of` for a second region | SCIM is a preview, users without groups                       |
+|  [03]   | AI product         | Identity, receipts, Stripe events, calls between apps by machine users                             | None read                                                     |
+|  [04]   | Ledger             | A partner's HMAC by `webhook({ scheme })`, a partner's mTLS by `ca`                                | Outbound mTLS and a fixed egress address to a partner         |
+|  [05]   | Device fleet       | Operators by the directory, push for the companion app                                             | Device certificates and MQTT, a topic of its own              |
+|  [06]   | Media pipeline     | A transcoding vendor's events by shape [02] of 04.3's schemes, mail                                | None read                                                     |
+|  [07]   | Analytics product  | Identity, alerts to customers by `webhooks()`                                                      | Payload residency at Resend, which keeps data in the US       |
+|  [08]   | Mobile backend     | Sign in with Apple, a native client, push to APNs and FCM, gone tokens suppressed                  | A burst past 600,000 a minute needs Google to raise the quota |
+|  [09]   | Shop               | Stripe events, receipts, replies by `received`, bounces                                            | None read                                                     |
+|  [10]   | Developer platform | Customer webhooks with attempts, failing and disabled endpoints as events, Svix Cloud by one row   | A tenant portal on the open server, and limits per endpoint   |
+
+Inbound schemes a vendor module states as data, round two's five shapes with Zitadel's added to shape [02]:
+
+| [INDEX] | [SHAPE]                     | [VENDORS]                                                           |
+| :-----: | :-------------------------- | :------------------------------------------------------------------ |
+|  [01]   | `id.timestamp.body`, base64 | Standard Webhooks, Svix, Resend, Polar, Clerk                       |
+|  [02]   | `timestamp.body`, hex       | Stripe, Zitadel, Paddle `:`, Slack `v0:ts:`, WorkOS in milliseconds |
+|  [03]   | Body alone                  | GitHub hex, Lemon Squeezy hex, Shopify base64                       |
+|  [04]   | URL and sorted parameters   | Twilio                                                              |
+|  [05]   | Asymmetric or a JWT         | Telnyx ed25519, Vonage HS256 JWT, Standard Webhooks `v1a`           |
+
+### [05.5]-[A_COMPANY_THAT_BREAKS_IT]
+
+The central assumption is that one relay per environment, the one worker of every app's sends, keeps up with the company's integrations. A developer platform at volume breaks it: 10 million customer webhooks a day average 116 a second and peak at thousands. Traced through the form:
+- `work-model.md` section 05.2 moved 1,150 to 1,280 rows a second from three sources on this Mac's guest, a rate of the same leases and commits the relay runs, so one relay holds the average and not a peak; the backlog waits in each sender's own database, delayed and never lost
+- Svix's open server enforces no per-endpoint limit, so one customer's slow endpoint holds attempts others wait behind, which `svix.cloud()` changes by one row
+- Growth that serves it is placement: relay replicas under `'cluster'`, and the `relay` instance at a hosted form by `forms`, each an environment row; what no row gives is a relay instance per app, which a request with that throughput would need as `serves` of `instance(postgres, 'relay', ...)`, the one word that splits an instance today
 
 ## [06]-[DRAFTED_ROWS]
 
-Rows in the form of `DESIGN.md` section 16:
+Rows in the form of `DESIGN.md` section 16. They replace this file's round-two rows [new-1] to [new-14] whole, and amend `shape-whole.md` [new-7] to [new-9] where named:
 
-> | [new-1] | Identity is a category an app requests: `identity({ callback, native, events })` under `needs` is one Zitadel project and client of its environment's one directory, a confidential client with code and PKCE for a routed app of a base, a public PKCE client for `files`, a native client for the redirects `native` lists, and no client for an app with no route; its redirect list is each route reaching the app joined with `callback` (`/auth/callback` by default) and `http://localhost:<port><callback>` under `local`; Zitadel is the default member, Keycloak the other, and Zitadel Cloud the hosted form; replaces the identity half of decision [31] | Ten of ten companies need a provider in year one (`research/coverage.md` 02); Zitadel holds Keycloak's tenant features at 150 MiB against 570 on PostgreSQL 19, and its cloud keeps every id where WorkOS keeps none (section 04.1, trials [01], [02], [05], 2026-11-24) |
+> | [new-1] | `events` of an integration request (`identity`, `mail`, `webhooks`, `push`) lists which of that integration's events its app receives, from the category's closed set, as a queue at `<key>.events` homed in the app's database, the relay's database its sender; `<vendor>.events([...])` is the same concept for a vendor module, named by the vendor's own types; mail's `receive` and push's `<key>.gone` queue leave, and an outbound webhook request lists no types it sends | One word for one concept (`SHAPE.md` rule [04]), and `receive` now names a queue's receiver (`work-model.md` [new-1]) (integrations, 2026-11-25) |
 
-> | [new-2] | An identity request gives `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, and `AUDIENCE`, its own project's id; an app naming another app's process under `needs` also receives that app's `AUDIENCE` under its key | Zitadel lists every client of one project in `aud`, and a redirect built from one host loses the state cookie of another (`round-two.md` 1, 9) |
+> | [new-2] | An identity request states the roles its app holds, each one field, and one request holds every role it states: `identity()` is a resource server, a Zitadel project of its own whose id is `AUDIENCE`, beside `ISSUER`, `DISCOVERY_URL`, and `JWKS_URL`; `callback` adds a sign-in client in that project, confidential with `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, and `SCOPES` on an app with a process, public with PKCE and no secret on a `files` app, `SCOPES` holding `openid`, `profile`, `email`, and `urn:zitadel:iam:org:project:id:<id>:aud` of each app whose process this app names and which holds `identity`; every client and machine user the engine makes issues JWT access tokens; `native` adds a native client for the redirects it lists, given as `NATIVE_CLIENT_ID`; amends `shape-whole.md` [new-7] and replaces decision [31]'s identity half | Zitadel lists every client of one project in `aud` and another project's only by that scope, a client made with no token type issues opaque tokens a JWT check refuses (`proto/zitadel/application/v2/oidc.proto:49-52`), a `files` app holds no secret, and a browser app's code exchange belongs in its backend (round two, `behind/second-round-integrations.md` F6) (integrations, 2026-11-25) |
 
-> | [new-3] | A directory's values sit on `instance(identity, <name>, { logins, organizations, subdomain, of })`: `logins` from `passkey`, `password`, `google`, `github`, `apple`, `microsoft`, each reading its own credential's names from the secret store (Apple's four, Google's and GitHub's two, Microsoft's application made through Graph), with each vendor's callback printed by `plan`; its address is `auth.<environment>.<zone>` or `subdomain` under the account's zone; its store is a PostgreSQL instance of its own; its mail is a `noreply` identity of the environment's mail form; `of` names another environment whose directory this one reaches | Zitadel's Apple provider takes four values, Google and GitHub issue clients only in their consoles, and Zitadel's event store appends with no bound (`round-two.md` 8, 15) |
+> | [new-3] | An app naming another app's process under `needs`, where both apps hold `identity`, receives under that key the target's `AUDIENCE` and a credential of its own, `CLIENT_ID` and `CLIENT_SECRET` of a Zitadel machine user the engine makes per caller and target, which takes a token by client credentials with the scope `urn:zitadel:iam:org:project:id:<id>:aud`; amends `SHAPE.md:444` | A machine user's client-credentials token carried the `api` project in `aud`, and an OIDC application cannot use that grant (trial [04], `proto/zitadel/application/v2/oidc.proto:25-29` at v4.20.5) (integrations trials, 2026-11-25) |
 
-> | [new-4] | Mail is a category an app requests: `mail({ from, receive })` is `<from>@` the environment's sending subdomain and a key scoped to it, with `URL`, `HOST`, `PORT`, `USER`, `PASSWORD`, and `FROM`, SMTP on 587, and with `receive` a queue of received messages; on machines it takes the backend's one mail vendor under either `hosting` value, `local` and fixtures take Mailpit, and Stalwart serves where `members` names it; a bare `mail()` in a machine environment with no mail vendor is refused at planning by name, a gap of a form that amends decision [37]; replaces decision [481] | Every cloud vendor read but Fly.io blocks port 25 for a new account, Hetzner 465 too, and Resend, SES, Postmark, and Mailgun submit on 587 (`notes-mail.md` 1.3, 4) |
+> | [new-4] | An environment's directory is Zitadel with its login UI on a PostgreSQL instance `identity` of its own; its host is `route(identity, ...)` or `auth` with the environment's `label`, and that host is its issuer and its passkeys' domain, so a host change of a directory holding passkeys is refused by name; its mail goes through the relay (row [new-6]); its values sit on `instance(identity, 'main', { logins, organizations, of })`; Zitadel Cloud is a form only at an environment's first apply, on a plan with a custom domain, and a change between a directory's forms is refused by name, listing passkeys, keys, history, and client ids as what no import carries; amends `shape-whole.md` [new-6] and [new-7] and replaces this file's round-two [new-3] | No Zitadel import carries a passkey and each gives new client ids, a passkey binds to its requested domain, and Zitadel Cloud's free plan holds no custom domain (`notes-identity.md` items 1 and 7) (integrations, 2026-11-25) |
 
-> | [new-5] | The engine creates the sending subdomain `mail.<environment>.<zone>`, or an instance's `domain`, at its vendor, writes each record the vendor answers into the zone, writes `_dmarc` of that subdomain as `v=DMARC1; p=reject; adkim=s`, writes its MX where `receive` is stated, polls verification within apply, and leaves the apex's records as it found them | RFC 9989 fits `p=reject` to a transactional-only domain and refuses it for a general one, one SPF record per name, and Resend's advice to send from subdomains (`notes-mail.md` 2.1, `round-two.md` 30) |
+> | [new-5] | Directory events reach an app's queue through a reader in the relay over Zitadel's `ListEvents`, ascending by creation date from a point the relay keeps in its database, each read starting a minute before that point and dropping every event whose aggregate id and sequence it already took, each event mapped to the category's name and its OIDC claims; Actions targets carry no event an app receives | Actions targets on an event retry nothing and stop past five minutes, and `ListEvents` lists the event store, which only appends, with no global cursor, capped at `now()` and behind every open push, whose advisory lock it awaits, so the minute covers a push that began before a read and took its lock after it (`internal/execution/worker.go:38-58`, `proto/zitadel/admin.proto:9484-9563`, `internal/eventstore/v3/push.go:59` at v4.20.5; trial [02]) (integrations trials, 2026-11-25) |
 
-> | [new-6] | A vendor's events are a queue request of its module, `<vendor>.events([...], { connect })`, which the app receives: the engine creates one endpoint per vendor account and mode at `https://hooks.<environment>.<zone>/<vendor>`, Stripe's a thin event destination with no pinned version and `events_from: ['@accounts']` under `connect`, keeps its secret, and the relay checks each request by that vendor's scheme, refuses one past five minutes where the scheme holds a time, commits it to its own database keyed by the vendor's event id before answering 2xx, and forwards it to each app whose request names its type; a sender with no module is `webhook({ scheme })`, its secret made by the engine and printed once by `plan`; two environments on one live vendor account are refused at planning by name; replaces `SHAPE:550` and `DESIGN:990` | An account's endpoints each receive its every event and Stripe holds 16, thin events let the app fetch at its own API version, and six of ten companies take inbound webhooks by hand today (`round-two.md` 26, 27, `research/coverage.md` 06 row [08]) |
+> | [new-6] | `mail({ from, events })` is a private queue of its app (`work-model.md` [new-1]) whose one worker is the relay: `zirbana.send` writes in the sender's transaction, and the relay leases each message and submits each message through its member's own interface, Resend's `POST /emails` with the send's id as `Idempotency-Key`, Mailpit's `POST /api/v1/send`, or Stalwart's SMTP submission over the private network; no app and no directory holds a mail credential or an SMTP value; Mailpit is the category's default member and captures, so a bare `mail()` is valid in every environment and `plan` states that it delivers nothing; the directory's mail arrives at the relay through Zitadel's signed HTTP provider, the engine leaving the relay's one address out of `ZITADEL_HTTPCLIENT_DENYLIST`, and the relay renders its `templateData` into one template of the engine's; replaces decision [481], amends `shape-whole.md` [new-8], and leaves `BRIEF.md` decision [37] as it stands | DigitalOcean blocks 587 on every Droplet and no page read blocks 443, an app's SMTP retry is a retry decision [72] refuses, Zitadel's HTTP provider sends template data and retries a failure, and Mailpit's send API took a message (`notes-mail-push.md` items 1, 8, 12; trials [03], [07]) (integrations trials, 2026-11-25) |
 
-> | [new-7] | The relay is the engine's binary run as `zirbana relay`, a daemon on the environment's `on` machine under `'machine'` as `tend` is, and a two-replica workload from a release image under `'cluster'`, routed at `hooks.<environment>.<zone>`; it holds a database of its own on the instance it shares with Svix, receives each queue it drains there, and reaches each app's queue and each app's sends only through `research/queue-model.md` [new-4]; it redelivers a failed GitHub delivery through GitHub's attempts API within 3 days and answers Standard Webhooks challenges | No open member verifies the five shapes, Traefik holds none, an internet-facing process holds no role in an app's database, and GitHub never retries (`round-two.md` 23, 24, 29) |
+> | [new-7] | A zone's mail domain is `mail.<zone>`, registered at the mail vendor by the environment of that zone with no `label`, its DKIM and `send.` records written into the zone, `_dmarc.mail` at `p=reject; adkim=s`, its MX written once an app lists `received`, and the apex left as found; a `label`ed environment captures mail in Mailpit on its machine unless its own `forms` names a sending form, and then sends from `mail-<label>.<zone>`; a received address `<from>@mail.<zone>` belongs to the one app whose `mail()` holds that `from` with `received`, two such apps refused at check, and mail to an address no app owns is counted and dropped; the relay fetches body and attachments with the account's full-access key, puts attachments to 1 MiB inline into the owner's queue, and puts larger ones into a bucket of its own at the backend's object storage form, the event holding a link signed for seven days, the longest an S3 signature holds; the sending key is scoped to its domain and held by the relay alone; amends `shape-whole.md` [new-8], and [new-1] where a backend's mail form would reach a `label`ed environment | Resend catches every address of a receiving domain, sends metadata alone, and needs `full_access` for bodies and attachments, whose links last an hour; RFC 9989 fits `p=reject` to a transactional domain (`notes-mail-push.md` item 3; round two) (integrations, 2026-11-25) |
 
-> | [new-8] | `webhooks({ events })` is delivery to a backend's customers: `send(hooks, event, { to, key })` writes in the sender's transaction, the relay forwards each message to the webhook server as `POST /api/v1/app/<to>/msg` with `key` as `eventId` and as idempotency key, creating application `<to>` first, and the request gives the link with `URL` and `TOKEN`; Svix's server is the default member, with its database beside the relay's, queue and cache on a Valkey of its own under `noeviction` with append-only persistence, `whitelabel_headers` and `endpoint_https_only` on outside `local`, `retry_schedule` the Standard Webhooks example, and `svix-server prune` on a timer; Svix Cloud is the hosted form | Svix supplies signing, retries, endpoint secrets and rotation, attempt logs, and a private-address refusal; a repeated `eventId` held across a restart and an idempotency key held only on Valkey (trial [04], `round-two.md` 15 to 19, 2026-11-24) |
+> | [new-8] | A vendor's events are `<vendor>.events([...], { connect })`, by the vendor's own types: the engine makes one destination per vendor account and mode at `hooks.<zone>/<vendor>` with the environment's `label`, owned by the environment holding that credential, Stripe's a thin event destination with `events_from: ['@self', '@accounts']` under `connect`, and keeps its secret; the record hands the vendor's credential as `API_KEY`; an environment on an account and mode another environment owns is refused at planning, naming the owner, a gap of a form until a send between environments has one; each non-production environment and each person's `local` holds a sandbox of its own, which a person makes in Stripe's Dashboard, and past an account's five the plan states which share one and that each receives the other's events; after a restore of the relay and under `local`, the relay lists the vendor's events from a time and accepts each id it lacks; an event older than the vendor's retrieval window goes to the queue's dead place; amends `shape-whole.md` [new-9] and replaces this file's round-two [new-6] and [new-10] | An account holds 16 destinations per mode, each receiving every event of its types, one destination takes connected accounts, sandboxes are made in the Dashboard alone, and the events list goes back 30 days by creation time (`notes-webhooks.md` items 9 to 11; `behind/second-round-integrations.md` F2) (integrations, 2026-11-25) |
 
-> | [new-9] | `push({ web, apple, google })` takes `apple: { bundle }` and `google: { project }`: the engine makes one VAPID key pair per environment, fixed for its life and never rotated, and gives `VAPID_PUBLIC_KEY`; it reads `APNS_KEY`, `APNS_KEY_ID`, `APNS_TEAM_ID`, and `FCM_SERVICE_ACCOUNT` from each environment's secret store, an environment other than the one serving the store's production key taking Apple's sandbox host; the relay delivers each `send` with the worker's retry and sends a token its service rejects as gone into the app's queue `<key>.gone` | APNs keys come from Apple's console per key environment, VAPID keys from no console and with no rotation, and FCM is one `POST` (`notes-webhooks.md` 5, `round-two.md` 35, 36) |
+> | [new-9] | The relay is the engine's binary as `zirbana relay`, a daemon under `'machine'` and a two-replica workload under `'cluster'`, routed at `hooks.<zone>`; it is the one worker of every app's mail, webhooks, and push queues, each homed in its app's own database, leasing them under a role granted `lease`, `renew`, `complete`, and `fail` on those queues alone; its database, on the PostgreSQL instance `relay` of its own, holds acceptance records, vendor ids, gone tokens, and kept points, and is a sending database of every event queue, reached only through `work-model.md` [new-4]; it commits each verified event, keyed by its vendor id and kept 30 days, with one outbox row per subscribing queue before it answers 2xx, and moves an event row no app takes within its queue's `retention` to a dead record with an alert; its integrations run with a concurrency each and inbound requests apart; after a restore it recovers by each integration's list or kept point; a sender stating `ca` of `webhook({ scheme, ca })` takes a host of its own, `hooks-<key>.<zone>`, under Traefik's `RequireAndVerifyClientCert` with that CA; replaces this file's round-two [new-7], `SHAPE.md:550`, and `DESIGN.md:990`, and amends `work-model.md` [new-15], whose relay received sends into its own database | No open member verifies the vendors' schemes, a restore of a relay homing sends would offer again every send acknowledged after its restore point while Resend dedups 24 hours and APNs and FCM nothing (this file's second round, F1), an outbound backlog must not stop an acceptance, and Traefik binds TLS options per host while `passTLSClientCert` keeps a forged header where no certificate came (`behind/second-round-integrations.md` F4; `notes-mail-push.md` item 13) (integrations, 2026-11-25) |
 
-> | [new-10] | A vendor module's request hands the vendor's credential from the secret store as `API_KEY` beside its own values, so no app states a `secret()` for a vendor the backend already holds | `SHAPE:108` holds a credential once, under its provider's names (decision [74]) |
+> | [new-10] | `webhooks({ events })` is delivery to a backend's customers: a send `{ to, type, data }` is a private queue of its app whose one worker is the relay, which submits with `application` naming `<to>`, so Svix makes that application on its first message, and with the send's own id as `eventId` and as idempotency key; a 2xx proves the message stored and enqueued, and a submission answered 5xx or timed out is first read back by `GET .../msg/{eventId}` and, where found with no attempt, resent only to endpoints whose filter types, channels, enabled state, and creation before the message match, since Svix's resend checks none of them; acceptance, scheduling, and delivery are three observations; Svix's server is the default member on a PostgreSQL instance and a Valkey of its own under `noeviction` with append-only persistence, `whitelabel_headers` and `endpoint_https_only` on outside `local`, `retry_schedule` the Standard Webhooks example, and `svix-server prune` on a timer past the relay's longest retention; Svix's operational webhooks reach the relay and the app's `events`; Svix Cloud is the hosted form, and a move to it copies each application and endpoint with its secret by API; replaces this file's round-two [new-8] | Svix commits a message before its enqueue with no sweep and answers only after the enqueue, holds `eventId` per application with no window and reads a message by it, caches idempotency 12 hours, emits seven operational events, and resends to a named endpoint with no filter checked (`notes-webhooks.md` items 1 to 6; `src/v1/endpoints/attempt.rs:983-1023`, `message.rs:144,444-470` at `server-v1.105.0`; trials [05], [06]) (integrations trials, 2026-11-25) |
 
-> | [new-11] | A credential is pasted, made, or generated: a person pastes a vendor's root key, a social login's client, or Apple's key into the secret store once; the engine makes a scoped key or an endpoint secret through that root key and keeps it in OpenTofu state or the store's record; it generates every password, VAPID pair, endpoint secret, and Zitadel master key into the store; each made or generated credential but a VAPID pair rotates by making a second, rolling every process that reads it, and retiring the first after the release | Cloudflare, Resend, Postmark, B2, Doppler, and Tailscale make scoped keys by API, Stripe and Hetzner do not, and a vendor-returned secret sits in state under encryption alone (`notes-secrets-vendors.md` A8, B2) |
+> | [new-11] | `push({ apple, google })` names APNs's topic and FCM's project, each requiring its credential in the store (`APNS_TEAM_ID` and an APNs key with its id for each environment its restriction names, one key made before 2025 serving both; `FCM_SERVICE_ACCOUNT`), and Web Push needs no field; the engine makes one VAPID pair per push request for the backend's life, the same in every environment and region, and gives `VAPID_PUBLIC_KEY`; the relay sends a token to APNs's production host first and records its host on a `BadDeviceToken` from the other, refuses by name a token of an environment whose key the store lacks, keeps each FCM project under its quota from 429 answers and their `retry-after`, sixty seconds where absent, records a token answered 404 or 410 as gone, refuses later sends to it, and puts `gone` into the app's `events`; replaces this file's round-two [new-9] | A new VAPID pair orphans every subscription, Apple's newer keys hold one environment, a key of the wrong one answers `403 BadEnvironmentKeyIdInToken` and a token of the other `BadDeviceToken`, and FCM's 600,000 a minute is per project (`notes-mail-push.md` items 9 to 11; `behind/second-round-integrations.md` F9) (integrations, 2026-11-25) |
 
-> | [new-12] | The bootstrap unit makes a Doppler service account identity and a Tailscale federated identity, each trusting GitHub Actions' issuer and the repository's subject, so CI reads every vendor credential through the secret store and stores none | Doppler exchanges a GitHub token at `POST /v3/auth/oidc` through `doppler_service_account_identity`, and Tailscale's federation is generally available (`notes-secrets-vendors.md` A2, A6) |
+> | [new-12] | A credential is pasted, made, or generated, and follows its issuer's lifecycle: a person pastes a vendor's root key, a social login's client, Apple's key, or a Firebase service account into the store once; the engine makes a scoped key, a destination's secret, a machine user's secret, or a mail provider's signing key through that root key or the member's API; it generates passwords, Zitadel's master key, Svix's main secret, and each VAPID pair; a made or generated credential rotates by a second, every reader rolled, the first retired after the release, where its issuer rotates it, and Zitadel's master key, Svix's main secret, and a VAPID pair are kept for their instance's life; replaces this file's round-two [new-11], and its [new-12] leaves for `shape-whole.md` [new-3] | Zitadel documents one unchanged master key and Svix's main secret is immutable (`behind/second-round-integrations.md` F10), and RFC 8292 refuses a message under a new VAPID key (integrations, 2026-11-25) |
 
-> | [new-13] | A vendor's file in `providers` holds its option types, the category or slot each serves, its credential's variable names, the Terraform resources it writes where the vendor's own or HashiCorp's provider holds them, an API procedure of observe, create, and retire where none does, the values it hands an app, and its event scheme as one of five shapes; community providers do not enter | Pulumi, Alchemy, SST, and OpenTofu each keep the vendor mapping in product code and none asks a consumer for it; Resend, Polar, Paddle, and WorkOS have no official provider (`notes-secrets-vendors.md` B6, `notes-mail.md` 1.4) |
+> | [new-13] | A vendor's file in `crates/providers` holds its option types, the category or slot it serves, its credential's variable names, the Terraform resources it writes where the vendor's own or HashiCorp's provider holds them, an API procedure of observe, create, and retire where none does, the values it hands an app, and its event scheme as one of five shapes; community providers do not enter; restates this file's round-two [new-13] with Zitadel's scheme among shape [02] | Pulumi, Alchemy, SST, and OpenTofu keep the vendor mapping in product code and ask no consumer for it (round two) (integrations, 2026-11-25) |
 
-> | [new-14] | Hosts the engine derives for an environment carry its name as a label (`auth.<environment>.<zone>`, `hooks.<environment>.<zone>`, `mail.<environment>.<zone>`), an instance's `subdomain` or `domain` names another, and a declared route on a derived host is refused by name | A second environment on one zone then renames nothing that users, vendors' consoles, or sessions hold (`round-two.md` 38) |
+> | [new-14] | `zirbana/test` gives `sent(fixture, query)`, the messages an app sent through a mail, webhooks, or push fixture, `deliver(fixture, event)`, an event signed as its source signs and put into the app's queue through the fixture's relay, and `token(fixture, user)`, a user's access token from a directory fixture through Zitadel's session API with no browser; a mail fixture is Mailpit, and `sent` reads its search | Mailpit's send and search APIs, and round two's headless token through Zitadel's sessions (trial [07], round two trial [07]) (integrations trials, 2026-11-25) |
 
-Each line of a governing file or of landed code these rows change:
+## [07]-[CHANGES]
 
-| [INDEX] | [LINE]                                  | [CHANGE]                                                                                                                  |
-| :-----: | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `DESIGN:238`                            | Identity row: asked by app, default Zitadel, other Keycloak, share a project and client, server or vendor                 |
-|  [02]   | `DESIGN:233` onward                     | Rows for mail (vendor, Mailpit under `local`, Stalwart) and webhooks (Svix, Svix Cloud)                                   |
-|  [03]   | `DESIGN:248`, `DESIGN:253`              | Removed: email is a category and identity has members                                                                     |
-|  [04]   | `DESIGN:990`, `SHAPE:550`               | A vendor's events are a queue request the relay fills, and an app's own route serves senders it controls                  |
-|  [05]   | `DESIGN:1262` decision [31]             | Its identity half replaced by [new-1]                                                                                     |
-|  [06]   | `DESIGN:1712` decision [481]            | Replaced by [new-4]                                                                                                       |
-|  [07]   | `BRIEF:271` decision [37]               | Amended by [new-4]: a bare `mail()` needs a mail vendor in a machine environment                                          |
-|  [08]   | `SHAPE:231`                             | An app names no machine, vendor of a part's form, port of a part, or credential, and names a vendor whose events it reads |
-|  [09]   | `SHAPE:442-444`                         | Property lists of identity, mail, a vendor's events, webhooks, and push                                                   |
-|  [10]   | `SHAPE:3`, `SHAPE:169`                  | `resend`, `stripe`, `zitadel`, `svix` among vendor modules, and the four requests among imports                           |
-|  [11]   | `crates/catalog/src/lib.rs:28-44`       | `Category` gains `Identity`, `Mail`, `Webhooks`; `Member` gains `Zitadel`, `Keycloak`, `Mailpit`, `Stalwart`, `Svix`      |
-|  [12]   | `crates/document/src/app.rs` `Request`  | Variants `Identity`, `Mail`, `Webhooks`, `Push`, and a vendor's `Events` tagged `<vendor>.events`                         |
-|  [13]   | `crates/document/src/account.rs` `Form` | `resend.mail`, `zitadel.cloud`, `svix.cloud`                                                                              |
-|  [14]   | `crates/providers/src/`                 | `resend.rs`, `stripe.rs`, `zitadel.rs`, `svix.rs`; `github.rs` gains its events                                           |
-|  [15]   | `crates/worker`                         | A `to` on a webhooks link's `send`, written as a message header                                                           |
-|  [16]   | `crates/zirbana` binary                 | Subcommand `relay`                                                                                                        |
-|  [17]   | `research/coverage.md:110, 226, 334`    | "Svix v2.11.1" is the SDK tag; the server is `server-v1.105.0` of 2026-11-11                                              |
+### [07.1]-[SPECS]
 
-## [07]-[PHASE]
+| [INDEX] | [LINE]                          | [CHANGE]                                                                                                                  |
+| :-----: | :------------------------------ | :------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | `DESIGN.md:238`                 | Identity: asked by app, default Zitadel, other Keycloak, a project and clients per app, server or vendor                  |
+|  [02]   | `DESIGN.md` section 06.1 table  | Rows for mail (default Mailpit, Stalwart; Resend hosted) and webhooks (Svix; Svix Cloud), each asked by app               |
+|  [03]   | `DESIGN.md:248`, `:253`         | Removed: mail is a category, and identity has members                                                                     |
+|  [04]   | `DESIGN.md:990`, `SHAPE.md:550` | A vendor's events are a queue the relay fills, and no app route verifies one                                              |
+|  [05]   | `DESIGN.md:1262` decision [31]  | Its identity half replaced by [new-2]                                                                                     |
+|  [06]   | `DESIGN.md:1712` decision [481] | Replaced by [new-6]                                                                                                       |
+|  [07]   | `SHAPE.md:3`, `:169`            | `resend`, `stripe`, `svix` among vendor modules; `identity`, `mail`, `webhooks`, `push` among the imports                 |
+|  [08]   | `SHAPE.md:231`                  | An app names no machine, vendor of a part's form, port of a part, or credential, and names a vendor whose events it reads |
+|  [09]   | `SHAPE.md:441-444`              | Property lists of section 02.2, and a process key's `AUDIENCE`, `CLIENT_ID`, `CLIENT_SECRET` of [new-3]                   |
+|  [10]   | `SHAPE.md:519`                  | A send link of an integration is a queue link whose home is the relay's database                                          |
+|  [11]   | `SHAPE.md` section 06           | `sent`, `deliver`, and `token` of `zirbana/test`                                                                          |
+|  [12]   | `coverage.md:110`, `:226`       | "Svix v2.11.1" is an SDK tag; the server is `server-v1.105.0` of 2026-11-11                                               |
+|  [13]   | `shape-whole.md:241`, `:304`    | `mail` takes `from` and `events`, and the directory's mail goes through the relay by Zitadel's HTTP provider, not SMTP    |
+|  [14]   | `work-model.md` [new-15]        | The relay leases each app's send queues in the app's database, and the row it amends here is [new-9]                      |
 
-A new phase, Integrations, after phase [07] and beside phase [08], since it reads routes and DNS of [07] S12 and none of delivery. Its slices in the order they can be built:
+`BRIEF.md` needs no change: decision [37] holds with Mailpit as mail's default, and decision [72] is what [new-6] to [new-11] carry out.
 
-| [INDEX] | [SLICE]                                                                                                            | [WAITS_ON]                                               |
-| :-----: | :----------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
-|  [01]   | Option types and golden documents of the requests, `instance(identity)`, derived hosts, the vendor files           | Phase [04]'s form choice                                 |
-|  [02]   | Mailpit under `local`, its fixture, and `messages` of `zirbana/test`                                               | Phase [06] fixtures                                      |
-|  [03]   | Relay inbound: its database, five schemes with each vendor's test vectors, forwarding, `deliver` of `zirbana/test` | [W2] PostgreSQL store, `research/queue-model.md` [new-4] |
-|  [04]   | Stripe and GitHub events: one endpoint per account and mode, route `hooks.<environment>.<zone>`, GitHub redelivery | S3, phase [07] S12, open row [Q24]                       |
-|  [05]   | Mail by Resend: sending subdomain, records, key, verify, receiving                                                 | S3, phase [07] S12, open row [Q23]                       |
-|  [06]   | Zitadel: its instance, login UI, route, projects and clients from routes, events, its fixture                      | Phase [06] PostgreSQL, phase [07] S12, S3                |
-|  [07]   | Outbound webhooks: Svix member, its Valkey, the relay's forward                                                    | S3, phase [06] Valkey                                    |
-|  [08]   | Push: VAPID, APNs, FCM delivery                                                                                    | S7, open row [Q26] for FCM                               |
-|  [09]   | CI's Doppler and Tailscale federated identities                                                                    | Phase [08]'s bootstrap unit                              |
-|  [10]   | Hosted forms Zitadel Cloud and Svix Cloud, Polar and Paddle events                                                 | S6, S7, phase [10]                                       |
+### [07.2]-[CODE]
 
-The ten companies of `research/coverage.md` section 01 against these forms:
+Landed code at `BASE` each row reaches:
 
-| [INDEX] | [COMPANY]          | [SERVED_BY]                                                                | [NOT_SERVED]                                         |
-| :-----: | :----------------- | :------------------------------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Marketplace        | Identity, mail, `stripe.events` with `connect`                             | None read                                            |
-|  [02]   | Tenant SaaS        | Orgs with SAML or OIDC each, SCIM in, user events, a second region by `of` | A customer's self-service SSO page under Zitadel     |
-|  [03]   | AI product         | Identity, mail, payment events                                             | None read                                            |
-|  [04]   | Ledger             | Identity, a partner's HMAC by `webhook({ scheme })`                        | A partner bank that sends with mutual TLS            |
-|  [05]   | Device fleet       | Identity for operators, push                                               | Device certificates, a machine identity topic        |
-|  [06]   | Media pipeline     | A transcoding vendor's events by shape [02], mail                          | None read                                            |
-|  [07]   | Analytics product  | Identity, mail, outbound webhooks for alerts                               | None read                                            |
-|  [08]   | Mobile backend     | Sign in with Apple, a native client, push to APNs and FCM, mail            | None read                                            |
-|  [09]   | Shop               | Stripe events, order mail, received replies, identity                      | None read                                            |
-|  [10]   | Developer platform | Outbound webhooks with Svix's attempt log; Svix Cloud's portal by one row  | API keys for its own customers, an API gateway topic |
+| [INDEX] | [FILE]                               | [CHANGE]                                                                                                             |
+| :-----: | :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `crates/catalog/src/lib.rs:28-47`    | `Category` gains `Identity`, `Mail`, `Webhooks`; `Member` gains `Zitadel`, `Keycloak`, `Mailpit`, `Stalwart`, `Svix` |
+|  [02]   | `crates/document/src/app.rs:94`      | `Request` gains `Identity`, `Mail`, `Webhooks`, `Push`, and a vendor's `Events` tagged `<vendor>.events`             |
+|  [03]   | `crates/document/src/account.rs:103` | `Form` gains `resend.mail`, `svix.cloud`, `zitadel.cloud`, wherever `shape-whole.md` [new-1] moves it                |
+|  [04]   | `crates/providers/src`               | `resend`, `stripe`, `zitadel`, `svix` files; `github` gains its events                                               |
+|  [05]   | `crates/cli`                         | Subcommand `relay`                                                                                                   |
 
-## [08]-[SECOND_ROUND]
+## [08]-[PHASE]
 
-A second reader took the draft with the purpose alone, found 41 faults, and ran Zitadel's v2 flow to a headless token and Svix's dedup across a restart. What each changed:
-- Identity: one project per app, since a shared project put every client in `aud` [2R 1]; v2 services alone [2R 2]; the headless test token settled [Q25] [2R 3]; Zitadel's ground against Keycloak restated as memory and Apple login [2R 4]; WorkOS left the hosted forms for Zitadel Cloud, since a move to WorkOS changes every user id and loses passkeys [2R 6]; `of` lets a second environment reach one directory [2R 7]; Apple's four values, Google's callback, and Microsoft through Graph [2R 8]; `CALLBACK` replaced `REDIRECT_URL` [2R 9]; client kinds by base and route [2R 10]; Casdoor and Polis listed, Better Auth's reason corrected, authentik's global issuer and both prereleases named [2R 11-13]; directory events joined [2R 14]
-- Sharing: Zitadel took a PostgreSQL instance of its own, and Svix and the relay one between them, each bounded by its own retention, where the draft put both on the app's instance [2R 15]
-- Outbound: Svix's cache moved onto its Valkey, `eventId` carries the key, retries follow the specification's 75 hours, `endpoint_https_only` is on, `prune` runs, no challenge on the self-hosted form, and Svix Cloud's cost is Basic's [2R 16-20, 22]
-- Inbound: the relay holds a database of its own and no role in an app's [2R 23]; it redelivers GitHub's failures and answers challenges [2R 24]; Stripe moved to one thin event destination per account and mode [2R 26] [2R 27] with `connect` [2R 40]; the relay is a daemon under `'machine'` [2R 29]
-- Mail: a sending subdomain with its own `p=reject` and the apex untouched [2R 30], Resend's residency named [2R 31], receiving joined [2R 32], decision [37]'s amendment named [2R 33], the port 25 claim held to cloud instances [2R 34]
-- Push: VAPID refused from rotation [2R 35]; bundle id, project, and key environment added [2R 36]
-- Growth: a grown cost table [2R 37], and derived hosts that carry the environment [2R 38]
+A phase [I], Integrations, after phase [07] and beside phase [08], since it reads [07]'s routes and DNS and `work-model.md`'s transfer, and none of delivery. Its slices in build order, each test-first:
 
-Refused, each with its fact:
-- [2R_5]: Keycloak's run printed its line to the task's output, now kept as `runs-keycloak.txt`
-- [2R_21]: Outpost's open portal stands against Svix, and [Q27] holds the read that would turn it; Svix stays while its two forms are one API
-- [2R_25]: a dedup key of object and type drops a second change of one object, so the key stays the event id and Stripe's rare twins reach a handler that already completes in its own transaction
-- [2R_28]: a hosted ingest repeats what the relay does by committing before it answers, and adds a vendor between the sender and the queue
-- [2R_39]: CI stores no key under [new-12], so no Actions secret needs sealing
-- [2R_41]: a fact of `research/coverage.md`, carried to section 06 row [17]
+| [INDEX] | [SLICE]                                                                                                    | [WAITS_ON]                                                  |
+| :-----: | :--------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------- |
+|  [01]   | Request types, `events`, record property lists, and golden documents in TypeScript, Python, and C#         | `shape-whole.md` phase [R] slices [01] to [03]              |
+|  [02]   | Relay: its instance, worker of send queues and source of event queues, dead record, its live case's memory | `work-model.md` slices [01] and [03], phase [06] PostgreSQL |
+|  [03]   | Inbound: the five schemes against each vendor's own test vectors, dedup by event id, `deliver`             | [I2]                                                        |
+|  [04]   | Mail capture: Mailpit as default member, the relay's submission over its send API, `sent`                  | [I2], phase [06] fixtures                                   |
+|  [05]   | Stripe: a destination per account and mode, thin events, replay by list, polling under `local`             | [I3], phase [07] S12, open row [02] of 05.3                 |
+|  [06]   | Resend: domain, records, scoped key, webhook, outcomes, receiving                                          | [I3], [I4], phase [07] S12, open row [01] of 05.3           |
+|  [07]   | Zitadel: instance, login UI, route, projects, clients, machine users, HTTP mail, events reader, `token`    | [I2], [I4], phase [06] PostgreSQL, phase [07] S12           |
+|  [08]   | Svix: member, its Valkey, forward, read-back and resend, operational events                                | [I2], phase [06] Valkey, open row [04] of 05.3              |
+|  [09]   | Push: VAPID, APNs host per token, FCM quota, gone tokens                                                   | [I2], open row [05] of 05.3 for federation                  |
+|  [10]   | Partner senders with `ca` on hosts of their own                                                            | [I3], phase [07] routes                                     |
+|  [11]   | Svix Cloud and its copy move; Zitadel Cloud as a first form                                                | [I7], [I8], phase [10]                                      |
 
-## [09]-[UNVERIFIED]
+`STANDARD.md` row [193] gains, for its integrations part: "`research/integrations.md` gives identity, mail both ways, vendor events, outbound webhooks, and push as one form over one relay working every app's send queues and sourcing every event queue through `research/work-model.md`'s transfer, in phase [I] of eleven slices after [07], with fourteen drafted decisions and twelve open rows, each closed by an account's run or a sibling file's open row".
 
-- Unverified: the relay's memory, since no build exists; its first slice's live case settles it
-- Unverified: Zitadel, Keycloak, and authentik past first migrations and one login on PostgreSQL 19; slice S6's live case settles Zitadel
-- Unverified: Casdoor's memory and its features at v4.30.0; one `measure.sh` run of its image on PostgreSQL 19 settles them
-- Unverified: whether Clerk creates webhook endpoints by API; its Backend API under `/webhooks` settles it
-- Unverified: Stalwart 1.x on PostgreSQL 19, and a Stalwart action that posts each inbound message to an address; a boot on 19 and its hooks pages settle them
-- Unverified: Zitadel Cloud's paid price, which its calculator renders in a browser
-- Unverified: Zitadel Actions v2 targets as the carrier of user events, and their signing; `apps/docs` at v4.20.5 under actions settles it
-- Unverified: Hookdeck's hosted Outpost against Outpost's open API; Hookdeck's API reference settles it
+## [09]-[SECOND_ROUND]
+
+A fresh Opus reader took the draft and its purpose with none of this author's reasons, read each claim in source at its tag, and returned `fix` with twelve faults; each is landed but where a row says otherwise:
+
+| [INDEX] | [FAULT]                                                                                                               | [OUTCOME]                                                                                                                                                                                              |
+| :-----: | :-------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Sends homed in the relay come back after the relay's restore, past Resend's 24 hours and with no dedup at APNs or FCM | Landed: each send queue homed in its app's database, the relay its one worker by lease; the intake bound and its restore row leave; [new-6], [new-9] to [new-11], and `work-model.md` [new-15] amended |
+|  [02]   | A user's token from `web` holds no `api` audience, and a client with no token type issues opaque tokens               | Landed: `SCOPES` naming each target's audience, JWT tokens for every client and machine user, [new-2]; the code flow's scope is open row [10]                                                          |
+|  [03]   | Svix's resend checks no endpoint filter, and a 2xx already proves the enqueue                                         | Landed: read-back only after a 5xx or a timeout, resend only to matching endpoints, `application` making `<to>`, [new-10]                                                                              |
+|  [04]   | "No app holds a Svix credential" beside a record handing its token                                                    | Landed: an app stating `webhooks()` holds `URL` and `TOKEN`, section 02.1                                                                                                                              |
+|  [05]   | `complete(ctx.id, ctx.attempt)` is the stale form `work-model.md` [new-5] replaced                                    | Landed: `ctx.delivery`                                                                                                                                                                                 |
+|  [06]   | A key merged per `to` is a second key rule                                                                            | Landed: the key merges per queue, the send's id keeping tenants apart                                                                                                                                  |
+|  [07]   | One APNs key reaches no sandbox token under Apple's newer keys                                                        | Landed: a key per environment its restriction names, a token of a keyless environment refused, [new-11]                                                                                                |
+|  [08]   | Laptops sharing one sandbox under `local` take each other's events                                                    | Landed: a sandbox per person's `local`, sharing past five stated, [new-8]; anonymous sandboxes are open row [11]                                                                                       |
+|  [09]   | A bare `mail()` in production captures the directory's verification and reset mail                                    | Returned to the owner as open row [12] with each option's cost, since it is a choice of what a bare definition does                                                                                    |
+|  [10]   | `ListEvents` awaits open pushes and caps at `now()`                                                                   | Landed: open row [03] narrowed, [new-5]'s reason extended                                                                                                                                              |
+|  [11]   | `shape-whole.md:241` and `:304` and `work-model.md` [new-15] stand stale                                              | Landed: section 07.1 rows [13], [14]                                                                                                                                                                   |
+|  [12]   | Received attachments inline in every job row                                                                          | Landed: to 1 MiB inline, larger in a bucket of the relay's own under a seven-day link, [new-7]                                                                                                         |
+
+The reader also found Keycloak listed as a member with no joins, and it is now measured and not designed. What stood: Zitadel over Keycloak, the directory's member kept and its store moved, mail by HTTPS submission, one owner per vendor account and mode, a host per mTLS sender, one VAPID pair per request, and the inbound recovery rows.
+
+## [10]-[UNVERIFIED]
+
+- Unverified: the relay's memory and transfer rate, since no build exists; slice [I2]'s live case settles them
+- Unverified: Zitadel, Svix, and Keycloak past first migrations and idle on PostgreSQL 19, which neither documents; slices [I7] and [I8] run their live cases on 19
+- Unverified: whether Zitadel's queue mode of notifications, three attempts within five minutes, replaces its legacy mode's ten in a later release; `cmd/defaults.yaml` of each release settles it
+- Unverified: Hookdeck's hosted Outpost against Outpost's open API, which would weigh a tenant portal against Svix's one API across forms; Hookdeck's API reference settles it
+- Unverified: Svix Cloud's `eventId` window, which Svix's comment states as one day for the hosted service (`message.rs:335-336`); open row [09] of 05.3 settles it
