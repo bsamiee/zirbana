@@ -212,7 +212,7 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - The product knows bases and nothing else of a project's build, and a stated `build` is a command it runs and never reads
 - `files(folder)` is a folder that needs no build, and `files(folder, base)` serves the named output folder of that base's build
 - `image(reference)` names an image by digest for anything the bases cannot build, and no Dockerfile field exists
-- `needs` requests a share of a part under a key this app chose, and that key names what app code reads
+- `needs` requests a share of a part, or names another app's process by its reference, under a key this app chose, and that key names what app code reads
 - An unnamed request under `needs` is private to its app, and its id is `<app>.<key>` (`portfolio.db`)
 - A named request (`queue('uploads')`) belongs to the backend, and a second app shares it by passing that same value
 - One name declared twice with different options fails at check, and a request takes no type argument
@@ -221,12 +221,12 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `bucket` takes `public`, `cors`, `expire`, and `versions`, which the engine sets with its own admin rights, and an app's key changes none of them
 - `public: true` lets anyone read each object at its address with no key, while listing and writing stay signed
 - `cors` lists the origins a browser sends from, `expire` is a time in whole days after which an object is deleted, and `versions: true` keeps each version of an object
-- Fields a hosting form cannot honor are refused at planning by name, as `versions` is under R2
+- Fields a hosting form cannot honor are refused at planning by name, as `public` and `versions` are under R2
 - `retention` of a `stream` request states how long its entries are kept, 7 days by default, and a worker that falls further behind loses what it did not read
 - `kv()` requests key-value data that is kept and never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
 - `kv()` shares and the backend's streams hold one memory limit, past which writes of both are refused
 - `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
-- `replicas` of a process row is how many copies run, with a default of one
+- `replicas` of a process row is how many copies run in total, with a default of one
 - A process with no `port` receives the same connection values and no route
 - An app names no machine, vendor, port of a part, or credential
 - Leaving `processes` out declares one `web` process with no port, and no place row or route can name it
@@ -326,7 +326,8 @@ environment('fleet', {
 - `on` is a field of each thing an environment declares: an instance, a container, a daemon
 - An app names no machine, and an app process that runs elsewhere is one `place(process, machine)` row
 - The process of a `place` row prints as its app's identity and its name
-- Replicas of a process run on the machines its `place` rows name, and replicas of a routed process on two machines are refused under `'machine'`
+- Under `'machine'` replicas of a process spread evenly over the machines its `place` rows name, in name order, and fewer replicas than those machines are refused
+- Replicas of a routed process on two machines are refused under `'machine'`
 - Parts and processes on two machines of one environment reach each other over the account's private network, and with no `network` such a placement is refused at planning
 - Under `'cluster'` an environment's `on` is refused, since the scheduler places what no row constrains
 - Under `'cluster'`, `on` of an instance or a container and a `place` row are a required node constraint, never a preference
@@ -440,6 +441,7 @@ db.poolURL;                // compile error
 - Each category has one fixed list of properties that every member of it emits
 - `postgres` requests give `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, and a pooled `POOL_URL`
 - `bucket` requests give `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY`
+- Another app's process under a `needs` key gives `HOST` and `PORT`, and no `URL`
 - Any language reads those variables with no library, and each app's file types them from what its declaration requested
 - App bases give their language: `node`, `python`, `dotnet`, `rust`
 - Each command that starts from the definition writes one file per app, in its language, into a folder `zirbana` of the app, `backend` for Rust, which holds a `.gitignore` of `*`
