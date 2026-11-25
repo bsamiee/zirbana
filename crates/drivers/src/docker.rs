@@ -1,5 +1,6 @@
 //! The Docker driver, row 01 of `docs/ARCHITECTURE.md` section 02.2: Docker, through `bollard`'s custom transport with no feature of its own.
 
+use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::error::Report;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 pub use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{
-    BuildInfo, ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageId, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, SystemVersion, Volume,
+    BuildInfo, ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageId, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, SystemInfo, SystemVersion, Volume,
     VolumeCreateRequest, VolumeListResponse,
 };
 use bollard::query_parameters::{
@@ -31,7 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
 use zirbana_planner::deadline::RenewalError;
-use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, Wanted, network};
+use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, Untunnelled, Wanted, network};
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
@@ -43,6 +44,7 @@ pub mod deadline;
 pub mod guest;
 pub mod install;
 pub mod probe;
+pub mod registry;
 pub mod removal;
 pub mod solve;
 
@@ -103,6 +105,8 @@ pub enum DriverError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Machine(Box<MachineError>),
+    #[error(transparent)]
+    Untunnelled(#[from] Untunnelled),
     /// A build `BuildKit` refused or failed, a wrong checksum of its snapshot's commit among them, boxed, since gRPC's status holds its metadata.
     #[error("BuildKit failed the build of `{name}`")]
     Built { name: String, source: Box<tonic::Status> },
@@ -227,7 +231,9 @@ pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError>
 /// The platform a Docker runs its containers on and the store that names its images, which a part's image is chosen by (decision 482).
 ///
 /// Docker's version names its platform, and its containerd image store reports one pair of its driver's status, the snapshotter it runs on,
-/// where the graph driver's reports its own (Docker 29.5.2's `[["driver-type", "io.containerd.snapshotter.v1"]]`, read).
+/// where the graph driver's reports its own (Docker 29.5.2's `[["driver-type", "io.containerd.snapshotter.v1"]]`, read). Its registry configuration
+/// lists each range it pulls plain HTTP from, as Moby parsed and masked each one (`daemon/pkg/registry/config.go:181-184`), which names whether
+/// `127.0.0.1` is among them.
 pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
     let (version, info) = future::join(docker.version(), docker.info()).await;
     let SystemVersion { os, arch, .. } = version?;
@@ -236,8 +242,15 @@ pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
         expect(empty_string_default, reason = "Moby sets both from Go's runtime on every daemon, and a platform of empty text is one the pin builds no image of, which `image` refuses")
     )]
     let platform = format!("{}/{}", os.unwrap_or_default(), arch.unwrap_or_default());
-    let snapshotted = info?.driver_status.iter().flatten().any(|pair| matches!(pair, [key, value] if key == "driver-type" && value == "io.containerd.snapshotter.v1"));
-    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph } })
+    let SystemInfo { driver_status, registry_config, .. } = info?;
+    let snapshotted = driver_status.iter().flatten().any(|pair| matches!(pair, [key, value] if key == "driver-type" && value == "io.containerd.snapshotter.v1"));
+    let insecure = registry_config.and_then(|config| config.insecure_registry_cidrs).unwrap_or_default();
+    let loopback = insecure.iter().filter_map(|cidr| cidr.split_once('/')).any(|(network, prefix)| match (network.parse::<Ipv4Addr>(), prefix.parse::<u32>()) {
+        // The addresses of the range share its first `prefix` bits, and a shift by 32 for a prefix of 0 leaves none to compare.
+        (Ok(network), Ok(prefix @ 0..=32)) => (u32::from(network) ^ u32::from(Ipv4Addr::LOCALHOST)).checked_shr(32 - prefix).is_none_or(|differing| differing == 0),
+        (_, _) => false,
+    });
+    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback })
 }
 
 /// A call on an object Docker answers 404, which finds the object gone already, as a container with `AutoRemove` is once it stops.

@@ -38,7 +38,7 @@ use tonic::client::Grpc;
 use tonic_prost::ProstCodec;
 use tower_service::Service;
 
-use super::{DriverError, EXPORTED, dialed, gone, reached};
+use super::{DriverError, EXPORTED, daemon, dialed, gone, reached};
 use crate::git::{SNAPSHOTS, Served, Snapshot};
 use crate::ssh::{self, Machine};
 
@@ -56,6 +56,9 @@ pub struct App<'app> {
     pub dockerfile: &'app str,
     /// Each image its stages run on, by digest, as the catalog's `bases` states them.
     pub bases: &'app BTreeSet<&'app str>,
+    /// The platform its image runs on, the machine's as its Docker writes one, which each stage builds for but one whose `FROM` names
+    /// `$BUILDPLATFORM`, whose output is portable (`docs/DESIGN.md` section 09.2).
+    pub platform: &'app str,
     /// The snapshot its `src` stage fetches, from the repository `served` holds.
     pub snapshot: &'app Snapshot,
     pub served: &'app Served,
@@ -85,9 +88,13 @@ impl Service<Request<Body>> for Connection {
 ///
 /// The builder fetches the snapshot from `git daemon` on this computer's loopback: a machine's through a remote forward of the repository's
 /// own port on its connection (decision 578), a Mac's guest at `host.lima.internal`, which Lima's network maps to the Mac's loopback, and a
-/// Linux computer's on its own loopback. Each of its bases that the daemon holds none of is pulled by digest first, since a solve with
-/// no session asks the session for a registry's token and refuses an unheld base with `no active sessions`, on ECR Public as on Docker Hub
-/// (`image_builds_over_grpc`, 2026-11-25).
+/// Linux computer's on its own loopback. Each of its bases that the daemon holds no image of for the app's platform, or for the daemon's own
+/// where a `$BUILDPLATFORM` stage runs it there, is pulled by digest for that platform first, since a solve with no session asks the session
+/// for a registry's token and refuses an unheld base with `no active sessions`, on ECR Public as on Docker Hub (`image_builds_over_grpc`,
+/// 2026-11-25). A base's inspection answers the platform of the image Docker holds, the daemon's own where it holds several.
+///
+/// The frontend takes the app's platform as `platform`, which an image built on a Mac for a machine of amd64 needs, since the daemon's own
+/// platform built an arm64 image that machine could not start (`registry_reaches_a_machine`, 2026-11-25).
 ///
 /// The solve sends the Dockerfile frontend `SOURCE`, the snapshot's URL by ref and checksum (gap 04.7 row 06), `SOURCE_DATE_EPOCH`, the
 /// snapshot's epoch, to which the `moby` exporter rewrites each layer's times, and the labels, under a reference of its own. The Dockerfile is
@@ -115,7 +122,7 @@ pub async fn solved(reach: Reach<'_>, app: &App<'_>) -> Result<String, DriverErr
             Either::Right((ended, _)) => Err(ended.err().map_or_else(|| DriverError::Unanswered { subject: name.to_owned() }, DriverError::from)),
         }
     }
-    let App { dockerfile, bases, snapshot, served, env, rebuild, name } = *app;
+    let App { dockerfile, bases, platform, snapshot, served, env, rebuild, name } = *app;
     let (host, docker) = match reach {
         Reach::Socket(socket) => (
             cfg_select! {
@@ -129,9 +136,11 @@ pub async fn solved(reach: Reach<'_>, app: &App<'_>) -> Result<String, DriverErr
             ("127.0.0.1", dialed(machine)?)
         }
     };
-    for &base in bases {
-        if gone(docker.inspect_image(base).await)?.is_none() {
-            let options = CreateImageOptions { from_image: Some(base.to_owned()), ..CreateImageOptions::default() };
+    let platforms = BTreeSet::from([platform.to_owned(), daemon(&docker).await?.platform]);
+    for (base, target) in bases.iter().flat_map(|&base| platforms.iter().map(move |target| (base, target))) {
+        let held = gone(docker.inspect_image(base).await)?.is_some_and(|held| held.os.zip(held.architecture).is_some_and(|(os, architecture)| format!("{os}/{architecture}") == *target));
+        if !held {
+            let options = CreateImageOptions { from_image: Some(base.to_owned()), platform: target.clone(), ..CreateImageOptions::default() };
             docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| DriverError::Registry { image: base.to_owned(), source })?;
         }
     }
@@ -152,7 +161,7 @@ pub async fn solved(reach: Reach<'_>, app: &App<'_>) -> Result<String, DriverErr
     let request = SolveRequest {
         r#ref: format!("{:032x}", UnwrapErr(SysRng).random::<u128>()),
         frontend: "dockerfile.v0".to_owned(),
-        frontend_attrs: arguments.map(|(key, value)| (format!("build-arg:{key}"), value)).chain(labels).collect(),
+        frontend_attrs: arguments.map(|(key, value)| (format!("build-arg:{key}"), value)).chain(labels).chain([("platform".to_owned(), platform.to_owned())]).collect(),
         frontend_inputs: HashMap::from([("dockerfile".to_owned(), definition)]),
         exporters: vec![Exporter { r#type: "moby".to_owned(), attrs }],
         ..SolveRequest::default()

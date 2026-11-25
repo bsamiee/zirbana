@@ -21,6 +21,7 @@ mod parts;
 mod placement;
 mod plan;
 mod probe;
+mod registry;
 mod resolver;
 mod resources;
 mod secrets;

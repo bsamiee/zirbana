@@ -91,12 +91,25 @@ pub enum Route {
     Build { dockerfile: &'static str, base: &'static str, platform: String, epoch: u64, tag: &'static str },
 }
 
-/// What a Docker is to the image a part runs there: the platform its containers run, as Docker writes one, and the store that names its images.
+/// What a Docker is to the image a part or an app runs there.
+///
+/// It holds the platform its containers run, as Docker writes one, the store that names its images, and whether it pulls over plain HTTP from
+/// a registry on its own `127.0.0.1`, as the tunnelled registry serves (`DESIGN.md` section 09.2), which Moby does while `insecure-registries`
+/// is unset or lists that address's range (`daemon/pkg/registry/config.go:142-153`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Daemon {
     pub platform: String,
     pub store: Store,
+    pub loopback: bool,
 }
+
+/// A Docker that pulls over TLS alone from its loopback, where the tunnelled registry serves plain HTTP.
+///
+/// Docker 29.10.0 and later treat loopback so where `insecure-registries` lists anything without it, and its machine is refused at planning
+/// (gap 04.10 row 04 of `research/phase-07-plan.md`).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("its Docker lists `insecure-registries` without `127.0.0.0/8`, so it pulls no image from the tunnelled registry on its loopback: add `127.0.0.0/8` to that list and reload Docker")]
+pub struct Untunnelled;
 
 /// The image store of a Docker: containerd's, which names an image by its manifest's digest, or the graph driver's, which names it by its
 /// config's, each refusing the other's (decision 482).
@@ -328,6 +341,22 @@ pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PartError> {
             Ok(Image { name: (*id).to_owned(), digest: (*id).to_owned(), routes })
         }
     }
+}
+
+/// The image of `app` of `backend` a Docker of `daemon` pulls from the tunnelled registry at `port` of its loopback.
+///
+/// Its SSH connection forwards that port to the registry on the deploying computer (`DESIGN.md` section 09.2). It is pulled as
+/// `127.0.0.1:<port>/<backend>/<app>@<manifest digest>` and held under the digest the Docker's store names it by, so a create naming that
+/// digest names no port, which differs per connection (gap 04.10 row 02 of `research/phase-07-plan.md`), and a Docker that pulls no plain HTTP
+/// from loopback is refused.
+pub fn tunnelled(backend: &Name, app: &Name, port: u16, digests: &Digests<String>, daemon: &Daemon) -> Result<Image, Untunnelled> {
+    let Digests { manifest, config } = digests;
+    let id = match daemon.store {
+        Store::Containerd => manifest,
+        Store::Graph => config,
+    };
+    let reference = format!("127.0.0.1:{port}/{backend}/{app}@{manifest}");
+    daemon.loopback.ok_or(Untunnelled).map(|()| Image { name: id.clone(), digest: id.clone(), routes: nev![Route::Registry(reference)] })
 }
 
 /// The image of a pin of one registry, pulled by the reference it names and held at the digest after its one `@` (decision 217): a published

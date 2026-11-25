@@ -20,6 +20,7 @@ mod lima_alone_runs_docker;
 mod plan_reads_the_secret_store;
 mod plan_sees_a_hand_change;
 mod ready_holds_until_the_probe_passes;
+mod registry_reaches_a_machine;
 mod session_outlives_its_caller;
 mod snapshot_equals_git;
 mod ssh_reaches_docker_on_a_machine;

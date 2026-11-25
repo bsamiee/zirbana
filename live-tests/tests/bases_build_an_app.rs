@@ -21,9 +21,9 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
 use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Package, bases, closure, dockerfile, rebuild};
-use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::context::evaluated;
 use zirbana_drivers::docker::solve::{App, Reach, solved};
+use zirbana_drivers::docker::{DriverError, daemon, dialed, reached};
 use zirbana_drivers::git::{self, Unsnapped};
 
 use crate::support::socket;
@@ -150,7 +150,12 @@ pub(crate) async fn served(
     let (env, tag) = (BTreeMap::new(), format!("zirbana-trial-bases:{case}"));
     let rebuild = rebuild(&dockerfile, &env, &trees)?;
     let serving = git::served(&taken.repository).await?;
-    let app = App { dockerfile: &dockerfile, bases: &bases, snapshot: &taken, served: &serving, env: &env, rebuild: &rebuild, name: &tag };
+    let builder = match reach {
+        Reach::Socket(socket) => reached(socket)?,
+        Reach::Machine(machine) => dialed(machine)?,
+    };
+    let platform = daemon(&builder).await?.platform;
+    let app = App { dockerfile: &dockerfile, bases: &bases, platform: &platform, snapshot: &taken, served: &serving, env: &env, rebuild: &rebuild, name: &tag };
     let id = solved(reach, &app).await?;
     let labels = BTreeMap::from([("org.opencontainers.image.revision", head), ("zirbana.build", rebuild), ("zirbana.tree", tree)]).into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
     Ok((tag, (id, labels, epoch.parse().map_err(io::Error::other)?)))

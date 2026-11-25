@@ -306,6 +306,7 @@ impl From<EngineError> for ExitCode {
             | DriverError::Built { name: _, source: _ }
             | DriverError::Evaluated { image: _, command: _, code: _, said: _ } => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
+            DriverError::Untunnelled(_) => Self::Config,
             DriverError::Machine(error) => machine(error),
         };
         match value {

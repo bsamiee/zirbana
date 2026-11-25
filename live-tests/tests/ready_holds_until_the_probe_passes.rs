@@ -156,6 +156,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         | DriverError::Evaluated { image: _, command: _, code: _, said: _ }
         | DriverError::Io(_)
         | DriverError::Machine(_)
+        | DriverError::Untunnelled(_)
         | DriverError::Built { name: _, source: _ }
         | DriverError::Connection(_)
         | DriverError::Docker(_)) => Err(error.into()),

@@ -13,7 +13,7 @@
 //!   Pin(serde_path_to_error::Error<serde_json::Error>), Hash(serde_json::Error)}`
 //! - `Wanted { .., uploads: Vec<Upload>, routes: NEVec<Route> }`, each file the driver puts into the created container before its first start, and
 //!   each way Docker comes to hold its image
-//! - `Daemon { platform: String, store: Store }`, `Store::{Containerd, Graph}`, `Image { name, digest, routes }`, `Route::{Registry(String),
+//! - `Daemon { platform: String, store: Store, loopback: bool }`, `Store::{Containerd, Graph}`, `Image { name, digest, routes }`, `Route::{Registry(String),
 //!   Build { dockerfile, base, platform, epoch, tag }}`, and `Change::Pull(Image)`
 //! - `planned(.., wanted: &[Wanted], parts: &[Machine<Wanted>], .., volumes: &[Volume])`, each volume Docker holds, and `Steps { prepared, wanted,
 //!   pooled, cleared }`, a pooler's change in `pooled`, which runs once every server of `wanted` is ready
@@ -69,7 +69,7 @@ fn kept() -> BTreeMap<Generated, SecretString> {
 }
 
 /// An amd64 Docker of the containerd image store, Docker 29's default for a new install.
-fn amd64() -> Daemon { Daemon { platform: "linux/amd64".to_owned(), store: Store::Containerd } }
+fn amd64() -> Daemon { Daemon { platform: "linux/amd64".to_owned(), store: Store::Containerd, loopback: true } }
 
 /// The routes of PostgreSQL's image of `platform` at its manifest digest: each repository of decision 509 in order, then a build on the pin's base
 /// under its epoch, tagged as the first repository (decision 482).
@@ -233,7 +233,7 @@ fn postgresql_image_is_the_digest_its_dockers_store_names_its_platforms_image_by
         _ => POSTGRES,
     };
     let want = Image { name: id.to_owned(), digest: id.to_owned(), routes: built_routes(platform, manifest) };
-    assert_eq!(image(Member::Postgres, &Daemon { platform: platform.to_owned(), store })?, want, "{platform} on {store:?}");
+    assert_eq!(image(Member::Postgres, &Daemon { platform: platform.to_owned(), store, loopback: true })?, want, "{platform} on {store:?}");
     Ok(())
 }
 
@@ -241,7 +241,7 @@ fn postgresql_image_is_the_digest_its_dockers_store_names_its_platforms_image_by
 /// where a member whose project publishes its image takes that reference on any platform (decision 524).
 #[test]
 fn part_on_a_platform_the_pin_builds_no_image_of_is_refused_naming_it() -> Result<(), Failure> {
-    let riscv = Daemon { platform: "linux/riscv64".to_owned(), store: Store::Containerd };
+    let riscv = Daemon { platform: "linux/riscv64".to_owned(), store: Store::Containerd, loopback: true };
     assert_matches!(image(Member::Postgres, &riscv), Err(PartError::Unbuilt { platform }) if platform == "linux/riscv64", "PostgreSQL on riscv64");
     assert_eq!(image(Member::Valkey, &riscv)?, Image { name: VALKEY.to_owned(), digest: digest(VALKEY).to_owned(), routes: nev![Route::Registry(VALKEY.to_owned())] }, "Valkey on riscv64");
     Ok(())

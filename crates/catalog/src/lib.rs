@@ -235,15 +235,15 @@ pub struct Built {
     pub dockerfile: &'static str,
 }
 
-/// The digests of one platform's image (decision 482).
+/// The digests of one platform's image (decision 482), a pin's text or those a registry answered for an app's image.
 ///
 /// Its manifest's names it on a pull and in the containerd image store, and its config's in Docker's graph-driver store, each store refusing
 /// the other's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Digests {
-    pub manifest: &'static str,
-    pub config: &'static str,
+pub struct Digests<D = &'static str> {
+    pub manifest: D,
+    pub config: D,
 }
 
 /// The definition of the PostgreSQL member's image (decision 443).

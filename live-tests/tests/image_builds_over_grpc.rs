@@ -20,7 +20,7 @@ use futures::TryStreamExt as _;
 use tempfile::TempDir;
 use zirbana_catalog::{Base, Build, bases, dockerfile};
 use zirbana_drivers::docker::solve::{App, Reach, solved};
-use zirbana_drivers::docker::{DriverError, dialed, reached};
+use zirbana_drivers::docker::{DriverError, daemon, dialed, reached};
 use zirbana_drivers::git::{Snapshot, served, snapshot};
 
 use crate::bases_build_an_app::{NODE, Trial, generated, package, paths, ran, read, stated};
@@ -48,8 +48,10 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 async fn built(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     let files = Build::Files { folder: "./apps/docs/public" };
     let (dockerfile, bases, held) = (dockerfile(&files), bases(&files), served(&taken.repository).await?);
-    let app = App { dockerfile: &dockerfile, bases: &bases, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
-    Ok(solved(Reach::Socket(&socket().await?), &app).await?)
+    let socket = socket().await?;
+    let platform = daemon(&reached(&socket)?).await?.platform;
+    let app = App { dockerfile: &dockerfile, bases: &bases, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
+    Ok(solved(Reach::Socket(&socket), &app).await?)
 }
 
 /// Removes `image` from `docker`, gone already or not.
@@ -97,7 +99,8 @@ async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() 
     let (_home, taken) = committed().await?;
     let dockerfile = format!("FROM scratch AS src\nARG SOURCE\nADD ${{SOURCE}} /\nFROM {BASE}\nCOPY --from=src notes.txt /\n");
     let served = served(&taken.repository).await?;
-    let app = App { dockerfile: &dockerfile, bases: &BTreeSet::from([BASE]), snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
+    let platform = daemon(&docker).await?.platform;
+    let app = App { dockerfile: &dockerfile, bases: &BTreeSet::from([BASE]), platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
     let made = solved(Reach::Socket(&socket().await?), &app).await;
     let held = (docker.inspect_image(NAME).await.map(|inspected| inspected.id), docker.inspect_image(BASE).await.map(drop));
     removed(&docker, NAME).await?;
