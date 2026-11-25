@@ -741,7 +741,7 @@ fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
     let apps = [portfolio(r#","needs":{"db":{"postgres":{}}}"#), r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}}}"#.to_owned()].join(",");
     let text = document("", &apps, &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:own","serves":["app:resize"]}}]"#));
     let database = |app: &str| -> Result<Share, Refusal> {
-        Ok(Share { owner: Owner::App { app: Id { name: Name::try_new(app)? }, key: "db".parse()? }, kind: ShareKind::Database { extensions: BTreeSet::new() } })
+        Ok(Share { owner: Owner::App { app: Id { name: Name::try_new(app)? }, key: "db".parse()? }, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None } })
     };
     let on_web = || -> Result<Form, Refusal> { Ok(Form::Machine { member: Member::Postgres, on: Id { name: Name::try_new("web")? }, keep: always()? }) };
     let placed = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).collect::<Vec<_>>());
@@ -814,8 +814,9 @@ fn share_two_instances_take_alike_is_refused_by_both() -> Outcome {
 fn named_queue_goes_where_it_is_named(#[case] instances: &str, #[case] held: &[(Option<&str>, &[&str])]) -> Outcome {
     let (db, uploads) = (Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? }, Owner::Backend { name: Name::try_new("uploads")? });
     // A share by the word a case names it: the database `db` of `portfolio`, or the queue `uploads` it passes.
-    let share =
-        |word: &&str| if *word == "db" { Share { owner: db.clone(), kind: ShareKind::Database { extensions: BTreeSet::new() } } } else { Share { owner: uploads.clone(), kind: ShareKind::Queue } };
+    let share = |word: &&str| {
+        if *word == "db" { Share { owner: db.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None } } } else { Share { owner: uploads.clone(), kind: ShareKind::Queue } }
+    };
     let held =
         held.iter().map(|(name, shares)| Ok((name.map(Name::try_new).transpose()?.map(|name| Id { name }), shares.iter().map(share).collect::<Vec<_>>()))).collect::<Result<Vec<_>, Refusal>>()?;
     let got =

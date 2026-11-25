@@ -1,4 +1,4 @@
-//! A backend's record as data: what it holds, its bytes, what a command draws and keeps, and the hash a database share holds.
+//! A backend's record as data: what it holds, its bytes, what a command draws and keeps, and the hash of a fixture template's name.
 
 use core::iter;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
@@ -44,14 +44,13 @@ pub struct Instance {
     pub shares: BTreeMap<String, Share>,
 }
 
-/// A share's credential by word, and the SHA-256 of `structure_hash` that a development database share took (decision 462).
+/// A share's credential by word: a database share's password by role, its database's comment holding the hash of its folder (decision 462).
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Share {
     #[serde_as(serialize_as = "MapPreventDuplicates<_, Exposed>", deserialize_as = "MapPreventDuplicates<_, _>")]
     pub secrets: BTreeMap<String, SecretString>,
-    pub structure: Option<String>,
 }
 
 /// Writes a kept secret as its text, which `secrecy` refuses to serialize on its own.
@@ -113,6 +112,31 @@ where R: CryptoRng {
         },
         Err,
     )
+}
+
+/// A database share a request asks of an instance, by its spelling, and whether its request states `structure`.
+#[derive(Debug, Clone, Copy)]
+pub struct Asked<'asked> {
+    pub spelling: &'asked str,
+    pub structured: bool,
+}
+
+/// The record with a password for each role of each database share `asked` of `instance`.
+///
+/// A share's roles are its runtime role `<spelling>` and, where its request states `structure`, its migrator `<spelling>_owner` (decisions 328
+/// and 329). Each password the record holds is kept and each it lacks is drawn from `random` as 32 letters and digits (decision 286), and
+/// every share and password it held stays, asked or not, so a share asked again logs in with its held password (decision 463).
+pub fn shared<R>(record: &Record, instance: &Name, asked: &[Asked<'_>], mut random: R) -> Record
+where R: CryptoRng {
+    let instances = asked.iter().fold(record.instances.clone(), |mut instances, share| {
+        let roles = iter::once(share.spelling.to_owned()).chain(share.structured.then(|| format!("{}_owner", share.spelling)));
+        let held = instances.entry(instance.clone()).or_default().shares.entry(share.spelling.to_owned()).or_default();
+        roles.for_each(|role| {
+            held.secrets.entry(role).or_insert_with(|| Alphanumeric.sample_string(&mut random, 32).into());
+        });
+        instances
+    });
+    Record { instances }
 }
 
 /// The record with a loopback port for each wanted container port of each instance, drawn before its first create, and each kept port it

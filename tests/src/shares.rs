@@ -1,11 +1,12 @@
 //! Database shares (slice S7 of `docs/research/phase-06-plan.md`): a request's structure folder resolved against its app's folder, the steps a
 //! plan takes for each database share over what a driver observed of its roles and its database, the folder those steps apply and the hash its
 //! database's comment holds, and the password each role keeps in the store's record, written before the slice's code from decisions 277, 278,
-//! 286, 328 to 330, 337, 461 to 463, and 546 of `DESIGN.md` section 16 as amended on 2026-11-25.
+//! 286, 328 to 330, 337, 461 to 463, 546, and 549 to 551 of `DESIGN.md` section 16 as amended on 2026-11-25.
 //!
 //! Interface these tests are written against:
 //! - `zirbana_resolver::ShareKind::Database { extensions: BTreeSet<String>, structure: Option<zirbana_catalog::Structure> }`, its `folder` the
-//!   request's folder joined to its app's source folder, read here by its components with each `.` dropped, and its `allow` as stated
+//!   request's folder joined to its app's source folder, or to the definition file's for a source that names none, read here by its components
+//!   with each `.` dropped, and its `allow` as stated
 //! - `zirbana_planner::share::Wanted<'wanted> { owner: &'wanted Owner, spelling: &'wanted str, extensions: &'wanted BTreeSet<String>, folder:
 //!   Option<&'wanted BTreeMap<PathBuf, Vec<u8>>> }`: a database share a request wants, by its spelling inside PostgreSQL (decision 271), and
 //!   where the request states `structure` every file under its folder by its path relative to the folder, as the binary read it
@@ -13,11 +14,14 @@
 //!   `Default`: each role of a share `pg_roles` holds by its name, and its database where `pg_database` holds one (decision 277)
 //! - `zirbana_planner::share::Login::{Passed, Refused, Retired}`, deriving `Debug`, `Clone`, `PartialEq`, and `Eq`: a role that logs in with its
 //!   record's password, one refused on its password, and one `pg_roles` holds with no `rolcanlogin` (decision 461)
-//! - `zirbana_planner::share::Database { comment: Option<String>, related: bool, extensions: BTreeSet<String> }`, deriving `Debug`, `Clone`,
-//!   and `Default`: the comment `shobj_description` reads, whether any relation sits in its schemas, and `pg_extension` of it (decision 462)
+//! - `zirbana_planner::share::Database { owner: String, comment: Option<String>, related: bool, extensions: BTreeSet<String>, public: bool,
+//!   granted: bool }`, deriving `Debug`, `Clone`, and `Default`: `datdba`'s role, the comment `shobj_description` reads, whether any relation
+//!   no extension made sits in its schemas, `pg_extension` of it, whether `PUBLIC` holds a privilege on it, and whether its runtime role holds
+//!   what decisions 329 and 330 grant it from its migrator (decisions 462 and 550)
 //! - `zirbana_planner::share::Step`, deriving `Debug`, `Clone`, `PartialEq`, and `Eq`, with `CreateRole { role }`, `ResetPassword { role }`,
-//!   `EnableLogin { role }`, `Retire { role }`, `CreateDatabase { name, owner }`, `CreateExtension { database, name }`, each field a `String`,
-//!   and `Apply { database: String, files: Vec<(PathBuf, Vec<u8>)>, hash: String }`, the folder's transaction ending with its comment
+//!   `EnableLogin { role }`, carried out as `ALTER ROLE … LOGIN PASSWORD` (461), `Retire { role }`, `CreateDatabase { name, owner }`, `Own {
+//!   database, owner }` (551), `Grant { database, owner }` (550), `CreateExtension { database, name }`, each field a `String`, and `Apply {
+//!   database: String, files: Vec<(PathBuf, Vec<u8>)>, hash: String }`, the folder's transaction ending with its comment
 //! - `zirbana_planner::share::planned(wanted: &[Wanted<'_>], observed: &BTreeMap<String, Observed>) -> Result<Vec<Step>, NEVec<Refusal>>`: the
 //!   steps of one instance's database shares, `observed` holding each share its record holds or a request wants by spelling, a spelling it
 //!   lacks read as nothing observed, every refusal reported together
@@ -26,20 +30,23 @@
 //!   &[Asked<'_>], random: R) -> Record`
 //!
 //! A share's roles are `<spelling>` and, where its request states `structure`, its migrator `<spelling>_owner` (decisions 328 and 329). Steps of
-//! one share run in the order of what each needs: its roles, its database, its extensions, its folder, each kind in byte order of its names
-//! (rule 11 of `STANDARD.md` section 02). Constants left to the code: `STRUCTURE`, `CHANGED`, and `NESTED`, the words of a refused folder, and
-//! `FRAMED`, the hash under one framing of decision 462's "by name and bytes". Tested live in
+//! one share run in the order of what each needs: its roles, its database and its owner, its grants, its extensions, its folder, each kind in
+//! byte order of its names (rule 11 of `STANDARD.md` section 02). Constants the code chose: `Field::Structure`, `CHANGED`, `NESTED`, and `CASED`, the
+//! words of a refused folder and of a file of it no transaction runs, named by its path (decision 337 and open rows 202 and 203 as settled on
+//! 2026-11-25), and `FRAMED`, the hash under one framing of decision 462's "by name and bytes". Tested live in
 //! `live-tests/tests/database_share_holds_its_grants.rs`, described in this suite's report: each statement of decisions 277, 329, and 330 read
 //! back, each login outcome through `PgBouncer`, a retired role refused, and the connection of decision 546 under each `PG*` variable. This
 //! file reads as it does once it sits at `tests/src/shares.rs` with `mod shares;` in `tests/src/lib.rs`.
 
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, btree_set, vec};
 use proptest::option;
-use proptest::prelude::{Just, ProptestConfig, Strategy, TestCaseError, any, prop_assert, prop_assert_eq, prop_assert_ne, prop_oneof, proptest};
+use proptest::prelude::{Just, ProptestConfig, Strategy as _, any, prop_assert, prop_assert_eq, prop_assert_ne, prop_oneof, proptest};
 use proptest::sample::select;
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
@@ -49,19 +56,20 @@ use zirbana_catalog::Structure;
 use zirbana_planner::share::{Database, Login, Observed, Step, Wanted, planned};
 use zirbana_resolver::{ShareKind, resolved};
 use zirbana_store::{Asked, Instance, Record, Share, shared};
-use zirbana_types::{By, Field, Generated, Id, Key, Name, Os, Owner, Refusal, Subject};
+use zirbana_types::{By, Field, Folder, Generated, Id, Key, Name, Os, Owner, Refusal, Rule, Subject};
 
 use crate::document::checked;
-
-/// Field a refused folder names: the request's `structure`; no decision spells it.
-const STRUCTURE: Field = Field::Structure;
 
 /// Word of a folder whose hash differs from the one its database's comment holds, or a database holding a relation and no comment, refused
 /// until step 04 builds the diff tool (decisions 337 and 462); no decision spells it.
 const CHANGED: By = By::Changed;
 
-/// Word of a folder holding a subfolder that holds a `.sql` file, refused at planning (decision 337); no decision spells it.
+/// Word of a `.sql` file inside a subfolder of a folder, refused at planning by its path (decision 337); no decision spells it.
 const NESTED: By = By::Nested;
+
+/// Word of a file whose name ends `.sql` in another case, refused by its path so no SQL is skipped in silence (open row 203, settled on
+/// 2026-11-25); no decision spells it.
+const CASED: By = By::Cased;
 
 /// The SHA-256 of no bytes, the FIPS 180-2 vector `printf '' | shasum -a 256` prints: the hash of a folder holding no `.sql` file under any
 /// framing that writes each file's pieces and nothing else.
@@ -100,6 +108,25 @@ enum Failure {
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("no instance `postgres` in the record")]
     Missing,
+    #[error("the plan applies no folder")]
+    Unapplied,
+    #[error("a generated folder holds fewer than two files")]
+    Unfilled,
+}
+
+/// The files and the hash of a folder's transaction, where a step is one.
+fn transacted(step: Step) -> Option<(Vec<(PathBuf, Vec<u8>)>, String)> {
+    match step {
+        Step::Apply { database: _, files, hash } => Some((files, hash)),
+        Step::CreateRole { role: _ }
+        | Step::ResetPassword { role: _ }
+        | Step::EnableLogin { role: _ }
+        | Step::Retire { role: _ }
+        | Step::CreateDatabase { name: _, owner: _ }
+        | Step::Own { database: _, owner: _ }
+        | Step::Grant { database: _, owner: _ }
+        | Step::CreateExtension { database: _, name: _ } => None,
+    }
 }
 
 /// One request's database share as a row states it: its owner's app and key, its spelling, its extensions, and the files of its folder where
@@ -131,8 +158,11 @@ fn names(of: &[&str]) -> BTreeSet<String> { of.iter().map(|name| (*name).to_owne
 /// What a driver observed of one share: these roles and this database.
 fn seen(roles: Vec<(&str, Login)>, database: Option<Database>) -> Observed { Observed { roles: roles.into_iter().map(|(role, login)| (role.to_owned(), login)).collect(), database } }
 
-/// A database `pg_database` holds, with this comment, a relation or none, and these extensions.
-fn held(comment: Option<&str>, related: bool, extensions: &[&str]) -> Option<Database> { Some(Database { comment: comment.map(str::to_owned), related, extensions: names(extensions) }) }
+/// A database `pg_database` holds under this owner, with this comment, a relation or none, and these extensions, its grants as decisions 277,
+/// 329, and 330 give them.
+fn held(owner: &str, comment: Option<&str>, related: bool, extensions: &[&str]) -> Database {
+    Database { owner: owner.to_owned(), comment: comment.map(str::to_owned), related, extensions: names(extensions), public: false, granted: true }
+}
 
 /// What a driver observed of a share whose every role logs in, over this database.
 fn passed(ask: Ask, database: Option<Database>) -> Observed {
@@ -143,12 +173,15 @@ fn passed(ask: Ask, database: Option<Database>) -> Observed {
 /// The steps of these requests over what was observed of each spelling.
 fn plan_of(asks: &[Ask], observed: Vec<(&str, Observed)>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     let owned = asks.iter().map(|ask| Ok((owner(ask.app, ask.key)?, names(ask.extensions), ask.folder.map(folder)))).collect::<Result<Vec<_>, Refusal>>()?;
-    let wanted = asks.iter().zip(&owned).map(|(ask, (owner, extensions, files))| Wanted { owner, spelling: ask.spelling, extensions, folder: files.as_ref() }).collect::<Vec<_>>();
+    let wanted = iter::zip(asks, &owned).map(|(ask, (owner, extensions, files))| Wanted { owner, spelling: ask.spelling, extensions, folder: files.as_ref() }).collect::<Vec<_>>();
     Ok(planned(&wanted, &observed.into_iter().map(|(spelling, seen)| (spelling.to_owned(), seen)).collect()))
 }
 
 /// A folder's field of this request refused by this word.
-fn refused(ask: Ask, by: By) -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: STRUCTURE, by }) }
+fn refused(ask: Ask, by: By) -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: Field::Structure, by }) }
+
+/// A file of this request's folder, by its path inside the folder, refused by this word.
+fn refused_file(ask: Ask, path: &str, by: By) -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: Field::Sql(path.to_owned()), by }) }
 
 /// `CREATE ROLE "<role>" LOGIN PASSWORD`.
 fn create_role(role: &str) -> Step { Step::CreateRole { role: role.to_owned() } }
@@ -156,14 +189,20 @@ fn create_role(role: &str) -> Step { Step::CreateRole { role: role.to_owned() } 
 /// `ALTER ROLE "<role>" PASSWORD`, which the plan reports.
 fn reset_password(role: &str) -> Step { Step::ResetPassword { role: role.to_owned() } }
 
-/// `ALTER ROLE "<role>" LOGIN`.
+/// `ALTER ROLE "<role>" LOGIN PASSWORD`.
 fn enable_login(role: &str) -> Step { Step::EnableLogin { role: role.to_owned() } }
 
 /// `ALTER ROLE "<role>" NOLOGIN`.
 fn retire(role: &str) -> Step { Step::Retire { role: role.to_owned() } }
 
-/// `CREATE DATABASE "<name>" OWNER "<owner>"` with the grants and default privileges decisions 277, 329, and 330 state.
+/// `CREATE DATABASE "<name>" OWNER "<owner>"`, which leaves `PUBLIC` its `CONNECT` and `TEMPORARY` until its grants.
 fn create_database(name: &str, owner: &str) -> Step { Step::CreateDatabase { name: name.to_owned(), owner: owner.to_owned() } }
+
+/// `ALTER DATABASE "<database>" OWNER TO "<owner>"`.
+fn owned(database: &str, owner: &str) -> Step { Step::Own { database: database.to_owned(), owner: owner.to_owned() } }
+
+/// The grants and default privileges decisions 277, 329, and 330 state for a database under this owner, taken again.
+fn grant(database: &str, owner: &str) -> Step { Step::Grant { database: database.to_owned(), owner: owner.to_owned() } }
 
 /// `CREATE EXTENSION IF NOT EXISTS` of this name, connected to this database.
 fn create_extension(database: &str, name: &str) -> Step { Step::CreateExtension { database: database.to_owned(), name: name.to_owned() } }
@@ -209,11 +248,12 @@ fn databases(text: &str) -> Result<Vec<(BTreeSet<String>, Option<Structure>)>, F
 }
 
 /// A path by its components with each `.` dropped, so `./a/./b` and `a/b` read alike and `a/../b` does not.
-fn components(path: &Path) -> Vec<String> { path.components().filter(|part| *part != Component::CurDir).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect() }
+fn components(path: &Path) -> Vec<OsString> { path.components().filter(|part| *part != Component::CurDir).map(|part| part.as_os_str().to_owned()).collect() }
 
-/// Decisions 337 and 461 with the plan's S7 row: a request's `structure` reaches its resolved share, where `crates/resolver/src/parts.rs:210`
-/// drops it, its folder joined to the folder of its app's source and its hazards as stated, in its word form and its fields form, on each base
-/// whose source names a folder.
+/// Decisions 337, 420, and 461 with the plan's S7 row and open row 202 as settled on 2026-11-25: a request's `structure` reaches its resolved
+/// share, its folder joined to the folder of its app's source and its hazards as stated, in its word form and its fields form, on each base
+/// whose source names a folder, a file server's built folder taking its base's, and from the definition file's folder for an image and a .NET
+/// project, which name none.
 #[rstest]
 #[case::node_package_under_the_word_form(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"structure":"./sql"}"#, &["apps", "portfolio", "sql"], &[])]
 #[case::python_project_under_the_fields_form(
@@ -223,12 +263,51 @@ fn components(path: &Path) -> Vec<String> { path.components().filter(|part| *par
     &["<hazard>"]
 )]
 #[case::rust_crate_beside_its_extensions(r#"{"rust":{"folder":"./crates/api"}}"#, r#"{"extensions":["vector"],"structure":"./migrations"}"#, &["crates", "api", "migrations"], &[])]
+#[case::files_of_no_build(r#"{"files":{"folder":"./site"}}"#, r#"{"structure":"sql"}"#, &["site", "sql"], &[])]
+#[case::files_built_by_a_node_package(r#"{"files":{"folder":"dist","from":{"node":{"folder":"./apps/docs"}}}}"#, r#"{"structure":"sql"}"#, &["apps", "docs", "sql"], &[])]
+#[case::image_from_the_definitions_folder(
+    r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
+    r#"{"structure":"./db/legacy"}"#,
+    &["db", "legacy"],
+    &[]
+)]
+#[case::dotnet_project_from_the_definitions_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#"{"structure":"./apps/api/sql"}"#, &["apps", "api", "sql"], &[])]
 fn a_structure_folder_resolves_against_its_apps_folder(#[case] source: &str, #[case] postgres: &str, #[case] folder: &[&str], #[case] allow: &[&str]) -> Result<(), Failure> {
     let text = document(source, postgres);
-    let got = databases(&text)?.into_iter().map(|(_, structure)| structure.map(|structure| (components(Path::new(&structure.folder)), structure.allow))).collect::<Vec<_>>();
-    let want = vec![Some((folder.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>(), allow.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))];
+    let got = databases(&text)?.into_iter().map(|(_, structure)| structure.map(|structure| (components(&structure.folder), structure.allow))).collect::<Vec<_>>();
+    let want = vec![Some((folder.iter().map(OsString::from).collect::<Vec<_>>(), allow.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))];
     assert_eq!(got, want, "{text}");
     Ok(())
+}
+
+/// Decision 549: a structure folder its app's folder takes outside itself, through a `..` of the app's own folder, is refused at resolve by the
+/// folder it joins to.
+#[test]
+fn a_structure_folder_an_apps_folder_takes_outside_is_refused() -> Result<(), Failure> {
+    let text = document(r#"{"node":{"folder":"../outside"}}"#, r#"{"structure":"./sql"}"#);
+    let got = resolved(&checked(&text)?.map_err(Failure::Every)?, Os::Linux).map(|_| ());
+    assert_eq!(got, Err(NEVec::new(Refusal::Value { rule: Rule::Folder, found: "../outside/./sql".to_owned() })), "{text}");
+    Ok(())
+}
+
+/// Decision 549: a folder inside its app's folder is kept as written, through `.` and its own folders alike.
+#[rstest]
+#[case::its_own_name("sql")]
+#[case::from_here("./sql")]
+#[case::folders_down_through_here("db/./schema/v1")]
+fn a_folder_inside_its_apps_folder_is_kept(#[case] folder: &str) -> Result<(), Refusal> {
+    assert_eq!(Folder::try_from(PathBuf::from(folder))?.as_os_str(), folder, "decision 549: {folder}");
+    Ok(())
+}
+
+/// Decision 549: a folder from `/`, above its app's folder, or through `..` anywhere, is refused as written.
+#[rstest]
+#[case::from_the_root("/srv/sql")]
+#[case::above_its_app("../sql")]
+#[case::parent_alone("..")]
+#[case::through_a_parent_inside("sql/../schema")]
+fn a_folder_outside_its_apps_folder_is_refused_as_written(#[case] folder: &str) {
+    assert_eq!(Folder::try_from(PathBuf::from(folder)), Err(Refusal::Value { rule: Rule::Folder, found: folder.to_owned() }), "decision 549: {folder}");
 }
 
 /// Decisions 277 and 328: a request stating no `structure` resolves to a share holding none, beside the extensions it states.
@@ -256,8 +335,8 @@ fn a_request_stating_no_structure_resolves_to_none_beside_its_extensions() -> Re
 #[case::a_folder_of_no_sql_file(&[("README.md", "# notes\n")], &[])]
 fn a_folder_applies_its_sql_files_in_byte_order_of_names(#[case] files: &'static [(&'static str, &'static str)], #[case] applied: &[(&str, &str)]) -> Result<(), Refusal> {
     let ask = Ask { folder: Some(files), ..PORTFOLIO };
-    let got = plan_of(&[ask], vec![(ask.spelling, passed(ask, held(None, false, &["vector"])))])?;
-    let got = got.map(|steps| steps.into_iter().filter_map(|step| if let Step::Apply { files, .. } = step { Some(files) } else { None }).collect::<Vec<_>>());
+    let got = plan_of(&[ask], vec![(ask.spelling, passed(ask, Some(held("portfolio_db_owner", None, false, &["vector"]))))])?;
+    let got = got.map(|steps| steps.into_iter().filter_map(transacted).map(|(ran, _)| ran).collect::<Vec<_>>());
     let want = applied.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect::<Vec<_>>();
     assert_eq!(got, Ok(vec![want]), "one transaction over {files:?}");
     Ok(())
@@ -275,7 +354,7 @@ fn a_folder_applies_its_sql_files_in_byte_order_of_names(#[case] files: &'static
 fn a_folder_hashes_its_sql_files_by_name_and_bytes(#[case] files: &'static [(&'static str, &'static str)], #[case] hash: &str) -> Result<(), Refusal> {
     let ask = Ask { folder: Some(files), ..PORTFOLIO };
     let got = plan_of(&[ask], vec![])?;
-    let got = got.map(|steps| steps.into_iter().filter_map(|step| if let Step::Apply { hash, .. } = step { Some(hash) } else { None }).collect::<Vec<_>>());
+    let got = got.map(|steps| steps.into_iter().filter_map(transacted).map(|(_, written)| written).collect::<Vec<_>>());
     assert_eq!(got, Ok(vec![hash.to_owned()]), "the comment over {files:?}");
     Ok(())
 }
@@ -287,51 +366,97 @@ fn a_file_holding_the_next_files_name_hashes_apart_from_the_two_files() -> Resul
     let hash = |files: &'static [(&'static str, &'static str)]| -> Result<Vec<String>, Refusal> {
         let ask = Ask { folder: Some(files), ..PORTFOLIO };
         let steps = plan_of(&[ask], vec![])?.unwrap_or_default();
-        Ok(steps.into_iter().filter_map(|step| if let Step::Apply { hash, .. } = step { Some(hash) } else { None }).collect())
+        Ok(steps.into_iter().filter_map(transacted).map(|(_, written)| written).collect())
     };
     let (one, two) = (hash(&[("a.sql", "select 1;b.sqlselect 2;")])?, hash(&[("a.sql", "select 1;"), ("b.sql", "select 2;")])?);
     assert!(one.len() == 1 && two.len() == 1 && one != two, "one hash each, apart: {one:?} and {two:?}");
     Ok(())
 }
 
-/// Decision 337: a folder holding a subfolder that holds a `.sql` file is refused at planning, at any depth, over a fresh database and over one
-/// its comment matches alike, since such a file would be skipped in silence.
+/// Decision 337 and open row 203 as settled on 2026-11-25: a `.sql` file inside a subfolder of a folder, at any depth, and a file whose name ends
+/// `.sql` in another case, are each refused at planning by their path, over a fresh database and over one its comment matches alike, since no
+/// transaction would run them and they would be skipped in silence.
 #[rstest]
-#[case::one_deep_over_a_fresh_database(&[("001_init.sql", "select 1;\n"), ("old/000_seed.sql", "select 0;\n")], None)]
-#[case::two_deep_over_a_fresh_database(&[("001_init.sql", "select 1;\n"), ("archive/2026/000_seed.sql", "select 0;\n")], None)]
-#[case::one_deep_beside_no_other_file_over_a_matching_database(&[("old/000_seed.sql", "select 0;\n")], Some(EMPTY))]
-fn a_folder_holding_a_subfolder_of_sql_is_refused_at_planning(#[case] files: &'static [(&'static str, &'static str)], #[case] comment: Option<&str>) -> Result<(), Refusal> {
+#[case::one_deep_over_a_fresh_database(&[("001_init.sql", "select 1;\n"), ("old/000_seed.sql", "select 0;\n")], None, "old/000_seed.sql", NESTED)]
+#[case::two_deep_over_a_fresh_database(&[("001_init.sql", "select 1;\n"), ("archive/2026/000_seed.sql", "select 0;\n")], None, "archive/2026/000_seed.sql", NESTED)]
+#[case::one_deep_beside_no_other_file_over_a_matching_database(&[("old/000_seed.sql", "select 0;\n")], Some(EMPTY), "old/000_seed.sql", NESTED)]
+#[case::upper_case_beside_a_lower_case_file(&[("001_init.sql", "select 1;\n"), ("002_index.SQL", "select 2;\n")], None, "002_index.SQL", CASED)]
+#[case::mixed_case_alone_over_a_matching_database(&[("001_init.Sql", "select 1;\n")], Some(EMPTY), "001_init.Sql", CASED)]
+#[case::mixed_case_inside_a_subfolder(&[("001_init.sql", "select 1;\n"), ("old/000_seed.sQL", "select 0;\n")], None, "old/000_seed.sQL", CASED)]
+fn a_sql_file_no_transaction_runs_is_refused_by_its_path(
+    #[case] files: &'static [(&'static str, &'static str)],
+    #[case] comment: Option<&str>,
+    #[case] path: &str,
+    #[case] by: By,
+) -> Result<(), Refusal> {
     let ask = Ask { folder: Some(files), ..PORTFOLIO };
-    let got = plan_of(&[ask], vec![(ask.spelling, seen(vec![], comment.and_then(|comment| held(Some(comment), true, &["vector"]))))])?;
-    assert_refused(&got, &[refused(ask, NESTED)?], &format!("{files:?}"));
+    let got = plan_of(&[ask], vec![(ask.spelling, seen(vec![], comment.map(|comment| held("portfolio_db_owner", Some(comment), true, &["vector"]))))])?;
+    assert_refused(&got, &[refused_file(ask, path, by)?], &format!("{files:?}"));
     Ok(())
 }
 
 // --- [DATABASE]
 
-/// Decisions 277, 328 to 330, and 462: a share whose roles log in takes, over its observed database, what its database lacks: a database
-/// missing is made under its owner, the migrator where the request states `structure`, an extension `pg_extension` lacks is created and none
-/// dropped, and a folder applies to a database made fresh or to one holding no comment and no relation, a failed folder's; a database whose
-/// comment matches takes nothing, holding a relation or none.
+/// Decisions 277, 328 to 330, 462, 550, and 551: a share whose roles log in takes, over its observed database, what its database lacks: a
+/// database missing is made under its owner, the migrator where the request states `structure`, a fresh one under another owner is given to its
+/// owner, a structured one whose runtime role lacks its grants or any one on which `PUBLIC` holds a privilege takes its grants again, an
+/// extension `pg_extension` lacks is created and none dropped, and a folder applies to a database made fresh or to one holding no comment and no
+/// relation, a failed folder's; a database whose comment matches takes nothing, holding a relation or none.
 #[rstest]
 #[case::structured_database_missing(
     PORTFOLIO,
     None,
-    vec![create_database("portfolio_db", "portfolio_db_owner"), create_extension("portfolio_db", "vector"), apply("portfolio_db", &SAMPLE, FRAMED)]
+    vec![
+        create_database("portfolio_db", "portfolio_db_owner"),
+        grant("portfolio_db", "portfolio_db_owner"),
+        create_extension("portfolio_db", "vector"),
+        apply("portfolio_db", &SAMPLE, FRAMED)
+    ]
 )]
-#[case::empty_database_with_no_comment_and_no_relation(PORTFOLIO, held(None, false, &[]), vec![create_extension("portfolio_db", "vector"), apply("portfolio_db", &SAMPLE, FRAMED)])]
-#[case::empty_database_holding_its_extension(PORTFOLIO, held(None, false, &["vector"]), vec![apply("portfolio_db", &SAMPLE, FRAMED)])]
-#[case::matching_comment_over_relations(PORTFOLIO, held(Some(FRAMED), true, &["vector"]), vec![])]
-#[case::matching_comment_over_no_relation(PORTFOLIO, held(Some(FRAMED), false, &["vector"]), vec![])]
-#[case::matching_comment_lacking_an_extension_asked_since(PORTFOLIO, held(Some(FRAMED), true, &[]), vec![create_extension("portfolio_db", "vector")])]
-#[case::matching_comment_holding_an_extension_no_longer_asked(PORTFOLIO, held(Some(FRAMED), true, &["vector", "pg_trgm"]), vec![])]
-#[case::unstructured_database_missing(SHOP, None, vec![create_database("shop_db", "shop_db")])]
-#[case::unstructured_database_holding_relations(SHOP, held(None, true, &[]), vec![])]
-#[case::unstructured_database_holding_none(SHOP, held(None, false, &[]), vec![])]
+#[case::empty_database_with_no_comment_and_no_relation(
+    PORTFOLIO,
+    Some(held("portfolio_db_owner", None, false, &[])),
+    vec![create_extension("portfolio_db", "vector"), apply("portfolio_db", &SAMPLE, FRAMED)]
+)]
+#[case::empty_database_holding_its_extension(PORTFOLIO, Some(held("portfolio_db_owner", None, false, &["vector"])), vec![apply("portfolio_db", &SAMPLE, FRAMED)])]
+#[case::matching_comment_over_relations(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), true, &["vector"])), vec![])]
+#[case::matching_comment_over_no_relation(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), false, &["vector"])), vec![])]
+#[case::matching_comment_lacking_an_extension_asked_since(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), true, &[])), vec![create_extension("portfolio_db", "vector")])]
+#[case::matching_comment_holding_an_extension_no_longer_asked(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), true, &["vector", "pg_trgm"])), vec![])]
+#[case::unstructured_database_missing(SHOP, None, vec![create_database("shop_db", "shop_db"), grant("shop_db", "shop_db")])]
+#[case::unstructured_database_holding_relations(SHOP, Some(held("shop_db", None, true, &[])), vec![])]
+#[case::unstructured_database_holding_none(SHOP, Some(held("shop_db", None, false, &[])), vec![])]
+#[case::unstructured_database_holding_relations_under_its_former_migrator(SHOP, Some(held("shop_db_owner", None, true, &[])), vec![])]
+#[case::fresh_database_of_its_runtime_role_gaining_structure(
+    PORTFOLIO,
+    Some(Database { owner: "portfolio_db".to_owned(), comment: None, related: false, extensions: BTreeSet::new(), public: false, granted: false }),
+    vec![owned("portfolio_db", "portfolio_db_owner"), grant("portfolio_db", "portfolio_db_owner"), create_extension("portfolio_db", "vector"), apply("portfolio_db", &SAMPLE, FRAMED)]
+)]
+#[case::fresh_database_of_its_migrator_losing_structure(SHOP, Some(held("shop_db_owner", None, false, &[])), vec![owned("shop_db", "shop_db")])]
+#[case::structured_runtime_role_lacking_its_grants(
+    PORTFOLIO,
+    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: false, granted: false }),
+    vec![grant("portfolio_db", "portfolio_db_owner")]
+)]
+#[case::public_holding_a_privilege_on_a_structured_database(
+    PORTFOLIO,
+    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: true, granted: true }),
+    vec![grant("portfolio_db", "portfolio_db_owner")]
+)]
+#[case::public_holding_a_privilege_on_an_unstructured_database(
+    SHOP,
+    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: true, granted: false }),
+    vec![grant("shop_db", "shop_db")]
+)]
+#[case::unstructured_database_whose_runtime_role_holds_no_migrators_grants(
+    SHOP,
+    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: false, granted: false }),
+    vec![]
+)]
 #[case::extensions_in_byte_order(
     Ask { extensions: &["vector", "hstore", "pg_trgm"], ..SHOP },
     None,
-    vec![create_database("shop_db", "shop_db"), create_extension("shop_db", "hstore"), create_extension("shop_db", "pg_trgm"), create_extension("shop_db", "vector")]
+    vec![create_database("shop_db", "shop_db"), grant("shop_db", "shop_db"), create_extension("shop_db", "hstore"), create_extension("shop_db", "pg_trgm"), create_extension("shop_db", "vector")]
 )]
 fn a_share_takes_what_its_database_lacks(#[case] ask: Ask, #[case] database: Option<Database>, #[case] want: Vec<Step>) -> Result<(), Refusal> {
     let context = format!("`{}` over {database:?}", ask.spelling);
@@ -344,10 +469,10 @@ fn a_share_takes_what_its_database_lacks(#[case] ask: Ask, #[case] database: Opt
 /// one holding a relation and no comment, and one whose request dropped `structure` while its comment stays, are refused by the request's
 /// owner, and none takes a step.
 #[rstest]
-#[case::other_comment_over_no_relation(PORTFOLIO, held(Some(OTHER), false, &["vector"]))]
-#[case::other_comment_over_relations(PORTFOLIO, held(Some(OTHER), true, &["vector"]))]
-#[case::no_comment_over_relations(PORTFOLIO, held(None, true, &["vector"]))]
-#[case::structure_dropped_while_its_comment_stays(Ask { app: "portfolio", key: "db", spelling: "portfolio_db", ..SHOP }, held(Some(FRAMED), true, &[]))]
+#[case::other_comment_over_no_relation(PORTFOLIO, Some(held("portfolio_db_owner", Some(OTHER), false, &["vector"])))]
+#[case::other_comment_over_relations(PORTFOLIO, Some(held("portfolio_db_owner", Some(OTHER), true, &["vector"])))]
+#[case::no_comment_over_relations(PORTFOLIO, Some(held("portfolio_db_owner", None, true, &["vector"])))]
+#[case::structure_dropped_while_its_comment_stays(Ask { app: "portfolio", key: "db", spelling: "portfolio_db", ..SHOP }, Some(held("portfolio_db_owner", Some(FRAMED), true, &[])))]
 fn a_folder_changed_over_its_database_is_refused_by_its_owner(#[case] ask: Ask, #[case] database: Option<Database>) -> Result<(), Refusal> {
     let context = format!("`{}` over {database:?}", ask.spelling);
     let got = plan_of(&[ask], vec![(ask.spelling, passed(ask, database))])?;
@@ -357,8 +482,9 @@ fn a_folder_changed_over_its_database_is_refused_by_its_owner(#[case] ask: Ask, 
 
 // --- [ROLES]
 
-/// Decisions 328, 329, 461, and 463: each role of a share takes what its login lacks, made where `pg_roles` lacks it, its password reset where
-/// its login is refused, its login enabled where it is retired and its share asked again, and nothing where it logs in.
+/// Decisions 328, 329, 461, 463, and 551: each role of a share takes what its login lacks, made where `pg_roles` lacks it, its password reset
+/// where its login is refused, its login enabled where it is retired and its share asked again, and nothing where it logs in, and a migrator no
+/// `structure` wants is retired where it can still log in.
 #[rstest]
 #[case::role_missing(SHOP, vec![], vec![create_role("shop_db")])]
 #[case::role_logging_in(SHOP, vec![("shop_db", Login::Passed)], vec![])]
@@ -366,8 +492,11 @@ fn a_folder_changed_over_its_database_is_refused_by_its_owner(#[case] ask: Ask, 
 #[case::retired_and_asked_again(SHOP, vec![("shop_db", Login::Retired)], vec![enable_login("shop_db")])]
 #[case::migrator_refused_beside_a_runtime_role_logging_in(PORTFOLIO, vec![("portfolio_db", Login::Passed), ("portfolio_db_owner", Login::Refused)], vec![reset_password("portfolio_db_owner")])]
 #[case::runtime_role_retired_and_migrator_missing(PORTFOLIO, vec![("portfolio_db", Login::Retired)], vec![enable_login("portfolio_db"), create_role("portfolio_db_owner")])]
+#[case::migrator_no_structure_wants_logging_in(SHOP, vec![("shop_db", Login::Passed), ("shop_db_owner", Login::Passed)], vec![retire("shop_db_owner")])]
+#[case::migrator_no_structure_wants_refused(SHOP, vec![("shop_db", Login::Passed), ("shop_db_owner", Login::Refused)], vec![retire("shop_db_owner")])]
+#[case::migrator_no_structure_wants_retired(SHOP, vec![("shop_db", Login::Passed), ("shop_db_owner", Login::Retired)], vec![])]
 fn a_role_takes_what_its_login_lacks(#[case] ask: Ask, #[case] roles: Vec<(&str, Login)>, #[case] want: Vec<Step>) -> Result<(), Refusal> {
-    let database = if ask.folder.is_some() { held(Some(FRAMED), true, &["vector"]) } else { held(None, true, &[]) };
+    let database = if ask.folder.is_some() { Some(held("portfolio_db_owner", Some(FRAMED), true, &["vector"])) } else { Some(held("shop_db", None, true, &[])) };
     let context = format!("`{}` holding {roles:?}", ask.spelling);
     let got = plan_of(&[ask], vec![(ask.spelling, seen(roles, database))])?;
     assert_eq!(got, Ok(want), "{context}");
@@ -385,6 +514,7 @@ fn a_share_of_which_nothing_is_observed_takes_every_step_in_order(#[case] observ
         create_role("portfolio_db"),
         create_role("portfolio_db_owner"),
         create_database("portfolio_db", "portfolio_db_owner"),
+        grant("portfolio_db", "portfolio_db_owner"),
         create_extension("portfolio_db", "vector"),
         apply("portfolio_db", &SAMPLE, FRAMED),
     ];
@@ -405,7 +535,7 @@ fn a_share_of_which_nothing_is_observed_takes_every_step_in_order(#[case] observ
 #[case::structured_with_both_logging_in(vec![("old_db", Login::Passed), ("old_db_owner", Login::Passed)], &[retire("old_db"), retire("old_db_owner")])]
 fn a_share_no_request_asks_is_retired_and_keeps_its_database(#[case] roles: Vec<(&str, Login)>, #[case] want: &[Step]) -> Result<(), Refusal> {
     let context = format!("`old_db` holding {roles:?}");
-    let got = plan_of(&[], vec![("old_db", seen(roles, held(Some(FRAMED), true, &["vector"])))])?;
+    let got = plan_of(&[], vec![("old_db", seen(roles, Some(held("old_db_owner", Some(FRAMED), true, &["vector"]))))])?;
     assert_steps(&got, want, &context);
     Ok(())
 }
@@ -418,12 +548,12 @@ fn shares_asked_and_retired_plan_together() -> Result<(), Refusal> {
     let got = plan_of(
         &[SHOP, PORTFOLIO, fresh],
         vec![
-            ("shop_db", seen(vec![("shop_db", Login::Retired)], held(None, true, &[]))),
-            ("portfolio_db", seen(vec![("portfolio_db", Login::Passed), ("portfolio_db_owner", Login::Passed)], held(Some(FRAMED), true, &["vector"]))),
-            ("old_db", seen(vec![("old_db", Login::Passed)], held(None, true, &[]))),
+            ("shop_db", seen(vec![("shop_db", Login::Retired)], Some(held("shop_db", None, true, &[])))),
+            ("portfolio_db", seen(vec![("portfolio_db", Login::Passed), ("portfolio_db_owner", Login::Passed)], Some(held("portfolio_db_owner", Some(FRAMED), true, &["vector"])))),
+            ("old_db", seen(vec![("old_db", Login::Passed)], Some(held("old_db", None, true, &[])))),
         ],
     )?;
-    assert_steps(&got, &[enable_login("shop_db"), retire("old_db"), create_role("blog_db"), create_database("blog_db", "blog_db")], "four shares of one instance");
+    assert_steps(&got, &[enable_login("shop_db"), retire("old_db"), create_role("blog_db"), create_database("blog_db", "blog_db"), grant("blog_db", "blog_db")], "four shares of one instance");
     Ok(())
 }
 
@@ -439,94 +569,17 @@ fn every_refused_folder_of_an_instance_is_reported_together() -> Result<(), Refu
     );
     let got = plan_of(
         &[changed, SHOP, related, nested],
-        vec![("a_db", passed(changed, held(Some(OTHER), true, &["vector"]))), ("b_db", passed(related, held(None, true, &["vector"]))), ("c_db", passed(nested, None))],
+        vec![
+            ("a_db", passed(changed, Some(held("a_db_owner", Some(OTHER), true, &["vector"])))),
+            ("b_db", passed(related, Some(held("b_db_owner", None, true, &["vector"])))),
+            ("c_db", passed(nested, None)),
+        ],
     )?;
-    assert_refused(&got, &[refused(changed, CHANGED)?, refused(related, CHANGED)?, refused(nested, NESTED)?], "three refused folders beside `shop_db`");
+    assert_refused(&got, &[refused(changed, CHANGED)?, refused(related, CHANGED)?, refused_file(nested, "old/001.sql", NESTED)?], "three refused folders beside `shop_db`");
     Ok(())
 }
 
 // --- [PROPERTIES]
-
-/// Folders a generated share states: `SAMPLE`, one file making a table, and one holding no `.sql` file.
-const FOLDERS: [&[(&str, &str)]; 3] = [&SAMPLE, &[("001.sql", "create table item (id int);\n")], &[("README.md", "# none yet\n")]];
-
-/// Extensions a generated share asks or a generated database holds.
-const EXTENSIONS: [&str; 3] = ["hstore", "pg_trgm", "vector"];
-
-/// What a generated share's database holds: which comment, `None`, its folder's hash, or `OTHER`, whether a relation sits in it, and its
-/// extensions.
-type Kept = (usize, bool, BTreeSet<&'static str>);
-
-/// One generated share: whether a request asks it, which of `FOLDERS` it states where it states one, its extensions, the logins of its runtime
-/// role and of its migrator, and its database.
-#[derive(Debug, Clone)]
-struct Seeded {
-    asked: bool,
-    folder: Option<usize>,
-    extensions: BTreeSet<&'static str>,
-    runtime: Option<Login>,
-    migrator: Option<Login>,
-    database: Option<Kept>,
-}
-
-/// A role's login, or `None` where `pg_roles` lacks it.
-fn logins() -> impl Strategy<Value = Option<Login>> { option::of(prop_oneof![Just(Login::Passed), Just(Login::Refused), Just(Login::Retired)]) }
-
-/// Shares of one instance by app name, each spelled `<app>_db`, one to four, the state of an asked share's database one a plan accepts: none, or
-/// for a folder no comment over no relation or its folder's hash over either, and for no folder no comment over either.
-fn instance_shares() -> impl Strategy<Value = BTreeMap<String, Seeded>> {
-    let extensions = || btree_set(select(EXTENSIONS.to_vec()), 0..=3);
-    let share = (any::<bool>(), option::of(0..FOLDERS.len()), extensions(), logins(), logins(), option::of((0..3_usize, any::<bool>(), extensions())));
-    let share = share.prop_map(|(asked, folder, extensions, runtime, migrator, database)| {
-        let database = database.map(|(comment, related, held)| match (asked, folder) {
-            (false, _) => (comment, related, held),
-            (true, Some(_)) if comment == 1 => (1, related, held),
-            (true, Some(_)) => (0, false, held),
-            (true, None) => (0, related, held),
-        });
-        Seeded { asked, folder, extensions, runtime, migrator, database }
-    });
-    btree_map("[a-z]{1,4}", share, 1..=4)
-}
-
-/// The hash a fresh plan of a share stating this folder writes as its database's comment.
-fn hash_of(files: &'static [(&'static str, &'static str)]) -> Result<String, TestCaseError> {
-    let steps = plan_of(&[Ask { folder: Some(files), ..PORTFOLIO }], vec![])?.map_err(|refused| TestCaseError::fail(format!("{refused:?}")))?;
-    steps.into_iter().find_map(|step| if let Step::Apply { hash, .. } = step { Some(hash) } else { None }).ok_or_else(|| TestCaseError::fail("no folder applied"))
-}
-
-/// What a server holds once a plan's steps ran, by role and by database, each role a step touched logging in with its record's password and
-/// each retired one refused at login, each folder leaving its hash and a relation where it applied a file.
-fn ran(mut roles: BTreeMap<String, Login>, mut databases: BTreeMap<String, Database>, steps: &[Step]) -> (BTreeMap<String, Login>, BTreeMap<String, Database>) {
-    for step in steps {
-        match step {
-            Step::CreateRole { role } | Step::ResetPassword { role } | Step::EnableLogin { role } => {
-                roles.insert(role.clone(), Login::Passed);
-            }
-            Step::Retire { role } => {
-                roles.insert(role.clone(), Login::Retired);
-            }
-            Step::CreateDatabase { name, owner: _ } => {
-                databases.insert(name.clone(), Database::default());
-            }
-            Step::CreateExtension { database, name } => {
-                databases.entry(database.clone()).or_default().extensions.insert(name.clone());
-            }
-            Step::Apply { database, files, hash } => {
-                let held = databases.entry(database.clone()).or_default();
-                held.comment = Some(hash.clone());
-                held.related |= !files.is_empty();
-            }
-        }
-    }
-    (roles, databases)
-}
-
-/// Each role of a share a plan reads: an asked share's own, and both an unasked share may hold.
-fn roles_of(spelling: &str, share: &Seeded) -> Vec<String> {
-    let migrator = !share.asked || share.folder.is_some();
-    [Some(spelling.to_owned()), migrator.then(|| format!("{spelling}_owner"))].into_iter().flatten().collect()
-}
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
@@ -539,13 +592,11 @@ proptest! {
         other in vec(any::<u8>(), 0..24),
         flipped in 1..=u8::MAX,
     ) {
-        let hashed = |files: &BTreeMap<String, Vec<u8>>| -> Result<String, TestCaseError> {
-            let owner = owner("portfolio", "db")?;
-            let folder = files.iter().map(|(path, bytes)| (PathBuf::from(path), bytes.clone())).collect::<BTreeMap<_, _>>();
-            let extensions = BTreeSet::new();
+        let (owner, extensions) = (owner("portfolio", "db")?, BTreeSet::new());
+        let hashed = |stated: &BTreeMap<String, Vec<u8>>| -> Result<String, Failure> {
+            let folder = stated.iter().map(|(path, bytes)| (PathBuf::from(path), bytes.clone())).collect::<BTreeMap<_, _>>();
             let steps = planned(&[Wanted { owner: &owner, spelling: "portfolio_db", extensions: &extensions, folder: Some(&folder) }], &BTreeMap::new());
-            let steps = steps.map_err(|refused| TestCaseError::fail(format!("{refused:?}")))?;
-            steps.into_iter().find_map(|step| if let Step::Apply { hash, .. } = step { Some(hash) } else { None }).ok_or_else(|| TestCaseError::fail("no folder applied"))
+            steps.map_err(Failure::Every)?.into_iter().find_map(transacted).map(|(_, hash)| hash).ok_or(Failure::Unapplied)
         };
         let sql = files.iter().map(|(name, bytes)| (format!("{name}.sql"), bytes.clone())).collect::<BTreeMap<_, _>>();
         let first = hashed(&sql)?;
@@ -553,82 +604,138 @@ proptest! {
         let mut beside = sql.clone();
         beside.insert("README.md".to_owned(), other.clone());
         beside.insert("docs/notes.md".to_owned(), other);
-        prop_assert_eq!(hashed(&beside)?, first.clone(), "a file of another kind and a subfolder of none leave the hash");
-        let (name, bytes) = sql.iter().next().map(|(name, bytes)| (name.clone(), bytes.clone())).ok_or_else(|| TestCaseError::fail("no file"))?;
+        prop_assert_eq!(hashed(&beside)?, first.as_str(), "a file of another kind and a subfolder of none leave the hash");
+        let (name, bytes) = sql.first_key_value().map(|(name, bytes)| (name.clone(), bytes.clone())).ok_or(Failure::Unfilled)?;
         let mut changed = sql.clone();
         changed.insert(name.clone(), bytes.iter().enumerate().map(|(at, byte)| if at == 0 { byte ^ flipped } else { *byte }).collect());
-        prop_assert_ne!(hashed(&changed)?, first.clone(), "one byte of `{}` changed", name);
+        prop_assert_ne!(hashed(&changed)?, first.as_str(), "one byte of `{}` changed", name);
         let mut renamed = sql.clone();
         renamed.remove(&name);
         renamed.insert(format!("-{name}"), bytes);
-        prop_assert_ne!(hashed(&renamed)?, first.clone(), "`{}` renamed", name);
+        prop_assert_ne!(hashed(&renamed)?, first.as_str(), "`{}` renamed", name);
         let mut moved = sql.clone();
         let mut order = sql.keys().cloned();
-        let (one, two) = (order.next().unwrap_or_default(), order.next().unwrap_or_default());
+        let (one, two) = (order.next().ok_or(Failure::Unfilled)?, order.next().ok_or(Failure::Unfilled)?);
         if let Some(byte) = moved.get_mut(&one).and_then(Vec::pop) {
             moved.entry(two.clone()).or_default().insert(0, byte);
         }
         prop_assert_ne!(hashed(&moved)?, first, "a byte moved from `{}` to `{}`", one, two);
     }
 
-    /// Decisions 278, 329, 337, 461, 462, and 463 over any shares of one instance whose databases a plan accepts: the plan refuses none, an asked
-    /// share takes no `Retire` and an unasked one nothing else, each share's steps run its roles, its database, its extensions, then its folder,
-    /// and a second plan over what the steps left takes nothing, since each `ALTER ROLE … PASSWORD` writes a new salt.
+    /// Decisions 278, 329, 337, 461 to 463, 550, and 551 over any shares of one instance whose databases a plan accepts: the plan refuses none, an
+    /// asked share retires its migrator alone where it states no `structure` and an unasked one takes nothing but `Retire`, each share's steps
+    /// run its roles, its database and owner, its grants, its extensions, then its folder, and a second plan over what the steps left takes
+    /// nothing, since each `ALTER ROLE … PASSWORD` writes a new salt.
+    ///
+    /// Each share is spelled `<app>_db`: whether a request asks it, the folder it states, `SAMPLE`, one file making a table, or one holding no
+    /// `.sql` file, its extensions, the logins of its runtime role and of its migrator, and its database: which comment, none, its folder's hash,
+    /// or `OTHER`, whether a relation sits in it, its extensions, whether its migrator owns it, whether `PUBLIC` holds a privilege on it, and
+    /// whether its runtime role holds its grants, an asked share's database one a plan accepts.
     #[test]
-    fn a_second_plan_over_what_the_first_left_takes_nothing(shares in instance_shares()) {
-        let mut hashes = BTreeMap::new();
-        for (index, files) in FOLDERS.into_iter().enumerate() {
-            hashes.insert(index, hash_of(files)?);
-        }
+    fn a_second_plan_over_what_the_first_left_takes_nothing(shares in {
+        let logins = || option::of(prop_oneof![Just(Login::Passed), Just(Login::Refused), Just(Login::Retired)]);
+        let named = || btree_set(select(vec!["hstore", "pg_trgm", "vector"]), 0..=3);
+        let folders: Vec<&'static [(&'static str, &'static str)]> = vec![&SAMPLE, &[("001.sql", "create table item (id int);\n")], &[("README.md", "# none yet\n")]];
+        let kept = (0..3_usize, any::<bool>(), named(), any::<bool>(), any::<bool>(), any::<bool>());
+        let share = (any::<bool>(), option::of(select(folders)), named(), logins(), logins(), option::of(kept));
+        let share = share.prop_map(|(asked, folder, extensions, runtime, migrator, database)| {
+            let database = database.map(|(comment, related, held, owned, public, granted)| match (asked, folder) {
+                (false, _) => (comment, related, held, owned, public, granted),
+                (true, Some(_)) if comment == 1 => (1, related, held, owned, public, granted),
+                (true, Some(_)) => (0, false, held, owned, public, granted),
+                (true, None) => (0, related, held, owned, public, granted),
+            });
+            (asked, folder, extensions, [runtime, migrator], database)
+        });
+        btree_map("[a-z]{1,4}", share, 1..=4)
+    }) {
+        let both = |spelling: &str| [spelling.to_owned(), format!("{spelling}_owner")];
         let mut roles = BTreeMap::new();
         let mut databases = BTreeMap::new();
-        for (app, share) in &shares {
+        for (app, (_, folder, _, logins, database)) in &shares {
             let spelling = format!("{app}_db");
-            let logins = [share.runtime, share.migrator];
-            roles.extend(roles_of(&spelling, share).into_iter().zip(logins).filter_map(|(role, login)| Some((role, login?))));
-            if let Some((comment, related, extensions)) = &share.database {
-                let comment = match (*comment, share.folder) {
+            roles.extend(iter::zip(both(&spelling), *logins).filter_map(|(role, login)| Some((role, login?))));
+            if let Some((comment, related, extensions, owned, public, granted)) = database {
+                let planned_fresh = folder.map(|files| plan_of(&[Ask { folder: Some(files), ..PORTFOLIO }], vec![])).transpose()?.transpose().map_err(Failure::Every)?;
+                let hash = planned_fresh.map(|steps| steps.into_iter().find_map(transacted).map(|(_, written)| written).ok_or(Failure::Unapplied)).transpose()?;
+                let comment = match (*comment, hash) {
                     (0, _) => None,
-                    (1, Some(folder)) => hashes.get(&folder).cloned(),
-                    _ => Some(OTHER.to_owned()),
+                    (1, Some(hash)) => Some(hash),
+                    (_, _) => Some(OTHER.to_owned()),
                 };
-                databases.insert(spelling, Database { comment, related: *related, extensions: extensions.iter().map(|name| (*name).to_owned()).collect() });
+                let owner = if *owned { format!("{spelling}_owner") } else { spelling.clone() };
+                let extensions = extensions.iter().map(|name| (*name).to_owned()).collect();
+                databases.insert(spelling, Database { owner, comment, related: *related, extensions, public: *public, granted: *granted });
             }
         }
         let owners = shares.keys().map(|app| owner(app, "db")).collect::<Result<Vec<_>, Refusal>>()?;
-        let asks = shares.iter().zip(&owners).filter(|((_, share), _)| share.asked).map(|((app, share), owner)| {
-            let extensions = share.extensions.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
-            (owner, format!("{app}_db"), extensions, share.folder.and_then(|index| FOLDERS.get(index)).copied().map(folder))
+        let asks = iter::zip(&shares, &owners).filter(|((_, (asked, ..)), _)| *asked).map(|((app, (_, folder, extensions, _, _)), owner)| {
+            let extensions = extensions.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+            (owner, format!("{app}_db"), extensions, folder.map(self::folder))
         }).collect::<Vec<_>>();
         let wanted = asks.iter().map(|(owner, spelling, extensions, files)| Wanted { owner, spelling, extensions, folder: files.as_ref() }).collect::<Vec<_>>();
-        let observe = |roles: &BTreeMap<String, Login>, databases: &BTreeMap<String, Database>| -> BTreeMap<String, Observed> {
-            shares.iter().map(|(app, share)| {
+        let observe = |logins: &BTreeMap<String, Login>, made: &BTreeMap<String, Database>| -> BTreeMap<String, Observed> {
+            shares.keys().map(|app| {
                 let spelling = format!("{app}_db");
-                let held = roles_of(&spelling, share).into_iter().filter_map(|role| roles.get(&role).copied().map(|login| (role, login))).collect();
-                let database = databases.get(&spelling).cloned();
+                let held = both(&spelling).into_iter().filter_map(|role| logins.get(&role).copied().map(|login| (role, login))).collect();
+                let database = made.get(&spelling).cloned();
                 (spelling, Observed { roles: held, database })
             }).collect()
         };
-        let first = planned(&wanted, &observe(&roles, &databases)).map_err(|refused| TestCaseError::fail(format!("refused an accepted state: {refused:?}")))?;
-        for (app, share) in &shares {
+        let first = planned(&wanted, &observe(&roles, &databases)).map_err(Failure::Every)?;
+        for (app, (asked, folder, ..)) in &shares {
             let spelling = format!("{app}_db");
-            let own = roles_of(&spelling, share);
-            let touches = |step: &Step| match step {
-                Step::CreateRole { role } | Step::ResetPassword { role } | Step::EnableLogin { role } | Step::Retire { role } => own.contains(role),
-                Step::CreateDatabase { name: database, owner: _ } | Step::CreateExtension { database, name: _ } | Step::Apply { database, files: _, hash: _ } => *database == spelling,
+            let [runtime, migrator] = both(&spelling);
+            // Whom a step is of, by role or by database, and its rank among a share's steps.
+            let placed = |step: &Step| match step {
+                Step::CreateRole { role } | Step::ResetPassword { role } | Step::EnableLogin { role } => (*role == runtime || *role == migrator, 0, None),
+                Step::Retire { role } => (*role == runtime || *role == migrator, 0, Some(role.clone())),
+                Step::CreateDatabase { name: database, owner: _ } | Step::Own { database, owner: _ } => (*database == spelling, 1, None),
+                Step::Grant { database, owner: _ } => (*database == spelling, 2, None),
+                Step::CreateExtension { database, name: _ } => (*database == spelling, 3, None),
+                Step::Apply { database, files: _, hash: _ } => (*database == spelling, 4, None),
             };
-            let rank = |step: &Step| match step {
-                Step::CreateRole { .. } | Step::ResetPassword { .. } | Step::EnableLogin { .. } | Step::Retire { .. } => 0,
-                Step::CreateDatabase { .. } => 1,
-                Step::CreateExtension { .. } => 2,
-                Step::Apply { .. } => 3,
+            let mine = first.iter().map(placed).filter(|(touches, _, _)| *touches).collect::<Vec<_>>();
+            prop_assert!(mine.is_sorted_by_key(|(_, rank, _)| *rank), "`{}` runs roles, database, grants, extensions, folder: {:?}", spelling, first);
+            let retired = mine.iter().filter_map(|(_, _, retired)| retired.clone()).collect::<Vec<_>>();
+            let allowed = match (asked, folder) {
+                (true, Some(_)) => Vec::new(),
+                (true, None) => vec![migrator.clone()],
+                (false, _) => vec![runtime.clone(), migrator.clone()],
             };
-            let mine = first.iter().filter(|&step| touches(step)).collect::<Vec<_>>();
-            prop_assert!(mine.is_sorted_by_key(|&step| rank(step)), "`{}` runs roles, database, extensions, folder: {:?}", spelling, mine);
-            let retires = mine.iter().filter(|step| matches!(step, Step::Retire { .. })).count();
-            prop_assert_eq!(retires, if share.asked { 0 } else { mine.len() }, "`{}` asked {} retires alone where unasked: {:?}", spelling, share.asked, mine);
+            prop_assert!(retired.iter().all(|role| allowed.contains(role)), "`{}` asked {} retires {:?} alone: {:?}", spelling, asked, allowed, first);
+            prop_assert!(*asked || retired.len() == mine.len(), "`{}` unasked takes `Retire` alone: {:?}", spelling, first);
         }
-        let (roles, databases) = ran(roles, databases, &first);
+        // What a server holds once the steps ran: each role a step touched logging in with its record's password and each retired one refused,
+        // each folder leaving its hash and a relation where it applied a file.
+        for step in &first {
+            match step {
+                Step::CreateRole { role } | Step::ResetPassword { role } | Step::EnableLogin { role } => {
+                    roles.insert(role.clone(), Login::Passed);
+                }
+                Step::Retire { role } => {
+                    roles.insert(role.clone(), Login::Retired);
+                }
+                Step::CreateDatabase { name, owner } => {
+                    databases.insert(name.clone(), Database { owner: owner.clone(), public: true, ..Database::default() });
+                }
+                Step::Own { database, owner } => {
+                    databases.entry(database.clone()).or_default().owner.clone_from(owner);
+                }
+                Step::Grant { database, owner: _ } => {
+                    let held = databases.entry(database.clone()).or_default();
+                    (held.public, held.granted) = (false, true);
+                }
+                Step::CreateExtension { database, name } => {
+                    databases.entry(database.clone()).or_default().extensions.insert(name.clone());
+                }
+                Step::Apply { database, files, hash } => {
+                    let held = databases.entry(database.clone()).or_default();
+                    held.comment = Some(hash.clone());
+                    held.related |= !files.is_empty();
+                }
+            }
+        }
         let second = planned(&wanted, &observe(&roles, &databases));
         prop_assert_eq!(second, Ok(Vec::new()), "after {:?}", first);
     }
@@ -676,8 +783,8 @@ fn drawn_form(text: &str) -> bool { text.len() == 32 && text.bytes().all(|byte| 
 /// Decisions 286, 328, 329, and 463: each asked share keeps each password its record holds and draws one for each role it lacks, a migrator
 /// where its request states `structure`, and every share the record held stays with every password it held, asked or not.
 #[rstest]
-#[case::fresh_share_stating_no_structure(vec![], &[Asked { spelling: "shop_db", structured: false }], &[], &[("shop_db", &["shop_db"])])]
-#[case::fresh_share_stating_structure(vec![], &[Asked { spelling: "portfolio_db", structured: true }], &[], &[("portfolio_db", &["portfolio_db", "portfolio_db_owner"])])]
+#[case::fresh_share_stating_no_structure(vec![], &[Asked { spelling: "shop_db", structured: false }], &[], &[("shop_db", "shop_db")])]
+#[case::fresh_share_stating_structure(vec![], &[Asked { spelling: "portfolio_db", structured: true }], &[], &[("portfolio_db", "portfolio_db"), ("portfolio_db", "portfolio_db_owner")])]
 #[case::held_share_keeps_both(
     vec![("portfolio_db", share(&[("portfolio_db", TWO), ("portfolio_db_owner", THREE)]))],
     &[Asked { spelling: "portfolio_db", structured: true }],
@@ -688,7 +795,7 @@ fn drawn_form(text: &str) -> bool { text.len() == 32 && text.bytes().all(|byte| 
     vec![("shop_db", share(&[("shop_db", TWO)]))],
     &[Asked { spelling: "shop_db", structured: true }],
     &[("shop_db", "shop_db", TWO)],
-    &[("shop_db", &["shop_db_owner"])]
+    &[("shop_db", "shop_db_owner")]
 )]
 #[case::structure_dropped_keeps_its_migrator(
     vec![("portfolio_db", share(&[("portfolio_db", TWO), ("portfolio_db_owner", THREE)]))],
@@ -700,37 +807,28 @@ fn drawn_form(text: &str) -> bool { text.len() == 32 && text.bytes().all(|byte| 
     vec![("old_db", share(&[("old_db", THREE)]))],
     &[Asked { spelling: "shop_db", structured: false }],
     &[("old_db", "old_db", THREE)],
-    &[("shop_db", &["shop_db"])]
+    &[("shop_db", "shop_db")]
 )]
 #[case::nothing_asked(vec![("old_db", share(&[("old_db", THREE)]))], &[], &[("old_db", "old_db", THREE)], &[])]
 fn a_share_keeps_each_held_password_and_draws_each_lacked(
     #[case] held: Vec<(&str, Share)>,
     #[case] asked: &[Asked<'_>],
     #[case] kept: &[(&str, &str, &str)],
-    #[case] drawn: &[(&str, &[&str])],
+    #[case] drawn: &[(&str, &str)],
 ) -> Result<(), Failure> {
     let after = shared(&record(held)?, &postgres()?, asked, StdRng::seed_from_u64(463));
     let shares = plain(found(&after)?);
-    let want = kept.iter().map(|(spelling, role, _)| (*spelling, *role)).chain(drawn.iter().flat_map(|(spelling, roles)| roles.iter().map(move |role| (*spelling, *role))));
+    let want = kept.iter().map(|(spelling, role, _)| (*spelling, *role)).chain(drawn.iter().copied());
     let got = shares.iter().flat_map(|(spelling, roles)| roles.keys().map(move |role| (spelling.as_str(), role.as_str()))).collect::<BTreeSet<_>>();
     assert_eq!(got, want.collect::<BTreeSet<_>>(), "a password for each role of each share asked or held");
     let lost = kept.iter().filter(|(spelling, role, text)| shares.get(*spelling).and_then(|roles| roles.get(*role)).map(String::as_str) != Some(*text)).collect::<Vec<_>>();
     assert!(lost.is_empty(), "each held password kept: {lost:?}");
-    let fresh = drawn.iter().flat_map(|(spelling, roles)| roles.iter().map(move |role| shares.get(*spelling).and_then(|held| held.get(*role)).cloned().unwrap_or_default()));
-    let fresh = fresh.collect::<Vec<_>>();
-    assert!(fresh.iter().all(|text| drawn_form(text)), "each lacked password drawn as decision 286 draws it: {fresh:?}");
+    let fresh = drawn.iter().map(|(spelling, role)| shares.get(*spelling).and_then(|roles| roles.get(*role))).collect::<Vec<_>>();
+    assert!(fresh.iter().all(|text| text.is_some_and(|text| drawn_form(text))), "each lacked password drawn as decision 286 draws it: {fresh:?}");
     let every = shares.values().flat_map(BTreeMap::values).cloned().chain([ONE, FIVE].map(str::to_owned)).collect::<BTreeSet<_>>();
     assert_eq!(every.len(), shares.values().map(BTreeMap::len).sum::<usize>() + 2, "each password its own: {shares:?}");
     Ok(())
 }
-
-/// Asked database shares by spelling: whether each states `structure`, and the runtime and migrator passwords its record holds where it holds
-/// the share.
-type Wants = BTreeMap<String, (bool, Option<(String, String)>)>;
-
-/// Shares spelled `<app>_<key>` as decision 271 writes a private request's owner text, one to four, each stating `structure` or not and held or
-/// not.
-fn store_shares() -> impl Strategy<Value = Wants> { btree_map("[a-z][a-z0-9-]{0,5}_[a-z][a-z0-9]{0,5}", (any::<bool>(), option::of(("[A-Za-z0-9]{32}", "[A-Za-z0-9]{32}"))), 1..=4) }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
@@ -738,8 +836,14 @@ proptest! {
     /// Decisions 286, 328, 329, 455, and 463, under any asked shares: each takes a password for each of its roles, each its record held kept and
     /// each it lacked drawn as 32 letters and digits, no two alike, and the instance's own password and ports and every other instance stay as
     /// they were, since a stage declares only what it decides.
+    ///
+    /// Shares are spelled `<app>_<key>` as decision 271 writes a private request's owner text, one to four, each stating `structure` or not, and
+    /// held with its runtime and migrator passwords or not.
     #[test]
-    fn every_share_keeps_what_is_held_and_draws_what_is_lacked(wants in store_shares(), seed in any::<u64>()) {
+    fn every_share_keeps_what_is_held_and_draws_what_is_lacked(
+        wants in btree_map("[a-z][a-z0-9-]{0,5}_[a-z][a-z0-9]{0,5}", (any::<bool>(), option::of(("[A-Za-z0-9]{32}", "[A-Za-z0-9]{32}"))), 1..=4),
+        seed in any::<u64>(),
+    ) {
         let held = wants.iter().filter_map(|(spelling, (structured, held))| {
             held.as_ref().map(|(runtime, migrator)| {
                 let passwords = [Some((spelling.clone(), runtime.as_str())), structured.then(|| (format!("{spelling}_owner"), migrator.as_str()))].into_iter().flatten();
@@ -752,11 +856,11 @@ proptest! {
         let (one, other) = (found(&after)?, found(&before)?);
         prop_assert_eq!(plain(one).keys().cloned().collect::<BTreeSet<_>>(), wants.keys().cloned().collect::<BTreeSet<_>>(), "a share of each asked spelling");
         let mut every = BTreeSet::from([ONE.to_owned(), FIVE.to_owned()]);
-        for (spelling, (structured, held)) in &wants {
+        for (spelling, (structured, stated)) in &wants {
             let texts = plain(one).get(spelling).cloned().unwrap_or_default();
             let roles = [Some(spelling.clone()), structured.then(|| format!("{spelling}_owner"))].into_iter().flatten().collect::<BTreeSet<_>>();
             prop_assert_eq!(texts.keys().cloned().collect::<BTreeSet<_>>(), roles, "the roles of `{}`", spelling);
-            let kept = held.iter().flat_map(|(runtime, migrator)| [(spelling.clone(), runtime.clone()), (format!("{spelling}_owner"), migrator.clone())]);
+            let kept = stated.iter().flat_map(|(runtime, migrator)| [(spelling.clone(), runtime.clone()), (format!("{spelling}_owner"), migrator.clone())]);
             let kept = kept.filter(|(role, _)| texts.contains_key(role)).collect::<BTreeMap<_, _>>();
             prop_assert!(kept.iter().all(|(role, text)| texts.get(role) == Some(text)), "`{}` keeps each held password: {:?}", spelling, texts);
             prop_assert!(texts.iter().all(|(role, text)| kept.contains_key(role) || drawn_form(text)), "`{}` draws each lacked one as decision 286 does: {:?}", spelling, texts);

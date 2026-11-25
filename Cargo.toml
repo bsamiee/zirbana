@@ -91,6 +91,10 @@ syn            = { version = "3.0.10", default-features = false, features = ["fu
 bollard       = { version = "=0.21.1", default-features = false }           # Docker Engine API through a custom transport, which needs no feature, and `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
 bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false } # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
 
+# --- [POSTGRESQL]
+
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] } # PostgreSQL sessions of a share procedure at a part's loopback ports, each statement written by the server's `format`
+
 # --- [HTTP]
 
 hyper      = { version = "1.13.0", default-features = false, features = ["client", "http1"] } # HTTP/1 over one stream per request, the Docker transport's own connection
@@ -148,6 +152,14 @@ insta  = { version = "1.49.0", default-features = false, features = ["json"] } #
 proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
 tempfile = { version = "3.27.0", default-features = false } # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into (decision 517)
+
+# --- [PATCHES] --------------------------------------------------------------------------
+# `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish (decision 532).
+
+[patch.crates-io]
+sqlx          = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
+sqlx-core     = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
+sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

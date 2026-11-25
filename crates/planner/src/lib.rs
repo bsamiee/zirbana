@@ -8,5 +8,6 @@ pub mod guest;
 pub mod plan;
 mod probe;
 pub mod session;
+pub mod share;
 pub mod supervisor;
 pub mod tend;

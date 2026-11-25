@@ -4,16 +4,17 @@
 use core::error::Error;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nebts, nev};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Built, Category, Digests, Member, Pin, major, pin, ports};
+use zirbana_catalog::{Built, Category, Digests, Member, Pin, Structure, major, pin, ports};
 use zirbana_document::Reference;
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved};
-use zirbana_types::{By, Field, Id, Key, Name, Os, Owner, Refusal, Subject};
+use zirbana_types::{By, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 
@@ -61,7 +62,14 @@ fn backend(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Nam
 
 /// A database share of an unnamed request, creating these extensions.
 fn database(app: &str, key: &str, extensions: &[&str]) -> Result<Share, Refusal> {
-    Ok(Share { owner: private(app, key)?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect() } })
+    Ok(Share { owner: private(app, key)?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect(), structure: None } })
+}
+
+/// The database share `portfolio.db` of the goldens, creating `vector`, its `structure` of `./sql` allowing `<hazard>` read from its app's
+/// folder `./apps/portfolio` (decision 337).
+fn portfolio_db() -> Result<Share, Refusal> {
+    let structure = Structure { folder: Folder::try_from(PathBuf::from("./apps/portfolio/./sql"))?, allow: vec!["<hazard>".to_owned()] };
+    Ok(Share { owner: private("portfolio", "db")?, kind: ShareKind::Database { extensions: BTreeSet::from(["vector".to_owned()]), structure: Some(structure) } })
 }
 
 /// `needs` of a named queue `uploads` under the key `inbox`.
@@ -185,7 +193,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
             Category::RelationalDatabase,
             Member::Postgres,
             [
-                database("portfolio", "db", &["vector"])?,
+                portfolio_db()?,
                 database("resize", "db", &["pg_partman", "postgis"])?,
                 Share { owner: private("portfolio", "jobs")?, kind: ShareKind::Queue },
                 Share { owner: backend("uploads")?, kind: ShareKind::Queue },
@@ -207,7 +215,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let share = |key: &str, kind: ShareKind| -> Result<Share, Refusal> { Ok(Share { owner: private("portfolio", key)?, kind }) };
     let want = sorted(vec![
-        postgres([database("portfolio", "db", &["vector"])?, share("jobs", ShareKind::Queue)?, Share { owner: backend("uploads")?, kind: ShareKind::Queue }]),
+        postgres([portfolio_db()?, share("jobs", ShareKind::Queue)?, Share { owner: backend("uploads")?, kind: ShareKind::Queue }]),
         machine(Category::ObjectStorage, Member::Seaweedfs, [share("files", ShareKind::Bucket)?, share("media", ShareKind::Bucket)?]),
         machine(Category::Cache, Member::Valkey, [share("cache", ShareKind::Prefix)?]),
         machine(Category::KeyValue, Member::Valkey, [share("sessions", ShareKind::Prefix)?]),

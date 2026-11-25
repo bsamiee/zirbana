@@ -21,6 +21,7 @@ mod probe;
 mod resolver;
 mod resources;
 mod session;
+mod shares;
 mod store;
 mod supervisor;
 mod tend;

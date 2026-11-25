@@ -4,6 +4,7 @@ use core::marker::ConstParamTy;
 use core::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::str::FromStr;
+use std::path::{Component, Path, PathBuf};
 
 use nutype::nutype;
 use schemars::JsonSchema;
@@ -81,6 +82,16 @@ fn keyed(key: &str) -> Result<(), Refusal> {
         [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && key != "toJSON" => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }),
     }
+}
+
+/// A folder inside its app's folder, as a request's `structure` names one: a relative path with no `..` component, since a path from `/` or
+/// through `..` names another app's folder or none (decision 549).
+#[nutype(validate(with = inside, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom))]
+pub struct Folder(PathBuf);
+
+fn inside(folder: &Path) -> Result<(), Refusal> {
+    let refused = || Refusal::Value { rule: Rule::Folder, found: folder.display().to_string() };
+    folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir)).ok_or_else(refused)
 }
 
 /// Kind of a thing a document declares, whose word opens its identity.

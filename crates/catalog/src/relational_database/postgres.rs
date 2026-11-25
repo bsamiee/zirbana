@@ -4,14 +4,15 @@
 use core::marker::PhantomData;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor as _};
-use serde_with::serde_as;
-use zirbana_types::{ExecProbe, ExternallyTagged, Generated, Name, Object, Ready, Tagged, TcpProbe};
+use serde_with::{TryFromInto, serde_as};
+use zirbana_types::{ExecProbe, ExternallyTagged, Folder, Generated, Name, Object, Ready, Tagged, TcpProbe};
 
 use crate::{Machine, Server, Upload};
 
@@ -30,11 +31,14 @@ pub struct Postgres {
 }
 
 /// Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde_as]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Structure {
     /// Folder of SQL.
-    pub folder: String,
+    #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
+    #[schemars(with = "String")]
+    pub folder: Folder,
     /// Hazard kinds a change that loses data may carry, in the diff tool's own words.
     #[serde(default)]
     pub allow: Vec<String>,
@@ -48,7 +52,7 @@ impl<'de> Tagged<'de> for Structure {
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
-        Ok(Self { folder: word.to_owned(), allow: Vec::new() })
+        Folder::try_from(PathBuf::from(word)).map(|folder| Self { folder, allow: Vec::new() }).map_err(E::custom)
     }
 
     fn entries<A>(map: A) -> Result<Self, A::Error>

@@ -77,7 +77,7 @@ fn spellings(text: &str, system: Os) -> Result<Result<BTreeSet<(String, String)>
                     shares.iter().map(move |share| {
                         let category = match share.kind {
                             ShareKind::Queue => Category::Queue,
-                            ShareKind::Database { extensions: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Stream => *category,
+                            ShareKind::Database { extensions: _, structure: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Stream => *category,
                         };
                         (name.to_string(), spelled(&share.owner, category))
                     })
@@ -219,7 +219,7 @@ fn database_creating_every_extension_the_members_image_holds_is_kept() -> Result
             .into_iter()
             .flat_map(|Instance { name: _, category: _, shares, placed: _ }| shares)
             .flat_map(|share| match share.kind {
-                ShareKind::Database { extensions } => extensions,
+                ShareKind::Database { extensions, structure: _ } => extensions,
                 ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => BTreeSet::new(),
             })
             .collect::<BTreeSet<_>>()

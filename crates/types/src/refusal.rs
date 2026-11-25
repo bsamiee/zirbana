@@ -162,6 +162,11 @@ pub enum Field {
     Serves,
     #[display("a `replicas`")]
     Replicas,
+    #[display("a `structure`")]
+    Structure,
+    /// A file of a `structure` folder, by its path inside the folder.
+    #[display("`{_0}` in `structure`")]
+    Sql(String),
 }
 
 /// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, a vendor's form, or another statement of the document.
@@ -211,6 +216,13 @@ pub enum By {
     Upload,
     #[display("fewer than the machines its `place` rows name")]
     Fewer,
+    /// A folder over a database made from another, or holding what no folder made, which only a diff tool changes (decisions 337 and 462).
+    #[display("which differs from the folder its database took, a change no command of this release makes")]
+    Changed,
+    #[display("inside a subfolder, which a folder's transaction never runs")]
+    Nested,
+    #[display("whose `.sql` is written in another case, which a folder's transaction never runs")]
+    Cased,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
@@ -249,6 +261,8 @@ pub enum Rule {
     Host,
     #[display("a program: a name with no `/`, or a path from `/`")]
     Program,
+    #[display("a folder inside its app's folder: a relative path with no `..` component")]
+    Folder,
 }
 
 /// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.

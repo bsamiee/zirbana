@@ -177,7 +177,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
             }
         }
         let (held, networks, listed, volumes) = observed(docker, backend).await?;
-        let forced = || Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() });
+        let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
         let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
         for name in named {
             gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;

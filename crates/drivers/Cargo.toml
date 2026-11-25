@@ -19,6 +19,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+ignore.workspace = true
 jiff.workspace = true
 nonempty-collections.workspace = true
 rustix.workspace = true
@@ -26,6 +27,7 @@ secrecy.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

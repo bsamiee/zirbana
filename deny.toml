@@ -79,4 +79,5 @@ private = { ignore = true }
 
 [sources]
 unknown-git      = "deny"
+allow-git        = ["https://github.com/launchbadge/sqlx"] # `sqlx` at the commit of decision 532, leaving with the first release past 0.9.1
 unknown-registry = "deny"

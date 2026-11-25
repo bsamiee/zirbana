@@ -3,12 +3,13 @@
 
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
-use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, creatable, interface, major, ports};
-use zirbana_document::{App, Bucket, Document, Environment, Hosting, Part, Queue, Request, Serve, Zone};
+use zirbana_catalog::{Base, Category, Crate, Files, MAX_IDENTIFIER_LENGTH, Member, Package, Postgres, Structure, creatable, interface, major, ports};
+use zirbana_document::{App, Bucket, Document, Environment, Hosting, Part, Queue, Request, Serve, Source, Zone};
 use zirbana_types::Supervisor::Docker;
-use zirbana_types::{By, Field, Id, Kind, Owner, Refusal, Restart, Start, Subject, grouped};
+use zirbana_types::{By, Field, Folder, Id, Kind, Owner, Refusal, Restart, Start, Subject, grouped};
 
 use crate::processes::Run;
 use crate::rules::unhonored_by;
@@ -35,9 +36,10 @@ pub struct Share {
 /// What a share is in its instance, by its category (DESIGN 06.2).
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ShareKind {
-    /// A database, creating its own extensions.
+    /// A database, creating its own extensions, and its structure with the folder read from its app's folder.
     Database {
         extensions: BTreeSet<String>,
+        structure: Option<Structure>,
     },
     Bucket,
     /// A key prefix of a cache, or of kept key-value data.
@@ -201,31 +203,56 @@ pub(crate) fn landed<'environment>(
 }
 
 /// Each request of `apps` as the category of its share and that share, a named queue once however many apps pass it, beside each refusal a share
-/// forces: an extension the member's image does not hold, a name past its member's limit, and a named queue's request whose login role is spelled
-/// from its own owner text, where a private queue's owner text is its queue's name, which pgmq holds shorter (decisions 111, 273, and 282).
+/// forces: a structure folder its app's folder takes outside itself, an extension the member's image does not hold, a name past its member's
+/// limit, and a named queue's request whose login role is spelled from its own owner text, where a private queue's owner text is its queue's
+/// name, which pgmq holds shorter (decisions 111, 273, 282, and 549).
 pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTreeSet<(Category, Share)>, Vec<Refusal>) {
-    let (placed, roles) = apps
-        .into_iter()
-        .flat_map(|app| {
-            app.needs.iter().map(move |(key, request)| {
-                let owner = Owner::App { app: app.id.clone(), key: key.clone() };
-                let (kind, owner, role) = match request {
-                    Request::Postgres(postgres) => (ShareKind::Database { extensions: postgres.extensions.iter().cloned().collect() }, owner, None),
-                    Request::Bucket(_) => (ShareKind::Bucket, owner, None),
-                    Request::Cache | Request::Kv => (ShareKind::Prefix, owner, None),
-                    Request::Stream => (ShareKind::Stream, owner, None),
-                    Request::Queue(Queue { name: None, retention: _ }) => (ShareKind::Queue, owner, None),
-                    Request::Queue(Queue { name: Some(name), retention: _ }) => (ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner)),
-                };
-                ((Category::from(request), Share { owner, kind }), role)
-            })
+    let (requests, escaped) = split(apps.into_iter().flat_map(|app| {
+        // The folder a request's `structure` is read from: its app's own where its source names one, and else the definition file's, as
+        // decision 420 reads `file(...)`, for an image and a .NET project, which name no folder.
+        let based = match &app.source {
+            Source::Base(
+                Base::Node(Package { folder, build: _, cache: _, env: _ })
+                | Base::Python(Package { folder, build: _, cache: _, env: _ })
+                | Base::Rust(Crate { folder, bin: _, build: _, cache: _, env: _ }),
+            )
+            | Source::Files(
+                Files {
+                    folder: _,
+                    from:
+                        Some(
+                            Base::Node(Package { folder, build: _, cache: _, env: _ })
+                            | Base::Python(Package { folder, build: _, cache: _, env: _ })
+                            | Base::Rust(Crate { folder, bin: _, build: _, cache: _, env: _ }),
+                        ),
+                }
+                | Files { folder, from: None },
+            ) => Path::new(folder),
+            Source::Base(Base::Dotnet(_)) | Source::Files(Files { folder: _, from: Some(Base::Dotnet(_)) }) | Source::Image(_) => Path::new(""),
+        };
+        app.needs.iter().map(move |(key, request)| {
+            let owner = Owner::App { app: app.id.clone(), key: key.clone() };
+            let kind = match request {
+                Request::Postgres(Postgres { extensions, structure }) => {
+                    let structure = structure.as_ref().map(|stated| Folder::try_from(based.join(&*stated.folder)).map(|folder| Structure { folder, allow: stated.allow.clone() }));
+                    structure.transpose().map(|structure| (ShareKind::Database { extensions: extensions.iter().cloned().collect(), structure }, owner, None))
+                }
+                Request::Bucket(_) => Ok((ShareKind::Bucket, owner, None)),
+                Request::Cache | Request::Kv => Ok((ShareKind::Prefix, owner, None)),
+                Request::Stream => Ok((ShareKind::Stream, owner, None)),
+                Request::Queue(Queue { name: None, retention: _ }) => Ok((ShareKind::Queue, owner, None)),
+                Request::Queue(Queue { name: Some(name), retention: _ }) => Ok((ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner))),
+            };
+            let category = Category::from(request);
+            kind.map_or_else(|refused| (None, vec![refused]), |(kind, holder, role)| (Some(((category, Share { owner: holder, kind }), role)), Vec::new()))
         })
-        .unzip::<_, _, BTreeSet<_>, Vec<_>>();
+    }));
+    let (placed, roles) = requests.into_iter().unzip::<_, _, BTreeSet<_>, Vec<_>>();
     let roles = roles.into_iter().flatten().filter(|owner| owner.to_string().len() > MAX_IDENTIFIER_LENGTH);
     let roles = roles.map(|owner| Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Name, by: By::Limit(MAX_IDENTIFIER_LENGTH) });
     let forced = placed.iter().flat_map(|(category, Share { owner, kind })| {
         let extensions = match kind {
-            ShareKind::Database { extensions } => Some(extensions),
+            ShareKind::Database { extensions, structure: _ } => Some(extensions),
             ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => None,
         };
         let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
@@ -233,6 +260,6 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
         let past = interface(*category).limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
         uninstallable.chain(past).map(|(field, by)| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by })
     });
-    let refused = forced.chain(roles).collect();
+    let refused = iter::chain(escaped, forced).chain(roles).collect();
     (placed, refused)
 }

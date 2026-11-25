@@ -5,4 +5,4 @@ mod file;
 mod record;
 
 pub use file::{StoreError, files, updated};
-pub use record::{Instance, Lost, Part, Record, Replaced, Share, drawn, ported, structure_hash};
+pub use record::{Asked, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared, structure_hash};

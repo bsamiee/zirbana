@@ -3,6 +3,7 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nebts, nev};
@@ -12,7 +13,7 @@ use proptest::{prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
 use zirbana_document::{App, Document, DocumentError, Image, Objects, Process, Queue, Reference, Request, Schema, Setting, Source};
-use zirbana_types::{Attempts, By, Days, Duration, Field, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Origin, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
+use zirbana_types::{Attempts, By, Days, Duration, Field, Folder, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Origin, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden};
 
@@ -82,7 +83,10 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
             needs: BTreeMap::from([
                 (
                     Key::try_new("db")?,
-                    Request::Postgres(Postgres { extensions: vec!["vector".to_owned()], structure: Some(Structure { folder: "./sql".to_owned(), allow: vec!["<hazard>".to_owned()] }) }),
+                    Request::Postgres(Postgres {
+                        extensions: vec!["vector".to_owned()],
+                        structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: vec!["<hazard>".to_owned()] }),
+                    }),
                 ),
                 (Key::try_new("files")?, Request::Bucket(Objects { .. })),
                 (
@@ -251,11 +255,16 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
 #[case::postgres_stating_nothing(r#"{"postgres":{}}"#, Request::Postgres(Postgres { extensions: Vec::new(), structure: None }))]
 #[case::structure_as_a_folder(
     r#"{"postgres":{"structure":"./sql"}}"#,
-    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: Vec::new() }) })
+    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
 )]
 #[case::structure_of_its_folder_field_alone(
     r#"{"postgres":{"structure":{"folder":"./sql"}}}"#,
-    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: Vec::new() }) })
+    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
+)]
+// Decision 549: a folder inside its app's folder, through `.` and any number of its own folders.
+#[case::structure_two_folders_down(
+    r#"{"postgres":{"structure":"db/./schema"}}"#,
+    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("db/./schema"))?, allow: Vec::new() }) })
 )]
 // Decisions [465] to [468]: a bucket private, open to no origin, kept forever, and of no versions where it states none.
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, Request::Bucket(Objects { public: false, cors: None, expire: None, versions: false }))]
@@ -394,6 +403,11 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::structure_as_a_list(r#"{"db":{"postgres":{"structure":["./sql",[]]}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_without_folder(r#"{"db":{"postgres":{"structure":{"allow":["<hazard>"]}}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_with_a_field_it_does_not_hold(r#"{"db":{"postgres":{"structure":{"folder":"./sql","hazards":[]}}}}"#, "apps[0].needs.db.postgres.structure.hazards")]
+// Decision 549: a structure folder from `/` or through `..`, in its word form and its fields form, names another app's folder or none.
+#[case::structure_from_the_root(r#"{"db":{"postgres":{"structure":"/srv/sql"}}}"#, "apps[0].needs.db.postgres.structure")]
+#[case::structure_above_its_app(r#"{"db":{"postgres":{"structure":"../shared/sql"}}}"#, "apps[0].needs.db.postgres.structure")]
+#[case::structure_through_a_parent_inside(r#"{"db":{"postgres":{"structure":"sql/../../other"}}}"#, "apps[0].needs.db.postgres.structure")]
+#[case::structure_folder_field_above_its_app(r#"{"db":{"postgres":{"structure":{"folder":"../sql","allow":[]}}}}"#, "apps[0].needs.db.postgres.structure.folder")]
 #[case::request_with_a_major(r#"{"db":{"postgres":{"major":19}}}"#, "apps[0].needs.db.postgres.major")]
 #[case::postgres_as_a_bare_word(r#"{"db":"postgres"}"#, "apps[0].needs.db")]
 // A bucket takes options (decision 464), so it is a record as `postgres` is, and a bare word where no form takes no field (decision 101).

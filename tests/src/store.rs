@@ -1,19 +1,19 @@
 //! The store's file form: where a backend's record and its lock sit, a record read from its bytes and printed with no secret, a record kept
 //! under a temporary folder by rename at mode 0600 while a second command waits on its lock, the secrets a command draws by the catalog's words
 //! for an instance that lacks them and keeps for one that holds them, a secret lost while a part's volume holds its data, each loopback port
-//! drawn before a first create and a kept one another process holds drawn again, and the hash a development database share's record holds,
-//! the random source passed in.
+//! drawn before a first create and a kept one another process holds drawn again, and the hash of a fixture template's name, the random source
+//! passed in.
 //!
 //! Written ahead of its code from decisions 286, 332, 360, 363, 366, 455, 456, 459, and 462 of `DESIGN.md` section 16, its sections 05 and
 //! 06.6, `ARCHITECTURE.md` section 02.3, rows 32, 37, 41, and 42 of the ledger of `STANDARD.md` section 03, and section 04.4 of
 //! `research/phase-06-plan.md`, then registered with the words those left open: a record holds `instances`, an instance `secrets`, `ports`, and
-//! `shares`, a share `secrets` and `structure`, and no version; and the structure hash joins its pieces each behind its length as eight
-//! big-endian bytes.
+//! `shares`, a share `secrets` alone, its database's comment holding its folder's hash (decision 462), and no version; and the structure hash
+//! joins its pieces each behind its length as eight big-endian bytes.
 //!
 //! Tested in `live-tests/tests/store_keeps_a_record.rs`: a second command in a process of its own waiting on the lock, and a record lost while
 //! Docker holds a volume. Owed elsewhere: a fixture's credentials, which are never kept
-//! (decision 286); a changed structure folder refused by comparing this hash (decision 337); a share retired once no app asks for it (decision
-//! 463); and the record on the disk after a crash, which a read-back cannot show (row 188 of `STANDARD.md` section 08).
+//! (decision 286); the passwords of a database share's roles, held by `tests/src/shares.rs`; and the record on the disk after a crash, which a
+//! read-back cannot show (row 188 of `STANDARD.md` section 08).
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
@@ -27,7 +27,6 @@ use std::{io, thread};
 
 use nonempty_collections::{NEVec, nev};
 use proptest::collection::{btree_map, btree_set};
-use proptest::option;
 use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::subsequence;
 use rand::rngs::StdRng;
@@ -108,16 +107,12 @@ fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: &[(&str
     }
 }
 
-/// An instance with each secret as its text, which no serializer of the store's own writes: its secrets, its ports, and each share's secrets and
-/// structure.
-type Plain = (BTreeMap<Generated, String>, BTreeMap<u16, u16>, BTreeMap<String, (BTreeMap<String, String>, Option<String>)>);
+/// An instance with each secret as its text, which no serializer of the store's own writes: its secrets, its ports, and each share's secrets.
+type Plain = (BTreeMap<Generated, String>, BTreeMap<u16, u16>, BTreeMap<String, BTreeMap<String, String>>);
 
 /// An instance in the one form in which two compare, since a kept secret compares with nothing.
 fn plain(instance: &Instance) -> Plain {
-    let shares = instance
-        .shares
-        .iter()
-        .map(|(spelling, share)| (spelling.clone(), (share.secrets.iter().map(|(word, text)| (word.clone(), text.expose_secret().to_owned())).collect(), share.structure.clone())));
+    let shares = instance.shares.iter().map(|(spelling, share)| (spelling.clone(), share.secrets.iter().map(|(word, text)| (word.clone(), text.expose_secret().to_owned())).collect()));
     (instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret().to_owned())).collect(), instance.ports.clone(), shares.collect())
 }
 
@@ -129,12 +124,8 @@ fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, Re
     Ok(Record { instances: instances.into_iter().map(|(name, instance)| Name::try_new(name).map(|checked| (checked, instance))).collect::<Result<_, _>>()? })
 }
 
-/// The database share `portfolio`, its role's and its migrator's passwords, and the hash of its structure.
-fn portfolio() -> Share {
-    /// SHA-256 of no bytes, as `printf '' | shasum -a 256` prints it: a hash the full record holds.
-    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    Share { secrets: [("portfolio", TWO), ("portfolio_owner", THREE)].map(|(word, text)| (word.to_owned(), text.into())).into(), structure: Some(EMPTY_SHA256.to_owned()) }
-}
+/// The database share `portfolio`, its role's and its migrator's passwords.
+fn portfolio() -> Share { Share { secrets: [("portfolio", TWO), ("portfolio_owner", THREE)].map(|(word, text)| (word.to_owned(), text.into())).into() } }
 
 /// The value of the full golden record.
 fn full() -> Result<Record, Refusal> { record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153), (6432, 49154)], &[("portfolio", portfolio())]))]) }
@@ -260,7 +251,7 @@ fn a_record_printed_is_alike_whatever_secrets_it_holds() -> Result<(), Failure> 
     /// A second key-encryption key, by `secrets.token_hex(32)` once.
     const OTHER_KEK: &str = "807a17f4de925ee096f0dcfbb2b94429ec79743b42fec70dc183324506702650";
     let held = |[password, key, secret, role, migrator]: [&str; 5], kek: &str| {
-        let share = Share { secrets: [("portfolio", role), ("portfolio_owner", migrator)].map(|(word, text)| (word.to_owned(), text.into())).into(), structure: None };
+        let share = Share { secrets: [("portfolio", role), ("portfolio_owner", migrator)].map(|(word, text)| (word.to_owned(), text.into())).into() };
         let seaweedfs = [(Generated::AccessKeyId, key), (Generated::SecretAccessKey, secret), (Generated::KeyEncryptionKey, kek)];
         record([("postgres", instance(&[(Generated::Password, password)], &[(5432, 49153)], &[("portfolio", share)])), ("seaweedfs", instance(&seaweedfs, &[(8333, 49156)], &[]))])
     };
@@ -520,7 +511,7 @@ fn the_hash_is_sha_256_over_the_form_and_each_file_by_name_and_bytes_in_name_ord
     /// Decision 363's SHA-256 over `FORM`, `TABLES`, and `INDEX` in that order, each behind its length as eight big-endian bytes, by
     /// `shasum -a 256` over those bytes joined by hand, never from a run of `structure_hash`.
     const STRUCTURE_SHA256: &str = "b2fbe8edbddfe170493297c862d6734ee3bb799118d9e4736a74082cbac5017f";
-    assert_eq!(structure_hash(FORM, [TABLES, INDEX]), STRUCTURE_SHA256, "decisions 363 and 462, each piece behind its length");
+    assert_eq!(structure_hash(FORM, [TABLES, INDEX]), STRUCTURE_SHA256, "decision 363, each piece behind its length");
 }
 
 #[test]
@@ -545,8 +536,7 @@ const SECRETS: [Generated; 4] = [Generated::Password, Generated::AccessKeyId, Ge
 
 /// An instance's record of any secrets, ports, and shares, a credential holding any text a server may issue.
 fn instances() -> impl Strategy<Value = Instance> {
-    let share = (btree_map("[a-z_]{1,6}", any::<String>(), 0..3), option::of("[0-9a-f]{64}"))
-        .prop_map(|(secrets, structure)| Share { secrets: secrets.into_iter().map(|(word, text)| (word, text.into())).collect(), structure });
+    let share = btree_map("[a-z_]{1,6}", any::<String>(), 0..3).prop_map(|secrets| Share { secrets: secrets.into_iter().map(|(word, text)| (word, text.into())).collect() });
     let generated = prop_oneof![Just(SECRETS[0]), Just(SECRETS[1]), Just(SECRETS[2]), Just(SECRETS[3])];
     (btree_map(generated, any::<String>(), 0..3), btree_map(any::<u16>(), 1..=u16::MAX, 0..3), btree_map("[a-z0-9_]{1,6}", share, 0..3)).prop_map(|(secrets, ports, shares)| Instance {
         secrets: secrets.into_iter().map(|(secret, text)| (secret, text.into())).collect(),
