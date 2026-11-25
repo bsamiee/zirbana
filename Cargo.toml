@@ -96,6 +96,7 @@ hyper      = { version = "1.13.0", default-features = false, features = ["client
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }           # A tokio stream read and written as hyper's I/O
 http-body-util = { version = "0.1.5", default-features = false }                                # Frames of a response body read one at a time, as a fetch streams a program to its file
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "native-tokio", "aws-lc-rs"] } # HTTPS of each fetch over rustls with aws-lc-rs and this computer's roots, TLS 1.3 alone
+serde_urlencoded = { version = "0.7.1", default-features = false } # Query text of a value `bollard-stubs` types no field for, written as `bollard` writes every query
 
 # --- [ARCHIVES]
 

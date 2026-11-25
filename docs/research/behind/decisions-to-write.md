@@ -61,3 +61,16 @@ From the rebuild of the definition's run, with its tests in `crates/cli/tests/em
 - Amend decision [520]: each runner imports the definition as a module, so `import.meta.main` is false and `__name__` is the file's stem, writing no bytecode beside it, and a throw while it evaluates is reported after stdout and stderr drain, ending with status 1: in Python as `python backend.py` reports it, through `sys.excepthook` from the writer's first frame, and in Node as `console.error` prints the error, since Node's own report of an uncaught throw stops at 64 KiB on a macOS pipe
 - Amend decision [522]: the TypeScript kernel's position of a record is the first frame outside the declaring package whose file is a path, read off a stack the kernel holds behind a function, so a writer's log of the record formats none
 - `research/definition-run.md` near line 170: `util.getCallSites` measured 5.7 to 40 microseconds at frame counts 3 to 10, where the file says 416.57
+
+## [12]-[IMAGE]
+
+From the trial of the PostgreSQL member's image, with its cases in `live-tests/tests/postgres_image_holds_its_extensions.rs` and `live-tests/tests/member_image_reaches_one_digest.rs`, nine passing on arm64 macOS on 2026-11-24:
+
+- Amend decision [443]: the list is every name `pg_available_extension_versions` gives, 55 in the built image, since `pg_available_extensions` also gives `postgis-3`, `postgis_raster-3`, `postgis_sfcgal-3`, and `postgis_topology-3`, which no database creates; gap [04.1][05] of `research/phase-06-plan.md` counts 58
+- Amend decision [482]: a container is created from `sha256:<platform manifest digest>` on the containerd image store and from `sha256:<config digest>` on the graph-driver store, each store refusing the other's text, so the pin holds both digests per platform; the pin also holds the `SOURCE_DATE_EPOCH` of its release, since a local build reaches the published digest under that epoch alone
+- The pin's drafted form, one file read by `image`, `major`, and `planner::docker::part`: the two repository names at `:19`, `index sha256:<digest>`, `epoch <seconds>`, and one line per platform of its manifest digest and config digest
+- `creatable(name)` over `include_str!("postgres.extensions")` replaces `UNINSTALLABLE` in `catalog`, and the resolver's test at `crates/resolver/src/parts.rs` becomes `!creatable(extension)`
+- Gap [04.1][17] of `research/phase-06-plan.md`: every package of PGDG origin is pinned, the ten dependencies included, since PGDG's archive has no dated view; the archive answers HTTPS alone, so the snapshot's `ca-certificates` is installed first; Debian's snapshot date is read from the base image's own sources
+- Gap [04.1][07] of `research/phase-06-plan.md` and `research/image-distribution.md` near lines 74 and 219 to 223: amd64 under emulation builds, twice to one digest in 103 to 139 s, and the four unverified items there are settled within one day
+- Decision [397] against decision [482]: a quiet `/build` sends the head of its answer when the build ends, so a build from nothing passes the driver's 120 s limit under emulation, and came within 30 s of it on arm64; the trial's transport waits 600 s
+- Sizes: 263 MB compressed on arm64 where the stock image is 168 MB, about 95 MB of it new to a computer that holds `postgres:19`, with PostGIS and GDAL 232 MiB of the unpacked growth

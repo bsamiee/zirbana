@@ -102,17 +102,17 @@ expression: members
     "public": 1
   },
   "zirbana-live-tests": {
-    "dependencies": 23,
-    "files": 18,
-    "lines": 5046,
-    "wide_lines": 347,
-    "structs": 26,
+    "dependencies": 28,
+    "files": 20,
+    "lines": 5612,
+    "wide_lines": 390,
+    "structs": 28,
     "enums": 16,
     "variants": 80,
     "traits": 0,
     "aliases": 1,
-    "functions": 207,
-    "long_functions": 11,
+    "functions": 226,
+    "long_functions": 13,
     "public": 0
   },
   "zirbana-planner": {

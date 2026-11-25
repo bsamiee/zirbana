@@ -42,6 +42,13 @@ slow-timeout   = { period = "120s", terminate-after = 10 } # Each case starts a 
 success-output = "immediate"                               # The case writes the time each step of the guest took
 test-group     = "lima"
 
+[[profile.default.overrides]]
+filter         = "binary_id(zirbana-live-tests::postgres_image_holds_its_extensions) | binary_id(zirbana-live-tests::member_image_reaches_one_digest)"
+slow-timeout   = { period = "120s", terminate-after = 5 } # A build from nothing took 30 to 90 s on arm64 and 103 to 139 s for amd64 under emulation, whose case took 247 s
+success-output = "immediate"                               # The cases write each build's digest and time and the image's compressed size
+test-group     = "image"
+
 [test-groups]
+image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, and both cases of trial [03] hold their runner's one label, so none of them overlaps another
 lima  = { max-threads = 1 } # The cases of the trial of Lima alone each run a guest of 2 GiB and time it, so none of them overlaps another

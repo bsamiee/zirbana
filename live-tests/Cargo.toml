@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+zirbana-catalog.workspace = true
 zirbana-document.workspace = true
 zirbana-drivers.workspace = true
 zirbana-executor.workspace = true
@@ -20,6 +21,8 @@ bollard = { workspace = true, features = ["http", "pipe"] }
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 jiff.workspace = true
 nonempty-collections.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
@@ -29,6 +32,8 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+serde_urlencoded.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "time"] }
