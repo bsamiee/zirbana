@@ -1,0 +1,28 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:photo-desk",
+            "source": { "node": { "folder": "./apps/photo-desk" } },
+            "needs": {
+                "mainDb": { "postgres": { "extensions": ["vector", "pg_textsearch", "uuid-ossp"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
+                "Files": { "bucket": {} },
+                "sessionCache": "cache",
+                "loginState": "kv",
+                "orderEvents": "stream",
+                "uploadQueue": "queue",
+                "inbox": { "queue": { "name": "uploads-in" } }
+            }
+        },
+        {
+            "id": "app:ingest2",
+            "source": { "node": { "folder": "./apps/ingest2" } },
+            "needs": {
+                "db": { "postgres": { "extensions": ["postgis"] } },
+                "THUMBS": { "bucket": {} },
+                "uploads": { "queue": { "name": "uploads-in" } }
+            }
+        }
+    ]
+}
