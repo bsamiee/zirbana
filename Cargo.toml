@@ -149,6 +149,7 @@ age = { git = "https://github.com/str4d/rage", rev = "eaa85530ba78734924ccf41b16
 # --- [MANIFESTS]
 
 glob         = { version = "0.3.4", default-features = false }                            # Member patterns of a Cargo workspace, matched as Cargo matches them
+nodejs-semver = { version = "7.0.0", default-features = false, features = ["serde"] } # `engines.node` of a `package.json` as npm reads a range, and the version of each pin it admits
 serde-saphyr = { version = "3.0.0-rc.1", default-features = false, features = ["deserialize"] } # `pnpm-lock.yaml` and its two documents, decoded into the importers it links
 toml         = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] } # Cargo manifests, decoded into the members and path dependencies they state
 

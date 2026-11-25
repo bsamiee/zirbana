@@ -1,0 +1,28 @@
+<Project>
+<!--
+=====
+/repo/apps/api/Api.csproj
+=====
+-->
+<!--
+=====
+<Import Project="Sdk.props">
+
+/usr/share/dotnet/sdk/11.0.100/Sdks/Microsoft.NET.Sdk/Sdk/Sdk.props
+=====
+-->
+<!--
+=====
+  <Import Project="$(DirectoryBuildPropsPath)">
+
+/repo/Directory.Build.props
+=====
+-->
+<!--
+=====
+  <Import Project="../../build/common.targets">
+
+/repo/build/common.targets
+=====
+-->
+</Project>

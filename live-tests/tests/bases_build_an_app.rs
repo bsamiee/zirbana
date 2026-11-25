@@ -5,13 +5,14 @@
 //! app (trial 14). Each image holds the id the solve answered, its revision, its snapshot's tree, and its rebuild hash as labels, and HEAD's
 //! committer time as its creation (gap 04.9 row 06, `docs/DESIGN.md` sections 09.1 and 09.2), each read back from Docker.
 //!
-//! The closures of pnpm and Cargo are read by the catalog from each snapshot, and those of uv and .NET are the ones `uv export
-//! --only-emit-local` and the project references give, which a container of their tool reads in a later slice. Each image is tagged
-//! `zirbana-trial-bases:<case>` and removed by that name, and each snapshot's repository is served while its case runs. No base image is
-//! pulled before a build, since the solve resolves each one itself (`image_builds_over_grpc`).
+//! The closures of pnpm and Cargo are read by the catalog from each snapshot, and those of uv and .NET by their tool's own command in a
+//! container of the base's image through `zirbana_drivers::docker::context::evaluated`, each equal to the closure its manifests state, and
+//! pnpm's reading equals what `pnpm list` gives of the app's dependencies (trial 29). A lone pnpm package at the repository's root, whose
+//! `engines.node` admits Node 24 alone, runs on Node 24. Each image is tagged `zirbana-trial-bases:<case>` and removed by that name, and each
+//! snapshot's repository is served while its case runs. The solve pulls each base the catalog states first (`image_builds_over_grpc`).
 
 use core::iter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use bollard::Docker;
@@ -19,8 +20,9 @@ use bollard::query_parameters::RemoveImageOptions;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Package, cargo, dockerfile, pnpm, rebuild};
+use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Package, bases, closure, dockerfile, rebuild};
 use zirbana_drivers::docker::DriverError;
+use zirbana_drivers::docker::context::evaluated;
 use zirbana_drivers::docker::solve::{App, Reach, solved};
 use zirbana_drivers::git::{self, Unsnapped};
 
@@ -40,7 +42,7 @@ pub(crate) enum Trial {
     #[error(transparent)]
     Closure(#[from] ClosureError),
     #[error(transparent)]
-    Pin(#[from] serde_path_to_error::Error<serde_json::Error>),
+    Listed(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Snapshot(#[from] Unsnapped),
     #[error(transparent)]
@@ -78,6 +80,27 @@ const RUST: &[&str] =
 /// A .NET project referencing a library, with a library it does not reference, under one `Directory.Build.props`.
 const DOTNET: &[&str] = &["Directory.Build.props", "apps/api/Api.csproj", "apps/api/Program.cs", "libs/Shared/Shared.csproj", "libs/Shared/Word.cs", "libs/Other/Other.csproj"];
 
+/// A lone pnpm package at the repository's root, whose `engines.node` admits Node 24 alone.
+const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
+
+/// The files of `case`, read from its folder beside this file, each by its path.
+async fn snapshot(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
+    let mut snapshot = BTreeMap::new();
+    for path in files {
+        let bytes = fs_err::tokio::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bases_build_an_app").join(case).join(path)).await?;
+        snapshot.insert((*path).to_owned(), bytes);
+    }
+    Ok(snapshot)
+}
+
+/// The closure of `base` in `snapshot`, each command of its tool run in a container on `docker`.
+pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Trial> {
+    closure(base, snapshot, async |evaluation: Evaluation<'_>| Ok::<_, Trial>(evaluated(docker, evaluation).await?)).await
+}
+
+/// The Dockerfile of `build`, the bases it names, and each path of `closure`, which the rebuild hash covers.
+pub(crate) fn generated(build: &Build<'_>, paths: Vec<String>) -> (String, BTreeSet<&'static str>, Vec<String>) { (dockerfile(build), bases(build), paths) }
+
 /// Runs `program` with `arguments` in `folder`, and returns its standard output, or its status and standard error where it fails.
 pub(crate) async fn ran(program: &str, folder: &std::path::Path, arguments: &[&str]) -> Result<String, Trial> {
     let output = Command::new(program).current_dir(folder).args(arguments).output().await?;
@@ -95,26 +118,24 @@ async fn docker() -> Result<Docker, Trial> {
 pub(crate) type Stated = (String, BTreeMap<String, String>, i64);
 
 /// Commits each of `files`, read from this case's folder beside this file, into a repository, writes its snapshot and serves it through the
-/// Git driver, and builds the Dockerfile `generated` makes of the snapshot over gRPC on the daemon `reach` names, naming the image
-/// `zirbana-trial-bases:<case>`; returns that tag and what the image must state, each value read by the Git program, the rebuild hash over the
-/// tree id of each path the build reads.
+/// Git driver, and builds the Dockerfile `generated` makes of the snapshot on the bases it names over gRPC on the daemon `reach` names, naming
+/// the image `zirbana-trial-bases:<case>`; returns that tag and what the image must state, each value read by the Git program, the rebuild
+/// hash over the tree id of each path the build reads.
 pub(crate) async fn served(
     reach: Reach<'_>,
     case: &str,
     files: &[&str],
-    generated: impl FnOnce(&BTreeMap<String, Vec<u8>>) -> Result<(String, Vec<String>), Trial>,
+    generated: impl AsyncFnOnce(&BTreeMap<String, Vec<u8>>) -> Result<(String, BTreeSet<&'static str>, Vec<String>), Trial>,
 ) -> Result<(String, Stated), Trial> {
     let root = TempDir::new()?;
     let repository = root.path().join("mono");
-    let mut snapshot = BTreeMap::new();
-    for path in files {
-        let (from, file) = (std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bases_build_an_app").join(case).join(path), repository.join(path));
-        let bytes = fs_err::tokio::read(from).await?;
+    let snapshot = snapshot(case, files).await?;
+    for (path, bytes) in &snapshot {
+        let file = repository.join(path);
         fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a path has a folder"))?).await?;
-        fs_err::tokio::write(file, &bytes).await?;
-        snapshot.insert((*path).to_owned(), bytes);
+        fs_err::tokio::write(file, bytes).await?;
     }
-    let (dockerfile, paths) = generated(&snapshot)?;
+    let (dockerfile, bases, paths) = generated(&snapshot).await?;
     ran("git", &repository, &["init", "--quiet"]).await?;
     ran("git", &repository, &["add", "--all"]).await?;
     ran("git", &repository, &["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "snapshot"]).await?;
@@ -129,7 +150,7 @@ pub(crate) async fn served(
     let (env, tag) = (BTreeMap::new(), format!("zirbana-trial-bases:{case}"));
     let rebuild = rebuild(&dockerfile, &env, &trees)?;
     let serving = git::served(&taken.repository).await?;
-    let app = App { dockerfile: &dockerfile, snapshot: &taken, served: &serving, env: &env, rebuild: &rebuild, name: &tag };
+    let app = App { dockerfile: &dockerfile, bases: &bases, snapshot: &taken, served: &serving, env: &env, rebuild: &rebuild, name: &tag };
     let id = solved(reach, &app).await?;
     let labels = BTreeMap::from([("org.opencontainers.image.revision", head), ("zirbana.build", rebuild), ("zirbana.tree", tree)]).into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
     Ok((tag, (id, labels, epoch.parse().map_err(io::Error::other)?)))
@@ -155,62 +176,100 @@ async fn printed(tag: &str, arguments: &[&str]) -> Result<String, Trial> {
 /// A package folder with nothing of its build stated.
 pub(crate) fn package(folder: &str) -> Package { Package { folder: folder.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() } }
 
-/// A closure from its parts.
-fn closure(root: &str, files: &[&str], manifests: &[&str], sources: &[&str]) -> Closure {
-    let set = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
-    Closure { root: root.to_owned(), files: set(files), manifests: set(manifests), sources: set(sources) }
-}
-
 /// Each path a build of `closure` reads, which its rebuild hash covers.
 pub(crate) fn paths(closure: &Closure) -> Vec<String> { iter::chain(&closure.files, &closure.manifests).chain(&closure.sources).cloned().collect() }
 
+/// A crate folder with nothing of its build stated.
+fn crate_(folder: &str) -> Base { Base::Rust(Crate { folder: folder.to_owned(), bin: None, build: None, cache: Vec::new(), env: BTreeMap::new() }) }
+
+/// A .NET project with nothing of its build stated.
+fn project(project: &str) -> Base { Base::Dotnet(Dotnet { project: project.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }) }
+
+/// The root files, manifests, and sources of a closure, each from the repository's root.
+fn listed(files: &[&str], manifests: &[&str], sources: &[&str]) -> [BTreeSet<String>; 3] { [files, manifests, sources].map(|paths| paths.iter().map(|path| (*path).to_owned()).collect()) }
+
 #[rstest]
-#[case::node("node", NODE, &["dist/server.js"], "ui 1")]
-#[case::python("python", PYTHON, &["ingest"], "lib 1")]
-#[case::rust("rust", RUST, &["tiler"], "geo 1")]
-#[case::dotnet("dotnet", DOTNET, &["./Api"], "shared 1")]
+#[case::python(
+    "python",
+    PYTHON,
+    Base::Python(package("./services/apps/ingest")),
+    "services",
+    listed(
+        &["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
+        &["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"],
+        &["services/apps/ingest", "services/packages/lib"],
+    )
+)]
+#[case::dotnet("dotnet", DOTNET, project("./apps/api/Api.csproj"), "", listed(&["Directory.Build.props"], &["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], &["apps/api", "libs/Shared"]))]
 #[tokio::test]
-async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(#[case] case: &str, #[case] files: &[&str], #[case] arguments: &[&str], #[case] expected: &str) -> Result<(), Failure> {
-    let (tag, wanted) = served(Reach::Socket(&socket().await?), case, files, |snapshot| {
-        let (base, closure, file): (Base, Closure, (&str, &str)) = match case {
-            "node" => (Base::Node(package("./apps/portfolio")), pnpm("./apps/portfolio", snapshot)?, ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n")),
-            "python" => (
-                Base::Python(package("./services/apps/ingest")),
-                closure(
-                    "services",
-                    &["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
-                    &["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"],
-                    &["services/apps/ingest", "services/packages/lib"],
-                ),
-                ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
-            ),
-            "rust" => (
-                Base::Rust(Crate { folder: "./apps/tiler".to_owned(), bin: None, build: None, cache: Vec::new(), env: BTreeMap::new() }),
-                cargo("./apps/tiler", snapshot)?,
-                ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 1;\n"),
-            ),
-            _ => (
-                Base::Dotnet(Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }),
-                closure("", &["Directory.Build.props"], &["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], &["apps/api", "libs/Shared"]),
-                ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana;\n\npublic static class Proof { public const int Value = 1; }\n"),
-            ),
-        };
-        Ok((dockerfile(&Build::Base { base: &base, closure: &closure, file, served: None })?, paths(&closure)))
+async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_their_manifests_state(
+    #[case] case: &str,
+    #[case] files: &[&str],
+    #[case] base: Base,
+    #[case] root: &str,
+    #[case] stated: [BTreeSet<String>; 3],
+) -> Result<(), Failure> {
+    let read = read(&docker().await?, &base, &snapshot(case, files).await?).await?;
+    assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), (root, stated), "the {case} tool lists the app's own closure and every member");
+    Ok(())
+}
+
+/// What `pnpm list` prints of a package in JSON: its folder in the container.
+#[derive(serde::Deserialize)]
+struct Project {
+    path: String,
+}
+
+#[tokio::test]
+async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Failure> {
+    let (docker, snapshot) = (docker().await?, snapshot("node", NODE).await?);
+    let read = read(&docker, &Base::Node(package("./apps/portfolio")), &snapshot).await?;
+    let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+    let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
+    let printed = evaluated(&docker, Evaluation { image: read.images.build, files, workdir: "/repo".to_owned(), command: ["sh", "-c", script].map(str::to_owned).to_vec() }).await?;
+    let projects = serde_path_to_error::deserialize::<_, Vec<Project>>(&mut serde_json::Deserializer::from_slice(&printed))?;
+    let listed = projects.into_iter().map(|Project { path }| path.trim_start_matches("/repo/").to_owned()).collect::<BTreeSet<_>>();
+    assert_eq!(read.sources, listed, "pnpm's `{{./apps/portfolio}}...` lists the closure's sources");
+    Ok(())
+}
+
+#[rstest]
+#[case::node("node", NODE, Base::Node(package("./apps/portfolio")), ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), &["dist/server.js"], "ui 1")]
+#[case::lone("lone", LONE, Base::Node(package("./")), ("zirbana/resources.js", "const proof = 1;\n"), &["dist/server.js"], "lone 1 on 24")]
+#[case::python("python", PYTHON, Base::Python(package("./services/apps/ingest")), ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"), &["ingest"], "lib 1")]
+#[case::rust("rust", RUST, crate_("./apps/tiler"), ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 1;\n"), &["tiler"], "geo 1")]
+#[case::dotnet(
+    "dotnet",
+    DOTNET,
+    project("./apps/api/Api.csproj"),
+    ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana;\n\npublic static class Proof { public const int Value = 1; }\n"),
+    &["./Api"],
+    "shared 1"
+)]
+#[tokio::test]
+async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
+    #[case] case: &str,
+    #[case] files: &[&str],
+    #[case] base: Base,
+    #[case] file: (&str, &str),
+    #[case] arguments: &[&str],
+    #[case] expected: &str,
+) -> Result<(), Failure> {
+    let docker = docker().await?;
+    let (tag, wanted) = served(Reach::Socket(&socket().await?), case, files, async |snapshot| {
+        let read = read(&docker, &base, snapshot).await?;
+        Ok(generated(&Build::Base { base: &base, closure: &read, file, served: None }, paths(&read)))
     })
     .await?;
-    assert_eq!(
-        stated(&docker().await?, &tag).await?,
-        wanted,
-        "the {case} image holds the id its solve answered, HEAD as its revision, its snapshot's tree, its rebuild hash, and HEAD's committer time"
-    );
+    assert_eq!(stated(&docker, &tag).await?, wanted, "the {case} image holds the id its solve answered, HEAD as its revision, its snapshot's tree, its rebuild hash, and HEAD's committer time");
     assert_eq!(printed(&tag, arguments).await?, expected, "the {case} image runs its app, which reads its workspace package and the app's own file");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure> {
-    let (tag, expected) = served(Reach::Socket(&socket().await?), "files", &["apps/docs/public/index.html", "notes.txt"], |_| {
-        Ok((dockerfile(&Build::Files { folder: "./apps/docs/public" })?, vec!["apps/docs/public".to_owned()]))
+    let (tag, expected) = served(Reach::Socket(&socket().await?), "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
+        Ok(generated(&Build::Files { folder: "./apps/docs/public" }, vec!["apps/docs/public".to_owned()]))
     })
     .await?;
     assert_eq!(stated(&docker().await?, &tag).await?, expected, "the file server's image holds the engine's labels over its base's own, and HEAD's committer time");

@@ -12,7 +12,7 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::pin::pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 
@@ -54,6 +54,8 @@ pub enum Reach<'reach> {
 pub struct App<'app> {
     /// Its generated Dockerfile, which the engine holds in memory alone (`docs/DESIGN.md` section 09.1).
     pub dockerfile: &'app str,
+    /// Each image its stages run on, by digest, as the catalog's `bases` states them.
+    pub bases: &'app BTreeSet<&'app str>,
     /// The snapshot its `src` stage fetches, from the repository `served` holds.
     pub snapshot: &'app Snapshot,
     pub served: &'app Served,
@@ -83,7 +85,7 @@ impl Service<Request<Body>> for Connection {
 ///
 /// The builder fetches the snapshot from `git daemon` on this computer's loopback: a machine's through a remote forward of the repository's
 /// own port on its connection (decision 578), a Mac's guest at `host.lima.internal`, which Lima's network maps to the Mac's loopback, and a
-/// Linux computer's on its own loopback. Each image a `FROM` names by digest that the daemon holds none of is pulled first, since a solve with
+/// Linux computer's on its own loopback. Each of its bases that the daemon holds none of is pulled by digest first, since a solve with
 /// no session asks the session for a registry's token and refuses an unheld base with `no active sessions`, on ECR Public as on Docker Hub
 /// (`image_builds_over_grpc`, 2026-11-25).
 ///
@@ -113,7 +115,7 @@ pub async fn solved(reach: Reach<'_>, app: &App<'_>) -> Result<String, DriverErr
             Either::Right((ended, _)) => Err(ended.err().map_or_else(|| DriverError::Unanswered { subject: name.to_owned() }, DriverError::from)),
         }
     }
-    let App { dockerfile, snapshot, served, env, rebuild, name } = *app;
+    let App { dockerfile, bases, snapshot, served, env, rebuild, name } = *app;
     let (host, docker) = match reach {
         Reach::Socket(socket) => (
             cfg_select! {
@@ -127,8 +129,7 @@ pub async fn solved(reach: Reach<'_>, app: &App<'_>) -> Result<String, DriverErr
             ("127.0.0.1", dialed(machine)?)
         }
     };
-    let bases = dockerfile.lines().filter_map(|line| line.strip_prefix("FROM ")).filter_map(|from| from.split_ascii_whitespace().find(|word| word.contains('@')));
-    for base in bases {
+    for &base in bases {
         if gone(docker.inspect_image(base).await)?.is_none() {
             let options = CreateImageOptions { from_image: Some(base.to_owned()), ..CreateImageOptions::default() };
             docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| DriverError::Registry { image: base.to_owned(), source })?;

@@ -276,7 +276,10 @@ impl From<EngineError> for ExitCode {
             DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ } => Self::Protocol,
             DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
-            DriverError::Renewal(_) | DriverError::Unreproduced { built: _, pinned: _ } | DriverError::Built { name: _, source: _ } => Self::DataErr,
+            DriverError::Renewal(_)
+            | DriverError::Unreproduced { built: _, pinned: _ }
+            | DriverError::Built { name: _, source: _ }
+            | DriverError::Evaluated { image: _, command: _, code: _, said: _ } => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
             DriverError::Machine(error) => machine(error),
         };

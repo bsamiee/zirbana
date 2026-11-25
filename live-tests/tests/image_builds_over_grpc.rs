@@ -10,7 +10,7 @@
 //! `ssh_reaches_docker_on_a_machine` are set, and removes the image and the container `zirbana-trial-s9-run` it made there.
 
 use core::assert_matches;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::Docker;
 use bollard::errors::Error;
@@ -18,12 +18,12 @@ use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions};
 use futures::TryStreamExt as _;
 use tempfile::TempDir;
-use zirbana_catalog::{Base, Build, dockerfile, pnpm};
+use zirbana_catalog::{Base, Build, bases, dockerfile};
 use zirbana_drivers::docker::solve::{App, Reach, solved};
 use zirbana_drivers::docker::{DriverError, dialed, reached};
 use zirbana_drivers::git::{Snapshot, served, snapshot};
 
-use crate::bases_build_an_app::{NODE, Trial, package, paths, ran, stated};
+use crate::bases_build_an_app::{NODE, Trial, generated, package, paths, ran, read, stated};
 use crate::ssh_reaches_docker_on_a_machine::machine;
 use crate::support::socket;
 
@@ -46,9 +46,9 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 
 /// Builds the file server's app of `taken` on this computer's Docker as `name`.
 async fn built(taken: &Snapshot, name: &str) -> Result<String, Trial> {
-    let dockerfile = dockerfile(&Build::Files { folder: "./apps/docs/public" })?;
-    let held = served(&taken.repository).await?;
-    let app = App { dockerfile: &dockerfile, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
+    let files = Build::Files { folder: "./apps/docs/public" };
+    let (dockerfile, bases, held) = (dockerfile(&files), bases(&files), served(&taken.repository).await?);
+    let app = App { dockerfile: &dockerfile, bases: &bases, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
     Ok(solved(Reach::Socket(&socket().await?), &app).await?)
 }
 
@@ -97,7 +97,7 @@ async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() 
     let (_home, taken) = committed().await?;
     let dockerfile = format!("FROM scratch AS src\nARG SOURCE\nADD ${{SOURCE}} /\nFROM {BASE}\nCOPY --from=src notes.txt /\n");
     let served = served(&taken.repository).await?;
-    let app = App { dockerfile: &dockerfile, snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
+    let app = App { dockerfile: &dockerfile, bases: &BTreeSet::from([BASE]), snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
     let made = solved(Reach::Socket(&socket().await?), &app).await;
     let held = (docker.inspect_image(NAME).await.map(|inspected| inspected.id), docker.inspect_image(BASE).await.map(drop));
     removed(&docker, NAME).await?;
@@ -115,10 +115,10 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     const RUN: &str = "zirbana-trial-s9-run";
     let machine = machine().await?;
     let docker = dialed(&machine)?;
-    let (tag, wanted) = crate::bases_build_an_app::served(Reach::Machine(&machine), "node", NODE, |snapshot| {
-        let closure = pnpm("./apps/portfolio", snapshot)?;
-        let file = ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n");
-        Ok((dockerfile(&Build::Base { base: &Base::Node(package("./apps/portfolio")), closure: &closure, file, served: None })?, paths(&closure)))
+    let (tag, wanted) = crate::bases_build_an_app::served(Reach::Machine(&machine), "node", NODE, async |snapshot| {
+        let base = Base::Node(package("./apps/portfolio"));
+        let read = read(&docker, &base, snapshot).await?;
+        Ok(generated(&Build::Base { base: &base, closure: &read, file: ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), served: None }, paths(&read)))
     })
     .await?;
     let ran = async {

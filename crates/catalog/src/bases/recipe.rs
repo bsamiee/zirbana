@@ -2,20 +2,7 @@
 
 use core::iter;
 
-use serde::Deserialize;
-
-use super::{Base, Crate, Dotnet};
-
-/// The images a base's stages run on, by digest, as its pin file states them, with the version of the package manager its build stage
-/// installs where its image holds none (DESIGN:820, decision 524).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Images {
-    pub build: &'static str,
-    pub run: &'static str,
-    #[serde(default)]
-    pub manager: Option<&'static str>,
-}
+use super::{Base, Crate, Dotnet, Images};
 
 /// What one base's build stage runs around the copies every base makes, and its final stage (DESIGN 09.1, each package manager's recipe).
 pub(super) struct Recipe {
@@ -37,25 +24,31 @@ pub(super) struct Recipe {
     pub output: String,
     /// Lines of its final stage after `FROM`.
     pub run: String,
-    /// Whether a member outside the closure takes an empty library, since Cargo refuses a member with no target (trial of this slice).
-    pub stubbed: bool,
 }
 
 /// A path's text inside the build stage, which holds the repository at `/repo`.
 pub(super) fn repo(path: &str) -> String { if path.is_empty() { "/repo".to_owned() } else { format!("/repo/{path}") } }
 
 /// The recipe of `base` for the app at `folder` and `app`, its folder or project from the workspace's root, building in `workdir`.
+///
+/// A pnpm app below its workspace's root is packaged by `pnpm deploy`, and one at the root, where `pnpm deploy` refuses a package outside a
+/// workspace, by pruning its development dependencies in place, as pnpm's own recipe for one package installs its production ones alone (a
+/// trial of pnpm 12.23.0).
 pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, workdir: &str) -> Recipe {
     let shown = if app.is_empty() { "." } else { app };
-    let none = Recipe { platform: "", prelude: None, fetch: None, install: None, mounts: &[], build: None, package: None, output: repo(folder), run: String::new(), stubbed: false };
+    let none = Recipe { platform: "", prelude: None, fetch: None, install: None, mounts: &[], build: None, package: None, output: repo(folder), run: String::new() };
     match base {
         Base::Node(_) => Recipe {
             prelude: images.manager.map(|manager| format!("RUN npm install --global pnpm@{manager}")),
             fetch: Some("RUN --mount=type=cache,target=/store pnpm fetch --store-dir /store"),
             install: Some("RUN --mount=type=cache,target=/store pnpm install --offline --frozen-lockfile --store-dir /store".to_owned()),
             build: Some(format!("pnpm --filter ./{app} run --if-present build")),
-            package: Some(format!("RUN pnpm --filter ./{app} --prod deploy /out")),
-            run: "WORKDIR /app\nCOPY --from=build /out .".to_owned(),
+            package: Some(if app.is_empty() {
+                "RUN --mount=type=cache,target=/store pnpm prune --prod --offline --store-dir /store".to_owned()
+            } else {
+                format!("RUN pnpm --filter ./{app} --prod deploy /out")
+            }),
+            run: format!("WORKDIR /app\nCOPY --from=build {} .", if app.is_empty() { workdir } else { "/out" }),
             ..none
         },
         Base::Python(_) => Recipe {
@@ -81,7 +74,6 @@ pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, work
                 iter::chain(["cargo", "install", "--path", shown, "--locked", "--root", "/out", "--target-dir", "/target"], bin.iter().flat_map(|bin| ["--bin", bin])).collect::<Vec<_>>().join(" "),
             ),
             run: if build.is_some() { format!("WORKDIR /app\nCOPY --from=build {} .", repo(folder)) } else { "COPY --from=build /out/bin/ /usr/local/bin/".to_owned() },
-            stubbed: true,
             ..none
         },
     }

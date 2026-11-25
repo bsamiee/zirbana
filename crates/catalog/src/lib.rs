@@ -4,7 +4,7 @@
 //! options, and the containers of its `machine` form with the secrets they read, each as data the resolver, the document, the store, and the
 //! planner read. A member's file enters with its first options or its first form, a product that fills two categories keeps what both share in
 //! one module beside them, and its pin sits in one pin file an updater bumps.
-#![feature(default_field_values, normalize_lexically)]
+#![feature(control_flow_into_value, default_field_values, normalize_lexically)]
 
 use core::num::{NonZero, ParseIntError};
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ mod relational_database;
 mod stream;
 mod valkey;
 
-pub use bases::{Base, Build, Closure, ClosureError, Crate, Dotnet, Files, Package, cargo, dockerfile, pnpm, rebuild};
+pub use bases::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Files, Images, Package, Roll, bases, closure, dockerfile, rebuild};
 pub use relational_database::postgres::{Postgres, Structure};
 
 /// A category of part, by the rows of DESIGN 06.1 that have a first member, written as its words joined by hyphens: one an app requests a share

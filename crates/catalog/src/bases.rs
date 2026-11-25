@@ -13,10 +13,15 @@ use serde_with::{MapPreventDuplicates, serde_as};
 use zirbana_types::{Command, Key, Object};
 
 mod closure;
+mod dotnet;
+mod node;
+mod python;
 mod recipe;
+mod rust;
 
-pub use closure::{Closure, ClosureError, cargo, pnpm};
-use recipe::{Images, recipe, repo};
+pub use closure::{Closure, ClosureError, Evaluation, Images, closure};
+pub use dotnet::Roll;
+use recipe::{recipe, repo};
 
 /// A project folder on a named base, which the engine builds by its package manager's own recipe.
 #[serde_as]
@@ -119,35 +124,45 @@ pub enum Build<'build> {
     Files { folder: &'build str },
 }
 
+/// The file server's image, by digest, which serves a `files` source: static-web-server on GHCR (decision 524).
+const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
+
+/// Each image the stages of `image`'s Dockerfile run on, by digest, which a build pulls first where its daemon holds none, since a solve
+/// with no session pulls no base (DESIGN 09.1).
+#[must_use]
+pub fn bases(image: &Build<'_>) -> BTreeSet<&'static str> {
+    match *image {
+        Build::Files { folder: _ } => BTreeSet::from([FILE_SERVER]),
+        Build::Base { base: _, closure, file: _, served } => BTreeSet::from([closure.images.build, served.map_or(closure.images.run, |_| FILE_SERVER)]),
+    }
+}
+
 /// The multi-stage Dockerfile of an image, which the engine holds in memory alone (DESIGN 09.1).
 ///
-/// A `src` stage fetches the snapshot by Git. The base's build stage then copies the root files, installs from the manifests, copies the
-/// closure's sources or, where the app states `build`, the whole snapshot, writes the app's file into its tree (decision 350), and builds. A
-/// final stage holds what the base's packaging rule keeps, or the folder a file server serves.
-///
-/// # Errors
-/// The decoder's, where the base's pin file holds no record of its images.
-pub fn dockerfile(image: &Build<'_>) -> Result<String, serde_path_to_error::Error<serde_json::Error>> {
+/// A `src` stage fetches the snapshot by Git. The build stage, on the closure's images, then copies the root files, installs from the
+/// manifests with a stub for each target of a member it copies no source of, copies the closure's sources or, where the app states `build`,
+/// the whole snapshot, writes the app's file into its tree (decision 350), and builds. A final stage holds what the base's packaging rule
+/// keeps, or the folder a file server serves.
+#[must_use]
+pub fn dockerfile(image: &Build<'_>) -> String {
     const SOURCE: &str = "FROM scratch AS src\nARG SOURCE\nADD ${SOURCE} /";
-    let httpd = include_str!("bases/files.pin").trim_ascii_end();
     let stated = |path: &str| Path::new(path).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string();
-    let copied = |stage: &str, from: &str, to: &str| format!("COPY --from={stage} [{}, {}]", Value::from(from), Value::from(to));
+    let copied = |stage: &str, from: &str, to: &str| format!("COPY --from={stage} [{}, {}]", Value::from(if from.is_empty() { "." } else { from }), Value::from(to));
     let written = |path: &str, text: &str| {
         let longest = text.lines().filter_map(|line| line.strip_prefix("ZIRBANA")).filter(|rest| rest.bytes().all(|byte| byte == b'_')).map(|rest| rest.len() + 1).max();
         let delimiter = format!("ZIRBANA{}", "_".repeat(longest.unwrap_or(0)));
         format!("COPY <<'{delimiter}' {path}\n{text}{}{delimiter}", if text.is_empty() || text.ends_with('\n') { "" } else { "\n" })
     };
     let (base, closure, (file, text), served) = match *image {
-        Build::Files { folder } => return Ok(format!("{SOURCE}\nFROM {httpd}\n{}\n", copied("src", &stated(folder), "/public"))),
+        Build::Files { folder } => return format!("{SOURCE}\nFROM {FILE_SERVER}\n{}\n", copied("src", &stated(folder), "/public")),
         Build::Base { base, closure, file, served } => (base, closure, file, served),
     };
-    let (pin, named, own, cache, env) = match base {
-        Base::Node(Package { folder, build, cache, env }) => (include_str!("bases/node.pin"), stated(folder), build, cache, env),
-        Base::Python(Package { folder, build, cache, env }) => (include_str!("bases/python.pin"), stated(folder), build, cache, env),
-        Base::Dotnet(Dotnet { project, build, cache, env }) => (include_str!("bases/dotnet.pin"), stated(project), build, cache, env),
-        Base::Rust(Crate { folder, bin: _, build, cache, env }) => (include_str!("bases/rust.pin"), stated(folder), build, cache, env),
+    let (named, own, cache, env) = match base {
+        Base::Node(Package { folder, build, cache, env }) | Base::Python(Package { folder, build, cache, env }) | Base::Rust(Crate { folder, bin: _, build, cache, env }) =>
+            (stated(folder), build, cache, env),
+        Base::Dotnet(Dotnet { project, build, cache, env }) => (stated(project), build, cache, env),
     };
-    let images = serde_path_to_error::deserialize::<_, Images>(&mut serde_json::Deserializer::from_str(pin))?;
+    let images = &closure.images;
     // The folder or project from the workspace's root, which the closure reading placed at or below it.
     let app = Path::new(&named).components().skip(Path::new(&closure.root).components().count()).collect::<PathBuf>().display().to_string();
     let folder = match base {
@@ -155,10 +170,9 @@ pub fn dockerfile(image: &Build<'_>) -> Result<String, serde_path_to_error::Erro
         Base::Node(_) | Base::Python(_) | Base::Rust(_) => named,
     };
     let workdir = repo(&closure.root);
-    let recipe = recipe(base, &images, &folder, &app, &workdir);
+    let recipe = recipe(base, images, &folder, &app, &workdir);
     let listed = |paths: &BTreeSet<String>| paths.iter().map(|path| copied("src", path, &repo(path))).collect::<Vec<_>>();
-    let stubs = closure.manifests.iter().filter_map(|manifest| Path::new(manifest).parent().map(|crate_| crate_.display().to_string()));
-    let stubs = stubs.filter(|crate_| recipe.stubbed && !closure.sources.contains(crate_)).map(|crate_| written(&repo(&format!("{crate_}/src/lib.rs")), ""));
+    let stubs = closure.stubs.iter().map(|stub| written(&repo(stub), ""));
     let sources = if own.is_some() { vec![copied("src", ".", "/repo")] } else { listed(&closure.sources) };
     let mounts = recipe.mounts.iter().map(|mount| (*mount).to_owned()).chain(cache.iter().map(|cache| repo(&stated(cache))));
     let mounts = mounts.map(|mount| format!("--mount=type=cache,target={mount}"));
@@ -176,9 +190,9 @@ pub fn dockerfile(image: &Build<'_>) -> Result<String, serde_path_to_error::Erro
         .chain(env.keys().map(|name| format!("ARG {name}")))
         .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).collect::<Vec<_>>().join(" ")))
         .chain(recipe.package.filter(|_| served.is_none()));
-    let last = served.map_or_else(|| format!("FROM {}\n{}", images.run, recipe.run), |served| format!("FROM {httpd}\n{}", copied("build", &format!("{}/{served}", recipe.output), "/public")));
+    let last = served.map_or_else(|| format!("FROM {}\n{}", images.run, recipe.run), |served| format!("FROM {FILE_SERVER}\n{}", copied("build", &format!("{}/{served}", recipe.output), "/public")));
     let lines = iter::once(SOURCE.to_owned()).chain(stage).chain([last]).collect::<Vec<_>>();
-    Ok(format!("{}\n", lines.join("\n")))
+    format!("{}\n", lines.join("\n"))
 }
 
 /// The rebuild hash of an image, which its label `zirbana.build` holds (DESIGN 09.2).

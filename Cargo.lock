@@ -3295,6 +3295,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodejs-semver"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "938185814d480ac0eff0ac4676d27deef920cbd2b83df83603a873af5b7c8fc9"
+dependencies = [
+ "serde",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5946,6 +5957,8 @@ dependencies = [
  "glob",
  "hex",
  "hmac-sha256",
+ "jsonc-parser",
+ "nodejs-semver",
  "nonempty-collections",
  "schemars",
  "secrecy",
@@ -6233,6 +6246,7 @@ dependencies = [
  "ignore",
  "insta",
  "jiff 1.0.3",
+ "nodejs-semver",
  "nonempty-collections",
  "proc-macro2",
  "proptest",

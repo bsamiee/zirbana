@@ -38,6 +38,7 @@ use self::probe::{Unready, ready};
 use crate::fetch::Unfetched;
 use crate::ssh::{self, Machine, MachineError};
 
+pub mod context;
 pub mod deadline;
 pub mod guest;
 pub mod install;
@@ -95,6 +96,9 @@ pub enum DriverError {
     Refused { socket: PathBuf, source: Unregrouped },
     #[error("user id {uid} of this process names no user of `/etc/passwd`")]
     Nameless { uid: u32 },
+    /// A base's tool that ended with a status other than 0 in a container of its image, with what it printed to its standard error.
+    #[error("`{command}` ended with status {code} in a container of `{image}`: {said}")]
+    Evaluated { image: String, command: String, code: i64, said: String },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
