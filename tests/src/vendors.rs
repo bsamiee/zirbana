@@ -3,6 +3,7 @@
 //! with no secret store.
 
 use core::iter;
+use std::collections::BTreeSet;
 
 use nonempty_collections::nebts;
 use proptest::collection::vec;
@@ -10,7 +11,7 @@ use proptest::strategy::Strategy as _;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Environment, Machine, Member, Network, Repository, Schema, Secrets, Zone};
-use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
+use zirbana_providers::{backblaze, cloudflare, digitalocean, doppler, github};
 use zirbana_types::{By, Field, Form, Kind, Name, Refusal, Rule, Subject, ZoneId};
 
 use crate::document::{assert_refusals, checked, golden, thing};
@@ -80,7 +81,7 @@ fn vendor_values_of_their_required_fields_alone_decode_as_written() -> Result<()
         }),
         environments: vec![Environment {
             id: "environment:production".parse()?,
-            machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: None }) }],
+            machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Digitalocean(digitalocean::Server { size: "<plan>".to_owned(), region: None }) }],
             forms: vec![Form::Cloudflare],
             members: vec![Member::Rustfs],
             backup: Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-backup".to_owned() })),
@@ -106,7 +107,7 @@ fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core
         }),
         environments: vec![Environment {
             id: "environment:production".parse()?,
-            machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some("<region>".to_owned()) }) }],
+            machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Digitalocean(digitalocean::Server { size: "<plan>".to_owned(), region: Some("<region>".to_owned()) }) }],
             forms: vec![Form::Backblaze],
             members: vec![Member::Rustfs],
             backup: Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-backup".to_owned() })),
@@ -173,6 +174,23 @@ fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(
     // every other domain under the rule.
     assert_eq!(zone.parse::<ZoneId>()?.to_string(), zone, "decisions [142] and [369]: zone: {zone:?}");
     Ok(())
+}
+
+#[test]
+fn plan_and_region_complete_from_digitaloceans_lists_beside_any_text() {
+    // `research/machine-vendors.md` section 04 names `s-2vcpu-4gb` the plan of a small backend and DigitalOcean's 16 open regions, read apart from the
+    // lists decision [184] holds; the generated builder is what a writer's editor completes, and `cargo xtask check` holds it to the Rust types.
+    let builder = include_str!("../../packages/javascript/zirbana/src/generated/zirbana/digitalocean.ts");
+    let known = |field: &str| {
+        let typed = builder.lines().find_map(|line| line.trim().strip_prefix("readonly ")?.strip_prefix(field))?;
+        let (words, open) = typed.trim_start_matches('?').strip_prefix(": ")?.rsplit_once(" | ")?;
+        Some((words.split(" | ").map(|word| word.trim_matches('"')).collect::<BTreeSet<_>>(), open))
+    };
+    let (sizes, open) = known("size").unzip();
+    assert!(sizes.is_some_and(|sizes| sizes.contains("s-2vcpu-4gb")), "decisions [183] and [184]: size completes `s-2vcpu-4gb`");
+    assert_eq!(open, Some("(string & {});"), "decision [183]: size takes any text beside its known names");
+    let regions = ["nyc1", "nyc2", "nyc3", "ams3", "sfo2", "sfo3", "sgp1", "lon1", "fra1", "tor1", "blr1", "syd1", "atl1", "ric1", "mkc1", "mem1"];
+    assert_eq!(known("region"), Some((regions.into(), "(string & {});")), "decisions [183] and [184]: region completes each open region and takes any text");
 }
 
 // --- [REFUSED]
@@ -316,23 +334,25 @@ fn refused_store_and_backup_are_each_named_by_their_path(#[case] bucket: &str, #
 }
 
 #[rstest]
-#[case::plan_absent(r#"{"hetzner.server":{"region":"<region>"}}"#, &["hetzner.server"])]
-#[case::no_field(r#"{"hetzner.server":{}}"#, &["hetzner.server"])]
-#[case::server_as_its_builders_text(r#""hetzner.server""#, &["hetzner.server"])]
+#[case::plan_absent(r#"{"digitalocean.server":{"region":"<region>"}}"#, &["digitalocean.server"])]
+#[case::no_field(r#"{"digitalocean.server":{}}"#, &["digitalocean.server"])]
+#[case::server_as_its_builders_text(r#""digitalocean.server""#, &["digitalocean.server"])]
 #[case::tag_of_its_builder_alone(r#"{"server":{"size":"<plan>"}}"#)]
-#[case::tag_of_its_vendor_alone(r#"{"hetzner":{"size":"<plan>"}}"#)]
-#[case::module_and_builder_nested(r#"{"hetzner":{"server":{"size":"<plan>"}}}"#)]
-#[case::tag_capitalized(r#"{"Hetzner.Server":{"size":"<plan>"}}"#)]
-#[case::two_forms(r#"{"hetzner.server":{"size":"<plan>"},"backblaze.b2":{"bucket":"studio-state"}}"#)]
+#[case::tag_of_its_vendor_alone(r#"{"digitalocean":{"size":"<plan>"}}"#)]
+#[case::module_and_builder_nested(r#"{"digitalocean":{"server":{"size":"<plan>"}}}"#)]
+#[case::tag_capitalized(r#"{"DigitalOcean.server":{"size":"<plan>"}}"#)]
+#[case::tag_of_its_resource(r#"{"digitalocean.droplet":{"size":"<plan>"}}"#)]
+#[case::two_forms(r#"{"digitalocean.server":{"size":"<plan>"},"backblaze.b2":{"bucket":"studio-state"}}"#)]
 #[case::no_form("{}")]
-#[case::plan_as_a_number(r#"{"hetzner.server":{"size":32}}"#, &["hetzner.server", "size"])]
-#[case::plan_as_null(r#"{"hetzner.server":{"size":null}}"#, &["hetzner.server", "size"])]
-#[case::fields_as_a_list(r#"{"hetzner.server":["<plan>","<region>"]}"#, &["hetzner.server"])]
-#[case::region_as_a_number(r#"{"hetzner.server":{"size":"<plan>","region":1}}"#, &["hetzner.server", "region"])]
-#[case::name_of_its_own(r#"{"hetzner.server":{"size":"<plan>","name":null}}"#, &["hetzner.server", "name"])]
-#[case::plan_in_hetzners_word(r#"{"hetzner.server":{"server_type":"<plan>"}}"#, &["hetzner.server", "server_type"])]
-#[case::region_in_hetzners_word(r#"{"hetzner.server":{"size":"<plan>","location":"<region>"}}"#, &["hetzner.server", "location"])]
+#[case::plan_as_a_number(r#"{"digitalocean.server":{"size":32}}"#, &["digitalocean.server", "size"])]
+#[case::plan_as_null(r#"{"digitalocean.server":{"size":null}}"#, &["digitalocean.server", "size"])]
+#[case::fields_as_a_list(r#"{"digitalocean.server":["<plan>","<region>"]}"#, &["digitalocean.server"])]
+#[case::region_as_a_number(r#"{"digitalocean.server":{"size":"<plan>","region":1}}"#, &["digitalocean.server", "region"])]
+#[case::name_of_its_own(r#"{"digitalocean.server":{"size":"<plan>","name":null}}"#, &["digitalocean.server", "name"])]
+#[case::image_of_its_own(r#"{"digitalocean.server":{"size":"<plan>","image":"debian-13-x64"}}"#, &["digitalocean.server", "image"])]
+#[case::plan_as_the_apis_slug(r#"{"digitalocean.server":{"slug":"<plan>"}}"#, &["digitalocean.server", "slug"])]
 fn refused_capacity_is_named_by_its_path(#[case] capacity: &str, #[case(default)] inside: &[&str]) {
+    // Decision [185] maps `size` and `region` to the fields of `digitalocean_droplet` that bear those names, and the engine states its `name` and `image`.
     let path = iter::chain(["environments", "[0]", "machines", "[0]", "capacity"], inside.iter().copied());
     assert_refused_at(&in_capacity(capacity), path, "decisions [185] and [197]: a required `size`, an optional `region`, and no other field");
 }
@@ -362,7 +382,7 @@ fn refused_form_or_member_is_named_by_its_path(#[case] field: &str, #[case] valu
 #[case::project_as_a_network(&in_account("network", r#"{"doppler.project":{"name":"studio"}}"#), &["account", "network"])]
 #[case::tailnet_as_a_repository(&in_account("repository", r#""tailscale.tailnet""#), &["account", "repository"])]
 #[case::project_as_a_repository(&in_account("repository", r#"{"doppler.project":{"name":"studio"}}"#), &["account", "repository"])]
-#[case::server_as_a_zone(&in_account("zones", r#"[{"hetzner.server":{"size":"<plan>"}}]"#), &["account", "zones", "[0]"])]
+#[case::server_as_a_zone(&in_account("zones", r#"[{"digitalocean.server":{"size":"<plan>"}}]"#), &["account", "zones", "[0]"])]
 #[case::tailnet_as_a_zone(&in_account("zones", r#"["tailscale.tailnet"]"#), &["account", "zones", "[0]"])]
 #[case::bucket_as_a_secret_store(&with_account(r#"{"secrets":{"backblaze.b2":{"bucket":"studio-state"}}}"#), &["account", "secrets"])]
 #[case::tailnet_as_a_secret_store(&with_account(r#"{"secrets":"tailscale.tailnet"}"#), &["account", "secrets"])]
@@ -372,7 +392,7 @@ fn refused_form_or_member_is_named_by_its_path(#[case] field: &str, #[case] valu
 #[case::tailnet_as_a_capacity(&in_capacity(r#""tailscale.tailnet""#), &["environments", "[0]", "machines", "[0]", "capacity"])]
 #[case::tailnet_as_a_form(&in_environment("forms", r#"["tailscale.tailnet"]"#), &["environments", "[0]", "forms", "[0]"])]
 #[case::member_as_a_form(&in_environment("forms", r#"["rustfs"]"#), &["environments", "[0]", "forms", "[0]"])]
-#[case::server_as_a_form(&in_environment("forms", r#"[{"hetzner.server":{"size":"<plan>"}}]"#), &["environments", "[0]", "forms", "[0]"])]
+#[case::server_as_a_form(&in_environment("forms", r#"[{"digitalocean.server":{"size":"<plan>"}}]"#), &["environments", "[0]", "forms", "[0]"])]
 #[case::form_as_a_member(&in_environment("members", r#"["cloudflare.r2"]"#), &["environments", "[0]", "members", "[0]"])]
 #[case::project_as_a_backup(&in_environment("backup", r#"{"doppler.project":{"name":"studio"}}"#), &["environments", "[0]", "backup"])]
 #[case::tailnet_as_a_backup(&in_environment("backup", r#""tailscale.tailnet""#), &["environments", "[0]", "backup"])]
@@ -409,7 +429,7 @@ fn vendor_value_with_no_secret_store_is_refused_by_what_holds_it(#[case] documen
 #[test]
 fn rented_machine_with_no_secret_store_is_refused_beside_its_store() -> Result<(), Refusal> {
     // An environment with machines needs `store` (decision [162]), and the store is a vendor value of its own.
-    let machine = r#"{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"hetzner.server":{"size":"<plan>"}}}]}"#;
+    let machine = r#"{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"digitalocean.server":{"size":"<plan>"}}}]}"#;
     let want = [
         Refusal::Unhonored { subject: thing(Kind::Machine, "web")?, field: Field::Capacity, by: By::NoSecrets },
         Refusal::Unhonored { subject: Subject::Account, field: Field::Store, by: By::NoSecrets },
@@ -431,7 +451,7 @@ fn member_with_no_secret_store_is_kept() {
 /// text, one a trim or a case fold would change, and one of a control character, a quote, and a letter past ASCII.
 #[rstest]
 #[case::empty("")]
-#[case::spaced_and_capitalized(" CX23\n")]
+#[case::spaced_and_capitalized(" S-2VCPU-4GB\n")]
 #[case::control_quote_and_letter("\u{0}\"ü")]
 fn text_is_held_as_written_for_its_vendor_to_refuse(#[case] text: &str) -> Result<(), DocumentError> {
     let written = serde_json::Value::from(text);
@@ -439,10 +459,10 @@ fn text_is_held_as_written_for_its_vendor_to_refuse(#[case] text: &str) -> Resul
         let environments = golden(&in_capacity(capacity))?.environments;
         Ok::<_, DocumentError>(environments.into_iter().flat_map(|environment| environment.machines).map(|machine| machine.capacity).collect::<Vec<_>>())
     };
-    let size = Capacity::Hetzner(hetzner::Server { size: text.to_owned(), region: None });
-    assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))?, [size], "decision [183]: size");
-    let region = Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.to_owned()) });
-    assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "decision [183]: region");
+    let size = Capacity::Digitalocean(digitalocean::Server { size: text.to_owned(), region: None });
+    assert_eq!(capacities(&format!(r#"{{"digitalocean.server":{{"size":{written}}}}}"#))?, [size], "decision [183]: size");
+    let region = Capacity::Digitalocean(digitalocean::Server { size: "<plan>".to_owned(), region: Some(text.to_owned()) });
+    assert_eq!(capacities(&format!(r#"{{"digitalocean.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "decision [183]: region");
     let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.to_owned() });
     assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(b2), "decision [389]: B2");
     let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.to_owned() });

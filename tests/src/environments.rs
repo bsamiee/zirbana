@@ -315,7 +315,7 @@ fn route_path_outside_the_rule_is_refused_as_written(#[case] path: &str) {
 fn refused_environment_is_named_by_its_path(#[case] environments: &str, #[case] path: &str) { assert_refused_at(&document(environments), golden, path, "decisions [141] and [145]"); }
 
 #[rstest]
-#[case::field_an_environment_does_not_hold(r#""region":"fsn1""#, "environments[0].region")]
+#[case::field_an_environment_does_not_hold(r#""region":"nyc3""#, "environments[0].region")]
 #[case::hosting_outside_its_words(r#""hosting":"hosted""#, "environments[0].hosting")]
 #[case::hosting_as_a_tagged_word(r#""hosting":{"self":null}"#, "environments[0].hosting")]
 #[case::hosting_as_the_index_of_its_word(r#""hosting":0"#, "environments[0].hosting")]
@@ -333,7 +333,7 @@ fn refused_environment_field_is_named_by_its_path(#[case] fields: &str, #[case] 
 #[case::form_in_place_of_capacity(r#"{"id":"machine:web","form":{"ssh":{"host":"203.0.113.7"}}}"#, ".form")]
 #[case::capacity_outside_its_forms(r#"{"id":"machine:web","capacity":{"vps":{"host":"203.0.113.7"}}}"#, ".capacity")]
 #[case::capacity_of_no_form(r#"{"id":"machine:web","capacity":{}}"#, ".capacity")]
-#[case::capacity_of_two_forms(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"},"hetzner.server":{"size":"<plan>"}}}"#, ".capacity")]
+#[case::capacity_of_two_forms(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"},"digitalocean.server":{"size":"<plan>"}}}"#, ".capacity")]
 #[case::ssh_as_a_bare_word(r#"{"id":"machine:web","capacity":"ssh"}"#, ".capacity.ssh")]
 #[case::ssh_as_a_list(r#"{"id":"machine:web","capacity":{"ssh":["203.0.113.7",null]}}"#, ".capacity.ssh")]
 #[case::ssh_with_a_port(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","port":22}}}"#, ".capacity.ssh.port")]

@@ -15,8 +15,8 @@
 //! 3. Runs `cargo nextest run -P live -E 'binary_id(zirbana-live-tests::bucket_lock_refuses_a_second_holder)'`
 //! 4. Removes each bucket
 //!
-//! Hetzner's object storage is untried: it takes an S3 key pair of a Hetzner Cloud project and its endpoint
-//! `https://<location>.your-objectstorage.com`, and the owner holds no Hetzner account.
+//! DigitalOcean Spaces is untried: it takes a Spaces key and its endpoint `https://<region>.digitaloceanspaces.com`, and its `PutObject`
+//! documents no `If-None-Match` (`research/machine-vendors-mechanism.md` section 06).
 
 use core::time::Duration;
 use std::env::VarError;

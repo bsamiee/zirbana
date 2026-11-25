@@ -10,7 +10,7 @@
     "environments": [
         {
             "id": "environment:production",
-            "machines": [{ "id": "machine:web", "capacity": { "hetzner.server": { "size": "<plan>" } } }],
+            "machines": [{ "id": "machine:web", "capacity": { "digitalocean.server": { "size": "<plan>" } } }],
             "forms": ["cloudflare.r2"],
             "members": ["rustfs"],
             "backup": { "backblaze.b2": { "bucket": "studio-backup" } }

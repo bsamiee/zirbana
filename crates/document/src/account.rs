@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::serde_as;
-use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
+use zirbana_providers::{backblaze, cloudflare, digitalocean, doppler, github};
 use zirbana_types::{By, Field, Object, Refusal, Subject, Word};
 
 use crate::document::duplicates;
@@ -39,10 +39,10 @@ pub enum Capacity {
     #[serde(rename = "ssh")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "ssh", "module": "zirbana", "positional": [] } }))]
     Ssh(#[serde_as(deserialize_as = "Object<Ssh>")] Ssh),
-    /// A server Hetzner rents.
-    #[serde(rename = "hetzner.server")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "server", "module": "zirbana/hetzner", "positional": [] } }))]
-    Hetzner(#[serde_as(deserialize_as = "Object<hetzner::Server>")] hetzner::Server),
+    /// A server DigitalOcean rents.
+    #[serde(rename = "digitalocean.server")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "server", "module": "zirbana/digitalocean", "positional": [] } }))]
+    Digitalocean(#[serde_as(deserialize_as = "Object<digitalocean::Server>")] digitalocean::Server),
 }
 
 /// The repository a definition sits in, at its host.

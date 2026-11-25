@@ -4,13 +4,13 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, overload
 import zirbana._generated.backblaze as backblaze
 import zirbana._generated.cloudflare as cloudflare
+import zirbana._generated.digitalocean as digitalocean
 import zirbana._generated.doppler as doppler
 import zirbana._generated.github as github
-import zirbana._generated.hetzner as hetzner
 import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityHetznerServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "HetznerServer", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "hetzner", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
+__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -103,7 +103,7 @@ type _BucketCloudflareR2CloudflareR2 = CloudflareR2
 BucketCloudflareR2 = TypedDict("BucketCloudflareR2", {"cloudflare.r2": _BucketCloudflareR2CloudflareR2})
 """A bucket of Cloudflare R2."""
 
-type Capacity = CapacitySsh | CapacityHetznerServer
+type Capacity = CapacitySsh | CapacityDigitaloceanServer
 """What a machine runs on: a server a vendor rents, or a machine a project owns."""
 
 class CapacitySsh(TypedDict):
@@ -111,9 +111,9 @@ class CapacitySsh(TypedDict):
 
     ssh: Ssh
 
-type _CapacityHetznerServerHetznerServer = HetznerServer
-CapacityHetznerServer = TypedDict("CapacityHetznerServer", {"hetzner.server": _CapacityHetznerServerHetznerServer})
-"""A server Hetzner rents."""
+type _CapacityDigitaloceanServerDigitaloceanServer = DigitaloceanServer
+CapacityDigitaloceanServer = TypedDict("CapacityDigitaloceanServer", {"digitalocean.server": _CapacityDigitaloceanServerDigitaloceanServer})
+"""A server DigitalOcean rents."""
 
 class CloudflareR2(TypedDict):
     """A bucket of R2 a person named, held as written for Cloudflare to refuse (decision 389)."""
@@ -191,6 +191,17 @@ class Daemon(TypedDict):
 
 type Days = str
 """A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467)."""
+
+class DigitaloceanServer(TypedDict):
+    """A server DigitalOcean rents, a Droplet, by its plan and its region.
+
+    Each is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning (decisions 183, 184, and 185).
+    """
+
+    region: NotRequired[Literal["nyc1", "nyc2", "sgp1", "lon1", "nyc3", "ams3", "fra1", "tor1", "sfo2", "blr1", "sfo3", "syd1", "atl1", "ric1", "mkc1", "mem1"] | str | None]
+    """Region of the server, which DigitalOcean picks where it is left out."""
+    size: Literal["s-1vcpu-512mb-10gb", "s-1vcpu-1gb", "s-1vcpu-1gb-amd", "s-1vcpu-1gb-intel", "s-1vcpu-1gb-35gb-intel", "s-1vcpu-2gb", "s-1vcpu-2gb-amd", "s-1vcpu-2gb-intel", "s-1vcpu-2gb-70gb-intel", "s5-1vcpu-1gb-30gb", "s-2vcpu-2gb", "s5-1vcpu-1gb-50gb", "s5-1vcpu-2gb-30gb", "s-2vcpu-2gb-amd", "s-2vcpu-2gb-intel", "s5-1vcpu-2gb-50gb", "s5-1vcpu-1gb-80gb", "s5-1vcpu-3gb-30gb", "s-2vcpu-2gb-90gb-intel", "s-2vcpu-4gb", "s5-1vcpu-3gb-50gb", "s5-1vcpu-2gb-80gb", "s-2vcpu-4gb-amd", "s-2vcpu-4gb-intel", "s5-1vcpu-3gb-80gb", "s-2vcpu-4gb-120gb-intel", "s5-2vcpu-2gb-30gb", "s5-2vcpu-2gb-50gb", "s5-2vcpu-2gb-80gb", "s5-2vcpu-4gb-30gb", "s5-2vcpu-4gb-50gb", "s-2vcpu-8gb-amd", "c-2", "s5-2vcpu-4gb-80gb", "s5-2vcpu-6gb-30gb", "s5-2vcpu-6gb-50gb", "c2-2vcpu-4gb", "s-2vcpu-8gb-160gb-intel", "s-4vcpu-8gb", "s5-2vcpu-6gb-80gb", "s-4vcpu-8gb-amd", "s-4vcpu-8gb-intel", "g5-2vcpu-4gb-30gb", "g5-2vcpu-4gb-50gb", "g5-2vcpu-4gb-80gb", "c5-2vcpu-4gb", "s5-4vcpu-4gb-30gb", "g-2vcpu-8gb", "s-4vcpu-8gb-240gb-intel", "s5-4vcpu-4gb-50gb", "s5-4vcpu-4gb-80gb", "gd-2vcpu-8gb", "g5-2vcpu-8gb-30gb", "g5-2vcpu-8gb-50gb", "g5-2vcpu-8gb-80gb", "s5-4vcpu-8gb-30gb", "g-2vcpu-8gb-intel", "s5-4vcpu-8gb-50gb", "gd-2vcpu-8gb-intel", "s5-4vcpu-8gb-80gb", "g5-2vcpu-12gb-30gb", "g5-2vcpu-12gb-50gb", "s-4vcpu-16gb-amd", "m-2vcpu-16gb", "c-4", "g5-2vcpu-12gb-80gb", "s5-4vcpu-12gb-30gb", "s5-4vcpu-12gb-50gb", "g6_5-2vcpu-8gb", "s5-4vcpu-12gb-80gb", "s5-6vcpu-6gb-30gb", "g5_5-2vcpu-8gb-intel", "g5-2vcpu-16gb-30gb", "s5-6vcpu-6gb-50gb", "c2-4vcpu-8gb", "g5-2vcpu-16gb-50gb", "s-4vcpu-16gb-320gb-intel", "s-8vcpu-16gb", "s5-6vcpu-6gb-80gb", "g5-2vcpu-16gb-80gb", "m-2vcpu-16gb-intel", "m3-2vcpu-16gb", "c-4-intel", "s5-6vcpu-12gb-30gb", "m3-2vcpu-16gb-intel", "g5-4vcpu-8gb-30gb", "s5-6vcpu-12gb-50gb", "s-8vcpu-16gb-amd", "s-8vcpu-16gb-intel", "g5-4vcpu-8gb-50gb", "s5-6vcpu-12gb-80gb", "g5-4vcpu-8gb-80gb", "s5-8vcpu-8gb-30gb", "c2-4vcpu-8gb-intel", "s5-8vcpu-8gb-50gb", "c5-4vcpu-8gb", "g-4vcpu-16gb", "s5-8vcpu-8gb-80gb", "s5-6vcpu-18gb-30gb", "s-8vcpu-16gb-480gb-intel", "s5-6vcpu-18gb-50gb", "so-2vcpu-16gb-intel", "so-2vcpu-16gb", "m6-2vcpu-16gb", "s5-6vcpu-18gb-80gb", "g5-4vcpu-16gb-30gb", "gd-4vcpu-16gb", "g5-4vcpu-16gb-50gb", "so1_5-2vcpu-16gb-intel", "g5-4vcpu-16gb-80gb", "s5-8vcpu-16gb-30gb", "s5-8vcpu-16gb-50gb", "s5-8vcpu-16gb-80gb", "g-4vcpu-16gb-intel", "gd-4vcpu-16gb-intel", "g5-4vcpu-24gb-30gb", "g5-4vcpu-24gb-50gb", "c5-4vcpu-8gb-intel", "so1_5-2vcpu-16gb", "g5-4vcpu-24gb-80gb", "s-8vcpu-32gb-amd", "m-4vcpu-32gb", "c-8", "s5-8vcpu-24gb-30gb", "s5-8vcpu-24gb-50gb", "s5-8vcpu-24gb-80gb", "g6_5-4vcpu-16gb", "g5-4vcpu-32gb-30gb", "g5_5-4vcpu-16gb-intel", "g5-4vcpu-32gb-50gb", "g5-4vcpu-32gb-80gb", "c2-8vcpu-16gb", "s-8vcpu-32gb-640gb-intel", "m-4vcpu-32gb-intel", "m3-4vcpu-32gb", "g5-8vcpu-16gb-30gb", "c-8-intel", "g5-8vcpu-16gb-50gb", "m3-4vcpu-32gb-intel", "g5-8vcpu-16gb-80gb", "c2-8vcpu-16gb-intel", "c5-8vcpu-16gb", "g-8vcpu-32gb", "so-4vcpu-32gb-intel", "so-4vcpu-32gb", "m6-4vcpu-32gb", "g5-8vcpu-32gb-30gb", "g5-8vcpu-32gb-50gb", "g5-8vcpu-32gb-80gb", "gd-8vcpu-32gb", "so1_5-4vcpu-32gb-intel", "g-8vcpu-32gb-intel", "g5-8vcpu-48gb-30gb", "g5-8vcpu-48gb-50gb", "gd-8vcpu-32gb-intel", "g5-8vcpu-48gb-80gb", "c5-8vcpu-16gb-intel", "so1_5-4vcpu-32gb", "m-8vcpu-64gb", "c-16", "g6_5-8vcpu-32gb", "g5-8vcpu-64gb-30gb", "g5-8vcpu-64gb-50gb", "g5_5-8vcpu-32gb-intel", "g5-8vcpu-64gb-80gb", "c2-16vcpu-32gb", "m-8vcpu-64gb-intel", "m3-8vcpu-64gb", "g5-16vcpu-32gb-30gb", "g5-16vcpu-32gb-50gb", "c-16-intel", "g5-16vcpu-32gb-80gb", "m3-8vcpu-64gb-intel", "c2-16vcpu-32gb-intel", "c5-16vcpu-32gb", "g-16vcpu-64gb", "so-8vcpu-64gb-intel", "so-8vcpu-64gb", "m6-8vcpu-64gb", "g5-16vcpu-64gb-30gb", "g5-16vcpu-64gb-50gb", "g5-16vcpu-64gb-80gb", "gd-16vcpu-64gb", "so1_5-8vcpu-64gb-intel", "g-16vcpu-64gb-intel", "g5-16vcpu-96gb-30gb", "g5-16vcpu-96gb-50gb", "g5-16vcpu-96gb-80gb", "gd-16vcpu-64gb-intel", "c5-16vcpu-32gb-intel", "so1_5-8vcpu-64gb", "m-16vcpu-128gb", "c-32", "g5-16vcpu-128gb-30gb", "g5-16vcpu-128gb-50gb", "g6_5-16vcpu-64gb", "g5-16vcpu-128gb-80gb", "g5_5-16vcpu-64gb-intel", "c2-32vcpu-64gb", "m-16vcpu-128gb-intel", "m3-16vcpu-128gb", "g5-32vcpu-64gb-30gb", "g5-32vcpu-64gb-50gb", "g5-32vcpu-64gb-80gb", "c-32-intel", "m3-16vcpu-128gb-intel", "c2-32vcpu-64gb-intel", "c5-32vcpu-64gb", "c-48", "m-24vcpu-192gb", "g-32vcpu-128gb", "so-16vcpu-128gb-intel", "so-16vcpu-128gb", "m6-16vcpu-128gb", "g5-32vcpu-128gb-30gb", "g5-32vcpu-128gb-50gb", "g5-32vcpu-128gb-80gb", "gd-32vcpu-128gb", "so1_5-16vcpu-128gb-intel", "c2-48vcpu-96gb", "gpu-6000adax1-48gb", "m-24vcpu-192gb-intel", "g-32vcpu-128gb-intel", "g5-32vcpu-192gb-30gb", "m3-24vcpu-192gb", "g5-32vcpu-192gb-50gb", "g5-32vcpu-192gb-80gb", "g-40vcpu-160gb", "gd-32vcpu-128gb-intel", "c5-32vcpu-64gb-intel", "g5-48vcpu-96gb-30gb", "g5-48vcpu-96gb-50gb", "g5-48vcpu-96gb-80gb", "so1_5-16vcpu-128gb", "c-48-intel", "m3-24vcpu-192gb-intel", "m-32vcpu-256gb", "gd-40vcpu-160gb", "g5-32vcpu-256gb-30gb", "g5-32vcpu-256gb-50gb", "g5-32vcpu-256gb-80gb", "g6_5-32vcpu-128gb", "c2-48vcpu-96gb-intel", "g5_5-32vcpu-128gb-intel", "c5-48vcpu-96gb", "so-24vcpu-192gb-intel", "so-24vcpu-192gb", "m6-24vcpu-192gb", "g5-48vcpu-192gb-30gb", "g5-48vcpu-192gb-50gb", "m-32vcpu-256gb-intel", "g5-48vcpu-192gb-80gb", "c-60-intel", "m3-32vcpu-256gb", "so1_5-24vcpu-192gb-intel", "g5-64vcpu-128gb-30gb", "g5-64vcpu-128gb-50gb", "g5-64vcpu-128gb-80gb", "m3-32vcpu-256gb-intel", "g6_5-40vcpu-160gb", "g-48vcpu-192gb-intel", "c2-60vcpu-120gb-intel", "g5-48vcpu-288gb-30gb", "g5-48vcpu-288gb-50gb", "g5-48vcpu-288gb-80gb", "gd-48vcpu-192gb-intel", "c5-48vcpu-96gb-intel", "so1_5-24vcpu-192gb", "so-32vcpu-256gb-intel", "so-32vcpu-256gb", "m6-32vcpu-256gb", "g5-64vcpu-256gb-30gb", "g5-64vcpu-256gb-50gb", "g5-64vcpu-256gb-80gb", "g5-48vcpu-384gb-30gb", "g5-48vcpu-384gb-50gb", "g5-48vcpu-384gb-80gb", "g5_5-48vcpu-192gb-intel", "so1_5-32vcpu-256gb-intel", "g-60vcpu-240gb-intel", "m-48vcpu-384gb-intel", "gd-60vcpu-240gb-intel", "c5-60vcpu-120gb-intel", "g5-64vcpu-384gb-30gb", "g5-64vcpu-384gb-50gb", "g5-64vcpu-384gb-80gb", "so1_5-32vcpu-256gb", "m3-48vcpu-384gb-intel", "g5_5-60vcpu-240gb-intel", "g5-64vcpu-512gb-30gb", "g5-64vcpu-512gb-50gb", "g5-64vcpu-512gb-80gb", "so-48vcpu-384gb-intel", "gpu-h100x1-80gb", "gpu-h200x1-141gb", "gpu-mi355x1-288gb-spot", "gpu-b300x1-288gb-lc-spot"] | str
+    """Plan of the server, DigitalOcean's size."""
 
 class Docker(TypedDict):
     """Docker of this computer, as a writer departs from the engine's own choices."""
@@ -312,14 +323,6 @@ class GithubRepository(TypedDict):
 
 type GithubVisibility = Literal["public", "private", "internal"]
 """Who can see a repository, in GitHub's words."""
-
-class HetznerServer(TypedDict):
-    """A server Hetzner rents, by its plan and its region, each held as written for Hetzner to refuse at planning (decisions 183 and 185)."""
-
-    region: NotRequired[str | None]
-    """Region of the server, Hetzner's location, which Hetzner computes where it is left out."""
-    size: str
-    """Plan of the server, Hetzner's server type."""
 
 type Hosting = Literal["self", "vendor"]
 """Form every part of an environment takes unless `forms` names another."""

@@ -1,8 +1,8 @@
 import { backend, environment, machine, rustfs } from 'zirbana';
 import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
+import { digitalocean } from 'zirbana/digitalocean';
 import { doppler } from 'zirbana/doppler';
-import { hetzner } from 'zirbana/hetzner';
 import { tailscale } from 'zirbana/tailscale';
 
 export default backend('studio', {
@@ -14,7 +14,7 @@ export default backend('studio', {
     },
     environments: [
         environment('production', {
-            machines: [machine('web', hetzner.server({ size: '<plan>' }))],
+            machines: [machine('web', digitalocean.server({ size: '<plan>' }))],
             forms: [cloudflare.r2()],
             members: [rustfs()],
             backup: backblaze.b2('studio-backup'),

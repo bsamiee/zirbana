@@ -1,4 +1,4 @@
-from zirbana import backblaze, backend, cloudflare, doppler, environment, hetzner, machine, rustfs, tailscale
+from zirbana import backblaze, backend, cloudflare, digitalocean, doppler, environment, machine, rustfs, tailscale
 
 studio = backend(
     "studio",
@@ -11,7 +11,7 @@ studio = backend(
     environments=[
         environment(
             "production",
-            machines=[machine("web", hetzner.server(size="<plan>"))],
+            machines=[machine("web", digitalocean.server(size="<plan>"))],
             forms=[cloudflare.r2()],
             members=[rustfs()],
             backup=backblaze.b2("studio-backup"),

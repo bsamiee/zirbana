@@ -158,23 +158,23 @@ fn rooted(properties: &Value, positional: &Value, shapes: &Value) -> Value {
 }
 
 #[rstest]
-#[case::typescript(TYPESCRIPT, "//", ["src/generated/zirbana.ts", "src/generated/zirbana/hetzner.ts"], r#"
+#[case::typescript(TYPESCRIPT, "//", ["src/generated/zirbana.ts", "src/generated/zirbana/google.ts"], r#"
 import { backend, zone } from "./generated/zirbana.ts";
-import { hetzner } from "./generated/zirbana/hetzner.ts";
-const servers = [hetzner.server("cx22", "fsn1", { zone: zone("example.com") }), hetzner.server("cx32", "hel1", { labels: { tier: "web" }, version: "2" })];
+import { google } from "./generated/zirbana/google.ts";
+const servers = [google.server("e2-small", "us-east1", { zone: zone("example.com") }), google.server("e2-medium", "europe-west1", { labels: { tier: "web" }, version: "2" })];
 export const document = backend("studio", { machines: servers });
 "#, r#"
 import { backend } from "./generated/zirbana.ts";
-import { hetzner } from "./generated/zirbana/hetzner.ts";
-hetzner.server("cx22", { region: "fsn1" });
+import { google } from "./generated/zirbana/google.ts";
+google.server("e2-small", { region: "us-east1" });
 backend({ backend: "studio" });
 "#, &[4, 5])]
-#[case::python(PYTHON, "#", ["python/zirbana/_generated/__init__.py", "python/zirbana/_generated/hetzner.py"], r#"
-assert "hetzner" in g.__all__, g.__all__
-servers = [g.hetzner.server("cx22", "fsn1", zone=g.zone("example.com")), g.hetzner.server("cx32", "hel1", labels={"tier": "web"}, version="2")]
+#[case::python(PYTHON, "#", ["python/zirbana/_generated/__init__.py", "python/zirbana/_generated/google.py"], r#"
+assert "google" in g.__all__, g.__all__
+servers = [g.google.server("e2-small", "us-east1", zone=g.zone("example.com")), g.google.server("e2-medium", "europe-west1", labels={"tier": "web"}, version="2")]
 document = g.backend("studio", machines=servers)
 "#, r#"
-g.hetzner.server("cx22", region="fsn1")
+g.google.server("e2-small", region="us-east1")
 g.backend(backend="studio")
 "#, &[2, 3])]
 fn each_module_holds_its_builders_and_takes_arguments_in_call_order(
@@ -208,7 +208,7 @@ fn each_module_holds_its_builders_and_takes_arguments_in_call_order(
                     "zone": { "$ref": "#/$defs/Id_zone" },
                 },
                 "required": ["region", "release", "size"],
-                "x-zirbana": { "builder": { "name": "server", "module": "zirbana/hetzner", "positional": ["size", "region"] } },
+                "x-zirbana": { "builder": { "name": "server", "module": "zirbana/google", "positional": ["size", "region"] } },
             },
             "Zone": {
                 "type": "object",
@@ -227,8 +227,8 @@ fn each_module_holds_its_builders_and_takes_arguments_in_call_order(
                 "backend": "studio",
                 "schema": RELEASE,
                 "machines": [
-                    { "size": "cx22", "region": "fsn1", "release": RELEASE, "zone": "zone:example.com" },
-                    { "size": "cx32", "region": "hel1", "release": RELEASE, "labels": { "tier": "web" }, "version": "2" },
+                    { "size": "e2-small", "region": "us-east1", "release": RELEASE, "zone": "zone:example.com" },
+                    { "size": "e2-medium", "region": "europe-west1", "release": RELEASE, "labels": { "tier": "web" }, "version": "2" },
                 ],
             }),
             refused.to_vec()
@@ -637,8 +637,8 @@ fn builder_of_a_word_and_a_record_of_one_tag_takes_options_after_its_one_argumen
 #[rstest]
 #[case::typescript(TYPESCRIPT, r#"
 import { bucket, cache, instance, postgres } from "./generated/zirbana.ts";
-import { hetzner } from "./generated/zirbana/hetzner.ts";
-export const document = [instance(postgres, "main"), instance(cache, "sessions", { spare: postgres }), instance(bucket, "files"), hetzner.rack(cache)];
+import { google } from "./generated/zirbana/google.ts";
+export const document = [instance(postgres, "main"), instance(cache, "sessions", { spare: postgres }), instance(bucket, "files"), google.rack(cache)];
 "#, r#"
 import { instance, postgres, queue } from "./generated/zirbana.ts";
 instance(queue, "jobs");
@@ -646,7 +646,7 @@ instance("postgres", "main");
 instance(postgres(), "main");
 "#, &[3, 4, 5])]
 #[case::python(PYTHON, r#"
-document = [g.instance(g.postgres, "main"), g.instance(g.cache, "sessions", spare=g.postgres), g.instance(g.bucket, "files"), g.hetzner.rack(g.cache)]
+document = [g.instance(g.postgres, "main"), g.instance(g.cache, "sessions", spare=g.postgres), g.instance(g.bucket, "files"), g.google.rack(g.cache)]
 "#, r#"
 g.instance(g.queue, "jobs")
 g.instance("postgres", "main")
@@ -674,7 +674,7 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word
                 "type": "object",
                 "properties": { "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } },
                 "required": ["part"],
-                "x-zirbana": { "builder": { "name": "rack", "module": "zirbana/hetzner", "positional": ["part"] } },
+                "x-zirbana": { "builder": { "name": "rack", "module": "zirbana/google", "positional": ["part"] } },
             },
             "Request": {
                 "oneOf": [
@@ -768,20 +768,20 @@ import { backend, type Form, type Machine } from "./generated/zirbana.ts";
 import { backblaze } from "./generated/zirbana/backblaze.ts";
 import { cloudflare, type Zone } from "./generated/zirbana/cloudflare.ts";
 import { digitalocean } from "./generated/zirbana/digitalocean.ts";
-import { hetzner } from "./generated/zirbana/hetzner.ts";
+import { google } from "./generated/zirbana/google.ts";
 const forms: ReadonlyArray<Form> = [backblaze.b2(), cloudflare.r2()];
 const zone: Zone = cloudflare.zone();
-const machines: ReadonlyArray<Machine> = [hetzner.server("edge", { size: "cx22", disk: digitalocean.disk(10) }), digitalocean.droplet("jobs", { plan: "s-1vcpu", disk: hetzner.disk(20) })];
+const machines: ReadonlyArray<Machine> = [google.server("edge", { size: "e2-small", disk: digitalocean.disk(10) }), digitalocean.droplet("jobs", { plan: "s-1vcpu", disk: google.disk(20) })];
 export const document = [backend({ forms, zone }), ...machines];
 "#, "import { type Form } from \"./generated/zirbana/backblaze.ts\";\nconst form: Form = \"backblaze.b2\";\n", &[1])]
 #[case::python(PYTHON, r#"
 from typing import get_type_hints
-assert [get_type_hints(g.hetzner.server)["disk"], get_type_hints(g.digitalocean.droplet)["disk"]] == [g.digitalocean.Volume | None, g.hetzner.Disk | None]
+assert [get_type_hints(g.google.server)["disk"], get_type_hints(g.digitalocean.droplet)["disk"]] == [g.digitalocean.Volume | None, g.google.Disk | None]
 forms: list[g.Form] = [g.backblaze.b2(), g.cloudflare.r2()]
 zone: g.cloudflare.Zone = g.cloudflare.zone()
-machines: list[g.Machine] = [g.hetzner.server("edge", size="cx22", disk=g.digitalocean.disk(10)), g.digitalocean.droplet("jobs", plan="s-1vcpu", disk=g.hetzner.disk(20))]
+machines: list[g.Machine] = [g.google.server("edge", size="e2-small", disk=g.digitalocean.disk(10)), g.digitalocean.droplet("jobs", plan="s-1vcpu", disk=g.google.disk(20))]
 document = [g.backend(forms=forms, zone=zone), *machines]
-"#, "\nmachine: g.hetzner.Machine = g.hetzner.server(\"edge\", size=\"cx22\")\n", &[2])]
+"#, "\nmachine: g.google.Machine = g.google.server(\"edge\", size=\"e2-small\")\n", &[2])]
 fn union_built_in_two_vendor_modules_sits_in_the_root_module_and_one_vendor_holds_its_own(
     #[case] runner: Runner,
     #[case] calls: &str,
@@ -809,10 +809,10 @@ fn union_built_in_two_vendor_modules_sits_in_the_root_module_and_one_vendor_hold
         &json!({ "forms": { "type": "array", "items": { "$ref": "#/$defs/Form" } }, "zone": { "$ref": "#/$defs/Zone" } }),
         &json!([]),
         &json!({
-            "Disk": disk("size", "zirbana/hetzner"),
+            "Disk": disk("size", "zirbana/google"),
             "Form": { "oneOf": [word("backblaze.b2", "b2", "zirbana/backblaze"), word("cloudflare.r2", "r2", "zirbana/cloudflare")] },
             "Id_machine": { "type": "string", "x-zirbana": { "kind": "machine" } },
-            "Machine": { "oneOf": [form("size", "Volume", "server", "zirbana/hetzner"), form("plan", "Disk", "droplet", "zirbana/digitalocean")] },
+            "Machine": { "oneOf": [form("size", "Volume", "server", "zirbana/google"), form("plan", "Disk", "droplet", "zirbana/digitalocean")] },
             "Volume": disk("gigabytes", "zirbana/digitalocean"),
             "Zone": { "oneOf": [word("cloudflare.zone", "zone", "zirbana/cloudflare")] },
         }),
@@ -822,7 +822,7 @@ fn union_built_in_two_vendor_modules_sits_in_the_root_module_and_one_vendor_hold
         (
             json!([
                 { "forms": ["backblaze.b2", "cloudflare.r2"], "zone": "cloudflare.zone" },
-                { "id": "machine:edge", "size": "cx22", "disk": { "gigabytes": 10 } },
+                { "id": "machine:edge", "size": "e2-small", "disk": { "gigabytes": 10 } },
                 { "id": "machine:jobs", "plan": "s-1vcpu", "disk": { "size": 20 } },
             ]),
             refused.to_vec()
@@ -837,29 +837,29 @@ fn union_built_in_two_vendor_modules_sits_in_the_root_module_and_one_vendor_hold
 #[case::typescript(TYPESCRIPT, [
     "readonly attempts?: Attempts | string;",
     "readonly location?: Location | (string & {});",
-    "readonly region?: \"fsn1\" | \"nbg1\" | (string & {});",
-    "readonly size?: \"cx22\" | \"cx32\" | (string & {});",
+    "readonly region?: \"us-east1\" | \"asia-east1\" | (string & {});",
+    "readonly size?: \"e2-small\" | \"e2-medium\" | (string & {});",
     "readonly structure?: string | Folder;",
 ], r#"
 import { backend } from "./generated/zirbana.ts";
-export const document = backend({ attempts: 3, location: "hel1", region: "fsn1", size: "cx43", structure: { folder: "./sql" } });
+export const document = backend({ attempts: 3, location: "europe-west1", region: "us-east1", size: "e2-standard-4", structure: { folder: "./sql" } });
 "#)]
 #[case::python(PYTHON, [
     "attempts: NotRequired[Attempts | str | None]",
     "location: NotRequired[Location | str | None]",
-    "region: NotRequired[Literal[\"fsn1\", \"nbg1\"] | str | None]",
-    "size: NotRequired[Literal[\"cx22\", \"cx32\"] | str | None]",
+    "region: NotRequired[Literal[\"us-east1\", \"asia-east1\"] | str | None]",
+    "size: NotRequired[Literal[\"e2-small\", \"e2-medium\"] | str | None]",
     "structure: NotRequired[str | Folder | None]",
 ], r#"
-document = g.backend(attempts=3, location="hel1", region="fsn1", size="cx43", structure={"folder": "./sql"})
+document = g.backend(attempts=3, location="europe-west1", region="us-east1", size="e2-standard-4", structure={"folder": "./sql"})
 "#)]
 fn known_names_beside_any_text_keep_their_completion(#[case] runner: Runner, #[case] declared: [&str; 5], #[case] calls: &str) -> Result<(), Unran> {
     let description = rooted(
         &json!({
             "attempts": { "anyOf": [{ "$ref": "#/$defs/Attempts" }, { "type": "string" }] },
             "location": { "anyOf": [{ "$ref": "#/$defs/Location" }, { "type": "string" }] },
-            "region": { "anyOf": [{ "enum": ["fsn1", "nbg1"], "type": "string" }, { "type": "string" }] },
-            "size": { "anyOf": [{ "const": "cx22", "type": "string" }, { "const": "cx32", "type": "string" }, { "type": "string" }] },
+            "region": { "anyOf": [{ "enum": ["us-east1", "asia-east1"], "type": "string" }, { "type": "string" }] },
+            "size": { "anyOf": [{ "const": "e2-small", "type": "string" }, { "const": "e2-medium", "type": "string" }, { "type": "string" }] },
             "structure": { "anyOf": [{ "type": "string" }, { "$ref": "#/$defs/Folder" }] },
         }),
         &json!([]),
@@ -878,7 +878,7 @@ fn known_names_beside_any_text_keep_their_completion(#[case] runner: Runner, #[c
     );
     assert_eq!(
         ran(runner, &description, calls, "")?,
-        (json!({ "attempts": 3, "location": "hel1", "region": "fsn1", "size": "cx43", "structure": { "folder": "./sql" } }), Vec::new()),
+        (json!({ "attempts": 3, "location": "europe-west1", "region": "us-east1", "size": "e2-standard-4", "structure": { "folder": "./sql" } }), Vec::new()),
         "a known word and any text each accepted and printed as written"
     );
     Ok(())
@@ -1063,16 +1063,16 @@ document = g.backend("tools")
 }
 
 #[rstest]
-#[case::typescript(TYPESCRIPT, ["src/generated/zirbana.ts", "src/generated/zirbana/cloud/digitalocean.ts", "src/generated/zirbana/cloud/hetzner.ts"], r#"
+#[case::typescript(TYPESCRIPT, ["src/generated/zirbana.ts", "src/generated/zirbana/cloud/digitalocean.ts", "src/generated/zirbana/cloud/google.ts"], r#"
 import { backend } from "./generated/zirbana.ts";
 import { digitalocean } from "./generated/zirbana/cloud/digitalocean.ts";
-import { hetzner } from "./generated/zirbana/cloud/hetzner.ts";
-export const document = [backend({ app: hetzner.webApp("docs"), machine: hetzner.server("cx22") }), backend({ machine: digitalocean.droplet("s-1vcpu", { app: hetzner.webApp("api") }) })];
+import { google } from "./generated/zirbana/cloud/google.ts";
+export const document = [backend({ app: google.webApp("docs"), machine: google.server("e2-small") }), backend({ machine: digitalocean.droplet("s-1vcpu", { app: google.webApp("api") }) })];
 "#)]
-#[case::python(PYTHON, ["python/zirbana/_generated/__init__.py", "python/zirbana/_generated/cloud/digitalocean.py", "python/zirbana/_generated/cloud/hetzner.py"], r#"
-from zirbana._generated.cloud import digitalocean, hetzner
-identity: hetzner.WebAppId = hetzner.web_app("docs")["id"]
-document = [g.backend(app=hetzner.web_app("docs"), machine=hetzner.server("cx22")), g.backend(machine=digitalocean.droplet("s-1vcpu", app=hetzner.web_app("api")))]
+#[case::python(PYTHON, ["python/zirbana/_generated/__init__.py", "python/zirbana/_generated/cloud/digitalocean.py", "python/zirbana/_generated/cloud/google.py"], r#"
+from zirbana._generated.cloud import digitalocean, google
+identity: google.WebAppId = google.web_app("docs")["id"]
+document = [g.backend(app=google.web_app("docs"), machine=google.server("e2-small")), g.backend(machine=digitalocean.droplet("s-1vcpu", app=google.web_app("api")))]
 "#)]
 fn vendor_modules_two_levels_down_read_the_kernel_and_each_other_and_the_root_reads_them(#[case] runner: Runner, #[case] paths: [&str; 3], #[case] calls: &str) -> Result<(), Unran> {
     let form = |field: &str, name: &str, module: &str| {
@@ -1088,12 +1088,12 @@ fn vendor_modules_two_levels_down_read_the_kernel_and_each_other_and_the_root_re
         &json!([]),
         &json!({
             "Id_web_app": { "type": "string", "x-zirbana": { "kind": "web-app" } },
-            "Machine": { "oneOf": [form("size", "server", "zirbana/cloud/hetzner"), form("plan", "droplet", "zirbana/cloud/digitalocean")] },
+            "Machine": { "oneOf": [form("size", "server", "zirbana/cloud/google"), form("plan", "droplet", "zirbana/cloud/digitalocean")] },
             "WebApp": {
                 "type": "object",
                 "properties": { "id": { "$ref": "#/$defs/Id_web_app", "x-zirbana": "identity" } },
                 "required": ["id"],
-                "x-zirbana": { "builder": { "name": "webApp", "module": "zirbana/cloud/hetzner", "positional": ["id"] } },
+                "x-zirbana": { "builder": { "name": "webApp", "module": "zirbana/cloud/google", "positional": ["id"] } },
             },
         }),
     );
@@ -1101,7 +1101,7 @@ fn vendor_modules_two_levels_down_read_the_kernel_and_each_other_and_the_root_re
     assert_eq!(built, paths.map(PathBuf::from), "a vendor two levels down, two folders down");
     assert_eq!(
         ran(runner, &description, calls, "")?,
-        (json!([{ "app": "web-app:docs", "machine": { "size": "cx22", "release": RELEASE } }, { "machine": { "plan": "s-1vcpu", "release": RELEASE, "app": "web-app:api" } }]), Vec::new()),
+        (json!([{ "app": "web-app:docs", "machine": { "size": "e2-small", "release": RELEASE } }, { "machine": { "plan": "s-1vcpu", "release": RELEASE, "app": "web-app:api" } }]), Vec::new()),
         "two vendor modules two folders below the root, one taking the app the other exports, each reading the kernel, and the root taking the app of one, its \
          identity named in upper camel case from its kind"
     );
@@ -1149,7 +1149,7 @@ fn option_of_a_key_no_identifier_spells_prints_the_identity_of_each_thing_it_ref
 /// TypeScript alone, which quotes each key no identifier spells, where the test of every key of a Python record holds Python's.
 #[test]
 fn key_of_any_spelling_is_typed_and_printed_as_written() -> Result<(), Unran> {
-    let keys = ["", "1st", "$ok", "_ok", "a-b", "hetzner.server", "class", "default", "from", "None", "on-failure", "__secret", "__kept__"];
+    let keys = ["", "1st", "$ok", "_ok", "a-b", "google.server", "class", "default", "from", "None", "on-failure", "__secret", "__kept__"];
     let properties = keys.iter().map(|key| ((*key).to_owned(), json!({ "type": "string" }))).collect::<serde_json::Map<_, _>>();
     let description = rooted(&json!({ "record": { "$ref": "#/$defs/Record" } }), &json!([]), &json!({ "Record": { "type": "object", "properties": properties, "required": keys } }));
     let record = Value::Object(keys.iter().map(|key| ((*key).to_owned(), json!(key))).collect());
@@ -1857,8 +1857,8 @@ fn builder_of_a_shape_another_module_exports_reads_each_class_its_parameters_tak
         &json!({ "backend": { "type": "string" } }),
         &json!(["backend"]),
         &json!({
-            "Machine": { "oneOf": [form(None, "size", "server", "zirbana/hetzner"), form(None, "plan", "droplet", "zirbana/digitalocean")] },
-            "Tagged": { "oneOf": [form(Some("hetzner.box"), "size", "box", "zirbana/hetzner"), form(Some("digitalocean.vm"), "plan", "vm", "zirbana/digitalocean")] },
+            "Machine": { "oneOf": [form(None, "size", "server", "zirbana/google"), form(None, "plan", "droplet", "zirbana/digitalocean")] },
+            "Tagged": { "oneOf": [form(Some("google.box"), "size", "box", "zirbana/google"), form(Some("digitalocean.vm"), "plan", "vm", "zirbana/digitalocean")] },
         }),
     );
     let calls = "\ndocument = [g.digitalocean.droplet(\"s-1vcpu\", backup={\"days\": 7}), g.digitalocean.vm(\"s-1vcpu\", backup={\"days\": 7})]\n";
@@ -2316,9 +2316,9 @@ fn builder_of_a_shape_that_is_neither_a_record_nor_a_word_is_refused_by_its_name
                 },
                 {
                     "type": "object",
-                    "properties": { "hetzner.server": { "type": "object", "properties": { "id": { "$ref": "#/$defs/Id_machine", "x-zirbana": "identity" } }, "required": ["id"] } },
-                    "required": ["hetzner.server"],
-                    "x-zirbana": { "builder": { "name": "server", "module": "zirbana/hetzner", "positional": ["id"] } },
+                    "properties": { "google.server": { "type": "object", "properties": { "id": { "$ref": "#/$defs/Id_machine", "x-zirbana": "identity" } }, "required": ["id"] } },
+                    "required": ["google.server"],
+                    "x-zirbana": { "builder": { "name": "server", "module": "zirbana/google", "positional": ["id"] } },
                 },
             ],
         },
