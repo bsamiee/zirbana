@@ -36,7 +36,7 @@ export const media = app('media', python('./apps/media'), {
 
 // backend.ts
 const box = machine('box', <vendor>.server({ size: '<plan>', region: '<region>' }));
-export default backend('<name>', { apps: [api, media], environments: [environment('production', { machines: [box] })] });
+export default backend('<name>', { network: tailscale.tailnet(), forms: [cloudflare.r2()], apps: [api, media], environments: [environment('production', { machines: [box] })] });
 ```
 
 An app holding two PostgreSQL requests names, per queue it receives, the one its handlers commit in:
@@ -79,7 +79,7 @@ await run(worker("transcode", source=queue(r.uploads, Upload), handle=transcode)
           worker("feed", source=stream(r.activity, Activity, from_="start"), handle=index))
 ```
 
-- `receive(<queue>)` under `needs` makes its app the queue's one receiver, and every other app naming the queue sends to it; `mail({ receive })` of `shape-whole.md` uses the word for the same concept
+- `receive(<queue>)` under `needs` makes its app the queue's one receiver, and every other app naming the queue sends to it; `mail()` names its inbound address by `received` (decision [597]), an address and no queue
 - A private queue (`jobs: queue()`) is received by its own app, with no word
 - `database` names, by value, the PostgreSQL request a queue's work commits in, on `receive(...)` or a private `queue(...)`, and only where the receiving app holds several; one value per queue, since a queue has one home
 - `in`, which all three readers proposed, is a keyword of Python, C#, and Rust, and `SHAPE.md` section 07.1 holds that no field needs a reserved word
@@ -94,17 +94,17 @@ The same company at fifty people, a cluster of three machines, and PostgreSQL at
 
 ```typescript
 environment('production', {
-    machines: [one, two, three], scheduling: 'cluster', servers: [one],
+    machines: [one, two, three], scheduling: 'cluster',
     forms: [neon.postgres()],
 });
 ```
 
 - Difference: environment rows alone, and no app row, app code, or test changes
-- `forms: [neon.postgres()]` moves each PostgreSQL instance by the move `shape-whole.md` [new-5] derives, carrying every work table and stream log as ordinary rows; sends commit into their own outboxes during the fence and move after it, and receipts make each retry safe (section 03.1 row [05])
+- `forms: [neon.postgres()]` moves each PostgreSQL instance by the move decision [624] derives, carrying every work table and stream log as ordinary rows; sends commit into their own outboxes during the fence and move after it, and receipts make each retry safe (section 03.1 row [05])
 - The mover runs as two replicas in the cluster; admission by receipt keeps two at once correct (trial W2)
 - A stream grown past its share of its instance's volume takes `instance(postgres, 'events', { serves: [activity] })`, one environment row, since a stream sits in a database of its own
 - No word names a home database, an outbox, a mover, a receipt, a window, or an allocation: each is derived from `receive`, `database`, the app's requests, placement, and each form's restore window
-- `shape-whole.md` [new-1] and [new-4] move `forms` to the backend and `servers` and `on` into `place`, which changes no line of this topic
+- Decisions [620], [623], and [637] state `forms` on the backend and the environment, derive the cluster's servers, and move `on` into `place`, which changes no line of this topic
 
 ## [03]-[ENGINE]
 
@@ -127,7 +127,7 @@ environment('production', {
 |  [13]   | Roles and the instance            | Processes, replicas, the mover         | Sets each role's `CONNECTION LIMIT`, `idle_in_transaction_session_timeout`, and `temp_file_limit`, and `max_connections` above their sum |
 |  [14]   | Stream and its allocation         | Placement of its instance              | Splits a quarter of the instance volume's free space at apply evenly among its streams; past it the mover drops the oldest partition     |
 |  [15]   | Two kept Valkey requests          | Each `kv()`                            | Derives one Valkey server per request, its `maxmemory` from its machine's memory, every cache sharing one                                |
-|  [16]   | Queue home moved                  | A `receive` or `database` changed      | Moves the queue's whole state with `shape-whole.md` [new-5]'s move, fencing the old home (section 03.2)                                  |
+|  [16]   | Queue home moved                  | A `receive` or `database` changed      | Moves the queue's whole state with decision [624]'s move, fencing the old home (section 03.2)                                            |
 
 - Row [04] answers WM2 F4, F8, and F11 together: transfer and retention run whether or not any handler runs, a stream with no reader still drains its senders, and connections count one mover per database, never every replica of every receiving app times every source
 - Decision [19] stands: the mover's work is derived from `receive`, `database`, and stream requests of the definition, never from a worker's sources
@@ -147,7 +147,7 @@ environment('production', {
 |  [06]   | Receipts, acceptance numbers, high-water     | Work schema of each home                 | Each admission              | Retirement by the source's word, and the restore's reset       |
 |  [07]   | Outbox rows, jobs, operations, waits, events | Work schema of each database             | Each send, lease, and step  | Retention, the windows of row [03], and the restore act        |
 
-A change of a queue's home (a `receive` moved, a private queue made named, `database` changed) moves the queue's complete live and recovery state, never its waiting work alone (WM2 F10): the mover stops admitting into the old home and its `zirbana.queue` row turns to `home = false`, so later sends there commit into its outbox; waiting and finished jobs within retention, receipts with their acceptance numbers, the high-water, slots, operations, waits, and events copy into the new home with their ids; holders of old deliveries are fenced, since every delivery token is unknown in the new home; records change; the mover resumes, and the old home's rows go once the target is verified. The move is a phase of `shape-whole.md` [new-5]'s move, never a second mechanism.
+A change of a queue's home (a `receive` moved, a private queue made named, `database` changed) moves the queue's complete live and recovery state, never its waiting work alone (WM2 F10): the mover stops admitting into the old home and its `zirbana.queue` row turns to `home = false`, so later sends there commit into its outbox; waiting and finished jobs within retention, receipts with their acceptance numbers, the high-water, slots, operations, waits, and events copy into the new home with their ids; holders of old deliveries are fenced, since every delivery token is unknown in the new home; records change; the mover resumes, and the old home's rows go once the target is verified. The move is a phase of decision [624]'s move, never a second mechanism.
 
 ### [03.3]-[RESTORE]
 
@@ -190,29 +190,29 @@ The vendor table of the second round stands (Neon, Supabase, RDS, Cloud SQL, Cru
 
 Each fault of `behind/second-round-work-model-2.md` (WM2) and each point where a reader of `behind/answers.md` departs, with its outcome here:
 
-| [INDEX] | [FAULT]                                                            | [OUTCOME]                                                                                                                     |
-| :-----: | :----------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | WM2 F1: receipts retired by age repeat work with no restore        | Landed: a receipt retires by its source's word alone; trial W3 accepted once where the age rule accepted twice; [new-4]       |
-|  [02]   | WM2 F1: unequal windows reopen retired work after a home restore   | Landed: acceptance numbers and the home's high-water; W4 reopened B alone where the receipt rule re-accepted A; [new-4]       |
-|  [03]   | WM2 F1: Neon snapshots outlive the history window                  | Landed: a point past the window is refused by `zirbana restore`; section 03.1                                                 |
-|  [04]   | WM2 F2: restores promise causal consistency they cannot keep       | Landed: section 03.3's contract and list; [new-11]                                                                            |
-|  [05]   | WM2 F3: `<job>:<step>` is no uuid and names one send per step      | Landed: the n-th send under a step is `md5(job/step/n)` as a uuid, distinct per send and repeated by a rerun; W6; [new-3]     |
-|  [06]   | WM2 F3: TigerBeetle's id is a u128, not text                       | Landed: `ctx.key(name)` returns that uuid's 128 bits; section 05.7                                                            |
-|  [07]   | WM2 F4: a source lock held across a home commit                    | Landed: the read holds no lock, admission inserts the receipt first; W2 moved 50,000 under two movers with no error           |
-|  [08]   | WM2 F4: `coalesce(j.id, f.id)` names no holder                     | Landed: a merge records the holder's id and disposition `merged`                                                              |
-|  [09]   | WM2 F5: an expired lease no one replaced still completes           | Landed: a token and a deadline checked against `clock_timestamp()` under the row's lock; W5 raised `ZW001`; [new-5]           |
-|  [10]   | WM2 F6: wait and emit race; sleeps recomputed; timeouts not fixed  | Landed: one lock per queue and name, a sleep's first deadline kept, an outcome recorded once; W7, W8; [new-7]                 |
-|  [11]   | WM2 F6: a renamed step makes a new external operation              | Landed: a replay meeting a step name other than its next recorded one fails the run as `diverged`; [new-7]                    |
-|  [12]   | WM2 F7: `queues: true` homes every queue of an app in one database | Landed as `database` per queue; the readers' `in` refused by `SHAPE.md` section 07.1; [new-1]                                 |
-|  [13]   | WM2 F8: a stream's record cannot name both endpoints               | Landed: app code sends through its own database, the record's `URL` is the log, groups are `(app, worker)`; [new-6], [new-14] |
-|  [14]   | WM2 F9: the log trial was an ordering mechanism                    | Landed: partitioned by `(stream, position)`, groups fenced, partitions dropped under load; section 05.4                       |
-|  [15]   | WM2 F10: a home move left receipts behind                          | Landed: the whole state moves inside [new-5]'s move; section 03.2; [new-17]                                                   |
-|  [16]   | WM2 F11: costs priced per database and per process                 | Landed: Neon per compute, connections per mover, retained bytes per window and stream; section 04                             |
-|  [17]   | WM2 F12: the pgmq comparison was a producer ceiling                | Landed as a correction; the throughput claim leaves and the reason is control of the job table; section 05.3                  |
-|  [18]   | `codex` [13]: JetStream holds streams                              | Refused by section 05.4's run and facts                                                                                       |
-|  [19]   | `codex` [09]: bound by bytes, refusing new entries when full       | Landed in part: a derived byte bound; refusal at the log refused, since outbox rows fill the same volume; section 05.4        |
-|  [20]   | `agy` [14]: steps in a phase [W4] after [W3]                       | Refused: steps are functions of the same schema and land in [W2]; [W4] leaves; section 09                                     |
-|  [21]   | `opus` [11]: pg_partman stays a requestable extension              | Landed: it leaves the queue alone; section 04.1                                                                               |
+| [INDEX] | [FAULT]                                                            | [OUTCOME]                                                                                                                             |
+| :-----: | :----------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | WM2 F1: receipts retired by age repeat work with no restore        | Landed: a receipt retires by its source's word alone; trial W3 accepted once where the age rule accepted twice; decision [562]        |
+|  [02]   | WM2 F1: unequal windows reopen retired work after a home restore   | Landed: acceptance numbers and the home's high-water; W4 reopened B alone where the receipt rule re-accepted A; decision [562]        |
+|  [03]   | WM2 F1: Neon snapshots outlive the history window                  | Landed: a point past the window is refused by `zirbana restore`; section 03.1                                                         |
+|  [04]   | WM2 F2: restores promise causal consistency they cannot keep       | Landed: section 03.3's contract and list; decision [569]                                                                              |
+|  [05]   | WM2 F3: `<job>:<step>` is no uuid and names one send per step      | Landed: the n-th send under a step is `md5(job/step/n)` as a uuid, distinct per send and repeated by a rerun; W6; decision [561]      |
+|  [06]   | WM2 F3: TigerBeetle's id is a u128, not text                       | Landed: `ctx.key(name)` returns that uuid's 128 bits; section 05.7                                                                    |
+|  [07]   | WM2 F4: a source lock held across a home commit                    | Landed: the read holds no lock, admission inserts the receipt first; W2 moved 50,000 under two movers with no error                   |
+|  [08]   | WM2 F4: `coalesce(j.id, f.id)` names no holder                     | Landed: a merge records the holder's id and disposition `merged`                                                                      |
+|  [09]   | WM2 F5: an expired lease no one replaced still completes           | Landed: a token and a deadline checked against `clock_timestamp()` under the row's lock; W5 raised `ZW001`; decision [563]            |
+|  [10]   | WM2 F6: wait and emit race; sleeps recomputed; timeouts not fixed  | Landed: one lock per queue and name, a sleep's first deadline kept, an outcome recorded once; W7, W8; decision [565]                  |
+|  [11]   | WM2 F6: a renamed step makes a new external operation              | Landed: a replay meeting a step name other than its next recorded one fails the run as `diverged`; decision [565]                     |
+|  [12]   | WM2 F7: `queues: true` homes every queue of an app in one database | Landed as `database` per queue; the readers' `in` refused by `SHAPE.md` section 07.1; decision [559]                                  |
+|  [13]   | WM2 F8: a stream's record cannot name both endpoints               | Landed: app code sends through its own database, the record's `URL` is the log, groups are `(app, worker)`; decisions [564] and [572] |
+|  [14]   | WM2 F9: the log trial was an ordering mechanism                    | Landed: partitioned by `(stream, position)`, groups fenced, partitions dropped under load; section 05.4                               |
+|  [15]   | WM2 F10: a home move left receipts behind                          | Landed: the whole state moves inside decision [624]'s move; section 03.2; decision [575]                                              |
+|  [16]   | WM2 F11: costs priced per database and per process                 | Landed: Neon per compute, connections per mover, retained bytes per window and stream; section 04                                     |
+|  [17]   | WM2 F12: the pgmq comparison was a producer ceiling                | Landed as a correction; the throughput claim leaves and the reason is control of the job table; section 05.3                          |
+|  [18]   | `codex` [13]: JetStream holds streams                              | Refused by section 05.4's run and facts                                                                                               |
+|  [19]   | `codex` [09]: bound by bytes, refusing new entries when full       | Landed in part: a derived byte bound; refusal at the log refused, since outbox rows fill the same volume; section 05.4                |
+|  [20]   | `agy` [14]: steps in a phase [W4] after [W3]                       | Refused: steps are functions of the same schema and land in [W2]; [W4] leaves; section 09                                             |
+|  [21]   | `opus` [11]: pg_partman stays a requestable extension              | Landed: it leaves the queue alone; section 04.1                                                                                       |
 
 ### [05.2]-[TRANSFER_AND_COMPLETION]
 
@@ -350,41 +350,7 @@ The stream's central assumption is that a stream's writes fit one PostgreSQL pri
 
 ## [06]-[DRAFTED_ROWS]
 
-Rows in the form of `DESIGN.md` section 16. Each names what it replaces or amends; round three's rows of this file are replaced whole by these:
-
-> | [new-1] | Each queue has one home database: a private queue's is its app's, and a named queue's is that of the one app whose `needs` holds it as `receive(<queue>)`, every other app naming it a sender; within the receiving app the home is its one PostgreSQL request, the request `database` names on `receive(<queue>, { database })` or `queue({ database })` where it holds several, or a database of the app's own where it holds none; a sender holding no PostgreSQL request sends into the home under a role granted `send` and `emit` alone; a named queue with no or two `receive`, an app receiving a queue among several PostgreSQL requests with no `database`, and a `database` naming no PostgreSQL request of that app are refused at check, naming the queue or the app; replaces decisions [282] and [371], `shape-whole.md` [new-12], and round three's `queues: true`, and amends decisions [109], [153], and [511] | A completion joins only a transaction on the home's database, decision [19] keeps a worker's sources out of every plan, two queues of one app can commit in two databases, and `in` is a keyword of Python, C#, and Rust (`behind/second-round-work-model-2.md` F7, `SHAPE.md` section 07.1) (work model, 2026-11-25) |
-
-> | [new-2] | The work schema is one SQL file of the worker's own, versioned by the engine, installed by the engine in every PostgreSQL database of every app that names a queue or a stream and in each stream's database, and by `install` in a program with no backend: `zirbana.self` and `zirbana.queue` rows of the engine's, one `zirbana.job` table per database holding every queue homed there, `zirbana.outbox` ordered by a sequence, `zirbana.received`, `zirbana.high`, `zirbana.slot`, `zirbana.op`, `zirbana.wait`, and `zirbana.event`, and in a stream's database its intake, head, log, and readers; a queue's name is a column value; pgmq and pg_partman leave the queue, the PostgreSQL member's preload, and the image of slice S1; replaces decisions [122], [300], [302], [303], and [342], the pgmq and pg_partman lines of decisions [64] and [326], and `BRIEF.md` decisions [38] and [53], and amends decision [111], whose queue limit becomes a share name's own | Every contract a job needs is a column pgmq's table lacks, pgmq fences by `read_ct`, its upgrades alter its tables, and pg_partman's convert fails on `-`, at 47 characters, and beside `_default` (`behind/second-round-s2-gaps.md` F1 to F3, `behind/second-round-work-model-2.md` F12) (work model, 2026-11-25) |
-
-> | [new-3] | `zirbana.send(name, message, key, delay, headers)` returns the send's id: outside a handler's transaction a `uuidv7()`, and after `zirbana.complete` or `zirbana.step` in one, the n-th send under that step is `md5(<job>/<step>/<n>)` as a uuid, so a rerun after a rollback or a restore sends the same ids; in a queue's home it inserts a job, a key held by a waiting job merging into that job, and elsewhere an outbox row with a digest of its message; a stream's send refuses `key` and `delay` by name; a name the database does not know raises `ZW002` naming it; amends decisions [131] and [301] | Two sends in one step need two identities and a restored handler's resend must meet its receipt (trial W6, `behind/second-round-work-model-2.md` F3) (work model trials, 2026-11-25) |
-
-> | [new-4] | One mover per environment, the worker core's own program as a derived process, two replicas in a cluster, takes each source's unacknowledged rows by a read holding no lock, admits them in one transaction of the home by inserting each receipt first with `ON CONFLICT DO NOTHING`, making a job, a merge, or a log entry only for an id admitted then and recording its disposition (`job`, `merged`, `duplicate`, or `conflict` where the digest differs) and the home's acceptance number, raising the home's high-water in that transaction, then acknowledges each row with its number in the source; a home drops a receipt only for an id its source reports settled, acknowledged earlier than the source's own restore window or gone, and a source deletes acknowledged rows past the larger of both windows and a day; after a home is restored, each source reopens the rows whose acceptance number passes the restored high-water before the mover resumes; a window is the oldest point `zirbana restore` accepts for its form, which refuses a point past it; replaces round three's [new-4] and decision [305]'s transfer by a receiving core | Two movers moved 50,000 rows with no error and no lock held (W2); a receipt kept until its source's word accepted once where retirement by age accepted twice (W3); the high-water reopened what the restore lost and nothing retired (W4) (work model trials, 2026-11-25) |
-
-> | [new-5] | A lease sets the job's `delivery` to a new `uuidv7()` and its `lease_until`; `complete`, `renew`, `fail`, `step`, `sleep`, and `wait` lock the job's row and raise `ZW001` unless that delivery holds it and `lease_until` is past `clock_timestamp()`, aborting the transaction and its effect; a sleep or wait clears both in its transaction; `complete` or `step` called first in a handler's transaction names its job for the sends after it; amends decisions [129] and [303] | A lapsed lease no one replaced completed under the round-three predicate and raises `ZW001` here (W5), and `now()` holds the transaction's start (`behind/second-round-work-model-2.md` F5) (work model trials, 2026-11-25) |
-
-> | [new-6] | A queue's record holds `STORE`, `URL`, and `NAME`, where `URL` names the home for its receiver and for a sender holding no PostgreSQL request, and the sender's own database for any other; a stream's record holds `STORE`, `URL` naming the stream's database, `NAME`, and `RETENTION`; app code sends through its own database's connection, and a worker over a queue not homed at its `URL` is refused at its first lease, naming the receiving app; amends decisions [283], [287], [333], [376], and [498], and `crates/catalog/src/lib.rs:69` | The worker reads only its link (`SHAPE.md:518`), a sender's transaction sits in its own database, and the log is the stream's reading endpoint (`behind/second-round-work-model-2.md` F8) (work model, 2026-11-25) |
-
-> | [new-7] | A handler's steps, sleeps, and waits belong to its job and enter the first build: `zirbana.step` keeps a step's first result in `zirbana.op` inside the transaction app code opens and returns it to every replay; `ctx.sleep(d)` records its deadline at its first call; `ctx.wait(name, { timeout })` and `emit(queue, name, payload)` take one advisory lock per queue and name, the wait's outcome being the event emitted at or before its deadline, else `timeout`, recorded once; the first emission per queue and name is kept for the queue's retention; a replay meeting a step name other than its next recorded one fails the run as `diverged`; `ctx.key(name)` is `md5(<job>/key:<name>)` as a uuid; operations, waits, and events of an unfinished run outlive every retention; replaces round three's [new-7] and amends decisions [95] and [129] | An emission between a wait's lookup and registration left the run asleep 3,597 s unlocked and woke it locked (W7), a replayed sleep kept its first deadline (W8), and a renamed payment step would make a second payment (`behind/second-round-work-model-2.md` F6) (work model trials, 2026-11-25) |
-
-> | [new-8] | Each runtime role is set by `ALTER ROLE … IN DATABASE … SET` to `idle_in_transaction_session_timeout = '1min'`, takes `CONNECTION LIMIT` of its processes' replicas times decision [306]'s pool and two more, the mover's role in each database two per mover replica and one more, and a `temp_file_limit` whose product with that limit, summed over the instance's roles, stays under half its free volume at apply; `max_connections` sits above every limit's sum; amends decisions [277] and [329] | `transaction_timeout` ended a long read's session (round three's R2), `temp_file_limit` holds per process, `CONNECTION LIMIT` is approximate, and the mover replaces every receiving replica's connection to every source (`behind/second-round-work-model-2.md` F11) (work model, 2026-11-25) |
-
-> | [new-9] | The mover polls each source and each home's workers poll it as decision [305] states, with no `LISTEN`; a plan placing a polled database on a scale-to-zero form states the compute it keeps awake per compute, the databases of one Neon project sharing one | Neon bills compute, not databases, and suspends after five minutes with no query (`neon.com/docs/introduction/plans`, 2026-11-24) (work model, 2026-11-25) |
-
-> | [new-10] | A derived Valkey server serves one `kv()` request, its `maxmemory` drawn from its machine's memory as placement records it, with a container limit above it, and every app's cache shares one server; Valkey serves no stream; amends decisions [109], [264], and [484], and `SHAPE.md:227` | Two kept requests on one server refused each other's writes (round two), and a fixed `maxmemory 1gb` ignores the machine (work model, 2026-11-25) |
-
-> | [new-11] | Every app's databases on one derived instance share its disk, WAL, restore point, and crash, which the plan prints beside each request it holds, and an instance with `serves` splits them; a restore of one database restores its instance beside it, copies that database back, runs [new-4]'s reopening for each source, and lists before it acts the receipts, acknowledgments, and jobs other databases hold of rows it drops, promising no causal order across databases; a restore of every database of an environment to one point is its coordinated form; replaces round three's [new-11] | Independent restores leave work accepted elsewhere, which no window repairs, and a rerun's same ids keep its own resends single (`behind/second-round-work-model-2.md` F2, trial W6) (work model, 2026-11-25) |
-
-> | [new-12] | Within one test scope, a fixture of a PostgreSQL share is one copy of that share's template database holding its work schema, and a queue fixture of the same app and scope names that copy; amends decision [291] | A template copy carried queues, messages, the key index, and grants (`research/queue-model.md` section 03.5) (work model, 2026-11-24) |
-
-> | [new-13] | The mover deletes finished and dead jobs past their queue's `retention`, receipts their source settled, and operations, waits, and events of finished runs past retention, each in batches once a minute, and detaches `CONCURRENTLY` and drops each log partition whose newest entry passes its stream's `retention`; amends decision [340] | No extension removes rows by age on 19 (`research/queue-store.md` section 07), and 33 detaches under reading took 25 to 570 ms with no read refused (section 05.4) (work model trials, 2026-11-25) |
-
-> | [new-14] | A stream is a log in a database of its own on the environment's PostgreSQL instance: an app holding a PostgreSQL request sends through its outbox and one holding none into the stream's intake, the core gathering one process's concurrent sends into one statement; the mover gives each entry its position under the stream's head row lock, into a log partitioned by `(stream, position)` in fixed ranges attached ahead; each worker reads as group `(app, worker)` past its kept position under a token and a deadline in that database, replicas sharing the group; `from: 'start'` reads from the first kept entry; NATS JetStream is no member of the stream category; replaces decisions [310], [311], [312], [313], and [470], and amends decisions [29], [264], and [333], `BRIEF.md` decision [38], and `SHAPE.md:225` and `:544` | The log took 6,911 sends a second at full durability where JetStream took 1,795, read every entry with no gap while partitions dropped, and needs the receipts a transactional send needs anyway, which NATS holds at 199 bytes of memory per id (section 05.4) (work model trials, 2026-11-25) |
-
-> | [new-15] | The relay commits each vendor event and one outbox row per subscribing queue in its own database, which the mover takes as any source; its role in an app's database leases and completes that app's integration queues alone; amends `integrations.md` [new-7] and its row [17] | An internet-facing process reads only rows of queues it works (round three's C6), and the mover holds every transfer (work model, 2026-11-25) |
-
-> | [new-16] | `retention` is the one word bounding a stream; the streams of one instance share a quarter of its volume's free space at apply evenly, recorded in each head row and printed by the plan with its time to fill at 1, 10, and 100 entries a second, and when the mover attaches a partition past that allocation it drops the oldest, counting unread entries in the stream's `dropped` metric and its alert; `serves` gives a stream its own instance's quarter whole; amends decisions [264] and [470] | Refusing new entries at a bound moves a transactional sender's bytes into its outbox on the same volume, and Kafka, NATS, and Valkey each bound a log by size beside age (section 05.4) (work model, 2026-11-25) |
-
-> | [new-17] | A change of a queue's home moves its waiting and finished jobs, receipts with their acceptance numbers, high-water, slots, operations, waits, and events with their ids, as a phase of `shape-whole.md` [new-5]'s move: the old home stops admitting and sends there commit into its outbox, every old delivery is fenced, records change, and the mover resumes once the target is verified | A retry after cutover meets its receipt only where receipts moved (`behind/second-round-work-model-2.md` F10) (work model, 2026-11-25) |
+Rows [new-1] to [new-17] became decisions [559] to [575] of `DESIGN.md` section 16 on 2026-11-25.
 
 ## [07]-[OPEN]
 
@@ -396,7 +362,7 @@ Rows in the form of `DESIGN.md` section 16. Each names what it replaces or amend
 |  [04]   | Whether an idle held connection keeps a Neon compute awake              | One mover idle six minutes on a free project, its compute's state read                       |
 |  [05]   | The mover's memory and its transfer as Rust rather than `dblink`        | Slice [03]'s live case, with `docker stats`                                                  |
 |  [06]   | A replay's `diverged` failure and retention of an unfinished run's rows | Slice [04]'s live cases                                                                      |
-|  [07]   | A home move carrying receipts, then a retry after cutover               | Slice [12]'s live case over `shape-whole.md` [new-5]                                         |
+|  [07]   | A home move carrying receipts, then a retry after cutover               | Slice [12]'s live case over decision [624]                                                   |
 |  [08]   | Priority, limits per key, cancellation, and redrive                     | `SHAPE.md:527` plans them; a column enters with its consumer                                 |
 
 ## [08]-[CHANGES]
@@ -406,7 +372,7 @@ Lines of `SHAPE.md`:
 - `:215-218`: a named queue's one receiver is the app holding `receive(<queue>)`, and `database` names its home among several PostgreSQL requests
 - `:225`: a stream is a log in a database of its own, kept for `retention` and a derived share of its instance's volume
 - `:227`: a server of its own per `kv()` request
-- `:519`: a queue's link is `{ store, url, name }` with `url` as [new-6] states, and `store` is `postgres` for queues and streams
+- `:519`: a queue's link is `{ store, url, name }` with `url` as decision [564] states, and `store` is `postgres` for queues and streams
 - `:523-524`: sending is `zirbana.send`, this product's own SQL function, and a key merges at the home
 - `:540`: a worker over a queue another app receives is refused by name, beside a second worker of one program
 - `:544`: a stream worker's group is its app and its name, and its position and lease sit in rows of the stream's database
@@ -416,7 +382,7 @@ Lines of `SHAPE.md`:
 `DESIGN.md`:
 - Section 06.5: a stream's default is a PostgreSQL log in a database of its own, Valkey serves caches and kept keys, and a link is `{ store, url, name }` with `store` `postgres`
 - Section 10 row [02]: a stream's group is `(app, worker)`, its position and a lease token in the stream's database
-- Decisions [303], [310], [312], and [333], which state pgmq leases and Valkey streams, change as [new-2], [new-5], and [new-14] state (WM2 section 6)
+- Decisions [303], [310], [312], and [333], which state pgmq leases and Valkey streams, change as decisions [560], [563], and [572] state (WM2 section 6)
 
 Landed code:
 - `crates/catalog/src/relational_database/postgres.rs:86-90`: `pg_partman_bgw` leaves `shared_preload_libraries`, and its three settings go
@@ -424,28 +390,28 @@ Landed code:
 - `crates/catalog/src/lib.rs:69`, `:74-75`: `QUEUE` keeps `STORE`, `URL`, `NAME`; `Some(47)` becomes the share name's limit; `Category::Stream` sits on the PostgreSQL instance
 - `crates/resolver/src/parts.rs:143-205`: a queue share resolves to its home database and a stream share to a database of its own, with the mover's role in each database
 - `crates/document/src/app.rs`: `Request::Receive` over a named queue with `database`, and `database` on a private `Queue`
-- `STANDARD.md` ledger rows [19] and [20]: SQL of the worker's own through `sqlx` and `jiff-sqlx` with no pgmq, and `redis` for caches and kept keys alone; open row [182] closes with [new-1], [new-4], and [new-6]
+- `STANDARD.md` ledger rows [19] and [20]: SQL of the worker's own through `sqlx` and `jiff-sqlx` with no pgmq, and `redis` for caches and kept keys alone; open row [182] closes with decisions [559], [562], and [564]
 
 ## [09]-[PHASES]
 
-| [INDEX] | [SLICE]                                                    | [PHASE]                     | [WAITS_ON]                     |
-| :-----: | :--------------------------------------------------------- | :-------------------------- | :----------------------------- |
-|  [01]   | Work schema SQL, `install`, its versions                   | [W2], PostgreSQL store      | [new-2], [new-3], [new-5]      |
-|  [02]   | Lease, token, deadline, retry, kill                        | [W2]                        | Slice [01]                     |
-|  [03]   | Mover: admission, acknowledgment, retirement, high-water   | [W2]                        | Slice [01], [new-4]            |
-|  [04]   | Steps, sleeps, waits, events, operations                   | [W2]                        | Slice [02], [new-7]            |
-|  [05]   | Stream log, head, groups, partitions, allocation           | [W2], in place of Valkey's  | Slice [03], [new-14], [new-16] |
-|  [06]   | Retention by the mover                                     | [W2]                        | Slices [03], [05], [new-13]    |
-|  [07]   | `ctx.step`, `ctx.sleep`, `ctx.wait`, `ctx.key` in bindings | [W3]                        | Slice [04]                     |
-|  [08]   | `receive` and `database` in `document`                     | [06] S2                     | [new-1]                        |
-|  [09]   | Image without pgmq and pg_partman's preload                | [06] S1, reopened           | [new-2]                        |
-|  [10]   | Queue and stream shares, the mover's roles                 | [06] S9                     | Slices [01], [08], S7          |
-|  [11]   | Role bounds                                                | [06] S7                     | [new-8]                        |
-|  [12]   | Records, Valkey per `kv()`, a stream's record              | [06] S8 and S10             | [new-6], [new-10]              |
-|  [13]   | Fixture copy per scope                                     | [06] S12                    | Slice [10], [new-12]           |
-|  [14]   | The mover as a derived process of `up` and of a machine    | [06] beside `up`, then [07] | Slice [03]                     |
-|  [15]   | Restore of one database, its reopening and its list        | [09]                        | Slice [03], [new-11]           |
-|  [16]   | Home move                                                  | [09], with [new-5]'s move   | Slice [03], [new-17]           |
+| [INDEX] | [SLICE]                                                                                    | [PHASE]                          | [WAITS_ON]                            |
+| :-----: | :----------------------------------------------------------------------------------------- | :------------------------------- | :------------------------------------ |
+|  [01]   | Work schema SQL, `install`, its versions                                                   | [W2], PostgreSQL store           | Decisions [560], [561], and [563]     |
+|  [02]   | Lease, token, deadline, retry, kill                                                        | [W2]                             | Slice [01]                            |
+|  [03]   | Mover: admission, acknowledgment, retirement, high-water                                   | [W2]                             | Slice [01], decision [562]            |
+|  [04]   | Steps, sleeps, waits, events, operations                                                   | [W2]                             | Slice [02], decision [565]            |
+|  [05]   | Stream log, head, groups, partitions, allocation                                           | [W2], in place of Valkey's       | Slice [03], decisions [572] and [574] |
+|  [06]   | Retention by the mover                                                                     | [W2]                             | Slices [03], [05], decision [571]     |
+|  [07]   | `ctx.step`, `ctx.sleep`, `ctx.wait`, `ctx.key` in bindings                                 | [W3]                             | Slice [04]                            |
+|  [08]   | `receive` and `database` in `document`                                                     | [06] S2                          | Decision [559]                        |
+|  [09]   | Image without pgmq and pg_partman's preload                                                | [06] S1, reopened                | Decision [560]                        |
+|  [10]   | Queue and stream shares, the mover's roles                                                 | [06] S9                          | Slices [01], [08], S7                 |
+|  [11]   | Role bounds                                                                                | [06] S7                          | Decision [566]                        |
+|  [12]   | Records, Valkey per `kv()`, a stream's record                                              | [06] S8 and S10                  | Decisions [564] and [568]             |
+|  [13]   | Fixture copy per scope                                                                     | [06] S12                         | Slice [10], decision [570]            |
+|  [14]   | The mover as a derived process of `up` and of a machine                                    | [06] beside `up`, then [07]      | Slice [03]                            |
+|  [15]   | Restore of one database, its reopening and its list, the backup-age metrics and their rule | [08] D9                          | Slice [03], decisions [569] and [651] |
+|  [16]   | Home move                                                                                  | [09], with decision [624]'s move | Slice [03], decision [575]            |
 
 - Phase [W4] of round three leaves: steps are functions of the same schema and land in [W2], and their surfaces in [W3]
 - Slice [01]'s first test is section 05.2's cases W1 to W8 as a live case of `live-tests` over the worker's `postgres` store, and slice [05]'s is section 05.4's PostgreSQL run

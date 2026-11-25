@@ -58,15 +58,7 @@ Options for F5, since only the owner holds this choice of traffic path:
 
 ## [04]-[DRAFTED_TEXT]
 
-Text for the directing session, each amending the row it names:
-
-> [new-1] A category's form is a value of `forms` of the environment, else of the backend, else its member's self-hosted form; no resolution reads which vendors the document names, `hosting` and decision [170] leave, and a backend with machines states its object storage form in `forms` with its first machine, as it states `network`, so that form holds stored state and each environment's first backup target; amends `shape-whole.md` [new-1], replacing its "else the one vendor of the backend offering object storage", and replaces decisions [110] and [170]
-
-> [new-2] A hosted form takes `major` of its instance and serves that major where its vendor serves it, and refuses it as a conflict of fact naming the majors the vendor serves; `keep` of an instance leaves under `shape-whole.md` [new-17] and `on` under its [new-4]; replaces decision [172] and states the amendment `growth.md` [new-11] names
-
-> [new-3] A route is derived for each app with one process holding a port, under its environment's own `zone`, so a zone of another environment changes no derivation; decision [161] checks a route against its environment's zone; amends `shape-whole.md` [new-14] and SHAPE:354
-
-> [new-4] A `place` row that states neither `on` nor `replicas` runs one copy of its thing on every machine of the environment, one per node under `'cluster'` as a DaemonSet, so a machine row adds a copy with no edit, and `on` narrows the machines that count; amends decision [527], `growth.md` [new-1], and `shape-whole.md` [new-4], and `shape-whole.md` section 02.2 writes `place(api.processes.web)`
+Texts [new-1] to [new-4] became decisions [620], [638] and [629], [627], and [623] of `DESIGN.md` section 16 on 2026-11-25.
 
 ## [05]-[RECOMMENDATION]
 

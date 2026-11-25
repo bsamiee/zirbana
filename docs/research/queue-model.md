@@ -233,7 +233,7 @@ Ten new companies, the background work each holds, and which form serves it with
 
 ## [07]-[DRAFTED_ROWS]
 
-Rows in the form of `DESIGN.md` section 16, for the directing session, written for form [f] of section 06:
+Rows in the form of `DESIGN.md` section 16, for the directing session, written for form [f] of section 06, and replaced on 2026-11-25: a queue's one home and its receiver by decision [559], pgmq and its preload by the work schema of [560], a completion by delivery by [563] and [641], a queue's `URL` by [564], logical replication and its slots by the mover of [562], the fixture by [570], and a stream instance by [572] and [574]:
 
 > | [new-1] | Each app holds one database on each PostgreSQL instance it has shares on, named from the app, and each of its database requests there is a schema of that database, owned by its migrator where it states `structure`; each queue the app receives sits in that database's `pgmq` schema, and pgmq, pg_partman, and its requests' extensions are created in it; `pg_partman_bgw.dbname` lists every such database; replaces decision [282] and the database per request of decisions [277] and [329], amending decisions [330] and [365] | A transaction reaches one database, and an app's write with its send or its completion committed or rolled back as one (section 03.1 cases [01] and [06]); a long transaction held dead rows of its own database alone, 0.209 ms against 4.877 ms beside it (section 03.4); pgschema plans one schema by `--schema` (`pgplex/pgschema@v2.0.0:cmd/plan/plan.go:61`); `pg_partman_bgw.dbname` reloads by `sighup` (queue model trials, 2026-11-24) |
 
@@ -258,18 +258,18 @@ Where form [f] puts two things on one server, what bounds each:
 
 ## [08]-[CODE]
 
-What the drafted rows change in code at `HEAD`:
+What the drafted rows change in code at `HEAD`, each row standing only as far as decisions [559] to [564], [570], and [572] keep it:
 
-| [INDEX] | [FILE]                                                  | [CHANGE]                                                                          |
-| :-----: | :------------------------------------------------------ | :-------------------------------------------------------------------------------- |
-|  [01]   | `crates/catalog/src/relational_database/postgres.rs:88` | `pg_partman_bgw.dbname=queue` lists each app's database on the instance           |
-|  [02]   | `crates/catalog/src/lib.rs:71-75`                       | A database's limit measures a schema and its migrator; `Category::Queue` keeps 47 |
-|  [03]   | `crates/resolver/src/lib.rs` `requested`                | A named queue's role per request (`Some(owner)`) becomes one role per app         |
-|  [04]   | `crates/resolver/src/lib.rs` `ShareKind::Database`      | A schema in its app's database, its extensions created per app database           |
-|  [05]   | `crates/document/src/app.rs`                            | `receive(<queue>)` as a request form of a named queue                             |
-|  [06]   | `crates/worker`, owed `postgres.sql`                    | Adds `zirbana.outbox`, the routing of `send`, and `zirbana.complete`              |
-|  [07]   | `crates/worker/tests/messages`                          | None: `work.json` already holds `id` and `attempt`, which `complete` takes        |
-|  [08]   | Accessors of decisions [495] to [503]                   | A queue's `url` equals its app's database `URL` on that instance                  |
+| [INDEX] | [FILE]                                                  | [CHANGE]                                                                                                                                                     |
+| :-----: | :------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `crates/catalog/src/relational_database/postgres.rs:88` | `pg_partman_bgw.dbname=queue` leaves with the preload (decision [560])                                                                                       |
+|  [02]   | `crates/catalog/src/lib.rs:71-75`                       | A database's limit measures a schema and its migrator; `Category::Queue` keeps no limit, pgmq's 47 leaving (decision [560])                                  |
+|  [03]   | `crates/resolver/src/lib.rs` `requested`                | A named queue's role per request (`Some(owner)`) leaves, but for a sender holding no PostgreSQL request (decision [559])                                     |
+|  [04]   | `crates/resolver/src/lib.rs` `ShareKind::Database`      | A schema in its app's database, its extensions created per app database                                                                                      |
+|  [05]   | `crates/document/src/app.rs`                            | `receive(<queue>)` as a request form of a named queue                                                                                                        |
+|  [06]   | `crates/worker`, owed `postgres.sql`                    | Adds `zirbana.outbox`, the routing of `send`, and `zirbana.complete`                                                                                         |
+|  [07]   | `crates/worker/tests/messages`                          | None: `work.json` holds `id`, `delivery`, and `attempt`, and `complete` takes `id` and `delivery` (decision [641])                                           |
+|  [08]   | Accessors of decisions [495] to [503]                   | A queue's `url` names its home for its receiver and for a sender holding no PostgreSQL request, and the sender's own database for any other (decision [564]) |
 
 ## [09]-[CONTRADICTIONS]
 
