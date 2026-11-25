@@ -1,6 +1,7 @@
-//! Each app's file (decision 344): the golden of each case written byte for byte from its app's record in TypeScript and C#, the folder the
+//! Each app's file (decision 344): the golden of each case written byte for byte from its app's record in each language, the folder the
 //! TypeScript file takes in its app, read from every `tsconfig*.json` of that app's folder through each relative `extends`, with each refusal by its
-//! config, and the namespace of the C# file, with each key it refuses.
+//! config, the namespace of the C# file, with each key it refuses, and the package the Python file takes in its app, read from its `pyproject.toml`,
+//! with each refusal by that file.
 
 use core::assert_matches;
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_catalog::{Category, Member, Property, interface};
 use zirbana_codegen::typescript::resources::{path, written};
-use zirbana_codegen::{App, CodegenError, Need, Needed, Setting, csharp};
+use zirbana_codegen::{App, CodegenError, Need, Needed, Setting, csharp, python};
 use zirbana_types::{Key, Name, Refusal};
 
 /// A setting under `key`, read from `variable`.
@@ -424,4 +425,225 @@ fn csharp_need_named_as_a_member_of_every_record_is_refused() -> Result<(), Refu
     let app = App { needs: BTreeMap::from([(Key::try_new("deconstruct")?, Need { needed: Needed::Process, variables: Vec::new() })]), ..web()? };
     assert_matches!(csharp::written(&app, Path::new("Web.csproj")), Err(CodegenError::Reserved { key, name }) if key.as_ref() == "deconstruct" && name == "Deconstruct");
     Ok(())
+}
+
+// --- [PYTHON]
+
+/// App `tools`, whose keys spell a keyword, the class `Resources`, and the two names a field of `Resources` would shadow for the fields after it.
+fn tools() -> Result<App, Refusal> {
+    // Each property of `category` with its variable after `key`.
+    let shouted = |key: &str, category| interface(category).properties.iter().map(|property| (*property, format!("ZIRBANA_{key}_{property}"))).collect();
+    let class = Need { needed: Needed::Share { category: Category::Queue, member: Member::Postgres, request: json!("queue") }, variables: shouted("CLASS", Category::Queue) };
+    let resources = Need { needed: Needed::Share { category: Category::Cache, member: Member::Valkey, request: json!("cache") }, variables: shouted("RESOURCES", Category::Cache) };
+    Ok(App {
+        name: Name::try_new("tools")?,
+        needs: BTreeMap::from([(Key::try_new("class")?, class), (Key::try_new("resources")?, resources)]),
+        settings: BTreeMap::from_iter([setting("field", "ZIRBANA_FIELD", true)?, setting("str", "ZIRBANA_STR", true)?]),
+    })
+}
+
+#[rstest]
+#[case::every_category_and_setting(portfolio(), include_str!("../fixtures/portfolio/resources.py"))]
+#[case::process_of_another_app(web(), include_str!("../fixtures/resources-process.py"))]
+#[case::secret_setting_alone(billing(), include_str!("../fixtures/resources-secret.py"))]
+#[case::no_need_or_setting(bare(), include_str!("../fixtures/app/resources.py"))]
+#[case::keys_spelled_as_names_python_or_the_file_holds(tools(), include_str!("../fixtures/resources-reserved.py"))]
+fn python_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(python::resources::written(&app?)?, golden, "decisions [297], [376], [497], [500] to [503], and [533]");
+    Ok(())
+}
+
+/// What Python prints of `read`, an expression over the golden file loaded as module `file` beside `os`, `json`, and `dataclasses`, under these
+/// variables and no other of the engine's, or the message a `LookupError` of it holds, writing no bytecode beside the golden.
+fn evaluated(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
+    const RUN: &str = r#"
+import dataclasses, importlib.util, json, os, sys
+golden, read = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("resources", golden)
+file = sys.modules["resources"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(file)
+try:
+    sys.stdout.write(str(eval(read, {"file": file, "os": os, "json": json, "dataclasses": dataclasses})))
+except LookupError as error:
+    sys.stdout.write(str(error))
+"#;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
+    let mut command = Command::new(root.join("../.venv/bin/python"));
+    command.env_clear().envs(inherited).envs(variables.iter().copied()).args(["-I", "-B", "-c", RUN]).arg(root.join("fixtures").join(golden)).arg(read);
+    let output = command.output()?;
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+#[rstest]
+#[case::one_unset(&[("ZIRBANA_API_HOST", "127.0.0.1"), ("ZIRBANA_API_PORT", "3000")], "ZIRBANA_LOG_LEVEL is not set")]
+#[case::each_unset_or_malformed(
+    &[("ZIRBANA_API_PORT", "03000")],
+    "ZIRBANA_API_HOST is not set, ZIRBANA_API_PORT holds '03000', not a port from 1 to 65535, ZIRBANA_LOG_LEVEL is not set"
+)]
+fn python_file_fails_once_naming_every_variable_unset_or_malformed(#[case] variables: &[(&str, &str)], #[case] refused: &str) -> io::Result<()> {
+    let want = format!("app web cannot read its resources: {refused}: start it with `zirbana exec web -- <command>`");
+    assert_eq!(evaluated("resources-process.py", variables, "file.resources()")?, want, "decision [297]: every variable unset or malformed, in one failure");
+    Ok(())
+}
+
+/// Each text that is no whole number from 1 to 65535 written as one, those Python's `int` reads among them.
+#[rstest]
+#[case::past_its_range("65536")]
+#[case::zero("0")]
+#[case::with_a_sign_int_reads("+3000")]
+#[case::with_an_underscore_int_reads("3_000")]
+#[case::in_digits_outside_ascii_int_reads("\u{663}\u{660}\u{660}\u{660}")]
+#[case::set_empty("")]
+fn python_port_written_as_no_whole_number_from_1_to_65535_is_refused(#[case] port: &str) -> io::Result<()> {
+    let variables = [("ZIRBANA_API_HOST", "127.0.0.1"), ("ZIRBANA_API_PORT", port), ("ZIRBANA_LOG_LEVEL", "info")];
+    let want = format!("app web cannot read its resources: ZIRBANA_API_PORT holds '{port}', not a port from 1 to 65535: start it with `zirbana exec web -- <command>`");
+    assert_eq!(evaluated("resources-process.py", &variables, "file.resources()")?, want, "decision [297]: a port is a whole number from 1 to 65535, written as one");
+    Ok(())
+}
+
+#[test]
+fn python_file_reads_a_port_as_an_int_at_each_call_and_hides_no_value_without_a_secret() -> io::Result<()> {
+    let replaced = concat!(
+        "' '.join((repr(file.resources()), type(file.resources().api.port).__name__, ",
+        "repr((os.environ.update(ZIRBANA_API_HOST='10.0.0.2', ZIRBANA_API_PORT='1', ZIRBANA_LOG_LEVEL='debug'), file.resources())[1])))",
+    );
+    let found = evaluated("resources-process.py", &[("ZIRBANA_API_HOST", "127.0.0.1"), ("ZIRBANA_API_PORT", "65535"), ("ZIRBANA_LOG_LEVEL", "info")], replaced)?;
+    let want = "Resources(api=Api(host='127.0.0.1', port=65535), log_level='info') int Resources(api=Api(host='10.0.0.2', port=1), log_level='debug')";
+    assert_eq!(found, want, "decisions [297] and [533]: a process gives its host and port alone, read from the variables as they stand at each call");
+    Ok(())
+}
+
+#[test]
+fn python_printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::Result<()> {
+    let found = evaluated("portfolio/resources.py", &PORTFOLIO, "(lambda found: ' '.join((str(found), found.db.pool_url, found.files.secret_access_key, found.stripe_key)))(file.resources())")?;
+    let want = [
+        "Resources(cache=Cache(host='127.0.0.1', port=6380, user='portfolio.cache', prefix='portfolio.cache:'), ",
+        "db=Db(host='127.0.0.1', port=5432, user='portfolio_db', database='portfolio_db'), events=Events(store='valkey', name='portfolio.events', retention='3d'), ",
+        "files=Files(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-files', access_key_id='fk'), jobs=Jobs(store='postgres', name='portfolio_jobs'), ",
+        "media=Media(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-media', access_key_id='mk'), ",
+        "sessions=Sessions(host='127.0.0.1', port=6382, user='portfolio.sessions', prefix='portfolio.sessions:'), uploads=Uploads(store='postgres', name='uploads'), ",
+        "api_url='https://api.example.com', log_level='warn') ",
+        "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db hush-files sk_test_hush",
+    ];
+    assert_eq!(found, want.concat(), "decision [500]: each password, URL, secret key, and secret setting, and no other value, left out of `repr`");
+    Ok(())
+}
+
+#[test]
+fn python_queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
+    let variables = PORTFOLIO.map(|(name, value)| (name, if name == "ZIRBANA_JOBS_STORE" { "valkey" } else { value }));
+    let want = "app portfolio cannot read its resources: ZIRBANA_JOBS_STORE holds 'valkey', not 'postgres': start it with `zirbana exec portfolio -- <command>`";
+    assert_eq!(evaluated("portfolio/resources.py", &variables, "file.resources()")?, want, "decision [376]: the member its request resolved to, alone");
+    Ok(())
+}
+
+#[rstest]
+#[case::each_share_of_every_category("portfolio/resources.py", json!({
+    "cache": ["cache", "Cache"],
+    "db": [{ "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } }, "Db"],
+    "events": [{ "stream": { "retention": "3d" } }, "Events"],
+    "files": [{ "bucket": {} }, "Files"],
+    "jobs": ["queue", "Jobs"],
+    "media": [{ "bucket": { "public": true, "cors": ["https://example.com", "http://localhost:3000"], "expire": "30d", "versions": true } }, "Media"],
+    "sessions": ["kv", "Sessions"],
+    "uploads": [{ "queue": { "name": "uploads" } }, "Uploads"],
+}))]
+#[case::no_process_of_another_app("resources-process.py", json!({}))]
+#[case::keys_spelled_as_names_python_or_the_file_holds("resources-reserved.py", json!({ "class_": ["queue", "Class"], "resources": ["cache", "Resources_"] }))]
+fn python_fixture_holds_each_share_request_and_the_record_class_it_builds(#[case] golden: &str, #[case] want: Value) -> Result<(), Box<dyn core::error::Error>> {
+    let read = "json.dumps({entry.name: [json.loads(getattr(file.fixtures, entry.name).request), getattr(file.fixtures, entry.name).record.__name__] for entry in dataclasses.fields(file.fixtures)})";
+    let found: Value = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&evaluated(golden, &[], read)?))?;
+    assert_eq!(found, want, "decisions [497] and [503]: each share's request in its document form, beside the class of its own record");
+    Ok(())
+}
+
+#[test]
+fn python_keys_spelled_as_names_python_or_the_file_holds_read_each_value() -> io::Result<()> {
+    let variables = [
+        ("ZIRBANA_CLASS_NAME", "tools_class"),
+        ("ZIRBANA_CLASS_STORE", "postgres"),
+        ("ZIRBANA_CLASS_URL", "postgresql://q:hush-class@127.0.0.1:5432/queue"),
+        ("ZIRBANA_FIELD", "hush-field"),
+        ("ZIRBANA_RESOURCES_HOST", "127.0.0.1"),
+        ("ZIRBANA_RESOURCES_PASSWORD", "hush-resources"),
+        ("ZIRBANA_RESOURCES_PORT", "6380"),
+        ("ZIRBANA_RESOURCES_PREFIX", "tools.resources:"),
+        ("ZIRBANA_RESOURCES_URL", "redis://r:hush-resources@127.0.0.1:6380"),
+        ("ZIRBANA_RESOURCES_USER", "tools.resources"),
+        ("ZIRBANA_STR", "hush-str"),
+    ];
+    let found = evaluated("resources-reserved.py", &variables, "(lambda found: ' '.join((str(found), found.field_, found.str_)))(file.resources())")?;
+    let want =
+        "Resources(class_=Class(store='postgres', name='tools_class'), resources=Resources_(host='127.0.0.1', port=6380, user='tools.resources', prefix='tools.resources:')) hush-field hush-str";
+    assert_eq!(found, want, "PEP 8: a trailing underscore keeps a key clear of a keyword and of each name the file defines or reads where it stands");
+    Ok(())
+}
+
+/// The folder of app `api` at `/repo/apps/api`.
+const API: &str = "/repo/apps/api";
+
+/// Where the Python app's file goes under these files, each a path and its text, and these folders, as `held` finds them.
+fn packaged(files: &[(&str, &str)], folders: &[&str]) -> Result<PathBuf, CodegenError> {
+    let read = |file: &Path| files.iter().find(|(path, _)| Path::new(path) == file).map(|(_, text)| (*text).to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into());
+    python::resources::path(Path::new(API), read, |folder| Ok(folders.iter().any(|held| Path::new(held) == folder)))
+}
+
+/// Each layout `uv init` 0.13.10 writes, and the module `uv_build` builds from it.
+#[rstest]
+#[case::package_under_src(r#"[project]
+name = "api""#, &["/repo/apps/api/src/api"], "/repo/apps/api/src/api")]
+#[case::app_with_no_package(r#"[project]
+name = "api""#, &[], "/repo/apps/api/api")]
+#[case::name_in_capitals_dots_and_runs_of_separators(r#"[project]
+name = "My.App--Name""#, &["/repo/apps/api/src/my_app_name"], "/repo/apps/api/src/my_app_name")]
+#[case::module_uv_init_names_for_a_name_that_spells_none(r#"[project]
+name = "3d-tool"
+
+[tool.uv.build-backend]
+module-name = "_3d_tool""#, &["/repo/apps/api/src/_3d_tool"], "/repo/apps/api/src/_3d_tool")]
+#[case::module_of_a_namespace_package(r#"[project]
+name = "acme-api"
+
+[tool.uv.build-backend]
+module-name = "acme.api""#, &["/repo/apps/api/src/acme/api"], "/repo/apps/api/src/acme/api")]
+#[case::package_at_the_root_beside_other_tools(r#"[project]
+name = "api"
+
+[tool.ruff]
+line-length = 100
+
+[tool.uv]
+package = false"#, &["/repo/apps/api/src/other"], "/repo/apps/api/api")]
+fn python_file_sits_inside_the_package_its_project_names(#[case] pyproject: &str, #[case] folders: &[&str], #[case] package: &str) -> Result<(), CodegenError> {
+    assert_eq!(packaged(&[("/repo/apps/api/pyproject.toml", pyproject)], folders)?, Path::new(package).join("zirbana/__init__.py"), "decision [344], open row [94]");
+    Ok(())
+}
+
+#[test]
+fn python_app_with_no_project_file_is_refused_at_its_path() {
+    let refused = packaged(&[], &[]);
+    assert_matches!(refused, Err(CodegenError::Unread { config, source }) if config == Path::new("/repo/apps/api/pyproject.toml") && source.kind() == io::ErrorKind::NotFound);
+}
+
+#[rstest]
+#[case::no_project_table("[tool.uv]\npackage = false")]
+#[case::project_with_no_name("[project]\nversion = \"0.1.0\"")]
+#[case::modules_listed(
+    r#"[project]
+name = "api"
+
+[tool.uv.build-backend]
+module-name = ["api", "worker"]"#
+)]
+#[case::no_toml("[project\nname = \"api\"")]
+fn python_project_file_that_names_no_one_package_is_refused_at_its_path(#[case] pyproject: &str) {
+    let refused = packaged(&[("/repo/apps/api/pyproject.toml", pyproject)], &[]);
+    assert_matches!(refused, Err(CodegenError::Project { config, source: _ }) if config == Path::new("/repo/apps/api/pyproject.toml"));
+}
+
+#[test]
+fn python_package_folder_that_cannot_be_read_is_refused_at_its_path() {
+    let refused = python::resources::path(Path::new(API), |_| Ok("[project]\nname = \"api\"".to_owned()), |_| Err(io::ErrorKind::PermissionDenied.into()));
+    assert_matches!(refused, Err(CodegenError::Unread { config, source }) if config == Path::new("/repo/apps/api/src/api") && source.kind() == io::ErrorKind::PermissionDenied);
 }

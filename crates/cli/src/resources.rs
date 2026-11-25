@@ -8,7 +8,7 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use zirbana_catalog::Base;
-use zirbana_codegen::{App, Need, Needed, Setting, csharp, typescript};
+use zirbana_codegen::{App, Need, Needed, Setting, csharp, python, typescript};
 use zirbana_document::{Document, Source, given, variable};
 
 use crate::{EngineError, Operation};
@@ -45,6 +45,16 @@ pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError>
                 let names = fs_err::read_dir(folder)?.map(|entry| entry.map(|entry| entry.file_name().to_str().map(str::to_owned))).collect::<Result<Vec<_>, _>>()?;
                 let file = typescript::resources::path(folder, names.into_iter().flatten(), |config| fs_err::read_to_string(config)).map_err(refused)?;
                 (file, typescript::resources::written(&record).map_err(printed)?)
+            }
+            Source::Base(Base::Python(package)) if fs_err::exists(&package.folder)? => {
+                // A folder `src/<package>` holds the package, and one absent, or under a `src` that is a file, leaves it at the app's root.
+                let held = |folder: &Path| match fs_err::metadata(folder) {
+                    Ok(metadata) => Ok(metadata.is_dir()),
+                    Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+                    Err(unread) => Err(unread),
+                };
+                let file = python::resources::path(Path::new(&package.folder), |config| fs_err::read_to_string(config), held).map_err(refused)?;
+                (file, python::resources::written(&record).map_err(printed)?)
             }
             Source::Base(Base::Dotnet(dotnet)) if fs_err::exists(&dotnet.project)? => {
                 let project = Path::new(&dotnet.project);

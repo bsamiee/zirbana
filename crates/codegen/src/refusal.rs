@@ -12,6 +12,8 @@ pub enum CodegenError {
     Unread { config: PathBuf, source: io::Error },
     #[error("`{}` is no config as TypeScript reads one: JSON with comments and trailing commas, holding an object of compiler options", config.display())]
     Config { config: PathBuf, source: jsonc_parser::errors::ParseError },
+    #[error("`{}` names no package as uv reads one: `[project].name`, and one module as `module-name` of `[tool.uv.build-backend]` where it states one", config.display())]
+    Project { config: PathBuf, source: Box<toml::de::Error> },
     #[error("`{}` extends `{extends}`, a package, whose config the engine finds no path to", config.display())]
     Package { config: PathBuf, extends: String },
     #[error("`{}` extends itself through the configs it extends", config.display())]

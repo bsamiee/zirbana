@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -170,3 +171,17 @@ def test_ty_refuses_each_declaration_the_shapes_refuse_at_its_line(tmp_path: Pat
     # Each refusal sits on the line of its declaration, and none is of a name the package lacks, whatever a release of ty calls its rule.
     held = {name: ({at for at, _ in rules}, any(rule.startswith("unresolved-") for _, rule in rules)) for name, rules in found.items()}
     assert (checked.returncode, checked.stderr, held) == (1, "", dict.fromkeys(REFUSED, ({"2"}, False))), checked.stdout
+
+
+def test_each_app_file_golden_and_the_app_code_over_it_pass_ty_and_pyright_in_strict_mode(tmp_path: Path) -> None:
+    """Decision 497: each app file's golden, and app code reading one, as a project of their own, ty reading the files its `.gitignore` names and Pyright in strict mode, each `ignore` comment of the app code standing for the refusal it names."""
+    goldens = sorted({*FIXTURES.glob("**/resources*.py"), FIXTURES / "portfolio" / "server.py"})
+    assert len(goldens) > 1, f"each golden of an app's Python file under {FIXTURES}"
+    for golden in goldens:
+        (tmp_path / golden.relative_to(FIXTURES)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(golden, tmp_path / golden.relative_to(FIXTURES))
+    (tmp_path / "pyrightconfig.json").write_text(json.dumps({"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": "error"}))
+    tools = Path(sys.executable).parent
+    ty = subprocess.run((str(tools / "ty"), "check", "--error-on-warning", "--no-respect-ignore-files", "--output-format", "concise", "--project", str(tmp_path)), capture_output=True, text=True, check=False)
+    pyright = subprocess.run((str(tools / "pyright"), "--pythonpath", sys.executable, "--project", str(tmp_path)), capture_output=True, text=True, check=False)
+    assert (ty.returncode, pyright.returncode) == (0, 0), f"{ty.stdout}{ty.stderr}{pyright.stdout}{pyright.stderr}"

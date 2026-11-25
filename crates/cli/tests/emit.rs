@@ -716,3 +716,62 @@ fn dotnet_app_file_is_refused_by_a_key_and_left_out_with_no_project_file(#[case]
     assert!(!fs_err::exists(root.path().join("apps/api/zirbana"))?, "no file is written");
     Ok(())
 }
+
+/// A backend of one Python app with a database, a queue, a secret, and a plain setting, its folder `apps/ingest` (`SHAPE.md` section 03.3).
+const INGEST: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:ingest", source: { python: { folder: "./apps/ingest" } },
+    needs: { db: { postgres: { extensions: ["vector"] } }, jobs: "queue" }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
+
+/// `SHAPE.md` sections 05.1 and 07.2, decisions 344 and 497: a command that starts from the definition writes the Python file inside the package
+/// the app's `pyproject.toml` names, under `src` where `uv init --package` puts it and at the app's root where `uv init --app` leaves none, in a
+/// folder that ignores itself, and app code imports it as `<package>.zirbana` and reads each value with no secret in its printed form.
+#[rstest]
+#[case::package_under_src(&["apps/ingest/src/ingest"], "apps/ingest/src")]
+#[case::app_with_no_package(&[], "apps/ingest")]
+fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[case] folders: &[&str], #[case] imported: &str) -> io::Result<()> {
+    let root = folder(&[("backend.ts", INGEST)])?;
+    fs_err::create_dir_all(root.path().join("apps/ingest"))?;
+    fs_err::write(root.path().join("apps/ingest/pyproject.toml"), "[project]\nname = \"ingest\"\nversion = \"0.1.0\"\n")?;
+    folders.iter().try_for_each(|package| fs_err::create_dir_all(root.path().join(package)))?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    let within = root.path().join(imported).join("ingest/zirbana");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    let variables = [
+        ("ZIRBANA_DB_HOST", "127.0.0.1"),
+        ("ZIRBANA_DB_PORT", "5432"),
+        ("ZIRBANA_DB_USER", "ingest_db"),
+        ("ZIRBANA_DB_PASSWORD", "hush-db"),
+        ("ZIRBANA_DB_DATABASE", "ingest_db"),
+        ("ZIRBANA_DB_URL", "postgresql://ingest_db:hush-db@127.0.0.1:5432/ingest_db"),
+        ("ZIRBANA_DB_POOL_URL", "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db"),
+        ("ZIRBANA_JOBS_STORE", "postgres"),
+        ("ZIRBANA_JOBS_URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"),
+        ("ZIRBANA_JOBS_NAME", "ingest_jobs"),
+        ("ZIRBANA_LOG_LEVEL", "info"),
+        ("ZIRBANA_STRIPE_KEY", "sk_test_hush"),
+    ];
+    let read = "from ingest.zirbana import fixtures, resources\nr = resources()\nprint(r, r.db.pool_url, r.stripe_key, fixtures.db.request)";
+    let ran = Command::new("python3").args(["-c", read]).current_dir(root.path().join(imported)).env("PATH", path()?).envs(variables).output()?;
+    let want = concat!(
+        "Resources(db=Db(host='127.0.0.1', port=5432, user='ingest_db', database='ingest_db'), jobs=Jobs(store='postgres', name='ingest_jobs'), log_level='info') ",
+        "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db sk_test_hush {\"postgres\":{\"extensions\":[\"vector\"]}}\n",
+    );
+    assert_eq!((String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)), (want.into(), "".into()), "decisions 497 and 500: `from <package>.zirbana import resources`");
+    Ok(())
+}
+
+/// A `pyproject.toml` the writer cannot place the file by ends the command as a refused input, naming the app and that file (decision 344).
+#[rstest]
+#[case::no_project_file(None)]
+#[case::project_with_no_name(Some("[project]\nversion = \"0.1.0\"\n"))]
+fn python_app_file_is_refused_by_its_project_file(#[case] pyproject: Option<&str>) -> io::Result<()> {
+    let root = folder(&[("backend.ts", INGEST)])?;
+    fs_err::create_dir_all(root.path().join("apps/ingest"))?;
+    pyproject.map(|text| fs_err::write(root.path().join("apps/ingest/pyproject.toml"), text)).transpose()?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::DataErr), "emit: {stderr}");
+    assert_named_in_order(&stderr, &["app `ingest`", "apps/ingest/pyproject.toml"]);
+    assert!(!fs_err::exists(root.path().join("apps/ingest/ingest"))?, "no file is written");
+    Ok(())
+}
