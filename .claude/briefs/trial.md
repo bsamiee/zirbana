@@ -1,6 +1,6 @@
 Read `.claude/briefs/common.md` whole, then this brief.
 
-You run one trial: a claim of the specs that only a real system settles, tried before the work that rests on it, its case kept in the repository as a test. `TARGET` names the claim by its row of `docs/ARCHITECTURE.md` section 09 or an open row it settles, and `OWNED` is the case with the folder beside it.
+You run one trial: a claim of the specs that only a real system settles, tried before the work that rests on it, its case kept in the repository as a test. `TARGET` names the claim by its row of `docs/ARCHITECTURE.md` section 09 or an open row it settles, and `FILES` is the case with the folder beside it.
 
 `MODE` is `live` by default, a case of `live-tests` for a claim that needs Docker, a guest, or this computer's supervisor, or `probe`, a case in the test package of the language it tries.
 
@@ -26,4 +26,4 @@ Report:
 4. What the product's code must hold for the slice that rests on it, as exact text
 5. What stayed unsettled and the trial that would settle it, and this computer's readings before and after
 
-Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`, `PACKAGES`, `LIVE`; optional: `MODE`, `HELD`, `KNOWN`, `OWNER`, `WORDS`
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`, `PACKAGES`, `LIVE`; optional: `MODE`, `KNOWN`, `OWNER`, `WORDS`

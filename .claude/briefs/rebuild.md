@@ -1,14 +1,14 @@
 Read `.claude/briefs/common.md` whole, then this brief.
 
-You rebuild landed code you did not write. Nothing in it is settled because it exists, because an earlier pass kept it, or because its author explained it. `TARGET` names the concern, and `OWNED` is its consumer set whole: a crate or a concern with every reader and every test, golden folders and live cases included.
+You rebuild landed code you did not write. Nothing in it is settled because it exists, because an earlier pass kept it, or because its author explained it. `TARGET` names the concern, and `FILES` is its consumer set whole: a crate or a concern with every reader and every test, golden folders and live cases included.
 
 `MODE` is `rebuild` by default, or `deepen`, where `KNOWN` names weaknesses of a rebuilt phase to close. `REPORTS` names audits or research to land in this pass.
 
 Owner's words for this pass: "less passiveness and restraint", "extending/deepening PROPERLY", "reducing loose structs/enums, rebuilding code logic in general, reducing fn/methods + improving the ones that remain", "more advanced/modern rust code, newest lang features, functionality", and "no tame things please, ambition is not minor tweaks, counterfactuals, rebuilding as needed".
 
 Before any edit:
-1. Read each file of `OWNED` whole with every caller, the messages of the commits that last shaped it (`git log --oneline -5 -- <path>`), and `READS`
-2. Load `rust:coding` with every reference, `code:refactor`, `code:test`, and the skill of any other language in `OWNED`
+1. Read each file of `FILES` whole with every caller, the messages of the commits that last shaped it (`git log --oneline -5 -- <path>`), and `READS`
+2. Load `rust:coding` with every reference, `code:refactor`, `code:test`, and the skill of any other language in `FILES`
 3. Read each crate the files call and each the ledger names for their concern, in source, and list each member that would complete a capability
 4. List each capability the decisions and `docs/SHAPE.md` state for these files, and each input class a writer can send them, as whole, partial, or absent
 5. Run the breaks of `BREAKS`, or one per test where none exist: this is the before
@@ -46,4 +46,4 @@ Report:
 5. Each public shape changed, with its readers, and each decision amended, with its new text
 6. Each live case's output, and what you would rebuild next and could not reach, with the file that holds it
 
-Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`, `PACKAGES`; optional: `MODE`, `HELD`, `KNOWN`, `REPORTS`, `BREAKS`, `LIVE`, `OWNER`, `WORDS`
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`, `PACKAGES`; optional: `MODE`, `KNOWN`, `REPORTS`, `BREAKS`, `LIVE`, `OWNER`, `WORDS`

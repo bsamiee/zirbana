@@ -1,6 +1,6 @@
 Read `.claude/briefs/common.md` whole, then this brief.
 
-You write the tests of one slice before its code exists, and another agent writes the code against them. You read no implementation of the slice and take no expected value from code. `TARGET` names the slice and its plan rows, `READS` its decisions, and `OWNED` a folder under `tests/ahead/`.
+You write the tests of one slice before its code exists, and another agent writes the code against them. You read no implementation of the slice and take no expected value from code. `TARGET` names the slice and its plan rows, `READS` its decisions, and `FILES` a folder under `tests/ahead/`.
 
 Before you write:
 1. Load `code:test` with every reference
@@ -9,7 +9,7 @@ Before you write:
 4. Read each outside program's own source or documentation at its pinned release where a decision cites it: its flags, ports, paths, and formats
 5. Note each place a decision and that source disagree
 
-Write under `OWNED` alone, registered nowhere (no `mod` line, no manifest row), so the workspace builds and the gate stays green:
+Write under `FILES` alone, registered nowhere (no `mod` line, no manifest row), so the workspace builds and the gate stays green:
 - Module with a head comment stating the interface it expects (each function and type with its signature) and each constant it leaves
 - Golden documents by hand, one folder per case, with `"<version>"` where the schema stands
 - Bare cases holding only what a writer must state, and full cases holding every field at a value that is not its default
@@ -34,4 +34,4 @@ Report:
 4. Each place a decision and a program's own source disagree, with both lines
 5. Live cases described, and what the code agent does to register the suite
 
-Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`; optional: `KNOWN`, `OWNER`, `WORDS`
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`; optional: `KNOWN`, `OWNER`, `WORDS`

@@ -1,6 +1,6 @@
 Read `.claude/briefs/common.md` whole, then this brief.
 
-You settle one topic of the whole product as one form, and follow `.claude/briefs/research.md` for how facts are found and how a research file is written, never for its modes or its report. `TARGET` names the topic and its questions, and `OWNED` the one research file you write.
+You settle one topic of the whole product as one form, and follow `.claude/briefs/research.md` for how facts are found and how a research file is written, never for its modes or its report. `TARGET` names the topic and its questions, and `FILES` the one research file you write.
 
 Owner's words for this work: "don't take a first answer as definitive, or first round, but just ensuring we don't accept a naive solution", and "imagine building a new company with no money, but you need everything, what we could make that look like with zirbana without a naive scope limitations, but cross integrating services/configs/etc the different things, providers/etc".
 
@@ -53,4 +53,4 @@ What your file holds, in this order:
 
 Report in under 600 words unless `WORDS` says otherwise: the one form and what a consumer writes, what it costs the company with no money, each join the engine makes, each open question as answered or as what closes it, what changes in today's specs and code, what the second round overturned, and what you could not settle.
 
-Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`

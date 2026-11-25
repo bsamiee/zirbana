@@ -1,6 +1,6 @@
 Read `.claude/briefs/common.md` whole, then this brief.
 
-You build one slice of the repository test-first. `TARGET` names the slice and its plan rows, `READS` its decisions, and `OWNED` the files it writes.
+You build one slice of the repository test-first. `TARGET` names the slice and its plan rows, `READS` its decisions, and `FILES` the files it writes.
 
 Before any edit:
 1. Load `rust:coding` with every reference, `code:test`, `code:refactor`, and the coding skill of each other language the slice writes
@@ -25,7 +25,7 @@ Order of work:
 Rules beyond `docs/STANDARD.md` section 02:
 - Close a gap the decisions leave open by a source or a run, and report it with that source or run
 - Return a gap only the owner holds with its options, and build it no further than a test reads it
-- Change a landed function whose shape makes the composition awkward with its readers, through `held.patch` where they are held
+- Change a landed function whose shape makes the composition awkward with its readers
 
 Report:
 1. What a consumer can now state, run, or see, and what is refused, by test name and the decision each holds
@@ -35,4 +35,4 @@ Report:
 5. What later slices and phases will read from this one
 6. New text of the phase's `[FRONT]` cell in `docs/STANDARD.md` section 06
 
-Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`, `PACKAGES`; optional: `HELD`, `KNOWN`, `LIVE`, `OWNER`, `WORDS`
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`, `PACKAGES`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`

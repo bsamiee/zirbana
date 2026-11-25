@@ -130,8 +130,6 @@ Work is of three kinds, each one phase behind the next, and code is rebuilt whil
 flowchart LR
     front["Front: build phase N"] -->|phase N lands| rebuild["Rebuild: phase N-1"]
     rebuild -->|rebuild lands| deepen["Deepen: phase N-2"]
-    front -.->|one owner per file| rebuild
-    rebuild -.->|one owner per file| deepen
 ```
 
 | [INDEX] | [WORK]  | [DOES]                                                                                                                             | [ENDS_WITH]                                              |
@@ -141,9 +139,9 @@ flowchart LR
 |  [03]   | Deepen  | Takes one stated weakness of one rebuilt phase: a naive algorithm, a shallow shape, an allocation, a missing refusal               | A green gate, a new test or measurement, metrics at rest |
 
 - A phase is front work once, then rebuild and deepen work while a pass still lands a fault, a reduction, or real depth
-- Each kind of work owns its files while it works, and reaches a file another holds through a patch, so nothing waits on a held file
+- No kind of work waits on another: no file is any agent's, and work that needs a file edits it
 - The rebuild is done by a reader that did not write the phase, given the code and the two skills and never the author's reasons
-- Agents work in one checkout in the slots of `CLAUDE.md` section 03, each agent owning named files and running its checks on an export of `HEAD` with its paths laid over it
+- Agents work in one checkout in the slots of `CLAUDE.md` section 03, each running its checks on an export of `HEAD` with its paths laid over it
 - The session that directs them runs the gate and makes each commit
 - Each kind of task has one brief under `.claude/briefs`, sent unchanged with the `Arguments:` block `.claude/briefs/common.md` defines, as `CLAUDE.md` section 03 lists
 - Tests of a slice are written ahead of its code, from the specs and unwired, while the slice before it is built
@@ -155,7 +153,7 @@ flowchart LR
 - Research runs behind landed phases as it runs ahead: the facets of `investigate.md` stand in the team, and their reports land as audits do
 - Each kind of work on each phase is one commit when its gate is green, named for both (`Phase 01 front: ...`), and loose work beside it is committed with it
 - Committing waits on nothing but a green gate: no approval, no batch, and a commit is never held for a later one
-- A rebuild owns a consumer set whole: a crate or a concern with every reader and test
+- A rebuild takes a consumer set whole: a crate or a concern with every reader and test
 - Every phase is test-first: a golden document, a live test, or a row of a pure function's table fails, then passes
 - A trial is a case of `live-tests` over the thinnest real module of the crate that will own it, run before the step that needs it
 

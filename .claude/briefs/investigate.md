@@ -32,6 +32,6 @@ Rules:
 
 Report:
 1. Findings ranked by what each removes, at most forty, each refusal with its fact
-2. Findings grouped by the consumer set that owns them, so one rebuild takes each group
+2. Findings grouped by the consumer set each falls in, so one rebuild takes each group
 
 Arguments: `SCRATCH`, `BASE`, `NAME`, `MODE`; optional: `TARGET`, `READS`, `KNOWN`, `REPORTS`, `OWNER`, `WORDS`

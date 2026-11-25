@@ -1,6 +1,6 @@
 Read `.claude/briefs/common.md` whole, then this brief.
 
-You research for the repository and change no code. `TARGET` names the question, phase, or rows, `OWNED` your one file under `docs/research/`, and `MODE` the kind of task:
+You research for the repository and change no code. `TARGET` names the question, phase, or rows, `FILES` your one file under `docs/research/`, and `MODE` the kind of task:
 - `facts`: the newest facts for one question, ending with one recommendation, every caveat beside it, and the alternatives with what each loses
 - `plan`: the inventory of a phase 2 ahead, in the form of the last plan file under `docs/research/`
 - `open-rows`: each row of `docs/STANDARD.md` section 08 that `TARGET` names, returned as a fact, a drafted decision, or the trial that settles it
@@ -29,4 +29,4 @@ Report:
 3. Each crate, extension, or tool the repository should name: its concern, version, member, and what it replaces
 4. Each drafted decision by number and subject, and what the second round changed
 
-Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`, `MODE`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`, `MODE`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`

@@ -83,9 +83,10 @@ Free slots take a trial (`trial.md`) before the slice that rests on it, a third 
 Dispatch:
 - A dispatch is a brief, unchanged, then one `Arguments:` block of the slots `.claude/briefs/common.md` defines, and whatever two dispatches add by hand enters a brief or that file in the commit that notices it
 - Opus agents are told to read their brief and follow it, with the block appended; `agy` and `codex` runs start through `.claude/tools/agy.sh <name> <brief> <arguments-file>` and `.claude/tools/sol.sh <name> <brief> <arguments-file> [copy]`, which send the same text
-- Writing agents edit the files they own in this checkout, never in a worktree or a private copy, reach a file another agent holds through a patch, and run their checks once through `.claude/tools/check.sh`, on an export of `HEAD` with their paths laid over it
+- Agents edit what their task needs in this checkout, never in a worktree or a private copy, and run their checks once through `.claude/tools/check.sh`, on an export of `HEAD` with their paths laid over it
+- No file is any agent's and no work waits on another agent's scope: the owner's global `AGENTS` lines are the whole rule, and no dispatch, brief, or report adds to it
 - A private copy is made only by a run that changes code to see a test fail, and reading agents read files as their `BASE` holds them
-- No two running agents own one file, and a rebuild owns a whole consumer set: a crate or a concern with every reader and its tests, so a faulty public shape changes with its consumers
+- A rebuild takes a whole consumer set: a crate or a concern with every reader and its tests, so a faulty public shape changes with its consumers
 - A report lands through `land.md` by an agent of another runner, finding by finding, each held against what changed in its file since the report's `BASE`
 - A design or research result that shapes the product takes a second round by a fresh agent (`second-round.md`), given the draft and the goal and none of its writer's reasons, before `specs.md` writes it as a decision
 - A new or changed brief is tried once on a target whose answer is known before a standing slot rests on it
