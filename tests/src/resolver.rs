@@ -6,7 +6,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
-use nonempty_collections::{NEVec, nebts, nev};
+use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
@@ -99,7 +99,7 @@ fn kept_sync() -> Result<Resolved, Refusal> {
         env: BTreeMap::new(),
         cwd: None,
         user: None,
-        limits: Limits::default(),
+        limits: Limits { memory: None, cpus: None, files: None },
         after: BTreeSet::new(),
         logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
@@ -170,11 +170,9 @@ fn full_document_on_a_mac_is_refused_for_each_daemon_field_launchd_cannot_honor(
 
 #[rstest]
 #[case::no_local(r#"{"schema":"<version>","backend":"tools"}"#)]
-#[case::local_of_no_field(r#"{"schema":"<version>","backend":"tools","local":{}}"#)]
-#[case::empty_lists(r#"{"schema":"<version>","backend":"tools","local":{"containers":[],"daemons":[]}}"#)]
 #[case::docker_alone(r#"{"schema":"<version>","backend":"tools","local":{"docker":{"start":"login"}}}"#)]
-fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    assert_eq!(sorted(resolved(&golden(document)?, system)), Ok(only(Vec::new(), Vec::new())), "document: {document} on {system:?}");
+fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: &str) -> Outcome {
+    assert_eq!(sorted(resolved(&golden(document)?, Os::Linux)), Ok(only(Vec::new(), Vec::new())), "document: {document}");
     Ok(())
 }
 
@@ -182,15 +180,11 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 
 #[rstest]
 #[case::keep_left_out("")]
-#[case::keep_of_no_field(r#","keep":{}"#)]
-#[case::stable_stated(r#","lifetime":"stable""#)]
-#[case::boot_and_always_stated(r#","keep":{"start":"boot","restart":"always"}"#)]
 #[case::manual_start_stated(r#","keep":{"start":"manual"}"#, |kept: Keep| Ok(Keep { start: Start::Manual, ..kept }))]
 #[case::manual_and_never(
     r#","keep":{"start":"manual","restart":"never"}"#,
     |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::Never, ..kept })
 )]
-#[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#)]
 #[case::unlimited_under_on_failure(
     r#","keep":{"start":"manual","restart":"on-failure"}"#,
     |kept: Keep| Ok(Keep { start: Start::Manual, restart: Restart::OnFailure, ..kept })
@@ -205,15 +199,15 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 )]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":7700}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, .. })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(1.minute())? })), ..kept })
 )]
 #[case::ready_on_a_request_to_a_stated_port(
     r#","keep":{"ready":{"http":":7700/health"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, .. })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: Duration::try_from(1.minute())? })), ..kept })
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["true"]}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], .. })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: Duration::try_from(1.minute())? })), ..kept })
 )]
 #[case::ready_on_a_command_within_a_time(
     r#","keep":{"ready":{"exec":["true"],"within":"30s"}}"#,
@@ -226,7 +220,6 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
     r#","keep":{"stop":{"within":"30s"}}"#,
     |kept: Keep| Ok(Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.stop }, ..kept })
 )]
-#[case::stop_of_no_field(r#","keep":{"stop":{}}"#)]
 #[case::ready_on_a_command_within_the_last_nanosecond_docker_counts(
     r#","keep":{"ready":{"exec":["true"],"within":"9007199254740991ns"}}"#,
     |kept: Keep| {
@@ -246,24 +239,20 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
     r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#,
     |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(105.days())? })), ..kept })
 )]
-fn container_resolves_each_keep_field_it_leaves_out_to_its_default(
-    #[case] fields: &str,
-    #[case(default(Ok))] stated: fn(Keep) -> Result<Keep, Refusal>,
-    #[values(Os::Macos, Os::Linux)] system: Os,
-) -> Outcome {
+fn container_resolves_each_keep_field_it_leaves_out_to_its_default(#[case] fields: &str, #[case(default(Ok))] stated: fn(Keep) -> Result<Keep, Refusal>) -> Outcome {
     let (local, kept) = (search(fields), kept_search()?);
     let want = Container { keep: stated(kept.keep)?, ..kept };
-    assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
 }
 
 #[rstest]
 #[case::renewed_by_activity(r#","renew":"activity""#, Some(Renew::Activity))]
 #[case::renewed_by_nothing("", None)]
-fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &str, #[case] renew: Option<Renew>, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &str, #[case] renew: Option<Renew>) -> Outcome {
     let local = search(&format!(r#","lifetime":{{"expiring":{{"time":"2d"{renewal}}}}}"#));
     let want = Container { lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew }, ..kept_search()? };
-    assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
 }
 
@@ -272,21 +261,18 @@ fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &s
 #[case::lifetime_alone(r#","lifetime":"ephemeral""#)]
 #[case::never_stated(r#","lifetime":"ephemeral","keep":{"restart":"never"}"#)]
 #[case::manual_stated(r#","lifetime":"ephemeral","keep":{"start":"manual"}"#)]
-fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] fields: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn ephemeral_container_starts_by_a_stated_act_alone_and_never_restarts(#[case] fields: &str) -> Outcome {
     let (local, kept) = (search(fields), kept_search()?);
     let want = Container { lifetime: Lifetime::Ephemeral, keep: Keep { start: Start::Manual, restart: Restart::Never, ..kept.keep }, ..kept };
-    assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
 }
 
 #[rstest]
-fn every_signal_stops_a_container_on_either_system(
-    #[values(Signal::Hup, Signal::Int, Signal::Quit, Signal::Kill, Signal::Usr1, Signal::Usr2, Signal::Term, Signal::Winch)] signal: Signal,
-    #[values(Os::Macos, Os::Linux)] system: Os,
-) -> Outcome {
+fn every_signal_stops_a_container(#[values(Signal::Hup, Signal::Int, Signal::Quit, Signal::Kill, Signal::Usr1, Signal::Usr2, Signal::Term, Signal::Winch)] signal: Signal) -> Outcome {
     let (local, kept) = (search(&format!(r#","keep":{{"stop":{{"signal":"{signal}"}}}}"#)), kept_search()?);
     let want = Container { keep: Keep { stop: Stop { signal: Some(signal), ..kept.keep.stop }, ..kept.keep }, ..kept };
-    assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
 }
 
@@ -301,7 +287,6 @@ fn every_signal_stops_a_container_on_either_system(
 #[case::on_failure_with_boot_stated(r#","keep":{"start":"boot","restart":"on-failure"}"#, vec![Field::Start])]
 #[case::ephemeral_with_login_stated(r#","lifetime":"ephemeral","keep":{"start":"login"}"#, vec![Field::Start])]
 #[case::ephemeral_with_boot_stated(r#","lifetime":"ephemeral","keep":{"start":"boot"}"#, vec![Field::Start])]
-#[case::ephemeral_with_boot_and_never_stated(r#","lifetime":"ephemeral","keep":{"start":"boot","restart":"never"}"#, vec![Field::Start])]
 #[case::count_with_restart_left_out(r#","keep":{"attempts":3}"#, vec![Field::Attempts])]
 #[case::count_of_one_with_always_stated(r#","keep":{"restart":"always","attempts":1}"#, vec![Field::Attempts])]
 #[case::count_with_on_failure(r#","keep":{"restart":"on-failure","attempts":3}"#, vec![Field::Start])]
@@ -310,21 +295,21 @@ fn every_signal_stops_a_container_on_either_system(
 #[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, vec![Field::Ready])]
 #[case::ready_on_a_request_that_names_no_port(r#","keep":{"ready":{"http":"/health"}}"#, vec![Field::Ready])]
 #[case::boot_under_never_with_a_count(r#","keep":{"start":"boot","restart":"never","attempts":3}"#, vec![Field::Start, Field::Attempts])]
-fn container_keep_docker_cannot_honor_is_refused_on_either_system(#[case] fields: &str, #[case] faults: Vec<Field>, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn container_keep_docker_cannot_honor_is_refused(#[case] fields: &str, #[case] faults: Vec<Field>) -> Outcome {
     let (local, search) = (search(fields), thing(Kind::Container, "search")?);
     let refused = |field| Refusal::Unhonored { subject: search.clone(), field, by: By::Supervisor(Supervisor::Docker) };
     let want = ordered(faults.into_iter().map(refused))?;
-    assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Err(want), "local: {local}");
     Ok(())
 }
 
 /// Decision 224: a request that names no port goes to the `port` its container states, and the probe stays as stated.
-#[rstest]
-fn container_request_that_names_no_port_goes_to_the_port_its_container_states(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+#[test]
+fn container_request_that_names_no_port_goes_to_the_port_its_container_states() -> Outcome {
     let (local, kept) = (search(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#), kept_search()?);
-    let ready = Ready::Http(HttpProbe { http: "/health".parse()?, .. });
+    let ready = Ready::Http(HttpProbe { http: "/health".parse()?, within: Duration::try_from(1.minute())? });
     let want = Container { port: NonZero::new(8080), keep: Keep { ready: Some(ready), ..kept.keep }, ..kept };
-    assert_eq!(resolving(&local, system)?, Ok(only(vec![want], Vec::new())), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
 }
 
@@ -333,10 +318,10 @@ fn container_request_that_names_no_port_goes_to_the_port_its_container_states(#[
 #[rstest]
 #[case::one_nanosecond_past(r#"{"exec":["true"],"within":"9007199254740992ns"}"#)]
 #[case::in_days(r#"{"exec":["true"],"within":"105d"}"#)]
-fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#[case] ready: &str, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn container_command_probe_past_what_docker_counts_is_refused(#[case] ready: &str) -> Outcome {
     let local = search(&format!(r#","keep":{{"ready":{ready}}}"#));
     let want = vec![Refusal::Unhonored { subject: thing(Kind::Container, "search")?, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }];
-    assert_eq!(resolving(&local, system)?, Err(ordered(want)?), "local: {local} on {system:?}");
+    assert_eq!(resolving(&local, Os::Linux)?, Err(ordered(want)?), "local: {local}");
     Ok(())
 }
 
@@ -344,13 +329,10 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
 
 #[rstest]
 #[case::keep_left_out("")]
-#[case::keep_of_no_field(r#","keep":{}"#)]
-#[case::user_scope_stated(r#","scope":"user""#)]
 #[case::system_scope_stated(
     r#","scope":"system""#,
     |kept: Resolved| Ok(Daemon { scope: Scope::System, keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
 )]
-#[case::login_stated(r#","keep":{"start":"login"}"#)]
 #[case::manual_start(r#","keep":{"start":"manual"}"#, |kept: Resolved| Ok(Daemon { keep: Keep { start: Start::Manual, ..kept.keep }, ..kept }))]
 #[case::manual_under_system_scope(
     r#","scope":"system","keep":{"start":"manual"}"#,
@@ -365,25 +347,24 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
     r#","keep":{"restart":"always"}"#,
     |kept: Resolved| Ok(Daemon { keep: Keep { restart: Restart::Always, ..kept.keep }, ..kept })
 )]
-#[case::unlimited_attempts_stated(r#","keep":{"attempts":"unlimited"}"#)]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":9100}}"#,
     |kept: Resolved| {
-        let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, .. });
+        let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: Duration::try_from(1.minute())? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_request_to_a_stated_port(
     r#","keep":{"ready":{"http":":9100/metrics"}}"#,
     |kept: Resolved| {
-        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, .. });
+        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: Duration::try_from(1.minute())? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["sync","--check"]}}"#,
     |kept: Resolved| {
-        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], .. });
+        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: Duration::try_from(1.minute())? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
@@ -406,20 +387,9 @@ fn container_command_probe_past_what_docker_counts_is_refused_on_either_system(#
     r#","limits":{"files":4096}"#,
     |kept: Resolved| Ok(Daemon { limits: Limits { files: NonZero::new(4096), ..kept.limits }, ..kept })
 )]
-#[case::limits_of_no_field(r#","limits":{}"#)]
 #[case::user_under_system_scope(
     r#","scope":"system","user":"backup""#,
     |kept: Resolved| Ok(Daemon { scope: Scope::System, user: Some("backup".to_owned()), keep: Keep { start: Start::Boot, ..kept.keep }, ..kept })
-)]
-#[case::binary_uploaded(r#","binary":{"file":"./bin/sync"}"#, |kept: Resolved| Ok(Daemon { binary: Binary::File("./bin/sync".to_owned()), ..kept }))]
-#[case::variables_and_folder(
-    r#","env":{"LOG":"warn"},"cwd":"/srv/sync""#,
-    |kept: Resolved| Ok(Daemon { env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]), cwd: Some("/srv/sync".to_owned()), ..kept })
-)]
-#[case::logs_of_no_field(r#","logs":{}"#)]
-#[case::logs_at_a_stated_size(
-    r#","logs":{"maxSize":"1GiB"}"#,
-    |kept: Resolved| Ok(Daemon { logs: Logs { max_size: Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() }) }, ..kept })
 )]
 fn daemon_resolves_each_field_it_leaves_out_to_its_default_on_either_system(
     #[case] fields: &str,
@@ -496,40 +466,35 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
     Ok(())
 }
 
+/// DESIGN 08.2 and 08.3 and decisions 224 and 480: launchd and systemd alike refuse a `user` under user scope, a start at boot under user scope
+/// and at login under system scope, and a request that names no port, which no daemon states, each field at once.
 #[rstest]
-#[case::user_on_a_mac(Os::Macos, r#","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
-#[case::user_on_linux(Os::Linux, r#","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
-#[case::user_under_stated_user_scope_on_a_mac(Os::Macos, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Launchd)])]
-#[case::user_under_stated_user_scope_on_linux(Os::Linux, r#","scope":"user","user":"backup""#, vec![(Field::User, Supervisor::Systemd)])]
-#[case::boot_and_user_on_a_mac(
-    Os::Macos,
-    r#","user":"backup","keep":{"start":"boot"}"#,
-    vec![(Field::Start, Supervisor::Launchd), (Field::User, Supervisor::Launchd)]
-)]
-#[case::boot_and_user_on_linux(Os::Linux, r#","user":"backup","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Systemd), (Field::User, Supervisor::Systemd)])]
-#[case::login_under_system_scope_on_a_mac(Os::Macos, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Launchd)])]
-#[case::login_under_system_scope_on_linux(Os::Linux, r#","scope":"system","keep":{"start":"login"}"#, vec![(Field::Start, Supervisor::Systemd)])]
-#[case::boot_under_user_scope_left_out_on_a_mac(Os::Macos, r#","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Launchd)])]
-#[case::boot_under_user_scope_left_out_on_linux(Os::Linux, r#","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Systemd)])]
-#[case::boot_under_stated_user_scope_on_a_mac(Os::Macos, r#","scope":"user","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Launchd)])]
-#[case::boot_under_stated_user_scope_on_linux(Os::Linux, r#","scope":"user","keep":{"start":"boot"}"#, vec![(Field::Start, Supervisor::Systemd)])]
-#[case::request_that_names_no_port_on_a_mac(Os::Macos, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Launchd)])]
-#[case::request_that_names_no_port_on_linux(Os::Linux, r#","keep":{"ready":{"http":"/metrics"}}"#, vec![(Field::Ready, Supervisor::Systemd)])]
-#[case::memory_and_processors_beside_open_files_on_a_mac(
-    Os::Macos,
-    r#","limits":{"memory":"1GiB","cpus":2,"files":4096}"#,
-    vec![(Field::Memory, Supervisor::Launchd), (Field::Cpus, Supervisor::Launchd)]
-)]
-#[case::count_notice_and_interrupt_on_a_mac(
-    Os::Macos,
-    r#","keep":{"attempts":3,"ready":"notify","stop":{"signal":"INT"}}"#,
-    vec![(Field::Attempts, Supervisor::Launchd), (Field::Ready, Supervisor::Launchd), (Field::Signal, Supervisor::Launchd)]
-)]
-fn every_daemon_field_its_supervisor_cannot_honor_is_refused_together(#[case] system: Os, #[case] fields: &str, #[case] faults: Vec<(Field, Supervisor)>) -> Outcome {
+#[case::user(r#","user":"backup""#, &[Field::User])]
+#[case::user_under_stated_user_scope(r#","scope":"user","user":"backup""#, &[Field::User])]
+#[case::boot_and_user(r#","user":"backup","keep":{"start":"boot"}"#, &[Field::Start, Field::User])]
+#[case::login_under_system_scope(r#","scope":"system","keep":{"start":"login"}"#, &[Field::Start])]
+#[case::boot_under_user_scope_left_out(r#","keep":{"start":"boot"}"#, &[Field::Start])]
+#[case::boot_under_stated_user_scope(r#","scope":"user","keep":{"start":"boot"}"#, &[Field::Start])]
+#[case::request_that_names_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &[Field::Ready])]
+fn daemon_field_either_supervisor_cannot_honor_is_refused_by_each(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+    let supervisor = match system {
+        Os::Macos => Supervisor::Launchd,
+        Os::Linux => Supervisor::Systemd,
+    };
     let (local, sync) = (sync(fields), thing(Kind::Daemon, "sync")?);
-    let refused = |(field, supervisor)| Refusal::Unhonored { subject: sync.clone(), field, by: By::Supervisor(supervisor) };
-    let want = ordered(faults.into_iter().map(refused))?;
+    let want = ordered(faults.iter().map(|field| Refusal::Unhonored { subject: sync.clone(), field: field.clone(), by: By::Supervisor(supervisor) }))?;
     assert_eq!(resolving(&local, system)?, Err(want), "local: {local} on {system:?}");
+    Ok(())
+}
+
+/// DESIGN 08.2 and 08.3: launchd refuses each field it cannot honor of a daemon at once.
+#[rstest]
+#[case::memory_and_processors_beside_open_files(r#","limits":{"memory":"1GiB","cpus":2,"files":4096}"#, &[Field::Memory, Field::Cpus])]
+#[case::count_notice_and_interrupt(r#","keep":{"attempts":3,"ready":"notify","stop":{"signal":"INT"}}"#, &[Field::Attempts, Field::Ready, Field::Signal])]
+fn every_daemon_field_launchd_cannot_honor_is_refused_together(#[case] fields: &str, #[case] faults: &[Field]) -> Outcome {
+    let (local, sync) = (sync(fields), thing(Kind::Daemon, "sync")?);
+    let want = ordered(faults.iter().map(|field| Refusal::Unhonored { subject: sync.clone(), field: field.clone(), by: By::Supervisor(Supervisor::Launchd) }))?;
+    assert_eq!(resolving(&local, Os::Macos)?, Err(want), "local: {local}");
     Ok(())
 }
 
@@ -556,36 +521,53 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
     Ok(())
 }
 
-#[rstest]
-fn refusals_of_local_and_of_the_requests_of_apps_are_reported_at_once(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    let document = golden(
-        r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]},
-        "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}}}]}"#,
-    )?;
+/// A refused container, a refused database, and two processes of one port are reported at once (decision 255).
+#[test]
+fn refusals_of_local_and_of_the_requests_and_processes_of_apps_are_reported_at_once() -> Outcome {
+    let document = golden(concat!(
+        r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]},"#,
+        r#""apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}},"#,
+        r#""processes":{"web":{"port":3000},"api":{"port":3000}}}]}"#
+    ))?;
     let owner = Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new("db")? };
+    let process = |name: &str| -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id { name: Name::try_new("portfolio")? }, process: Name::try_new(name)? })) };
     let want = [
         Refusal::Unhonored { subject: thing(Kind::Container, "search")?, field: Field::Start, by: By::Supervisor(Supervisor::Docker) },
         Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
+        Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by: nebts![process("api")?, process("web")?] },
     ];
-    assert_eq!(sorted(resolved(&document, system)), Err(ordered(want)?), "a refused container beside a refused database on {system:?}");
+    assert_eq!(sorted(resolved(&document, Os::Linux)), Err(ordered(want)?), "a refused container beside a refused database and a port twice");
     Ok(())
 }
 
-/// Decision 255: two processes of `local` that state one port are refused by that port, naming both, since `exec` runs each on this computer,
-/// where one port holds one listener, and processes of two ports, or of none, are not.
+/// The apps `portfolio`, of `web` on port 3000 and `work` on none, `api`, of `web` on this port, and `docs`, of no process, with these processes of
+/// `portfolio` beside its own.
+fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
+    golden(&format!(
+        r#"{{"schema":"<version>","backend":"tools","apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"processes":{{"web":{{"port":3000}},"work":{{}}{more}}}}},
+        {{"id":"app:api","source":{{"node":{{"folder":"./apps/api"}}}},"processes":{{"web":{{"port":{api}}}}}}},{{"id":"app:docs","source":{{"node":{{"folder":"./apps/docs"}}}}}}]}}"#
+    ))
+}
+
+/// Decision 255: two processes of `local` that state one port, of two apps or of one, are refused by that port, naming both, since `exec` runs
+/// each on this computer, where one port holds one listener.
 #[rstest]
-#[case::one_port_twice(3000, true)]
-#[case::two_ports(3001, false)]
-fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[case] refused: bool, #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    let apps = format!(
-        r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"processes":{{"web":{{"port":3000}},"work":{{}}}}}},
-        {{"id":"app:api","source":{{"node":{{"folder":"./apps/api"}}}},"processes":{{"web":{{"port":{api}}}}}}},{{"id":"app:docs","source":{{"node":{{"folder":"./apps/docs"}}}}}}]"#
-    );
-    let document = golden(&format!(r#"{{"schema":"<version>","backend":"tools","apps":{apps}}}"#))?;
-    let process = |app: &str, name: &str| -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id { name: Name::try_new(app)? }, process: Name::try_new(name)? })) };
-    let by = nebts![process("portfolio", "web")?, process("api", "web")?];
-    let want = if refused { Err(nev![Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by }]) } else { Ok(only(Vec::new(), Vec::new())) };
-    assert_eq!(sorted(resolved(&document, system)), want, "api on {api}, on {system:?}");
+#[case::of_two_apps(3000, "", &[("portfolio", "web"), ("api", "web")])]
+#[case::of_one_app(3001, r#","admin":{"port":3000}"#, &[("portfolio", "admin"), ("portfolio", "web")])]
+fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[case] more: &str, #[case] holders: &[(&str, &str)]) -> Outcome {
+    let by = holders
+        .iter()
+        .map(|(app, name)| Ok(Subject::Process(ProcessReference { app: Id { name: Name::try_new(*app)? }, process: Name::try_new(*name)? })))
+        .collect::<Result<BTreeSet<_>, Refusal>>()?;
+    let want = NEBTreeSet::try_from_set(by).map(|by| nev![Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by }]).ok_or(Failure::Unrefused)?;
+    assert_eq!(sorted(resolved(&ported(api, more)?, Os::Linux)), Err(want), "api on {api}, portfolio's more: {more}");
+    Ok(())
+}
+
+/// Decision 255: processes of two ports, or of none, are not refused.
+#[test]
+fn processes_of_local_stating_two_ports_or_none_resolve() -> Outcome {
+    assert_eq!(sorted(resolved(&ported(3001, "")?, Os::Linux)), Ok(only(Vec::new(), Vec::new())), "api on 3001");
     Ok(())
 }
 

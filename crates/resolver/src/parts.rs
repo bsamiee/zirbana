@@ -12,7 +12,7 @@ use zirbana_types::{By, Field, Id, Kind, Owner, Refusal, Restart, Start, Subject
 
 use crate::processes::Run;
 use crate::rules::unhonored_by;
-use crate::{Keep, keep, membered, offered, passes, split};
+use crate::{Keep, keep, offered, passes, serving, split};
 
 /// A running part, one per category and member the requests of the apps derive where no writer states one, holding each share placed on it.
 ///
@@ -40,7 +40,7 @@ pub enum ShareKind {
         extensions: BTreeSet<String>,
     },
     Bucket,
-    /// A key prefix of a cache.
+    /// A key prefix of a cache, or of kept key-value data.
     Prefix,
     Queue,
     Stream,
@@ -58,7 +58,7 @@ pub struct Placed {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Form {
     Machine { member: Member, on: Id<{ Kind::Machine }>, keep: Keep },
-    Vendor(zirbana_document::Form),
+    Vendor(zirbana_types::Form),
 }
 
 /// Each instance of a named environment in its form, beside each refusal of its shares or of its form, a writer's named by its identity and a
@@ -76,7 +76,7 @@ pub(crate) fn instances(
     shares: BTreeSet<(Category, Share)>,
     machine: impl Fn(Option<&Id<{ Kind::Machine }>>) -> Result<Id<{ Kind::Machine }>, Option<(Field, By)>>,
 ) -> (Vec<Instance<Placed>>, Vec<Refusal>) {
-    use zirbana_document::Form as Vendor;
+    use zirbana_types::Form as Vendor;
     let Document { schema: _, backend: _, account, local: _, apps: _, environments } = document;
     let bucket = |bucket: &Bucket| match bucket {
         Bucket::Backblaze(_) => Vendor::Backblaze,
@@ -101,7 +101,7 @@ pub(crate) fn instances(
             Err(by) => (None, vec![(Field::Hosting, by)]),
             Ok(Some(vendor)) => {
                 let lacked = [(stated.is_some_and(|instance| instance.keep.is_some()), Field::Keep), (stated_on.is_some(), Field::On), (raised.is_some(), Field::Major)];
-                (Some(Form::Vendor(vendor)), lacked.into_iter().filter(|(lacks, _)| *lacks).map(|(_, field)| (field, By::Hosted)).collect())
+                (Some(Form::Vendor(vendor)), lacked.into_iter().filter(|(lacks, _)| *lacks).map(|(_, field)| (field, By::Form(vendor))).collect())
             }
             Ok(None) => {
                 let keep = keep(stated.and_then(|instance| instance.keep.clone()).unwrap_or_default(), Start::Boot, Restart::Always);
@@ -126,16 +126,21 @@ pub(crate) fn collided(instances: &[Instance<Placed>], processes: &[Run], here: 
         Owner::App { app, key: _ } => run.process.app == *app,
         Owner::Backend { name } => here.iter().any(|app| app.id == run.process.app && passes(app, name)),
     };
-    let held = instances.iter().filter_map(|Instance { category: _, shares, placed: Placed { id, form } }| match form {
+    let held = instances.iter().filter_map(|instance| match &instance.placed.form {
         Form::Machine { member, on, keep: _ } => {
-            let reached = shares.iter().any(|share| processes.iter().any(|run| reads(&share.owner, run) && run.on.keys().any(|machine| machine != on)));
-            let holder = || id.as_ref().map_or_else(|| shares.iter().map(|share| Subject::Owner(share.owner.clone())).collect(), |id| vec![Subject::from(id)]);
-            reached.then(|| ports(*member).iter().map(move |port| ((on, *port), [holder()])))
+            let reached = instance.shares.iter().any(|share| processes.iter().any(|run| reads(&share.owner, run) && run.on.keys().any(|machine| machine != on)));
+            reached.then(|| ports(*member).iter().map(move |port| ((on, *port), [instance])))
         }
         Form::Vendor(_) => None,
     });
     let holders = grouped::<_, _, Vec<_>>(held.flatten()).into_iter().filter(|(_, holders)| holders.len() > 1);
-    holders.filter_map(|((_, port), holders)| NEBTreeSet::try_from_set(holders.into_iter().flatten().collect()).map(|by| Refusal::Duplicate { subject: Subject::Port(port), by }))
+    holders.filter_map(|((_, port), holders)| {
+        let by = holders.into_iter().flat_map(|Instance { category: _, shares, placed: Placed { id, form: _ } }| match id {
+            Some(id) => vec![Subject::from(id)],
+            None => shares.iter().map(|share| Subject::Owner(share.owner.clone())).collect(),
+        });
+        NEBTreeSet::try_from_set(by.collect()).map(|by| Refusal::Duplicate { subject: Subject::Port(port), by })
+    })
 }
 
 /// Each share on the instance that holds it, in order of category and member with every writer's instance beside them: the writer's instance of
@@ -150,15 +155,13 @@ pub(crate) fn landed<'environment>(
     written: &'environment [zirbana_document::Instance],
     runs: &[&App],
 ) -> (impl Iterator<Item = ((Category, Member), Option<&'environment zirbana_document::Instance>, Vec<Share>)>, Vec<Refusal>) {
-    // The member that serves a category, its catalog default unless `members` names another.
-    let serving = |category: Category| members.iter().map(|stated| membered(*stated)).find(|(of, _)| *of == category).unwrap_or_else(|| interface(category).instance);
     let part = |part: Part| match part {
         Part::Postgres => Category::RelationalDatabase,
         Part::Bucket => Category::ObjectStorage,
         Part::Cache => Category::Cache,
         Part::Stream => Category::Stream,
     };
-    let written = written.iter().map(|instance| (serving(part(instance.part)), instance)).collect::<Vec<_>>();
+    let written = written.iter().map(|instance| (serving(members, part(instance.part)), instance)).collect::<Vec<_>>();
     let unserved = |index: usize| written.iter().take(index).filter(|(_, instance)| instance.serves.is_none());
     let second = written.iter().enumerate().filter(|(index, (key, instance))| instance.serves.is_none() && unserved(*index).any(|(earlier, _)| earlier == key));
     let second = second.map(|(_, (_, instance))| Refusal::Unhonored { subject: Subject::from(&instance.id), field: Field::Serves, by: By::Second });
@@ -178,7 +181,7 @@ pub(crate) fn landed<'environment>(
     };
     let seeded = written.iter().map(|(key, instance)| ((*key, Some(&instance.id)), (Some(*instance), Vec::new()))).collect::<BTreeMap<_, _>>();
     let (held, refused) = shares.into_iter().fold((seeded, second.collect::<Vec<_>>()), |(mut held, mut refused), (category, share)| {
-        let at = serving(interface(category).instance.0);
+        let at = serving(members, interface(category).instance.0);
         let of = written.iter().filter(|(key, _)| *key == at).map(|(_, instance)| *instance);
         let naming = of.clone().filter(|instance| named(instance, &share.owner)).collect::<Vec<_>>();
         let taking = if naming.is_empty() { of.clone().filter(|instance| passed(instance, &share.owner)).collect() } else { naming };

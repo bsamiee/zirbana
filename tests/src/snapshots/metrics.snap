@@ -21,7 +21,7 @@ expression: members
   "zirbana-catalog": {
     "dependencies": 12,
     "files": 11,
-    "lines": 637,
+    "lines": 639,
     "wide_lines": 8,
     "structs": 12,
     "enums": 6,
@@ -64,19 +64,19 @@ expression: members
     "public": 28
   },
   "zirbana-document": {
-    "dependencies": 13,
+    "dependencies": 12,
     "files": 6,
-    "lines": 1292,
+    "lines": 1277,
     "wide_lines": 34,
     "structs": 26,
-    "enums": 24,
-    "variants": 57,
+    "enums": 23,
+    "variants": 55,
     "traits": 0,
     "aliases": 0,
     "functions": 30,
     "long_functions": 1,
     "long_files": 1,
-    "public": 143
+    "public": 142
   },
   "zirbana-drivers": {
     "dependencies": 24,
@@ -126,7 +126,7 @@ expression: members
   "zirbana-planner": {
     "dependencies": 19,
     "files": 12,
-    "lines": 2054,
+    "lines": 2055,
     "wide_lines": 69,
     "structs": 17,
     "enums": 20,
@@ -156,14 +156,14 @@ expression: members
   "zirbana-resolver": {
     "dependencies": 4,
     "files": 6,
-    "lines": 599,
-    "wide_lines": 25,
+    "lines": 611,
+    "wide_lines": 26,
     "structs": 6,
     "enums": 2,
     "variants": 7,
     "traits": 0,
     "aliases": 1,
-    "functions": 17,
+    "functions": 18,
     "long_functions": 0,
     "long_files": 0,
     "public": 31
@@ -186,14 +186,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 24,
-    "lines": 11939,
-    "wide_lines": 845,
+    "lines": 12022,
+    "wide_lines": 861,
     "structs": 4,
     "enums": 14,
     "variants": 65,
     "traits": 0,
     "aliases": 8,
-    "functions": 713,
+    "functions": 722,
     "long_functions": 1,
     "long_files": 13,
     "public": 0
@@ -201,17 +201,17 @@ expression: members
   "zirbana-types": {
     "dependencies": 11,
     "files": 6,
-    "lines": 1002,
+    "lines": 1021,
     "wide_lines": 18,
     "structs": 23,
-    "enums": 18,
-    "variants": 131,
+    "enums": 19,
+    "variants": 133,
     "traits": 1,
     "aliases": 1,
     "functions": 41,
     "long_functions": 0,
     "long_files": 0,
-    "public": 73
+    "public": 74
   },
   "zirbana-worker": {
     "dependencies": 10,

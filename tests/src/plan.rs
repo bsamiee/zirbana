@@ -253,8 +253,9 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
 }
 
 /// Each thing a named environment runs, on the machine its field, its environment's `on`, or its instance row names, a bucket at the vendor form
-/// `forms` names, the reverse proxy where the derived route lands (decision 529), and each process on each machine with its replicas there, the
-/// total of `work` over its two place rows (decision 527), as one line each (decision 490).
+/// `forms` names, the reverse proxy on each machine a route lands on (decision 529), and each process on each machine with its replicas there,
+/// the total of `work` over its two place rows (decision 527), as one line each (decision 490), in an order of their own whatever order the
+/// resolver gives the two proxies.
 #[test]
 fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(
@@ -265,7 +266,8 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         "environments":[{{"id":"environment:production","on":"machine:web","forms":["cloudflare.r2"],
         "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
         "instances":[{{"part":"postgres","id":"instance:main","on":"machine:box"}}],
-        "containers":[{{"id":"container:search","image":"busybox@sha256:{}","on":"machine:box"}}],
+        "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080,"on":"machine:box"}}],
+        "routes":[{{"zone":"zone:example.com","target":"container:search","subdomain":"search"}}],
         "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
         "place":[{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:web"}},{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:box"}}]}}]}}"#,
         env!("CARGO_PKG_VERSION"),
@@ -273,12 +275,15 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
     );
     let document = decoded(document.as_bytes())?;
     let environment = document.environments.first().ok_or("the document holds its environment")?;
-    let plan = Plan::Placed(placed(&document, environment).map_err(|refusals| refusals.first().clone())?);
+    let mut placement = placed(&document, environment).map_err(|refusals| refusals.first().clone())?;
+    placement.resources.instances.reverse();
+    let plan = Plan::Placed(placement);
     let text = concat!(
         "container search: on box\n",
         "daemon sync: on web\n",
         "instance main: on box\n",
         "instance object-storage: at cloudflare.r2\n",
+        "instance reverse-proxy: on box\n",
         "instance reverse-proxy: on web\n",
         "process portfolio.web: on web (1)\n",
         "process portfolio.work: on box (2), web (1)\n",
@@ -289,6 +294,7 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         { "thing": "daemon", "name": "sync", "on": "web" },
         { "thing": "instance", "name": "main", "on": "box" },
         { "thing": "instance", "name": "object-storage", "at": "cloudflare.r2" },
+        { "thing": "instance", "name": "reverse-proxy", "on": "box" },
         { "thing": "instance", "name": "reverse-proxy", "on": "web" },
         { "thing": "process", "name": "portfolio.web", "on": { "web": 1 } },
         { "thing": "process", "name": "portfolio.work", "on": { "box": 2, "web": 1 } },

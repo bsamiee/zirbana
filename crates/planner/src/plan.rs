@@ -75,7 +75,7 @@ enum Thing {
 }
 
 /// What a change does to the thing it names.
-#[derive(Debug, Clone, Copy, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 enum Act {
@@ -107,7 +107,7 @@ impl From<&supervisor::Act> for Act {
 
 /// What a row says of its thing: the change a plan of `local` makes, or where a placed thing runs, on its machine, as a process's replicas on
 /// each of its machines (decision 527), or at a vendor.
-#[derive(Debug, Serialize, derive_more::Display)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 enum Said<'plan> {
     #[display("{_0}")]
@@ -189,9 +189,10 @@ impl Plan {
                     name: Cow::Owned(format!("{}.{}", process.app.name, process.process)),
                     said: Said::Spread(on.iter().map(|(machine, replicas)| (machine.name.as_ref(), *replicas)).collect()),
                 });
-                // No order of the resolver's is stated, so the rows take the order of their things, then of their names.
+                // No order of the resolver's is stated, so the rows take the order of their things, then of their names, then of where each runs, as
+                // the reverse proxy of each of two machines.
                 let mut placed = containers.chain(daemons).chain(instances).chain(processes).collect::<Vec<_>>();
-                placed.sort_by(|one, other| (one.thing, &one.name).cmp(&(other.thing, &other.name)));
+                placed.sort_by(|one, other| (one.thing, &one.name, &one.said).cmp(&(other.thing, &other.name, &other.said)));
                 Rows::Placed { placed }
             }
         }

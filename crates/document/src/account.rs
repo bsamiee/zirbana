@@ -98,21 +98,6 @@ pub enum Bucket {
     Cloudflare(#[serde_as(deserialize_as = "Object<cloudflare::R2>")] cloudflare::R2),
 }
 
-/// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
-pub enum Form {
-    /// Backblaze B2, for object storage.
-    #[serde(rename = "backblaze.b2")]
-    #[display("backblaze.b2")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": [] } }))]
-    Backblaze,
-    /// Cloudflare R2, for object storage.
-    #[serde(rename = "cloudflare.r2")]
-    #[display("cloudflare.r2")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
-    Cloudflare,
-}
-
 /// A member of the catalog that serves its category in place of the category's default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]

@@ -9,9 +9,9 @@ use proptest::collection::vec;
 use proptest::strategy::Strategy as _;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Environment, Form, Machine, Member, Network, Repository, Schema, Secrets, Zone};
+use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Environment, Machine, Member, Network, Repository, Schema, Secrets, Zone};
 use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
-use zirbana_types::{By, Field, Kind, Name, Refusal, Rule, Subject, ZoneId};
+use zirbana_types::{By, Field, Form, Kind, Name, Refusal, Rule, Subject, ZoneId};
 
 use crate::document::{assert_refusals, checked, golden, thing};
 

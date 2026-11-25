@@ -16,7 +16,7 @@ pub use environment::{Placement, placed};
 pub use local::resolved;
 pub use parts::{Form, Instance, Placed, Share, ShareKind};
 pub use processes::Run;
-use zirbana_catalog::{Category, Member};
+use zirbana_catalog::{Category, Member, interface};
 use zirbana_document::{App, Container, Daemon, Environment, Queue, Request, Scope};
 use zirbana_types::{Id, Kind, Name, Restart, Start};
 
@@ -54,10 +54,15 @@ const fn membered(stated: zirbana_document::Member) -> (Category, Member) {
     }
 }
 
+/// The member that serves a category, the catalog's default unless `members` names another (decision 168).
+fn serving(members: &[zirbana_document::Member], category: Category) -> (Category, Member) {
+    members.iter().map(|stated| membered(*stated)).find(|(of, _)| *of == category).unwrap_or_else(|| interface(category).instance)
+}
+
 /// The category a vendor's form value serves (decision 168).
-const fn offered(form: zirbana_document::Form) -> Category {
+const fn offered(form: zirbana_types::Form) -> Category {
     match form {
-        zirbana_document::Form::Backblaze | zirbana_document::Form::Cloudflare => Category::ObjectStorage,
+        zirbana_types::Form::Backblaze | zirbana_types::Form::Cloudflare => Category::ObjectStorage,
     }
 }
 

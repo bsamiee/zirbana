@@ -23,7 +23,8 @@ mod valkey;
 pub use bases::{Base, Crate, Dotnet, Files, Package};
 pub use relational_database::postgres::{Postgres, Structure};
 
-/// A category an app requests a share of, by the rows of DESIGN 06.1 that have a first member, written as its words joined by hyphens.
+/// A category of part, by the rows of DESIGN 06.1 that have a first member, written as its words joined by hyphens: one an app requests a share
+/// of, or the reverse proxy an environment holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display(rename_all = "kebab-case")]
 pub enum Category {
@@ -129,14 +130,14 @@ pub const fn interface(category: Category) -> Interface {
 /// Each port an instance of a member listens on.
 ///
 /// An instance publishes them on its machine's private address where a process on another machine reaches it (decisions 258 and 528): its
-/// servers', and a reverse proxy's two entrypoints, HTTP redirected to HTTPS (DESIGN 06.3). `RustFS` states no `machine` form yet, so none.
+/// servers', `RustFS`'s S3 API among them, and a reverse proxy's two entrypoints, HTTP redirected to HTTPS (DESIGN 06.3).
 #[must_use]
 pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
     match member {
         Member::Postgres => &relational_database::postgres::PORTS,
         Member::Valkey => &[valkey::PORT],
         Member::Seaweedfs => &[object_storage::seaweedfs::S3],
-        Member::Rustfs => &[],
+        Member::Rustfs => const { &[NonZero::new(9000).unwrap()] },
         Member::Traefik => const { &[NonZero::new(80).unwrap(), NonZero::new(443).unwrap()] },
     }
 }
@@ -210,7 +211,7 @@ pub enum MajorError {
     Tag(#[from] ParseIntError),
 }
 
-/// The major a member's instance holds, the first number of its pin's tag (decision 174 and DESIGN 06.7).
+/// The major a member's instance holds, the first number of its pin's tag, after the `v` Traefik's tags open with (decision 174 and DESIGN 06.7).
 ///
 /// A built image's tag is its first repository's, and the major is the one a writer's `major` names until the catalog keeps an image of an
 /// older one.
@@ -223,7 +224,7 @@ pub fn major(member: Member) -> Result<NonZero<u16>, MajorError> {
         Pin::Published(reference) => reference.split_once('@').map_or(*reference, |(reference, _)| reference),
         Pin::Built(Built { repositories, base: _, epoch: _, platforms: _, dockerfile: _ }) => repositories.first(),
     };
-    let tag = reference.rsplit_once(':').map_or(reference, |(_, tag)| tag);
+    let tag = reference.rsplit_once(':').map_or(reference, |(_, tag)| tag.strip_prefix('v').unwrap_or(tag));
     Ok(tag.split_once('.').map_or(tag, |(major, _)| major).parse()?)
 }
 
@@ -284,8 +285,8 @@ impl PartialEq for Upload {
 
 /// Each member's `machine` form by the category it serves: the secrets its containers read, and its containers under the secrets the store kept.
 ///
-/// A queue's share sits on PostgreSQL's instance (decision 109), kept key-value data runs the stream's server (decision 484), and `RustFS` states
-/// no `machine` form yet.
+/// A queue's share sits on PostgreSQL's instance (decision 109), kept key-value data runs the stream's server (decision 484), and `RustFS` and
+/// Traefik state no `machine` form yet.
 const FORMS: [(Category, Member, &[Generated], fn(&Name, &BTreeMap<Generated, SecretString>) -> Option<Machine>); 5] = [
     (Category::RelationalDatabase, Member::Postgres, &[Generated::Password], relational_database::postgres::machine),
     (Category::Cache, Member::Valkey, &[Generated::Password], cache::valkey::machine),

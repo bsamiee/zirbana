@@ -2657,7 +2657,6 @@ dependencies = [
 name = "zirbana-document"
 version = "0.0.0"
 dependencies = [
- "derive_more",
  "heck",
  "nonempty-collections",
  "nutype",

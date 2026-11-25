@@ -121,27 +121,18 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
     Ok(())
 }
 
-/// DESIGN 06.2, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: Valkey 9.2.0,
-/// SeaweedFS 4.55, and `RustFS` 1.0.6 (`research/resolver.md` 02.7); decision 524: from the GitHub Container Registry where its project publishes
-/// there.
+/// DESIGN 06.2, 06.3, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: Valkey
+/// 9.2.0, SeaweedFS 4.55, `RustFS` 1.0.6, and Traefik v3.8.0, a tag that opens with `v` (`research/resolver.md` 02.7); decision 524: from the
+/// GitHub Container Registry where its project publishes there.
 #[rstest]
 #[case::valkey(Member::Valkey, "ghcr.io/valkey-io/valkey", 9)]
 #[case::seaweedfs(Member::Seaweedfs, "ghcr.io/chrislusf/seaweedfs", 4)]
 #[case::rustfs(Member::Rustfs, "ghcr.io/rustfs/rustfs", 1)]
+#[case::traefik(Member::Traefik, "ghcr.io/traefik/traefik", 3)]
 fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Box<dyn Error>> {
     let Pin::Published(reference) = pin(member)? else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
     Reference::try_new(reference)?;
     assert_eq!((reference.split_once(':').map(|(name, _)| name), major(member)?.get()), (Some(repository), want), "{repository}: {reference}");
-    Ok(())
-}
-
-/// DESIGN 06.3 and decision 524: the reverse proxy runs Traefik's own image of v3.8.0, its newest release (`research/resolver.md` 02.7), by
-/// digest from the GitHub Container Registry, where its project publishes it.
-#[test]
-fn reverse_proxy_runs_traefiks_own_image_by_digest() -> Result<(), Box<dyn Error>> {
-    let Pin::Published(reference) = pin(Member::Traefik)? else { return Err("Traefik's pin names an image this repository builds".into()) };
-    Reference::try_new(reference)?;
-    assert_eq!(reference.split_once('@').map(|(tagged, _)| tagged), Some("ghcr.io/traefik/traefik:v3.8.0"), "{reference}");
     Ok(())
 }
 

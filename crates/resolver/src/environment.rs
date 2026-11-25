@@ -68,6 +68,6 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let unjoined = unjoined.then(|| Refusal::Unhonored { subject: within.clone(), field: Field::Machines, by: By::NoNetwork });
     let collided = collided(&instances, &processes, &here);
     let refused = broken.chain(kept).chain(requested).chain(placing).chain(clashes).chain(running).chain(unjoined).chain(collided).collect();
-    let instances = iter::chain(instances, proxies(&routes, &processes, &containers)).collect();
+    let instances = iter::chain(instances, proxies(environment, &routes, &processes, &containers)).collect();
     NEVec::try_from_vec(refused).map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes }), Err)
 }

@@ -4,6 +4,8 @@ use core::fmt;
 use core::num::NonZero;
 
 use nonempty_collections::NEBTreeSet;
+use schemars::JsonSchema;
+use serde::Deserialize;
 
 use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, ZoneId};
 
@@ -29,8 +31,10 @@ pub enum Refusal {
     Cycle { daemon: Id<{ Kind::Daemon }> },
 }
 
-/// What a refusal names: the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, a variable
-/// an app derives, a process of an app, or a row.
+/// What a refusal names.
+///
+/// It names the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, a variable an app
+/// derives, a process of an app, a host port, a daemon's program, or a row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Subject {
     #[display("the backend")]
@@ -160,7 +164,7 @@ pub enum Field {
     Replicas,
 }
 
-/// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
+/// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, a vendor's form, or another statement of the document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum By {
     #[display("which {_0} cannot honor")]
@@ -195,8 +199,8 @@ pub enum By {
     NoVendor,
     #[display("where more than one vendor of the backend offers its category")]
     Vendors,
-    #[display("where its form is a vendor's")]
-    Hosted,
+    #[display("which `{_0}` does not hold")]
+    Form(Form),
     #[display("which the catalog does not name")]
     Catalog,
     #[display("naming more than one machine, where a route reaches it through one machine's proxy")]
@@ -245,6 +249,21 @@ pub enum Rule {
     Host,
     #[display("a program: a name with no `/`, or a path from `/`")]
     Program,
+}
+
+/// A vendor's form one category of an environment takes, its tag alone, since the engine names each bucket of a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+pub enum Form {
+    /// Backblaze B2, for object storage.
+    #[serde(rename = "backblaze.b2")]
+    #[display("backblaze.b2")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": [] } }))]
+    Backblaze,
+    /// Cloudflare R2, for object storage.
+    #[serde(rename = "cloudflare.r2")]
+    #[display("cloudflare.r2")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
+    Cloudflare,
 }
 
 /// What keeps a container or a daemon running: Docker's daemon, or the supervisor of its host.
