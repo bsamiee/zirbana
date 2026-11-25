@@ -6,24 +6,26 @@ Zirbana is a software development kit for the whole backend and infrastructure o
 
 At session start and after each compaction, before any edit, with context kept under 300,000 tokens:
 1. Read `docs/STANDARD.md`, `docs/BRIEF.md`, `docs/SHAPE.md`, `docs/ARCHITECTURE.md`, and `docs/DESIGN.md` whole
-2. Read under `docs/research` only files an open phase names below, agents read the others
+2. Read `docs/research/coverage.md` and `docs/research/shape-whole.md` whole, since they hold what the product is for a real company, then under `docs/research` only files an open phase names below, agents read the others
 3. Load `rust:coding` with each reference an open phase touches, then `code:refactor` and `code:test`, and `writing:prose` before a document edit
-4. Read `git status --short`, `git log --oneline -15`, running agents through `ListAgents`, and unread reports in the scratchpad
+4. Read every file of the project's memory folder that `MEMORY.md` lists, `git status --short`, `git log --oneline -15`, running agents through `ListAgents`, and unread reports in the scratchpad
 5. Find open cells in section 06 of `docs/STANDARD.md`, continue each, and fill every free slot of section 03
 6. Run `mise run gate` on an export of `HEAD` (`git archive HEAD | tar -x -C <scratch>`) while agents hold uncommitted work
 
 Research files by phase:
 
-| [INDEX] | [PHASE]                   | [FILE]                                                                                      |
-| :-----: | :------------------------ | :------------------------------------------------------------------------------------------ |
-|  [01]   | [03] Shapes               | `shapes.md`, `environment.md`, `declaring-forms.md`, `option-types.md`                      |
-|  [02]   | [04] Catalog and resolver | `resolver.md`                                                                               |
-|  [03]   | [05] This computer        | `this-computer.md`, `docker-access.md`, `ready-probes.md`, `reachability.md`                |
-|  [04]   | [06] Parts                | `parts.md`, `postgres-19.md`, `queue-store.md`, `reachability.md`                           |
-|  [05]   | [07] One machine          | `one-machine.md`, `build-input.md`                                                          |
-|  [06]   | [W1] to [W3] Worker       | `worker-contract.md`, `queue-store.md`, `queue-alternatives.md`, `packaging-and-workers.md` |
-|  [07]   | Crate choice, any phase   | `crates.md`, `versions.md`                                                                  |
-|  [08]   | Repository structure      | `rust-architecture.md`                                                                      |
+| [INDEX] | [PHASE]                      | [FILE]                                                                                                                                                                                    |
+| :-----: | :--------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | [03] Shapes                  | `shapes.md`, `environment.md`, `declaring-forms.md`, `option-types.md`                                                                                                                    |
+|  [02]   | [04] Catalog and resolver    | `resolver.md`                                                                                                                                                                             |
+|  [03]   | [05] This computer           | `this-computer.md`, `docker-access.md`, `ready-probes.md`, `reachability.md`                                                                                                              |
+|  [04]   | [06] Parts                   | `phase-06-plan.md`, `parts.md`, `postgres-19.md`, `queue-store.md`, `image-distribution.md`, `accessors-typescript.md`, `accessors-python.md`, `accessors-csharp.md`, `accessors-rust.md` |
+|  [05]   | [07] One machine             | `phase-07-plan.md`, `one-machine.md`, `build-input.md`, `lima-alone.md`                                                                                                                   |
+|  [06]   | [W1] to [W3] Worker          | `worker-contract.md`, `queue-store.md`, `queue-alternatives.md`, `packaging-and-workers.md`                                                                                               |
+|  [07]   | Crate choice, any phase      | `crates.md`, `versions.md`                                                                                                                                                                |
+|  [08]   | Repository structure         | `rust-architecture.md`                                                                                                                                                                    |
+|  [09]   | The whole product, any phase | `coverage.md`, `shape-whole.md`, `work-tools.md`, `queue-model.md`, and each of `work-model.md`, `observation.md`, `growth.md`, `integrations.md`, `delivery.md` once written             |
+|  [10]   | Findings not yet landed      | `behind/decisions-to-write.md`, and each file of `behind` that open row [175] of `docs/STANDARD.md` names                                                                                 |
 
 - Reports and diffs are read when acted on, a report through `jq -r .response <report>.json`
 - Agents read whole files for the directing session wherever a summary serves, and return facts by `path:line`
@@ -58,21 +60,26 @@ Three groups work at once, each agent fresh and on one scoped task, and each tas
 |  [02]   | Behind   | Three to five Opus agents, five `agy` runs, two or three `codex` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
 |  [03]   | Research | Two or three Opus agents                                              | Research tasks: newest facts for open and coming phases                     |
 
-| [INDEX] | [TASK]   | [ROLE]             | [RUN_BY] | [DOES]                                                                                                    | [BRIEF]                      |
-| :-----: | :------- | :----------------- | :------- | :-------------------------------------------------------------------------------------------------------- | :--------------------------- |
-|  [01]   | Front    | Landing            | Opus     | Builds one slice test-first                                                                               | `.claude/briefs/front.md`    |
-|  [02]   | Ahead    | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built                        | `.claude/briefs/ahead.md`    |
-|  [03]   | Rebuild  | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                                           | `.claude/briefs/rebuild.md`  |
-|  [04]   | Review   | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`                                | `.claude/briefs/review.md`   |
-|  [05]   | Tests    | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break                                    | `.claude/briefs/tests.md`    |
-|  [06]   | Land     | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                                                   | `.claude/briefs/land.md`     |
-|  [07]   | Prose    | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing                                 | `.claude/briefs/prose.md`    |
-|  [08]   | Research | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`                               | `.claude/briefs/research.md` |
-|  [09]   | Attack   | Auditor            | `codex`  | Breaks code in a private copy of one commit and reports each fault its tests let through                  | `.claude/briefs/attack.md`   |
-|  [10]   | Trial    | Landing            | Opus     | Runs one trial of `docs/ARCHITECTURE.md` section 09 on real systems, as a case of `live-tests` that stays | `.claude/briefs/trial.md`    |
+| [INDEX] | [TASK]     | [ROLE]             | [RUN_BY] | [DOES]                                                                                                    | [BRIEF]                        |
+| :-----: | :--------- | :----------------- | :------- | :-------------------------------------------------------------------------------------------------------- | :----------------------------- |
+|  [01]   | Front      | Landing            | Opus     | Builds one slice test-first                                                                               | `.claude/briefs/front.md`      |
+|  [02]   | Ahead      | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built                        | `.claude/briefs/ahead.md`      |
+|  [03]   | Rebuild    | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                                           | `.claude/briefs/rebuild.md`    |
+|  [04]   | Review     | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`                                | `.claude/briefs/review.md`     |
+|  [05]   | Tests      | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break                                    | `.claude/briefs/tests.md`      |
+|  [06]   | Land       | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                                                   | `.claude/briefs/land.md`       |
+|  [07]   | Prose      | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing                                 | `.claude/briefs/prose.md`      |
+|  [08]   | Research   | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`                               | `.claude/briefs/research.md`   |
+|  [09]   | Attack     | Auditor            | `codex`  | Breaks code in a private copy of one commit and reports each fault its tests let through                  | `.claude/briefs/attack.md`     |
+|  [10]   | Trial      | Landing            | Opus     | Runs one trial of `docs/ARCHITECTURE.md` section 09 on real systems, as a case of `live-tests` that stays | `.claude/briefs/trial.md`      |
+|  [11]   | Land tests | Reviewer/Rebuilder | Opus     | Lands one audit of test files with breaks run before and after, deleting what cannot fail                 | `.claude/briefs/land-tests.md` |
+|  [12]   | Design     | Researcher         | Opus     | Settles one topic of the whole product as one form, its draft attacked by a fresh agent before it reports | `.claude/briefs/design.md`     |
 
 Dispatch:
 - Briefs go out unchanged with their target appended: files, a report path, or a slice with its decisions
+- The directing session's tools are `.claude/tools`, each reading its scratch folder from `ZIRBANA_SCRATCH`: `verify.sh <path>...` runs the gate on an export of `HEAD` with the named paths laid over it, `land.sh` commits only on `gate exit=0`, `agy.sh` and `suite.sh` start an audit, `sol.sh` an attack, and `align.py` aligns a document's tables
+- A rebuild owns a whole consumer set, a crate with every reader and its tests, changes a faulty public shape with its consumers, and runs breaks before and after; a file another agent holds is reached by a patch against the commit the agent copied
+- A design or research result that shapes the product takes a second round by a fresh agent before it is written as a decision, and the writer of a decision checks each drafted row against the run it cites
 - Opus agents are told to read their brief file and follow it
 - `agy` runs take a brief as prompt: `agy -p "$(cat .claude/briefs/<brief>.md) <target>" --disable-slash-commands --model gemini-4-neon --effort xhigh --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --print-timeout 60m > <report>.json`
 - `codex` runs take the attack brief, or the review brief for landed code in question, in a copy of `HEAD` with a warm `target`: `timeout 90m codex exec --cd <copy> -m gpt-6.2-sol -c model_reasoning_effort='"xhigh"' -o <report>.md "$(cat .claude/briefs/<brief>.md) <target>" </dev/null`
