@@ -6,12 +6,13 @@
 //! machine, since no driver reaches a machine before the machine step. The steps `apply` shares sit here, since an apply is this plan carried out.
 
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::thread;
 
+use bollard_stubs::models::ContainerCreateBody;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
@@ -141,12 +142,12 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
     let wanted = stream::iter(containers)
         .map(async |container| {
             let deadline = carried(backend, container, &held, now)?;
-            Ok::<_, EngineError>(wanted(backend, container, SYSTEM, &digest(docker, &container.image).await?, deadline)?)
+            Ok::<_, EngineError>(wanted(backend, container, ContainerCreateBody::default(), SYSTEM, &digest(docker, &container.image).await?, deadline)?)
         })
         .buffered(bound.get())
         .try_collect::<Vec<_>>()
         .await?;
-    planned(backend, &wanted, &held, &networks, &listed).map_err(EngineError::Held)
+    planned(backend, &wanted, &[], &held, &networks, &listed, &BTreeSet::new()).map_err(EngineError::Held)
 }
 
 /// What `apply` of `local` installs of this engine under the user's home, against the copy and the timer's files this computer holds and whether

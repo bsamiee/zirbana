@@ -19,7 +19,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, RestartPolicyNameEnum};
 use bollard::query_parameters::{RemoveImageOptions, WaitContainerOptions};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
@@ -88,7 +88,7 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
     };
     let containers = resolved(document, system).map_err(Unapplied::Resolved)?.containers;
     let wanted = stream::iter(containers)
-        .then(async |container| Ok::<_, Unapplied>(wanted(&document.backend, &container, system, &digest(docker, &container.image).await?, None)?))
+        .then(async |container| Ok::<_, Unapplied>(wanted(&document.backend, &container, ContainerCreateBody::default(), system, &digest(docker, &container.image).await?, None)?))
         .try_collect::<Vec<_>>()
         .await?;
     let (held, networks, listed) = observed(docker, &document.backend).await?;
@@ -98,12 +98,12 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
             Change::Pull { image, digest: _ } => image.clone(),
             Change::CreateNetwork(created) => created.name.clone(),
             Change::Create(made) | Change::Recreate(made) => made.name.clone(),
-            Change::RemoveNetwork { name } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
+            Change::RemoveNetwork { name } | Change::CreateVolume { name, body: _ } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
         });
         step
     };
-    let Steps { prepared, wanted: kept, cleared } = planned(&document.backend, &wanted, &held, &networks, &listed).map_err(Unapplied::Held)?;
-    Ok(Steps { prepared: sorted(prepared), wanted: sorted(kept), cleared: sorted(cleared) })
+    let Steps { prepared, wanted: kept, pooled, cleared } = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &BTreeSet::new()).map_err(Unapplied::Held)?;
+    Ok(Steps { prepared: sorted(prepared), wanted: sorted(kept), pooled: sorted(pooled), cleared: sorted(cleared) })
 }
 
 /// Removes every container and network of backend `zirbana-trial-<case>` by its project label, and each container named under its project.
@@ -160,6 +160,7 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
             Change::Pull { image: _, digest } => Some(digest.clone()),
             Change::CreateNetwork(_)
             | Change::RemoveNetwork { name: _ }
+            | Change::CreateVolume { name: _, body: _ }
             | Change::Create(_)
             | Change::Recreate(_)
             | Change::Update { name: _, body: _ }

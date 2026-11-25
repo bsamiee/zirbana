@@ -110,11 +110,12 @@ pub const UNINSTALLABLE: [&str; 3] = ["timescaledb", "pg_search", "pg_cron"];
 /// login role takes that text (decisions 273 and 282).
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
-/// The containers one instance of a member's `machine` form runs: its server, and `PgBouncer` beside PostgreSQL (decision 269).
+/// The containers one instance of a member's `machine` form runs: its server, and `PgBouncer` beside PostgreSQL (decision 269), each as the
+/// catalog states it or as a later stage holds it.
 #[derive(Debug)]
-pub struct Machine {
-    pub server: Server,
-    pub pooler: Option<Server>,
+pub struct Machine<S = Server> {
+    pub server: S,
+    pub pooler: Option<S>,
 }
 
 /// A container an instance runs on its member's image, as its create body states it, each secret in it shown by no `Debug`.

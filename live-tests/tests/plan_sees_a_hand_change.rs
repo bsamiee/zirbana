@@ -17,6 +17,7 @@ use core::error::Error;
 use core::pin::pin;
 use core::time::Duration;
 use core::{future, iter, slice};
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -83,7 +84,7 @@ fn search(case: &str) -> Result<(Name, Wanted), Unplanned> {
     };
     let resources = resolved(&document, system).map_err(Unplanned::Resolved)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
-    Ok((document.backend.clone(), wanted(&document.backend, &container, system, DIGEST, None)?))
+    Ok((document.backend.clone(), wanted(&document.backend, &container, ContainerCreateBody::default(), system, DIGEST, None)?))
 }
 
 /// Docker of this computer, the daemon at the socket of the `docker` program's current context.
@@ -96,7 +97,7 @@ async fn docker() -> Result<Docker, Unplanned> {
 /// The plan of the container `search` of a backend, from what the driver observes of a daemon.
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
     let (containers, networks, listed) = observed(docker, backend).await?;
-    Ok(planned(backend, slice::from_ref(search), &containers, &networks, &listed))
+    Ok(planned(backend, slice::from_ref(search), &[], &containers, &networks, &listed, &BTreeSet::new()))
 }
 
 /// Creates the network and the container `search` of backend `zirbana-trial-<case>` on a daemon from the planner's bodies, its image pulled.
@@ -161,7 +162,7 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
     let ((_, search), pull) = (search("hand-limit")?, Change::Pull { image: BASE.to_owned(), digest: DIGEST.to_owned() });
     assert_eq!(
         after,
-        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], cleared: vec![] }),
+        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
         "DESIGN [218]: a limit Docker holds and no row wants, which no update clears, is planned as a recreate"
     );
     Ok(())
@@ -174,7 +175,7 @@ async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_a
     let ((_, search), pull) = (search("hand-owned")?, Change::Pull { image: BASE.to_owned(), digest: DIGEST.to_owned() });
     assert_eq!(
         after,
-        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], cleared: vec![] }),
+        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
         "a container made again by hand lacks the config-hash label, so the wanted body is created again (DESIGN [213] and [218])"
     );
     Ok(())
@@ -196,7 +197,7 @@ async fn container_made_again_by_hand_under_every_label_is_planned_as_unchanged(
 async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
     let (id, [before, after]) = recreated("hand-bare", &[]).await?;
     assert_eq!(before, Ok(kept("hand-bare")), "the container as the engine creates it is planned unchanged");
-    let held = HeldError { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), id: id.get(..12).unwrap_or(&id).to_owned() };
+    let held = HeldError { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), id: Some(id.get(..12).unwrap_or(&id).to_owned()) };
     assert_eq!(after, Err(nev![held]), "a wanted name held by a container with no project label fails `plan`, naming that container, and the engine removes and renames nothing it did not make");
     Ok(())
 }
@@ -210,7 +211,7 @@ async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holde
     let removed = cli(&["network", "rm", &name]).await;
     let planned = planned?;
     removed?;
-    let held = HeldError { name, id: id.get(..12).unwrap_or(&id).to_owned() };
+    let held = HeldError { name, id: Some(id.get(..12).unwrap_or(&id).to_owned()) };
     assert_eq!(planned, Err(nev![held]), "DESIGN [435]: a network of the project's name with no project label fails `plan`, where Docker refuses its create with 409");
     Ok(())
 }

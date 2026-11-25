@@ -85,6 +85,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
             docker::Change::Update { name: "zirbana.tools.local.queue".to_owned(), body: ContainerUpdateBody::default() },
             docker::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
         ],
+        pooled: vec![],
         cleared: vec![docker::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned() }],
     };
     let daemons = vec![

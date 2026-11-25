@@ -1,31 +1,39 @@
 //! Each container of `local` on Docker, over Docker's own models.
 //!
-//! Its name and create body, the helper that probes its `{ http }` or `{ tcp }`, the config hash and the deadline its labels carry, the bridge
-//! network of its project, and the changes that bring what a driver observed to what is wanted, in the steps that carry them out.
+//! Its name and create body, the containers and volume of a development part as a declared container takes them, the config hash and the
+//! deadline its labels carry, the bridge network of its project, and the changes that bring what a driver observed to what is wanted, in the
+//! steps that carry them out.
 
-use core::iter;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard_stubs::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Network, NetworkCreateRequest,
-    NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, Network, NetworkCreateRequest,
+    NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
+use itertools::Itertools as _;
 use jiff::Timestamp;
-use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator};
+use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nebts, nev};
+use secrecy::ExposeSecret as _;
 use sha2::{Digest as _, Sha256};
+use zirbana_catalog::{Machine, Member, Server, image};
 use zirbana_document::Container;
 use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Attempts, ExecProbe, HttpProbe, Lifetime, Name, Ready, Restart, Start, Stop, TcpProbe};
+use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Refusal, Restart, Start, Stop, Subject};
+
+use crate::probe::gated;
 
 /// Each label key the engine writes on a Docker object, under `zirbana.` (decision 212), stated here alone.
 pub const PROJECT: &str = "zirbana.project";
+const NAME: &str = "zirbana.name";
 const CONFIG_HASH: &str = "zirbana.config-hash";
 const IMAGE: &str = "zirbana.image";
 pub const LIFETIME: &str = "zirbana.lifetime";
 pub const RENEW: &str = "zirbana.renew";
 pub const TIME: &str = "zirbana.time";
 pub const DEADLINE: &str = "zirbana.deadline";
-/// The session label of an object a test process holds, and the version of the engine whose session process holds it (decision 248).
+/// The session label of an object a test process or an `up` holds, and the version of the engine whose session process holds it (decisions 248
+/// and 361).
 pub const SESSION: &str = "zirbana.session";
 pub const ENGINE: &str = "zirbana.engine";
 
@@ -38,7 +46,8 @@ pub struct Wanted {
     /// Docker's name for it, with no `/`.
     pub name: String,
     pub body: ContainerCreateBody,
-    /// Whether `apply` starts it once created, which its `start` of `'boot'` states and `'manual'` leaves to a stated act (decision 405).
+    /// Whether `apply` starts it once created, which its `start` of `'boot'` states and `'manual'` leaves to a stated act (decision 405), an `up`
+    /// that starts a part among them.
     pub started: bool,
     /// The create body of the helper that probes its `{ http }` or `{ tcp }` once it starts, where its `ready` is one (decision 223).
     pub helper: Option<ContainerCreateBody>,
@@ -48,15 +57,28 @@ pub struct Wanted {
 ///
 /// The engine neither removes nor renames that object, since it changes nothing it did not make (`DESIGN.md` section 13 and decision 435).
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the name `{name}` is held by `{id}`, which the engine did not make: remove or rename it, and run again")]
+#[error("the name `{name}` is held by {}, which the engine did not make: remove or rename it, and run again", fmt::from_fn(|formatter| match id {
+    Some(id) => write!(formatter, "`{id}`"),
+    None => formatter.write_str("an object Docker gives no id"),
+}))]
 pub struct HeldError {
     /// Docker's name for the wanted object, with no `/`.
     pub name: String,
-    /// The first 12 digits of the holder's id, as Docker prints one.
-    pub id: String,
+    /// The first 12 digits of the holder's id, as Docker prints one, where Docker gives one.
+    pub id: Option<String>,
 }
 
-/// What a plan does to one image, network, or container, each `name` Docker's with no `/`.
+/// What a development part refuses, or fails at.
+#[derive(Debug, thiserror::Error)]
+pub enum PartError {
+    /// Each declared container of `local` under a name a container of the part takes, or a pooler's name that holds no name (decision 449).
+    #[error("{}", _0.iter().format("\n"))]
+    Refused(NEVec<Refusal>),
+    #[error(transparent)]
+    Hash(#[from] serde_json::Error),
+}
+
+/// What a plan does to one image, network, volume, or container, each `name` Docker's with no `/`.
 #[derive(Debug, PartialEq)]
 pub enum Change {
     /// The image a create runs, or the helper that probes it, held at the digest its label or its pin names, which the driver pulls where Docker
@@ -68,6 +90,11 @@ pub enum Change {
     CreateNetwork(NetworkCreateRequest),
     RemoveNetwork {
         name: String,
+    },
+    /// The volume a part's container mounts, where Docker holds none of its name, made before it (decision 457), its body naming no volume.
+    CreateVolume {
+        name: String,
+        body: VolumeCreateRequest,
     },
     Create(Wanted),
     Recreate(Wanted),
@@ -84,31 +111,28 @@ pub enum Change {
     },
 }
 
-/// The changes of a plan of `local` in the three steps of decision 399, each run after the one before it ends.
+/// The changes of a plan of `local` in the steps of decisions 399 and 460, each run after the one before it ends.
 #[derive(Debug, Default, PartialEq)]
 pub struct Steps {
-    /// Each pull a create runs, the project's network where one wanted container joins it and Docker holds none, and the removal of each container
-    /// of the project that no row wants, which frees its name.
+    /// Each pull a create runs, the project's network where one wanted container joins it and Docker holds none, each part's volume Docker holds
+    /// none of, and the removal of each container of the project that no row wants and no session holds, which frees its name.
     pub prepared: Vec<Change>,
-    /// The create, recreate, or update of each wanted container, or that it stays as it is.
+    /// The create, recreate, or update of each declared container and each part's server, or that it stays as it is.
     pub wanted: Vec<Change>,
+    /// The same of each part's pooler, once its server is ready, since `PgBouncer`'s `auth_query` needs it (decision 460).
+    pub pooled: Vec<Change>,
     /// The removal of each network of the project that no wanted container joins, once nothing of the project is attached to it.
     pub cleared: Vec<Change>,
 }
 
-/// The name and create body of one resolved container of `local`, pulled at `digest`, under the defaults of `DESIGN.md` sections 07.1 and 08.2.
+/// The name and create body of one resolved container of `local` over the fields of `base` it leaves, pulled at `digest`.
+///
+/// It takes the defaults of `DESIGN.md` sections 07.1 and 08.2, and a declared container passes an empty `base`, a part the fields no row states.
 ///
 /// A `deadline`, which `carried` gives an expiring container, is its label `zirbana.deadline` in RFC 3339 in UTC (decision 226), and a stated
-/// `renew` takes its time beside it as `zirbana.time` in jiff's friendly form, which a sweep renews by (decision 212).
-///
-/// Its helper runs `quay.io/curl/curl` 8.23.0 by the digest of `probe.pin` in the container's namespace, labelled `probe` for the driver that removes
-/// it (decisions 212, 213, and 223), trying loopback each second until `within` ends in whole seconds rounded up: curl's own retries for
-/// `{ http }` over HTTP alone, with the path as written (decisions 408 and 412), and a loop of `BusyBox`'s `nc` for `{ tcp }` (decision 409). A
-/// `{ http }` that names no port asks the port of its container (decision 224).
-pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, serde_json::Error> {
-    const PIN: &str = include_str!("probe.pin").trim_ascii_end();
-    // The port is `$0` and the seconds `$1`, and the loop bounds itself, since `BusyBox`'s `timeout` runs it as PID 1, which ignores `TERM`.
-    const LOOP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";
+/// `renew` takes its time beside it as `zirbana.time` in jiff's friendly form, which a sweep renews by (decision 212). Its `ready` gates it as
+/// `probe::gated` states, and the variables and labels of `base` come before its own.
+pub fn wanted(backend: &Name, container: &Container<Keep>, base: ContainerCreateBody, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, serde_json::Error> {
     let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, on: _ } = container;
     let (project, network, name) = (project(backend), network(backend).name, name(backend, container));
     let (renew, auto_remove) = match lifetime {
@@ -116,40 +140,11 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &
         Lifetime::Expiring { time, renew } => (renew.map(|renew| (renew, time)), None),
         Lifetime::Stable => (None, None),
     };
-    let logs = || Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None });
-    let probe = |cmd: Vec<String>| ContainerCreateBody {
-        image: Some(PIN.to_owned()),
-        cmd: Some(cmd),
-        labels: Some(HashMap::from([(PROJECT.to_owned(), PROBE.to_owned())])),
-        host_config: Some(HostConfig { network_mode: Some(format!("container:{name}")), log_config: logs(), ..HostConfig::default() }),
-        ..ContainerCreateBody::default()
-    };
-    let (healthcheck, helper) = match ready {
-        // Docker counts a health check's times in nanoseconds, and an `i64` past them saturates, which the canonicalizer refuses as past 2^53.
-        Some(Ready::Exec(ExecProbe { exec, within })) => (
-            Some(HealthConfig {
-                test: Some(iter::once("CMD").chain(exec.iter().map(String::as_str)).map(str::to_owned).collect()),
-                interval: Some(30_000_000_000),
-                timeout: Some(5_000_000_000),
-                retries: Some(3),
-                start_period: Some(within.as_ref().as_secs().saturating_mul(1_000_000_000).saturating_add(i64::from(within.as_ref().subsec_nanos()))),
-                start_interval: Some(1_000_000_000),
-            }),
-            None,
-        ),
-        Some(Ready::Http(HttpProbe { http, within })) => {
-            let (seconds, url) = (within.seconds().to_string(), http.port.or(*port).map(|port| format!("http://127.0.0.1:{port}{}", http.path.as_ref())));
-            let seconds = seconds.as_str();
-            let curl =
-                ["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", "--retry", seconds, "--retry-delay", "1", "--retry-all-errors", "--retry-max-time", seconds];
-            (None, url.map(|url| probe(iter::chain(curl, [url.as_str()]).map(str::to_owned).collect())))
-        }
-        Some(Ready::Tcp(TcpProbe { tcp, within })) => (None, Some(probe(["sh", "-c", LOOP, &tcp.to_string(), &within.seconds().to_string()].map(str::to_owned).into()))),
-        Some(Ready::Notify) | None => (None, None),
-    };
+    let (healthcheck, helper) = gated(&name, ready.as_ref(), *port);
+    let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
     let body = ContainerCreateBody {
         image: Some(image.clone()),
-        env: (!env.is_empty()).then(|| env.iter().map(|(key, value)| format!("{key}={value}")).collect()),
+        env: (!env.is_empty()).then_some(env),
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()),
         healthcheck,
         // `SIG` and the stated name (decision 378).
@@ -172,20 +167,64 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, system: Os, digest: &
                 }),
             }),
             auto_remove,
-            log_config: logs(),
+            log_config: Some(logs()),
             network_mode: Some(network),
             extra_hosts: match system {
                 Os::Linux => Some(vec!["host.docker.internal:host-gateway".to_owned()]),
                 Os::Macos => None,
             },
-            ..HostConfig::default()
+            ..base.host_config.unwrap_or_default()
         }),
-        ..ContainerCreateBody::default()
+        ..base
     };
-    let labels = [(PROJECT, project), ("zirbana.name", id.to_string()), (CONFIG_HASH, config_hash(&body)?), (IMAGE, digest.to_owned()), (LIFETIME, lifetime.to_string())];
+    let labels = [(PROJECT, project), (NAME, id.to_string()), (CONFIG_HASH, config_hash(&body)?), (IMAGE, digest.to_owned()), (LIFETIME, lifetime.to_string())];
     let renewed = renew.into_iter().flat_map(|(renew, time)| [(RENEW, renew.to_string()), (TIME, format!("{:#}", time.as_ref()))]);
-    let labels = iter::chain(labels, renewed).chain(deadline.map(|deadline| (DEADLINE, deadline.to_string()))).map(|(key, value)| (key.to_owned(), value)).collect();
-    Ok(Wanted { name, body: ContainerCreateBody { labels: Some(labels), ..body }, started: *start == Start::Boot, helper })
+    let labels = iter::chain(labels, renewed).chain(deadline.map(|deadline| (DEADLINE, deadline.to_string()))).map(|(key, value)| (key.to_owned(), value));
+    Ok(Wanted { name, body: ContainerCreateBody { labels: Some(body.labels.into_iter().flatten().chain(labels).collect()), ..body }, started: *start == Start::Boot, helper })
+}
+
+/// The containers of the development part `instance` of `member` on this computer, each as `wanted` gives a declared container of its name.
+///
+/// Each reads the secrets its `machine` holds and publishes the loopback port the store kept for its container port (decisions 213, 254, 269,
+/// 270, 284, and 360 to 362).
+///
+/// A part is kept as a development part is, `'manual'`, `'never'`, and ephemeral, so Docker removes it at its stop and keeps its volume, and the
+/// `up` or `exec` whose session label it holds starts it (section 08.2 kept thing 08, decisions 336 and 361). Its server keeps its data in the
+/// volume of its own name, and each container publishes its port on loopback at the kept port or at one Docker draws, the binding's host port
+/// stated either way (finding 4.3 of `research/behind/docker-api-150-newest.md`). A declared container under the name of its server or of its
+/// pooler, `<instance>-pgbouncer`, refuses it (decisions 449 and 460).
+pub fn part(backend: &Name, instance: &Name, member: Member, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os) -> Result<Machine<Wanted>, PartError> {
+    let Machine { server, pooler } = machine;
+    let pooler = pooler.map(|pooler| Name::try_new(format!("{instance}-pgbouncer")).map(|alias| (alias, pooler))).transpose().map_err(|refusal| PartError::Refused(nev![refusal]))?;
+    let clashed = containers.iter().filter(|container| iter::once(instance).chain(pooler.iter().map(|(alias, _)| alias)).any(|alias| container.id.name == *alias));
+    let instanced = Subject::Thing { kind: Kind::Instance, name: instance.clone() };
+    let clashed = clashed.map(|container| Refusal::Duplicate { subject: Subject::from(&container.id), by: nebts![Subject::from(&container.id), instanced.clone()] });
+    NEVec::try_from_vec(clashed.collect()).map_or(Ok(()), |refused| Err(PartError::Refused(refused)))?;
+    // A pin names its digest after its one `@` (decision 217).
+    let pin = image(member);
+    let digest = pin.rsplit_once('@').map_or(pin, |(_, digest)| digest);
+    let kept = |alias: Name, Server { command, env, user, port, volume, ready, uploads: _ }: Server| -> Result<Wanted, PartError> {
+        let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), .. };
+        let row = Container { id: Id { name: alias }, image: pin.to_owned(), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: None, .. };
+        // Docker draws a port at the first start for an empty `HostPort` (decision 360).
+        let host_port = match ports.get(&port.get()) {
+            Some(kept) => kept.to_string(),
+            None => String::new(),
+        };
+        let exposed = format!("{port}/tcp");
+        let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(name(backend, &row)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
+        let port_bindings = Some(HashMap::from([(exposed.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(host_port) }]))]));
+        let base = ContainerCreateBody {
+            env: (!env.is_empty()).then(|| env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
+            user: user.map(str::to_owned),
+            exposed_ports: Some(vec![exposed]),
+            labels: Some(HashMap::from([(SESSION.to_owned(), project(backend)), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])),
+            host_config: Some(HostConfig { mounts, port_bindings, ..HostConfig::default() }),
+            ..ContainerCreateBody::default()
+        };
+        Ok(Wanted { started: true, ..wanted(backend, &row, base, system, digest, None)? })
+    };
+    Ok(Machine { server: kept(instance.clone(), server)?, pooler: pooler.map(|(alias, pooler)| kept(alias, pooler)).transpose()? })
 }
 
 /// The deadline `wanted` takes for a container at `now`, none where it is not expiring.
@@ -217,59 +256,79 @@ pub fn network(backend: &Name) -> NetworkCreateRequest {
     NetworkCreateRequest { name: format!("zirbana.{project}"), driver: Some("bridge".to_owned()), labels: Some(HashMap::from([(PROJECT.to_owned(), project)])), ..NetworkCreateRequest::default() }
 }
 
-/// The changes that bring what a driver observed of a backend's project to what is wanted (decisions 213, 218, 219, 380, and 435).
+/// The changes that bring what a driver observed of a backend's project to what is wanted of its declared containers and its parts (decisions
+/// 213, 218, 219, 380, 435, 457, 458, and 460).
 ///
-/// `listed` holds every container Docker holds under a name of the project, labelled or not, and `networks` every network, and a wanted name one
-/// of them holds outside the project fails the plan, the network's name where a container joins it, while a container of `observed` outside the
-/// project is neither kept nor removed.
+/// `listed` holds every container Docker holds under a name of the project, labelled or not, `networks` every network, and `volumes` the name
+/// of every volume, and a wanted name one of them holds outside the project fails the plan, the network's name where a container joins it,
+/// while a container of `observed` outside the project is neither kept nor removed, and one a session holds is left to its session.
 ///
 /// A held container differs by its labels or by a resource no update clears, which recreates it, or by its restart policy or a resource an update
 /// sets, which an update changes in place. Each create pulls its image at its digest, and the helper that probes a container `apply` starts at
-/// the digest of its pin.
-pub fn planned(backend: &Name, wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network], listed: &[ContainerSummary]) -> Result<Steps, NEVec<HeldError>> {
+/// the digest of its pin, once per image and digest in their order (rule 11 of `STANDARD.md` section 02). Each volume a wanted container mounts
+/// where Docker holds none is made, labelled by its project and its container's identity alone (decision 216), and the network a container a
+/// session holds joins stays while it does (decision 458).
+pub fn planned(
+    backend: &Name,
+    wanted: &[Wanted],
+    parts: &[Machine<Wanted>],
+    observed: &[ContainerInspectResponse],
+    networks: &[Network],
+    listed: &[ContainerSummary],
+    volumes: &BTreeSet<String>,
+) -> Result<Steps, NEVec<HeldError>> {
     let (project, network) = (project(backend), network(backend));
+    let (servers, poolers) = (iter::chain(wanted, parts.iter().map(|part| &part.server)), parts.iter().filter_map(|part| part.pooler.as_ref()));
+    let every = servers.clone().chain(poolers.clone()).collect::<Vec<_>>();
     let foreign = |labels: Option<&HashMap<String, String>>| labels.and_then(|labels| labels.get(PROJECT)) != Some(&project);
-    let holders = wanted.iter().filter_map(|wanted| {
-        let holder = listed.iter().find(|held| held.names.iter().flatten().any(|name| name.trim_start_matches('/') == wanted.name))?;
-        foreign(holder.labels.as_ref()).then_some((wanted.name.as_str(), holder.id.as_deref()))
+    let holders = every.iter().filter_map(|row| {
+        let holder = listed.iter().find(|held| held.names.iter().flatten().any(|name| name.trim_start_matches('/') == row.name))?;
+        foreign(holder.labels.as_ref()).then_some((row.name.as_str(), holder.id.as_deref()))
     });
-    let taken = networks.iter().filter(|held| !wanted.is_empty() && held.name.as_ref() == Some(&network.name) && foreign(held.labels.as_ref()));
-    // Docker lists every container and network with its id.
-    let refused = holders.chain(taken.map(|held| (network.name.as_str(), held.id.as_deref()))).filter_map(|(name, id)| {
-        let id = id?;
-        Some(HeldError { name: name.to_owned(), id: id.get(..12).unwrap_or(id).to_owned() })
-    });
+    let taken = networks.iter().filter(|held| !every.is_empty() && held.name.as_ref() == Some(&network.name) && foreign(held.labels.as_ref()));
+    let refused = holders.chain(taken.map(|held| (network.name.as_str(), held.id.as_deref())));
+    let refused = refused.map(|(name, id)| HeldError { name: name.to_owned(), id: id.map(|id| id.get(..12).unwrap_or(id).to_owned()) });
     refused.try_into_nonempty_iter().map(NonEmptyIterator::collect::<NEVec<_>>).map_or(Ok(()), Err)?;
     // Each container of the project by its name, in byte order of names (rule 11 of `STANDARD.md` section 02).
     let ours = observed.iter().filter(|held| label(held, PROJECT) == Some(&project)).filter_map(|held| Some((named(held)?, held))).collect::<BTreeMap<_, _>>();
-    let containers = wanted.iter().map(|wanted| {
-        let Some(held) = ours.get(wanted.name.as_str()) else { return Change::Create(wanted.clone()) };
-        let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME].into_iter().any(|key| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
+    let changed = |row: &Wanted| {
+        let Some(held) = ours.get(row.name.as_str()) else { return Change::Create(row.clone()) };
+        let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME].into_iter().any(|key| row.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
         let unset = HostConfig::default();
-        match updated(wanted.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(|_| !relabelled) {
-            None => Change::Recreate(wanted.clone()),
-            Some(None) => Change::Unchanged { name: wanted.name.clone() },
-            Some(Some(body)) => Change::Update { name: wanted.name.clone(), body },
+        match updated(row.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(|_| !relabelled) {
+            None => Change::Recreate(row.clone()),
+            Some(None) => Change::Unchanged { name: row.name.clone() },
+            Some(Some(body)) => Change::Update { name: row.name.clone(), body },
         }
-    });
-    let containers = containers.collect::<Vec<_>>();
-    // One pull per image and digest, in their order (rule 11 of `STANDARD.md` section 02).
-    let pulls = containers.iter().flat_map(|change| {
+    };
+    let (containers, pooled) = (servers.map(changed).collect::<Vec<_>>(), poolers.map(changed).collect::<Vec<_>>());
+    let pulls = iter::chain(&containers, &pooled).flat_map(|change| {
         let made = match change {
             Change::Create(made) | Change::Recreate(made) => Some(made),
-            Change::Pull { .. } | Change::CreateNetwork(_) | Change::RemoveNetwork { .. } | Change::Update { .. } | Change::Unchanged { .. } | Change::Remove { .. } => None,
+            Change::Pull { .. } | Change::CreateNetwork(_) | Change::RemoveNetwork { .. } | Change::CreateVolume { .. } | Change::Update { .. } | Change::Unchanged { .. } | Change::Remove { .. } =>
+                None,
         };
         let own = made.and_then(|made| made.body.image.as_deref().zip(made.body.labels.as_ref()?.get(IMAGE).map(String::as_str)));
         let helper = made.filter(|made| made.started).and_then(|made| made.helper.as_ref()?.image.as_deref()).and_then(|pin| Some((pin, pin.rsplit_once('@')?.1)));
         iter::chain(own, helper)
     });
     let pulls = pulls.collect::<BTreeSet<_>>().into_iter().map(|(image, digest)| Change::Pull { image: image.to_owned(), digest: digest.to_owned() });
+    let mounted = every.iter().flat_map(|row| row.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).map(move |mount| (mount, row)));
+    let mounted = mounted.filter(|(mount, _)| mount.typ == Some(MountType::VOLUME)).filter_map(|(mount, row)| Some((mount.source.as_ref()?, row.body.labels.as_ref()?.get(NAME)?)));
+    let labelled = |identity: &String| Some(HashMap::from([(PROJECT.to_owned(), project.clone()), (NAME.to_owned(), identity.clone())]));
+    let mounts = mounted.filter(|(volume, _)| !volumes.contains(*volume)).collect::<BTreeMap<_, _>>().into_iter();
+    let mounts = mounts.map(|(volume, identity)| Change::CreateVolume { name: volume.clone(), body: VolumeCreateRequest { labels: labelled(identity), ..VolumeCreateRequest::default() } });
+    let sessioned = ours.values().any(|held| label(held, SESSION).is_some());
     let networks = networks.iter().filter(|held| !foreign(held.labels.as_ref()));
-    let (joined, unjoined) = networks.filter_map(|held| held.name.clone()).partition::<Vec<_>, _>(|name| !wanted.is_empty() && *name == network.name);
-    let created = (!wanted.is_empty() && joined.is_empty()).then_some(Change::CreateNetwork(network));
-    let orphans = ours.into_keys().filter(|name| wanted.iter().all(|row| row.name != *name)).map(|name| Change::Remove { name: name.to_owned() });
-    Ok(Steps { prepared: pulls.chain(created).chain(orphans).collect(), wanted: containers, cleared: unjoined.into_iter().map(|name| Change::RemoveNetwork { name }).collect() })
+    let (joined, unjoined) = networks.filter_map(|held| held.name.clone()).partition::<Vec<_>, _>(|name| (!every.is_empty() || sessioned) && *name == network.name);
+    let created = (!every.is_empty() && joined.is_empty()).then_some(Change::CreateNetwork(network));
+    let orphans = ours.iter().filter(|(name, held)| every.iter().all(|row| row.name != **name) && label(held, SESSION).is_none()).map(|(name, _)| Change::Remove { name: (*name).to_owned() });
+    let prepared = pulls.chain(created).chain(mounts).chain(orphans).collect();
+    Ok(Steps { prepared, wanted: containers, pooled, cleared: unjoined.into_iter().map(|name| Change::RemoveNetwork { name }).collect() })
 }
+
+/// Docker's `local` log driver, which every container and helper states (decision 211).
+pub(crate) fn logs() -> HostConfigLogConfig { HostConfigLogConfig { typ: Some("local".to_owned()), config: None } }
 
 /// `<backend>.local`, the project of a backend's `local` (decision 212).
 fn project(backend: &Name) -> String { format!("{backend}.local") }

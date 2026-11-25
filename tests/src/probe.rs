@@ -37,7 +37,7 @@ use crate::docker::{Failure, PIN, document, logs, nanoseconds, resolved_of};
 /// The helper of the one container of a backend's `local`, written as a document writes it, on a system, whatever its image's digest.
 fn helped(backend: &str, row: &str, system: Os) -> Result<Option<ContainerCreateBody>, Failure> {
     let document = document(backend, row)?;
-    Ok(wanted(&document.backend, &resolved_of(&document, system)?, system, "sha256:unread", None)?.helper)
+    Ok(wanted(&document.backend, &resolved_of(&document, system)?, ContainerCreateBody::default(), system, "sha256:unread", None)?.helper)
 }
 
 /// The helper on a system of the container `search` of image `<image>` of backend `tools` whose `keep.ready` is this value.
@@ -47,7 +47,7 @@ fn search(ready: &str, system: Os) -> Result<Option<ContainerCreateBody>, Failur
 type Flags = Vec<(String, Option<String>)>;
 
 /// A helper's body with its command taken out, and that command as curl reads it: its program, its flags, and its URL.
-fn split(body: &ContainerCreateBody) -> (ContainerCreateBody, Option<String>, Flags, Option<String>) {
+pub(crate) fn split(body: &ContainerCreateBody) -> (ContainerCreateBody, Option<String>, Flags, Option<String>) {
     let mut tokens = body.cmd.iter().flatten().cloned();
     let (program, url) = (tokens.next(), tokens.next_back());
     let mut tokens = tokens.peekable();
@@ -75,7 +75,7 @@ fn tcp(port: &str, seconds: &str) -> ContainerCreateBody {
 
 /// A `{ http }` helper of `search` of backend `tools` as `split` reads it: its body, `curl`, every flag of a `within` of this count of seconds, and
 /// this URL (decision [408]).
-fn curl(seconds: &str, url: &str) -> (ContainerCreateBody, Option<String>, Flags, Option<String>) {
+pub(crate) fn curl(seconds: &str, url: &str) -> (ContainerCreateBody, Option<String>, Flags, Option<String>) {
     let flags = [
         ("--globoff", None),
         ("--fail", None),

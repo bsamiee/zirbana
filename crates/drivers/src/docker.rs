@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 pub use bollard::Docker;
 use bollard::errors::Error;
-use bollard::models::{BuildInfo, ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageId, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse};
+use bollard::models::{
+    BuildInfo, ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageId, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, VolumeCreateRequest,
+};
 use bollard::query_parameters::{
     BuildImageOptions, BuilderVersion, CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions,
 };
@@ -234,6 +236,11 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
             Ok(())
         }
         Change::RemoveNetwork { name } => Ok(docker.remove_network(&name).await.map_err(DriverError::from)?),
+        // Slice S6 of `research/phase-06-plan.md` tests this call on a live Docker.
+        Change::CreateVolume { name, body } => {
+            docker.create_volume(VolumeCreateRequest { name: Some(name), ..body }).await.map_err(DriverError::from)?;
+            Ok(())
+        }
         Change::Create(wanted) => {
             created(&wanted.name, &wanted).await?;
             started(&wanted).await

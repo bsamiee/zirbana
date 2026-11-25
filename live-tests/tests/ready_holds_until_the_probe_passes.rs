@@ -91,7 +91,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let wanted = wanted(&document.backend, &container, Os::Linux, "unread", None)?;
+    let wanted = wanted(&document.backend, &container, ContainerCreateBody::default(), Os::Linux, "unread", None)?;
     // The helper's image by its pin, which a plan pulls before its create.
     if let Some(pin) = wanted.helper.as_ref().and_then(|helper| helper.image.clone()) {
         docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;

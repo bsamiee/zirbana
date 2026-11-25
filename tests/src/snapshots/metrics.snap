@@ -20,7 +20,7 @@ expression: members
   "zirbana-catalog": {
     "dependencies": 9,
     "files": 11,
-    "lines": 493,
+    "lines": 494,
     "wide_lines": 8,
     "structs": 10,
     "enums": 3,
@@ -32,10 +32,10 @@ expression: members
     "public": 57
   },
   "zirbana-cli": {
-    "dependencies": 28,
+    "dependencies": 29,
     "files": 11,
-    "lines": 2118,
-    "wide_lines": 117,
+    "lines": 2119,
+    "wide_lines": 118,
     "structs": 8,
     "enums": 5,
     "variants": 48,
@@ -76,7 +76,7 @@ expression: members
   "zirbana-drivers": {
     "dependencies": 23,
     "files": 10,
-    "lines": 1259,
+    "lines": 1266,
     "wide_lines": 36,
     "structs": 0,
     "enums": 6,
@@ -104,8 +104,8 @@ expression: members
   "zirbana-live-tests": {
     "dependencies": 23,
     "files": 18,
-    "lines": 5040,
-    "wide_lines": 344,
+    "lines": 5046,
+    "wide_lines": 347,
     "structs": 26,
     "enums": 16,
     "variants": 80,
@@ -116,18 +116,18 @@ expression: members
     "public": 0
   },
   "zirbana-planner": {
-    "dependencies": 17,
-    "files": 11,
-    "lines": 1768,
-    "wide_lines": 57,
+    "dependencies": 19,
+    "files": 12,
+    "lines": 1884,
+    "wide_lines": 69,
     "structs": 15,
-    "enums": 17,
-    "variants": 74,
+    "enums": 18,
+    "variants": 78,
     "traits": 0,
     "aliases": 0,
-    "functions": 67,
-    "long_functions": 1,
-    "public": 115
+    "functions": 70,
+    "long_functions": 0,
+    "public": 118
   },
   "zirbana-providers": {
     "dependencies": 4,
@@ -173,15 +173,15 @@ expression: members
   },
   "zirbana-tests": {
     "dependencies": 27,
-    "files": 22,
-    "lines": 10467,
-    "wide_lines": 718,
+    "files": 23,
+    "lines": 10936,
+    "wide_lines": 752,
     "structs": 3,
     "enums": 13,
-    "variants": 58,
+    "variants": 60,
     "traits": 0,
     "aliases": 8,
-    "functions": 624,
+    "functions": 654,
     "long_functions": 1,
     "public": 0
   },

@@ -11,9 +11,11 @@
 
 use core::error::Error;
 use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;
 
+use bollard::models::ContainerCreateBody;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
@@ -86,9 +88,11 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let (held, networks, listed) = observed(&docker, &document.backend).await?;
         let pulled = digest(&docker, BASE).await?;
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
-        let wanted =
-            containers.iter().map(|container| Ok(wanted(&document.backend, container, system, &pulled, carried(&document.backend, container, &held, now)?)?)).collect::<Result<Vec<_>, Unrenewed>>()?;
-        let steps = planned(&document.backend, &wanted, &held, &networks, &listed).map_err(Unrenewed::Held)?;
+        let wanted = containers
+            .iter()
+            .map(|container| Ok(wanted(&document.backend, container, ContainerCreateBody::default(), system, &pulled, carried(&document.backend, container, &held, now)?)?))
+            .collect::<Result<Vec<_>, Unrenewed>>()?;
+        let steps = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &BTreeSet::new()).map_err(Unrenewed::Held)?;
         applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
     };
     // The `zirbana.deadline` label of the container `search`.

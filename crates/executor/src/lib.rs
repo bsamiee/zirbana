@@ -11,8 +11,8 @@ use zirbana_planner::docker::{Change, Steps};
 ///
 /// A step that fails ends the apply with every failure of each of its changes, so no later step runs over what it left undone.
 pub async fn applied<E>(changed: impl AsyncFn(Change) -> Result<(), NEVec<E>>, bound: NonZero<usize>, steps: Steps) -> Result<(), NEVec<E>> {
-    let Steps { prepared, wanted, cleared } = steps;
-    for step in [prepared, wanted, cleared] {
+    let Steps { prepared, wanted, pooled, cleared } = steps;
+    for step in [prepared, wanted, pooled, cleared] {
         let failed = stream::iter(step).map(|change| changed(change)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).flat_map(stream::iter).collect().await;
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
     }

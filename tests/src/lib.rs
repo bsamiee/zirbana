@@ -14,6 +14,7 @@ mod guest;
 mod local;
 mod members;
 mod metrics;
+mod parts;
 mod placement;
 mod plan;
 mod probe;

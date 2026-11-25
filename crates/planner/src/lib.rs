@@ -6,6 +6,7 @@ pub mod deadline;
 pub mod docker;
 pub mod guest;
 pub mod plan;
+mod probe;
 pub mod session;
 pub mod supervisor;
 pub mod tend;

@@ -64,6 +64,7 @@ enum Thing {
     Timer,
     Image,
     Network,
+    Volume,
     Container,
     Daemon,
     Instance,
@@ -144,18 +145,19 @@ impl Plan {
                     Guest::Restart { running: _, edits: _ } => Act::Restart,
                 });
                 let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
-                let containers = containers.as_ref().map(|Steps { prepared, wanted, cleared }| {
+                let containers = containers.as_ref().map(|Steps { prepared, wanted, pooled, cleared }| {
                     let changed = |change: &'plan docker::Change| match change {
                         docker::Change::Pull { image, digest: _ } => (Thing::Image, image.as_str(), Act::Pull),
                         docker::Change::CreateNetwork(network) => (Thing::Network, network.name.as_str(), Act::Create),
                         docker::Change::RemoveNetwork { name } => (Thing::Network, name.as_str(), Act::Remove),
+                        docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, name.as_str(), Act::Create),
                         docker::Change::Create(made) => (Thing::Container, made.name.as_str(), Act::Create),
                         docker::Change::Recreate(made) => (Thing::Container, made.name.as_str(), Act::Recreate),
                         docker::Change::Update { name, body: _ } => (Thing::Container, name.as_str(), Act::Update),
                         docker::Change::Unchanged { name } => (Thing::Container, name.as_str(), Act::Unchanged),
                         docker::Change::Remove { name } => (Thing::Container, name.as_str(), Act::Remove),
                     };
-                    iter::chain(prepared, wanted).chain(cleared).map(changed).map(|(thing, name, act)| row(thing, name, Said::Change(act))).collect()
+                    iter::chain(prepared, wanted).chain(pooled).chain(cleared).map(changed).map(|(thing, name, act)| row(thing, name, Said::Change(act))).collect()
                 });
                 let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act }| row(Thing::Daemon, name, Said::Change(act.into())));
                 Rows::Local { guest, restarted, engine, containers, daemons: daemons.collect() }

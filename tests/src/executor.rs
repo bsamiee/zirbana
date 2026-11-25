@@ -1,6 +1,6 @@
 //! The order and the bound under which the executor carries out the steps of a plan of `local`, through a change of the test's own, with no Docker.
 //!
-//! Written from decisions [399] and [428] of `DESIGN.md` section 16 and rule [10] of `STANDARD.md` section 02. The interface these tests call, in
+//! Written from decisions [399], [428], and [460] of `DESIGN.md` section 16 and rule [10] of `STANDARD.md` section 02. The interface these tests call, in
 //! `zirbana_executor`:
 //! - `applied(changed: impl AsyncFn(Change) -> Result<(), NEVec<E>>, bound: NonZero<usize>, steps: Steps) -> Result<(), NEVec<E>>`: each step of
 //!   `steps` carried out after the one before it ends, at most `bound` of its changes at once and each run to its end, and a step with a failure
@@ -56,7 +56,7 @@ async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) 
 #[case::empty_step(const { NonZero::new(2).unwrap() }, &[], 0)]
 #[tokio::test]
 async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[case] bound: NonZero<usize>, #[case] names: &[&str], #[case] peak: usize) {
-    let (failures, marks) = applying(bound, Steps { prepared: removals(names), wanted: removals(names), cleared: removals(names) }, &[]).await;
+    let (failures, marks) = applying(bound, Steps { prepared: removals(names), wanted: removals(names), pooled: removals(names), cleared: removals(names) }, &[]).await;
     let open = marks.iter().scan(0_usize, |open, (edge, _)| {
         *open = match edge {
             Edge::Began => *open + 1,
@@ -68,41 +68,41 @@ async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[ca
     assert_eq!(open.max().unwrap_or_default(), peak, "most changes running at once, {} changes in each step under a bound of {bound}", names.len());
     let mut ended = marks.iter().filter(|(edge, _)| *edge == Edge::Ended).map(|(_, name)| name.as_str()).collect::<Vec<_>>();
     ended.sort_unstable();
-    let mut each = [names; 3].concat();
+    let mut each = [names; 4].concat();
     each.sort_unstable();
     assert_eq!((failures, ended), (vec![], each), "each change of each step runs to its end, under a bound of {bound}");
 }
 
 #[tokio::test]
 async fn each_step_starts_once_the_one_before_it_ends() {
-    let order @ [prepared, wanted, cleared] = [["pull", "orphan"].as_slice(), &["search", "cache"], &["bridge"]];
-    let steps = Steps { prepared: removals(prepared), wanted: removals(wanted), cleared: removals(cleared) };
+    let order @ [prepared, wanted, pooled, cleared] = [["pull", "orphan"].as_slice(), &["search", "cache"], &["pooler"], &["bridge"]];
+    let steps = Steps { prepared: removals(prepared), wanted: removals(wanted), pooled: removals(pooled), cleared: removals(cleared) };
     let (failures, marks) = applying(const { NonZero::new(4).unwrap() }, steps, &[]).await;
     assert_eq!(failures, Vec::<String>::new(), "no change of the plan fails");
     let step = marks.iter().map(|(_, name)| order.iter().position(|names| names.contains(&name.as_str()))).collect::<Vec<_>>();
-    // DESIGN [399]: one apply frees names and creates the network, then creates, recreates, and updates, then removes the network, with room for
-    // every change at once.
-    assert_eq!(step, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2].map(Some), "the step of each mark");
+    // DESIGN [399] and [460]: one apply frees names and creates the network, then creates, recreates, and updates, then does the same of each
+    // pooler once its server is ready, then removes the network, with room for every change at once.
+    assert_eq!(step, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3].map(Some), "the step of each mark");
 }
 
 #[rstest]
 #[case::first_step_one_at_a_time(
     const { NonZero::new(1).unwrap() },
-    Steps { prepared: removals(&["pull", "network", "orphan"]), wanted: removals(&["search"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["pull", "network", "orphan"]), wanted: removals(&["search"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
     &[("pull", "pull"), ("orphan", "orphan")],
     &["orphan", "pull"],
     &["network", "orphan", "pull"]
 )]
 #[case::first_step_at_once(
     const { NonZero::new(3).unwrap() },
-    Steps { prepared: removals(&["pull", "network", "orphan"]), wanted: removals(&["search"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["pull", "network", "orphan"]), wanted: removals(&["search"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
     &[("pull", "pull"), ("orphan", "orphan")],
     &["orphan", "pull"],
     &["network", "orphan", "pull"]
 )]
 #[case::second_step(
     const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["network"]), wanted: removals(&["search", "cache"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["network"]), wanted: removals(&["search", "cache"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
     &[("cache", "cache")],
     &["cache"],
     &["cache", "network", "search"]
@@ -110,14 +110,14 @@ async fn each_step_starts_once_the_one_before_it_ends() {
 // An empty step ends nothing, so the step after it runs.
 #[case::last_step_after_an_empty_one(
     const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["network"]), wanted: vec![], cleared: removals(&["old", "bridge"]) },
+    Steps { prepared: removals(&["network"]), wanted: vec![], pooled: vec![], cleared: removals(&["old", "bridge"]) },
     &[("old", "old")],
     &["old"],
     &["bridge", "network", "old"]
 )]
 #[case::change_failing_twice(
     const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["probe", "network"]), wanted: removals(&["search"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["probe", "network"]), wanted: removals(&["search"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
     &[("probe", "probe"), ("probe", "helper")],
     &["helper", "probe"],
     &["network", "probe"]

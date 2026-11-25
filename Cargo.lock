@@ -2577,6 +2577,7 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
+ "bollard-stubs",
  "clap",
  "clap-verbosity-flag",
  "derive_more",
@@ -2720,6 +2721,7 @@ dependencies = [
  "jiff 1.0.2",
  "nonempty-collections",
  "quick-xml",
+ "secrecy",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -2727,6 +2729,7 @@ dependencies = [
  "sha2",
  "shlex",
  "thiserror",
+ "zirbana-catalog",
  "zirbana-document",
  "zirbana-resolver",
  "zirbana-types",

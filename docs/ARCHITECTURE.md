@@ -474,6 +474,7 @@ flowchart BT
     resolver --> document
     planner["planner"] --> types
     planner --> resolver
+    planner --> catalog
     executor["executor"] --> types
     executor --> planner
     store["store"] --> types
