@@ -13,9 +13,9 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
-use sha2::{Digest as _, Sha256};
 use zirbana_document::{Binary, CommandLine, Daemon, Program, Scope};
 use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os, Refusal, Size, Start, Subject};
@@ -348,7 +348,7 @@ pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
 /// their own, which sweeps its own folder (decision 488, open row 195).
 #[must_use]
 pub fn tend(scope: Scope, home: &Path) -> String {
-    let digest = Sha256::digest(kept(scope, home, Own::Folder).as_os_str().as_encoded_bytes());
+    let digest = Hash::hash(kept(scope, home, Own::Folder).as_os_str().as_encoded_bytes());
     own(&format!("tend.{}", hex::encode(digest.iter().take(6).copied().collect::<Vec<_>>())))
 }
 

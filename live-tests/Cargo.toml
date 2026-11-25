@@ -63,6 +63,7 @@ jiff = { workspace = true, features = ["std"] }
 nonempty-collections.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rstest.workspace = true
+russh.workspace = true
 rustix.workspace = true
 rusty-s3.workspace = true
 secrecy.workspace = true

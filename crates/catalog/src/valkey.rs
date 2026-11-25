@@ -5,9 +5,9 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use hmac_sha256::Hash;
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret as _, SecretString};
-use sha2::{Digest as _, Sha256};
 use zirbana_types::{ExecProbe, Generated, Ready};
 
 use crate::{Machine, Server, Upload};
@@ -31,7 +31,12 @@ pub(crate) fn machine(settings: &[&str], secrets: &BTreeMap<Generated, SecretStr
             port: PORT,
             volume: Some("/data"),
             ready: Ready::Exec(ExecProbe { exec: nev!["valkey-cli".to_owned(), "-e".to_owned(), "ping".to_owned()], .. }),
-            uploads: vec![Upload { path: ACL, uid: 999, gid: 999, bytes: format!("user default on #{} ~* &* +@all\n", hex::encode(Sha256::digest(password.expose_secret()))).into_bytes().into() }],
+            uploads: vec![Upload {
+                path: ACL,
+                uid: 999,
+                gid: 999,
+                bytes: format!("user default on #{} ~* &* +@all\n", hex::encode(Hash::hash(password.expose_secret().as_bytes()))).into_bytes().into(),
+            }],
         },
         pooler: None,
     })

@@ -13,6 +13,7 @@ doctest = false # No doc comment holds an example to run
 bollard-stubs.workspace = true
 derive_more.workspace = true
 hex.workspace = true
+hmac-sha256.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
@@ -22,7 +23,6 @@ serde.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-sha2.workspace = true
 shlex.workspace = true
 thiserror.workspace = true
 zirbana-catalog.workspace = true

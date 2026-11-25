@@ -8,7 +8,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use sha2::{Digest as _, Sha256};
+use hmac_sha256::Hash;
 
 /// Connections the session process holds per label, and the labels whose removal runs.
 ///
@@ -34,7 +34,7 @@ enum Hold {
 /// The SHA-256 in lowercase hex of `<pid>:<start>:<pgid>`, a test runner's process id, its start in whole seconds since the epoch, and the
 /// process group of `attach` (decisions 246 and 534).
 #[must_use]
-pub fn label(pid: u32, start: u64, group: u32) -> String { hex::encode(Sha256::digest(format!("{pid}:{start}:{group}"))) }
+pub fn label(pid: u32, start: u64, group: u32) -> String { hex::encode(Hash::hash(format!("{pid}:{start}:{group}").as_bytes())) }
 
 impl Counts {
     /// The counts of a process that started at an instant and holds no label.

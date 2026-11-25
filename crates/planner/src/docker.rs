@@ -12,11 +12,11 @@ use bollard_stubs::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, Network, NetworkCreateRequest,
     NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume, VolumeCreateRequest,
 };
+use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nebts, nev};
 use secrecy::ExposeSecret as _;
-use sha2::{Digest as _, Sha256};
 use zirbana_catalog::{Built, Digests, Machine, Member, Pin, Server, Upload, pin};
 use zirbana_document::Container;
 use zirbana_resolver::Keep;
@@ -293,7 +293,7 @@ pub fn part(backend: &Name, instance: &Name, image: &Image, machine: Machine, po
         let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(name(backend, &row)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
         let port_bindings = Some(HashMap::from([(exposed.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(host_port) }]))]));
         let files = uploads.iter().map(|Upload { path, uid, gid, bytes }| (path, uid, gid, hex::encode(bytes.expose_secret()))).collect::<Vec<_>>();
-        let uploaded = (!files.is_empty()).then(|| serde_jcs::to_vec(&files).map(|bytes| (UPLOADS, hex::encode(Sha256::digest(bytes))))).transpose()?;
+        let uploaded = (!files.is_empty()).then(|| serde_jcs::to_vec(&files).map(|bytes| (UPLOADS, hex::encode(Hash::hash(&bytes))))).transpose()?;
         let labels = iter::chain([(SESSION, project(backend)), (ENGINE, env!("CARGO_PKG_VERSION").to_owned())], uploaded).map(|(key, value)| (key.to_owned(), value));
         let base = ContainerCreateBody {
             // `wanted` leaves out a list that holds no variable.
@@ -356,7 +356,7 @@ pub fn carried(backend: &Name, container: &Container<Keep>, observed: &[Containe
 /// Each resource Docker fixes at create at the engine's API version stays in it.
 pub fn config_hash(body: &ContainerCreateBody) -> Result<String, serde_json::Error> {
     let body = body.clone();
-    serde_jcs::to_vec(&ContainerCreateBody { labels: None, host_config: body.host_config.map(cleared), ..body }).map(|bytes| hex::encode(Sha256::digest(bytes)))
+    serde_jcs::to_vec(&ContainerCreateBody { labels: None, host_config: body.host_config.map(cleared), ..body }).map(|bytes| hex::encode(Hash::hash(&bytes)))
 }
 
 /// The bridge network of a backend's `local`, labelled by its project alone (decisions 213 and 216).

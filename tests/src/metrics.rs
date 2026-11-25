@@ -186,7 +186,10 @@ enum Crates {
 // `xtask`'s library reaches engine crates, so no crate names it, a test of either kind included.
 #[case::no_crate_reaches_xtask(Crates::MembersBut(&["xtask"]), Crates::Named(&["xtask"]), &[], &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development])]
 fn crates_reach_no_crate_their_direction_refuses(#[case] roots: Crates, #[case] refused: Crates, #[case] effects: &[&str], #[case] kinds: &[DependencyKind]) -> Result<(), cargo_metadata::Error> {
-    let metadata = MetadataCommand::new().exec()?;
+    // The engine builds for the targets of `rust-toolchain.toml` alone, as `[graph] targets` of `deny.toml` names them, so a crate of another
+    // platform alone (`russh-util`'s wasm32 `chrono`) links nothing, where every feature a member turns on still unifies across the workspace.
+    const TARGETS: [&str; 3] = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+    let metadata = MetadataCommand::new().other_options(TARGETS.into_iter().flat_map(|target| ["--filter-platform", target]).map(str::to_owned).collect::<Vec<_>>()).exec()?;
     let named = |crates: Crates, package: &Package| match crates {
         Crates::Named(names) => names.contains(&package.name.as_str()),
         Crates::MembersBut(names) => metadata.workspace_members.contains(&package.id) && !names.contains(&package.name.as_str()),

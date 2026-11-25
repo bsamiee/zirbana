@@ -12,6 +12,7 @@ doctest = false # No doc comment holds an example to run
 [dependencies]
 fs-err.workspace = true
 hex.workspace = true
+hmac-sha256.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 rand.workspace = true
 rustix = { workspace = true, features = ["net"] }
@@ -20,7 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }

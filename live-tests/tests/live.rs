@@ -19,6 +19,7 @@ mod plan_sees_a_hand_change;
 mod ready_holds_until_the_probe_passes;
 mod session_outlives_its_caller;
 mod snapshot_equals_git;
+mod ssh_reaches_docker_on_a_machine;
 mod supervisor_carries_out_a_plan;
 mod support;
 mod systemd_keeps_a_unit;

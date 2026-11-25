@@ -27,6 +27,7 @@ use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret as _;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
 use zirbana_planner::deadline::RenewalError;
@@ -35,6 +36,7 @@ use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
 use crate::fetch::Unfetched;
+use crate::ssh::{self, Machine};
 
 pub mod deadline;
 pub mod guest;
@@ -111,6 +113,21 @@ impl From<DriverError> for NEVec<DriverError> {
 }
 
 /// Docker at a Unix socket, each request on a connection of its own (decision 395), within `bollard`'s 120 seconds (decision 397).
+pub fn reached(socket: &Path) -> Result<Docker, Error> {
+    let socket = Arc::<Path>::from(socket);
+    transported(move || UnixStream::connect(Arc::clone(&socket)))
+}
+
+/// Docker on a machine, each request on a stream of its own over the machine's one connection (decisions 202 and 395).
+pub fn dialed(machine: &Machine) -> Result<Docker, Error> {
+    let machine = machine.clone();
+    transported(move || {
+        let machine = machine.clone();
+        async move { ssh::dial_stdio(&machine).await.map_err(io::Error::other) }
+    })
+}
+
+/// Docker through `bollard`'s custom transport, each request on the stream `dial` opens.
 ///
 /// `bollard` 0.21.1 hands a custom transport the URI it built with its version dropped, so the transport writes each request in origin form
 /// as `/v1.53<path>` from `bollard`'s own version and adds the `Host` Moby's client sends to a local socket, which Docker requires (decision
@@ -119,20 +136,24 @@ impl From<DriverError> for NEVec<DriverError> {
 ///
 /// Each `/build` takes the `moby` exporter's options of decision 482, `rewrite-timestamp`, OCI media types, and no unpack, which `bollard-stubs`
 /// types under no field outside its `buildkit` feature, so the transport writes them as the raw `outputs` value of the query (open row 173).
-pub fn reached(socket: &Path) -> Result<Docker, Error> {
+fn transported<D, F, S>(dial: D) -> Result<Docker, Error>
+where
+    D: Fn() -> F + Send + Sync + 'static,
+    F: Future<Output = io::Result<S>> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     const HOST_NAME: &str = "api.moby.localhost";
     const OUTPUTS: &str = r#"[{"Type":"moby","Attrs":{"rewrite-timestamp":"true","oci-mediatypes":"true","unpack":"false"}}]"#;
-    let socket = Arc::<Path>::from(socket);
     let outputs = Arc::<str>::from(serde_urlencoded::to_string([("outputs", OUTPUTS)])?);
     let transport = move |request: BollardRequest| {
-        let (socket, outputs) = (Arc::clone(&socket), Arc::clone(&outputs));
+        let (stream, outputs) = (dial(), Arc::clone(&outputs));
         async move {
             let (mut head, body) = request.into_parts();
             let asked = head.uri.path_and_query().map_or("/", PathAndQuery::as_str);
             let query = if head.uri.path() == "/build" { format!("{asked}&{outputs}") } else { asked.to_owned() };
             head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{query}"))?;
             head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
-            let (mut sender, connection) = http1::handshake(TokioIo::new(UnixStream::connect(&*socket).await?)).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream.await?)).await?;
             #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop"))]
             tokio::spawn(connection.with_upgrades());
             Ok(sender.send_request(Request::from_parts(head, body)).await?)

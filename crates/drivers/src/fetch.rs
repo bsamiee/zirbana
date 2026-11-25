@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use flate2::read::GzDecoder;
+use hmac_sha256::Hash;
 use http_body_util::BodyExt as _;
 use hyper::header::LOCATION;
 use hyper::http::uri::InvalidUri;
@@ -14,7 +15,6 @@ use hyper::{StatusCode, Uri};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use sha2::{Digest as _, Sha256};
 use tar::Archive;
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
@@ -64,7 +64,7 @@ pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut (impl A
         answer = client.get(Uri::try_from(location.as_bytes()).map_err(|source| Unfetched::Location { url, source })?).await?;
     }
     (answer.status() == StatusCode::OK).ok_or(Unfetched::Refused { url, status: answer.status() })?;
-    let (mut body, mut digest) = (answer.into_body(), Sha256::new());
+    let (mut body, mut digest) = (answer.into_body(), Hash::new());
     while let Some(frame) = body.frame().await {
         if let Some(bytes) = frame?.data_ref() {
             digest.update(bytes);

@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use hmac_sha256::Hash;
 use itertools::{Either, Itertools as _};
 use nonempty_collections::NEVec;
-use sha2::{Digest as _, Sha256};
 use zirbana_types::{By, Field, Owner, Refusal, Subject};
 
 /// A database share a request wants.
@@ -112,7 +112,14 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &BTreeMap<String, Observed>) -> 
                 (false, _) => Either::Right(refusal(Field::Sql(path.display().to_string()), By::Cased)),
             });
             let pieces = applied.iter().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()]);
-            let hash = folder.map(|_| hex::encode(pieces.fold(Sha256::new(), |digest, piece| digest.chain_update((piece.len() as u64).to_be_bytes()).chain_update(piece)).finalize()));
+            let hash = folder.map(|_| {
+                let digest = pieces.fold(Hash::new(), |mut digest, piece| {
+                    digest.update((piece.len() as u64).to_be_bytes());
+                    digest.update(piece);
+                    digest
+                });
+                hex::encode(digest.finalize())
+            });
             let wants = if folder.is_some() { migrator.as_str() } else { spelling };
             // A database the folder takes as fresh: one this plan makes, or one holding no comment and no relation, a failed folder's (decision 462).
             let fresh = |held: &Database| held.comment.is_none() && !held.related;

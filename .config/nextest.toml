@@ -82,6 +82,11 @@ success-output = "immediate" # The case writes each vendor's answers to the race
 filter         = "test(/^snapshot_equals_git::a_snapshot_limited_by_pathspecs/)"
 success-output = "immediate" # Trial 31 writes the time of a snapshot limited by pathspecs and of a whole one over 20,000 files
 
+[[profile.live.overrides]]
+filter         = "test(/^ssh_reaches_docker_on_a_machine::/)"
+slow-timeout   = { period = "60s", terminate-after = 5 } # The machine's pull of 56.9 MB through the remote forward took 17.6 s at this computer's upload of 2.9 MB/s, the case 30.6 s, and five minutes leave room for a slower link
+success-output = "immediate"                               # The cases write the times of a connection, an exec channel, the forward, a ping over `dial-stdio`, and the pull
+
 [test-groups]
 image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of trial [03] hold their runner's one label, and the parts of slice S6 hold a session label no session process holds, so none of them overlaps another

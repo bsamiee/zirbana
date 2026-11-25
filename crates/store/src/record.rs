@@ -7,6 +7,7 @@ use std::io;
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 
+use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
 use rand::distr::{Alphanumeric, SampleString as _};
 use rand::{CryptoRng, RngExt as _};
@@ -15,7 +16,6 @@ use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
-use sha2::{Digest as _, Sha256};
 use zirbana_types::{Generated, Name, Object};
 
 /// What the store keeps for one backend: each instance of a part by its name (decision 455).
@@ -209,5 +209,10 @@ pub fn ported<'wanted>(record: &Record, wanted: impl IntoIterator<Item = (&'want
 #[must_use]
 pub fn structure_hash<'folder>(form: &[u8], files: impl IntoIterator<Item = (&'folder str, &'folder [u8])>) -> String {
     let pieces = iter::once(form).chain(files.into_iter().collect::<BTreeMap<_, _>>().into_iter().flat_map(|(name, bytes)| [name.as_bytes(), bytes]));
-    hex::encode(pieces.fold(Sha256::new(), |digest, piece| digest.chain_update((piece.len() as u64).to_be_bytes()).chain_update(piece)).finalize())
+    let digest = pieces.fold(Hash::new(), |mut digest, piece| {
+        digest.update((piece.len() as u64).to_be_bytes());
+        digest.update(piece);
+        digest
+    });
+    hex::encode(digest.finalize())
 }
