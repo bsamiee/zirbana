@@ -10,6 +10,8 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::io;
+use std::sync::Arc;
 
 use croner::{CronError, Direction};
 use jiff::civil::DateTime;
@@ -237,25 +239,48 @@ impl Leases {
         Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout })
     }
 
-    /// The id and delivery of each lease whose next renewal fell due by `now`, counted as made, none of a lease its `timeout` cancelled.
+    /// The id and delivery of each lease whose next renewal fell due by `now`, beside the renewals due by then, none of a lease its `timeout`
+    /// cancelled; a renewal counts once `renewed` records it, so one its store failed falls due again at once.
     #[cfg(feature = "postgres")]
-    pub(crate) fn renewing(&mut self, now: Timestamp) -> Vec<(String, String)> {
+    pub(crate) fn renewing(&self, now: Timestamp) -> Vec<(String, String, usize)> {
         let timeout = self.timeout;
         self.held
-            .iter_mut()
+            .iter()
             .filter_map(|(id, lease)| {
                 let due = renewals(timeout).take_while(|offset| lease.since.checked_add(*offset).is_ok_and(|at| at <= now)).count();
                 lease.renewed.filter(|made| *made < due)?;
-                lease.renewed = Some(due);
-                Some((id.clone(), lease.delivery.clone()))
+                Some((id.clone(), lease.delivery.clone(), due))
             })
             .collect()
+    }
+
+    /// Records `made` renewals of the lease of `id`, which its store renewed, unless its `timeout` cancelled it meanwhile.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn renewed(&mut self, id: &str, made: usize) {
+        if let Some(lease) = self.held.get_mut(id) {
+            lease.renewed = lease.renewed.and(Some(made));
+        }
     }
 
     /// Removes each lease its `timeout` cancelled whose last lease ended by `now`, yielding its id.
     pub(crate) fn lapsed(&mut self, now: Timestamp) -> impl Iterator<Item = String> {
         let timeout = self.timeout;
         self.held.extract_if(.., move |_, lease| lease.renewed.is_none() && lapsed(timeout, lease, now)).map(|(id, _)| id)
+    }
+
+    /// How long from `now` until a poll answers otherwise than it does at `now` with no lease taken: a `timeout`, a renewal, the end of a
+    /// cancelled lease, or the end of a shutdown's grace, none where no lease runs and no shutdown waits.
+    pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> {
+        let timeout = self.timeout;
+        let leases = self.held.values().flat_map(|lease| match lease.renewed {
+            Some(made) => [timeout, renewals(timeout).nth(made)].map(|offset| offset.and_then(|offset| left(now, lease.since, offset))),
+            None => [ending(timeout).and_then(|offset| left(now, lease.since, offset)), None],
+        });
+        let grace = match self.stopping {
+            Some(Stopping::Grace { began, grace }) => left(now, began, grace),
+            Some(Stopping::Ended) | None => None,
+        };
+        iter::chain(leases.flatten(), grace).min()
     }
 
     /// Whether `id` is held by a lease.
@@ -298,23 +323,42 @@ impl Leases {
     }
 }
 
-/// Whether `lease` ended by `now` under `timeout`, one lease past its last renewal before it, never where none is stated or past the last
-/// instant.
-fn lapsed(timeout: Option<Duration>, lease: &Lease, now: Timestamp) -> bool {
-    timeout.is_some_and(|timeout| lease.since.checked_add(renewals(Some(timeout)).next_back().unwrap_or_default().saturating_add(LEASE)).is_ok_and(|end| end <= now))
+/// How long after its read a lease ends under `timeout`, one lease past its last renewal before it, none where no `timeout` is stated.
+fn ending(timeout: Option<Duration>) -> Option<Duration> { Some(renewals(Some(timeout?)).next_back().unwrap_or_default().saturating_add(LEASE)) }
+
+/// Whether `lease` ended by `now` under `timeout`, never where none is stated or past the last instant.
+fn lapsed(timeout: Option<Duration>, lease: &Lease, now: Timestamp) -> bool { ending(timeout).is_some_and(|offset| lease.since.checked_add(offset).is_ok_and(|end| end <= now)) }
+
+/// How long from `now` until `offset` past `from` falls, none once it fell.
+pub(crate) fn left(now: Timestamp, from: Timestamp, offset: Duration) -> Option<Duration> {
+    let elapsed = now.duration_since(from).max(SignedDuration::ZERO).unsigned_abs();
+    offset.checked_sub(elapsed).filter(|left| !left.is_zero())
 }
 
 /// A cron expression of five fields and no seconds field, read in UTC, that names a slot in every 40 years.
 #[derive(Debug, Clone)]
 pub struct Cron(croner::Cron);
 
-/// A refusal of a cron expression, naming its text.
+/// A refusal of a cron expression, naming its text, or a failure of a worker's task.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
     #[error("cron expression `{expression}` holds {count} fields, where a cron expression holds five")]
     Fields { expression: String, count: usize },
     #[error("refused cron expression `{expression}`")]
     Cron { expression: String, source: CronError },
+    #[error("the runtime the core builds for a process with none did not start")]
+    Runtime { source: Arc<io::Error> },
+    #[cfg(feature = "postgres")]
+    #[error(transparent)]
+    Postgres(#[from] crate::postgres::PostgresError),
+    #[cfg(not(feature = "postgres"))]
+    #[error("a worker opened on the PostgreSQL store, which this build of the core leaves out")]
+    Unbuilt,
+    #[cfg(feature = "postgres")]
+    #[error("a worker on the PostgreSQL store takes no send, which the `Sender` of its database makes")]
+    Shared,
+    #[error("the worker shut down, and the memory queue it held with it")]
+    Ended,
 }
 
 /// What follows `outcome` at `attempt`, the store's read count of the work.

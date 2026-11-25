@@ -1,8 +1,9 @@
 //! Phase [W2] of `docs/research/work-model.md` section 09, slices [01] to [06]: the worker's work schema in databases of one PostgreSQL server on
 //! the member's pinned image, its transfer between a source's outbox and a home (cases W1 to W4), its fenced leases and repeated identities (W5,
 //! W6), its steps, sleeps, waits, and events (W7, W8), the `postgres` store's send, poll, complete, and schedule over it, and a stream's log
-//! with its group, partitions, and retention (decisions 560 to 565, 571, 572, and 574), one process's sends gathered into one statement, and a
-//! running lease renewed on the real clock.
+//! with its group, partitions, and retention (decisions 560 to 565, 571, 572, and 574), one process's sends gathered into one statement, a
+//! running lease renewed on the real clock, and the task each opened worker runs over one pool per URL, over TLS where its `sslmode` asks
+//! (decisions 97, 306, and 639).
 //!
 //! Each case runs the server `zirbana-trial-front-w2-postgres-<case>` from the image the planner pins, on the daemon of the `docker` program's
 //! current context, publishes its port on `127.0.0.1`, and removes the container with its volume before it starts and before it asserts.
@@ -20,6 +21,7 @@ use std::path::Path;
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions};
+use futures::{StreamExt as _, stream};
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::de::DeserializeOwned;
@@ -31,7 +33,9 @@ use zirbana_catalog::{Category, Member, machine};
 use zirbana_drivers::docker::{DriverError, changed, daemon, reached};
 use zirbana_planner::docker::{Change, PartError, image};
 use zirbana_types::{Generated, Name, Refusal};
-use zirbana_worker::{Cron, Disposition, Home, Message, Open, Outcome, Poll, Postgres, PostgresError, Reason, Sender, Timestamp, WorkerError, install, log, reopen, retire, sweep, transfer, trim};
+use zirbana_worker::{
+    Cron, Disposition, Home, Message, Open, Outcome, Poll, Postgres, PostgresError, Reason, Sender, Timestamp, Worker, WorkerError, install, log, reopen, retire, sweep, transfer, trim,
+};
 
 /// What a case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
@@ -51,7 +55,7 @@ enum Failed {
     #[error(transparent)]
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
-    Cron(#[from] WorkerError),
+    Worker(#[from] WorkerError),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -81,6 +85,9 @@ impl Served {
         let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(self.port).username(user).password(PASSWORD).database(database).ssl_mode(PgSslMode::Disable);
         PgPoolOptions::new().max_connections(4).connect_with(options).await
     }
+
+    /// The URL of `database` as the superuser, with the query `query`, as a binding sends it in a worker's link.
+    fn url(&self, database: &str, query: &str) -> String { format!("postgres://postgres:{PASSWORD}@127.0.0.1:{}/{database}?{query}", self.port) }
 
     /// A fresh database `database` holding the work schema with `homes` homed there and each of `senders` an outbox row, sent to the app named
     /// beside it.
@@ -648,6 +655,117 @@ async fn store_renews_a_running_lease_on_the_real_clock_past_its_length() -> Res
     })
     .await?;
     assert_eq!(renewed, (Vec::new(), true), "decisions 97 and 309: polls on the process clock renew a lease every 15 s past its 30 s, and no rival reads its job");
+    Ok(())
+}
+
+/// The opening message of a worker on queue `uploads` of the database `url` names, stating no `timeout`.
+fn opening(url: &str) -> Result<Open, serde_path_to_error::Error<serde_json::Error>> { decoded(&format!(r#"{{"source":{{"store":"postgres","url":"{url}","name":"uploads"}}}}"#)) }
+
+#[tokio::test]
+async fn task_renews_a_lease_no_poll_asks_for_past_a_failed_renewal_and_no_rival_reads_its_job() -> Result<(), Failed> {
+    let (mine, rivals, held) = on("task", async |server| {
+        let pool = server.database("store", &[UPLOADS], &[]).await?;
+        sqlx::query("ALTER SYSTEM SET track_functions = 'pl'").execute(&pool).await?;
+        sqlx::query("SELECT pg_reload_conf()").execute(&pool).await?;
+        let url = server.url("store", "sslmode=disable");
+        let (worker, rival, second) = (Worker::open(opening(&url)?)?, Worker::open(opening(&url)?)?, Worker::open(opening(&url)?)?);
+        let id = Sender::new(pool.clone()).send("uploads", decoded(r#"{"payload":{}}"#)?).await?;
+        let (taken, delivery, _, _) = work(Some(worker.poll(true).await?))?;
+        // The worker's one handler runs for 40 s, its binding polling nothing, while `zirbana.renew` is gone from 5 s to 20 s and from 28 s to
+        // 33 s, so the renewals due at 15 s and 30 s each fail, and the lease, 30 s from its read, holds only by a renewal retried at once
+        let start = Instant::now();
+        let definition = sqlx::query_scalar::<_, String>("SELECT pg_get_functiondef('zirbana.renew(uuid, uuid, interval)'::regprocedure)").fetch_one(&pool).await?;
+        let end = start + Duration::from_secs(40);
+        // Each answer of a rival's polls that lease until the end, and each as the poll it hands out or the SQLSTATE of a failure
+        let answers = async |reader: &Worker| stream::repeat(()).then(|()| reader.poll(true)).take_until(time::sleep_until(end)).collect::<Vec<_>>().await;
+        let coded = |heard: Vec<Result<Poll, WorkerError>>| {
+            let each = heard.into_iter().map(|answer| match answer {
+                Ok(handed) => Ok(Some(format!("{handed:?}"))),
+                Err(WorkerError::Postgres(PostgresError::Sql(failure))) => Ok(code::<()>(Err(failure))?),
+                Err(
+                    other @ (WorkerError::Fields { expression: _, count: _ }
+                    | WorkerError::Cron { expression: _, source: _ }
+                    | WorkerError::Runtime { source: _ }
+                    | WorkerError::Postgres(
+                        PostgresError::Version { installed: _ } | PostgresError::Memory | PostgresError::Answer(_) | PostgresError::Headers(_) | PostgresError::Range(_) | PostgresError::Unanswered(_),
+                    )
+                    | WorkerError::Shared
+                    | WorkerError::Ended),
+                ) => Err(Failed::from(other)),
+            });
+            each.collect::<Result<Vec<_>, Failed>>().map(|codes| codes.into_iter().flatten().collect::<Vec<_>>())
+        };
+        let at = |offset| time::sleep_until(start + Duration::from_secs(offset));
+        let gone = || sqlx::query("DROP FUNCTION zirbana.renew(uuid, uuid, interval)").execute(&pool);
+        let back = || sqlx::raw_sql(sqlx::AssertSqlSafe(definition.clone())).execute(&pool);
+        let window = async {
+            at(5).await;
+            gone().await?;
+            at(20).await;
+            back().await?;
+            at(28).await;
+            gone().await?;
+            at(33).await;
+            back().await?;
+            Ok::<_, sqlx::Error>(())
+        };
+        let (dropped, rival, second) = tokio::join!(window, answers(&rival), answers(&second));
+        dropped?;
+        let mine = coded(vec![worker.poll(false).await])?;
+        let held = sqlx::query_scalar::<_, bool>("SELECT lease_until > clock_timestamp() + interval '10 s' AND attempt = 1 AND delivery = $2::uuid FROM zirbana.job WHERE id = $1::uuid")
+            .bind(&id)
+            .bind(&delivery)
+            .fetch_one(&pool)
+            .await?;
+        let reads = sqlx::query_scalar::<_, i64>("SELECT coalesce(sum(calls), 0)::bigint FROM pg_stat_user_functions WHERE schemaname = 'zirbana' AND funcname = 'lease'").fetch_one(&pool).await?;
+        worker.complete(taken, delivery, Outcome::Completed).await?;
+        let done = sqlx::query_scalar::<_, String>("SELECT state FROM zirbana.job WHERE id = $1::uuid").bind(&id).fetch_one(&pool).await?;
+        Ok((mine, ([coded(rival)?, coded(second)?].concat(), (60..=83).contains(&reads)), (held, done)))
+    })
+    .await?;
+    // Each renewal fails from 15 s to 20 s and from 30 s to 33 s, the last failure held for the next poll, and the lease holds past them
+    assert_eq!(mine, ["42883".to_owned()], "decisions 97 and 639: the first poll after hears the failed renewal, and no cancel");
+    // Each rival reads at once and then a second after each read that returned none, 41 reads in 40 s, beside the worker's one, and a
+    // server that counts each backend's calls at its next flush may lag by a few
+    assert_eq!(rivals, (Vec::new(), true), "decisions 305 and 639: no rival reads the job its task kept renewing, and each reads once a second, no more and no less");
+    assert_eq!(held, (true, "done".to_owned()), "decision 563: the lease holds at its first attempt under its first delivery, and its holder completes it");
+    Ok(())
+}
+
+#[tokio::test]
+async fn workers_on_one_url_share_one_pool_of_four_over_tls_where_its_sslmode_asks() -> Result<(), Failed> {
+    /// Workers opened on one URL, each leasing at once.
+    const WORKERS: usize = 6;
+    let (sessions, leased) = on("pool", async |server| {
+        let pool = server.database("store", &[UPLOADS], &[]).await?;
+        let admin = server.pool("postgres", "postgres").await?;
+        let snakeoil = ["ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'", "ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'", "ssl = on"];
+        for setting in snakeoil {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("ALTER SYSTEM SET {setting}"))).execute(&admin).await?;
+        }
+        sqlx::query("SELECT pg_reload_conf()").execute(&admin).await?;
+        // The server takes the setting on its signal, read back once it holds
+        while sqlx::query_scalar::<_, String>("SELECT setting FROM pg_settings WHERE name = 'ssl'").fetch_one(&admin).await? != "on" {
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        let url = server.url("store", "sslmode=require&application_name=zirbana-trial-pool");
+        let workers = iter::repeat_with(|| Ok::<_, Failed>(Worker::open(opening(&url)?)?)).take(WORKERS).collect::<Result<Vec<_>, _>>()?;
+        let sends = Sender::new(pool.clone());
+        for index in 0..WORKERS {
+            sends.send("uploads", decoded(&format!(r#"{{"payload":{{"n":{index}}}}}"#))?).await?;
+        }
+        let polls = futures::future::join_all(workers.iter().map(|worker| worker.poll(true))).await;
+        let leased = polls.into_iter().map(|poll| Ok::<_, Failed>(work(Some(poll?))?.0)).collect::<Result<BTreeSet<_>, _>>()?.len();
+        let sessions = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT count(*), coalesce(bool_and(s.ssl), false) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.application_name = 'zirbana-trial-pool'",
+        )
+        .fetch_one(&admin)
+        .await?;
+        Ok((sessions, leased))
+    })
+    .await?;
+    assert_eq!(leased, WORKERS, "setup: each worker leased its own job at once");
+    assert!(matches!(sessions, (1..=4, true)), "decisions 306 and 639: {WORKERS} workers on one URL hold at most four sessions, each over TLS: {sessions:?}");
     Ok(())
 }
 

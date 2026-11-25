@@ -1,6 +1,7 @@
 //! The PostgreSQL store: the work schema of the worker's own, one SQL file in every database that names a queue or a stream, a queue's send,
-//! poll, complete, and schedule over it, a database's sends gathered into one statement, and the mover's steps between a source's outbox and a home: transfer, retirement, reopening after a
-//! home's restore, retention, and a stream's log.
+//! poll, complete, and schedule over it, a database's sends gathered into one statement, the one pool a process holds per database URL, and
+//! the mover's steps between a source's outbox and a home: transfer, retirement, reopening after a home's restore, retention, and a stream's
+//! log.
 //!
 //! The server's `clock_timestamp()` holds every lease, delay, and window, and the process clock a caller passes holds a handler's `timeout`, its
 //! renewals, and a shutdown's grace, as the memory store's does.
@@ -8,13 +9,15 @@
 use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
+use std::sync::PoisonError;
 
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::decisions::{Cron, Envelope, LEASE, Leases, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, Step, next, slot};
@@ -134,11 +137,9 @@ impl Postgres {
         if let Some(cancel) = self.leases.timed_out(now) {
             return Ok(Some(cancel));
         }
-        for (id, delivery) in self.leases.renewing(now) {
+        for (id, delivery, made) in self.leases.renewing(now) {
             let renewed = sqlx::query("SELECT zirbana.renew($1::uuid, $2::uuid, $3 * interval '1 microsecond')").bind(&id).bind(delivery).bind(micros(LEASE)?).execute(&self.pool).await;
-            if !held(renewed)? {
-                self.leases.forget(&id);
-            }
+            if held(renewed)? { self.leases.renewed(&id, made) } else { self.leases.forget(&id) }
         }
         self.leases.lapsed(now).for_each(drop);
         match self.leases.stop(now) {
@@ -186,6 +187,24 @@ impl Postgres {
     /// Starts at `now` the shutdown `asked` states, whose running work has its grace to finish, after which no poll hands out work, unless
     /// one started before.
     pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.leases.shutdown(asked, now); }
+
+    /// How long from `now` until a poll answers otherwise than it does at `now` with no lease taken, the server holding when a job grows
+    /// visible.
+    pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> { self.leases.due(now) }
+}
+
+/// The one pool of at most four sessions this process holds for the database `url` names, made at its first call on the runtime the caller
+/// entered, its sessions connecting at their first use, over TLS where the URL's `sslmode` asks for it (decisions 306 and 639).
+pub(crate) fn pool(url: &str) -> Result<PgPool, PostgresError> {
+    /// The pool of each database URL this process reached, shared by every worker on it.
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "Decision 639: one pool per URL is a fact of the process"))]
+    #[expect(clippy::disallowed_types, reason = "Decision 504: the `nonpoison` lock is a nightly feature, and no insert panics while it holds the lock")]
+    static POOLS: std::sync::Mutex<BTreeMap<String, PgPool>> = std::sync::Mutex::new(BTreeMap::new());
+    let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    match pools.entry(url.to_owned()) {
+        btree_map::Entry::Occupied(held) => Ok(held.get().clone()),
+        btree_map::Entry::Vacant(first) => Ok(first.insert(PgPoolOptions::new().max_connections(4).connect_lazy_with(url.parse()?)).clone()),
+    }
 }
 
 /// One send waiting for the statement that carries it, and where its id goes.

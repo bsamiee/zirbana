@@ -3,6 +3,7 @@
 //! Each call takes the clock as the value its caller passes, and nothing here reads a clock or starts a task; its leases are the ledger
 //! both stores share, and it is the server of their deadlines.
 
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -11,7 +12,7 @@ use std::collections::btree_map::Entry;
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 
-use crate::decisions::{Envelope, Leases, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Step, next};
+use crate::decisions::{Envelope, Leases, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Step, left, next};
 
 /// A queue held in memory, every message of it lost with it.
 #[derive(Debug)]
@@ -137,6 +138,14 @@ impl Memory {
     /// Starts at `now` the shutdown `asked` states, whose running work has its grace to finish, after which no poll hands out work, unless
     /// one started before.
     pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.leases.shutdown(asked, now); }
+
+    /// How long from `now` until a poll answers otherwise than it does at `now`: a lease's deadline, or a message no lease holds growing
+    /// visible.
+    pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> {
+        let waiting = self.queued.iter().filter(|(id, _)| !self.leases.holds(id));
+        let visible = waiting.filter_map(|(_, queued)| left(now, queued.visible.0, queued.visible.1));
+        iter::chain(self.leases.due(now), visible).min()
+    }
 
     /// The work of the dead place, each envelope at the attempt it died on.
     #[must_use]
