@@ -134,7 +134,8 @@ pub async fn solved(reach: Reach<'_>, app: &App<'_>) -> Result<String, DriverErr
             docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| DriverError::Registry { image: base.to_owned(), source })?;
         }
     }
-    let url = format!("git://{host}:{}/{}?ref={SNAPSHOTS}{}&checksum={}", served.port, served.path, snapshot.tree, snapshot.commit);
+    let fetched = if snapshot.submodules { "" } else { "&submodules=false" };
+    let url = format!("git://{host}:{}/{}?ref={SNAPSHOTS}{}&checksum={}{fetched}", served.port, served.path, snapshot.tree, snapshot.commit);
     let arguments = iter::chain([("SOURCE".to_owned(), url), ("SOURCE_DATE_EPOCH".to_owned(), snapshot.epoch.to_string())], env.clone());
     let labels =
         [("zirbana.tree", Some(snapshot.tree.to_string())), ("zirbana.build", Some(rebuild.to_owned())), ("org.opencontainers.image.revision", snapshot.revision.map(|revision| revision.to_string()))];
