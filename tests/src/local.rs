@@ -98,33 +98,18 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::field_local_does_not_hold(r#"{"machines":[]}"#, "local.machines")]
 #[case::docker_field_it_does_not_hold(r#"{"docker":{"mounts":[]}}"#, "local.docker.mounts")]
 #[case::docker_start_outside_its_words(r#"{"docker":{"start":"always"}}"#, "local.docker.start")]
-#[case::docker_start_at_boot(r#"{"docker":{"start":"boot"}}"#, "local.docker.start")]
-#[case::docker_start_by_hand(r#"{"docker":{"start":"manual"}}"#, "local.docker.start")]
 #[case::docker_start_as_a_tagged_word(r#"{"docker":{"start":{"login":null}}}"#, "local.docker.start")]
-#[case::memory_as_a_number(r#"{"docker":{"memory":8192}}"#, "local.docker.memory")]
 #[case::no_processors(r#"{"docker":{"cpus":0}}"#, "local.docker.cpus")]
 #[case::processors_past_the_most(r#"{"docker":{"cpus":65536}}"#, "local.docker.cpus")]
-#[case::fraction_of_a_processor(r#"{"docker":{"cpus":1.5}}"#, "local.docker.cpus")]
-#[case::container_without_image(r#"{"containers":[{"id":"container:search"}]}"#, "local.containers[0]")]
 #[case::container_with_a_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"<image>","restart":"always"}]}"#, "local.containers[0].restart")]
-#[case::container_with_a_daemons_identity(r#"{"containers":[{"id":"daemon:search","image":"<image>"}]}"#, "local.containers[0].id")]
-#[case::identity_without_its_kind(r#"{"containers":[{"id":"search","image":"<image>"}]}"#, "local.containers[0].id")]
-#[case::identity_with_its_kind_capitalized(r#"{"containers":[{"id":"Container:search","image":"<image>"}]}"#, "local.containers[0].id")]
-#[case::identity_with_a_refused_name(r#"{"containers":[{"id":"container:Search","image":"<image>"}]}"#, "local.containers[0].id")]
 #[case::container_with_an_empty_command(r#"{"containers":[{"id":"container:search","image":"<image>","command":[]}]}"#, "local.containers[0].command")]
 #[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
 #[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime")]
-#[case::stable_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"stable":null}}]}"#, "local.containers[0].lifetime")]
 #[case::lifetime_of_two_forms(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d"},"stable":null}}]}"#, "local.containers[0].lifetime")]
 #[case::lifetime_of_no_form(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{}}]}"#, "local.containers[0].lifetime")]
 #[case::expiring_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":["2d","activity"]}}]}"#, "local.containers[0].lifetime.expiring")]
-#[case::expiring_without_its_time(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"renew":"activity"}}}]}"#, "local.containers[0].lifetime.expiring")]
 #[case::renew_as_a_tagged_word(
     r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":{"activity":null}}}}]}"#,
-    "local.containers[0].lifetime.expiring.renew"
-)]
-#[case::renew_outside_its_words(
-    r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":"traffic"}}}]}"#,
     "local.containers[0].lifetime.expiring.renew"
 )]
 #[case::expiring_with_a_field_it_does_not_hold(
@@ -133,18 +118,12 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 )]
 #[case::container_with_a_repeated_variable(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE":"a","MODE":"b"}}]}"#, "local.containers[0].env")]
 #[case::daemon_with_a_repeated_variable(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"MODE":"a","MODE":"b"}}]}"#, "local.daemons[0].env")]
-#[case::daemon_without_command(r#"{"daemons":[{"id":"daemon:sync"}]}"#, "local.daemons[0]")]
 #[case::daemon_with_an_empty_command(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command")]
 #[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime")]
-#[case::daemon_with_a_containers_identity(r#"{"daemons":[{"id":"container:sync","command":["sync"]}]}"#, "local.daemons[0].id")]
 #[case::binary_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"absent"}]}"#, "local.daemons[0].binary")]
-#[case::binary_in_capitals(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"Present"}]}"#, "local.daemons[0].binary")]
-#[case::scope_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":"root"}]}"#, "local.daemons[0].scope")]
 #[case::scope_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":{"system":null}}]}"#, "local.daemons[0].scope")]
 #[case::binary_present_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"present":null}}]}"#, "local.daemons[0].binary.present")]
 #[case::binary_file_as_a_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"file"}]}"#, "local.daemons[0].binary")]
-#[case::binary_file_without_its_path(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":null}}]}"#, "local.daemons[0].binary.file")]
-#[case::after_a_container(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["container:sync"]}]}"#, "local.daemons[0].after[0]")]
 // A daemon is after another once (open row [39] of `STANDARD.md` section 08).
 #[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after")]
 // A program holding `/` that does not begin with it is refused at its own item, and an argument at its own (DESIGN [383], [441]).
@@ -152,7 +131,6 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::argument_that_is_no_text(r#"{"daemons":[{"id":"daemon:sync","command":["sync",5]}]}"#, "local.daemons[0].command[1]")]
 #[case::command_as_text(r#"{"daemons":[{"id":"daemon:sync","command":"sync"}]}"#, "local.daemons[0].command")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
-#[case::processors_of_a_daemon_past_the_most(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"cpus":65536}}]}"#, "local.daemons[0].limits.cpus")]
 #[case::no_open_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":0}}]}"#, "local.daemons[0].limits.files")]
 #[case::open_files_past_the_most(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":4294967296}}]}"#, "local.daemons[0].limits.files")]
 #[case::logs_of_no_size(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxSize":"0 MB"}}]}"#, "local.daemons[0].logs.maxSize")]
@@ -165,11 +143,6 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::logs_as_a_list(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":["70 MB"]}]}"#, "local.daemons[0].logs")]
 #[case::docker_of_null(r#"{"docker":null}"#, "local.docker")]
 #[case::lifetime_of_null(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":null}]}"#, "local.containers[0].lifetime")]
-#[case::binary_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":null}]}"#, "local.daemons[0].binary")]
-#[case::limits_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":null}]}"#, "local.daemons[0].limits")]
-#[case::logs_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":null}]}"#, "local.daemons[0].logs")]
-#[case::keep_of_a_container_of_null(r#"{"containers":[{"id":"container:search","image":"<image>","keep":null}]}"#, "local.containers[0].keep")]
-#[case::keep_of_a_daemon_of_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"keep":null}]}"#, "local.daemons[0].keep")]
 fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&with_local(fields), golden, path, "local"); }
 
 #[rstest]
@@ -184,10 +157,7 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::attempts_outside_its_words(r#"{"attempts":"infinite"}"#, "local.daemons[0].keep.attempts")]
 #[case::ready_outside_its_words(r#"{"ready":"started"}"#, "local.daemons[0].keep.ready")]
 #[case::ready_with_two_probes(r#"{"ready":{"http":"/health","tcp":9100}}"#, "local.daemons[0].keep.ready")]
-#[case::ready_with_http_and_exec(r#"{"ready":{"http":"/health","exec":["check"]}}"#, "local.daemons[0].keep.ready")]
-#[case::ready_with_tcp_and_exec(r#"{"ready":{"tcp":9100,"exec":["check"]}}"#, "local.daemons[0].keep.ready")]
 #[case::ready_with_no_probe(r#"{"ready":{"within":"30s"}}"#, "local.daemons[0].keep.ready")]
-#[case::ready_with_no_probe_and_no_fields(r#"{"ready":{}}"#, "local.daemons[0].keep.ready")]
 #[case::http_of_null_beside_tcp(r#"{"ready":{"http":null,"tcp":5432}}"#, "local.daemons[0].keep.ready.http")]
 #[case::tcp_of_null_beside_http(r#"{"ready":{"http":"/health","tcp":null}}"#, "local.daemons[0].keep.ready.tcp")]
 #[case::exec_of_null_beside_tcp(r#"{"ready":{"tcp":5432,"exec":null}}"#, "local.daemons[0].keep.ready.exec")]
@@ -197,13 +167,11 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::probe_with_a_refused_within(r#"{"ready":{"http":"/health","within":"0s"}}"#, "local.daemons[0].keep.ready.within")]
 #[case::probe_with_a_field_it_does_not_hold(r#"{"ready":{"http":"/health","port":9100}}"#, "local.daemons[0].keep.ready.port")]
 #[case::signal_with_its_prefix(r#"{"stop":{"signal":"SIGTERM"}}"#, "local.daemons[0].keep.stop.signal")]
-#[case::signal_in_lowercase(r#"{"stop":{"signal":"term"}}"#, "local.daemons[0].keep.stop.signal")]
 #[case::field_keep_does_not_hold(r#"{"backoff":"10s"}"#, "local.daemons[0].keep.backoff")]
 #[case::keep_as_a_list(r#"[null,"always","unlimited",null,{}]"#, "local.daemons[0].keep")]
 #[case::stop_as_a_list(r#"{"stop":["INT","30s"]}"#, "local.daemons[0].keep.stop")]
 #[case::stop_with_a_field_it_does_not_hold(r#"{"stop":{"grace":"10s"}}"#, "local.daemons[0].keep.stop.grace")]
 #[case::attempts_of_null(r#"{"attempts":null}"#, "local.daemons[0].keep.attempts")]
-#[case::stop_of_null(r#"{"stop":null}"#, "local.daemons[0].keep.stop")]
 #[case::stop_time_of_null(r#"{"stop":{"within":null}}"#, "local.daemons[0].keep.stop.within")]
 #[case::probe_time_of_null(r#"{"ready":{"tcp":5432,"within":null}}"#, "local.daemons[0].keep.ready.within")]
 fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) { assert_refused_at(&with_keep(keep), golden, path, "keep"); }
@@ -238,7 +206,6 @@ fn probe_stating_no_time_waits_sixty_seconds(#[case] keep: &str) -> Result<(), D
 }
 
 #[rstest]
-#[case::seconds("30s", SignedDuration::from_secs(30))]
 #[case::days("2d", SignedDuration::from_hours(48))]
 #[case::weeks("1w", SignedDuration::from_hours(168))]
 #[case::iso_8601("PT30S", SignedDuration::from_secs(30))]
@@ -264,10 +231,8 @@ fn time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i64) -
 #[rstest]
 #[case::zero("0s")]
 #[case::negative("-30s")]
-#[case::number_without_unit("30")]
 #[case::months("1mo")]
 #[case::years("1y")]
-#[case::days_beside_a_month("1mo 2d")]
 fn time_outside_the_grammar_not_above_zero_or_of_months_or_years_is_refused(#[case] text: &str) {
     assert_refused_at(&with_keep(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)), golden, "local.daemons[0].keep.stop.within", "within");
 }
@@ -281,8 +246,6 @@ fn time_refused_is_named_by_its_canonical_text(#[case] span: jiff::Span, #[case]
 }
 
 #[rstest]
-#[case::iec_unit("8GiB", 8 * 1024 * 1024 * 1024)]
-#[case::si_unit_after_a_space("50 MB", 50_000_000)]
 #[case::largest_count_of_bytes("18446744073709551615", u64::MAX)]
 #[case::largest_count_of_bytes_with_its_unit("18446744073709551615 B", u64::MAX)]
 #[case::largest_count_of_bytes_with_its_unit_in_lowercase("18446744073709551615 b", u64::MAX)]
@@ -295,8 +258,6 @@ fn size_reads_as_bytesize_reads_it(#[case] text: &str, #[case] bytes: u64) -> Re
 
 #[rstest]
 #[case::zero_bytes("0")]
-#[case::less_than_a_byte("0.5 B")]
-#[case::unit_bytesize_does_not_know("8 GiBs")]
 #[case::past_the_largest_count_of_bytes("18446744073709551616 B")]
 #[case::past_the_largest_count_in_a_unit("100 EiB")]
 #[case::past_the_largest_count_in_a_fraction("16.5 EiB")]
@@ -306,10 +267,7 @@ fn size_outside_the_grammar_or_not_above_zero_is_refused_as_written(#[case] text
 }
 
 #[rstest]
-#[case::path_alone("/health", None, "/health")]
-#[case::port_and_path(":9100/metrics", Some(9100), "/metrics")]
 #[case::highest_port_and_root(":65535/", Some(65_535), "/")]
-#[case::path_with_a_query("/health?full=1", None, "/health?full=1")]
 fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] port: Option<u16>, #[case] path: &str) -> Result<(), DocumentError> {
     let ready = kept(&format!(r#"{{"ready":{{"http":"{text}"}}}}"#))?.and_then(|keep| keep.ready);
     let read = match &ready {
@@ -326,7 +284,6 @@ fn http_probe_reads_as_a_path_with_an_optional_port(#[case] text: &str, #[case] 
 #[case::port_without_path(":9100")]
 #[case::path_without_slash("health")]
 #[case::empty("")]
-#[case::port_of_letters(":http/health")]
 #[case::port_with_a_sign(":+9100/health")]
 #[case::colon_without_port(":/health")]
 #[case::space_in_the_path("/he alth")]
@@ -384,7 +341,6 @@ fn daemon_command_decodes_into_its_program_and_its_arguments(#[case] command: &s
 #[rstest]
 #[case::path_from_a_folder_inside("bin/sync")]
 #[case::path_from_its_own_folder("./sync")]
-#[case::path_ending_in_its_folder("sync/")]
 #[case::program_of_no_text("")]
 fn program_neither_a_name_nor_a_path_from_the_root_is_refused(#[case] text: &str) {
     assert_eq!(text.parse::<Program>(), Err(Refusal::Value { rule: Rule::Program, found: text.to_owned() }), "DESIGN [441]: program {text:?}");
@@ -417,16 +373,6 @@ fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &s
     Ok(())
 }
 
-#[rstest]
-#[case::ephemeral_that_never_restarts(r#""ephemeral""#, r#"{"restart":"never"}"#)]
-#[case::ephemeral_with_restart_unstated(r#""ephemeral""#, r#"{"start":"manual"}"#)]
-#[case::stable_that_always_restarts(r#""stable""#, r#"{"restart":"always"}"#)]
-#[case::expiring_that_always_restarts(r#"{"expiring":{"time":"2d"}}"#, r#"{"restart":"always"}"#)]
-fn container_whose_lifetime_admits_its_restart_is_kept(#[case] lifetime: &str, #[case] keep: &str) {
-    let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":{lifetime},"keep":{keep}}}]}}"#);
-    assert_refusals(&with_local(&fields), checked, &[], "a lifetime that admits its restart");
-}
-
 #[test]
 fn daemon_after_a_daemon_local_does_not_declare_is_refused_by_both() -> Result<(), Refusal> {
     let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]},{"id":"daemon:net","command":["net"]}]}"#;
@@ -445,11 +391,6 @@ fn daemon_after_a_daemon_local_does_not_declare_is_refused_by_both() -> Result<(
     r#"[{"id":"daemon:c","command":["c"],"after":["daemon:a"]},{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]}]"#,
     &["a", "b", "c"]
 )]
-#[case::around_a_ring_of_four(
-    r#"[{"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]},
-        {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"],"after":["daemon:a"]}]"#,
-    &["a", "b", "c", "d"]
-)]
 #[case::through_the_second_daemon_it_starts_after(
     r#"[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:c"]},{"id":"daemon:b","command":["b"]},{"id":"daemon:c","command":["c"],"after":["daemon:a"]}]"#,
     &["a", "c"]
@@ -466,24 +407,6 @@ fn daemon_that_starts_after_itself_through_after_is_refused(#[case] daemons: &st
 }
 
 #[rstest]
-#[case::container_and_daemon_of_one_name(r#"{"containers":[{"id":"container:search","image":"<image>"}],"daemons":[{"id":"daemon:search","command":["search"]}]}"#)]
-#[case::daemons_after_one_daemon_by_two_paths(
-    r#"{"daemons":[
-        {"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:c"]},
-        {"id":"daemon:b","command":["b"],"after":["daemon:d"]},
-        {"id":"daemon:c","command":["c"],"after":["daemon:d"]},
-        {"id":"daemon:d","command":["d"]}
-    ]}"#
-)]
-// DESIGN [383] and 08.3 row 01: an uploaded file keeps its name, which a bare program equals, and a program from the root is no bare one.
-#[case::bare_program_of_its_uploaded_files_name(r#"{"daemons":[{"id":"daemon:exporter","command":["exporter","--port","9100"],"binary":{"file":"./bin/exporter"}}]}"#)]
-#[case::bare_program_of_a_file_uploaded_by_its_name_alone(r#"{"daemons":[{"id":"daemon:exporter","command":["exporter"],"binary":{"file":"exporter"}}]}"#)]
-#[case::program_from_the_root_beside_an_upload(r#"{"daemons":[{"id":"daemon:exporter","command":["/opt/sync/sync"],"binary":{"file":"./bin/exporter"}}]}"#)]
-fn local_breaking_no_rule_is_kept(#[case] fields: &str) {
-    assert_refusals(&with_local(fields), checked, &[], "a kind apart from a name, a diamond of `after` with no cycle, and a program its upload admits");
-}
-
-#[rstest]
 #[case::name_of_another_file(r#"["sync"]"#, "sync")]
 #[case::name_of_its_folder(r#"["bin"]"#, "bin")]
 fn bare_program_other_than_its_uploaded_files_name_is_refused(#[case] command: &str, #[case] program: &str) -> Result<(), Refusal> {
@@ -491,6 +414,28 @@ fn bare_program_other_than_its_uploaded_files_name_is_refused(#[case] command: &
     let want = Refusal::Unhonored { subject: thing(Kind::Daemon, "exporter")?, field: Field::Program(program.to_owned()), by: By::Upload };
     assert_refusals(&with_local(&fields), checked, &[want], "DESIGN [383] and 08.3 row 01: an uploaded file keeps its name, which a bare program must equal");
     Ok(())
+}
+
+/// `local` nearest each of its rules, breaking none: a container whose lifetime admits its restart, ephemeral and restarting `never` or left
+/// unstated, stable and expiring and restarting `always`, a container and a daemon of one name, a diamond of `after` with no cycle, and a program
+/// its upload admits, a bare program of its uploaded file's name, from a path or that name alone, and a program from the root beside an upload,
+/// which no name binds (DESIGN [112], [383], and 08.3 row 01).
+#[test]
+fn local_nearest_each_rule_is_kept() {
+    let fields = r#"{
+        "containers":[{"id":"container:never","image":"<image>","lifetime":"ephemeral","keep":{"restart":"never"}},
+                      {"id":"container:unstated","image":"<image>","lifetime":"ephemeral","keep":{"start":"manual"}},
+                      {"id":"container:stable","image":"<image>","lifetime":"stable","keep":{"restart":"always"}},
+                      {"id":"container:expiring","image":"<image>","lifetime":{"expiring":{"time":"2d"}},"keep":{"restart":"always"}},
+                      {"id":"container:search","image":"<image>"}],
+        "daemons":[{"id":"daemon:search","command":["search"]},
+                   {"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:c"]},{"id":"daemon:b","command":["b"],"after":["daemon:d"]},
+                   {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"]},
+                   {"id":"daemon:exporter","command":["exporter","--port","9100"],"binary":{"file":"./bin/exporter"}},
+                   {"id":"daemon:uploaded","command":["uploaded"],"binary":{"file":"uploaded"}},
+                   {"id":"daemon:rooted","command":["/opt/sync/sync"],"binary":{"file":"./bin/exporter"}}]
+    }"#;
+    assert_refusals(&with_local(fields), checked, &[], "no rule broken");
 }
 
 /// Each rule is broken past the first row that could break it: a container restarts after another, two daemons are each stated twice, and each

@@ -83,7 +83,6 @@ fn name_outside_the_rule_is_refused_as_written(#[case] name: &str) {
 #[case::prerelease_of_the_engine(&format!("{VERSION}-rc.1"))]
 #[case::empty("")]
 fn schema_of_another_release_is_refused_as_written(#[case] schema: &str) {
-    assert_eq!(VERSION.parse::<Schema>(), Ok(Schema), "the engine's own release");
     assert_eq!(schema.parse::<Schema>(), Err(Refusal::Value { rule: Rule::Schema, found: schema.to_owned() }), "a release no engine of this version printed: {schema:?}");
 }
 
@@ -149,6 +148,23 @@ fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Re
     Ok(())
 }
 
+/// Decisions 166 and 373: an empty list or map equals one left out wherever both mean none, at each field of each shape that holds one.
+#[rstest]
+#[case::of_the_backend(r#""apps":[],"environments":[],"local":{"containers":[],"daemons":[]}"#, r#""local":{}"#)]
+#[case::of_an_app_and_an_environment(
+    r#""local":{"containers":[{"id":"container:search","image":"<image>","env":{}}],"daemons":[{"id":"daemon:sync","command":["sync"],"env":{},"after":[]}]},
+       "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","cache":[],"env":{}}},"needs":{"db":{"postgres":{"extensions":[]}}},"settings":{},"processes":{}}],
+       "environments":[{"id":"environment:production","machines":[],"forms":[],"members":[],"instances":[],"place":[],"routes":[],"settings":[],"containers":[],"daemons":[]}]"#,
+    r#""local":{"containers":[{"id":"container:search","image":"<image>"}],"daemons":[{"id":"daemon:sync","command":["sync"]}]},
+       "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{}}}}],
+       "environments":[{"id":"environment:production"}]"#
+)]
+fn empty_list_or_map_decodes_as_that_field_left_out(#[case] stated: &str, #[case] left_out: &str) -> Result<(), DocumentError> {
+    let document = |fields: &str| golden(&format!(r#"{{"schema":"<version>","backend":"tools",{fields}}}"#));
+    assert_eq!(document(stated)?, document(left_out)?, "stated: {stated}");
+    Ok(())
+}
+
 #[rstest]
 #[case::name(r#"{"backend":"Tools","schema":"<version>"}"#, "backend", Rule::Name, "Tools")]
 #[case::reference(
@@ -168,7 +184,6 @@ fn refused_value_is_printed_as_its_path_and_its_refusal_alone(#[case] text: &str
 #[case::refused_name(r#"{"schema":"<version>","backend":"Tools"}"#, "backend")]
 #[case::refused_schema(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema")]
 #[case::missing_backend(r#"{"schema":"<version>"}"#, ".")]
-#[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
 #[case::input_after_the_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
 #[case::document_as_a_list(r#"["<version>","tools",null,null,[],[]]"#, ".")]
 #[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local")]

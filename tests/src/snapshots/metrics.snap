@@ -231,14 +231,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 24,
-    "lines": 11998,
-    "wide_lines": 858,
+    "lines": 11410,
+    "wide_lines": 798,
     "structs": 4,
     "enums": 14,
     "variants": 65,
     "traits": 0,
     "aliases": 8,
-    "functions": 723,
+    "functions": 685,
     "long_functions": 1,
     "long_files": 13,
     "public": 0
