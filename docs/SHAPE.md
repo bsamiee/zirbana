@@ -166,7 +166,7 @@ environment('production', {
 
 ```typescript
 // apps/portfolio/app.ts
-import { app, bucket, cache, kv, node, postgres, queue, secret, setting, stream } from 'zirbana';
+import { app, bucket, cache, kv, node, postgres, queue, receive, secret, setting, stream } from 'zirbana';
 
 export const uploads = queue('uploads', { retention: '7d' });
 
@@ -174,13 +174,24 @@ export const portfolio = app('portfolio', node('./apps/portfolio'), {
     needs: {
         db: postgres({ extensions: ['vector'], structure: './sql' }),
         files: bucket({ public: true, cors: ['https://<domain>'], expire: '30d', versions: true }),
-        cache: cache(), sessions: kv(), events: stream({ retention: '3d' }), jobs: queue(), uploads,
+        cache: cache(), sessions: kv(), events: stream({ retention: '3d' }), jobs: queue(), uploads: receive(uploads),
     },
     settings: { logLevel: setting('info'), stripeKey: secret() },
     processes: {
         web: { entry: 'dist/server.js', port: 3000 },
         work: { entry: 'dist/work.js', replicas: 2 },
     },
+});
+```
+
+Apps with more than one PostgreSQL request name, per received queue, the request its handlers commit in:
+
+```typescript
+// apps/billing/app.ts: invoices commit in the ledger, imports in the warehouse
+const ledger = postgres({ structure: './sql/ledger' });
+const warehouse = postgres({ structure: './sql/warehouse' });
+export const billing = app('billing', node('./apps/billing'), {
+    needs: { ledger, warehouse, invoices: receive(invoices, { database: ledger }), imports: queue({ database: warehouse }) },
 });
 ```
 
@@ -216,15 +227,19 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - An unnamed request under `needs` is private to its app, and its id is `<app>.<key>` (`portfolio.db`)
 - A named request (`queue('uploads')`) belongs to the backend, and a second app shares it by passing that same value
 - One name declared twice with different options fails at check, and a request takes no type argument
+- Named queues have one receiver, the app whose `needs` holds `receive(<queue>)`, and every other app naming one sends to it
+- Private queues are received by their own app
+- `database` on `receive(<queue>, { database })` or a private `queue({ database })` names the PostgreSQL request a queue's work commits in
 - `structure` of a `postgres` request names a folder of SQL in that app's folder, which states the wanted structure of its database
 - `structure` takes `{ folder, allow }` where a change that loses data is wanted: `allow` lists hazard kinds in the diff tool's own words, as a committed value
 - `bucket` takes `public`, `cors`, `expire`, and `versions`, which the engine sets with its own admin rights, and an app's key changes none of them
 - `public: true` lets anyone read each object at its address with no key, while listing and writing stay signed
 - `cors` lists the origins a browser sends from, `expire` is a time in whole days after which an object is deleted, and `versions: true` keeps each version of an object
 - Fields a hosting form cannot honor are refused at planning by name, as `public` and `versions` are under R2
+- Streams are logs, each in a database of its own on the environment's PostgreSQL instance, within a share of its volume the engine derives
 - `retention` of a `stream` request states how long its entries are kept, 7 days by default, and a worker that falls further behind loses what it did not read
 - `kv()` requests key-value data that is kept and never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
-- `kv()` data sits on a server of its own, so no stream and no cache shares its memory, and a write past its limit is refused and never evicts a kept key
+- Each `kv()` request sits on a server of its own that no other request shares, and a write past its limit is refused and never evicts a kept key
 - `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
 - `replicas` of a process row is how many copies run in total, with a default of one, and under `'machine'` of one per machine its `place` rows name
 - A process with no `port` receives the same connection values and no route
@@ -516,12 +531,14 @@ Fields of a worker:
 
 - The worker library is its own package: `@zirbana/worker` on npm, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` on NuGet
 - It depends on nothing else of this product, and its link to a backend is plain data
-- Links of a queue or a stream are `{ store, url, name }`, read from their variables or from generated code, and `store` is the member's word
+- Links of a queue or a stream are `{ store, url, name }`, read from their variables or from generated code, and `store` is `postgres`
+- `url` of a queue names its home for its receiver and for a sender with no PostgreSQL request, and the sender's own database for any other
 - `queue` takes that value, and `queue({ store: 'postgres', url: '<address>', name: 'uploads' })` states it in a program with no backend
 - A queue's SQL is installed by the engine in a backend, and by the library's own `install` call in a program with no backend
 - A payload type is stated where each language wraps a queue, with JSON on the wire, and no schema crosses languages
 - `send` takes a dedup key (`key`) and a `delay`, and `retention` of a queue request states how long finished and dead work is kept, 7 days by default
-- With the default store, sending is one SQL function, `pgmq.send`, or this product's own where a `key` is stated, and a process can send without the library, inside its own transaction
+- Sending is `zirbana.send`, one SQL function of this product's own, so a process can send without the library, inside its own transaction
+- `key` of a send merges it into the waiting job that holds that key, at the queue's home
 - `timeout` is cooperative: it reaches a handler as its language's own cancellation, lease renewal stops when it passes, and the old handler can still be running
 - A handler completes its work, asks for a retry after a delay, or fails it without retry
 - Planned and undrawn: priority, bulk send, redrive of dead work, and a cron time zone with catch-up
@@ -537,18 +554,19 @@ One builder serves every kind of worker. What differs is one field, `source`:
 |  [03]   | `schedule` | Times, each one a message of the queue it names         | A cron expression and that queue, as `into` | Each time slot enqueued once, however many copies run                                         |
 
 - `memory()` returns a queue with no store: the same fields and promises with no durability, for tests and for a program with no backend
-- One worker reads one queue in one program, and a second worker on that queue is refused by name
+- One worker reads one queue in one program, a second worker on that queue is refused by name, and so is a worker over a queue another app receives
 - `schedule(cron, { into })` enqueues into a queue that belongs to its worker alone, deduplicated per time slot by the store
 - A cron expression is read in UTC
 - A schedule over a `memory()` queue fires inside one process alone, and its promise says so
-- A stream worker's name is its consumer group, its position is kept in the store under that name, and a lease key in the store allows one reader
+- A stream worker's group is its app and its name, and its position and its lease sit in rows of the stream's database, the lease allowing one reader
 - `from` of a stream states where a new worker name begins reading: `'start'` or `'end'`
 - `concurrency` above one on a `stream` source is refused
 - Under replicas a `queue` lease is per message, a schedule slot is enqueued once, and all but one replica of a stream worker idle on its lease
 - Those rules make a worker correct under replicas with no knowledge of replicas, on a machine and in a cluster alike
 - An option a member cannot honor is refused by name
 - A webhook is a route of the app's own server that calls `send`, and no source listens for HTTP
-- Durable multi-step work (each finished step saved) is a further source of this one builder, outside the first build
+- Durable multi-step work enters the first build as `ctx.step`, `ctx.sleep`, `ctx.wait`, and `ctx.key` of a handler's context, each finished step saved
+- `zirbana.step` saves a step in app SQL, and `emit` wakes a waiting run as `send` enqueues
 
 Where a worker runs is a second choice, and handlers never change with it:
 
@@ -564,7 +582,8 @@ What a consumer never writes, since the library's core holds it once for every l
 - Shutdown in two phases that finishes work in progress within a grace period when a process is told to stop
 - Limits on how much runs at once, and time limits per handler
 - Trace context: each message holds `traceparent`, and each language's layer opens its span through that language's own OpenTelemetry API
-- Which product serves a queue or a stream: PostgreSQL, Valkey, or a vendor's service each answer one value
+- Which product serves a queue or a stream: PostgreSQL on a machine or at a vendor answers one value
+- Transfer between databases and retention, which the mover runs, a derived process of the environment
 
 How it meets a backend, with neither side knowing the other's logic:
 - A process row states that a process exists, and nothing of a worker's schedule, queue, or stream reaches a deploy
