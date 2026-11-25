@@ -4,6 +4,7 @@
 
 mod access;
 mod apps;
+mod bases;
 mod catalog;
 mod deadline;
 mod docker;

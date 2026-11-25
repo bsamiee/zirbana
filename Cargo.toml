@@ -125,6 +125,12 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 
 rand = { version = "0.10.4", default-features = false, features = ["alloc"] } # Passwords and keys drawn from a random source the caller passes: 32 letters and digits, or 32 bytes
 
+# --- [MANIFESTS]
+
+glob         = { version = "0.3.4", default-features = false }                            # Member patterns of a Cargo workspace, matched as Cargo matches them
+serde-saphyr = { version = "3.0.0-rc.1", default-features = false, features = ["deserialize"] } # `pnpm-lock.yaml` and its two documents, decoded into the importers it links
+toml         = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] } # Cargo manifests, decoded into the members and path dependencies they state
+
 # --- [HASH]
 
 hex         = { version = "0.4.3", default-features = false, features = ["alloc"] } # Lowercase hex text of a config hash

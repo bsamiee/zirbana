@@ -1,0 +1,16 @@
+FROM scratch AS src
+ARG SOURCE
+ADD ${SOURCE} /
+FROM public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2 AS build
+WORKDIR /repo
+COPY --from=src ["Cargo.lock", "/repo/Cargo.lock"]
+COPY --from=src ["Cargo.toml", "/repo/Cargo.toml"]
+COPY --from=src ["apps/viewer/Cargo.toml", "/repo/apps/viewer/Cargo.toml"]
+COPY --from=src [".", "/repo"]
+COPY <<'ZIRBANA' /repo/apps/viewer/src/backend/mod.rs
+pub const PROOF: u8 = 7;
+ZIRBANA
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git --mount=type=cache,target=/target --mount=type=cache,target=/repo/apps/viewer/dist ["trunk","build","--release"]
+FROM public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+WORKDIR /app
+COPY --from=build /repo/apps/viewer .
