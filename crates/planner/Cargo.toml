@@ -9,6 +9,7 @@ publish = false
 bollard-stubs.workspace = true
 derive_more.workspace = true
 hex.workspace = true
+itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 quick-xml.workspace = true

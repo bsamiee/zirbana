@@ -20,7 +20,6 @@ use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use nonempty_collections::NEVec;
-use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
 use zirbana_planner::deadline::RenewalError;
@@ -162,21 +161,19 @@ pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError>
 }
 
 /// A call on an object Docker answers 404, which finds the object gone already, as a container with `AutoRemove` is once it stops.
-fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, Error> {
+pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, Error> {
     match call {
         Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(None),
         call => call.map(Some),
     }
 }
 
-/// Writes each warning Docker answered a create of `name` with to the engine's stderr, and fails nothing by it, since Colima's Docker warns of
-/// each image mount it serves, and a field a guest system lacks is refused at planning by name (`DESIGN.md` section 07.1).
-async fn warned(name: &str, warnings: impl IntoIterator<Item = String>) -> io::Result<()> {
-    let mut stderr = tokio::io::stderr();
+/// Logs each warning Docker answered a create of `name` with as an event at warn, and fails nothing by it, since Colima's Docker warns of each
+/// image mount it serves, and a field a guest system lacks is refused at planning by name (`DESIGN.md` section 07.1).
+fn warned(name: &str, warnings: impl IntoIterator<Item = String>) {
     for warning in warnings.into_iter().filter(|warning| !warning.is_empty()) {
-        stderr.write_all(format!("warning: Docker created `{name}`: {warning}\n").as_bytes()).await?;
+        tracing::warn!(name, warning, "Docker warned of a create");
     }
-    Ok(())
 }
 
 /// Carries out one change of a plan of `local` from the planner's own value, its bodies sent as the planner wrote them (decision 428), with each
@@ -187,7 +184,7 @@ async fn warned(name: &str, warnings: impl IntoIterator<Item = String>) -> io::R
 /// A recreate follows Compose's order: the new container is created as `<id12>_<name>` beside the old, which is stopped, removed, and replaced
 /// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout (decision 403). A removal ends
 /// once Docker holds the container no more, an ephemeral one that runs among them (decision 406), and a container gone since `plan`, as `AutoRemove`
-/// removes one, is removed already and created under its name. Each create prints Docker's warnings and fails on none. A container `apply` starts
+/// removes one, is removed already and created under its name. Each create logs Docker's warnings and fails on none. A container `apply` starts
 /// is gated on its `ready` before its change ends (decision 411).
 pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<DriverError>> {
     // Docker removes a running container with `AutoRemove` itself once it stops, and a wait for `removed` ends when it is gone.
@@ -209,7 +206,8 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
     let created = async |name: &str, wanted: &Wanted| -> Result<(), DriverError> {
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         let ContainerCreateResponse { id: _, warnings } = docker.create_container(Some(options), wanted.body.clone()).await?;
-        Ok(warned(name, warnings).await?)
+        warned(name, warnings);
+        Ok(())
     };
     let started = async |wanted: &Wanted| -> Result<(), NEVec<DriverError>> {
         if wanted.started {
@@ -232,7 +230,8 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
         Change::CreateNetwork(network) => {
             let name = network.name.clone();
             let NetworkCreateResponse { id: _, warning } = docker.create_network(network).await.map_err(DriverError::from)?;
-            Ok(warned(&name, [warning]).await.map_err(DriverError::from)?)
+            warned(&name, [warning]);
+            Ok(())
         }
         Change::RemoveNetwork { name } => Ok(docker.remove_network(&name).await.map_err(DriverError::from)?),
         Change::Create(wanted) => {

@@ -1,39 +1,96 @@
 //! The engine: one program holding every piece of logic, with a command line.
 
-#![feature(error_reporter, exit_status_error, try_blocks)]
+#![feature(closure_lifetime_binder, error_reporter, exit_status_error, try_blocks)]
 
 use core::fmt;
 use core::num::NonZero;
 use std::error::Report;
+use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::process::ExitStatusError;
 
 use clap::Parser;
+use clap_verbosity_flag::{Verbosity, WarnLevel};
+use itertools::Itertools as _;
+use jsonrpsee_types::ErrorObjectOwned;
 use nonempty_collections::NEVec;
 use sysexits::ExitCode;
+use tokio_util::codec::LinesCodecError;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::ParseError;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::colima::GuestError;
 use zirbana_drivers::supervisor::JobError;
+use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::HeldError;
+use zirbana_types::Name;
 
 mod commands;
 
 /// Makes real systems match a backend's definition, and keeps them matched.
 #[derive(Debug, Parser)]
 #[command(version)]
+struct Arguments {
+    #[command(subcommand)]
+    command: Command,
+    #[command(flatten)]
+    verbosity: Verbosity<WarnLevel>,
+    /// Filter directives of the events written to stderr, which replace the level `-v` and `-q` set
+    #[arg(long, env = "ZIRBANA_LOG", hide = true, global = true)]
+    log: Option<String>,
+}
+
+/// Each command of the engine.
+#[derive(Debug, clap::Subcommand)]
 enum Command {
     /// Prints the document the definition in this directory produces
     Emit,
-    /// Prints what an apply of `local` would change on this computer, and changes nothing
-    Plan(commands::plan::Options),
-    /// Makes `local` on this computer match the definition in this directory, printing its plan first
-    Apply(commands::plan::Host),
+    /// Prints what an apply of an environment would change, and changes nothing: of `local`, on this computer, and of another, what runs on which
+    /// machine
+    Plan {
+        /// The environment, `local` where none is named
+        #[arg(default_value = "local")]
+        environment: Name,
+        /// Prints the plan as JSON, for a program to read
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        host: Host,
+    },
+    /// Makes an environment match the definition in this directory, printing its plan first: `local` on this computer
+    Apply {
+        /// The environment, `local` where none is named
+        #[arg(default_value = "local")]
+        environment: Name,
+        /// How many changes it makes at once, this computer's processors where none is stated
+        #[arg(long)]
+        parallel: Option<NonZero<usize>>,
+        #[command(flatten)]
+        host: Host,
+    },
     /// The process that removes a test run's fixtures once its last connection closes, and the hold a test process keeps on it
     #[command(subcommand)]
     Session(commands::session::Session),
-    /// Sweeps this computer once: renews expiring containers by traffic, and removes what expired, what a dead session left, old probe helpers, and unnamed own copies
-    Tend(commands::session::Home),
+    /// Sweeps this computer once: renews expiring containers by traffic, and removes what expired, what a dead session left, old probe helpers, and
+    /// unnamed own copies
+    Tend(Home),
+}
+
+/// The home whose `.zirbana` folder is the engine's folder of user scope (decision 205).
+#[derive(Debug, clap::Args)]
+struct Home {
+    #[arg(long, env = "HOME", hide = true)]
+    home: PathBuf,
+}
+
+/// What a command of `local` reads of this computer: its user's home, and the `PATH` the engine's helpers run under.
+#[derive(Debug, clap::Args)]
+struct Host {
+    #[command(flatten)]
+    home: Home,
+    #[arg(long, env = "PATH", hide = true)]
+    path: OsString,
 }
 
 /// The definition in the directory a command runs in.
@@ -50,12 +107,32 @@ enum Operation {
     Print(&'static str),
     #[display("count this computer's processors")]
     Count,
+    #[display("read this computer's memory")]
+    Memory,
+    #[display("read the process table for process {_0}, its parent, and its start")]
+    Process(u32),
+    #[display("read the status Colima printed of the engine's guest")]
+    Status,
     #[display("write a daemon's property list")]
     Render,
-    #[display("lock `colima/start.lock` of the engine's folder")]
-    Lock,
+    #[display("lock `{_0}` of the engine's folder")]
+    Lock(&'static str),
     #[display("run again under group `docker`")]
     Regroup,
+    #[display("start a session of its own")]
+    Detach,
+    #[display("listen on `{}`", _0.display())]
+    Listen(PathBuf),
+    #[display("accept a connection")]
+    Accept,
+    #[display("reach the session process at `{}`", _0.display())]
+    Connect(PathBuf),
+    #[display("read the session process's answer")]
+    Answer,
+    #[display("hold the session label")]
+    Hold,
+    #[display("relay between the caller and the session process")]
+    Relay,
 }
 
 /// Each way a command of the engine fails, and through `sysexits::ExitCode` the status it exits with.
@@ -63,6 +140,11 @@ enum Operation {
 enum EngineError {
     #[error("could not {operation}")]
     Io { operation: Operation, source: io::Error },
+    /// A file call, which `fs_err` names with its path.
+    #[error(transparent)]
+    File(#[from] io::Error),
+    #[error("`ZIRBANA_LOG` holds no filter of events")]
+    Log(#[from] ParseError),
     #[error("definition `{DEFINITION}` failed")]
     Failed(#[from] ExitStatusError),
     #[error("definition `{DEFINITION}` printed no document: it has no default export, or one JSON cannot hold")]
@@ -71,34 +153,41 @@ enum EngineError {
     /// where the definition's run wrote one.
     #[error("the definition printed a document this engine refuses{}", fmt::from_fn(|out| written.iter().try_for_each(|(file, line)| write!(out, ", written at {}:{line}", file.display()))))]
     Refused { source: zirbana_document::DocumentError, written: Option<(PathBuf, NonZero<u32>)> },
-    #[error(transparent)]
-    Session(#[from] commands::session::SessionError),
-    #[error(transparent)]
-    Tend(#[from] commands::tend::TendError),
-    #[error("could not read this computer's memory")]
-    Memory(#[source] Option<sysinfo::Error>),
-    #[error("Colima printed a status of the engine's guest that the engine cannot read")]
-    Status(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error("the definition holds no environment `{environment}`, where it holds `local`{}", held.iter().format_with("", |name, out| out(&format_args!(", `{name}`"))))]
+    Absent { environment: Name, held: Vec<Name> },
+    /// An apply of a named environment, which reaches its machines through a driver phase 07 builds.
+    #[error("`apply` of `{environment}` needs the driver of its machines, which this engine does not hold yet: `plan {environment}` prints where each thing runs")]
+    Unplaced { environment: Name },
+    #[error("could not {operation}")]
+    System { operation: Operation, source: Option<sysinfo::Error> },
+    #[error("could not {operation}")]
+    Decode { operation: Operation, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]
     Guest(#[from] GuestError),
-    #[error(transparent)]
-    Docker(#[from] DriverError),
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Docker(NEVec<DriverError>),
     #[error(transparent)]
     Job(#[from] JobError),
-    #[error("{}", lines(_0))]
+    #[error("{}", _0.iter().format("\n"))]
     Held(NEVec<HeldError>),
-    #[error("{}", lines(_0))]
-    Applied(NEVec<DriverError>),
     #[error("could not give an expiring container its deadline")]
     Deadline(#[from] jiff::Error),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
+    #[error("another session process holds `{}`", lock.display())]
+    Locked { lock: PathBuf },
+    #[error("the session process sent a line past the limit or none")]
+    Line(#[from] LinesCodecError),
+    #[error("the session process could not {operation}: {}", answer.message())]
+    Unserved { operation: Operation, answer: ErrorObjectOwned },
+    #[error("the session process answered with no hold of `{label}`")]
+    Unheld { label: String },
+    #[error("the session process closed the connection")]
+    Closed,
 }
 
-/// Each failure of a list on a line of its own.
-fn lines<T>(failures: &NEVec<T>) -> String
-where T: ToString {
-    failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+impl From<DriverError> for EngineError {
+    fn from(value: DriverError) -> Self { Self::Docker(value.into()) }
 }
 
 impl From<EngineError> for ExitCode {
@@ -110,26 +199,43 @@ impl From<EngineError> for ExitCode {
             | DriverError::Unready { name: _, reason: _ }
             | DriverError::Fetch(_)
             | DriverError::Ended { command: _, status: _ }
-            | DriverError::Unreached { socket: _, source: _ }
             | DriverError::Stopped { socket: _ }
-            | DriverError::Refused { socket: _, source: _ }
             | DriverError::Docker(_) => Self::Unavailable,
+            DriverError::Refused { socket: _, source: Unregrouped::Unlisted { user: _ } | Unregrouped::Held } => Self::NoPerm,
+            DriverError::Refused { socket: _, source: Unregrouped::Group(_) } => Self::OsFile,
+            DriverError::Refused { socket: _, source: Unregrouped::Nul(_) } => Self::Software,
             DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ } => Self::Protocol,
-            DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
+            DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Renewal(_) => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
         };
         match value {
-            EngineError::Io { operation: Operation::Read | Operation::Print(_) | Operation::Count | Operation::Lock | Operation::Regroup, source } => source.into(),
-            EngineError::Io { operation: Operation::Start(_), source: _ } => Self::Unavailable,
-            EngineError::Io { operation: Operation::Render, source: _ } | EngineError::Deadline(_) | EngineError::Encode(_) => Self::Software,
+            EngineError::Io {
+                operation:
+                    Operation::Read
+                    | Operation::Print(_)
+                    | Operation::Count
+                    | Operation::Lock(_)
+                    | Operation::Regroup
+                    | Operation::Detach
+                    | Operation::Listen(_)
+                    | Operation::Accept
+                    | Operation::Connect(_)
+                    | Operation::Relay,
+                source,
+            }
+            | EngineError::File(source) => source.into(),
+            EngineError::Io { operation: Operation::Start(_), source: _ } | EngineError::Unplaced { environment: _ } => Self::Unavailable,
+            EngineError::Io { operation: Operation::Render | Operation::Memory | Operation::Process(_) | Operation::Status | Operation::Answer | Operation::Hold, source: _ }
+            | EngineError::Deadline(_)
+            | EngineError::Encode(_) => Self::Software,
+            EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } => Self::Usage,
             EngineError::Failed(_) | EngineError::Unprinted => Self::Config,
             EngineError::Refused { source: _, written: _ } => Self::DataErr,
-            EngineError::Session(error) => error.into(),
-            EngineError::Tend(error) => error.into(),
-            EngineError::Memory(_) => Self::OsErr,
-            EngineError::Status(_) => Self::Protocol,
+            EngineError::System { operation: _, source: _ } => Self::OsErr,
+            EngineError::Decode { operation: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { operation: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>
+                Self::Protocol,
             EngineError::Guest(error) => match error {
                 GuestError::Unpinned { program: _ } => Self::Software,
                 GuestError::Path(_) => Self::Config,
@@ -137,14 +243,14 @@ impl From<EngineError> for ExitCode {
                 GuestError::Docker(error) => docker(&error),
                 GuestError::Io(source) => source.into(),
             },
-            EngineError::Docker(error) => docker(&error),
-            EngineError::Applied(errors) => docker(errors.first()),
+            EngineError::Docker(errors) => docker(errors.first()),
             EngineError::Job(error) => match error {
                 JobError::Run { command: _, source } | JobError::File(source) => source.into(),
                 JobError::Failed { command: _, output: _ } => Self::Unavailable,
                 JobError::Status(_) => Self::Protocol,
             },
             EngineError::Held(_) => Self::CantCreat,
+            EngineError::Locked { lock: _ } => Self::TempFail,
         }
     }
 }
@@ -162,15 +268,22 @@ fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
     .map_err(|source| EngineError::Io { operation: Operation::Print(what), source })
 }
 
+/// Parses the command, writes its events to stderr at the level `-v` and `-q` set or past the directives of `ZIRBANA_LOG` (decision 491), runs
+/// it, and exits with its status, a failure written as one `error:` line.
 fn main() -> ExitCode {
-    match Command::try_parse().map(|command| match command {
-        Command::Emit => commands::emit::run(),
-        Command::Plan(options) => commands::plan::run(options),
-        Command::Apply(host) => commands::apply::run(&host),
-        Command::Session(commands::session::Session::Serve(home)) => Ok(commands::session::serve(home)?),
-        Command::Session(commands::session::Session::Attach(home)) => Ok(commands::session::attach(home)?),
-        Command::Tend(home) => Ok(commands::tend::tend(home)?),
-    }) {
+    let ran = Arguments::try_parse().map(|Arguments { command, verbosity, log }| {
+        let filter = EnvFilter::builder().with_default_directive(verbosity.tracing_level_filter().into()).parse(log.unwrap_or_default())?;
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
+        match command {
+            Command::Emit => commands::emit::run(),
+            Command::Plan { environment, json, host } => commands::plan::run(&environment, json, &host),
+            Command::Apply { environment, parallel, host } => commands::apply::run(&environment, parallel, &host),
+            Command::Session(commands::session::Session::Serve(Home { home })) => commands::session::serve(&home),
+            Command::Session(commands::session::Session::Attach(Home { home })) => commands::session::attach(&home),
+            Command::Tend(Home { home }) => commands::tend::tend(&home),
+        }
+    });
+    match ran {
         Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),
         Err(error) => unread(error.print()).map(|()| ExitCode::Ok),
         Ok(Ok(())) => Ok(ExitCode::Ok),

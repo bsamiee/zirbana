@@ -2,7 +2,7 @@
 //! runs under launchd, for a user's unit under a lingering user's manager and for a system unit. The files and jobs
 //! `zirbana_drivers::supervisor::observed` reads, the plan `zirbana_planner::supervisor::planned` gives against them, and each change
 //! `zirbana_drivers::supervisor::changed` carries out, until a plan of the same document changes nothing (`docs/DESIGN.md` sections 08.2 and
-//! 08.4, decisions 235, 239, 240, 384, 405, 421, 430, and 431).
+//! 08.4, decisions 235, 239, 240, 384, 405, 421, 430, 431, and 489).
 //!
 //! The driver runs `systemctl`, `sh`, `cat`, `mkdir`, and `rm` on the computer that runs it, through `sudo -n` for a path outside the home, and
 //! this computer is a Mac. So the outer case builds this file for static musl Linux on this Mac's architecture, with zig as the C compiler
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::supervisor::{changed, observed, observed_status};
-use zirbana_planner::supervisor::{Act, Change, Status, files, planned};
+use zirbana_planner::supervisor::{Act, Change, Status, files, planned, timer};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -281,6 +281,28 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
     })
 }
 
+/// The timer of `tend` under a user's manager: a load enables and starts the timer, which `list-timers` then lists, and leaves the service it
+/// starts unrun, a reload starts it again, and a removal disables and stops it, its files gone (decision 489, open row 176).
+#[test]
+#[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
+fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service() -> io::Result<()> {
+    const NAME: &str = "zirbana.tend";
+    let files = timer(Os::Linux, Scope::User, Path::new(HOME), env!("CARGO_PKG_VERSION"))?;
+    let (unit, service) = (format!("{NAME}.timer"), format!("{NAME}.service"));
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let states = async || io::Result::Ok([state(Scope::User, "is-enabled", &unit).await?, state(Scope::User, "is-active", &unit).await?, state(Scope::User, "is-active", &service).await?]);
+        let listed = async || io::Result::Ok(text(succeeded(ran(false, &systemctl(Scope::User, &["list-timers", "--all", "--plain", "--no-legend", &unit])).await?)?.stdout)?.contains(&unit));
+        changed(Os::Linux, Path::new(HOME), &change(NAME, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
+        assert_eq!((states().await?, listed().await?), (["enabled", "active", "inactive"].map(str::to_owned), true), "decision 489: a load enables and starts the timer alone");
+        changed(Os::Linux, Path::new(HOME), &change(NAME, Scope::User, Act::Reload(files.clone()))).await.map_err(io::Error::other)?;
+        assert_eq!((states().await?, listed().await?), (["enabled", "active", "inactive"].map(str::to_owned), true), "decision 489: a reload restarts the timer alone");
+        changed(Os::Linux, Path::new(HOME), &change(NAME, Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
+        let exist = files.keys().map(fs_err::exists).collect::<io::Result<Vec<_>>>()?;
+        assert_eq!((state(Scope::User, "is-active", &unit).await?, listed().await?, exist), ("inactive".to_owned(), false, vec![false, false]), "decision 489: a removal disables and stops it");
+        Ok(())
+    })
+}
+
 /// A container of systemd this case started from an image it built: removed with that image, and with the base the build pulled, when it drops.
 struct Host {
     name: String,
@@ -376,7 +398,7 @@ fn built() -> io::Result<PathBuf> {
 #[case::almalinux_10("zirbana-trial-systemd-unit-almalinux-10", "almalinux:10", "dnf.Dockerfile")]
 #[case::rocky_linux_10("zirbana-trial-systemd-unit-rocky-linux-10", "rockylinux/rockylinux:10", "dnf.Dockerfile")]
 fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] container: &str, #[case] base: &'static str, #[case] dockerfile: &str) -> io::Result<()> {
-    const INSIDE: [&str; 7] = [
+    const INSIDE: [&str; 8] = [
         "inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_1_user",
         "inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_2_system",
         "inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_1_user",
@@ -384,6 +406,7 @@ fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] contai
         "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_1_user",
         "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_2_system",
         "inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one",
+        "inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service",
     ];
     let executable = built()?;
     let (host, uid) = started(container, base, dockerfile)?;

@@ -3,47 +3,47 @@
 //!
 //! One `serve` per user and engine version listens on `session/<engine version>.sock` of the engine's folder, counts the connections holding
 //! each session label, removes a label's containers, networks, and volumes 10 seconds after its last connection closes, and exits once it has
-//! held no label and run no removal for a minute. A test process holds its runner's label through an `attach` child, which starts `serve`
-//! where none answers and keeps its connection until its own input closes.
+//! held no label and run no removal for a minute, its socket file removed first. A test process holds its runner's label through an `attach`
+//! child, which starts `serve` where none answers, reads the one line `serve` writes once it listens or fails, and keeps its connection until
+//! its own input closes.
 
-use core::error::Error;
-use core::future;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::env;
 use std::error::Report;
 use std::fs::TryLockError;
-use std::os::unix::net;
+use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::process::parent_id;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::{env, io, thread};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use futures::future::OptionFuture;
-use futures::stream::{self, FuturesUnordered, SelectAll};
+use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
-use jsonrpsee_types::{ErrorCode, ErrorObjectOwned, Id, Request, Response, ResponsePayload};
+use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Response, ResponsePayload, TwoPointZero};
+use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
-use sysexits::ExitCode;
+use serde_path_to_error::Track;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
-use tokio::io::AsyncWriteExt as _;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::runtime::{Builder, Runtime};
+use tokio::process::Command;
+use tokio::sync::mpsc::error::SendError;
+use tokio::sync::oneshot::error::RecvError;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
-use tokio_util::codec::{Framed, FramedRead, FramedWrite, LinesCodec, LinesCodecError};
+use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
 use zirbana_document::Scope;
 use zirbana_drivers::docker::removal::removed;
 use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::session::{Counts, label};
 use zirbana_planner::supervisor::{Own, kept};
-use zirbana_resolver::Os;
 
-/// The longest line either side reads, one JSON-RPC message (decision 242).
-const LIMIT: usize = 1 << 20;
+use super::plan::{SYSTEM, runtime};
+use crate::{EngineError, Home, Operation};
 
-/// The one method of the session process: a connection holds a label (`phase-05-plan.md` section 04.8 row 01).
+/// The one method of the session process: a connection holds a label (decision 423).
 const HOLD: &str = "hold";
 
 /// `zirbana session`, each in the engine's folder of user scope (decision 205).
@@ -56,188 +56,168 @@ pub(crate) enum Session {
     Attach(Home),
 }
 
-/// The home whose `.zirbana` folder holds the socket, the lock, and the log, and the files `tend` reads.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Home {
-    #[arg(long, env = "HOME", hide = true)]
-    pub(crate) home: PathBuf,
-}
-
 /// Parameters of `hold`.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Hold {
     label: String,
 }
 
-/// One connection's half the session process answers on, and each label it holds, once per `hold`.
+/// What a connection tells the task that owns the counts: a hold of a label, answered once no removal of that label runs, and its close, with
+/// each label it held.
 #[derive(Debug)]
-struct Peer {
-    writer: FramedWrite<OwnedWriteHalf, LinesCodec>,
-    labels: Vec<String>,
-}
-
-/// What the session process or a hold on it was doing when the system refused it.
-#[derive(Debug, derive_more::Display)]
-pub(crate) enum Step {
-    #[display("start a session of its own")]
-    Detach,
-    #[display("start a runtime")]
-    Runtime,
-    #[display("listen on `{}`", _0.display())]
-    Listen(PathBuf),
-    #[display("accept a connection")]
-    Accept,
-    #[display("start the session process")]
-    Start,
-    #[display("reach the session process at `{}`", _0.display())]
-    Connect(PathBuf),
-    #[display("write the session log")]
-    Report,
-    #[display("relay between the caller and the session process")]
-    Relay,
-}
-
-/// Each way `serve` or `attach` fails, and through `sysexits::ExitCode` the status it exits with.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SessionError {
-    #[error("could not {step}")]
-    Io { step: Step, source: io::Error },
-    #[error(transparent)]
-    File(#[from] io::Error),
-    #[error("another session process holds `{}`", lock.display())]
-    Held { lock: PathBuf },
-    #[error("could not read the process table")]
-    Processes(#[from] sysinfo::Error),
-    #[error("the process table lists no process {pid} with a parent, the caller of `attach` or its test runner")]
-    Unlisted { pid: u32 },
-    #[error(transparent)]
-    Docker(#[from] DriverError),
-    #[error("could not write the hold as JSON")]
-    Encode(#[from] serde_json::Error),
-    #[error("the session process sent a line past the limit or none")]
-    Line(#[from] LinesCodecError),
-    #[error("the session process answered with no JSON-RPC 2.0 response")]
-    Unanswered(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("the session process refused the hold")]
-    Refused(#[source] ErrorObjectOwned),
-    #[error("the session process closed the connection")]
-    Closed,
-}
-
-impl From<SessionError> for ExitCode {
-    fn from(value: SessionError) -> Self {
-        match value {
-            SessionError::Io { step: _, source } | SessionError::File(source) => source.into(),
-            SessionError::Held { lock: _ } => Self::TempFail,
-            SessionError::Processes(_) | SessionError::Unlisted { pid: _ } => Self::OsErr,
-            SessionError::Docker(_) => Self::Unavailable,
-            SessionError::Encode(_) => Self::Software,
-            SessionError::Line(_) | SessionError::Unanswered(_) | SessionError::Refused(_) | SessionError::Closed => Self::Protocol,
-        }
-    }
+enum Told {
+    Hold(String, oneshot::Sender<()>),
+    Closed(Vec<String>),
 }
 
 /// The engine's folder under a home, and the socket of this engine's version in it (decisions 205 and 242).
-fn located(Home { home }: Home) -> (PathBuf, PathBuf) { (kept(Scope::User, &home, Own::Folder), kept(Scope::User, &home, Own::Session { version: env!("CARGO_PKG_VERSION") })) }
+fn located(home: &Path) -> (PathBuf, PathBuf) { (kept(Scope::User, home, Own::Folder), kept(Scope::User, home, Own::Session { version: env!("CARGO_PKG_VERSION") })) }
 
-/// A runtime on this thread alone, since one task serves every connection and one relays a hold.
-fn runtime() -> Result<Runtime, SessionError> { Builder::new_current_thread().enable_all().build().map_err(|source| SessionError::Io { step: Step::Runtime, source }) }
-
-/// Starts a session of its own, takes the lock, listens where a killed process may have left its socket, and serves until idle (decisions 244
-/// and 245).
-pub(crate) fn serve(home: Home) -> Result<(), SessionError> {
-    rustix::process::setsid().map_err(|errno| SessionError::Io { step: Step::Detach, source: errno.into() })?;
-    let (folder, socket) = located(home);
-    let lock = socket.with_extension("lock");
-    fs_err::create_dir_all(folder.join("session"))?;
-    let held = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&lock)?;
-    held.try_lock().map_err(|refused| match refused {
-        TryLockError::WouldBlock => SessionError::Held { lock },
-        TryLockError::Error(source) => SessionError::File(source),
-    })?;
-    match fs_err::remove_file(&socket) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        removal => removal,
-    }?;
-    let listening = |source| SessionError::Io { step: Step::Listen(socket.clone()), source };
-    let listener = net::UnixListener::bind(&socket).map_err(listening)?;
-    listener.set_nonblocking(true).map_err(listening)?;
-    let system = cfg_select! {
-        target_os = "macos" => Os::Macos,
-        _ => Os::Linux,
-    };
-    let docker = reached(&endpoint(system, &folder)).map_err(DriverError::from)?;
-    runtime()?.block_on(async { served(UnixListener::from_std(listener).map_err(listening)?, &docker).await })
+/// A line codec of one JSON-RPC message under the limit either side reads (decision 242).
+fn codec() -> LinesCodec {
+    const LIMIT: usize = 1 << 20;
+    LinesCodec::new_with_max_length(LIMIT)
 }
 
-/// Serves each connection on one task: a `hold` raises its label's count and is answered once no removal of that label runs, a closed
-/// connection lowers the count of each label it held, each label that falls due is removed, and the process returns once idle (decisions 247,
-/// 248, and 436 to 439).
-async fn served(listener: UnixListener, docker: &Docker) -> Result<(), SessionError> {
-    let report =
-        async |failure: &dyn Error| tokio::io::stderr().write_all(format!("error: {}\n", Report::new(failure)).as_bytes()).await.map_err(|source| SessionError::Io { step: Step::Report, source });
-    let answer = async |peer: &mut Peer, id: Id<'static>, asked: Result<String, ErrorObjectOwned>| match peer
-        .writer
-        .send(Response::new(asked.map_or_else(ResponsePayload::error, ResponsePayload::success), id).to_string())
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(failure) => report(&failure).await,
+/// Starts a session of its own, takes the lock, listens where a killed process may have left its socket, writes one JSON-RPC line on stdout,
+/// `listening` once it listens or the error that stopped it, and serves until idle (decisions 244 and 245).
+///
+/// A second `serve` that fails the lock writes no line and exits, since the first listens, and `attach` reads the end of its output as that.
+pub(crate) fn serve(home: &Path) -> Result<(), EngineError> {
+    rustix::process::setsid().map_err(|errno| EngineError::Io { operation: Operation::Detach, source: errno.into() })?;
+    let (folder, socket) = located(home);
+    let lock = socket.with_extension("lock");
+    let reported = |payload: ResponsePayload<'_, &str>| {
+        let mut stdout = io::stdout().lock();
+        crate::unread(writeln!(stdout, "{}", Response::new(payload, Id::Null)).and_then(|()| stdout.flush())).map_err(|source| EngineError::Io { operation: Operation::Print("its start"), source })
     };
-    // What a line asks as JSON-RPC 2.0 reads it, beside the id its answer carries: the label of a `hold`, or the error of its answer, the id
-    // `null` where the line is no request (section 5).
-    let asked = |line: &str| match serde_path_to_error::deserialize::<_, Request<'_>>(&mut serde_json::Deserializer::from_str(line)) {
-        Ok(request) if request.method_name() == HOLD => (request.id().into_owned(), request.params().parse::<Hold>().map(|Hold { label }| label)),
-        Ok(request) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
-        Err(error) => match error.inner().classify() {
-            Category::Data => (Id::Null, Err(ErrorCode::InvalidRequest.into())),
-            Category::Io | Category::Syntax | Category::Eof => (Id::Null, Err(ErrorCode::ParseError.into())),
-        },
+    // A failure before the process listens is the one line `attach` reads, beside the `error:` line of its log.
+    let failed = |error: EngineError| match reported(ResponsePayload::error(ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(&error).to_string(), None::<()>))) {
+        Ok(()) => error,
+        Err(unwritten) => {
+            tracing::warn!(error = %Report::new(unwritten), "could not report the failure of its start");
+            error
+        }
     };
-    let (mut counts, mut peers, mut waiting) = (Counts::new(Instant::now().into_std()), BTreeMap::new(), Vec::new());
-    let (mut lines, mut removals, mut accepted) = (SelectAll::new(), FuturesUnordered::new(), 0_usize);
+    let held = fs_err::create_dir_all(folder.join("session")).and_then(|()| fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&lock)).map_err(|source| failed(source.into()))?;
+    held.try_lock().map_err(|refused| match refused {
+        TryLockError::WouldBlock => EngineError::Locked { lock },
+        TryLockError::Error(source) => failed(EngineError::Io { operation: Operation::Lock(concat!("session/", env!("CARGO_PKG_VERSION"), ".lock")), source }),
+    })?;
+    let runtime = runtime().map_err(failed)?;
+    let listening: Result<_, EngineError> = try {
+        match fs_err::remove_file(&socket) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            removal => removal,
+        }
+        .map_err(EngineError::File)?;
+        let listener = {
+            let _entered = runtime.enter();
+            UnixListener::bind(&socket)
+        }
+        .map_err(|source| EngineError::Io { operation: Operation::Listen(socket.clone()), source })?;
+        (listener, reached(&endpoint(SYSTEM, &folder)).map_err(|source| EngineError::from(DriverError::from(source)))?)
+    };
+    let (listener, docker) = listening.map_err(failed)?;
+    reported(ResponsePayload::success("listening"))?;
+    runtime.block_on(served(listener, &docker, &socket))
+}
+
+/// Serves each connection beside the counts this task owns: a `hold` raises its label's count and is answered once no removal of that label runs,
+/// a closed connection lowers the count of each label it held, each label that falls due is removed, and the process removes its socket file and
+/// returns once idle, so a later `attach` starts a process of its own (decisions 247, 248, and 436 to 439).
+///
+/// Each connection answers its lines in order as JSON-RPC 2.0, a `hold` once this task answers it, and tells its close with each label it held. A
+/// line past the limit or no UTF-8 is answered with its error and ends that line alone, its frame rebuilt from its parts, since the codec ends its
+/// read once at a refused line and reads its socket before the lines it holds, and a failed read or write ends the connection (decisions 242 and
+/// 437).
+async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Result<(), EngineError> {
+    // A connection that closed before its answer needs none.
+    let answer = |reply: oneshot::Sender<()>| match reply.send(()) {
+        Ok(()) | Err(()) => (),
+    };
+    let (tell, mut told) = mpsc::unbounded_channel();
+    // What a line asks beside the id its answer carries: the label of a `hold`, a label of no character refused, or the error of its answer, the
+    // id `null` where the line is no request, text after the request among them (section 5).
+    let asked = |line: &str| {
+        let mut json = serde_json::Deserializer::from_str(line);
+        let request = serde_path_to_error::deserialize::<_, Request<'_>>(&mut json).map_err(serde_path_to_error::Error::into_inner).and_then(|request| json.end().map(|()| request));
+        match request {
+            Ok(request) if request.method_name() == HOLD =>
+                (request.id().into_owned(), request.params().parse::<Hold>().and_then(|Hold { label }| (!label.is_empty()).then_some(label).ok_or_else(|| ErrorCode::InvalidParams.into()))),
+            Ok(request) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
+            Err(error) => match error.classify() {
+                Category::Data => (Id::Null, Err(ErrorObjectOwned::from(ErrorCode::InvalidRequest))),
+                Category::Io | Category::Syntax | Category::Eof => (Id::Null, Err(ErrorCode::ParseError.into())),
+            },
+        }
+    };
+    let connected = async |connection: UnixStream| {
+        let (mut lines, mut labels) = (Framed::new(connection, codec()), Vec::new());
+        loop {
+            let line = lines.next().await;
+            if matches!(line, Some(Err(_))) {
+                lines = Framed::from_parts(lines.into_parts());
+            }
+            let (id, asked) = match line {
+                None => break,
+                Some(Ok(line)) => asked(&line),
+                Some(Err(LinesCodecError::MaxLineLengthExceeded)) => (Id::Null, Err(ErrorCode::OversizedRequest.into())),
+                Some(Err(LinesCodecError::Io(error))) if error.kind() == ErrorKind::InvalidData => (Id::Null, Err(ErrorCode::ParseError.into())),
+                Some(Err(LinesCodecError::Io(error))) => {
+                    tracing::warn!(error = %Report::new(error), "could not read a connection");
+                    break;
+                }
+            };
+            let answered = match asked {
+                Ok(label) => {
+                    let (reply, replied) = oneshot::channel();
+                    labels.push(label.clone());
+                    match (tell.send(Told::Hold(label.clone(), reply)), replied.await) {
+                        (Ok(()), Ok(())) => Ok(label),
+                        // The task that owns the counts ended, and the process with it.
+                        (Err(SendError(_)), _) | (_, Err(RecvError { .. })) => break,
+                    }
+                }
+                Err(refusal) => Err(refusal),
+            };
+            if let Err(error) = lines.send(Response::new(answered.map_or_else(ResponsePayload::error, ResponsePayload::success), id).to_string()).await {
+                tracing::warn!(error = %Report::new(error), "could not answer a connection");
+                break;
+            }
+        }
+        match tell.send(Told::Closed(labels)) {
+            Ok(()) | Err(SendError(_)) => (),
+        }
+    };
+    let (mut counts, mut waiting, mut connections, mut removals) = (Counts::new(Instant::now().into_std()), Vec::new(), FuturesUnordered::new(), FuturesUnordered::new());
     loop {
         tokio::select! {
-            connection = listener.accept() => {
-                let (reader, writer) = connection.map_err(|source| SessionError::Io { step: Step::Accept, source })?.0.into_split();
-                accepted += 1;
-                let id = accepted;
-                peers.insert(id, Peer { writer: FramedWrite::new(writer, LinesCodec::new_with_max_length(LIMIT)), labels: Vec::new() });
-                lines.push(FramedRead::new(reader, LinesCodec::new_with_max_length(LIMIT)).map(move |line| (id, Some(line))).chain(stream::once(future::ready((id, None)))));
-            }
-            Some((id, line)) = lines.next() => match (line, peers.get_mut(&id)) {
-                (Some(Ok(line)), Some(peer)) => match asked(&line) {
-                    (request, Ok(label)) => {
-                        counts = counts.held(&label);
-                        peer.labels.push(label.clone());
-                        if counts.removing(&label) {
-                            waiting.push((id, request, label));
-                        } else {
-                            answer(peer, request, Ok(label)).await?;
-                        }
+            accepted = listener.accept() => connections.push(connected(accepted.map_err(|source| EngineError::Io { operation: Operation::Accept, source })?.0)),
+            Some(()) = connections.next() => {}
+            Some(heard) = told.recv() => match heard {
+                Told::Hold(label, reply) => {
+                    counts = counts.held(&label);
+                    tracing::info!(label, "held");
+                    if counts.removing(&label) {
+                        waiting.push((label, reply));
+                    } else {
+                        answer(reply);
                     }
-                    (request, Err(refusal)) => answer(peer, request, Err(refusal)).await?,
-                },
-                (Some(Err(LinesCodecError::MaxLineLengthExceeded)), Some(peer)) => answer(peer, Id::Null, Err(ErrorCode::OversizedRequest.into())).await?,
-                (Some(Err(failure)), _) => report(&failure).await?,
-                (None, _) => {
-                    let now = Instant::now().into_std();
-                    counts = peers.remove(&id).into_iter().flat_map(|peer| peer.labels).fold(counts, |counts, label| counts.closed(&label, now));
                 }
-                (Some(Ok(_)), None) => {}
+                Told::Closed(labels) => {
+                    let now = Instant::now().into_std();
+                    counts = labels.iter().fold(counts, |counts, label| counts.closed(label, now));
+                }
             },
             Some((label, outcome)) = removals.next() => {
                 counts = counts.removed(String::as_str(&label), Instant::now().into_std());
-                if let Err(failures) = outcome {
-                    for failure in failures {
-                        report(&failure).await?;
-                    }
+                match outcome {
+                    Ok(()) => tracing::info!(label, "removed its objects"),
+                    Err(failures) => NEVec::<DriverError>::iter(&failures).for_each(|failure| tracing::error!(label, failure = %Report::new(failure), "could not remove an object")),
                 }
-                for (id, request, held) in waiting.extract_if(.., |(_, _, held)| *held == label) {
-                    if let Some(peer) = peers.get_mut(&id) {
-                        answer(peer, request, Ok(held)).await?;
-                    }
-                }
+                waiting.extract_if(.., |(held, _)| *held == label).for_each(|(_, reply)| answer(reply));
             }
             Some(()) = OptionFuture::from(counts.next().map(|at| time::sleep_until(Instant::from_std(at)))) => {}
         }
@@ -249,6 +229,7 @@ async fn served(listener: UnixListener, docker: &Docker) -> Result<(), SessionEr
             (label, outcome)
         }));
         if counts.idle(now) {
+            fs_err::tokio::remove_file(socket).await?;
             break Ok(());
         }
     }
@@ -257,52 +238,90 @@ async fn served(listener: UnixListener, docker: &Docker) -> Result<(), SessionEr
 /// Holds the label of the caller's test runner on the session process, started where none answers, prints the answer to its hold, and keeps
 /// its connection until its own input closes (decisions 243 to 246).
 ///
-/// The caller is the process that started `attach`, and its test runner is that caller's parent.
-pub(crate) fn attach(home: Home) -> Result<(), SessionError> {
+/// The caller is the process that started `attach`, and its test runner is that caller's parent. A connection the session process closes before
+/// its answer, as one ending idle does, takes one more try, which finds its socket file gone and starts a process of its own.
+pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let (folder, socket) = located(home);
     let caller = Pid::from_u32(parent_id());
-    let mut system = System::new()?;
+    let unlisted = |pid: Pid, source| EngineError::System { operation: Operation::Process(pid.as_u32()), source };
+    let mut system = System::new().map_err(|source| unlisted(caller, Some(source)))?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller]), false, ProcessRefreshKind::nothing());
-    let runner = system.process(caller).and_then(Process::parent).ok_or(SessionError::Unlisted { pid: caller.as_u32() })?;
+    let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
-    let start = system.process(runner).map(Process::start_time).ok_or(SessionError::Unlisted { pid: runner.as_u32() })?;
-    let absent = |error: &io::Error| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused);
-    let connected = match net::UnixStream::connect(&socket) {
-        Err(error) if absent(&error) => {
-            fs_err::create_dir_all(folder.join("logs"))?;
-            let log = fs_err::OpenOptions::new().create(true).append(true).open(folder.join("logs/session.log"))?;
-            env::current_exe()
-                .and_then(|engine| Command::new(engine).args(["session", "serve"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log.into_file()).spawn())
-                .map_err(|source| SessionError::Io { step: Step::Start, source })?;
-            let mut tries = 1..100;
-            loop {
-                match net::UnixStream::connect(&socket) {
-                    Err(again) if absent(&again) && tries.next().is_some() => thread::sleep(Duration::from_millis(50)),
-                    connected => break connected,
-                }
+    // `sysinfo` reads a start of 0 for a process macOS keeps from it, which names no start.
+    let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
+    let mine = label(runner.as_u32(), start);
+    let reaching = |source| EngineError::Io { operation: Operation::Connect(socket.clone()), source };
+    let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
+    // One JSON-RPC 2.0 response the session process wrote, text after it refused, its failure naming what was read.
+    let decoded = for<'line> |line: &'line str, operation: Operation| -> Result<Response<'line, String>, EngineError> {
+        let (mut json, mut track) = (serde_json::Deserializer::from_str(line), Track::new());
+        Response::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
+            .and_then(|response| json.end().map(|()| response))
+            .map_err(|source| EngineError::Decode { operation, source: serde_path_to_error::Error::new(track.path(), source) })
+    };
+    // The session process at its socket, or one started here once its one line says it listens, all within the 5 seconds of decision 245: a
+    // start that writes no line lost the lock to another, which listens soon or frees it as it ends idle, so the socket is tried again.
+    let reached = async || {
+        let (deadline, starting) = (Instant::now() + Duration::from_secs(5), |source| EngineError::Io { operation: Operation::Start("the session process"), source });
+        loop {
+            match UnixStream::connect(&socket).await {
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) && Instant::now() < deadline => (),
+                connected => break connected.map_err(reaching),
+            }
+            fs_err::tokio::create_dir_all(folder.join("logs")).await?;
+            let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(folder.join("logs/session.log")).await?.into_std().await.into_file();
+            let mut serve =
+                Command::new(env::current_exe().map_err(starting)?).args(["session", "serve", "--home"]).arg(home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(log).spawn().map_err(starting)?;
+            let (mut line, output) = (String::new(), serve.stdout.take().ok_or_else(|| starting(ErrorKind::BrokenPipe.into()))?);
+            let read = time::timeout_at(deadline, BufReader::new(output).read_line(&mut line)).await.map_err(|elapsed| starting(elapsed.into()))?.map_err(starting)?;
+            if read == 0 {
+                serve.wait().await.map_err(starting)?;
+                time::sleep(Duration::from_millis(50)).await;
+            } else if let ResponsePayload::Error(answer) = decoded(&line, Operation::Start("the session process"))?.payload {
+                return Err(EngineError::Unserved { operation: Operation::Start("its listener"), answer: answer.into_owned() });
             }
         }
-        connected => connected,
     };
-    let reaching = |source| SessionError::Io { step: Step::Connect(socket.clone()), source };
-    let connected = connected.map_err(reaching)?;
-    connected.set_nonblocking(true).map_err(reaching)?;
-    let relaying = |source| SessionError::Io { step: Step::Relay, source };
-    runtime()?.block_on(async {
-        let mut framed = Framed::new(UnixStream::from_std(connected).map_err(reaching)?, LinesCodec::new_with_max_length(LIMIT));
-        let params = serde_json::value::to_raw_value(&Hold { label: label(runner.as_u32(), start) })?;
-        framed.send(serde_json::to_string(&Request::owned(HOLD.to_owned(), Some(params), Id::Number(0)))?).await?;
-        let answer = framed.next().await.ok_or(SessionError::Closed)??;
-        if let ResponsePayload::Error(refusal) = serde_path_to_error::deserialize::<_, Response<'_, String>>(&mut serde_json::Deserializer::from_str(&answer))?.payload {
-            return Err(SessionError::Refused(refusal.into_owned()));
+    let hold = async || {
+        let mut framed = Framed::new(reached().await?, codec());
+        let params = serde_json::value::to_raw_value(&Hold { label: mine.clone() })?;
+        // A connection closed before its answer, at the write or the read, is none.
+        let answer = match framed.send(serde_json::to_string(&Request::borrowed(HOLD, Some(&params), Id::Number(0)))?).await {
+            Ok(()) => framed.next().await.transpose(),
+            Err(error) => Err(error),
+        };
+        let answer = match answer {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return Ok(None),
+            Err(LinesCodecError::Io(error)) if matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        match decoded(&answer, Operation::Answer)? {
+            Response { jsonrpc: Some(TwoPointZero), payload: ResponsePayload::Success(answered), id: Id::Number(0), extensions: _ } if *answered == mine => Ok(Some((framed, answer))),
+            Response { jsonrpc: _, payload: ResponsePayload::Error(answer), id: _, extensions: _ } => Err(EngineError::Unserved { operation: Operation::Hold, answer: answer.into_owned() }),
+            Response { jsonrpc: _, payload: ResponsePayload::Success(_), id: _, extensions: _ } => Err(EngineError::Unheld { label: mine.clone() }),
         }
+    };
+    let runtime = runtime()?;
+    let outcome = runtime.block_on(async {
+        let (mut framed, answer) = match hold().await? {
+            Some(first) => first,
+            None => hold().await?.ok_or(EngineError::Closed)?,
+        };
         let mut stdout = tokio::io::stdout();
-        stdout.write_all(format!("{answer}\n").as_bytes()).await.map_err(relaying)?;
-        stdout.flush().await.map_err(relaying)?;
+        crate::unread(try {
+            stdout.write_all(format!("{answer}\n").as_bytes()).await?;
+            stdout.flush().await?
+        })
+        .map_err(relaying)?;
         let (mut input, mut sink) = (tokio::io::stdin(), tokio::io::sink());
         tokio::select! {
             copied = tokio::io::copy(&mut input, &mut sink) => copied.map(drop).map_err(relaying),
-            Some(_) | None = framed.next() => Err(SessionError::Closed),
+            Some(_) | None = framed.next() => Err(EngineError::Closed),
         }
-    })
+    });
+    // A read of stdin runs on a blocking thread no drop of a runtime ends while the caller's input stays open, so the runtime leaves it behind.
+    runtime.shutdown_background();
+    outcome
 }

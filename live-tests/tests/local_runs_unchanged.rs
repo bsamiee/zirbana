@@ -12,6 +12,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{self, Output, Stdio};
 use std::{io, thread};
@@ -119,7 +120,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
 
     assert_eq!(
         first_plan,
-        (Some(0), format!("guest: start\ncontainers: planned once the guest runs\ndaemon {DAEMON}: load\n"), String::new()),
+        (Some(0), format!("guest: start\ncontainers: planned once Docker answers\ndaemon {DAEMON}: load\n"), String::new()),
         "decisions 208, 424, and 425: a first plan starts the guest, plans its containers once it runs, and loads the daemon"
     );
     assert_eq!(planned_nothing, (false, false), "a plan starts no guest and writes no daemon's file");
@@ -145,7 +146,9 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
         ),
         "decision 424: the same plan as JSON under `--json`"
     );
-    assert_eq!((second_apply.0, second_apply.1), (Some(0), nothing), "a second apply of the same definition is a plan with nothing to do");
+    assert_eq!(second_apply, (Some(0), nothing, String::new()), "a second apply of the same definition is a plan with nothing to do, and logs no warning");
+    let permissions = fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777;
+    assert_eq!(permissions, 0o600, "decision 239: the daemon's property list is its user's alone");
     assert_eq!((kept, still), (made, Some(true)), "the second apply leaves the container the first made, running");
     assert_eq!(unchanged, loaded, "the second apply leaves the daemon's job running as the same process");
     Ok(())

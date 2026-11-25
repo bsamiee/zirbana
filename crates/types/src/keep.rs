@@ -242,7 +242,7 @@ pub enum Lifetime {
     Ephemeral,
     /// Removed once a time passes, which a stated condition renews.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "expiring", "module": "zirbana", "positional": ["time"] } }))]
-    #[display("expiring")]
+    #[display("{}", Self::EXPIRING)]
     Expiring {
         /// Time until it is removed.
         time: Duration,
@@ -253,6 +253,11 @@ pub enum Lifetime {
     #[schemars(extend("x-zirbana" = { "builder": { "name": "stable", "module": "zirbana", "positional": [] } }))]
     #[default]
     Stable,
+}
+
+impl Lifetime {
+    /// The word of the expiring form: its key in a document, and the value of a container's `zirbana.lifetime` label a sweep reads (decision 212).
+    pub const EXPIRING: &'static str = "expiring";
 }
 
 /// Fields of the `expiring` form of a lifetime.
@@ -280,7 +285,7 @@ impl<'de> Tagged<'de> for Lifetime {
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         match map.next_key::<String>()? {
-            Some("expiring") => map.next_value_seed(Object(PhantomData)).map(|Expiring { time, renew }| Self::Expiring { time, renew }),
+            Some(form) if form == Self::EXPIRING => map.next_value_seed(Object(PhantomData)).map(|Expiring { time, renew }| Self::Expiring { time, renew }),
             Some(form) => Err(A::Error::invalid_value(Unexpected::Str(&form), &Self::EXPECTED)),
             None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
         }

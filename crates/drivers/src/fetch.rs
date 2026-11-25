@@ -1,15 +1,13 @@
 //! What the engine runs and fetches on first need, over HTTPS at a pinned version with its hash checked, into its own folder (`docs/ARCHITECTURE.md`
 //! section 03).
 
-use core::future;
-use core::pin::Pin;
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use hyper::body::Body as _;
+use http_body_util::BodyExt as _;
 use hyper::header::LOCATION;
 use hyper::http::uri::InvalidUri;
 use hyper::{StatusCode, Uri};
@@ -70,7 +68,7 @@ pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut File) -
     }
     (answer.status() == StatusCode::OK).ok_or(Unfetched::Refused { url, status: answer.status() })?;
     let (mut body, mut digest) = (answer.into_body(), Sha256::new());
-    while let Some(frame) = future::poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
+    while let Some(frame) = body.frame().await {
         if let Some(bytes) = frame?.data_ref() {
             digest.update(bytes);
             file.write_all(bytes).await?;

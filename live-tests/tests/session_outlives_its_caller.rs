@@ -2,7 +2,8 @@
 //!
 //! Its first half: `zirbana session attach` in a process group of its own holds its runner's label, the case labels a container, a network, and a
 //! volume with it, the group is killed by `SIGKILL`, and the session process, outside that group, removes all three 10 seconds after the
-//! connection closed and within 15 (decisions 244 to 248), then exits 60 seconds after that removal ended (decision 247).
+//! connection closed and within 15 (decisions 244 to 248), leaving the objects of another label and of another engine's version, then exits 60
+//! seconds after that removal ended with its socket file removed (decision 247, open row 159).
 //!
 //! Its second half: the session process is killed before the caller's group, so nothing removes the three objects a session label and this
 //! engine's version label hold, and `zirbana tend` removes them, since that version's socket refuses a connect (decisions 248 and 252).
@@ -37,7 +38,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::reached;
 use zirbana_planner::access::endpoint;
-use zirbana_planner::docker::SESSION;
+use zirbana_planner::docker::{ENGINE, SESSION};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::Os;
 
@@ -115,16 +116,25 @@ async fn attached(engine: &Utf8PathBuf, home: &Path) -> Result<(Child, String), 
     Ok((attach, label))
 }
 
-/// A container, network, and volume of this name, each holding these labels (decision 248).
-async fn made(docker: &Docker, name: &str, labels: &HashMap<String, String>) -> Result<(), Error> {
+/// A container, network, and volume of this name, each holding these labels (decision 248), the container with an anonymous volume, whose name
+/// it gives.
+async fn made(docker: &Docker, name: &str, labels: &HashMap<String, String>) -> Result<Option<String>, Error> {
     /// An image pinned by digest, which runs `sleep`.
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     docker.create_network(NetworkCreateRequest { name: name.to_owned(), labels: Some(labels.clone()), ..NetworkCreateRequest::default() }).await?;
     docker.create_volume(VolumeCreateRequest { name: Some(name.to_owned()), labels: Some(labels.clone()), ..VolumeCreateRequest::default() }).await?;
-    let body = ContainerCreateBody { image: Some(BASE.to_owned()), cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]), labels: Some(labels.clone()), ..ContainerCreateBody::default() };
+    let body = ContainerCreateBody {
+        image: Some(BASE.to_owned()),
+        cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]),
+        labels: Some(labels.clone()),
+        volumes: Some(vec!["/anonymous".to_owned()]),
+        ..ContainerCreateBody::default()
+    };
     docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-    docker.start_container(name, None).await
+    docker.start_container(name, None).await?;
+    let mounts = docker.inspect_container(name, None).await?.mounts.unwrap_or_default();
+    Ok(mounts.into_iter().find(|mount| mount.destination.as_deref() == Some("/anonymous")).and_then(|mount| mount.name))
 }
 
 /// Removes the container, network, and volume of this name, each gone already where Docker answers 404.
@@ -151,6 +161,8 @@ async fn held(docker: &Docker, name: &str) -> Result<[bool; 3], Error> {
 #[tokio::test]
 async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(), Untried> {
     const NAME: &str = "zirbana-trial-session";
+    /// Beside the label's own objects, one of another label and one of the label under another engine's version, which stay (decision 248).
+    const OTHERS: [&str; 2] = ["zirbana-trial-session-other-label", "zirbana-trial-session-other-engine"];
     /// The instant something first holds, read every `step` until `limit` after `from`, or none.
     async fn first(from: Instant, step: Duration, limit: Duration, mut holds: impl AsyncFnMut() -> Result<bool, Untried>) -> Result<Option<Duration>, Untried> {
         loop {
@@ -166,9 +178,14 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
     let (home, folder) = home(&socket).await?;
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;
+    for other in OTHERS {
+        cleared(&docker, other).await?;
+    }
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
-        made(&docker, NAME, &HashMap::from([("zirbana.session".to_owned(), label), ("zirbana.engine".to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        let anonymous = made(&docker, NAME, &HashMap::from([(SESSION.to_owned(), label.clone()), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        made(&docker, OTHERS[0], &HashMap::from([(SESSION.to_owned(), format!("{label}-other")), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        made(&docker, OTHERS[1], &HashMap::from([(SESSION.to_owned(), label), (ENGINE.to_owned(), "0.0.1-trial".to_owned())])).await?;
         let before = held(&docker, NAME).await?;
         let group = attach.id().ok_or_else(|| io::Error::other("attach ended before its kill")).and_then(|id| i32::try_from(id).map_err(io::Error::other))?;
         kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("attach has no process id"))?, Signal::KILL).map_err(io::Error::from)?;
@@ -183,12 +200,24 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
             Err(TryLockError::Error(error)) => Err(Untried::Io(error)),
         };
         let exited = first(killed, Duration::from_secs(1), Duration::from_secs(100), free).await?;
-        Ok::<_, Untried>((before, status, gone, exited))
+        let listening = fs_err::tokio::try_exists(folder.join(format!("session/{}.sock", env!("CARGO_PKG_VERSION")))).await?;
+        let unmounted = match anonymous {
+            Some(volume) => match docker.inspect_volume(&volume).await {
+                Ok(_) => false,
+                Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => true,
+                Err(error) => return Err(error.into()),
+            },
+            None => false,
+        };
+        Ok::<_, Untried>((before, status, gone, exited, [held(&docker, OTHERS[0]).await?, held(&docker, OTHERS[1]).await?], listening, unmounted))
     }
     .await;
     let (removed, log) = (cleared(&docker, NAME).await, fs_err::tokio::read_to_string(folder.join("logs/session.log")).await);
-    let (before, status, gone, exited) = run?;
+    let others = (cleared(&docker, OTHERS[0]).await, cleared(&docker, OTHERS[1]).await);
+    let (before, status, gone, exited, kept, listening, unmounted) = run?;
     removed?;
+    others.0?;
+    others.1?;
     let log = log?;
     let shown = |at: Option<Duration>| at.map_or_else(|| "never within its limit".to_owned(), |at| format!("{:.2} s", at.as_secs_f64()));
     let measured = format!("objects gone {} after the kill, the session process exited {} after it, its log: ", shown(gone), shown(exited));
@@ -196,6 +225,9 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
     assert_eq!(status.signal(), Some(9), "`attach` ended by the group's SIGKILL");
     assert!(gone.is_some_and(|gone| (Duration::from_secs(10)..=Duration::from_secs(15)).contains(&gone)), "decisions 247 and 248: {measured}{log}");
     assert!(exited.is_some_and(|exited| (Duration::from_secs(70)..=Duration::from_secs(90)).contains(&exited)), "decision 247: {measured}{log}");
+    assert_eq!(kept, [[true; 3]; 2], "decision 248: the objects of another label and of another engine's version stay");
+    assert!(unmounted, "decision 248: the container went with its anonymous volume");
+    assert!(!listening, "open row 159: the idle session process removed its socket file before it exited, so a later `attach` starts its own");
     Ok(())
 }
 
@@ -222,7 +254,7 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     }
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
-        made(&docker, NAME, &HashMap::from([("zirbana.session".to_owned(), label), ("zirbana.engine".to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        let anonymous = made(&docker, NAME, &HashMap::from([(SESSION.to_owned(), label), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
         // The session process holds its lock, which `lsof` names it by.
         let lock = folder.join(format!("session/{}.lock", env!("CARGO_PKG_VERSION")));
         let holder = Command::new("lsof").arg("-t").arg(&lock).output().await?;
@@ -236,12 +268,21 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
         time::sleep(Duration::from_secs(12)).await;
         let left = held(&docker, NAME).await?;
         let tended = Command::new(engine.as_std_path()).arg("tend").env("HOME", home.path()).output().await?;
-        Ok::<_, Untried>((left, tended, held(&docker, NAME).await?))
+        let unmounted = match anonymous {
+            Some(volume) => match docker.inspect_volume(&volume).await {
+                Ok(_) => false,
+                Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => true,
+                Err(error) => return Err(error.into()),
+            },
+            None => false,
+        };
+        Ok::<_, Untried>((left, tended, held(&docker, NAME).await?, unmounted))
     }
     .await;
     let removed = cleared(&docker, NAME).await;
-    let (left, tended, after) = run?;
+    let (left, tended, after, unmounted) = run?;
     removed?;
+    assert!(unmounted, "decision 252: `tend` removed the container with its anonymous volume");
     assert_eq!(left, [true; 3], "the killed session process removed nothing of the label it held");
     assert!(tended.status.success(), "`zirbana tend` ended with {}: {}", tended.status, String::from_utf8_lossy(&tended.stderr));
     assert_eq!(after, [false; 3], "decision 252: `tend` removed the container, network, and volume whose engine's socket refused a connect");

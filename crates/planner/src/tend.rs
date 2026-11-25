@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
+use zirbana_types::Lifetime;
 
 use crate::deadline::Record;
 use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};
@@ -14,12 +15,9 @@ use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};
 /// Minutes between two sweeps, at which the timer of each host runs `tend` (decision 250).
 pub(crate) const MINUTES: u8 = 15;
 
-/// The value of `zirbana.lifetime` a sweep reads (decision 212).
-const EXPIRING: &str = "expiring";
-
 /// The label filters a driver lists containers by, one listing each: expiring, of a session, and a probe helper (decisions 223, 229, and 252).
 #[must_use]
-pub fn listed() -> [String; 3] { [format!("{LIFETIME}={EXPIRING}"), SESSION.to_owned(), format!("{PROJECT}={PROBE}")] }
+pub fn listed() -> [String; 3] { [format!("{LIFETIME}={}", Lifetime::EXPIRING), SESSION.to_owned(), format!("{PROJECT}={PROBE}")] }
 
 /// What a driver observed of a host for one sweep.
 #[derive(Debug, Default)]
@@ -56,12 +54,13 @@ pub struct Sweep {
 pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
     let Observed { containers, networks, volumes, deadlines, answered, copies, named } = observed;
     let dead = |labels| labelled(labels, SESSION).is_some() && labelled(labels, ENGINE).is_some_and(|engine| !answered.contains(engine));
+    let previous = now.as_second() - i64::from(MINUTES) * 60;
     let removed = containers.iter().filter(|container| {
         let label = |key| labelled(container.labels.as_ref(), key);
+        // A container Docker lists with no name holds no file, and its label decides.
         #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a deadline label that reads as no instant is past"))]
-        let deadline = || deadlines.get(name(container)?).map(|record| record.deadline).or_else(|| label(DEADLINE)?.parse().ok());
-        let previous = now.as_second() - i64::from(MINUTES) * 60;
-        (label(LIFETIME) == Some(EXPIRING) && deadline().is_none_or(|deadline| deadline < now))
+        let deadline = || name(container).and_then(|name| deadlines.get(name)).map(|record| record.deadline).or_else(|| label(DEADLINE)?.parse().ok());
+        (label(LIFETIME) == Some(Lifetime::EXPIRING) && deadline().is_none_or(|deadline| deadline < now))
             || dead(container.labels.as_ref())
             || (label(PROJECT) == Some(PROBE) && container.created.is_some_and(|created| created < previous))
     });
@@ -80,7 +79,7 @@ pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
 pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&ContainerSummary, &str, Timestamp)> {
     containers.iter().filter_map(|container| {
         let label = |key| labelled(container.labels.as_ref(), key);
-        let deadline = label(DEADLINE).filter(|_| label(RENEW).is_some() && label(LIFETIME) == Some(EXPIRING))?;
+        let deadline = label(DEADLINE).filter(|_| label(RENEW).is_some() && label(LIFETIME) == Some(Lifetime::EXPIRING))?;
         #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a deadline label that reads as no instant gives no deadline to record"))]
         let deadline = deadline.parse().ok()?;
         Some((container, name(container)?, deadline))

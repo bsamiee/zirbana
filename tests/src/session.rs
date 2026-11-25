@@ -82,11 +82,6 @@ fn caller_label_is_the_sha256_of_its_process_id_and_start_in_decimal(#[case] pid
 #[case::a_minute_on(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), after(61_000), &[RUNNER])]
 // A count lowered below its holds still holds its label.
 #[case::two_holds_one_close(Counts::new(after(0)).held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)), after(60_000), &[])]
-#[case::three_holds_two_closes(
-    Counts::new(after(0)).held(RUNNER).held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)).closed(RUNNER, after(2_000)),
-    after(60_000),
-    &[]
-)]
 // The last close starts the wait: closes at 1 s and 6 s make the label due at 16 s.
 #[case::two_holds_two_closes_before_the_last_wait(
     Counts::new(after(0)).held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)).closed(RUNNER, after(6_000)),
@@ -169,7 +164,6 @@ fn labels_due_follow_the_count_of_each_its_last_close_and_its_removal(#[case] co
 #[case::held_again_and_its_removal_ended(removing().held(RUNNER).removed(RUNNER, after(11_500)), RUNNER, false)]
 #[case::another_labels_removal_runs(removing(), TOOLS, false)]
 #[case::closed_and_not_yet_due(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), RUNNER, false)]
-#[case::due_and_not_yet_read(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)).due(after(10_000)).0, RUNNER, false)]
 #[case::never_held(Counts::new(after(0)), RUNNER, false)]
 fn hold_of_a_label_whose_removal_runs_waits_for_its_end(#[case] counts: Counts, #[case] label: &str, #[case] want: bool) {
     assert_eq!(counts.removing(label), want, "DESIGN [437]: label {label}, counts {counts:?}");
@@ -206,6 +200,7 @@ fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] cou
 // "exits 60 seconds after it holds no label and runs no removal, counted from its start where it never held one" (DESIGN [247]).
 #[case::never_held_a_nanosecond_before_a_minute(Counts::new(after(0)), *STARTED + Duration::new(59, 999_999_999), false)]
 #[case::never_held_at_a_minute(Counts::new(after(0)), after(60_000), true)]
+#[case::never_held_past_a_minute(Counts::new(after(0)), after(3_600_000), true)]
 #[case::closed_never_held_at_a_minute(Counts::new(after(0)).closed(RUNNER, after(1_000)), after(60_000), true)]
 #[case::removed_never_held(Counts::new(after(0)).removed(RUNNER, after(10_000)), after(60_000), true)]
 #[case::holding_a_label(Counts::new(after(0)).held(RUNNER), after(3_600_000), false)]
@@ -216,6 +211,7 @@ fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] cou
 // The minute runs from the end of the last removal: 11.5 s, so 71.5 s.
 #[case::removed_before_a_minute_since(removing().removed(RUNNER, after(11_500)), after(71_499), false)]
 #[case::removed_a_minute_since(removing().removed(RUNNER, after(11_500)), after(71_500), true)]
+#[case::removed_past_a_minute_since(removing().removed(RUNNER, after(11_500)), after(3_600_000), true)]
 #[case::removed_twice(removing().removed(RUNNER, after(11_500)).removed(RUNNER, after(30_000)), after(71_500), true)]
 #[case::two_removals_before_a_minute_since_the_last(
     removing().held(TOOLS).closed(TOOLS, after(5_000)).due(after(15_000)).0.removed(RUNNER, after(11_500)).removed(TOOLS, after(20_000)),

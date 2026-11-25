@@ -13,6 +13,16 @@ use zirbana_planner::deadline::{Record, renewal};
 
 use super::{Docker, DriverError};
 
+/// The record a deadline file holds, none where no file is, its failure naming its field, and a list or text after the record refused.
+pub(crate) async fn held(file: &Path) -> Result<Option<Record>, DriverError> {
+    let failed = |source| DriverError::Record { file: file.to_owned(), source };
+    let bytes = match fs_err::tokio::read(file).await {
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes.map_err(failed)?,
+    };
+    zirbana_document::read(&bytes).map(Some).map_err(|source| failed(io::Error::new(io::ErrorKind::InvalidData, source)))
+}
+
 /// Renews an expiring container's deadline by the bytes it received since the last sweep, returning the record it wrote, or none.
 ///
 /// It reads the container's deadline `file`, an absent one being none, takes one `stats` of it, and writes the record `renewal` gives in place of
@@ -23,13 +33,7 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     let unanswered = || DriverError::Unanswered { subject: container.names.as_deref().unwrap_or_default().join(", ") };
     let id = container.id.as_deref().ok_or_else(unanswered)?;
     let stats = docker.stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await?.ok_or_else(unanswered)?;
-    // A record's failure names its field, and text after the record is refused.
-    let held = match fs_err::tokio::read(file).await {
-        Ok(bytes) => Some(zirbana_document::read(&bytes).map_err(|source| failed(io::Error::new(io::ErrorKind::InvalidData, source)))?),
-        Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => return Err(failed(source)),
-    };
-    let record = renewal(held.as_ref(), deadline, container, &stats, now)?;
+    let record = renewal(held(file).await?.as_ref(), deadline, container, &stats, now)?;
     if let Some(written) = &record {
         let (file, bytes) = (file.to_owned(), serde_json::to_vec(written).map_err(|source| failed(source.into()))?);
         let renamed = tokio::task::spawn_blocking(move || {

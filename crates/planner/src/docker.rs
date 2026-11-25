@@ -18,19 +18,19 @@ use zirbana_resolver::{Keep, Os};
 use zirbana_types::{Attempts, ExecProbe, HttpProbe, Lifetime, Name, Ready, Restart, Start, Stop, TcpProbe};
 
 /// Each label key the engine writes on a Docker object, under `zirbana.` (decision 212), stated here alone.
-pub(crate) const PROJECT: &str = "zirbana.project";
+pub const PROJECT: &str = "zirbana.project";
 const CONFIG_HASH: &str = "zirbana.config-hash";
 const IMAGE: &str = "zirbana.image";
-pub(crate) const LIFETIME: &str = "zirbana.lifetime";
-pub(crate) const RENEW: &str = "zirbana.renew";
-pub(crate) const TIME: &str = "zirbana.time";
-pub(crate) const DEADLINE: &str = "zirbana.deadline";
+pub const LIFETIME: &str = "zirbana.lifetime";
+pub const RENEW: &str = "zirbana.renew";
+pub const TIME: &str = "zirbana.time";
+pub const DEADLINE: &str = "zirbana.deadline";
 /// The session label of an object a test process holds, and the version of the engine whose session process holds it (decision 248).
 pub const SESSION: &str = "zirbana.session";
 pub const ENGINE: &str = "zirbana.engine";
 
 /// The `zirbana.project` of a probe helper (decision 223).
-pub(crate) const PROBE: &str = "probe";
+pub const PROBE: &str = "probe";
 
 /// One container as the driver creates it.
 #[derive(Debug, Clone, PartialEq)]

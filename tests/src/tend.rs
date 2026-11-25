@@ -38,7 +38,9 @@ use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
 use zirbana_planner::deadline::Record;
+use zirbana_planner::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
 use zirbana_planner::tend::{Observed, Sweep, renewing, swept};
+use zirbana_types::Lifetime;
 
 /// 2026-11-24T12:00:00Z, the instant of every sweep, as seconds since the epoch.
 const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
@@ -59,29 +61,24 @@ fn container(id: &str, name: &str, pairs: &[(&str, &str)], created: i64) -> Cont
 
 /// An expiring container of `tools.local` named `search` whose label holds this deadline, made a year before.
 fn expiring(deadline: &str) -> ContainerSummary {
-    container(
-        "expiring",
-        "zirbana.tools.local.search",
-        &[("zirbana.project", "tools.local"), ("zirbana.name", "container:search"), ("zirbana.lifetime", "expiring"), ("zirbana.deadline", deadline)],
-        YEAR_AGO,
-    )
+    container("expiring", "zirbana.tools.local.search", &[(PROJECT, "tools.local"), ("zirbana.name", "container:search"), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, deadline)], YEAR_AGO)
 }
 
 /// The labels of an object a session holds under the label of `up` for `tools`, created by engine 1.4.2 (decisions [212], [248], [361]).
-const SESSION: [(&str, &str); 2] = [("zirbana.session", "tools.local"), ("zirbana.engine", "1.4.2")];
+const HELD: [(&str, &str); 2] = [(SESSION, "tools.local"), (ENGINE, "1.4.2")];
 
-/// A session's container, network, and volume, labelled `SESSION`.
+/// A session's container, network, and volume, labelled `HELD`.
 fn session_objects() -> Observed {
     Observed {
-        containers: vec![container("fixture", "zirbana.session.postgres", &SESSION, YEAR_AGO)],
-        networks: vec![Network { id: Some("network-fixture".to_owned()), name: Some("zirbana.session.tools".to_owned()), labels: Some(labels(&SESSION)), ..Network::default() }],
-        volumes: vec![Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(&SESSION), ..Volume::default() }],
+        containers: vec![container("fixture", "zirbana.session.postgres", &HELD, YEAR_AGO)],
+        networks: vec![Network { id: Some("network-fixture".to_owned()), name: Some("zirbana.session.tools".to_owned()), labels: Some(labels(&HELD)), ..Network::default() }],
+        volumes: vec![Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(&HELD), ..Volume::default() }],
         ..Observed::default()
     }
 }
 
 /// A probe helper created at an instant in seconds since the epoch (decision [223]).
-fn probe(created: i64) -> ContainerSummary { container("probe", "zirbana-probe-search", &[("zirbana.project", "probe")], created) }
+fn probe(created: i64) -> ContainerSummary { container("probe", "zirbana-probe-search", &[(PROJECT, PROBE)], created) }
 
 /// A set of texts: ids, names, or versions.
 fn set(items: &[&str]) -> BTreeSet<String> { items.iter().map(|item| (*item).to_owned()).collect() }
@@ -124,10 +121,12 @@ fn removing(containers: &[&str]) -> Sweep { Sweep { containers: set(containers),
     },
     removing(&["expiring"])
 )]
+// A container Docker lists with no name holds no file, so its label decides.
+#[case::nameless_with_its_label_ahead(Observed { containers: vec![ContainerSummary { names: None, ..expiring("2026-11-26T12:00:00Z") }], ..Observed::default() }, Sweep::default())]
 // A loss fails toward removal (section 11, DESIGN [432]): no label and no file, or a label that reads as no instant, is past.
 #[case::no_label_and_no_file(
     Observed {
-        containers: vec![container("expiring", "zirbana.tools.local.search", &[("zirbana.project", "tools.local"), ("zirbana.lifetime", "expiring")], YEAR_AGO)],
+        containers: vec![container("expiring", "zirbana.tools.local.search", &[(PROJECT, "tools.local"), (LIFETIME, Lifetime::EXPIRING)], YEAR_AGO)],
         ..Observed::default()
     },
     removing(&["expiring"])
@@ -136,7 +135,7 @@ fn removing(containers: &[&str]) -> Sweep { Sweep { containers: set(containers),
 // The lifetime decides alone: a stable container's past deadline label removes nothing (the plan's 04.9[03]).
 #[case::stable_with_a_past_deadline_label(
     Observed {
-        containers: vec![container("stable", "zirbana.tools.local.search", &[("zirbana.lifetime", "stable"), ("zirbana.deadline", "2026-11-24T11:00:00Z")], YEAR_AGO)],
+        containers: vec![container("stable", "zirbana.tools.local.search", &[(LIFETIME, "stable"), (DEADLINE, "2026-11-24T11:00:00Z")], YEAR_AGO)],
         ..Observed::default()
     },
     Sweep::default()
@@ -144,7 +143,7 @@ fn removing(containers: &[&str]) -> Sweep { Sweep { containers: set(containers),
 // Every expiring container is read, whatever its project, since `tend` runs with no definition (the plan's 04.9[03]).
 #[case::expiring_sandbox(
     Observed {
-        containers: vec![container("sandbox", "zirbana.sandbox.redis", &[("zirbana.project", "sandbox"), ("zirbana.lifetime", "expiring"), ("zirbana.deadline", "2026-11-24T11:00:00Z")], YEAR_AGO)],
+        containers: vec![container("sandbox", "zirbana.sandbox.redis", &[(PROJECT, "sandbox"), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, "2026-11-24T11:00:00Z")], YEAR_AGO)],
         ..Observed::default()
     },
     removing(&["sandbox"])
@@ -171,13 +170,13 @@ fn object_of_a_session_whose_socket_does_not_answer_is_removed(#[case] answered:
 // The session label decides (DESIGN [252]): a container that names an engine and holds no session is no session's.
 #[test]
 fn object_naming_an_engine_with_no_session_label_is_left() {
-    let observed = Observed { containers: vec![container("project", "zirbana.tools.local.web", &[("zirbana.project", "tools.local"), ("zirbana.engine", "1.4.2")], YEAR_AGO)], ..Observed::default() };
+    let observed = Observed { containers: vec![container("project", "zirbana.tools.local.web", &[(PROJECT, "tools.local"), (ENGINE, "1.4.2")], YEAR_AGO)], ..Observed::default() };
     assert_eq!(swept(&observed, NOW), Sweep::default(), "DESIGN [252]: engine 1.4.2 named, no socket answered, no `zirbana.session`");
 }
 
 #[test]
 fn objects_of_two_engines_are_removed_by_the_socket_of_each() {
-    let pairs = |version: &'static str| [("zirbana.session", "tools.local"), ("zirbana.engine", version)];
+    let pairs = |version: &'static str| [(SESSION, "tools.local"), (ENGINE, version)];
     let observed = Observed {
         containers: vec![container("old-engine", "zirbana.session.a", &pairs("1.4.2"), YEAR_AGO), container("new-engine", "zirbana.session.b", &pairs("1.5.0"), YEAR_AGO)],
         answered: set(&["1.5.0"]),
@@ -218,21 +217,21 @@ fn sweep_removes_each_kind_at_once_and_leaves_every_other_object() {
     let observed = Observed {
         containers: vec![
             expiring("2026-11-24T11:00:00Z"),
-            container("fixture", "zirbana.session.postgres", &SESSION, YEAR_AGO),
+            container("fixture", "zirbana.session.postgres", &HELD, YEAR_AGO),
             probe(YEAR_AGO),
             // Each object below carries one field a removal reads, at a value that keeps it.
-            container("stable", "zirbana.tools.local.web", &[("zirbana.project", "tools.local"), ("zirbana.lifetime", "stable")], YEAR_AGO),
-            container("running-probe", "zirbana-probe-web", &[("zirbana.project", "probe")], PREVIOUS + 60),
-            container("live-fixture", "zirbana.session.valkey", &[("zirbana.session", "tools.local"), ("zirbana.engine", "1.5.0")], YEAR_AGO),
+            container("stable", "zirbana.tools.local.web", &[(PROJECT, "tools.local"), (LIFETIME, "stable")], YEAR_AGO),
+            container("running-probe", "zirbana-probe-web", &[(PROJECT, PROBE)], PREVIOUS + 60),
+            container("live-fixture", "zirbana.session.valkey", &[(SESSION, "tools.local"), (ENGINE, "1.5.0")], YEAR_AGO),
             container("unlabelled", "redis", &[], YEAR_AGO),
         ],
         networks: vec![
-            Network { id: Some("network-fixture".to_owned()), labels: Some(labels(&SESSION)), ..Network::default() },
-            Network { id: Some("network-project".to_owned()), labels: Some(labels(&[("zirbana.project", "tools.local")])), ..Network::default() },
+            Network { id: Some("network-fixture".to_owned()), labels: Some(labels(&HELD)), ..Network::default() },
+            Network { id: Some("network-project".to_owned()), labels: Some(labels(&[(PROJECT, "tools.local")])), ..Network::default() },
         ],
         volumes: vec![
-            Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(&SESSION), ..Volume::default() },
-            Volume { name: "zirbana.tools.local.main".to_owned(), labels: labels(&[("zirbana.project", "tools.local"), ("zirbana.name", "instance:main")]), ..Volume::default() },
+            Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(&HELD), ..Volume::default() },
+            Volume { name: "zirbana.tools.local.main".to_owned(), labels: labels(&[(PROJECT, "tools.local"), ("zirbana.name", "instance:main")]), ..Volume::default() },
         ],
         answered: set(&["1.5.0"]),
         copies: set(&["1.4.2", "1.5.0"]),
@@ -252,22 +251,22 @@ fn sweep_of_nothing_removes_nothing() {
 
 /// The labels of an expiring container of `tools.local` named `search`, with these beside them.
 fn renewable(pairs: &[(&str, &str)]) -> ContainerSummary {
-    let base = [("zirbana.project", "tools.local"), ("zirbana.lifetime", "expiring")];
+    let base = [(PROJECT, "tools.local"), (LIFETIME, Lifetime::EXPIRING)];
     container("search", "zirbana.tools.local.search", &[base.as_slice(), pairs].concat(), YEAR_AGO)
 }
 
 /// Traffic renews an expiring container whose `renew` is stated, from its label's deadline where no file is held (decisions [212], [228]).
 #[rstest]
 // 2026-11-24T11:00:00Z.
-#[case::renewed_by_activity(renewable(&[("zirbana.renew", "activity"), ("zirbana.time", "1h"), ("zirbana.deadline", "2026-11-24T11:00:00Z")]), Some(1_795_518_000))]
+#[case::renewed_by_activity(renewable(&[(RENEW, "activity"), (TIME, "1h"), (DEADLINE, "2026-11-24T11:00:00Z")]), Some(1_795_518_000))]
 // An expiring container that states no `renew` takes no renewal, and no file a first sweep would write (DESIGN 11).
-#[case::no_renew_stated(renewable(&[("zirbana.deadline", "2026-11-24T11:00:00Z")]), None)]
+#[case::no_renew_stated(renewable(&[(DEADLINE, "2026-11-24T11:00:00Z")]), None)]
 // A deadline label that reads as no instant gives no deadline to record, and a sweep removes the container (DESIGN [432]).
-#[case::deadline_unreadable(renewable(&[("zirbana.renew", "activity"), ("zirbana.time", "1h"), ("zirbana.deadline", "soon")]), None)]
-#[case::deadline_absent(renewable(&[("zirbana.renew", "activity"), ("zirbana.time", "1h")]), None)]
+#[case::deadline_unreadable(renewable(&[(RENEW, "activity"), (TIME, "1h"), (DEADLINE, "soon")]), None)]
+#[case::deadline_absent(renewable(&[(RENEW, "activity"), (TIME, "1h")]), None)]
 // A stable container renews nothing, whatever its labels hold.
 #[case::stable(
-    container("stable", "zirbana.tools.local.web", &[("zirbana.lifetime", "stable"), ("zirbana.renew", "activity"), ("zirbana.deadline", "2026-11-24T11:00:00Z")], YEAR_AGO),
+    container("stable", "zirbana.tools.local.web", &[(LIFETIME, "stable"), (RENEW, "activity"), (DEADLINE, "2026-11-24T11:00:00Z")], YEAR_AGO),
     None
 )]
 fn container_renewed_by_activity_is_renewed_from_its_label(#[case] container: ContainerSummary, #[case] want: Option<i64>) {

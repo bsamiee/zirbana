@@ -13,8 +13,10 @@ zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
+clap-verbosity-flag.workspace = true
 derive_more.workspace = true
-fs-err.workspace = true
+itertools.workspace = true
+fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 jiff.workspace = true
 jsonrpsee-types.workspace = true
@@ -26,8 +28,10 @@ serde_path_to_error.workspace = true
 sysexits.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

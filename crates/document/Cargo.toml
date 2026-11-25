@@ -6,6 +6,7 @@ description = "The document type, its slots over catalog and providers, and deco
 publish = false
 
 [dependencies]
+derive_more.workspace = true
 heck.workspace = true
 nonempty-collections.workspace = true
 nutype.workspace = true

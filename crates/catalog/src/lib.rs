@@ -19,8 +19,9 @@ mod relational_database;
 pub use bases::{Base, Crate, Dotnet, Files, Package};
 pub use relational_database::{Postgres, Structure};
 
-/// A category an app requests a share of, by the rows of DESIGN 06.1 that have a first member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A category an app requests a share of, by the rows of DESIGN 06.1 that have a first member, written as its words joined by hyphens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display(rename_all = "kebab-case")]
 pub enum Category {
     RelationalDatabase,
     ObjectStorage,

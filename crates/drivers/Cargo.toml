@@ -11,6 +11,7 @@ flate2.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
@@ -18,12 +19,12 @@ jiff.workspace = true
 nonempty-collections.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "net", "process", "rt", "time"] }
+tracing.workspace = true
 zirbana-document.workspace = true
 zirbana-planner.workspace = true
 zirbana-resolver.workspace = true

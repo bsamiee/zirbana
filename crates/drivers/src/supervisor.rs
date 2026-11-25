@@ -117,7 +117,9 @@ pub async fn observed_status(os: Os, scope: Scope, name: &str) -> Result<Status,
 /// or boot, and never for one in the engine's own (section 08.2 row 01). A user's job on a Mac takes `gui/<uid>` where the user owns
 /// `/dev/console` and `user/<uid>` otherwise (decision 231). systemd takes `revert`, dropping any drop-in a person made, `daemon-reload`, and
 /// `reenable`, which links a unit with an `[Install]` section and unlinks one without, then `restart`, a reload resetting the count of its starts
-/// first. A removal stops its job, removes its files, reloads its manager, and resets a job it still lists as failed, so the manager collects it.
+/// first, and a timer, as `tend`'s, `daemon-reload` and `enable --now`, `restart` on a reload, and `disable --now` on a removal, never its service
+/// (decision 489). A removal stops its job, removes its files, reloads its manager, and resets a job it still lists as failed, so the manager
+/// collects it.
 pub async fn changed(os: Os, home: &Path, Change { name, scope, act }: &Change) -> Result<(), JobError> {
     let (root, none) = (*scope == Scope::System, BTreeMap::new());
     let (written, removed) = match act {
@@ -168,13 +170,19 @@ pub async fn changed(os: Os, home: &Path, Change { name, scope, act }: &Change) 
     if !written.is_empty() {
         succeeded(ran(command(root, "mkdir").arg("-p").arg(kept(*scope, home, Own::Folder).join("logs")), None).await?)?;
     }
-    let unit = format!("{name}.service");
-    let steps: &[&[&str]] = match (act, os) {
-        (Act::Load(_), Os::Linux) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["restart", &unit]],
-        (Act::Reload(_), Os::Linux) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["reset-failed", &unit], &["restart", &unit]],
-        (Act::Write(_), Os::Linux) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit]],
-        (Act::Remove(_), Os::Linux) => &[&["stop", &unit]],
-        (Act::Load(_) | Act::Reload(_) | Act::Write(_) | Act::Remove(_), Os::Macos) | (Act::Unchanged, Os::Macos | Os::Linux) => &[],
+    // A change whose files hold a timer drives the timer, and never the service it starts (decision 489).
+    let timer = written.keys().chain(&removed).any(|path| path.extension().is_some_and(|extension| extension == "timer"));
+    let unit = format!("{name}.{}", if timer { "timer" } else { "service" });
+    let steps: &[&[&str]] = match (act, os, timer) {
+        (Act::Load(_), Os::Linux, false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["restart", &unit]],
+        (Act::Reload(_), Os::Linux, false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["reset-failed", &unit], &["restart", &unit]],
+        (Act::Write(_), Os::Linux, false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit]],
+        (Act::Remove(_), Os::Linux, false) => &[&["stop", &unit]],
+        (Act::Load(_), Os::Linux, true) => &[&["daemon-reload"], &["enable", "--now", &unit]],
+        (Act::Reload(_), Os::Linux, true) => &[&["daemon-reload"], &["restart", &unit]],
+        (Act::Write(_), Os::Linux, true) => &[&["daemon-reload"]],
+        (Act::Remove(_), Os::Linux, true) => &[&["disable", "--now", &unit]],
+        (Act::Load(_) | Act::Reload(_) | Act::Write(_) | Act::Remove(_), Os::Macos, _) | (Act::Unchanged, Os::Macos | Os::Linux, _) => &[],
     };
     for arguments in steps {
         let (command, output) = ran(systemctl(*scope).args(*arguments), None).await?;

@@ -46,7 +46,7 @@ pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DriverE
             let ContainerCreateResponse { id, warnings } = docker.create_container(None, helper.clone()).await.map_err(DriverError::from)?;
             // A wait answers an exit code above 0 as bollard's error, and its own code otherwise.
             let outcome = async {
-                warned(&id, warnings).await?;
+                warned(&id, warnings);
                 docker.start_container(&id, None).await?;
                 let (mut exits, mut probed) = (docker.wait_container(&id, None), docker.wait_container(&wanted.name, None));
                 match future::select(exits.try_next(), probed.try_next()).await {

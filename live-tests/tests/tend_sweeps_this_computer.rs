@@ -33,10 +33,11 @@ use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
 use zirbana_planner::access::endpoint;
 use zirbana_planner::deadline::Record;
-use zirbana_planner::docker::SESSION;
+use zirbana_planner::docker::{DEADLINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
 use zirbana_planner::supervisor::{Own, ParseStatusError, Status, kept, status, timer};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::Os;
+use zirbana_types::Lifetime;
 
 /// The label of the job the case loads.
 const LABEL: &str = "zirbana-trial-tend";
@@ -75,7 +76,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
     /// An image pinned by digest.
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     /// The labels of an expiring container of the case's project whose label holds this deadline.
-    fn expiring(deadline: &str) -> Vec<(&str, &str)> { vec![("zirbana.project", LABEL), ("zirbana.lifetime", "expiring"), ("zirbana.deadline", deadline)] }
+    fn expiring(deadline: &str) -> Vec<(&str, &str)> { vec![(PROJECT, LABEL), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, deadline)] }
     // A failure naming what ran and what it wrote to its error stream.
     let failed = |what: &str, output: &Output| io::Error::other(format!("{what} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr)));
     // Runs a program and fails where it exits other than 0, returning what it printed.
@@ -93,7 +94,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
         Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(false),
         Err(error) => Err(error),
     };
-    let names = ["expired", "renewed", "ahead", "stable", "probe", "plain"].map(|name| format!("{LABEL}-{name}"));
+    let names = ["expired", "renewed", "ahead", "stable", "probe", "plain", "active"].map(|name| format!("{LABEL}-{name}"));
     // Removes each container of the case, gone already where Docker answers 404.
     let missing = |removal: Result<(), Error>| match removal {
         Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -147,7 +148,12 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
     let renewed = kept(Scope::User, path, Own::Deadline { name: &names[1] });
     fs_err::tokio::create_dir_all(renewed.parent().ok_or_else(|| io::Error::other("a deadline with no folder"))?).await?;
     fs_err::tokio::write(&renewed, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, received: 0 })?).await?;
-    let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![("zirbana.lifetime", "stable"), ("zirbana.deadline", &past)], vec![("zirbana.project", "probe")], vec![]];
+    // What a crashed write by rename leaves, and a folder's own file, which a sweep reads past.
+    fs_err::tokio::write(renewed.with_file_name(".tmpstray"), b"half a record").await?;
+    fs_err::tokio::write(copy.parent().and_then(|version| version.parent()).ok_or_else(|| io::Error::other("a copy with no folder"))?.join(".DS_Store"), b"").await?;
+    // A container traffic renews, ahead of its deadline, whose first sweep records its deadline in a file (decision 228).
+    let active = [expiring(&ahead), vec![(RENEW, "activity"), (TIME, "1h")]].concat();
+    let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![(LIFETIME, "stable"), (DEADLINE, &past)], vec![(PROJECT, PROBE)], vec![], active];
     let run = Box::pin(async {
         docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
         for (name, pairs) in iter::zip(&names, &labels) {
@@ -155,6 +161,8 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
             let body = ContainerCreateBody { image: Some(BASE.to_owned()), cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]), labels: Some(labelled), ..ContainerCreateBody::default() };
             docker.create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
         }
+        // Traffic is read of a running container's networks.
+        docker.start_container(&names[6], None).await?;
         // The timer's own file names the copy, and the job loaded from its bytes reads the case's home.
         let files = timer(Os::Macos, Scope::User, path, VERSION)?;
         let (file, bytes) = files.iter().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
@@ -190,16 +198,19 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
         for name in &names {
             left.push(held(name).await?);
         }
-        Ok::<_, Untried>((ended, left, fs_err::tokio::try_exists(&copy).await?, fs_err::tokio::try_exists(other.parent().unwrap_or(path)).await?, domain))
+        let recorded = fs_err::tokio::try_exists(kept(Scope::User, path, Own::Deadline { name: &names[6] })).await?;
+        let other = other.parent().ok_or_else(|| io::Error::other("a copy with no folder"))?;
+        Ok::<_, Untried>((ended, left, recorded, fs_err::tokio::try_exists(&copy).await?, fs_err::tokio::try_exists(other).await?, domain))
     })
     .await;
     let removed = cleared().await;
-    let (ended, left, copy_kept, other_kept, job) = run?;
+    let (ended, left, recorded, copy_kept, other_kept, job) = run?;
     drop(job);
     removed?;
     drop(home);
     assert_eq!(ended, Some(Status::Exited { code: 0 }), "DESIGN 08.5: the job of the timer's bytes ran `zirbana tend` to a clean exit");
-    assert_eq!(left, [false, true, true, true, true, true], "DESIGN [252], 11, [226]: expired, renewed by its file, ahead, stable, a fresh probe, no label");
+    assert_eq!(left, [false, true, true, true, true, true, true], "DESIGN [252], 11, [226]: expired, renewed by its file, ahead, stable, a fresh probe, no label, active");
+    assert!(recorded, "DESIGN [228]: a first sweep records the deadline of a container traffic renews");
     assert!(copy_kept, "DESIGN [241]: the copy the timer's file names stays");
     assert!(!other_kept, "DESIGN [241]: the copy no job names goes");
     Ok(())
