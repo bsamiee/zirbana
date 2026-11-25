@@ -14,6 +14,7 @@ mod guest_starts_under_its_home;
 mod here;
 mod launchd_keeps_a_job;
 mod lima_alone_runs_docker;
+mod plan_reads_the_secret_store;
 mod plan_sees_a_hand_change;
 mod ready_holds_until_the_probe_passes;
 mod session_outlives_its_caller;

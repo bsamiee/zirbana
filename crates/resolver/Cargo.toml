@@ -10,9 +10,11 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
+heck.workspace = true
 nonempty-collections.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true
+zirbana-providers.workspace = true
 zirbana-types.workspace = true
 
 [lints]

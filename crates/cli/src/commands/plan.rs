@@ -2,9 +2,9 @@
 //! 425, and 490).
 //!
 //! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its guest needs on a Mac, and plans
-//! its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment and
-//! prints what runs on which machine, since no driver reaches a machine before the machine step. The steps `apply` shares sit here, since an
-//! apply is this plan carried out.
+//! its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment,
+//! refuses each secret it wants that its account's store lacks, and prints what runs on which machine, since no driver reaches a machine before
+//! the machine step. The steps `apply` shares sit here, since an apply is this plan carried out.
 
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -16,19 +16,22 @@ use std::{env, thread};
 use bollard_stubs::models::ContainerCreateBody;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
+use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
-use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Scope};
+use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Scope, Secrets};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
+use zirbana_drivers::secrets::downloaded;
 use zirbana_drivers::supervisor::{self, timed};
 use zirbana_drivers::tend::{contents, current};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
+use zirbana_planner::secrets;
 use zirbana_planner::supervisor::{Change, OWN, Own, Status, kept, located, own, path, prefixed, tend, timer};
 use zirbana_resolver::{Keep, Resources, placed, resolved};
-use zirbana_types::{Name, Os};
+use zirbana_types::{Name, Os, Subject};
 
 use super::emit::emitted;
 use crate::{EngineError, Host, Operation};
@@ -40,11 +43,24 @@ pub(crate) const SYSTEM: Os = cfg_select! {
 };
 
 /// Plans an environment and prints the plan.
-pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), EngineError> {
+///
+/// A named environment is refused each secret it wants that its account's store lacks, by name, read where it wants one from the config of the
+/// account's Doppler project named for the environment with `token` (decisions 191 and 192, `SHAPE.md` section 03.6).
+pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&SecretString>) -> Result<(), EngineError> {
     let (written, document) = emitted()?;
     let bound = processors()?;
     let plan = if let Some(named) = named(&document, environment)? {
-        Plan::Placed(placed(&document, named).map_err(|refusals| written.refused(refusals))?)
+        let placement = placed(&document, named).map_err(|refusals| written.refused(refusals))?;
+        let wanted = zirbana_resolver::secrets(&document, named, &placement);
+        let (held, within) = match document.account.as_ref().and_then(|account| account.secrets.as_ref()).filter(|_| !wanted.is_empty()) {
+            Some(Secrets::Doppler(project)) => {
+                let config = &named.id.name;
+                (runtime()?.block_on(downloaded(&project.name, config, token))?, Subject::Config { project: project.name.clone(), config: config.clone() })
+            }
+            None => (BTreeMap::new(), Subject::Account),
+        };
+        secrets::unheld(wanted, &held, &within).map_err(|refusals| written.refused(refusals))?;
+        Plan::Placed(placement)
     } else {
         let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
         runtime()?.block_on(async {

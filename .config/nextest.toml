@@ -71,6 +71,10 @@ success-output = "immediate"                               # The cases write eac
 test-group     = "image"
 
 [[profile.live.overrides]]
+filter         = "test(/^plan_reads_the_secret_store::/)"
+success-output = "immediate" # The case writes each plan's status, stdout, and stderr
+
+[[profile.live.overrides]]
 filter         = "test(/^bucket_lock_refuses_a_second_holder::/)"
 success-output = "immediate" # The case writes each vendor's answers to the race, the compare, and the delete, and its time
 

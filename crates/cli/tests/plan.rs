@@ -1,6 +1,7 @@
 //! `zirbana plan` and `zirbana apply`, run as the built binary with no Docker, no guest, and no supervisor: a document the resolver refuses ends
-//! each command with its refusals on stderr and the status of refused data, a named environment is planned as placed and refused by `apply`, an
-//! environment the document lacks is refused naming those it holds, and each before the command reads or writes anything of this computer.
+//! each command with its refusals on stderr and the status of refused data, a named environment's plan reads its secret store with
+//! `DOPPLER_TOKEN` and is refused naming it where unset, `apply` of one is refused, an environment the document lacks is refused naming those it
+//! holds, and each before the command reads or writes anything of this computer.
 //!
 //! Written from stages [02] to [05] of `ARCHITECTURE.md` section 02.1, where the resolver takes the model before the planner reads live state,
 //! decisions [387], [490], and [491] of `DESIGN.md` section 16, `SHAPE.md` section 04, and the exit status of `sysexits`. A plan and its apply on
@@ -32,7 +33,14 @@ const PLACED: &str = concat!(
 fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Result<(Result<ExitCode, TryFromExitStatusError>, String, String, Vec<OsString>)> {
     let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, tempfile::Builder::new().prefix("zirbana-trial-").tempdir_in("/tmp")?);
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(command).current_dir(root.path()).env("HOME", home.path()).env_remove("ZIRBANA_LOG").envs(variables.iter().copied()).output()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana"))
+        .args(command)
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .env_remove("ZIRBANA_LOG")
+        .env_remove("DOPPLER_TOKEN")
+        .envs(variables.iter().copied())
+        .output()?;
     let left = fs_err::read_dir(home.path())?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
     Ok((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), String::from_utf8_lossy(&output.stdout).into_owned(), left))
 }
@@ -65,13 +73,20 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
 }
 
 #[rstest]
-// Decision 490: a named environment is planned as the resolver places it, as text and as JSON.
-#[case::plan_of_a_named_environment(&["plan", "production"], Ok(ExitCode::Ok), "", "container search: on web\n")]
+// Decision 490 and gap 04.2 02 of `research/phase-07-plan.md`: a named environment placed wants its machine's key, the root key, and B2's
+// credential of its account's store, read from Doppler with `DOPPLER_TOKEN` alone, so with none it is refused naming that variable, as text and as
+// JSON; `live-tests/tests/plan_reads_the_secret_store.rs` plans one with Doppler's answer.
+#[case::plan_of_a_named_environment(
+    &["plan", "production"],
+    Ok(ExitCode::Config),
+    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n",
+    ""
+)]
 #[case::plan_of_a_named_environment_as_json(
     &["plan", "production", "--json"],
-    Ok(ExitCode::Ok),
-    "",
-    "{\"placed\":[{\"thing\":\"container\",\"name\":\"search\",\"on\":\"web\"}]}\n"
+    Ok(ExitCode::Config),
+    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n",
+    ""
 )]
 // The machine driver is phase 07's, so an apply of a named environment is refused by name as an unavailable service.
 #[case::apply_of_a_named_environment(
@@ -83,7 +98,7 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
 // An environment the document lacks names each it holds.
 #[case::plan_of_an_absent_environment(&["plan", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", "")]
 #[case::apply_of_an_absent_environment(&["apply", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", "")]
-fn an_environment_named_is_planned_as_placed_and_refused_by_apply(
+fn an_environment_named_is_planned_from_its_secret_store_and_refused_by_apply(
     #[case] command: &[&str],
     #[case] status: Result<ExitCode, TryFromExitStatusError>,
     #[case] stderr: &str,

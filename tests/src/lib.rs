@@ -20,6 +20,7 @@ mod plan;
 mod probe;
 mod resolver;
 mod resources;
+mod secrets;
 mod session;
 mod shares;
 mod store;

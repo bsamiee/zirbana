@@ -14,7 +14,7 @@ mod tagged;
 pub use identity::{Domain, Folder, Generated, Host, Id, Key, Kind, Name, Origin, Owner, ProcessReference, ZoneId};
 pub use keep::{Attempts, Command, ExecProbe, Http, HttpPath, HttpProbe, Keep, Lifetime, Ready, Renew, Restart, Signal, Start, Stop, TcpProbe};
 pub use measure::{Days, Duration, Size};
-pub use refusal::{By, Field, Form, Os, Refusal, Row, Rule, Subject, Supervisor};
+pub use refusal::{By, Field, Form, Os, Refusal, Row, Rule, Secret, Subject, Supervisor};
 pub use tagged::{ExternallyTagged, Object, Tagged, Word, read};
 
 /// Each key with every value paired with it, the keys in order, since order that reaches a plan or a refusal comes from an ordered map.

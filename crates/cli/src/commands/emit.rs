@@ -51,8 +51,10 @@ impl Written {
             | Subject::Variable { app, name: _ }
             | Subject::Process(ProcessReference { app, process: _ })
             | Subject::Row(Row::Place { process: ProcessReference { app, process: _ }, machine: _ } | Row::Set { app }) => app.to_string(),
-            // The backend and its queue are the document's own, and a port and a daemon's program are held by no record of their own.
-            Subject::Backend | Subject::Owner(Owner::Backend { name: _ }) | Subject::Port(_) | Subject::Program(_) => return Vec::new(),
+            // The backend and its queue are the document's own, and a port, a daemon's program, a secret, and the store's config are held by no
+            // record of their own.
+            Subject::Backend | Subject::Owner(Owner::Backend { name: _ }) | Subject::Port(_) | Subject::Program(_) | Subject::Secret(_) | Subject::Config { project: _, config: _ } =>
+                return Vec::new(),
         };
         match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&self.bytes)) {
             Ok(document) => Node::found(&document, &identity),

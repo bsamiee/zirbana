@@ -34,7 +34,7 @@ pub enum Refusal {
 /// What a refusal names.
 ///
 /// It names the backend, `local`, the account, a thing a document declares, a zone, an app's key or the backend's queue, a variable an app
-/// derives, a process of an app, a host port, a daemon's program, or a row.
+/// derives, a process of an app, a host port, a daemon's program, a row, a value of the secret store, or the config of Doppler that holds it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Subject {
     #[display("the backend")]
@@ -61,6 +61,27 @@ pub enum Subject {
     /// A row, boxed so that no variant outgrows the error a decode returns.
     #[display("{_0}")]
     Row(Box<Row>),
+    #[display("{_0}")]
+    Secret(Secret),
+    /// The config of a Doppler project that the secret store of a named environment is, named for that environment (gap 04.2 04 of
+    /// `research/phase-07-plan.md`).
+    #[display("the config `{config}` of Doppler's project `{project}`")]
+    Config { project: String, config: Name },
+}
+
+/// A value of the account's secret store: one by its name, or a vendor's credential, which any one complete set of the variables its provider
+/// reads serves (decision 192).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Secret {
+    #[display("secret `{_0}`")]
+    Named(String),
+    #[display("credential {}", fmt::from_fn(|formatter| {
+        _0.iter().enumerate().try_for_each(|(rank, set)| {
+            formatter.write_str(if rank == 0 { "" } else { ", or " })?;
+            set.iter().enumerate().try_for_each(|(place, name)| write!(formatter, "{}`{name}`", if place == 0 { "" } else { " with " }))
+        })
+    }))]
+    Credential(&'static [&'static [&'static str]]),
 }
 
 /// A row of an environment, which holds no identity, by the fields that make it (decision 146).

@@ -4173,12 +4173,14 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
+ "hyper",
  "itertools",
  "jiff 1.0.3",
  "jsonrpsee-types",
  "nonempty-collections",
  "rstest",
  "rustix",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -4257,7 +4259,9 @@ dependencies = [
  "nonempty-collections",
  "rustix",
  "secrecy",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "serde_urlencoded",
  "sha2",
  "sqlx",
@@ -4356,9 +4360,11 @@ dependencies = [
 name = "zirbana-resolver"
 version = "0.0.0"
 dependencies = [
+ "heck",
  "nonempty-collections",
  "zirbana-catalog",
  "zirbana-document",
+ "zirbana-providers",
  "zirbana-types",
 ]
 

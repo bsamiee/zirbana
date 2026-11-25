@@ -11,11 +11,13 @@ mod local;
 mod parts;
 mod processes;
 mod rules;
+mod secrets;
 
 pub use environment::{Placement, placed};
 pub use local::resolved;
 pub use parts::{Form, Instance, Placed, Share, ShareKind};
 pub use processes::Run;
+pub use secrets::secrets;
 use zirbana_catalog::{Category, Member, interface};
 use zirbana_document::{App, Container, Daemon, Environment, Queue, Request, Scope};
 use zirbana_types::{Id, Kind, Name, Restart, Start};

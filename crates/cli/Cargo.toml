@@ -25,10 +25,12 @@ derive_more.workspace = true
 itertools.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
+hyper.workspace = true
 jiff = { workspace = true, features = ["std"] }
 jsonrpsee-types.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 rustix.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true

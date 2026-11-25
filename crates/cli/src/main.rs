@@ -12,15 +12,18 @@ use std::process::ExitStatusError;
 
 use clap::Parser;
 use clap_verbosity_flag::{Verbosity, WarnLevel};
+use hyper::StatusCode;
 use itertools::Itertools as _;
 use jsonrpsee_types::ErrorObjectOwned;
 use nonempty_collections::NEVec;
+use secrecy::SecretString;
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::ParseError;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::guest::Unmet;
+use zirbana_drivers::secrets::Unread;
 use zirbana_drivers::supervisor::JobError;
 use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::HeldError;
@@ -59,6 +62,9 @@ enum Command {
         json: bool,
         #[command(flatten)]
         host: Host,
+        /// The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone (gap 04.2 02)
+        #[arg(long, env = "DOPPLER_TOKEN", hide = true)]
+        doppler_token: Option<String>,
     },
     /// Makes an environment match the definition in this directory, printing its plan first: `local` on this computer
     Apply {
@@ -192,6 +198,8 @@ enum EngineError {
     Unheld { label: String },
     #[error("the session process closed the connection")]
     Closed,
+    #[error(transparent)]
+    Secrets(#[from] Unread),
 }
 
 impl From<DriverError> for EngineError {
@@ -263,6 +271,15 @@ impl From<EngineError> for ExitCode {
                 JobError::Status(_) => Self::Protocol,
             },
             EngineError::Held(_) => Self::CantCreat,
+            EngineError::Secrets(error) => match error {
+                Unread::Token { project: _, config: _ } => Self::Config,
+                Unread::Refused { project: _, config: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reason: _ } => Self::NoPerm,
+                Unread::Refused { project: _, config: _, status: StatusCode::NOT_FOUND, reason: _ } => Self::DataErr,
+                Unread::Refused { project: _, config: _, status: _, reason: _ } | Unread::Request(_) | Unread::Body(_) => Self::Unavailable,
+                Unread::Answer { project: _, config: _, source: _ } => Self::Protocol,
+                Unread::Query(_) | Unread::Http(_) => Self::Software,
+                Unread::Io(source) => source.into(),
+            },
             EngineError::Locked { lock: _ } => Self::TempFail,
         }
     }
@@ -289,7 +306,7 @@ fn main() -> ExitCode {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
         match command {
             Command::Emit => commands::emit::run(),
-            Command::Plan { environment, json, host } => commands::plan::run(&environment, json, &host),
+            Command::Plan { environment, json, host, doppler_token } => commands::plan::run(&environment, json, &host, doppler_token.map(SecretString::from).as_ref()),
             Command::Apply { environment, parallel, host } => commands::apply::run(&environment, parallel, &host),
             Command::Session(commands::session::Session::Serve(Home { home })) => commands::session::serve(&home),
             Command::Session(commands::session::Session::Attach(Home { home })) => commands::session::attach(&home),

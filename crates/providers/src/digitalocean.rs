@@ -3,6 +3,10 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
+/// Each set of variables DigitalOcean's provider reads its token from, either one serving (`terraform-provider-digitalocean@v2.109.0`,
+/// `digitalocean/provider.go:54-56`).
+pub const CREDENTIAL: &[&[&str]] = &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]];
+
 /// A server DigitalOcean rents, a Droplet, by its plan and its region.
 ///
 /// Each is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning (decisions 183, 184, and 185).
