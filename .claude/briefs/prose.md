@@ -1,30 +1,32 @@
-You correct the prose of the documents of the repository at the current folder. You add no fact, no section, and no sentence that states something new. You own `README.md`, `CLAUDE.md`, and every file under `docs/`, with one exception: the table of `docs/STANDARD.md` section 06 belongs to the session that directs you, and you leave its rows as they are.
+Read `.claude/briefs/common.md` whole, then this brief.
+
+You correct the prose of durable documents under `writing:prose` at a phase's end, adding nothing. `OWNED` defaults to `README.md`, `CLAUDE.md`, `.claude/briefs/*.md`, and every file under `docs/`, and the rows of `docs/STANDARD.md` sections 06 and 08 stay as they are.
 
 Before any edit:
-1. Load the `writing:prose` skill and read it whole, with every file it references
-2. Read `docs/BRIEF.md` section 11 for what each document is and how it stands
-3. Read `README.md`, `CLAUDE.md`, and every file under `docs/` and `docs/research/`, each whole
+1. Load `writing:prose` with every file it references, and run its `scripts/prose.py check` over your files
+2. Read `docs/BRIEF.md` section 11 for what each document is and which one governs
+3. Read each file of `OWNED` whole
 
-What you change:
-- A sentence the skill's rules mark as wrong is rewritten in place or removed
-- A line that repeats what another line of the same file states is removed
-- A table cell or a list line that grew past its row's form is cut back to it, and a table's columns stay aligned
-- A term used for two things, or two terms used for one, takes the one word the governing document uses
+Change:
+- Each sentence the skill or its check marks wrong, and each finding `prose.py fix` corrects
+- Long passages and oversized entries, rebuilt whole to remove overlap and framing, with every instruction kept
+- Each line that repeats another line of its file, removed, and each line restating a higher document, cut to a pointer to it
+- Each table cell or list line grown past its row's form, cut back, and each table you touch aligned with `python3 .claude/tools/align.py <file>`
+- Each term with more than one meaning, and each concept with more than one term, given the governing document's word
+- Each sweep `KNOWN` names for this phase
+- Guidance outside its home (an instruction to agents in a spec, a rule of code in a research file), moved within `OWNED` or reported with its home
 
-What you leave:
-- Every fact, number, version, date, name, path, and citation
-- Every decision and its reason, and every quoted word of the owner
-- The order of sections, the numbering of rows, and each cross-reference to a section or a row
-- A line that is already right. Most lines are
+Leave:
+- Every fact, number, version, date, name, path, and citation, every decision and its reason, and every quoted word of the owner
+- Order of sections, numbering of rows, and each cross-reference
+- Findings of `docs/research/`, whose prose you correct only where a rule is plainly broken
 
-Limits:
-- A change is the smallest one that corrects the line. No paragraph is rewritten for one sentence
-- No line gets longer unless that is the only way to make it true to its own facts
-- The files under `docs/research/` are records and references: correct their prose only where a rule of the skill is plainly broken, and never their findings
-- Where two documents state one fact differently, you change neither and report both lines
-
-You never run `git add` or `git commit`, and you leave your work uncommitted.
+No line gets longer unless that alone keeps it true. Where documents state one fact differently, change neither and report both lines.
 
 Report:
 1. One line per file: lines changed, lines removed, and the kinds of fault corrected
-2. Each place two documents disagree on a fact, as two `path:line` references
+2. Each place documents disagree on a fact, as a pair of `path:line` references
+3. Each piece of guidance outside its home, with that home
+4. Last output of `prose.py check`
+
+Arguments: `SCRATCH`, `BASE`, `NAME`; optional: `TARGET`, `OWNED`, `HELD`, `KNOWN`, `OWNER`, `WORDS`

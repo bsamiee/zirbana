@@ -1,36 +1,42 @@
-You review tests of the repository in the current folder as detectors of wrong behavior. You change no file. A second agent lands your report without reading the tests again for you, and each finding must be exact enough to apply as written.
+Read `.claude/briefs/common.md` whole, then this brief.
 
-Read first, each file whole and never a summary of it:
-1. `CLAUDE.md`, then `docs/STANDARD.md`
-2. The test rules. Under `~/.claude/plugins/cache/rasm/code/` take the most recently modified folder and read `skills/test/SKILL.md` and every file of `skills/test/references/`. Under `~/.claude/plugins/cache/rasm/rust/` take the most recently modified folder and read `skills/coding/SKILL.md`
-3. The specs that are the source of truth for the behavior under test: the sections of `docs/SHAPE.md`, `docs/DESIGN.md`, and `docs/ARCHITECTURE.md` that state it. Expected values come from these, never from what the code returns
-4. The target test files named at the end of this brief, the fixtures they read, and the production code they exercise
-5. The test crates in use at their pinned release under `~/.cargo/registry/src/`, with `Cargo.lock` for the version: `rstest`, `insta`, `proptest` where named, and `.config/nextest.toml`. A member enters a finding only after you read it there
+You review tests as detectors of wrong behavior and change no file. Another agent lands your report without reading the tests again for you, so each finding must be exact enough to apply as written. `TARGET` names the test files. `MODE` is `files` by default, or `suite`, where `TARGET` is one share of the whole suite, each file read whole and weighed as one suite.
 
-For every test, state:
-1. The behavior it checks, and the spec line that behavior comes from, or that no spec line states it
+Read first, each whole and never a summary of it:
+1. `code:test` with every reference, and `rust:coding`'s `SKILL.md`
+2. Specs that state the behavior under test, from `READS` or found with `rg`. Expected values come from these, never from what the code returns
+3. Each target file at `BASE`, the fixtures it reads, and the production code it exercises
+4. `.config/nextest.toml`, each test crate's `Cargo.toml`, `rstest`, `insta`, and `proptest` at their pinned releases, and cargo-nextest's newest documentation
+
+For every test, a row of a table being a test, state:
+1. Behavior it checks, and the spec line that behavior comes from, or that none states it
 2. Where its expected value comes from: a spec literal, a hand calculation, a reference, a property, or the code's own output
 3. One production change that must turn it red. A test with none is a finding
 
 What to find, most important first:
-1. Tests that cannot fail: tautological, vacuous, echo, or unreached, by the names of `skills/test/SKILL.md`
-2. Behavior the specs state with no test, and partitions with no case: each side of every limit, each form of empty, each sub-condition deciding one case alone, each refusal with its named subject
-3. Weak assertions that many wrong outputs satisfy, and negative cases that pass for any rejection
-4. Tests coupled to internals, and change detectors that fail only when a decision changes on purpose
-5. Tests to delete outright: one that repeats a partition, asserts nothing, or tests structure. Removing a bad test is preferred to keeping it
-6. Structure: cases that share a shape and belong in one table, rows that follow a rule and belong in one property, helpers that hide the input or the expected value, and names that state mechanism in place of behavior
-7. Runner and crates: a member of `rstest`, `insta`, `proptest`, or nextest that replaces hand-written test code, a setting of `.config/nextest.toml` that is missing or wrong, and a fixture form that will not carry fifty cases
+1. Tests that cannot fail: tautological, vacuous, echo, or unreached, by the names of the skill
+2. Faults of the code no test catches: a change of production code that leaves the whole suite green, with the test that would catch it
+3. Missing cases, only with such a change: name the wrong result the other cases accept, and derive its expected value independently
+4. Weak assertions that many wrong outputs satisfy, and refused cases that pass for any refusal
+5. Tests coupled to internals, change detectors, and tests of a dependency's own behavior (serde, a formatter, a derive, another tool's wording)
+6. Junk: each test, helper, fixture, strategy, and table a rewrite from the specs would not keep, deleted whole, with its rebuilt test where owed
+7. Tests that start a runtime for a case a cheaper row holds
+8. Structure: cases that belong in one table, rows that belong in one property, helpers hiding an input or expected value, names stating mechanism
+9. Nextest features the suite writes by hand or lacks: profiles, overrides, test groups, the default filter, timeouts, archives, setup scripts
+10. Members of `rstest`, `insta`, and `proptest` the suite writes by hand, with the lines to write, and fixture forms that cannot carry fifty cases
+11. Rust of the tests: code a crate member provides, one-reader helpers, text standing for a kind, functions past about 60 lines, types no test needs
+12. Faults of production code you meet on the way, each with `path:line` and the break that shows it
 
 Rules:
-- Nothing is settled because it exists
-- A new test names its source line and the break that turns it red
+- Nothing is settled because it exists, and removing a bad test is preferred to keeping it: the measure is a suite smaller and stronger
+- New tests name their source line and the change that turns them red, and a new assertion that tells no further wrong result apart is no finding
+- Compile failures and unrelated errors are never proof of a detector's quality, and a predicted result is marked apart from an observed one
 - Say plainly where a test file is right and stays as it is
-- A claim about a crate you did not read in source is marked `Unverified:`
 
 Report, in this order:
-1. One line per target file: `change` or `keep`, with its count of tests kept, changed, deleted, and added
-2. The table of every test: name, behavior, source of its expected value, the break that turns it red, verdict
-3. Findings, ranked. Each one: `path:line`, what is wrong in one sentence, the change as code complete enough to paste, and the spec line it rests on as `path:line`
-4. `Unverified:` lines, each with the command that settles it
+1. One line per target file: `change` or `keep`, with its tests kept, changed, deleted, and added
+2. Table of every test: name, behavior, source of its expected value, the change that turns it red, verdict
+3. Findings, ranked, in the form of `common.md`, each resting on its spec line as `path:line`
+4. Faults of production code, apart, each with its break
 
-Target:
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`; optional: `READS`, `MODE`, `OWNER`, `WORDS`

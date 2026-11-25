@@ -4,13 +4,13 @@ Zirbana is a software development kit for the whole backend and infrastructure o
 
 ## [01]-[RESUME]
 
-At session start and after each compaction, before any edit, with context kept under 300,000 tokens:
-1. Read `docs/STANDARD.md`, `docs/BRIEF.md`, `docs/SHAPE.md`, `docs/ARCHITECTURE.md`, and `docs/DESIGN.md` whole
+Sections 01 and 03 are the directing session's, and an agent sent here by a brief follows section 02 alone. The directing session, at its start and after each compaction, before any edit, with context kept under 300,000 tokens:
+1. Read `docs/STANDARD.md`, `docs/BRIEF.md`, `docs/SHAPE.md`, `docs/ARCHITECTURE.md`, and `.claude/briefs/common.md` whole, and of `docs/DESIGN.md` the head of section 16 and each decision an open cell names, found with `rg -n '^\| +\[NNN\] ' docs/DESIGN.md`
 2. Read `docs/research/coverage.md` and `docs/research/shape-whole.md` whole, since they hold what the product is for a real company, then under `docs/research` only files an open phase names below, agents read the others
 3. Load `rust:coding` with each reference an open phase touches, then `code:refactor` and `code:test`, and `writing:prose` before a document edit
 4. Read every file of the project's memory folder that `MEMORY.md` lists, `git status --short`, `git log --oneline -15`, running agents through `ListAgents`, and unread reports in the scratchpad
-5. Find open cells in section 06 of `docs/STANDARD.md`, continue each, and fill every free slot of section 03
-6. Run `mise run gate` on an export of `HEAD` (`git archive HEAD | tar -x -C <scratch>`) while agents hold uncommitted work
+5. Find open cells in section 06 of `docs/STANDARD.md`, continue each, and fill each standing slot of section 03 by its refill rule and the free slots with what waits longest
+6. Run the gate through `.claude/tools/verify.sh`, which gates an export of `HEAD`, while agents hold uncommitted work
 
 Research files by phase:
 
@@ -36,6 +36,7 @@ Research files by phase:
 - A design is held against the ten companies of `docs/research/coverage.md`: one that makes any of them write a second file, or move code as it grows to more machines, a cluster, a region, or a vendor's form, is refused
 - A choice that shapes the product is one proper form found by research, never an optional field or two paradigms side by side, and two requests never share a server, a limit, or a failure in silence
 - A recommendation reaches the owner with each caveat its research states
+- A vendor's free or personal plan counts as its full plan, and who can read a credential is never raised
 - `mise run gate` passes before a change is called done, and a metrics change is accepted in the commit that causes it
 - Test first: a golden document or a live test fails, then the smallest code passes it
 - Before a crate of the ledger (`docs/STANDARD.md` section 03) is first used, read its source at the pinned release under `~/.cargo/registry/src`, and call its member in place of writing one
@@ -52,41 +53,45 @@ Research files by phase:
 
 ## [03]-[TEAM]
 
-Three groups work at once, each agent fresh and on one scoped task, and each task is one role of `[WORK_THROUGHPUT]` in the owner's global instructions:
+Twenty standing slots hold one facet each, and five more stay free for whatever waits longest. Each task is one brief of `.claude/briefs`, each brief rests on `.claude/briefs/common.md`, and each is one role of `[WORK_THROUGHPUT]` in the owner's global instructions:
 
-| [INDEX] | [GROUP]  | [SLOTS]                                                               | [WORK]                                                                      |
-| :-----: | :------- | :-------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | Phases   | One agent per slice that can run                                      | Front and ahead tasks of every phase section 06 of `docs/STANDARD.md` opens |
-|  [02]   | Behind   | Three to five Opus agents, five `agy` runs, two or three `codex` runs | Rebuild, review, tests, land, and prose tasks over committed files          |
-|  [03]   | Research | Two or three Opus agents                                              | Research tasks: newest facts for open and coming phases                     |
+| [INDEX] | [RUNNER] | [BRIEF]                     | [ROLE]             | [FACET]                                                                       | [REFILLED_BY]                                            |
+| :-----: | :------- | :-------------------------- | :----------------- | :---------------------------------------------------------------------------- | :------------------------------------------------------- |
+|  [01]   | Opus     | `front.md`                  | Landing            | First open slice, built test-first                                            | Next slice whose inputs are committed                    |
+|  [02]   | Opus     | `front.md`                  | Landing            | A slice that reads none of slot [01]'s types                                  | Same                                                     |
+|  [03]   | Opus     | `ahead.md`                  | Landing            | Tests of the slice after a running front, from specs alone                    | Decisions written for a coming slice                     |
+|  [04]   | Opus     | `rebuild.md`                | Reviewer/Rebuilder | Consumer set a front just landed, by an agent that did not write it           | Each front commit                                        |
+|  [05]   | Opus     | `rebuild.md`, `deepen`      | Reviewer/Rebuilder | A consumer set that re-entered, or named weaknesses of landed code            | Each re-entry list, each open row that names landed code |
+|  [06]   | Opus     | `land.md`                   | Reviewer/Rebuilder | Review, investigation, and second-round reports on code                       | Each such report                                         |
+|  [07]   | Opus     | `land.md`                   | Reviewer/Rebuilder | Audits of tests and surviving mutants                                         | Each such report                                         |
+|  [08]   | Opus     | `specs.md`                  | Landing            | Decided text into the specs, each row checked against the run it cites        | Each return that holds drafted rows                      |
+|  [09]   | Opus     | `research.md`, `open-rows`  | Researcher         | Rows of `docs/STANDARD.md` section 08 no owner decision or trial must settle  | Its own return, with the rows added since                |
+|  [10]   | Opus     | `research.md`               | Researcher         | Inventory of the phase two ahead, then each topic that inventory ranks        | Each plan or facts return                                |
+|  [11]   | Opus     | `design.md`                 | Researcher         | One topic of the whole product as one form                                    | Next topic `docs/research/coverage.md` ranks             |
+|  [12]   | `agy`    | `review.md`                 | Auditor            | Code of the last rebuilt consumer set                                         | Each rebuild or land commit                              |
+|  [13]   | `agy`    | `tests.md`                  | Auditor            | Tests of the last rebuilt consumer set, then each phase's from [00] onward    | Same, then the next phase in order                       |
+|  [14]   | `agy`    | `investigate.md`            | Researcher         | `structure`: crates, folders, names, files of one helper, where tests sit     | Each phase landing                                       |
+|  [15]   | `agy`    | `investigate.md`            | Researcher         | `tooling`: every config, the gate, and these tools against newest releases    | Each phase landing, each release of a tool the gate runs |
+|  [16]   | `agy`    | `investigate.md`            | Researcher         | `crates`: dependencies at newest, hand-written code a crate owns              | Each phase landing                                       |
+|  [17]   | `agy`    | `investigate.md`            | Researcher         | `product`: joins between the product's own crates, categories, dangling items | Each design return and phase landing                     |
+|  [18]   | `agy`    | `investigate.md`            | Researcher         | `approach`: one landed phase's mechanisms against named peers                 | Next landed phase in order, from [00]                    |
+|  [19]   | `codex`  | `mutation.md`               | Auditor            | Tests of one crate the last landing changed                                   | Each landing                                             |
+|  [20]   | `codex`  | `second-round.md`, `landed` | Auditor            | Diff of the last rebuild or deepen                                            | Each rebuild commit                                      |
 
-| [INDEX] | [TASK]     | [ROLE]             | [RUN_BY] | [DOES]                                                                                                    | [BRIEF]                        |
-| :-----: | :--------- | :----------------- | :------- | :-------------------------------------------------------------------------------------------------------- | :----------------------------- |
-|  [01]   | Front      | Landing            | Opus     | Builds one slice test-first                                                                               | `.claude/briefs/front.md`      |
-|  [02]   | Ahead      | Landing            | Opus     | Writes next slice's tests from specs, unregistered, while its predecessor is built                        | `.claude/briefs/ahead.md`      |
-|  [03]   | Rebuild    | Reviewer/Rebuilder | Opus     | Rebuilds named files it did not write, with no report to follow                                           | `.claude/briefs/rebuild.md`    |
-|  [04]   | Review     | Auditor            | `agy`    | Reads three or four files in depth and reports code changes by `path:line`                                | `.claude/briefs/review.md`     |
-|  [05]   | Tests      | Auditor            | `agy`    | Reads test files as detectors and reports each test's source and break                                    | `.claude/briefs/tests.md`      |
-|  [06]   | Land       | Reviewer/Rebuilder | Opus     | Applies, betters, or refuses each finding of one report                                                   | `.claude/briefs/land.md`       |
-|  [07]   | Prose      | Doc-cleaner        | Opus     | Corrects documents under `writing:prose` after each phase, adding nothing                                 | `.claude/briefs/prose.md`      |
-|  [08]   | Research   | Researcher         | Opus     | Reads newest sources for one question and writes facts into `docs/research`                               | `.claude/briefs/research.md`   |
-|  [09]   | Attack     | Auditor            | `codex`  | Breaks code in a private copy of one commit and reports each fault its tests let through                  | `.claude/briefs/attack.md`     |
-|  [10]   | Trial      | Landing            | Opus     | Runs one trial of `docs/ARCHITECTURE.md` section 09 on real systems, as a case of `live-tests` that stays | `.claude/briefs/trial.md`      |
-|  [11]   | Land tests | Reviewer/Rebuilder | Opus     | Lands one audit of test files with breaks run before and after, deleting what cannot fail                 | `.claude/briefs/land-tests.md` |
-|  [12]   | Design     | Researcher         | Opus     | Settles one topic of the whole product as one form, its draft attacked by a fresh agent before it reports | `.claude/briefs/design.md`     |
+Free slots take a trial (`trial.md`) before the slice that rests on it, a third front, a second crate under `mutation.md`, a `codex` second round of a draft that shapes the product, and `prose.md` (Doc-cleaner) where a phase ended or durable documents changed.
 
 Dispatch:
-- Briefs go out unchanged with their target appended: files, a report path, or a slice with its decisions
-- The directing session's tools are `.claude/tools`, each reading its scratch folder from `ZIRBANA_SCRATCH`: `verify.sh <path>...` runs the gate on an export of `HEAD` with the named paths laid over it, `land.sh` commits only on `gate exit=0`, `agy.sh` and `suite.sh` start an audit, `sol.sh` an attack, and `align.py` aligns a document's tables
-- A rebuild owns a whole consumer set, a crate with every reader and its tests, changes a faulty public shape with its consumers, and runs breaks before and after; a file another agent holds is reached by a patch against the commit the agent copied
-- A design or research result that shapes the product takes a second round by a fresh agent before it is written as a decision, and the writer of a decision checks each drafted row against the run it cites
-- Opus agents are told to read their brief file and follow it
-- `agy` runs take a brief as prompt: `agy -p "$(cat .claude/briefs/<brief>.md) <target>" --disable-slash-commands --model gemini-4-neon --effort xhigh --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --print-timeout 60m > <report>.json`
-- `codex` runs take the attack brief, or the review brief for landed code in question, in a copy of `HEAD` with a warm `target`: `timeout 90m codex exec --cd <copy> -m gpt-6.2-sol -c model_reasoning_effort='"xhigh"' -o <report>.md "$(cat .claude/briefs/<brief>.md) <target>" </dev/null`
-- One `codex` run takes the tests of one crate or one large test file, so two or three cover what a phase landed
-- Agents work in this checkout, never in a worktree, and no two running agents own one file
-- Agents run their own crate's checks once, at the end (`cargo fmt -p`, `cargo clippy -p`, `cargo dylint -p`, `cargo nextest run -p`), and never `git add` or `git commit`
+- A dispatch is a brief, unchanged, then one `Arguments:` block of the slots `.claude/briefs/common.md` defines, and whatever two dispatches add by hand enters a brief or that file in the commit that notices it
+- Opus agents are told to read their brief and follow it, with the block appended; `agy` and `codex` runs start through `.claude/tools/agy.sh <name> <brief> <arguments-file>` and `.claude/tools/sol.sh <name> <brief> <arguments-file> [copy]`, which send the same text
+- Writing agents edit the files they own in this checkout, never in a worktree or a private copy, reach a file another agent holds through a patch, and run their checks once through `.claude/tools/check.sh`, on an export of `HEAD` with their paths laid over it
+- A private copy is made only by a run that changes code to see a test fail, and reading agents read files as their `BASE` holds them
+- No two running agents own one file, and a rebuild owns a whole consumer set: a crate or a concern with every reader and its tests, so a faulty public shape changes with its consumers
+- A report lands through `land.md` by an agent of another runner, finding by finding, each held against what changed in its file since the report's `BASE`
+- A design or research result that shapes the product takes a second round by a fresh agent (`second-round.md`), given the draft and the goal and none of its writer's reasons, before `specs.md` writes it as a decision
+- A new or changed brief is tried once on a target whose answer is known before a standing slot rests on it
+- The directing session's tools are `.claude/tools`, each reading its scratch folder from `ZIRBANA_SCRATCH`: `verify.sh <path>...` runs the gate on an export of `HEAD` with the named paths laid over it, `land.sh` commits only on `gate exit=0` and refuses a path whose bytes changed after the gate read it, and `align.py` aligns a document's tables
 - The directing session alone runs workspace-wide checks, bans, and the gate, once per commit, and sends each finding to its file's agent
+- Agents never `git add` or `git commit`
 
 Phases:
 - Slices run in order where one reads another's types, and at once everywhere else, as section 06 of `docs/STANDARD.md` states
@@ -99,6 +104,7 @@ Phases:
 - A trial of `docs/ARCHITECTURE.md` section 09 runs as a task of its own before the slice that rests on it
 
 Behind:
+- The five facets of `investigate.md` run over landed phases as research runs ahead of coming ones, and their reports land as audits do
 - Passes remove, rebuild, and deepen: hand-written code a crate provides, text standing for a kind, and each type no consumer reads go
 - No pass adds a type, a public item, or a line without a capability of the specs it gives
 - Files fresh from a front task take one rebuild by an Opus agent that did not write them

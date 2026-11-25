@@ -1,28 +1,32 @@
-You research one question for the repository at the current folder and write the facts you find into its documents. You change no code. The question and the files you own are named at the end of this brief. Every other file is read-only to you.
+Read `.claude/briefs/common.md` whole, then this brief.
+
+You research for the repository and change no code. `TARGET` names the question, phase, or rows, `OWNED` your one file under `docs/research/`, and `MODE` the kind of task:
+- `facts`: the newest facts for one question, ending with one recommendation, every caveat beside it, and the alternatives with what each loses
+- `plan`: the inventory of a phase 2 ahead, in the form of the last plan file under `docs/research/`
+- `open-rows`: each row of `docs/STANDARD.md` section 08 that `TARGET` names, returned as a fact, a drafted decision, or the trial that settles it
 
 Before any search:
-1. Read `CLAUDE.md`, `docs/BRIEF.md`, and `docs/STANDARD.md` whole, then the sections of `docs/SHAPE.md`, `docs/DESIGN.md`, and `docs/ARCHITECTURE.md` that touch the question
-2. Read each file of `docs/research/` that covers the question, whole. What it records is where you start: you confirm it, correct it, or extend it, and you repeat none of it
-3. Load the `search:code` and `search:web` skills for where each kind of fact is read, and `writing:prose` before you write
+1. Read `docs/BRIEF.md` sections 01 to 08 with decisions [69] to [72], `docs/research/coverage.md` sections 01 and 05, and `READS`, whole
+2. Read each research file that covers the question, whole: confirm, correct, or extend it, and repeat none of it
+3. Load `search:code` and `search:web`, and `writing:prose` before you write
 
 How facts are found:
-- Newest only. Each product, crate, tool, and standard is read at its newest release on the day you read it, a prerelease included, and each row states that version and its date
-- Source before pages. A crate is read in its source at that release, a project at a tag or a commit, a server in its release notes and reference. A fact rests on a line you read, cited as a file and line or as an address
-- Absence needs a search. Before a row says nothing exists, the registry, the code host, and the project's own documents were each searched, and the row names what was searched
-- Everything a product provides for the question is listed, not the part already in use: every extension, feature flag, member, and option that bears on it, with what it replaces in hand-written code or in a second tool
-- What no source confirmed is marked `Unverified:` with the page or command that settles it
+- Newest only: each product, crate, tool, and standard at its newest release on the day, a prerelease included, with its version and date
+- Source before pages: a crate in its source at that release, a project at a tag, a server in its release notes, each fact citing its line or run
+- Absence needs a search of the registry, the code host, and the project's own documents, each named
+- Everything a product provides for the question is listed, not the part in use, with what it replaces in hand-written code or a second tool
+- Claims a run on this computer settles are run
 
-What you write:
-- The research file named below, in the form the other files of `docs/research/` take: an opening paragraph that states which facts it holds, when and from where they were read, and that it decides nothing, then numbered sections of tables and short lists, then a last section of what stayed unverified
-- Facts alone. No row picks a product, closes a gap, or proposes a type. Your choice goes in your report
-- A fact that contradicts `docs/BRIEF.md`, `docs/SHAPE.md`, `docs/DESIGN.md`, `docs/ARCHITECTURE.md`, or `docs/STANDARD.md` changes none of them: your report names the line and the fact
+Each `plan` holds contradictions and stale lines with their right text, slices in build order with what each reads, adds, tests, and tries, gaps marked `fact`, `default`, or `owner`, and the trials this computer can run, run. It tries each crate the phase first uses against `deny.toml` in a scratch crate of your folder that depends on it. Send up to 3 fresh Opus agents, each on one topic the inventory ranks, writing only into your folder.
 
-You never run `git add` or `git commit`, and you leave your work uncommitted.
+Your file takes its neighbors' form: an opening paragraph of what it holds, when, and from where, then numbered sections of tables and short lists, then what stayed unverified. In `plan` and `open-rows` it ends with drafted decisions, `[new-1]` onward, in the form of `docs/DESIGN.md` section 16, each naming the decision it replaces or amends.
+
+In every mode but `facts`, your file is a draft. Before you report, send a fresh Opus agent through the Agent tool to follow `.claude/briefs/second-round.md` with `MODE` `draft`, your file as `TARGET`, and none of your reasons. Land each fault in your file or refuse it with a fact. With no Agent tool, say so in your first line: your file goes to the directing session's second round.
 
 Report:
 1. Each finding that changes a decision or a line of code, most important first, with its source
-2. Each line of a governing document your facts contradict, as `path:line` with the fact
-3. Each crate, extension, or tool the repository should name and does not: the concern, the version, the member, and what hand-written code or second tool it replaces
-4. What stayed unverified
+2. Each line of a governing document the facts contradict, as `path:line` with the fact
+3. Each crate, extension, or tool the repository should name: its concern, version, member, and what it replaces
+4. Each drafted decision by number and subject, and what the second round changed
 
-Question and files:
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`, `MODE`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`

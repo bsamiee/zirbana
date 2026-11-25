@@ -8,6 +8,10 @@ S=${ZIRBANA_SCRATCH:?set ZIRBANA_SCRATCH to the scratchpad folder of the session
 out=$1; msg=$2; gen=$3; shift 3
 grep -q '^gate exit=0$' "$out" || { echo "REFUSED: $out holds no green gate"; tail -4 "$out"; exit 1; }
 files=(); if [ "$gen" != "-" ]; then IFS=, read -ra files <<< "$gen"; fi
+# A named path whose bytes are no longer the ones the gate read is refused: an agent wrote it after the gate began.
+for p in "$@"; do
+  if [ -e "$p" ] && ! diff -rq "$p" "$S/verify/$p" > /dev/null 2>&1; then echo "REFUSED: $p CHANGED SINCE GATE"; exit 1; fi
+done
 # A named path that left both the working tree and the index is a deletion already staged, which `git add` would refuse.
 for p in "$@"; do
   if [ -e "$p" ] || [ -n "$(git ls-files -- "$p" | head -1)" ]; then git add -A -- "$p"; fi

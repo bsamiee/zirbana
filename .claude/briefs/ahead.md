@@ -1,28 +1,37 @@
-You write the tests of a slice of the repository at the current folder before its code exists. Another agent then writes the code against them, and you read no implementation of the slice and take no expected value from code. The slice, its decisions, and the files you own are named at the end of this brief. Every other file is read-only to you.
+Read `.claude/briefs/common.md` whole, then this brief.
 
-Before any edit:
-1. Read `CLAUDE.md` and `docs/STANDARD.md` whole
-2. Load the `code:test` skill and read every file of its references folder, then load `rust:coding` and read `references/boundaries.md` and `references/results.md`
-3. Read the spec lines the slice names in `docs/SHAPE.md` and `docs/DESIGN.md`, and its rows of `docs/research/shapes.md`: fields, closed sets, identities, refusals, text formats, gaps
-4. Read the landed tests of the slice before it, for the form every later slice keeps: how a golden document is laid out, how a refused document names its path, how a broken rule is asserted as typed data
+You write the tests of one slice before its code exists, and another agent writes the code against them. You read no implementation of the slice and take no expected value from code. `TARGET` names the slice and its plan rows, `READS` its decisions, and `OWNED` a folder under `tests/ahead/`.
 
-What you write:
-- Golden documents: one folder per case, each a `document.json` written by hand from the specs, with `"<version>"` where the schema stands. A bare case holds only what a writer must state, and a full case holds every field of the slice at a value that is not its default
-- One table of accepted documents and one of refused ones, as rows of `rstest`. A refused row names the path of the field at fault and the rule broken as typed data, never text a crate owns
-- Cases from the specs alone: each side of every limit, each form of empty, each word of each closed set, each refusal with its subject, and for a rule across fields each field deciding one case alone
-- A property under `proptest` where a rule holds for every value and one sentence states it
+Before you write:
+1. Load `code:test` with every reference
+2. Read the plan's rows and gaps for `TARGET`, and each decision of `READS` with the section it sits in
+3. Read the landed suite nearest the slice for its form: a golden document's layout, a refused row's path and rule, a pure function's rows
+4. Read each outside program's own source or documentation at its pinned release where a decision cites it: its flags, ports, paths, and formats
+5. Note each place a decision and that source disagree
 
-Rules:
-- Everything you write sits under `tests/ahead`, which no crate and no test reads: the test module as `tests/ahead/<slice>.rs`, and the golden documents as one folder per case under `tests/ahead/<slice>/`. The workspace builds and the gate stays green while the code is absent. The agent that writes the code moves both into `tests/src` and `tests/fixtures`, registers the module, and sees it fail first
-- A definition file (`backend.ts`) is written only for builders that exist. For the rest, the golden document alone is the contract
-- Where the specs leave a case open and the decisions below do not close it, you write no test for it and list it as unspecified
-- Each test names the spec line its expected value comes from, in a comment of one line only where the name cannot carry it
+Write under `OWNED` alone, registered nowhere (no `mod` line, no manifest row), so the workspace builds and the gate stays green:
+- Module with a head comment stating the interface it expects (each function and type with its signature) and each constant it leaves
+- Golden documents by hand, one folder per case, with `"<version>"` where the schema stands
+- Bare cases holding only what a writer must state, and full cases holding every field at a value that is not its default
+- No golden shaped to fit a builder, and none with no definition inside a folder a test enumerates
+- One table of accepted rows and one of refused rows under `rstest`, each refused row naming the field's path and the rule as typed data
+- Cases from the decisions alone: each side of every limit and the limit itself, each form of empty, each word of each closed set
+- Each refusal with its subject, and each field of a rule across fields deciding one case alone
+- One row holding that every broken rule of a document is reported together
+- `proptest` properties where one sentence states a rule over every value, with its first value, step, and limit pinned, and no regressions file
+- Live cases for any half that needs a real file, lock, socket, or system, described in your report and not written
 
-You never run `git add` or `git commit`, and you leave your work uncommitted.
+Choose the detector that fits the behavior: a golden document for a declaration, typed data for a refusal, a table for a pure decision, a property for a rule, a live case for a system claim. A store record, a member's command, and a plan each have their own oracle, and no slice is a decoder test by default.
+
+Where a decision leaves open a value a test must spell (a field's name, a version field, an order of keys), test against a named constant that states the rule it will assert, and report the gap. Where a decision leaves a behavior open, write no test and return the precise gap, its candidate forms, and the source or trial that settles it.
+
+Check syntax alone with `rustfmt --check <file>`, and build nothing.
 
 Report:
-1. One line per test or table row group: behavior, spec line, and the production fault it catches
-2. Behaviors of the slice's spec lines with no test, and why
-3. Unspecified cases, each with the lines that touch it
+1. One line per test or row group: the behavior, the decision it rests on, and the production fault it catches
+2. Interface the suite expects, with signatures
+3. Each constant left and each open behavior, with its candidate forms and what settles it
+4. Each place a decision and a program's own source disagree, with both lines
+5. Live cases described, and what the code agent does to register the suite
 
-Slice, decisions, and files:
+Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `OWNED`, `READS`; optional: `KNOWN`, `OWNER`, `WORDS`
