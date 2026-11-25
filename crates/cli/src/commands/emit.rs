@@ -25,6 +25,8 @@ use crate::{EngineError, Operation};
 pub(crate) struct Written {
     pub(crate) bytes: Vec<u8>,
     sites: Vec<(Vec<Value>, PathBuf, NonZero<u32>)>,
+    /// Each app's file of its resources the run kept, in the order of the apps.
+    pub(crate) files: Vec<PathBuf>,
 }
 
 impl Written {
@@ -144,7 +146,7 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
             tracing::debug!(error = %Report::new(unread), "the definition's run wrote no map of where its records were written");
             Vec::new()
         });
-    let written = Written { bytes, sites };
+    let written = Written { bytes, sites, files: Vec::new() };
     let decoded = zirbana_document::decoded(&written.bytes).map_err(|source| match source {
         DocumentError::Shape(error) => {
             let refused = error
@@ -160,8 +162,7 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
         }
         DocumentError::Rules(refusals) => written.refused(refusals),
     })?;
-    crate::resources::kept(&decoded, &written.bytes)?;
-    Ok((written, decoded))
+    Ok((Written { files: crate::resources::kept(&decoded, &written.bytes)?, ..written }, decoded))
 }
 
 /// Prints the document the definition in this directory declares, unchanged, once it is checked.

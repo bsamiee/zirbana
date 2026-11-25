@@ -32,4 +32,5 @@ mod streams;
 mod supervisor;
 mod tend;
 mod users;
+mod variables;
 mod vendors;

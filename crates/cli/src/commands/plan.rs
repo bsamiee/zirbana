@@ -18,6 +18,7 @@ use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
+use zirbana_catalog::Machine;
 use zirbana_document::{Bucket, Container, Daemon, DockerStart, Document, Environment, Scope, Secrets};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
@@ -25,7 +26,7 @@ use zirbana_drivers::secrets::downloaded;
 use zirbana_drivers::supervisor::{self, On, contents, timed};
 use zirbana_drivers::tend::current;
 use zirbana_planner::access::endpoint;
-use zirbana_planner::docker::{Steps, carried, planned, wanted};
+use zirbana_planner::docker::{Steps, Wanted, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::secrets;
@@ -88,7 +89,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
                 (Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None, _) => Vec::new(),
             };
             let steps = match (&docker, containers.is_empty()) {
-                (Some(docker), _) => Some(steps(docker, &document.backend, &containers, bound).await?),
+                (Some(docker), _) => Some(steps(docker, &document.backend, &containers, &[], bound).await?),
                 (None, true) => Some(Steps::default()),
                 (None, false) => None,
             };
@@ -150,9 +151,9 @@ pub(crate) async fn docker(host: &Host) -> Result<Docker, EngineError> {
     Ok(reached(&socket).map_err(DriverError::from)?)
 }
 
-/// The steps that bring a backend's containers on Docker to those resolved, each image's digest read and each expiring container's deadline
-/// carried at this instant, at most `bound` digests read at once (decisions 217, 226, and 432).
-pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Container<Keep>], bound: NonZero<usize>) -> Result<Steps, EngineError> {
+/// The steps that bring a backend's containers on Docker to those resolved and to its development `parts`, each image's digest read and each
+/// expiring container's deadline carried at this instant, at most `bound` digests read at once (decisions 217, 226, 432, and 460).
+pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Container<Keep>], parts: &[Machine<Wanted>], bound: NonZero<usize>) -> Result<Steps, EngineError> {
     let (held, networks, listed, volumes) = observed(docker, backend).await?;
     let now = Timestamp::now();
     let wanted = stream::iter(containers)
@@ -163,7 +164,7 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
         .buffered(bound.get())
         .try_collect::<Vec<_>>()
         .await?;
-    planned(backend, &wanted, &[], &held, &networks, &listed, &volumes).map_err(EngineError::Held)
+    planned(backend, &wanted, parts, &held, &networks, &listed, &volumes).map_err(EngineError::Held)
 }
 
 /// What `apply` of `local` installs of this engine under the user's home, against the copy and the timer's files this computer holds and whether

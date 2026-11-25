@@ -29,3 +29,4 @@ mod support;
 mod systemd_keeps_a_unit;
 mod tend_sweeps_this_computer;
 mod traffic_renews_a_deadline;
+mod up_serves_an_app;

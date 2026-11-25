@@ -5976,6 +5976,7 @@ dependencies = [
  "jiff 1.0.3",
  "jsonrpsee-types",
  "nonempty-collections",
+ "rand",
  "rstest",
  "rustix",
  "secrecy",

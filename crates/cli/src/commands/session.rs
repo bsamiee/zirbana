@@ -237,30 +237,19 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
     }
 }
 
-/// Holds the label of the caller's test runner on the session process, started where none answers, prints the answer to its hold, and keeps
-/// its connection until its own input closes (decisions 243 to 246 and 534).
+/// The connection that holds `label` on the session process of `home`, started where none answers, and the answer to its hold (decisions 243 to
+/// 245, 361, and 362).
 ///
-/// The caller is the process that started `attach`, its test runner is that caller's parent, and the label joins `attach`'s own process group,
-/// which separates each run a shell under job control starts. A connection the session process closes before
-/// its answer, as one ending idle does, takes one more try, which finds its socket file gone and starts a process of its own.
-pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
+/// The session process at its socket, or one started here once its one line says it listens, all within the 5 seconds of decision 245: a start
+/// that writes no line lost the lock to another, which listens soon or frees it as it ends idle, so the socket is tried again. A connection the
+/// session process closes before its answer, as one ending idle does, takes one more try, which finds its socket file gone and starts a process of
+/// its own.
+pub(crate) async fn held(home: &Path, label: &str) -> Result<(Framed<UnixStream, LinesCodec>, String), EngineError> {
     let (folder, socket) = located(home);
-    let caller = Pid::from_u32(parent_id());
-    let unlisted = |pid: Pid, source| EngineError::System { operation: Operation::Process(pid.as_u32()), source };
-    let mut system = System::new().map_err(|source| unlisted(caller, Some(source)))?;
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller]), false, ProcessRefreshKind::nothing());
-    let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
-    // `sysinfo` reads a start of 0 for a process macOS keeps from it, which names no start.
-    let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
-    let mine = label(runner.as_u32(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned());
     let reaching = |source| EngineError::Io { operation: Operation::Connect(socket.clone()), source };
-    let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
     // One JSON-RPC 2.0 response the session process wrote, text after it refused, its failure naming what was read.
     let decoded =
         for<'line> |line: &'line str, operation: Operation| -> Result<Response<'line, String>, EngineError> { read(line.as_bytes()).map_err(|source| EngineError::Decode { operation, source }) };
-    // The session process at its socket, or one started here once its one line says it listens, all within the 5 seconds of decision 245: a
-    // start that writes no line lost the lock to another, which listens soon or frees it as it ends idle, so the socket is tried again.
     let reached = async || {
         let (deadline, starting) = (Instant::now() + Duration::from_secs(5), |source| EngineError::Io { operation: Operation::Start("the session process"), source });
         loop {
@@ -286,7 +275,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     };
     let hold = async || {
         let mut framed = Framed::new(reached().await?, codec());
-        let params = serde_json::value::to_raw_value(&Hold { label: mine.clone() })?;
+        let params = serde_json::value::to_raw_value(&Hold { label: label.to_owned() })?;
         // A connection closed before its answer, at the write or the read, is none.
         let answer = match framed.send(serde_json::to_string(&Request::borrowed(HOLD, Some(&params), Id::Number(0)))?).await {
             Ok(()) => framed.next().await.transpose(),
@@ -299,17 +288,36 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
             Err(error) => return Err(error.into()),
         };
         match decoded(&answer, Operation::Answer)? {
-            Response { jsonrpc: Some(TwoPointZero), payload: ResponsePayload::Success(answered), id: Id::Number(0), extensions: _ } if *answered == mine => Ok(Some((framed, answer))),
+            Response { jsonrpc: Some(TwoPointZero), payload: ResponsePayload::Success(answered), id: Id::Number(0), extensions: _ } if *answered == label => Ok(Some((framed, answer))),
             Response { jsonrpc: _, payload: ResponsePayload::Error(answer), id: _, extensions: _ } => Err(EngineError::Unserved { operation: Operation::Hold, answer: answer.into_owned() }),
-            Response { jsonrpc: _, payload: ResponsePayload::Success(_), id: _, extensions: _ } => Err(EngineError::Unheld { label: mine.clone() }),
+            Response { jsonrpc: _, payload: ResponsePayload::Success(_), id: _, extensions: _ } => Err(EngineError::Unheld { label: label.to_owned() }),
         }
     };
+    match hold().await? {
+        Some(first) => Ok(first),
+        None => hold().await?.ok_or(EngineError::Closed),
+    }
+}
+
+/// Holds the label of the caller's test runner on the session process, started where none answers, prints the answer to its hold, and keeps
+/// its connection until its own input closes (decisions 243 to 246 and 534).
+///
+/// The caller is the process that started `attach`, its test runner is that caller's parent, and the label joins `attach`'s own process group,
+/// which separates each run a shell under job control starts.
+pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
+    let caller = Pid::from_u32(parent_id());
+    let unlisted = |pid: Pid, source| EngineError::System { operation: Operation::Process(pid.as_u32()), source };
+    let mut system = System::new().map_err(|source| unlisted(caller, Some(source)))?;
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller]), false, ProcessRefreshKind::nothing());
+    let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
+    // `sysinfo` reads a start of 0 for a process macOS keeps from it, which names no start.
+    let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
+    let mine = label(runner.as_u32(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned());
+    let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
     let runtime = runtime()?;
     let outcome = runtime.block_on(async {
-        let (mut framed, answer) = match hold().await? {
-            Some(first) => first,
-            None => hold().await?.ok_or(EngineError::Closed)?,
-        };
+        let (mut framed, answer) = held(home, &mine).await?;
         let mut stdout = tokio::io::stdout();
         crate::unread(try {
             stdout.write_all(format!("{answer}\n").as_bytes()).await?;

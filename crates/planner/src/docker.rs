@@ -209,7 +209,7 @@ pub struct Steps {
 /// `probe::gated` states, and the variables and labels of `base` come before its own.
 pub fn wanted(backend: &Name, container: &Container<Keep>, base: ContainerCreateBody, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, serde_json::Error> {
     let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, on: _ } = container;
-    let (project, network, name) = (project(backend), network(backend).name, name(backend, container));
+    let (project, network, name) = (project(backend), network(backend).name, name(backend, &container.id.name));
     let (renew, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),
         Lifetime::Expiring { time, renew } => (renew.map(|renew| (renew, time)), None),
@@ -290,7 +290,7 @@ pub fn part(backend: &Name, instance: &Name, image: &Image, machine: Machine, po
         let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), .. };
         let row = Container { id: Id { name: alias }, image: image.name.clone(), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: None, .. };
         let exposed = format!("{port}/tcp");
-        let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(name(backend, &row)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
+        let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(name(backend, &row.id.name)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
         let port_bindings = Some(HashMap::from([(exposed.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(host_port) }]))]));
         let files = uploads.iter().map(|Upload { path, uid, gid, bytes }| (path, uid, gid, hex::encode(bytes.expose_secret()))).collect::<Vec<_>>();
         let uploaded = (!files.is_empty()).then(|| serde_jcs::to_vec(&files).map(|bytes| (UPLOADS, hex::encode(Hash::hash(&bytes))))).transpose()?;
@@ -344,7 +344,7 @@ fn pulled(reference: &str) -> Image {
 /// labelled by another writer (decision 432).
 pub fn carried(backend: &Name, container: &Container<Keep>, observed: &[ContainerInspectResponse], now: Timestamp) -> Result<Option<Timestamp>, jiff::Error> {
     let Lifetime::Expiring { time, renew: _ } = &container.lifetime else { return Ok(None) };
-    let name = name(backend, container);
+    let name = name(backend, &container.id.name);
     #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a held deadline that reads as no instant is another writer's, and the recreate takes a create's"))]
     let held = observed.iter().find(|held| named(held) == Some(name.as_str())).and_then(|held| label(held, DEADLINE)?.parse().ok());
     held.map_or_else(|| now.checked_add(*time.as_ref()), Ok).map(Some)
@@ -472,11 +472,14 @@ pub(crate) fn logs() -> HostConfigLogConfig {
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(config) }
 }
 
-/// `<backend>.local`, the project of a backend's `local` (decision 212).
-fn project(backend: &Name) -> String { format!("{backend}.local") }
+/// `<backend>.local`, the project of a backend's `local` and the session label `up` and `exec` hold its parts under (decisions 212 and 361).
+#[must_use]
+pub fn project(backend: &Name) -> String { format!("{backend}.local") }
 
-/// Docker's name for a container of `local`, `zirbana.<backend>.local.<name>` (decision 213).
-fn name(backend: &Name, container: &Container<Keep>) -> String { format!("zirbana.{}.{}", project(backend), container.id.name) }
+/// Docker's name for a container of `local` named `name`, `zirbana.<backend>.local.<name>`, and for the volume of a part's server of that name
+/// (decisions 213 and 270).
+#[must_use]
+pub fn name(backend: &Name, name: &Name) -> String { format!("zirbana.{}.{name}", project(backend)) }
 
 /// Docker's name for a held container, which its inspection writes after a `/`.
 fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }

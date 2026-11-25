@@ -13,7 +13,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-use zirbana_document::{DockerStart, Scope};
+use zirbana_document::{DockerStart, Document, Scope};
 use zirbana_drivers::docker::{changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::tend::copied;
@@ -44,32 +44,7 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         let found = supervisor::found(path(SYSTEM), &stated).await?;
         let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
         let folder = folder(host);
-        let sizes = document.local.as_ref().map_or_default(|local| local.docker);
-        let (guest, restarted, _held) = match SYSTEM {
-            Os::Macos => {
-                let held = guest::locked(&folder).await.map_err(|source| EngineError::Io { operation: Operation::Lock("lima/start.lock"), source })?;
-                let needed = needed(&document, host, !resolved.is_empty()).await?;
-                // Each container a restart of the running guest stops, named before the guest stops (decision 515).
-                let restarted = match &needed {
-                    Some(Guest::Made { running: true, edits: Some(_) }) => guest::running(&docker(host).await?).await?,
-                    Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None => Vec::new(),
-                };
-                let changing = needed.as_ref().filter(|needed| !matches!(needed, Guest::Made { running: true, edits: None }));
-                if changing.is_some() && sizes.start == Some(DockerStart::Login) {
-                    let name = own(agent(&host.home.home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?.id.name.as_ref());
-                    supervisor::changed(On::Here, SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None }).await?;
-                }
-                if let Some(changing) = changing {
-                    let unread = |source| EngineError::System { operation: Operation::Memory, source };
-                    let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
-                    let (processors, memory) = (processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?);
-                    let script = guest::prepared(&folder).await?;
-                    guest::carried(changing, &file(&sizes, processors, memory, &script), &folder, &host.path).await?;
-                }
-                (needed, restarted, Some(held))
-            }
-            Os::Linux => (None, Vec::new(), None),
-        };
+        let (guest, restarted, _held) = guested(&document, host, !resolved.is_empty()).await?;
         // Docker is reached where a container wants it or where it runs, to remove what the backend holds there, and is installed for a container
         // alone; run again under group `docker`, the command keeps every argument it was given.
         let reach = match SYSTEM {
@@ -78,7 +53,7 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         };
         let docker = if reach { Some(docker(host).await?) } else { None };
         let planned = match &docker {
-            Some(docker) => steps(docker, &document.backend, &resolved, bound).await?,
+            Some(docker) => steps(docker, &document.backend, &resolved, &[], bound).await?,
             None => Steps::default(),
         };
         let prefix = prefixed(&document.backend, environment);
@@ -108,4 +83,36 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         }
         Ok(())
     })
+}
+
+/// The engine's guest on a Mac carried out under the lock of `lima/start.lock` for a command that `needs` Docker or not, with each container a
+/// restart of the running guest stops, named before the guest stops, and the lock, held while the command works on the guest's Docker; none on
+/// Linux (decisions 206, 415, 440, and 515).
+///
+/// Under the agent of `start: 'login'` the agent is booted out before a step of the guest, and the daemons' plan loads it again (decision 440).
+pub(crate) async fn guested(document: &Document, host: &Host, needs: bool) -> Result<(Option<Guest>, Vec<String>, Option<fs_err::File>), EngineError> {
+    if matches!(SYSTEM, Os::Linux) {
+        return Ok((None, Vec::new(), None));
+    }
+    let folder = folder(host);
+    let sizes = document.local.as_ref().map_or_default(|local| local.docker);
+    let held = guest::locked(&folder).await.map_err(|source| EngineError::Io { operation: Operation::Lock("lima/start.lock"), source })?;
+    let needed = needed(document, host, needs).await?;
+    let restarted = match &needed {
+        Some(Guest::Made { running: true, edits: Some(_) }) => guest::running(&docker(host).await?).await?,
+        Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None => Vec::new(),
+    };
+    let changing = needed.as_ref().filter(|needed| !matches!(needed, Guest::Made { running: true, edits: None }));
+    if changing.is_some() && sizes.start == Some(DockerStart::Login) {
+        let name = own(agent(&host.home.home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?.id.name.as_ref());
+        supervisor::changed(On::Here, SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None }).await?;
+    }
+    if let Some(changing) = changing {
+        let unread = |source| EngineError::System { operation: Operation::Memory, source };
+        let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
+        let (processors, memory) = (processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?);
+        let script = guest::prepared(&folder).await?;
+        guest::carried(changing, &file(&sizes, processors, memory, &script), &folder, &host.path).await?;
+    }
+    Ok((needed, restarted, Some(held)))
 }

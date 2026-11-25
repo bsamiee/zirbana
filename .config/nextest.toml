@@ -57,7 +57,7 @@ success-output = "immediate"                               # The case writes eac
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | binary_id(zirbana-live-tests::shares_of_valkey_and_seaweedfs)"
+filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | test(/^up_serves_an_app::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | binary_id(zirbana-live-tests::shares_of_valkey_and_seaweedfs)"
 test-group = "sweep"
 
 [[profile.live.overrides]]
@@ -65,7 +65,7 @@ filter           = "test(/^tend_sweeps_this_computer::/)"
 threads-required = "num-test-threads" # Its sweep reads and removes the objects every other case makes on this Docker, as the expiring container of `traffic_renews_a_deadline`
 
 [[profile.live.overrides]]
-filter           = "binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants)"
+filter           = "binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | test(/^up_serves_an_app::/)"
 slow-timeout     = { period = "120s", terminate-after = 5 } # PostgreSQL's case builds the member image, 30 to 90 s from nothing on arm64, then starts its part twice, each start gated by `pg_isready` and `PgBouncer`'s probe
 threads-required = "num-test-threads"                       # PostgreSQL's case pulls or builds the member image that the cases of group `image` remove, and one of them removed it between this case's build and its check on 2026-11-25
 

@@ -8,7 +8,7 @@ use std::error::Report;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::PathBuf;
-use std::process::ExitStatusError;
+use std::process::{self, ExitStatusError};
 
 use clap::Parser;
 use clap_verbosity_flag::{Verbosity, WarnLevel};
@@ -21,16 +21,18 @@ use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::ParseError;
+use zirbana_catalog::Category;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::guest::Unmet;
+use zirbana_drivers::procedure::ShareError;
 use zirbana_drivers::secrets::Unread;
 use zirbana_drivers::ssh::{MachineError, Step};
 use zirbana_drivers::supervisor::JobError;
 use zirbana_planner::access::Unregrouped;
-use zirbana_planner::docker::HeldError;
+use zirbana_planner::docker::{HeldError, PartError};
 use zirbana_planner::guest::Unplanned;
 use zirbana_store::StoreError;
-use zirbana_types::Name;
+use zirbana_types::{Name, Owner, Refusal};
 
 use crate::resources::cargo::Unrooted;
 
@@ -78,6 +80,20 @@ enum Command {
         /// How many changes it makes at once, this computer's processors where none is stated
         #[arg(long)]
         parallel: Option<NonZero<usize>>,
+        #[command(flatten)]
+        host: Host,
+    },
+    /// Starts the parts this directory's apps need on this computer and makes their shares, prints each part's ports and each app's file, and
+    /// holds them until `INT` or `TERM`, their volumes kept once they end
+    Up(Host),
+    /// Runs a command on this computer with an app's values and settings set, starting the parts it needs for its life where no `up` holds them,
+    /// and exits with its status
+    Exec {
+        /// The app whose values the command receives
+        app: Name,
+        /// The command and its arguments, after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
         #[command(flatten)]
         host: Host,
     },
@@ -140,6 +156,12 @@ enum Operation {
     Hold,
     #[display("relay between the caller and the session process")]
     Relay,
+    #[display("listen for signals")]
+    Signal,
+    #[display("open a pseudo-terminal")]
+    Terminal,
+    #[display("run the command")]
+    Run,
 }
 
 /// Each way a command of the engine fails, and through `sysexits::ExitCode` the status it exits with.
@@ -209,6 +231,21 @@ enum EngineError {
     Secrets(#[from] Unread),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Part(#[from] PartError),
+    #[error(transparent)]
+    Share(#[from] ShareError),
+    /// A share no procedure of the engine makes yet, which a request of an app holds.
+    #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
+    Unshared { owner: Owner, category: Category },
+    #[error("the definition holds no app `{app}`, where it holds{}", held.iter().format_with(",", |name, out| out(&format_args!(" `{name}`"))))]
+    Stranger { app: Name, held: Vec<Name> },
+    /// Each secret of the app that this process's environment lacks, which `local` reads from there (decision 335).
+    #[error("{}", _0.iter().format("\n"))]
+    Unset(NEVec<Refusal>),
+    /// A value the store's record of an instance lacks, which it drew and kept before the instance's parts started.
+    #[error("the store's record of `{instance}` holds no value a container or an app reads")]
+    Unkept { instance: Name },
 }
 
 impl From<DriverError> for EngineError {
@@ -255,19 +292,25 @@ impl From<EngineError> for ExitCode {
                     | Operation::Listen(_)
                     | Operation::Accept
                     | Operation::Connect(_)
-                    | Operation::Relay,
+                    | Operation::Relay
+                    | Operation::Signal
+                    | Operation::Terminal
+                    | Operation::Run,
                 source,
             }
             | EngineError::File(source) => source.into(),
-            EngineError::Io { operation: Operation::Start(_), source: _ } | EngineError::Unplaced { environment: _ } => Self::Unavailable,
+            EngineError::Io { operation: Operation::Start(_), source: _ } | EngineError::Unplaced { environment: _ } | EngineError::Unshared { owner: _, category: _ } => Self::Unavailable,
             EngineError::Io { operation: Operation::Render | Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ }
             | EngineError::Deadline(_)
             | EngineError::Encode(_) => Self::Software,
-            EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } => Self::Usage,
+            EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } | EngineError::Stranger { app: _, held: _ } => Self::Usage,
             EngineError::Definitions([(_, false), (_, false)]) => Self::NoInput,
-            EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) | EngineError::Unplanned(Unplanned::Home { home: _, bytes: _, longest: _ }) =>
-                Self::Config,
-            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } => Self::DataErr,
+            EngineError::Definitions(_)
+            | EngineError::Failed { definition: _, source: _ }
+            | EngineError::Unwritten(_)
+            | EngineError::Unplanned(Unplanned::Home { home: _, bytes: _, longest: _ })
+            | EngineError::Unset(_) => Self::Config,
+            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } | EngineError::Unkept { instance: _ } => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
             EngineError::Decode { operation: _, source: _ }
             | EngineError::Unplanned(Unplanned::Listed(_))
@@ -318,6 +361,30 @@ impl From<EngineError> for ExitCode {
                 StoreError::Io(source) => source.into(),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
+            EngineError::Part(error) => match error {
+                PartError::Refused(_) | PartError::Unported { container: _, port: _ } => Self::DataErr,
+                PartError::Unbuilt { platform: _ } => Self::Unavailable,
+                PartError::Pin(_) | PartError::Hash(_) => Self::Software,
+            },
+            EngineError::Share(error) => match error {
+                ShareError::Options => Self::Config,
+                ShareError::Unkept { name: _ }
+                | ShareError::Unreached { word: _ }
+                | ShareError::Keyless { share: _, word: _ }
+                | ShareError::Unported { port: _ }
+                | ShareError::Refused(_)
+                | ShareError::Text { file: _, source: _ }
+                | ShareError::Folder { folder: _, source: _ }
+                | ShareError::Bucket { share: _, source: _ } => Self::DataErr,
+                ShareError::Postgres { role: _, database: _, source: _ }
+                | ShareError::Valkey { user: _, command: _, source: _ }
+                | ShareError::Sent { call: _, share: _, source: _ }
+                | ShareError::Read { call: _, share: _, source: _ }
+                | ShareError::Answered { call: _, share: _, status: _, body: _ } => Self::Unavailable,
+                ShareError::Reply { call: _, share: _, source: _ } | ShareError::Policy { share: _, source: _ } => Self::Protocol,
+                ShareError::Unshared { member: _ } | ShareError::Endpoint(_) | ShareError::Request(_) => Self::Software,
+                ShareError::File(source) => source.into(),
+            },
             EngineError::Module { app: _, source } => match source {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::CargoMetadata { stderr: _ } }
@@ -345,25 +412,28 @@ fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
 }
 
 /// Parses the command, writes its events to stderr at the level `-v` and `-q` set or past the directives of `ZIRBANA_LOG` (decision 491), runs
-/// it, and exits with its status, a failure written as one `error:` line.
-fn main() -> ExitCode {
+/// it, and exits with its status, a failure written as one `error:` line, and `exec` with its command's.
+fn main() -> process::ExitCode {
+    let done = |ran: Result<(), EngineError>| ran.map(|()| u8::from(ExitCode::Ok));
     let ran = Arguments::try_parse().map(|Arguments { command, verbosity, log }| {
         let filter = EnvFilter::builder().with_default_directive(verbosity.tracing_level_filter().into()).parse(log.unwrap_or_default())?;
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
         match command {
-            Command::Emit => commands::emit::run(),
-            Command::Plan { environment, json, host, doppler_token } => commands::plan::run(&environment, json, &host, doppler_token.map(SecretString::from).as_ref()),
-            Command::Apply { environment, parallel, host } => commands::apply::run(&environment, parallel, &host),
-            Command::Session(commands::session::Session::Serve(Home { home })) => commands::session::serve(&home),
-            Command::Session(commands::session::Session::Attach(Home { home })) => commands::session::attach(&home),
-            Command::Tend(Home { home }) => commands::tend::tend(&home),
+            Command::Emit => done(commands::emit::run()),
+            Command::Plan { environment, json, host, doppler_token } => done(commands::plan::run(&environment, json, &host, doppler_token.map(SecretString::from).as_ref())),
+            Command::Apply { environment, parallel, host } => done(commands::apply::run(&environment, parallel, &host)),
+            Command::Up(host) => done(commands::up::run(&host)),
+            Command::Exec { app, command, host } => commands::exec::run(&app, &command, &host),
+            Command::Session(commands::session::Session::Serve(Home { home })) => done(commands::session::serve(&home)),
+            Command::Session(commands::session::Session::Attach(Home { home })) => done(commands::session::attach(&home)),
+            Command::Tend(Home { home }) => done(commands::tend::tend(&home)),
         }
     });
-    match ran {
-        Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),
-        Err(error) => unread(error.print()).map(|()| ExitCode::Ok),
-        Ok(Ok(())) => Ok(ExitCode::Ok),
-        Ok(Err(error)) => writeln!(io::stderr(), "error: {}", Report::new(&error)).map(|()| error.into()),
-    }
-    .unwrap_or_else(ExitCode::from)
+    let status = match ran {
+        Err(error) if error.use_stderr() => error.print().map(|()| u8::from(ExitCode::Usage)),
+        Err(error) => unread(error.print()).map(|()| u8::from(ExitCode::Ok)),
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(error)) => writeln!(io::stderr(), "error: {}", Report::new(&error)).map(|()| u8::from(ExitCode::from(error))),
+    };
+    process::ExitCode::from(status.unwrap_or_else(|unwritten| u8::from(ExitCode::from(unwritten))))
 }

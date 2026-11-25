@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,8 +40,10 @@ struct Requests {
 /// library or binary, each beside a `.gitignore` of `*`, each written by rename where its bytes differ, so an editor reads no half-written file,
 /// readable by every user the umask lets read it, as a file any program writes is. An app whose folder or project file this directory lacks takes
 /// none, as one of another repository does, and an app of another base, or of F# or Visual Basic, takes none until its language's writer enters.
-pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError> {
+/// It returns each file it keeps, in the order of the apps, which `up` prints (decision 474).
+pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<Vec<PathBuf>, EngineError> {
     let written = serde_path_to_error::deserialize::<_, Written>(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|source| EngineError::Decode { operation: Operation::Read, source })?;
+    let mut files = Vec::new();
     // Each app's requests as written beside its decoding, both from the same bytes, so each holds the keys of the other.
     for (app, Requests { needs: requests }) in iter::zip(&document.apps, written.apps) {
         let needs = iter::zip(given(app), requests.into_values()).map(|((key, category, member, variables), request)| (key.clone(), Need { category, member, request, variables }));
@@ -97,6 +99,7 @@ pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError>
             staged.write_all(wanted.as_bytes())?;
             staged.persist(&place).map_err(|kept| kept.error)?;
         }
+        files.push(file);
     }
-    Ok(())
+    Ok(files)
 }
