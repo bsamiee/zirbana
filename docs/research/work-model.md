@@ -1,28 +1,36 @@
 # [WORK_MODEL]
 
-Facts behind where background work and the stores beside it sit for a company built from nothing, second round: each path between two apps' work taken to its end, the nine items `research/queue-model.md` left unsettled, the bound PostgreSQL, Valkey, and SeaweedFS each give one request against another on one server, and how `research/work-tools.md` and `research/queue-model.md` join. Specs and code were read at `HEAD` `8686498` on 2026-11-24 through `git show`. Trials ran that day on this Mac's Docker (Colima, 4 vCPU, 6 GB) in containers named `zirbana-trial-work-model-*`, removed after: `postgres:19` (19.0-2.pgdg13+1, arm64) with pgmq `v1.13.2` copied in as an extension, PGDG's `postgresql-19-partman` 5.5.1, `postgresql-18`, and pgBackRest 2.60.1; `valkey/valkey:9.2.0`; and `chrislusf/seaweedfs:4.55`. Load runs used `research/work-tools.md` section 12's scripts and container shape (2 CPUs, 2 GB, `shared_buffers = 512MB`, pgbench in a second container). Hosted vendor and CloudNativePG facts were read by one research agent from each vendor's pages and from CloudNativePG's source at `v1.30.2`, ORM runs by a second, and an adversarial second reading with its own runs by a third, with notes and every command's output under `<scratchpad>/agents/work-model/` (`vendors/`, `orm/`, `trials/`, `round2/`). Drafted rows of section 06 use `[new-N]`, and this file decides nothing.
+Design of background work as one form for a company built from nothing, third round: where a queue, a stream, a schedule, and durable steps sit, what a consumer writes for each, and what the worker's PostgreSQL and Valkey stores hold. This round answers four second rounds by another runner (`behind/second-round-work-model.md` and `behind/second-round-queue-model.md`, each `overturn`; `behind/second-round-work-tools.md`, `fix`; `behind/second-round-shape-whole.md`, `overturn` on cross-database delivery) and faults F1 to F3 of `behind/second-round-s2-gaps.md`, each fault landed or refused in section 05.1. Specs and code were read at `BASE` `1dd4670`, and `HEAD` `86e34cf` changed no decision this file amends. Every file of `READS` was committed before this round began but `behind/second-round-shape-whole.md`, which sat uncommitted in the checkout and was read whole before the draft. Trials ran on 2026-11-25 on this Mac's Colima guest in containers named `zirbana-trial-design-work-2-*`, removed after, with no image pulled: `postgres:19` (19.0-2.pgdg13+1, arm64) with `dblink` standing in for the receiving core, `ghcr.io/valkey-io/valkey:9.2.0`, `nats:2.15.3-alpine` driven by `nats-py` 2.17.0, and a scratch crate on `async-nats` 0.53.0 checked by `cargo deny` 0.22.1 against this repository's bans; scripts and outputs sit under `<scratchpad>/agents/design-work-2/trials/`. A fresh reader's second round ran its own trials R1 to R5 under `<scratchpad>/agents/design-work-2-second/trials/`, and section 10 records what it changed. Drafted rows of section 06 use `[new-N]`, and this file decides nothing.
 
 ## [01]-[TOPIC]
 
-Companies with no money run a first year on one small machine: one PostgreSQL holding every app's data, a few Valkey servers, one SeaweedFS, and apps that send work to themselves and to each other inside the transactions that cause it, wait on events another app emits, and run schedules. Background work is where apps meet: a payment webhook in one app starts a payout in another, an upload app hands a file to a transcoder, a durable step waits for a signature that a third app records. The topic is where each such piece of work sits, how it crosses from one app to another without a second system or a word a consumer writes, and what keeps one app's load, long transaction, or full store from reaching another app that shares its server, from one machine to a cluster and a hosted vendor with no app row moved.
+Companies with no money run a first year on one machine: one PostgreSQL holding a database per app, a Valkey server per kept request, and apps that send work inside the transactions that cause it, to themselves and to each other, wait on events another app emits, publish events several apps read, and run schedules. Background work is where apps meet: a payment event starts a payout in another app, an upload app hands a file to a transcoder, a durable step waits for an approval a person records in a third app. The topic is where each piece of work sits so its send joins its sender's transaction and its completion joins its handler's, how it crosses from one database to another with no message lost and none accepted twice across a crash, a restore, or a move, and what keeps one request's load from failing another's, from one machine to a cluster and a hosted vendor with no app row moved. A restored home reruns the handlers its restore rolled back, as at-least-once delivery promises, and section 05.5 row [07] keeps their sends from arriving twice.
 
 ## [02]-[CONSUMER_WRITES]
 
-Company with no money, two apps and one machine, in the form `SHAPE.md` section 03.3 gives:
+### [02.1]-[NO_MONEY]
+
+Two apps on one machine, in the form `SHAPE.md` section 03.3 gives:
 
 ```typescript
 // apps/api/app.ts
+import { app, bucket, cache, kv, node, postgres, queue, receive, stream } from 'zirbana';
+
 export const uploads = queue('uploads');
-export const signed = queue('signed');
+export const transcoded = queue('transcoded');
+export const activity = stream('activity');
 
 export const api = app('api', node('./apps/api'), {
-    needs: { db: postgres({ structure: './sql' }), files: bucket(), cache: cache(), sessions: kv(), uploads, signed },
+    needs: { db: postgres({ structure: './sql' }), files: bucket(), cache: cache(), sessions: kv(), uploads, transcoded: receive(transcoded), activity },
     processes: { web: { entry: 'dist/server.js', port: 3000 }, work: { entry: 'dist/work.js' } },
 });
 
 // apps/media/app.ts
+import { app, bucket, postgres, python, queue, receive } from 'zirbana';
+import { activity, transcoded, uploads } from '../api/app.ts';
+
 export const media = app('media', python('./apps/media'), {
-    needs: { db: postgres({ structure: './sql' }), files: bucket(), uploads, signed, jobs: queue() },
+    needs: { db: postgres({ structure: './sql' }), files: bucket(), uploads: receive(uploads), transcoded, activity, jobs: queue() },
     processes: { work: { entry: 'media/work.py' } },
 });
 
@@ -31,373 +39,386 @@ const box = machine('box', hetzner.server({ size: '<plan>', region: '<region>' }
 export default backend('<name>', { apps: [api, media], environments: [environment('production', { machines: [box] })] });
 ```
 
-App code stays as `SHAPE.md` section 05.2 draws it: `api` sends `uploads` inside its own transaction, `media` names `uploads` as a worker's source, `media` sends `signed` and `api` receives it, and a durable step of `api` waits on an event that arrives on `signed`.
+App code, as `SHAPE.md` section 05.2 draws it, each transactional call in the app's own SQL and each name read from its record:
 
-Same company at fifty people, several machines, a cluster, and a hosted PostgreSQL for one app:
+```typescript
+// apps/api/src/server.ts: the upload row, its send, and its event commit together
+const r = resources();
+await sql.begin(async (tx) => {
+    await tx`insert into upload (id, path) values (${id}, ${path})`;
+    await tx`select zirbana.send(${r.uploads.name}, ${{ id }}, ${id})`;
+    await tx`select zirbana.send(${r.activity.name}, ${{ kind: 'uploaded', id }})`;
+});
+// a person approves in the web app: an event for the run waiting on it
+await sql`select zirbana.emit(${r.uploads.name}, ${'approved:' + id}, ${{ by }})`;
+```
+
+```python
+# apps/media/media/work.py: the run waits on its own correlated event, and its result commits with its completion
+async def transcode(upload: Upload, ctx: Context) -> None:
+    rendition = await ctx.step("render", lambda: render(upload))
+    if await ctx.wait(f"approved:{upload.id}", timeout="7d") is None:
+        return await ctx.fail("not approved")
+    async with pool.connection() as conn, conn.transaction():
+        await conn.execute("insert into rendition (upload, path) values (%s, %s)", (upload.id, rendition))
+        await conn.execute("select zirbana.complete(%s, %s)", (ctx.id, ctx.delivery))
+        await conn.execute("select zirbana.send(%s, %s)", (r.transcoded.name, Jsonb({"id": upload.id})))
+
+await run(worker("transcode", source=queue(r.uploads, Upload), handle=transcode),
+          worker("feed", source=stream(r.activity, Activity, from_="start"), handle=index))
+```
+
+- `receive(<queue>)` under `needs` makes its app the queue's one receiver, and every other app naming the queue sends to it; `mail({ receive })` of `shape-whole.md` uses the word for the same concept, an app taking what arrives
+- A private queue (`jobs: queue()`) is received by its own app, with no word
+- An app holding two PostgreSQL requests and receiving any queue states `queues: true` on the one where its handlers commit, and holds no such field otherwise
+- A stream has no receiver: every app naming it sends to it, and each worker over it reads as its own group
+- `zirbana.send`, `zirbana.emit`, `zirbana.step`, and `zirbana.complete` are SQL functions of the work schema in every database of an app that names a queue or a stream, so each joins whichever transaction app code opens, in any language, with no library
+- An event name holds its correlation (`approved:<id>`), which app code alone knows, and `emit` names the queue whose runs wait on it
+
+### [02.2]-[GROWN]
+
+The same company at fifty people, a cluster of three machines, and PostgreSQL at Neon:
 
 ```typescript
 environment('production', {
     machines: [one, two, three], scheduling: 'cluster', servers: [one],
-    instances: [instance(postgres, 'media', { serves: [media], on: three })],
     forms: [neon.postgres()],
 });
 ```
 
-Difference between the two: environment rows alone. No app row, app code, or test changes, and no word names a receiver, a forwarder, an outbox, or a timeout: `media`'s database moves to an instance of its own by one `instance` row, `api`'s send into `uploads` keeps its transaction because it writes into `api`'s own database on every instance, and `media`'s core moves that message into `media`'s own database before leasing it (section 03).
+- Difference: environment rows alone, and no app row, app code, or test changes
+- `forms: [neon.postgres()]` moves each PostgreSQL instance by the move `shape-whole.md` [new-5] derives, carrying every work table and stream log as ordinary rows; transfers fail during the fence and resume against the new `URL`, and receipts make each retry safe (section 03.1 row [04])
+- A stream grown past its instance's disk takes `instance(postgres, 'events', { serves: [activity] })`, one environment row, since a stream sits in a database of its own
+- No word names a home database, an outbox, a mover, a receipt, or a timeout: each is derived from `receive`, the app's requests, and the restore window of each form
+- `shape-whole.md` [new-1] and [new-4] move `forms` to the backend and `servers` and `on` into `place`, which changes no line of this topic
 
 ## [03]-[ENGINE]
 
-What the engine derives from those lines, and each join between two services:
+### [03.1]-[JOINS]
 
-| [INDEX] | [JOIN]                            | [STATED_BY]                        | [ENGINE_DOES]                                                                                                         |
-| :-----: | :-------------------------------- | :--------------------------------- | :-------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | App data and its sends            | `needs` holding a queue            | Installs the work schema in each database of the app and makes the queue's table there, so a send joins its tx        |
-|  [02]   | Sender and receiver of a queue    | One named value in two apps' needs | Grants each app naming the queue `SELECT` and `DELETE` on every other naming app's table of it                        |
-|  [03]   | Receiver and its senders          | Same                               | Writes `SENDERS`, the URL of each other naming app's table, into each naming app's file                               |
-|  [04]   | Receiving core and its messages   | A worker over the queue            | Core moves each message from every sender's table into its own app's table, leases it there, and completes it there   |
-|  [05]   | Schedule and its slot             | `schedule(cron, { into })`         | Nothing new: the slot row sits beside the schedule's queue table in the worker's own database                         |
-|  [06]   | Durable step and another app      | Named queue both apps name         | Emitted event is a send on that queue, moved into the waiter's table and matched by event name                        |
-|  [07]   | Role and its database's dead rows | Every PostgreSQL request           | Sets `transaction_timeout` and `idle_in_transaction_session_timeout` on each runtime role in its database             |
-|  [08]   | Role and the instance's resources | `replicas` and process rows        | Sets `CONNECTION LIMIT` from replicas and pool size, and `temp_file_limit` per role                                   |
-|  [09]   | Two apps' kept Valkey requests    | Each `kv()` and `stream()`         | Derives one Valkey server per app and category, each with its own `maxmemory`; caches share one server                |
-|  [10]   | Instance and one app's restore    | Restore act naming a database      | Restores the instance into a side instance and copies that database back, since pgBackRest restores no database alone |
-|  [11]   | Vendor and the work schema        | `forms` naming a PostgreSQL vendor | Installs the work schema as plain SQL, so no vendor extension or `pg_partman` is needed                               |
-|  [12]   | Bucket and its quota              | A bucket with a size bound         | Adds `s3.bucket.quota.enforce -apply` to SeaweedFS's master maintenance scripts                                       |
+| [INDEX] | [JOIN]                            | [STATED_BY]                         | [ENGINE_DOES]                                                                                                     |
+| :-----: | :-------------------------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Queue and its home database       | `receive`, or a private queue       | Picks the receiving app's one PostgreSQL request, the one stating `queues`, or a database of the app's own        |
+|  [02]   | Stream and its home database      | A `stream()` request                | Makes a database of the stream's own on the environment's PostgreSQL instance                                     |
+|  [03]   | App data and its sends            | Any queue or stream in `needs`      | Installs the work schema in each PostgreSQL database of the app, with one row per queue and stream it names       |
+|  [04]   | Sender and receiver               | One named value in two apps' needs  | Makes the receiver's role in each sending database, granted `take` and `ack` alone, and lists its URL             |
+|  [05]   | Outbox and home                   | Same                                | Receiving core takes under a lock, accepts with a receipt in one home transaction, then acknowledges              |
+|  [06]   | Sender with no PostgreSQL request | A queue or stream in its `needs`    | Gives it a role in the home granted `send` and `emit` alone, its record's `URL` naming the home                   |
+|  [07]   | Receipt and the source's restores | Each source's form                  | Keeps each receipt for its source's restore window plus a day                                                     |
+|  [08]   | Outbox and the home's restores    | The home's form                     | Keeps acknowledged rows for the home's restore window plus a day; `ack` deletes older ones                        |
+|  [09]   | Vendor event and its subscribers  | Each app's `<vendor>.events`        | Relay commits the event and one outbox row per subscribing queue in one transaction before it answers             |
+|  [10]   | Schedule and its slot             | `schedule(cron, { into })`          | Nothing new: the slot row and the job commit in one statement in the queue's home                                 |
+|  [11]   | Durable run and an event          | `emit(queue, name)` from any app    | Event takes the send's path to the queue's home, where the first emission per name wakes every waiting run        |
+|  [12]   | Role and its idle transactions    | Every PostgreSQL request            | Sets `idle_in_transaction_session_timeout` on each runtime role                                                   |
+|  [13]   | Roles and the instance            | Processes, replicas, and senders    | Sets each role's `CONNECTION LIMIT` and `temp_file_limit` from its connections, and `max_connections` above       |
+|  [14]   | Two kept Valkey requests          | Each `kv()`                         | Derives one Valkey server per request, its `maxmemory` from its machine's memory, every cache sharing one         |
+|  [15]   | Instance and a database's restore | `zirbana restore` naming a database | Restores the instance beside it, copies that database back, and resets the acknowledgments it holds no receipt of |
 
-- Receiving app is the app whose process runs a worker over the queue: the definition states none (decision [19]), and none needs stating, since the core learns it at the worker's start and every naming app's table is readable by every other
-- A second app starting a worker over a named queue that another app already receives is refused at that worker's start, naming the queue and the receiving app, as `SHAPE.md:540` refuses a second worker within one program
-- Sends outside a transaction of the app's own go into the app's table on its record's `URL`, the database of its first PostgreSQL request in key order, or a database of the app's own where it holds none
-- Completion joins the handler's transaction for every message, since every leased message sits in the handler's own database
+- Row [07]'s window is the restore window of the source's form: the environment's backup retention on a machine, and the vendor's own history at Neon, 6 hours on its free plan and up to 30 days paid (`neon.com/docs/introduction/plans`)
+- A restore point older than its window does not exist, so a revived outbox row was accepted within one window before the restore, and a receipt held one window after acceptance still drops it (trial C5)
+- Row [15]'s reset compares receipts with acknowledgments and no clock: each acknowledgment within the window whose id holds no receipt in the restored home returns to none, so two instances' clocks never meet (trial C4 ran the clock form on one instance)
+- Row [09] closes `behind/second-round-shape-whole.md` F5: each subscriber's row is acknowledged by its own receiver alone (trial C6)
+
+### [03.2]-[DERIVED_FACTS]
+
+| [INDEX] | [FACT]                                         | [OWNER]                                  | [WRITTEN]                     | [CHANGED_BY]                                                 |
+| :-----: | :--------------------------------------------- | :--------------------------------------- | :---------------------------- | :----------------------------------------------------------- |
+|  [01]   | Home of each queue and stream                  | Rows of `zirbana.queue` in each database | Apply that adds the request   | A `receive` or `queues` changed; the plan shows it as a move |
+|  [02]   | Receiving and sending roles                    | Same rows, and the secret store          | Apply that adds a sender      | A sender or receiver added or removed                        |
+|  [03]   | Receipt and acknowledgment windows             | Same rows                                | Apply                         | Backup retention, or a form's history window                 |
+|  [04]   | `SENDERS` of each receiving record             | Each app's file                          | Each command                  | Row [02]                                                     |
+|  [05]   | Role bounds, `max_connections`, `maxmemory`    | Instance and role settings               | Apply                         | Replicas, pool size, senders, the machine's memory, volume   |
+|  [06]   | Receipts, outbox rows, jobs, runs, events, log | Work schema of each database             | Each send, transfer, and step | Retention, the windows of row [03], and the restore act      |
+
+A change of a queue's home (a `receive` moved, a private queue made named, `queues` moved) is a move of waiting work: the plan shows it, the engine copies waiting jobs, events, and runs into the new home with their ids, the receipts holding each copy once, and the old home's table empties before its row leaves.
 
 ## [04]-[MEMBERS_AND_VENDORS]
 
 ### [04.1]-[SELF_HOSTED]
 
-| [INDEX] | [MEMBER]                   | [RELEASE]                        | [LICENSE]       | [MEASURED_HERE]                                                                           |
-| :-----: | :------------------------- | :------------------------------- | :-------------- | :---------------------------------------------------------------------------------------- |
-|  [01]   | PostgreSQL                 | 19.0, 2026-11-19                 | PostgreSQL      | 77.6 to 90.3 MiB idle at `shared_buffers = 128MB`, 141 MiB at 52 tps of 4 pgbench clients |
-|  [02]   | pgmq                       | `v1.13.2`, 2026-11-18            | PostgreSQL      | Sections 05.2 and 05.3                                                                    |
-|  [03]   | pg_partman                 | 5.5.1, 2026-11-17                | PostgreSQL      | Section 05.3                                                                              |
-|  [04]   | pgBackRest                 | 2.60.1, 2026-11-16               | MIT             | Section 05.5                                                                              |
-|  [05]   | Valkey                     | 9.2.0, 2026-11-19                | BSD-3-Clause    | 3.66 MiB fresh, 6.5 MiB after 600,000 entries came and went; section 05.9                 |
-|  [06]   | SeaweedFS                  | 4.55, 2026-11-23                 | Apache-2.0      | Section 05.9                                                                              |
-|  [07]   | CloudNativePG              | `v1.30.2`, 2026-11-17            | Apache-2.0      | Read in source, section 04.3                                                              |
-|  [08]   | Prisma                     | CLI 8.0.0-rc.35, ORM 8.0.0-rc.25 | Apache-2.0      | Section 05.4                                                                              |
-|  [09]   | Drizzle ORM, drizzle-kit   | 1.0.0-rc.6, 2026-11-20           | Apache-2.0      | Section 05.4                                                                              |
-|  [10]   | SQLAlchemy, Alembic        | 2.1.9, 1.20.1                    | MIT             | Section 05.4                                                                              |
-|  [11]   | EF Core, Npgsql's provider | 11.0.0, 2026-11-20               | MIT, PostgreSQL | Section 05.4                                                                              |
+| [INDEX] | [MEMBER]                  | [RELEASE]          | [LICENSE]    | [MEASURED_HERE]                                                                               |
+| :-----: | :------------------------ | :----------------- | :----------- | :-------------------------------------------------------------------------------------------- |
+|  [01]   | PostgreSQL                | 19.0, 2026-11-19   | PostgreSQL   | 34.2 MiB working set idle with the work schema at `shared_buffers = 128MB`; section 05.2      |
+|  [02]   | Work schema               | This product's SQL | MIT          | Sections 05.2 to 05.4; no extension, no preload                                               |
+|  [03]   | pgBackRest                | 2.60.1, 2026-11-16 | MIT          | `research/queue-model.md` section 03.6: `--db-include` still recovers the whole instance      |
+|  [04]   | Valkey                    | 9.2.0, 2026-11-19  | BSD-3-Clause | 3.66 MiB fresh (round two); 85.4 MiB of `used_memory` for 300,000 stream entries of 290 bytes |
+|  [05]   | NATS server, as candidate | 2.15.3, 2026-11-11 | Apache-2.0   | 17.6 MiB idle, 38.2 MiB after 20,000 entries; section 05.4                                    |
 
-Cost to the company with no money: one machine of the plan it chooses, nothing signed up for beyond its machine vendor, about 90 MiB for its PostgreSQL, and 4 to 7 MiB for each Valkey server, so two apps with a `kv()` and a stream each and one shared cache hold five Valkey servers for under 35 MiB.
+- pgmq 1.13.2 and pg_partman 5.5.1 leave the member, and Valkey serves caches and kept keys alone: sections 05.3 and 05.4 give the facts
+- Cost to the company with no money: its machine and nothing else signed up for; the work schema and each stream add no process, and each `kv()` request adds a Valkey server of about 4 MiB idle, so `api`'s sessions and one shared cache hold two servers under 10 MiB
+- Disk: an acknowledged outbox row takes about 473 bytes and a receipt 108 (R3), so 100 sends a second under a 7-day window hold about 33 GB in a source and 7.5 GB in its home, and 1 send a second about 330 MB; the plan prints each window's disk at the rate it cannot know as a table per 1, 10, and 100 sends a second
 
 ### [04.2]-[HOSTED]
 
-| [INDEX] | [VENDOR]       | [MAJOR_19]               | [PGMQ]              | [PG_PARTMAN]     | [SUBSCRIBER]               | [INACTIVE_SLOT]                | [FREE_OR_CHEAPEST]                |
-| :-----: | :------------- | :----------------------- | :------------------ | :--------------- | :------------------------- | :----------------------------- | :-------------------------------- |
-|  [01]   | Neon           | Yes, from 2026-11-19     | Plain SQL           | 5.5.0, not on 19 | Yes, not within one branch | Removed after about 40 h       | Free: 100 projects, 1 GB each     |
-|  [02]   | Supabase       | No: 15 and 17            | 1.5.1, or plain SQL | 5.3.1            | Unverified                 | Kept                           | Free: 2 projects; Pro $25 a month |
-|  [03]   | RDS            | Preview alone            | Plain SQL           | 5.4.3            | Yes                        | Kept, dropped by hand          | Credits; t4g.micro about $12      |
-|  [04]   | Cloud SQL      | No, within 90 days of GA | Plain SQL           | 5.4.3, no worker | Yes, not on HA             | A major upgrade deletes all    | Trial credit alone                |
-|  [05]   | Crunchy Bridge | No: 15 to 18             | Plain SQL           | Offered          | Yes, customer is superuser | Unverified                     | Hobby-0 $9 a month                |
-|  [06]   | PlanetScale    | No: 17 and 18            | Plain SQL           | 5.5.0 on 17, 18  | Yes                        | Notice, then lost after 3 days | PS-5 $5 a month                   |
-
-- pgmq 1.13.2's file holds no `LANGUAGE c` function, and its guide calls the plain SQL install "compatible with most managed services", which loses version tracking and `ALTER EXTENSION` upgrades (`pgmq@v1.13.2:INSTALLATION.md:144-147`)
-- Neon's free plan holds 1 GB per project, 20 GB per account, and 100 CU-hours a month with scale-to-zero always on (`neon.com/pricing`), so a worker polling every 50 ms keeps a 0.25 CU compute awake through 180 CU-hours a month and suspends the project after about 17 days
-- Neon gives 500 databases per branch with `CREATE DATABASE`, and Supabase keeps one `postgres` database per project, where `CREATE DATABASE` runs and its tooling ignores the rest (`neon.com/docs/manage/databases`, `supabase.com/docs/guides/database/connecting-to-postgres`)
-- LISTEN fails through every vendor's transaction-mode pooler (Neon's PgBouncer, Supavisor port 6543, Cloud SQL's managed pool, Crunchy's port 5431), RDS Proxy pins the session, and each vendor offers a direct endpoint
-- `ALTER ROLE … SET` of `statement_timeout`, `idle_in_transaction_session_timeout`, and `transaction_timeout` is documented at PlanetScale and of `statement_timeout` at Supabase; `temp_file_limit` per role needs `SET` on that parameter, which a superuser grants, and each vendor's grant is unverified
-- Point-in-time restore takes a whole branch, instance, or cluster at every vendor, to the millisecond at Neon and the minute at Crunchy Bridge
-- Upstash's free Redis plan holds one database and its cheapest fixed plan is $10 a month per database (`upstash.com/pricing/redis`)
-
-### [04.3]-[CLUSTER]
-
-CloudNativePG `v1.30.2`, read in source:
-- `Database` declares `owner`, `schemas` with owners, and `extensions` with a version and a schema (`api/v1/database_types.go:82`, `:186-198`, `:219-244`)
-- Managed roles take `connectionLimit` and role flags (`api/v1/cluster_types.go:2675-2763`), and no field sets `ALTER ROLE … SET`: the reconciler emits `ALTER ROLE <name>` with options and a password alone (`internal/management/controller/roles/postgres.go:123`)
-- Defaults are `wal_level=logical`, `max_replication_slots=32`, `wal_keep_size=512MB`, and no `max_slot_wal_keep_size`, so -1 (`pkg/postgres/configuration.go:572-577`)
-- `Subscription` requires `externalClusterName` and has no slot step, so a subscription inside one cluster needs a slot made by hand and `create_slot: 'false'` (`api/v1/subscription_types.go:54-80`)
-- In-place major upgrade by `pg_upgrade --link` from 1.26.0 sets `max_slot_wal_keep_size=-1` and, on 18 and later, `idle_replication_slot_timeout=0` during the upgrade (`internal/cmd/manager/instance/upgrade/execute/cmd.go:421-432`)
-- `Pooler` runs PgBouncer in session or transaction mode (`api/v1/pooler_types.go:80-84`)
+The vendor table of the second round stands (Neon, Supabase, RDS, Cloud SQL, Crunchy Bridge, PlanetScale), with these corrections:
+- Every vendor installs the work schema as plain SQL, since it is functions in `plpgsql` and `sql` over tables, `uuidv7()` of PostgreSQL 18 and later, and no extension
+- A vendor offering no major 19 is refused under the held major; Neon offers 19 (`neon.com/blog/postgres-19-is-out-try-it-on-neon`)
+- Neon suspends a compute after five minutes with no query (`neon.com/docs/introduction/scale-to-zero`), so any poll shorter than that keeps it awake, a home's and every source's alike: 0.25 CU for a 30-day month is 180 CU-hours against the free plan's 100, and the plan states that cost for each Neon database a worker polls
+- LISTEN fails through every vendor's transaction-mode pooler, and no part of this form uses it
+- `ALTER ROLE … SET` and `SET ON PARAMETER temp_file_limit` stay unverified at each vendor (section 07)
 
 ## [05]-[QUESTIONS]
 
-### [05.1]-[FORMS_BETWEEN_APPS]
+### [05.1]-[FAULTS_OF_THE_EARLIER_ROUNDS]
 
-Each path between two apps' work, taken to its end:
+Each fault of the five reports, its outcome here, and the fact or row that carries it. WM, QM, WT, SW, and S2 name `second-round-work-model.md`, `-queue-model.md`, `-work-tools.md`, `-shape-whole.md`, and `-s2-gaps.md`:
 
-| [INDEX] | [FORM]                                                             | [SEND_IN_TX] | [NEW_WORD] | [MOVING_PARTS]                                    | [FAILS_WHERE]                                                                           |
-| :-----: | :----------------------------------------------------------------- | :----------- | :--------- | :------------------------------------------------ | :-------------------------------------------------------------------------------------- |
-|  [01]   | Outbox forwarded by logical replication                            | Yes          | `receive`  | Publication, slot, subscription, trigger per pair | A bounded slot drops every unsent message, Neon drops idle slots, a restore drops slots |
-|  [02]   | One database, a schema and role per app                            | Yes          | None       | None                                              | Prisma 8 and Drizzle 1.0 cannot migrate; one app's long transaction reaches every app   |
-|  [03]   | Queue owned by one app, senders granted in                         | No           | Owner      | Second connection per sender                      | Send outside the sender's transaction, which `SHAPE.md:524` promises                    |
-|  [04]   | Queue's table in each sender's database, leased there              | Yes          | None       | Receiver leases across every table                | Sender's long tx slows receiver; no priority or key limit across tables; restore splits |
-|  [05]   | Queue's table in each naming app's database, moved by the receiver | Yes          | None       | Receiver's core moves rows into its own table     | One receiving app per named queue; a poll per sender table                              |
+| [INDEX] | [FAULT]                                                     | [OUTCOME]                                                                                                  |
+| :-----: | :---------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
+|  [01]   | WM F1, QM F1, WT F1: delete before acceptance loses work    | Landed: receipt and job in one home transaction, acknowledgment after, trial C1; [new-4]                   |
+|  [02]   | WM F2, SW F5: no receiver is knowable at a worker's start   | Landed: `receive(<queue>)`, refused at check with none or two; [new-1]                                     |
+|  [03]   | QM F9: `receive` repeats a worker's source                  | Refused: decision [19] keeps sources out of every plan, and a claim at start needs a shared coordinator    |
+|  [04]   | WM F3, SW F4: independent restores lose or repeat work      | Landed: uuidv7 identities, windows per form, the restore's reset by receipts, trials C4, C5                |
+|  [05]   | WM F4, QM F4: a stale completion still commits its effect   | Landed: `zirbana.complete` raises `ZW001`, aborting the handler's transaction, trial C3; [new-5]           |
+|  [06]   | WM F5, QM F2: two sources each claim one key                | Landed: a send returns its own id, and a key merges at acceptance into the waiting holder, trial C2        |
+|  [07]   | WM F6, QM F3: home picked by key order                      | Landed: the one request, `queues: true` of several, or a database of the app's own; [new-1]                |
+|  [08]   | WM F7: floor read unproved                                  | Landed: the floor leaves; a partial index over waiting rows reads; section 05.3                            |
+|  [09]   | WM F8: bounds are no isolation                              | Landed: `temp_file_limit` per process times connections, `max_connections` derived; [new-8]                |
+|  [10]   | QM F8: the sharing rule forbids its own default             | Landed: a shared instance is a placement outcome the plan prints with what it shares; [new-11]             |
+|  [11]   | WM F9: a one-minute backoff keeps Neon awake                | Landed: no backoff claim; decision [305]'s poll stands, and the plan prices the compute it keeps awake     |
+|  [12]   | WM F10: hosting one app's database alone has no form        | Landed in part: section 02.2 moves every instance; a form per instance stays open with SW section 04       |
+|  [13]   | WM F11: pgmq's versioned SQL install was not weighed        | Refused: section 05.3 weighs it; the `pgmq` crate fails the bans, so its versioning is not reachable       |
+|  [14]   | WM F12, QM F6, WT F2: Valkey isolation and stream replay    | Landed: a Valkey server per `kv()`, and streams leave Valkey for a log of their own; [new-10], [new-14]    |
+|  [15]   | WM F12: events matched by name alone                        | Landed: names hold their correlation, first emission wins, kept for later waiters; [new-7]                 |
+|  [16]   | WM F12: SeaweedFS quotas are not strict                     | Moved: no request states a bucket's size, and the fact belongs to object storage's topic                   |
+|  [17]   | QM F5: schemas per request                                  | Stands as the second round left it: database per share, decisions [277] and [329]                          |
+|  [18]   | QM F7: replication capacity per pair                        | Moot: no slot, publication, or subscription remains                                                        |
+|  [19]   | WT F3: NATS fences no attempt                               | Moot: queues stay on PostgreSQL, and NATS cannot enter for streams (section 05.4)                          |
+|  [20]   | WT F4: webhook acceptance is not durable                    | Landed: the relay commits before its 200 and keeps event ids past the redelivery window, 30 days at Stripe |
+|  [21]   | WT F5: durable execution priced as a schema                 | Landed: section 05.5 states each semantic against Absurd and Temporal                                      |
+|  [22]   | WT F6: hosted capabilities are not composable               | Landed: one work schema serves every form, so no combination differs by form                               |
+|  [23]   | WT F7: cron scheduling is not unique slot delivery          | Stands: decision [304]'s one statement writes the slot and the job together                                |
+|  [24]   | WT F8: benchmark accounting                                 | Landed: this round's runs state their window and counts                                                    |
+|  [25]   | S2 F1 to F3: the convert fails on `-`, at 47, on `_default` | Removed with pgmq: a queue name is a column value, so no identifier is built from it                       |
 
-- Form [05] is form [04] with the lease moved home: the sender's table is written in the sender's transaction and read only by the receiver's move, which reads above a floor (section 05.3) and so never slows behind a sender's long transaction
-- Form [05] keeps every lease, retry, dead message, priority, and limit per key in one table in the receiver's database, where form [04] spreads them over every sender's database and advisory locks of one database do not reach another (`round2/r3-advisory.out`: app_b took key 42 while app_a held it)
-- Form [05] completes every message in its handler's transaction, which `research/queue-model.md` section 03.1 case [05] shows form [04] cannot for a message of another database
-- Form [05] keeps a message and its handler's effect in one database, so restoring the receiver restores both, and restoring a sender returns sends the receiver already moved, which its dedup by origin id drops while it holds them
-- Form [05] grants a naming app `SELECT` and `DELETE` on other naming apps' tables, where form [04] needed `UPDATE` too, and `pg_class` shows each the other database's table names
-- Form [05] needs no forwarder and no slot: the move is the receiving core's own statement, so no WAL is held for a stopped receiver
-- Form [02] fails the rule of `research/queue-model.md` section 05: section 05.2 shows the only server setting bounding another app's long transaction is one that app can turn off, and section 05.4 shows two ORMs that cannot migrate in it
+### [05.2]-[TRANSFER_AND_COMPLETION]
 
-Cost of polling, empty queues, eight receiving processes, 50 ms sleep (`round2/poll/poll2.out`):
+`trials/work.sql` holds the schema, `trials/run.sh` the cases, with databases `api` and `web` sending and `media` the home of `uploads`, and the receiving role `recv_media` holding `EXECUTE` on `take` and `ack` alone (`trials/run.out`, `trials/fanout.out`):
 
-| [INDEX] | [DATABASES] | [POLLS_PER_S] | [CONNECTIONS] | [SERVER_CPU]  |
-| :-----: | ----------: | ------------: | ------------: | :------------ |
-|  [01]   |           1 |           149 |             8 | 11% of a core |
-|  [02]   |           5 |           779 |            40 | 16% of a core |
+| [INDEX] | [CASE]                                                            | [RESULT]                                                                                 |
+| :-----: | :---------------------------------------------------------------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | Send in a rolled-back and in a committed transaction of `api`     | Outbox held the committed two alone                                                      |
+|  [02]   | Crash after the home's commit, before the source's acknowledgment | Two jobs, two unacknowledged; next transfer: two jobs, two receipts, none unacknowledged |
+|  [03]   | Key `k1` sent from `api` and from `web`                           | One waiting job, `web`'s receipt naming `api`'s job                                      |
+|  [04]   | Attempt 1's lease lapsed, attempt 2 leased, both write an effect  | Attempt 1's `complete` raised `ZW001` and rolled back; one effect, attempt 2's           |
+|  [05]   | Home restored to before accepting three jobs                      | 5, then 2 after the restore and after a plain transfer, 5 after the reset, 5 distinct    |
+|  [06]   | Sender restored to before acknowledging three rows                | Three revived and dropped by receipts; one new send arrived                              |
+|  [07]   | Relay commits one event to two subscribing queues                 | Each receiver took its own row; `recv_api` read none of `media`'s and no table           |
+|  [08]   | Two receivers drain 50,000 rows of one source at once             | Unlocked `take`: 22 of 140 calls failed on `job_pkey`, 16,000 left; locked: all moved    |
+|  [09]   | Delivery 1 lapsed, delivery 2 waited, delivery 1 completed        | One column as fence and budget let the stale completion commit; [new-7] splits it        |
 
-- Form [05] polls each sender's table from one move task per receiving process, not from each worker, so its connections are one per sender table per process beside decision [306]'s pool on its own database
-- Decision [306]'s four connections per URL over five URLs and eight processes would be 160, past 19.0's default `max_connections` of 100 (`postgresql.conf.sample:67`)
+Transfer under load, three sending databases at a paced 700 sends a second each through pgbench with four clients, one transfer loop per source, 60 s (`trials/load-free.out`, `trials/load-held.out`):
 
-### [05.2]-[DEAD_ROWS_UNDER_A_BOUND]
+| [INDEX] | [RUN]                                   | [SENT_PER_SOURCE] | [UNACKED_AT_END] | [DEAD_IN_S1] | [LAG_P50] | [LAG_P99]  |
+| :-----: | :-------------------------------------- | ----------------: | ---------------: | -----------: | :-------- | :--------- |
+|  [01]   | No snapshot held                        |  22,735 to 22,828 |                0 |           38 | 57–62 ms  | 593–758 ms |
+|  [02]   | `REPEATABLE READ` held in `s1` for 65 s |  25,060 to 25,642 |                0 |       25,352 | 52–53 ms  | 754–877 ms |
 
-`research/queue-model.md` section 03.4's churn of 50,000 messages, rerun in one database with schemas `a` and `b`, `b_rt` holding the horizon and each bound set by `ALTER ROLE b_rt IN DATABASE backend SET <setting> = '10s'`, then `VACUUM (VERBOSE) pgmq.q_inbox` at once and 12.5 s later:
+- Sends reached about 400 a second per source, the guest's commit flush bounding four clients, so 1,150 to 1,280 a second were moved in total
+- A held snapshot kept every dead row of its own outbox and slowed no transfer at that size, since `take` reads a partial index over unacknowledged rows
+- Lag includes a `psql` process per transfer call, which the core's held connection removes
+- These loops ran one transfer per source with the unlocked `take`; R1 shows two at once need the lock [new-4] states
 
-| [INDEX] | [BOUND]                               | [IDLE_RR_TX] | [ACTIVE_STATEMENT] | [IDLE_WRITING_TX] | [REMOVED_AFTER_BOUND] |
-| :-----: | :------------------------------------ | :----------- | :----------------- | :---------------- | :-------------------- |
-|  [01]   | None                                  | Survives     | Not run            | Not run           | 0 of 50,043           |
-|  [02]   | `statement_timeout`                   | Survives     | Cancelled          | Not run           | Active case alone     |
-|  [03]   | `idle_in_transaction_session_timeout` | Terminated   | Survives           | Terminated        | Idle cases alone      |
-|  [04]   | `transaction_timeout`                 | Terminated   | Terminated         | Terminated        | 50,043 in each case   |
+### [05.3]-[BASE_OF_THE_WORK_SCHEMA]
 
-- `transaction_timeout` alone bounds all three, ending the session with `FATAL: terminating connection due to transaction timeout`, and 19.0 gives it context `user`
-- `b_rt` ran `SET transaction_timeout = 0` in its own session and kept it, and `REVOKE SET ON PARAMETER transaction_timeout FROM PUBLIC` changed nothing, so the bound holds against accident and never against code that turns it off
-- `temp_file_limit` has context `superuser`: `a_rt` setting it got `permission denied to set parameter "temp_file_limit"`, and a sort past 1 MB got `temporary file size exceeds "temp_file_limit" (1024kB)`
-- Non-superuser role `eng` granted `SET ON PARAMETER temp_file_limit` ran `ALTER ROLE a_rt IN DATABASE app_a SET temp_file_limit = '1MB'`, which `a_rt` then could not raise (`round2/r5-tempfile.out`)
-- Third connection of a role with `CONNECTION LIMIT 2` got `FATAL: too many connections for role "a_rt"`
+pgmq against the work schema, the strongest contrary form being pgmq installed as versioned SQL with this product's pieces beside it:
+- `research/work-tools.md` section 12 measured the work schema's table form (`own`) at 120,000 sends a second against pgmq's 55,600 unpaced, and at 4,506 against 3,463 paced at 5,000; a held snapshot slowed both alike
+- What pgmq gives the form is `create`, `read`, and `send` without a key; the key, the slot, the fence, grants, retention, outbox, receipts, and steps are this product's own under both forms, written against pgmq's tables and columns, which its upgrade scripts alter (`research/queue-store.md` section 13)
+- pgmq's retention needs pg_partman, whose `convert_archive_partitioned` fails on every queue spelled with `-`, at 47 characters, and beside a `_default` or `_p<date>` name (S2 F1 to F3, 2026-11-25), and pg_partman is not offered on Neon at 19
+- pgmq's versioned SQL install is a function of its Rust client, and the `pgmq` crate needs `chrono` and a license the bans refuse (`STANDARD.md` ledger row [19])
+- One table per database for every queue (River, Oban, Graphile Worker, pg-boss) builds no identifier from a queue's name, so decision [111]'s limit for a queue becomes a share name's own
 
-### [05.3]-[READS_AGAINST_A_HELD_SNAPSHOT]
+The floor read of round two leaves:
+- Sequences give no commit order, so a floor needs `CACHE 1` sequences, a ticker waiting on running transaction ids, and a table apart for delayed and retrying work: three invariants no trial has held
+- Its gain is reads behind a snapshot held in the home's own database, a coupling of one app with itself (`research/queue-model.md` section 05 row [07])
+- A partial index over waiting rows by `(queue, visible_at)` is the read, as the work-tools `own` form ran
 
-`research/work-tools.md` section 12.3 found a held snapshot of 120 s took pgmq's reads from 410 to 50 batches a second and left "no table-based queue" escaping it. Same script, 2,000 sends a second, four consumers of 16, a `REPEATABLE READ` snapshot held 140 s; rows [01] to [05] ran in the first round of this file and rows [06] to [08] in the second (`round2/held2.out`):
+### [05.4]-[STREAMS]
 
-| [INDEX] | [STORE]                                             | [SENT_PER_S] | [BATCHES_PER_S_BY_20_S]      | [DEAD_LAST] | [SIZE_LAST] | [WAITING_LAST] | [WAIT_P99] |
-| :-----: | :-------------------------------------------------- | -----------: | :--------------------------- | ----------: | ----------: | -------------: | ---------: |
-|  [01]   | pgmq                                                |        1,964 | 277, 108, 100, 72, 46, 42    |     316,709 |       93 MB |         78,584 |     38.3 s |
-|  [02]   | pgmq partitioned, 20,000 ids, pg_partman dropping   |        1,861 | 140, 39, 86, 43, 20, 29      |     211,482 |       68 MB |        117,686 |     61.1 s |
-|  [03]   | Same, each finished partition truncated every 5 s   |        1,863 | 137, 76, 110, 84, 143, 40    |       1,602 |      9.5 MB |         42,758 |     28.9 s |
-|  [04]   | Three fixed partitions, oldest copied and truncated |          806 | 65, 80, 66, 38, 35, 27       |       4,832 |      2.9 MB |          6,975 |     35.7 s |
-|  [05]   | Row [04] with no snapshot held, 40 s                |        2,001 | 143, 250                     |      52,619 |       11 MB |              0 |     0.13 s |
-|  [06]   | pgmq again                                          |        2,003 | 375, 135, 35, 36, 51, 55, 54 |     290,852 |      102 MB |        135,293 |     52.3 s |
-|  [07]   | pgmq's table read by `msg_id >= <floor>`            |        1,993 | 279 to 294 throughout        |     561,053 |      131 MB |              5 |    48.4 ms |
-|  [08]   | Insert-only log read by a cursor, PgQ's form        |        2,004 | 201 to 204                   |           0 |       53 MB |          1,282 |     0.65 s |
+What a stream is held to: replay from a kept position, a later group reading from the start, retention by age, and a bound no other request shares:
 
-- Rotation bounded dead rows and size (rows [03] and [04]) and did not keep reads up, since each read starts at the lowest `msg_id` whose `vt` passed and walks every version a held horizon keeps inside the live window
-- Row [04]'s rotation copied every live row of the oldest slot into the current one under `ACCESS EXCLUSIVE` every 5 s, so it copied the growing backlog again each time and blocked readers, and its 806 sends a second measures that script
-- Row [07] kept pgmq's table, lease update, and fenced delete, and changed only where the read starts: a floor in a sequence, which a ticker advances to the first live id once every transaction older than its tick has ended; reads held while dead rows and size grew
-- Row [08] handled all 279,248 entries once and none twice, and its p99 is its shell ticker's lag
-- Row [02]'s and row [03]'s pg_partman maintenance failed again and again on its 200 ms lock timeout (in `create_partition_id`, `drop_partition_id`, and `ATTACH PARTITION`), and with no snapshot held row [03]'s form sent 760 a second where 2,000 were asked
-- `CREATE UNIQUE INDEX ON pgmq.q_kq ((headers->>'key'))` on a partitioned queue failed with `UNIQUE constraint on partitioned table must include all partitioning columns`, and an unpartitioned queue takes the index (`research/queue-model.md` section 03.5)
-- A floor holds only while no live message sits far below the newest: a message delayed an hour or retrying with a long backoff pins the floor, so a floor read needs delayed and retrying messages held in a table apart and moved in when due
-- `pgmq.read` takes no floor (`pgmq--1.13.2.sql:392-398`), so a floor read is a statement of the work schema's own
+| [INDEX] | [STORE]                            | [LATER_GROUP_REPLAYS] | [SEND_IN_SENDER_TX]     | [HOLDS_7_DAYS_AT_10_PER_S]               | [ENTERS]                     |
+| :-----: | :--------------------------------- | :-------------------- | :---------------------- | :--------------------------------------- | :--------------------------- |
+|  [01]   | Valkey, `XACKDEL … ACKED`, today   | No: acknowledged go   | No                      | Yes, since entries go                    | Yes                          |
+|  [02]   | Valkey, `XACK`, `MINID` at send    | Yes, inside retention | No                      | No: 1.8 GiB against decision [264]'s 1gb | Yes                          |
+|  [03]   | NATS JetStream file store          | Yes: ran              | No                      | Yes, on disk                             | No: `jetstream` needs `time` |
+|  [04]   | Log table in a database of its own | Yes: R5               | Yes, through the outbox | Yes, on disk                             | Yes                          |
 
-### [05.4]-[ORM_ON_A_SCHEMA_SHARE]
+- Row [02] fills decision [264]'s `maxmemory 1gb` after about four days at 10 entries a second, refusing every send after, and its stream send joins no PostgreSQL transaction (decision [313])
+- NATS 2.15.3 (`trials/natsc/js.py`): stream `a` at `max_bytes` 2 MiB took 20,000 sends, refused none, and kept the newest 6,553; stream `b` took 100 of 100 after; group `g1` acknowledged all and the stream still held 6,553; group `g2`, made after, read from the first kept entry
+- `async-nats` 0.53.0 turns on `dep:time` with feature `jetstream`, and `cargo deny check bans` answered `crate 'time = 0.3.55' is explicitly banned`; its `chrono` feature swaps in `chrono`, also banned
+- R5 (`design-work-2-second/trials/log.sh`): a log table fed through the outbox, the home's core taking each stream's positions under one advisory lock, two movers and eight senders wrote 10,731 entries, and a reader reading `position > kept` skipped none, where senders taking their own positions let it skip 7,392 of 12,451
+- Row [04] is the form: a stream sits in a database of its own, so its dead rows and its disk are its own database's and `serves` moves it to an instance of its own; daily partitions of the log, made by the work schema through `format('%I')`, drop at `retention`, so no row of a stream is ever deleted one by one
+- One send reaches every group, so an event several apps read is one `send` (section 10, F10)
+- A stream's writer is one mover per stream at a time; its rate past R5's is unread (section 07)
 
-Each ORM's migrations and queries against database `backend` owned by `postgres`, app `a`'s migrator `a_owner` owning schema `a`, runtime role `a_rt` granted on it, and app `b` likewise:
+### [05.5]-[DURABLE_STEPS]
 
-| [INDEX] | [ORM]                            | [MIGRATES_AS_SCHEMA_OWNER]                                       | [HISTORY]                             | [NEEDS_ROLE_SEARCH_PATH]                                  |
-| :-----: | :------------------------------- | :--------------------------------------------------------------- | :------------------------------------ | :-------------------------------------------------------- |
-|  [01]   | SQLAlchemy 2.1.9, Alembic 1.20.1 | Yes, with no setting                                             | `a.alembic_version`                   | Yes, or four settings and a name filter                   |
-|  [02]   | EF Core 11.0.0, Npgsql 11.0.0    | Yes, with no setting; no `CREATE DATABASE` or `CREATE SCHEMA`    | `a."__EFMigrationsHistory"`           | Yes, or `HasDefaultSchema` and the history table's schema |
-|  [03]   | Drizzle 1.0.0-rc.6               | No: `CREATE SCHEMA IF NOT EXISTS` on every run                   | `a.__drizzle_migrations` once granted | No, with an unexported `pgSchema("a")`                    |
-|  [04]   | Prisma 8.0.0-rc.35               | No: `CREATE SCHEMA IF NOT EXISTS "prisma_contract"` on every run | `prisma_contract`, one per database   | No, with `namespace a`                                    |
+Each semantic `behind/second-round-work-tools.md` F5 names, the form, and its peer:
 
-- PostgreSQL 19 checks `CREATE` on the database before it checks whether a schema exists, so `CREATE SCHEMA IF NOT EXISTS a` by its own owner failed with `permission denied for database backend` (`orm/31-pg-create-schema-if-not-exists.txt`)
-- Drizzle runs that statement from `drizzle-orm/up-migrations/pg-program.js:95` with no option to skip it, and its `push` with `schemaFilter: ["a"]` and `pgTable` planned `DROP TABLE "a"."orders"; DROP SCHEMA "a"`
-- Prisma 8 keeps one marker row per space in `prisma_contract`, every app's space is `app`, and app `b`'s `db update` overwrote `a`'s marker, after which `a`'s `db verify` and `db migrate` failed with `MIGRATION.MARKER_MISMATCH`
-- Isolation held in every case: each role of `a` got `permission denied for schema b`, and `b`'s migrations left `a` unchanged
-- Databases owned by their migrator, decision [329]'s form, give each ORM the `CREATE` it runs, so two ORMs of two apps never share a marker or a schema statement
+| [INDEX] | [SEMANTIC]            | [FORM]                                                                                                                                                          | [PEER]                                 |
+| :-----: | :-------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------- |
+|  [01]   | Step                  | `zirbana.step(id, delivery, name, result)` in app SQL, fenced as `complete`; `ctx.step` in the core's own for a step with no database effect                    | Inngest `step.run`, Absurd checkpoints |
+|  [02]   | Correlated wait       | `ctx.wait(name, { timeout })`, the name holding the correlation app code supplies                                                                               | Absurd `await_event`                   |
+|  [03]   | Early event           | The first `emit` per queue and name is kept for retention, and a later wait finds it at once                                                                    | Absurd `emit_event`, first write wins  |
+|  [04]   | Timeout               | A wait's job is visible at its deadline, and the wait returns none                                                                                              | Cloudflare `waitForEvent`              |
+|  [05]   | Sleep                 | `ctx.sleep(d)` sets the job visible after `d`                                                                                                                   | Every engine                           |
+|  [06]   | Child work            | A send inside a step's transaction, its result an event the parent waits on                                                                                     | Temporal children                      |
+|  [07]   | External effect       | `ctx.key(name)`, `<job>:<step>`, passed to a vendor as its idempotency key and taken as the id of a send made in that step, so a rerun's send meets its receipt | Temporal activity contract             |
+|  [08]   | Delivery and attempt  | `delivery` rises at every lease and fences every call; `attempt` rises at a failure or a lapse alone                                                            | Hatchet durable tasks                  |
+|  [09]   | Deploy between steps  | A rerun reads steps by name; a renamed step runs again, which the binding's doc comment states                                                                  | Inngest, Absurd                        |
+|  [10]   | Cancellation, redrive | Owed, as `SHAPE.md:527` plans redrive                                                                                                                           | Temporal, Absurd `cancel_task`         |
 
-### [05.5]-[LOGICAL_REPLICATION_CASES]
+- A run is a job of its queue, so leases, fences, retries, the dead place, and the transfer serve steps with no second lease model
+- Absurd 0.5.1 is not used whole: it holds no delay at spawn and no priority, makes five tables per queue, runs CI on 16 alone, and its SDKs are TypeScript, Python, and Go (`research/queue-alternatives.md` sections 02 and 03), where the job table this form needs holds delay, key, and fence
+- `emit` names a queue so the event takes the send's path to that queue's home, and an app emitting to a queue it does not name is refused at check
 
-`research/queue-model.md` section 04.2's forwarding between two databases of one instance, the trigger calling decision [301]'s keyed insert:
+### [05.6]-[SHARING]
 
-| [INDEX] | [CASE]                                                               | [RESULT]                                                                                             |
-| :-----: | :------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
-|  [01]   | Trigger naming table `landed` unqualified                            | Apply worker failed `relation "landed" does not exist` and restarted every 5 s                       |
-|  [02]   | Same with `SET search_path` on the function, key `evt_1` twice       | One message per key, the second send answered the holder's id, 5                                     |
-|  [03]   | `max_slot_wal_keep_size = 1MB`, subscription off, 20,000 sends       | Slot `lost` by `wal_removed`, then `can no longer access replication slot`; 0 of 20,000 arrived      |
-|  [04]   | `pg_upgrade` from 18 to 19 with a slot that had not consumed its WAL | `--check` fatal: `The slot "extra" has not consumed the WAL yet`                                     |
-|  [05]   | Same with every slot caught up                                       | Slot and subscription restored; after the subscription's connection was corrected, the next row came |
-|  [06]   | pgBackRest full backup, a row after it, restore to a new folder      | `pg_replslot` empty and 0 slots; the subscription kept naming slot `sub_r`, which no longer exists   |
+Where two requests share a server, a limit, or a failure under this form, against `research/queue-model.md` section 05:
 
-- Apply workers run with an empty `search_path`, so a forwarding trigger qualifies every name it reads
-- Case [03] loses each message whose outbox row was deleted in its sending transaction, Debezium's form, with nothing left to send again: a WAL bound turns a stopped receiver into lost work
-- Case [04] makes every major upgrade wait until every receiver has read its slot, and Cloud SQL's in-place major upgrade deletes every logical slot (section 04.2)
-- Form [05] of section 05.1 holds no slot, so an upgrade and a restore keep its senders' tables as ordinary rows, as `research/queue-model.md` section 03.5's dump kept pgmq's
+| [INDEX] | [SHARING]                                   | [BOUND]                                                                      | [HOLDS]                                |
+| :-----: | :------------------------------------------ | :--------------------------------------------------------------------------- | :------------------------------------- |
+|  [01]   | An app's data and the queues it receives    | None; both are the app's                                                     | Taken on purpose                       |
+|  [02]   | A sender's outbox and the receiver's intake | A sender's long transaction holds its own outbox's dead rows                 | In part: it slows its own sends alone  |
+|  [03]   | Every app's databases on one instance       | Connections and temporary files per role; disk, WAL, crash none              | Placement outcome, printed by the plan |
+|  [04]   | A stream and the apps on its instance       | Dead rows per database; disk none                                            | Placement outcome; `serves` splits it  |
+|  [05]   | Two kept Valkey requests                    | A server each                                                                | Yes                                    |
+|  [06]   | Every app's caches                          | One server, `allkeys-lru`                                                    | Yes: eviction is a cache's contract    |
+|  [07]   | A Valkey server and its process             | `maxmemory` bounds data; replication buffers and a fork's copies sit outside | The container's limit sits above it    |
 
-### [05.6]-[WAKE]
+- `transaction_timeout` leaves every runtime role: R2 ended one `pg_sleep(3)` read's session under a 2 s limit, which ends the analytics product's rollups and the tenant SaaS's imports, and the dead rows it bounded are the app's own (row [01])
+- `temp_file_limit` holds per process and leaves explicit temporary tables out (`runtime-config-resource`), so each role takes the limit that keeps its connections' sum, summed over every role, under half the instance's free volume at apply
+- `CONNECTION LIMIT` is approximate under a race (`CREATE ROLE`), so `max_connections` sits above the sum of every role's limit with the superuser reserve
+- `max_prepared_transactions` is 0 on 19.0 (run)
 
-- 8 pgbench clients inserting one row each into a table on 19.0 committed 12,257 a second, and 7,360 a second with an `AFTER INSERT` trigger calling `pg_notify` and one session listening, 40 percent fewer, since a committing transaction that notified takes a lock on database 0 until after commit (`research/work-tools.md` section 10)
-- LISTEN holds a session, which transaction pooling and every vendor pooler of section 04.2 refuse, so a listening connection goes to the direct endpoint
-- pgmq's `enable_notify_insert(queue, throttle_interval_ms)` notifies at most once per 250 ms by default (`pgmq--1.13.2.sql:1838`)
-- A poll that never sleeps longer than 50 ms keeps a scale-to-zero vendor awake (section 04.2), so an idle core's backoff sets what such a vendor bills
+### [05.7]-[COMPANIES]
 
-### [05.7]-[ITEMS_OF_THE_FIRST_ROUND]
+| [INDEX] | [COMPANY]          | [SERVED_WITH_NO_SECOND_FILE]                                                                     | [GAP]                                         |
+| :-----: | :----------------- | :----------------------------------------------------------------------------------------------- | :-------------------------------------------- |
+|  [01]   | Marketplace        | Relay row per subscribing queue, payout sent in the payment's transaction, keyed by event id     | Limits per seller account                     |
+|  [02]   | Tenant SaaS        | Imports and reports per tenant on private queues; restores of one database reconciled            | Cells: `shape-whole.md` section 05.3 row [05] |
+|  [03]   | AI product         | Node API sends, Python GPU app `receive`s, long runs as durable steps with checkpoints           | None read                                     |
+|  [04]   | Ledger             | Posting and completion in one transaction, a stale lease aborting the posting                    | A TigerBeetle effect, below                   |
+|  [05]   | Device fleet       | Commands by queue, telemetry on a stream of its own instance by `serves`                         | A stream's rate at tens of thousands a second |
+|  [06]   | Media pipeline     | Upload, transcode, thumbnail apps each `receive` the next hop, waits correlated by upload id     | None read                                     |
+|  [07]   | Analytics product  | Capture as a stream sent with no PostgreSQL request of the ingest app's own, rollups by schedule | Same rate as row [05]                         |
+|  [08]   | Mobile backend     | Push and mail per message, keyed per recipient                                                   | Push stays at least once outward              |
+|  [09]   | Shop               | Delayed reservation release, abandoned cart by key, order events one send read by each app       | None read                                     |
+|  [10]   | Developer platform | Customer webhooks through `webhooks()` (`integrations.md`), usage metering by schedule           | Rate limits per customer                      |
 
-| [INDEX] | [ITEM]                                                 | [ANSWER]                                                                                                                                        |
-| :-----: | :----------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Timeout per role against dead rows                     | `transaction_timeout` bounds every case and a role can turn it off (section 05.2); a floor read keeps reads up without it (section 05.3)        |
-|  [02]   | ORM on a schema share                                  | Prisma 8 and Drizzle 1.0 fail; SQLAlchemy and EF Core pass (section 05.4)                                                                       |
-|  [03]   | Keyed send through what forwards                       | Through logical replication it holds (section 05.5 case [02]); under form [05] the key is checked at the send and again at the move             |
-|  [04]   | Messages once a WAL bound drops a slot                 | Every unsent one is lost (section 05.5 case [03])                                                                                               |
-|  [05]   | Logical replication at vendors and under CloudNativePG | Sections 04.2 and 04.3                                                                                                                          |
-|  [06]   | Slots across `pg_upgrade` and a pgBackRest restore     | Kept by an upgrade only once caught up; dropped by every restore (section 05.5 cases [04] to [06])                                              |
-|  [07]   | Schedule's slot when its queue sits elsewhere          | A schedule's queue belongs to its worker (`SHAPE.md:541`), so its table and slot sit in the worker's own database and decision [304] runs there |
-|  [08]   | Bucket's quota in SeaweedFS                            | Section 05.9                                                                                                                                    |
-|  [09]   | One test scope's fixtures in one database              | One template copy of a share's database holds its work schema, queue tables, messages, and grants; grouping by scope is client code of S12      |
-
-### [05.8]-[ONE_INSTANCE_FOR_EVERY_APP]
-
-What PostgreSQL 19 bounds per database and per role, measured in section 05.2 and by a 16 MB `tmpfs` tablespace for database `app_a`:
-
-| [INDEX] | [RESOURCE]                                        | [BOUND]                                  | [HOLDS_AGAINST]              | [MEASURED]                                                                    |
-| :-----: | :------------------------------------------------ | :--------------------------------------- | :--------------------------- | :---------------------------------------------------------------------------- |
-|  [01]   | Connections                                       | `CONNECTION LIMIT` per role and database | Any role                     | Third connection refused                                                      |
-|  [02]   | Temporary files                                   | `temp_file_limit` per role               | Any role lacking `SET` on it | Sort refused past 1 MB; raising it refused                                    |
-|  [03]   | Dead rows of a database                           | `transaction_timeout` per role           | Accident alone               | Section 05.2                                                                  |
-|  [04]   | Disk of a database                                | Tablespace on a volume of its own size   | Any role                     | `app_a` failed `could not extend file`; `app_b` wrote 100,000 rows; server up |
-|  [05]   | WAL                                               | None per database                        | None                         | One `pg_wal` per instance                                                     |
-|  [06]   | Restore point                                     | None per database                        | None                         | `research/queue-model.md` section 03.6                                        |
-|  [07]   | Shared buffers, autovacuum workers, crash restart | None per database                        | None                         | One per instance                                                              |
-
-- Rows [05] to [07] reach performance and availability, never a commit, a read, or a refusal of another app: one app's WAL rate slows checkpoints for all, and a backend's crash restarts every session
-- Row [06] reaches correctness only for a restore, which section 03 row [10]'s act closes by restoring the instance beside it and copying one database back
-- No field of a request states size or load, so the resolver has nothing to split an instance by: one derived instance per environment and member (decision [109]) holds every app, and a split is one `instance` row with `serves`, which form [05] keeps free of moved code
-- Row [04] needs a sized volume per database, which no request states and a cluster's tablespace PVC does (CloudNativePG `tablespaces`), so one database's disk stays unbounded on one machine
-
-### [05.9]-[OTHER_STORES]
-
-Valkey 9.2.0 at decision [264]'s settings with `maxmemory 32mb`, entries of 200 bytes, and values of 1 kB:
-
-| [INDEX] | [CASE]                                          | [OTHER_REQUEST]                            |
-| :-----: | :---------------------------------------------- | :----------------------------------------- |
-|  [01]   | Stream `a` filled with no trim                  | 100 of 100 sends to `b` refused `-OOM`     |
-|  [02]   | Stream `a` filled with `MINID ~ <now − 7 days>` | Same as row [01]: age trims nothing young  |
-|  [03]   | Both streams `MAXLEN ~ 20000`                   | 100 of 100 sends to `b` taken, 5.6 MB used |
-|  [04]   | Stream `a` `MAXLEN ~ 20000`, entries of 2 kB    | Server full at 15,497 entries              |
-|  [05]   | ACL user `app_a` on `~a:*` filled the server    | 690 of 1,000 sets of `app_b` refused       |
-
-- `XADD … MAXLEN ~ 10 MINID ~ 0` answered `ERR syntax error, MAXLEN and MINID options at the same time are not compatible`, so decision [313]'s send trims by age alone and a size bound is a second command
-- `ACL SETUSER app_b maxmemory 1mb` answered `Error in ACL SETUSER modifier 'maxmemory'`, and `maxmemory` is per server, so no Valkey setting bounds one share's memory against another's
-- `MAXLEN` counts entries, so it bounds memory only for entries of bounded size (row [04])
-- Under `noeviction`, one app's `kv()` or stream filling the server refuses another app's writes, a failure of one reaching the other
-- Two apps' caches under decision [263]'s `allkeys-lru` evict each other's keys and never refuse a write, which a cache's contract allows (`research/queue-model.md` section 05 row [04])
-- Valkey took 39,976 `XADD` a second from eight clients unpipelined and 318,725 with a pipeline of 16 (`round2/r4-valkey.out`)
-
-SeaweedFS 4.55, buckets `app-a` with `s3.bucket.quota -name app-a -op set -sizeMB 2` and `app-b` with none, 512 kB objects:
-- Writes to `app-a` past its quota answered 200 until `s3.bucket.quota.enforce -apply` ran, which reported `usage:475.08%` and "changing bucket app-a to read only!"
-- After it, `app-a` writes answered 403 `AccessDenied`, reads 200, and deletes 204, and `app-b` writes 200
-- Enforce also returns a bucket to writable once it is under quota (`seaweedfs@4.55:weed/shell/command_s3_bucket_quota_check.go:114-117`)
-- Master maintenance scripts run every `sleep_minutes = 17` by default, omit enforce, and are skipped while an admin server is connected (`round2/sw-master.toml:14-29`), so a bucket can pass its quota for one interval
-- No request field states a bucket's size, so a quota has no value to take until one does
-
-### [05.10]-[STREAM_AFTER_WORK_TOOLS]
-
-`research/work-tools.md` section 13 row [02] makes a stream a log table with a cursor per consumer. What a stream is for in `research/coverage.md` section 01: device telemetry at tens of thousands of entries a second (row [01.5]) and capture ahead of an analytical store (row [01.7]), each read by several groups, outside any transaction:
-- PostgreSQL reached 120,000 inserts a second in batches of 500 (`research/work-tools.md` section 12.2) and Valkey 39,976 `XADD` a second unpipelined, so rate decides nothing
-- Log tables of PostgreSQL hold their entries in the instance's one WAL and disk beside every app's data, which section 05.8 rows [04] and [05] leave unbounded per database, while a Valkey server of its own bounds a stream by its own `maxmemory`
-- Section 05.3 row [08] shows a cursor over an insert-only log escapes a held snapshot, so such a log suits durable events, not volume
-- Transactional events of one app for another (a payment recorded, a signature stored) are sends on a named queue under form [05], durable with their data, which a Valkey stream cannot be (decision [313])
-- So `stream()` stays a Valkey request for entries in volumes outside a transaction, read by the `stream` source, and a durable event is a queue message
-
-### [05.11]-[BASE_OF_THE_WORK_SCHEMA]
-
-What pgmq gives the work schema against what the product writes beside it:
-
-| [INDEX] | [NEED]                       | [PGMQ_V1_13_2]                                                | [PRODUCT_WRITES_TODAY_OR_NEXT]                                                 |
-| :-----: | :--------------------------- | :------------------------------------------------------------ | :----------------------------------------------------------------------------- |
-|  [01]   | Send, read with a lease      | `send`, `send_batch`, `read` from the lowest id               | Keyed send (decision [301]); renew, complete, kill fenced by `read_ct` ([303]) |
-|  [02]   | Read above a floor           | None (section 05.3)                                           | Floor read, a ticker, and a table apart for delayed and retrying messages      |
-|  [03]   | Move between apps            | None                                                          | Move with origin dedup (section 05.1 form [05])                                |
-|  [04]   | Key                          | None; an index fits an unpartitioned queue                    | Index per queue (decision [302])                                               |
-|  [05]   | Retention                    | Archive partitions through pg_partman                         | Retention per request (decision [342])                                         |
-|  [06]   | Schedule slot                | None                                                          | `zirbana.slot` (decision [304])                                                |
-|  [07]   | Priority, limits per key     | None, #202 open                                               | Owed: `research/work-tools.md` section 11                                      |
-|  [08]   | Durable steps, waits, events | None                                                          | Owed: checkpoints, waits, events                                               |
-|  [09]   | Other                        | Topics, `x-pgmq-group`, `metrics()`, notify throttle, clients | Core is the one client of every language                                       |
-|  [10]   | Hosted                       | Plain SQL anywhere, extension at Supabase alone               | One SQL file installs anywhere                                                 |
-|  [11]   | pg_partman                   | Needed for partitions                                         | Not offered on Neon at 19, no worker at Cloud SQL                              |
-
-Peers' schemas, as the measure of owning one:
-- Absurd 0.5.1: 3,158 lines, 39 functions, five tables per queue (tasks, runs, checkpoints, events, waits), weekly partitions made by its own SQL (`sql/absurd.sql:223-306`, `:2469-2522`)
-- pgflow 0.18.0: 52 files, 5,180 lines, 51 functions, ten tables over pgmq, pg_net, and pg_cron
-- River v0.51.2: seven tables, three of them unlogged; DBOS 3.7.0: twelve tables of its system database (`dbos/_schemas/system_database.py`)
+The central assumption is that every effect a handler must commit with its completion sits in one PostgreSQL database of the receiving app. A ledger posting into TigerBeetle beside PostgreSQL breaks it: no PostgreSQL transaction reaches TigerBeetle, so completion cannot join the posting. Traced through the form, the handler posts with `ctx.key('post')` as TigerBeetle's transfer id, which TigerBeetle answers `exists` on a second create, then completes in PostgreSQL; a crash between the two repeats the delivery, and the repeat changes no balance. The form serves it at least once with an idempotent effect, the contract of every external effect (section 05.5 row [07]), and a stale lease's posting is held by that id alone, never by the fence.
 
 ## [06]-[DRAFTED_ROWS]
 
-Rows in the form of `DESIGN.md` section 16, for the directing session. Each names the decision or first-round row it replaces or amends:
+Rows in the form of `DESIGN.md` section 16. Each names what it replaces or amends; round two's rows of this file and `research/queue-model.md` [new-1] to [new-8] are replaced whole by these, and `shape-whole.md` [new-12] and its section 02.6 row [10] are replaced by [new-1]:
 
-> | [new-1] | A named or private queue is one table in schema `zirbana` of each PostgreSQL database of each app whose `needs` holds it, made by the engine, and an app naming a queue with no PostgreSQL request holds one database of its own for it; a send writes into the table of the database its connection reaches, in that transaction; replaces decisions [282] and [371], and `research/queue-model.md` [new-3], [new-4], and [new-6], amending decisions [109] and [153] | A send joins only a transaction on its own database (`research/queue-model.md` section 03.1), and no slot is held, where a bounded slot lost all 20,000 unsent messages, a restore dropped every slot, Neon removes a slot idle 40 hours, and Cloud SQL's major upgrade deletes them (sections 04.2, 05.5) (work model trials, 2026-11-24) |
+> | [new-1] | Each queue has one home database: a private queue's is its app's, and a named queue's is that of the one app whose `needs` holds it as `receive(<queue>)`, every other app naming it a sender; within the receiving app the home is its one PostgreSQL request, the one stating `queues: true` where it holds several, or a database of the app's own where it holds none; a sender holding no PostgreSQL request sends into the home under a role granted `send` and `emit` alone; a named queue with no or two `receive`, and an app receiving a queue with several PostgreSQL requests and no or two `queues: true`, are refused at check, naming the queue or the app; replaces decisions [282] and [371] and `shape-whole.md` [new-12], amends decisions [109], [153], and [511] | A completion joins only a transaction on the home's database, decision [19] keeps a worker's sources out of every plan, and a claim made at a worker's start has no coordinator two independent databases share (`behind/second-round-work-model.md` F2, F6; `behind/second-round-shape-whole.md` F5) (work model, 2026-11-25) |
 
-> | [new-2] | A process running a worker over a queue makes its app that queue's receiver: its core moves each message from every other naming app's table into its own app's table, reading above a floor, inserting with the origin and its id held for a day against a second move, and deleting what it moved, and leases only in its own table; a second app starting a worker over a queue another app receives is refused at that start, naming the queue and that app | A receiver read from other databases leased there splits leases, limits per key, priority, and completion over every sender (`round2/r3-advisory.out`), and a sender's long transaction slowed reads that start at the lowest id and spared reads above a floor (section 05.3) (work model trials, 2026-11-24) |
+> | [new-2] | The work schema is one SQL file of the worker's own, versioned by the engine, installed by the engine in every PostgreSQL database of every app that names a queue or a stream, and in each stream's database, and by `install` in a program with no backend: `zirbana.queue` rows of the engine's, one `zirbana.job` table for every queue homed there, `zirbana.outbox`, `zirbana.received`, `zirbana.slot`, `zirbana.step`, `zirbana.event`, `zirbana.wait`, and a stream's log and positions, every identity a `uuidv7()`, and a queue's name a column value; pgmq and pg_partman leave the PostgreSQL member, its image, and its preload; replaces decisions [122], [300], [302], and [342], the pgmq and pg_partman lines of decisions [64] and [326], and `BRIEF.md` decisions [38] and [53], and amends decision [111], whose queue limit becomes a share name's own | The table form outran pgmq's (`research/work-tools.md` section 12), every promise pgmq lacks is already this product's own SQL, pg_partman's convert fails on `-`, at 47 characters, and beside `_default` (`behind/second-round-s2-gaps.md` F1 to F3), and the `pgmq` crate fails the bans (work model, 2026-11-25) |
 
-> | [new-3] | A queue's record holds `STORE`, `URL`, `NAME`, and `SENDERS`, the last listing the URL of each other naming app's table with the app's own queue role as user, and `URL` naming its app's first PostgreSQL request in key order or its database of decision [new-1]; each queue role holds `SELECT` and `DELETE` on those tables, and each runtime role of the app's own databases is a member of it; amends decisions [283], [287], [376], and [498], and `crates/catalog/src/lib.rs:69` | The worker reads only what its link states (`SHAPE.md:518`), a move reads and deletes, and membership gives a database's role the queue's grants with no second login (work model, 2026-11-24) |
+> | [new-3] | `zirbana.send(name, message, key, delay, headers)` returns the send's own id, or the step's key where the send is made inside a step: in a queue's home it inserts a job, a key held by a waiting job merging the send into that job, and elsewhere it inserts an outbox row; a stream's send refuses `key` and `delay` by name; a name the database does not know raises `ZW002` naming it; a key holds per waiting job of its queue in the home, at acceptance; amends decisions [131] and [301] | A key sent from two databases is decided where the home accepts, so an answer naming the holder exists only in the home; the definition, never placement, decides whether a send is accepted at once, so growth changes no answer (trial C2, `behind/second-round-work-model.md` F5) (work model trials, 2026-11-25) |
 
-> | [new-4] | A `key` is checked at the send in the sender's table, answering the holder's id there as decision [301] states, and again at the move into the receiver's table, which drops a duplicate | A unique index holds per table, and the receiver's table holds every sender's messages (section 05.3) (work model, 2026-11-24) |
+> | [new-4] | The receiving app's core, and the relay for what it receives, takes each sending database's rows through `zirbana.take(n)`, `FOR UPDATE SKIP LOCKED` in a transaction of that source, inserts each row's receipt and job in one transaction of the home and commits, then acknowledges by `zirbana.ack(ids)` in that source transaction, which also deletes its own acknowledged rows older than the home's window, and commits; a receipt is kept for its source's restore window and a day, the window being the environment's backup retention on a machine and the vendor's history on a hosted form; a restore of a home sets every acknowledgment within the window whose id holds no receipt there back to none before that home's cores resume; the receiving role in each source holds `EXECUTE` on `take` and `ack` alone | A crash between the two commits repeated the take and the receipts kept one job; a restored home took back what it lost and a restored sender's revived rows were dropped (trials C1, C4, C5); two receivers of one source moved every row under the lock and lost 16,000 without it (R1) (work model trials, 2026-11-25) |
 
-> | [new-5] | A handler completes its message in its own transaction by `zirbana.complete(queue, id, attempt)`, and the core's later completion of that lease changes nothing; `research/queue-model.md` [new-5] stands | Every leased message sits in the handler's own database under decision [new-2], and decision [129]'s fence makes a late completion match no row (work model, 2026-11-24) |
+> | [new-5] | `zirbana.complete(id, delivery)` inside a handler's transaction raises `ZW001` where that delivery no longer holds its lease, aborting the transaction and its effect, and the core's completion of a lease already completed changes nothing; amends decision [129] for the call inside a handler's transaction | A lapsed attempt's effect and its completion rolled back together while the attempt holding the lease committed one effect (trial C3) (work model trials, 2026-11-25) |
 
-> | [new-6] | Each runtime role of a PostgreSQL share is set by `ALTER ROLE … IN DATABASE … SET` to `idle_in_transaction_session_timeout = '1min'` and `transaction_timeout = '5min'`, takes `CONNECTION LIMIT` of its processes' replicas times decision [306]'s pool plus one per sender table and two more, and `temp_file_limit` of a tenth of its instance's volume, by SQL a role holding `SET` on that parameter runs under every form; amends decisions [277] and [329] | `transaction_timeout` alone ended an idle snapshot, an active statement, and an idle write, after which vacuum removed every dead row; a floor read keeps queue reads up behind a held snapshot, so the bound limits growth, 600,000 dead versions at 2,000 sends a second and 15,000 at 50; `CONNECTION LIMIT` and `temp_file_limit` refused past their value, and CloudNativePG's managed roles set no role setting (sections 04.3, 05.2, 05.3) (work model trials, 2026-11-24) |
+> | [new-6] | A queue's or a stream's record holds `STORE`, `URL` naming its app's home database or, for a sender with no PostgreSQL request, the queue's home, `NAME`, and `SENDERS`, the URL of each sending database under the receiving role there, empty on every other record; a worker over a queue not homed at its `URL` is refused at its first lease, naming the receiving app; amends decisions [283], [287], [376], and [498], and `crates/catalog/src/lib.rs:69` | The worker reads only its link (`SHAPE.md:518`), and the home's own rows name the receiver (work model, 2026-11-25) |
 
-> | [new-7] | `pg_partman` leaves the PostgreSQL member, and the work schema is one SQL file of the worker's own in place of pgmq: per queue a table read above a floor, holding key, lease, attempt, and priority, a table apart for delayed and retrying messages, an archive partitioned by day and dropped by the core, `slot`, and for durable steps checkpoints, waits, and events, installed as plain SQL by the engine and by `install`; replaces decisions [122], [300], [302], [326], and [342], the pgmq and pg_partman lines of decision [64], and `BRIEF.md` decisions [38] and [53] | `pg_partman` is not offered on Neon at 19 and its maintenance failed on its lock timeout; `pgmq.read` starts at the lowest id, which a held snapshot slows, and takes no floor; the move between apps, every fenced statement, the keyed send, and the slot are already the product's own, and steps and waits are owed (sections 04.2, 05.3, 05.11) (work model trials, 2026-11-24) |
+> | [new-7] | A handler's steps, sleeps, and waits belong to its job: a job holds `delivery`, raised by every lease and named by `complete`, `renew`, and `zirbana.step`, and `attempt`, raised by a delivery ending in a failure or a lapse alone; `zirbana.step(id, delivery, name, result)` keeps a step's result in the transaction app code opens, fenced as `complete` is, and `ctx.step` keeps one with no database effect; `ctx.sleep(d)` and `ctx.wait(name, { timeout })` return the job to its queue until its time or its event; `emit(queue, name, payload)` sends an event to that queue's home, where the first emission per queue and name is kept for the queue's retention and wakes every run waiting on it; durable multi-step work enters the first build; replaces round two's [new-8] and amends decisions [95] and [129] | One column as both fence and budget let a stale delivery's completion commit after a wait (R4); a step and its effect commit together only in one transaction (`behind/second-round-work-tools.md` F5); a name holding its correlation keeps two uploads from waking each other's waits (work model, 2026-11-25) |
 
-> | [new-8] | A durable step's wait on an event of another app reads a named queue both apps name, the emitting app sending the event in its own transaction and the waiting app's core matching it by event name in its own table | An event between apps is a send between apps, which decision [new-2] already moves (work model, 2026-11-24) |
+> | [new-8] | Each runtime role is set by `ALTER ROLE … IN DATABASE … SET` to `idle_in_transaction_session_timeout = '1min'`, takes `CONNECTION LIMIT` of its processes' replicas times decision [306]'s pool and two more, a receiving role in a source every process's replicas of its app and two more, and a `temp_file_limit` whose product with that limit, summed over the instance's roles, stays under half its free volume at apply; `max_connections` sits above every limit's sum; amends decisions [277] and [329] | `transaction_timeout` ended a long read's session (R2), which an analytics rollup is; `temp_file_limit` holds per process and `CONNECTION LIMIT` is approximate (`behind/second-round-work-model.md` F8); decision [19] hides which process transfers (work model trials, 2026-11-25) |
 
-> | [new-9] | The core wakes by polling each table it reads, its own every 50 ms while it finds work and each sender's with a backoff to one minute when idle, and no send notifies | A notifying commit cut 12,257 commits a second to 7,360, LISTEN holds a session no pooler serves, and a 50 ms poll keeps a scale-to-zero vendor awake (sections 04.2, 05.6) (work model trials, 2026-11-24) |
+> | [new-9] | The core polls its home and each source as decision [305] states, one transfer connection per source per process beside decision [306]'s pool, and no send notifies; a plan placing a polled database on a scale-to-zero form states the compute it keeps awake | A notifying commit cut commits from 12,257 to 7,360 a second and LISTEN holds a session no pooler serves (round two), and Neon suspends only after five minutes with no query (`behind/second-round-work-model.md` F9) (work model, 2026-11-25) |
 
-> | [new-10] | A derived Valkey instance for `kv()` and for a stream is one per app and category in an environment, each with its own `maxmemory`, and every app's cache shares one cache instance; amends decisions [109], [264], and [484], and `SHAPE.md:227` | Under `noeviction` one share filling a server refused 100 of 100 stream sends and 690 of 1,000 sets of another, no ACL modifier bounds memory, and `MAXLEN` counts entries; a cache evicts and never refuses, which its contract allows (section 05.9) (work model trials, 2026-11-24) |
+> | [new-10] | A derived Valkey server serves one `kv()` request, its `maxmemory` drawn from its machine's memory as placement records it, with a container limit above it, and every app's cache shares one server; amends decisions [109], [264], and [484], and `SHAPE.md:227` | Two kept requests on one server refused each other's writes (round two), and a fixed `maxmemory 1gb` ignores the machine (section 10, F9) (work model, 2026-11-25) |
 
-> | [new-11] | One derived PostgreSQL instance per environment and member serves every app, as decision [109] states, a database per share as decision [277] states, and a second instance is an `instance` row with `serves`; a restore of one database restores its instance into a side instance and copies that database back; replaces `research/queue-model.md` [new-1]'s schema per request | No request field states size or load, every per-database bound but disk is per role or database (section 05.8), Prisma 8 and Drizzle 1.0 cannot migrate on a schema share (section 05.4), pgBackRest restores no database alone (`research/queue-model.md` section 03.6), and decision [new-2] keeps each message beside its handler's effect (work model trials, 2026-11-24) |
+> | [new-11] | Every app's databases on one derived instance share its disk, WAL, restore point, and crash, which the plan prints beside each request it holds, and an instance with `serves` splits them; a restore of one database restores its instance beside it, copies that database back, and runs [new-4]'s reset for each queue homed there; replaces round two's [new-11] and `research/queue-model.md` [new-8]'s absolute rule | No PostgreSQL setting bounds disk, WAL, or a crash per database, pgBackRest's `--db-include` recovers the whole instance, and a shared instance is the one placement the company with no money affords (`behind/second-round-queue-model.md` F8) (work model, 2026-11-25) |
 
-> | [new-12] | Within one test scope, a fixture of a PostgreSQL share is one copy of that share's template database, holding its work schema and queue tables, and a queue fixture of the same app and scope names that copy; amends decision [291] and `research/queue-model.md` [new-7] | A template copy carried queues, messages, the key index, and grants, and gave `PUBLIC` `CONNECT` until revoked (`research/queue-model.md` section 03.5) (work model, 2026-11-24) |
+> | [new-12] | Within one test scope, a fixture of a PostgreSQL share is one copy of that share's template database holding its work schema, and a queue fixture of the same app and scope names that copy, its transfers taking from the scope's other copies; amends decision [291] | A template copy carried queues, messages, the key index, and grants, and gave `PUBLIC` `CONNECT` until revoked (`research/queue-model.md` section 03.5) (work model, 2026-11-24) |
 
-Lines of `SHAPE.md` that change:
-- `SHAPE.md:227`: "`kv()` data sits on a server of its own" becomes a server of its own per app, as each stream
-- `SHAPE.md:519`: a queue's link is `{ store, url, name, senders }`
-- `SHAPE.md:524`: "`pgmq.send`, or this product's own" becomes this product's own `zirbana.send`
-- `SHAPE.md:540`: a second app's worker over a queue another app receives is refused by name, beside a second worker of one program
-- `SHAPE.md:551`: durable multi-step work enters the first build as a source of the one builder
-- No line gains `receive`, and `SHAPE.md:171-177` stand
+> | [new-13] | The home's core deletes finished and dead jobs past their queue's `retention`, receipts past their window, and events past retention, each in batches once a minute, and drops a stream's daily partitions past its `retention`; amends decision [340] | No partition maintainer and no extension removes rows by age on 19 (`research/queue-store.md` section 07), and a batched delete holds no lock a send waits on (work model, 2026-11-25) |
 
-Landed code that changes:
+> | [new-14] | A stream is a log in a database of its own on the environment's PostgreSQL instance: each app naming it sends through its outbox, any core reading it moves rows into the log under one advisory lock per stream, which gives each entry its position, and each worker over it reads `position` past its group's kept one, keeping that position and a lease row per group in that database; `from: 'start'` reads from the first kept entry; Valkey serves no stream; replaces decisions [311] and [313], and amends decisions [29], [264], and [470] and `SHAPE.md:225` | A log fed this way skipped no entry where senders taking their own positions let a reader skip 7,392 of 12,451 (R5); Valkey's `XACKDEL` deletes what a later group replays, its memory held 300,000 entries in 85.4 MiB so a 7-day stream at 10 a second fills 1gb in four days, and NATS's Rust client needs `time`, which the bans refuse (section 05.4) (work model trials, 2026-11-25) |
+
+> | [new-15] | The relay receives each app's `webhooks()` and `mail` sends as any receiving core does, its role in each app database executing `take` and `ack` alone; amends `integrations.md` [new-7], whose relay holds no other role in an app's database, and its row [17], which named `research/queue-model.md` [new-4] | An internet-facing process reads only rows of queues it receives, through two functions (trial C6) (work model trials, 2026-11-25) |
+
+## [07]-[OPEN]
+
+| [INDEX] | [QUESTION]                                                                         | [CLOSED_BY]                                                                        |
+| :-----: | :--------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------- |
+|  [01]   | A stream's rate through one mover at the device fleet's tens of thousands a second | R5's `log.sh` at 10,000 sends a second from eight senders on a rented machine      |
+|  [02]   | `ALTER ROLE … SET` and `SET ON PARAMETER` at Neon, Supabase, RDS                   | One `ALTER ROLE` and `SHOW` per signed-in vendor                                   |
+|  [03]   | Whether an idle held connection keeps a Neon compute awake                         | One worker idle six minutes on a free project, its compute's state read            |
+|  [04]   | Transfer at 2,000 sends a second from three sources                                | Section 05.2's scripts on a rented machine, where commits do not wait on the guest |
+|  [05]   | A locked transfer held across a cold Neon home's commit                            | R1's `race.sh locked` timed against a Neon home under the 1-minute idle limit      |
+|  [06]   | A form for one instance's vendor, as `neon.postgres()` for `media`'s alone         | `behind/second-round-shape-whole.md` section 04, a form per instance               |
+|  [07]   | Priority and limits per key in the job table                                       | `SHAPE.md:527` plans them; a column enters with its consumer                       |
+|  [08]   | Cancellation and redrive of dead work                                              | The same plan                                                                      |
+
+## [08]-[CHANGES]
+
+Lines of `SHAPE.md`:
+- `:169-177`: `receive` joins the imports, and the sketch's `uploads` reads `uploads: receive(uploads)` where `portfolio` works it
+- `:215-218`: a named queue's one receiver is the app holding `receive(<queue>)`, and `queues: true` on a `postgres` request names the home among several
+- `:225`: a stream is a log in a database of its own, kept for `retention`, every app naming it a sender and each worker over it a group
+- `:227`: a server of its own per `kv()` request
+- `:519`: a queue's and a stream's link is `{ store, url, name, senders }`, and `store` is `postgres` for both
+- `:523-524`: sending is `zirbana.send`, this product's own SQL function, and a key merges at the queue's home
+- `:540`: a worker over a queue another app receives is refused by name, beside a second worker of one program
+- `:544`: a stream worker's position and lease sit in rows of the stream's database
+- `:551`: durable multi-step work enters the first build, as `ctx.step`, `ctx.sleep`, `ctx.wait`, and `zirbana.step`, with `emit` beside `send`
+
+Landed code:
 - `crates/catalog/src/relational_database/postgres.rs:86-90`: `pg_partman_bgw` leaves `shared_preload_libraries`, and its three settings go
-- `crates/catalog/src/lib.rs:59-74`: `QUEUE` gains `SENDERS`, pgmq's 47-character limit of decision [111] becomes the work schema's own, and `Category::Queue` keeps `RelationalDatabase` as its instance
-- `crates/resolver/src/lib.rs`: a queue share is a table in each database of each app naming it, and each `kv()` and stream share takes an instance per app and category
-- `crates/document/src/app.rs`: none
+- `crates/catalog/src/postgres.Dockerfile:6-7`, `:23`, `:41-43`: the pgmq stage, its three copies, and `postgresql-19-partman` go
+- `crates/catalog/src/lib.rs:69`, `:74-75`: `QUEUE` gains `SENDERS`, `Some(47)` becomes the share name's limit, and `Category::Stream` sits on the PostgreSQL instance
+- `crates/resolver/src/parts.rs:143-205`: a queue share resolves to its home database and a receiving role per sending database, and a stream share to a database of its own
+- `crates/document/src/app.rs`: `Request::Receive` over a named queue, and `queues` on `Postgres`
+- `STANDARD.md` ledger rows [19] and [20]: SQL of the worker's own through `sqlx` and `jiff-sqlx` with no pgmq, and `redis` for caches and kept keys alone
 
-## [07]-[PHASES]
+## [09]-[PHASES]
 
-Phases already open take each slice, test-first:
+| [INDEX] | [SLICE]                                   | [PHASE]                                   | [WAITS_ON]                          |
+| :-----: | :---------------------------------------- | :---------------------------------------- | :---------------------------------- |
+|  [01]   | Work schema SQL, `install`, its versions  | [W2], PostgreSQL store                    | Decisions [new-2], [new-3], [new-5] |
+|  [02]   | Lease, fence, retry, kill, retention      | [W2]                                      | Slice [01], [new-7], [new-13]       |
+|  [03]   | Transfer and receipts                     | [W2]                                      | Slice [01], [new-4]                 |
+|  [04]   | Stream log, mover, groups                 | [W2], in place of its Valkey stream store | Slice [03], [new-14]                |
+|  [05]   | `receive` and `queues` in `document`      | [06] S2                                   | [new-1]                             |
+|  [06]   | Queue and stream shares, roles per source | [06] S9                                   | Slices [01], [05], S7               |
+|  [07]   | Role bounds                               | [06] S7                                   | [new-8]                             |
+|  [08]   | `SENDERS` in each app's file              | [06] S10                                  | [new-6]                             |
+|  [09]   | Fixture copy per scope                    | [06] S12                                  | Slice [06], [new-12]                |
+|  [10]   | Valkey server per `kv()`                  | [06] S8                                   | [new-10]                            |
+|  [11]   | Steps, sleeps, waits, events              | New [W4] after [W3]                       | Slices [02], [03], [new-7]          |
+|  [12]   | Restore of one database and its reset     | [09]                                      | Slice [03], [new-11]                |
 
-| [INDEX] | [SLICE]                       | [PHASE]                | [WAITS_ON]                                                        |
-| :-----: | :---------------------------- | :--------------------- | :---------------------------------------------------------------- |
-|  [01]   | Work schema SQL and `install` | [W2], PostgreSQL store | Decision [new-7]; a trial of the floor read with delayed messages |
-|  [02]   | Move from senders' tables     | [W2]                   | Slice [01], decision [new-2]                                      |
-|  [03]   | Queue table per app database  | [06] S9                | Slice [01], decisions [new-1] and [new-3]                         |
-|  [04]   | Role bounds                   | [06] S7                | Decision [new-6]                                                  |
-|  [05]   | `SENDERS` in each app's file  | [06] S10               | Decision [new-3]                                                  |
-|  [06]   | Fixture copy per scope        | [06] S12               | Slice [03]                                                        |
-|  [07]   | Valkey instance per app       | [04] owed rules        | Decision [new-10]                                                 |
-|  [08]   | Durable steps, waits, events  | New [W4] after [W3]    | Slices [01] and [02], decision [new-8]                            |
-|  [09]   | Restore of one database       | [09]                   | Decision [new-11]                                                 |
+- Slice [06] takes S9's row of `research/phase-06-plan.md`, and its live case keeps decision [324]'s send-once check over the transfer
+- Slice [01]'s first test is section 05.2's cases C0 to C6, R1, and R4 as a live case of `live-tests` over the worker's `postgres` store
 
-## [08]-[SECOND_ROUND]
+## [10]-[SECOND_ROUND]
 
-A fresh reader given the draft and the purpose, told to assume it wrong, found thirteen faults with runs of its own, and each changed this file:
-- Overturned: the draft's form leased each message in its sender's database, so a sender's long transaction slowed another app's work, the fault it used to refuse one database; section 05.1 form [05] now moves each message into the receiver's database, and rows [new-1] to [new-5] follow
-- Overturned: "no table-based queue escapes" a held snapshot held only for reads that start at the lowest id; a floor read kept pgmq's own table at 279 to 294 batches a second and a cursor log at 201 to 204 (section 05.3 rows [07], [08]), and the draft's three-slot rotation script copied its own backlog every 5 s
-- Corrected: pgmq installs as plain SQL at every vendor and its key index fits an unpartitioned queue, so row [new-7] rests on the floor read, the move, and pg_partman's absence
-- Corrected: one Valkey server per cache was naive, since a cache evicts and never refuses, and a hosted vendor bills per database; row [new-10] keeps caches on one server
-- Corrected: `temp_file_limit` needs `SET` on the parameter, not a superuser; Neon's free plan is 1 GB per project with scale-to-zero always on; the stream comparison set pipelined Valkey against single-row PostgreSQL; SeaweedFS's maintenance scripts run every 17 minutes and enforce also restores writes
-- Added: the cost of polling five databases and the connection count, a poll backoff for scale-to-zero vendors (row [new-9]), and a timeout value tied to measured growth (row [new-6])
-- Refused: none; the reader's form of a receiver-drained outbox and the draft's per-sender table joined as form [05], where each naming app's table serves as its outbox and the receiver needs no word
+A fresh Opus reader took the draft and its purpose with none of this author's reasons, returned `fix`, and ran five trials; each fault landed but where a line says refused:
+- F1, landed: one `attempt` column as fence and budget let a stale delivery commit after a wait (R4), so a job holds `delivery` and `attempt` apart ([new-5], [new-7])
+- F2, landed: no function let app SQL write a step, so `zirbana.step` joins the work schema ([new-7])
+- F3, landed: the receiving role could not delete what [new-13] had it delete, so `ack` deletes its own rows past the window ([new-4])
+- F4, landed: `transaction_timeout` ended long reads (R2), so it leaves every runtime role ([new-8], section 05.6)
+- F5, landed: a sender with no PostgreSQL request had no path, and now sends into the home under a role of `send` and `emit` ([new-1], [new-6])
+- F6, landed as option (a): the windows' disk is printed by the plan at three rates (section 04.1); option (b), one consistent restore point across instances, is refused, since a home restored alone then loses what it accepted after its point
+- F7, landed: the reset compares receipts with acknowledgments, so no two clocks meet ([new-4], section 03.1)
+- F8, landed: the relay is a receiver with `take` and `ack` alone ([new-15])
+- F9, landed: `maxmemory` is drawn from the machine ([new-10]), and the stream's memory limit left with the stream
+- F10, landed: one send reaches every group of a stream (section 05.4)
+- F11, landed as the form, not left to the owner: R5's log is [new-14], since Valkey with `XACK` fills its server in four days at 10 entries a second and joins no transaction, and NATS needs a ban lifted; only a stream's rate stays open (section 07 row [01])
+- F12, landed: every sketch reads a name from its record, as `SHAPE.md` rule [02] asks
+- F13, landed: section 01 promises no acceptance twice, and a send made in a step takes the step's key as its id (section 05.5 row [07])
+- F14, landed: sources are polled and priced too ([new-9]), a receiving role's limit counts every process ([new-8]), a hosted form's window is its vendor's history (section 03.1), and `receive`'s use by `mail` is the same concept (section 02.1)
+- R1 closed the draft's open row on concurrent receivers: the locked `take` is required
 
-## [09]-[UNVERIFIED]
+## [11]-[UNVERIFIED]
 
-- Unverified: a floor read with delayed and retrying messages held apart, under section 05.3's held snapshot and with one message delayed an hour, which the round-2 script with that table settles
-- Unverified: the move of decision [new-2] at 2,000 sends a second from three senders under a held snapshot in one sender, settled by the same script over three databases
-- Unverified: per-role `transaction_timeout`, `idle_in_transaction_session_timeout`, and `SET ON PARAMETER temp_file_limit` at Neon, Supabase, RDS, and Cloud SQL, settled by one `ALTER ROLE … SET` on each signed-in vendor
-- Unverified: a full SeaweedFS volume refusing every bucket's writes, settled by filling a small volume
-- Unverified: a subscription inside one Neon branch with the slot made first, and Supabase as a subscriber, settled by one signed-in run each
-- Unverified: values `1min` and `5min` of decision [new-6] against a real app's longest transaction, settled by `pg_stat_activity` over one app's test suite
+- Unverified: the floor read's correctness, which leaves the form; a trial of late commits, delayed messages, and a held snapshot settles it if a home's held snapshot ever needs it
+- Unverified: the transfer, fence, and mover as Rust in the core rather than `dblink` procedures, settled by slice [01]'s live case
+- Unverified: R5's log under daily partitions dropped while a group reads, settled by `log.sh` with a drop inside its run
+- Unverified: Valkey's resident memory past `maxmemory` under an append-only rewrite, settled by one rewrite at a full server with `docker stats`
