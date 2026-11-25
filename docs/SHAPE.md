@@ -1,6 +1,6 @@
 # [SHAPE]
 
-End state of this product as a consuming project sees it: what a consumer writes, where, in which form, and what happens when it runs. `BRIEF.md` states why the product exists, `DESIGN.md` states its model, and `ARCHITECTURE.md` states how this repository builds it. `<name>` stands for a value a writer chooses. Vendor modules in sketches (`hetzner`, `cloudflare`, `github`, `doppler`, `backblaze`, `tailscale`) stand for whichever vendors a project uses.
+End state of this product as a consuming project sees it: what a consumer writes, where, in which form, and what happens when it runs. `BRIEF.md` states why the product exists, `DESIGN.md` states its model, and `ARCHITECTURE.md` states how this repository builds it. `<name>` stands for a value a writer chooses. Vendor modules in sketches (`digitalocean`, `cloudflare`, `github`, `doppler`, `backblaze`, `tailscale`) stand for whichever vendors a project uses.
 
 ## [01]-[PLANES]
 
@@ -74,13 +74,13 @@ A project holds one backend definition where it starts, as a program holds one l
 import { backend, environment, machine } from 'zirbana';
 import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
+import { digitalocean } from 'zirbana/digitalocean';
 import { doppler } from 'zirbana/doppler';
 import { github } from 'zirbana/github';
-import { hetzner } from 'zirbana/hetzner';
 import { tailscale } from 'zirbana/tailscale';
 import { portfolio } from './apps/portfolio/app.ts';
 
-const web = machine('web', hetzner.server({ size: '<plan>', region: '<region>' }));
+const web = machine('web', digitalocean.server({ size: '<plan>', region: '<region>' }));
 const zone = cloudflare.zone('<domain>');
 
 export default backend('<name>', {
@@ -104,7 +104,7 @@ export default backend('<name>', {
 - `network` of `account` names the private network machines join, the tailnet its credential owns
 - `network` is optional: with none, machines are reached at their public address
 - `secrets` of `account` names the secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine
-- A vendor's credential is held under the variable names its provider reads (`HCLOUD_TOKEN`, or `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`)
+- A vendor's credential is held under the variable names its provider reads (`DIGITALOCEAN_TOKEN`, or `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`)
 - No field of `account` repeats a vendor's credential
 - `repository` of `account` is the repository the definition sits in, read from its remote, and no field repeats its name
 - `store` of `account` names the bucket that holds stored state, and any environment with machines needs it
@@ -635,14 +635,14 @@ Each language integration is thin:
 One declaration, three languages, one document. Declaring is built for TypeScript first, and Python and C# take this form:
 
 ```python
-web = machine("web", hetzner.server(size="<plan>", region="<region>"))
+web = machine("web", digitalocean.server(size="<plan>", region="<region>"))
 portfolio = app("portfolio", node("./apps/portfolio"), needs={"db": postgres(extensions=["vector"])})
 site = backend("<name>", apps=[portfolio], environments=[environment("production", machines=[web])])
 ```
 
 ```csharp
 #:package Zirbana@<version>
-var web = Machine("web", Hetzner.Server(size: "<plan>", region: "<region>"));
+var web = Machine("web", Digitalocean.Server(size: "<plan>", region: "<region>"));
 var portfolio = App("portfolio", Node("./apps/portfolio"), needs: new() { ["db"] = Postgres(extensions: ["vector"]) });
 Emit(Backend("<name>", apps: [portfolio], environments: [Environment("production", machines: [web])]));
 ```
@@ -656,7 +656,7 @@ Document each of them produces, in part:
     "apps": [{ "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } },
                "needs": { "db": { "postgres": { "extensions": ["vector"] } } } }],
     "environments": [{ "id": "environment:production",
-                       "machines": [{ "id": "machine:web", "capacity": { "hetzner.server": { "size": "<plan>", "region": "<region>" } } }] }]
+                       "machines": [{ "id": "machine:web", "capacity": { "digitalocean.server": { "size": "<plan>", "region": "<region>" } } }] }]
 }
 ```
 

@@ -151,7 +151,7 @@ OpenTofu sits beneath the vendor driver alone:
 - That run sits under the engine's own lock, and `tofu` takes none
 - No person reads or writes a Terraform file, as decision [06] of `DESIGN.md` section 16 states for every tool file
 - Each file of `providers` maps one vendor's typed values to that vendor's Terraform provider, and pins that provider's version and lock hashes
-- A vendor's credential is read from the secret store under the variable names its provider reads (`HCLOUD_TOKEN`) and passed to `tofu` under them
+- A vendor's credential is read from the secret store under the variable names its provider reads (`DIGITALOCEAN_TOKEN`) and passed to `tofu` under them
 - A rented machine is such a resource, created and destroyed through its vendor's provider
 - Values of one unit reach the next as known values, which meets OpenTofu's limit on provider settings unknown before apply `[E]`
 - State encryption is off until configured `[E]`, and the engine passes a key provider on every run, fed by the store's root key
@@ -201,7 +201,7 @@ flowchart LR
 - `document` holds the document type, every other shape it holds, and each slot as a plain enum of its forms
 - Engine and schema cannot disagree, since they are the same types
 - `zirbana.schema.json` is the interface description every generator reads, derived from the Rust types by schemars with `extend` annotations
-- It states, per builder: its name, the module that holds it (`zirbana/hetzner`), its positional fields, which fields are references to which kind, closed sets, defaults, the forms that support each option, and the outputs a member gives an accessor
+- It states, per builder: its name, the module that holds it (`zirbana/digitalocean`), its positional fields, which fields are references to which kind, closed sets, defaults, the forms that support each option, and the outputs a member gives an accessor
 - A vendor's module `zirbana/<vendor>` is a vendor object in TypeScript, a module the root re-exports in Python, and a static class in C#
 - A data-shape schema alone has no place for those, and Pulumi's package schema and Dagger's are purpose-built descriptions for the same reason `[B]`
 - It sits at the repository root under its product's name, as `uv.schema.json` and `ruff.schema.json` do `[R]`
