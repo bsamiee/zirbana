@@ -469,6 +469,8 @@ fn placed<'shape, 'description>(
 /// The description as each generator reads it.
 #[derive(Debug)]
 pub(crate) struct Description<'description> {
+    /// Title of the root shape, the document a definition declares, which the Python runner finds by the record its builder returns.
+    pub(crate) root: &'description str,
     /// Each named shape but an identity, the root under its title, with the module that exports it: the module of its builder, else the first module.
     pub(crate) shapes: BTreeMap<&'description str, (&'description str, Node<'description>)>,
     /// Each module, with the builders it exports.
@@ -755,7 +757,7 @@ pub(crate) fn read<'description>(description: &'description Value) -> Result<Des
         }
         Ok(modules)
     })?;
-    let read = Description { shapes, modules, identities, attached, keys };
+    let read = Description { root: title, shapes, modules, identities, attached, keys };
     // A field that takes builders uncalled is refused where a word it holds no builder of that role's shape makes.
     let mut fields = read.modules.values().flatten().flat_map(|builder| placing(&builder.made).iter().map(move |(field, placed, _)| (builder.name, *field, &placed.node)));
     if let Some((builder, field, _)) = fields.find(|(_, _, node)| uncalled(&read, node).is_some_and(|found| found.is_empty() || found.len() != words(&read, node).len())) {

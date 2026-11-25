@@ -1,19 +1,13 @@
-"""Each fixture folder's definition, run as Python, writes its golden document alone to descriptor 0 whatever it prints, `emit` writes what a writer states and where each record of it was built, and ty passes the package and every definition and refuses a wrong declaration."""
+"""Each fixture folder's definition, run as Python by the package's runner, writes its golden document alone whatever it prints, with where each record of it was built beside it, and ty passes the package and every definition and refuses a wrong declaration."""
 
 import json
 import os
 import subprocess
 import sys
 import tomllib
-from collections import UserList
-from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import MappingProxyType
 
 import pytest
-
-from zirbana import app, backend, bucket, container, daemon, emit, ephemeral, files, stable
 
 ROOT = Path(__file__).resolve().parents[4]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -22,36 +16,10 @@ RELEASE = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package
 FOLDERS = sorted(folder for folder in FIXTURES.iterdir() if folder.is_dir())
 
 
-def _defined(folder: Path, *, sites: bool = False) -> tuple[int, str, str, object, object]:
-    """Runs `backend.py` of `folder` as the engine runs it, descriptor 0 a pipe the document reaches, and where `sites`, a second pipe `ZIRBANA_WRITTEN` names: its status, stdout, stderr, the document, and the sites, `None` where none was asked."""
-    (document, printing), (placed, placing) = os.pipe(), os.pipe()
-    environment = {**os.environ, "ZIRBANA_WRITTEN": str(placing)} if sites else {**os.environ}
-    with subprocess.Popen((sys.executable, "backend.py"), cwd=folder, stdin=printing, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment, pass_fds=(placing,)) as run:
-        os.close(printing)
-        os.close(placing)
-        # Both pipes and both streams are read at once: a definition blocks on whichever fills first, and macOS gives a pipe 512 bytes under load.
-        with os.fdopen(placed) as written, os.fdopen(document) as printed, ThreadPoolExecutor(max_workers=2) as readers:
-            mapped, stated = readers.submit(written.read), readers.submit(printed.read)
-            stdout, stderr = run.communicate()
-            site_text, document_text = mapped.result(), stated.result()
-    return run.returncode, stdout, stderr, json.loads(document_text), json.loads(site_text) if sites else None
-
-
-@pytest.fixture
-def emitted() -> Iterator[Callable[[], object]]:
-    """Descriptor 0 as a pipe for `emit` in this process, and a reader of the document it holds once descriptor 0 is restored."""
-    (read, write), kept = os.pipe(), os.dup(0)
-    os.dup2(write, 0)
-    os.close(write)
-
-    def document() -> object:
-        os.dup2(kept, 0)
-        with os.fdopen(read) as printed:
-            return json.loads(printed.read())
-
-    yield document
-    os.dup2(kept, 0)
-    os.close(kept)
+def _defined(folder: Path, written: Path, /) -> tuple[int, str, str, object, object]:
+    """Runs `backend.py` of `folder` as the engine runs it, `python3 -m zirbana.definition backend.py` with `written` named in `ZIRBANA_OUTDIR`: its status, stdout, stderr, and the document and the sites the runner wrote there."""
+    run = subprocess.run((sys.executable, "-m", "zirbana.definition", "backend.py"), cwd=folder, capture_output=True, text=True, env={**os.environ, "ZIRBANA_OUTDIR": str(written)}, check=False)
+    return run.returncode, run.stdout, run.stderr, json.loads((written / "document.json").read_text()), json.loads((written / "written.json").read_text())
 
 
 def _checked(*paths: Path) -> subprocess.CompletedProcess[str]:
@@ -59,26 +27,26 @@ def _checked(*paths: Path) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.mark.parametrize("folder", FOLDERS, ids=lambda folder: folder.name)
-def test_fixture_definition_prints_its_golden_document_alone(folder: Path) -> None:
-    status, stdout, stderr, document, _ = _defined(folder)
+def test_fixture_definition_writes_its_golden_document_alone(folder: Path, tmp_path: Path) -> None:
+    status, stdout, stderr, document, _ = _defined(folder, tmp_path)
     assert (status, stdout, stderr) == (0, "", ""), f"exit status, stdout, and stderr of `{folder.name}/backend.py`"
-    assert document == json.loads((folder / "document.json").read_text().replace("<version>", RELEASE)), f"descriptor 0 of `{folder.name}/backend.py` as its golden document"
+    assert document == json.loads((folder / "document.json").read_text().replace("<version>", RELEASE)), f"`document.json` of `{folder.name}/backend.py` as its golden document"
 
 
-def test_definition_that_prints_before_it_emits_keeps_its_prints_on_stdout_and_its_document_whole(tmp_path: Path) -> None:
-    (tmp_path / "backend.py").write_text('from zirbana import backend, emit\nprint("logging parts")\nprint("{")\nemit(backend("tools"))\nprint("done")\n')
-    assert _defined(tmp_path) == (0, "logging parts\n{\ndone\n", "", {"schema": RELEASE, "backend": "tools"}, None), "status, the prints alone on stdout, and the document alone on descriptor 0"
+def test_definition_that_prints_around_its_backend_keeps_its_prints_on_stdout_and_its_document_whole(tmp_path: Path) -> None:
+    (tmp_path / "backend.py").write_text('from zirbana import backend\nprint("logging parts")\nprint("{")\ntools = backend("tools")\nprint("done")\n')
+    assert _defined(tmp_path, tmp_path)[:4] == (0, "logging parts\n{\ndone\n", "", {"schema": RELEASE, "backend": "tools"}), "status, the prints alone on stdout, and the document alone in its file"
 
 
-def test_emit_writes_where_each_record_a_builder_returned_was_built_by_its_path_beside_the_document(tmp_path: Path) -> None:
+def test_runner_writes_where_each_record_a_builder_returned_was_built_by_its_path_beside_the_document(tmp_path: Path) -> None:
     definition = [
-        "from zirbana import backend, container, daemon, emit, ephemeral",
+        "from zirbana import backend, container, daemon, ephemeral",
         'first = daemon("first", command=("first",))',
         'cache = container("cache", image="<image>", lifetime=ephemeral())',
-        'emit(backend("tools", local={"containers": [cache], "daemons": [first, daemon("second", command=("second",), after=[first])]}))',
+        'tools = backend("tools", local={"containers": [cache], "daemons": [first, daemon("second", command=("second",), after=[first])]})',
     ]
     (tmp_path / "backend.py").write_text("\n".join(definition) + "\n")
-    status, _, stderr, document, sites = _defined(tmp_path, sites=True)
+    status, _, stderr, document, sites = _defined(tmp_path, tmp_path)
     assert (status, stderr, document["local"]["daemons"][1]["after"]) == (0, "", ["daemon:first"]), "status, stderr, and a document of its own"
     assert sites == [
         [[], "backend.py", 4],
@@ -94,39 +62,51 @@ def test_package_and_every_definition_pass_ty() -> None:
     assert checked.returncode == 0, f"{checked.stdout}{checked.stderr}"
 
 
-def test_emit_prints_any_sequence_and_mapping_and_leaves_out_none_alone(emitted: Callable[[], object], capsys: pytest.CaptureFixture[str]) -> None:
-    first = daemon("first", command=("first",), env={})
-    keep = MappingProxyType({"attempts": 0, "restart": None})
-    emit(
-        backend(
-            "tools",
-            local={
-                "containers": UserList([container("cache", image="<image>", command=(), env=MappingProxyType({"MODE": ""}), keep=keep)]),
-                "daemons": UserList([first, daemon("second", command=("second",), after=UserList([first]))]),
+def test_runner_writes_any_sequence_and_mapping_and_leaves_out_none_alone(tmp_path: Path) -> None:
+    definition = [
+        "from collections import UserList",
+        "from types import MappingProxyType",
+        "from zirbana import backend, container, daemon",
+        'first = daemon("first", command=("first",), env={})',
+        'keep = MappingProxyType({"attempts": 0, "restart": None})',
+        'containers = UserList([container("cache", image="<image>", command=(), env=MappingProxyType({"MODE": ""}), keep=keep)])',
+        'tools = backend("tools", local={"containers": containers, "daemons": UserList([first, daemon("second", command=("second",), after=UserList([first]))])})',
+    ]
+    (tmp_path / "backend.py").write_text("\n".join(definition) + "\n")
+    assert _defined(tmp_path, tmp_path)[:4] == (
+        0,
+        "",
+        "",
+        {
+            "schema": RELEASE,
+            "backend": "tools",
+            "local": {
+                "containers": [{"id": "container:cache", "image": "<image>", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0}}],
+                "daemons": [{"id": "daemon:first", "command": ["first"], "env": {}}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
             },
-        )
-    )
-    assert capsys.readouterr() == ("", ""), "nothing on stdout or stderr"
-    assert emitted() == {
-        "schema": RELEASE,
-        "backend": "tools",
-        "local": {
-            "containers": [{"id": "container:cache", "image": "<image>", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0}}],
-            "daemons": [{"id": "daemon:first", "command": ["first"], "env": {}}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
         },
-    }
+    ), "status, nothing on stdout or stderr, and the document"
 
 
-def test_app_on_files_and_each_lifetime_word_print_what_a_writer_states(emitted: Callable[[], object], capsys: pytest.CaptureFixture[str]) -> None:
-    source = files("dist", {"node": {"folder": "./apps/docs"}})
-    emit(backend("tools", apps=[app("docs", source, needs={"files": bucket()})], local={"containers": [container("scratch", image="<image>", lifetime=ephemeral()), container("kept", image="<image>", lifetime=stable())]}))
-    assert capsys.readouterr() == ("", ""), "nothing on stdout or stderr"
-    assert emitted() == {
-        "schema": RELEASE,
-        "backend": "tools",
-        "apps": [{"id": "app:docs", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/docs"}}}}, "needs": {"files": {"bucket": {}}}}],
-        "local": {"containers": [{"id": "container:scratch", "image": "<image>", "lifetime": "ephemeral"}, {"id": "container:kept", "image": "<image>", "lifetime": "stable"}]},
-    }
+def test_app_on_files_and_each_lifetime_word_write_what_a_writer_states(tmp_path: Path) -> None:
+    definition = [
+        "from zirbana import app, backend, bucket, container, ephemeral, files, stable",
+        'source = files("dist", {"node": {"folder": "./apps/docs"}})',
+        'scratch, kept = container("scratch", image="<image>", lifetime=ephemeral()), container("kept", image="<image>", lifetime=stable())',
+        'tools = backend("tools", apps=[app("docs", source, needs={"files": bucket()})], local={"containers": [scratch, kept]})',
+    ]
+    (tmp_path / "backend.py").write_text("\n".join(definition) + "\n")
+    assert _defined(tmp_path, tmp_path)[:4] == (
+        0,
+        "",
+        "",
+        {
+            "schema": RELEASE,
+            "backend": "tools",
+            "apps": [{"id": "app:docs", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/docs"}}}}, "needs": {"files": {"bucket": {}}}}],
+            "local": {"containers": [{"id": "container:scratch", "image": "<image>", "lifetime": "ephemeral"}, {"id": "container:kept", "image": "<image>", "lifetime": "stable"}]},
+        },
+    ), "status, nothing on stdout or stderr, and the document"
 
 
 @pytest.mark.parametrize(
@@ -145,8 +125,6 @@ def test_app_on_files_and_each_lifetime_word_print_what_a_writer_states(emitted:
         pytest.param('from zirbana import app\na = app("docs", {"files": {"folder": "dist", "from": "bad"}})\n', "invalid-argument-type", id="key_python_spells_not_of_the_wrong_type"),
         pytest.param('from zirbana import Container\nc: Container = {"id": "container:a", "image": "img"}\n', "invalid-argument-type", id="identity_as_text"),
         pytest.param('from zirbana import Container, DaemonId\nc: Container = {"id": DaemonId("daemon:a"), "image": "img"}\n', "invalid-argument-type", id="identity_of_another_kind"),
-        pytest.param('from zirbana import container, emit\nemit(container("a", image="img"))\n', "invalid-argument-type", id="emit_of_no_document"),
-        pytest.param('from zirbana import backend, emit\nemit(document=backend("tools"))\n', "positional-only-parameter-as-kwarg", id="emit_by_keyword"),
     ],
 )
 def test_ty_refuses_a_declaration_the_shapes_refuse(tmp_path: Path, declaration: str, rule: str) -> None:

@@ -738,7 +738,7 @@ def backend(backend: str, /, *, account: Account | None = None, apps: Sequence[A
         environments: Environments of the backend beside `local`.
         local: This computer, an environment every backend has whether or not it is stated.
     """
-    return _kernel.written({"backend": backend, "account": account, "apps": apps, "environments": environments, "local": local, "schema": _kernel.version})
+    return _kernel.declared({"backend": backend, "account": account, "apps": apps, "environments": environments, "local": local, "schema": _kernel.version})
 
 def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Bucket | None = None, containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, hosting: Hosting | None = None, instances: Sequence[Instance] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, on: Machine | None = None, place: Sequence[Place] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, servers: Sequence[Machine] | None = None, settings: Sequence[Set] | None = None) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.

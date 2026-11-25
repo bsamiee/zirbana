@@ -8,12 +8,12 @@ export const { version } = manifest;
 /** Key a builder attaches a reference to each row it returns under, which `JSON.stringify` leaves out of the printed document. */
 export const reference: unique symbol = Symbol('reference');
 
-/**
- * `value`, holding where the builder that returns it was called under a symbol each runtime names alike, which `JSON.stringify` leaves out and a copy by
- * spread keeps. The engine's loader reads the frame that called the builder off it, to name the line of the writer's source a refused value was written on.
- */
+/** Key the stack a builder was called from sits under on each record it returns, which `JSON.stringify` leaves out and a copy by spread keeps. */
+export const called: unique symbol = Symbol('called');
+
+/** `value`, holding the stack of the call to the builder that returns it, which the runner reads the writer's frame off. */
 export function written<Value>(value: Value): Value {
-    return typeof value === 'object' && value !== null ? Object.assign(value, { [Symbol.for('zirbana.written')]: new Error() }) : value;
+    return typeof value === 'object' && value !== null ? Object.assign(value, { [called]: new Error() }) : value;
 }
 
 /**

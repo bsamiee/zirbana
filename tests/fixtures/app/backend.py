@@ -1,3 +1,3 @@
-from zirbana import app, backend, emit, node
+from zirbana import app, backend, node
 
-emit(backend("studio", apps=[app("portfolio", node("./apps/portfolio"))]))
+studio = backend("studio", apps=[app("portfolio", node("./apps/portfolio"))])

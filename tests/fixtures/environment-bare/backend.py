@@ -1,3 +1,3 @@
-from zirbana import backend, emit, environment
+from zirbana import backend, environment
 
-emit(backend("studio", environments=[environment("production")]))
+studio = backend("studio", environments=[environment("production")])

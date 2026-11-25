@@ -1,6 +1,6 @@
 //! The builder generators of every language, read through what a writer meets: one description per capability and one row per language holding the calls a
 //! writer writes there. Each module passes its language's checker beside those calls, refuses what the shapes refuse, and prints the one document the
-//! description states, in Node for TypeScript and through the kernel's `emit` for Python. Each refusal of a description names its builder and field, its kind,
+//! description states, in Node for TypeScript and through the kernel's `stated` for Python. Each refusal of a description names its builder and field, its kind,
 //! or its path, through every generator, and a test of one language states what that language alone shows a writer.
 
 use core::error::Error;
@@ -67,7 +67,7 @@ try {
 };
 
 /// Python: `ty` over the private `_generated` package, a copy of the kernel, and the calls, which read the package as `g`, in the package's environment, then
-/// Python, which prints the `document` the calls bind through the kernel's `emit`.
+/// Python, which prints the `document` the calls bind as the kernel's `stated` holds it.
 const PYTHON: Runner = Runner {
     generate: python::builders::modules,
     program: "uv",
@@ -77,7 +77,7 @@ const PYTHON: Runner = Runner {
         "-I",
         "-c",
         r#"
-import os, pathlib, shutil, subprocess, sys, tempfile
+import json, pathlib, shutil, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory() as root:
     check = "import zirbana._generated as g" + sys.argv[1]
     settings = '[environment]\nroot = ["python"]\npython-version = "3.15"\n'
@@ -92,11 +92,10 @@ with tempfile.TemporaryDirectory() as root:
         print(checked.stdout, end="")
         sys.exit(2)
     sys.path.insert(0, str(pathlib.Path(root, "python")))
-    from zirbana._kernel import emit
-    os.dup2(1, 0)
+    from zirbana._kernel import stated
     namespace = {}
     exec(compile(check, "check.py", "exec"), namespace)
-    emit(namespace["document"])
+    print(json.dumps(stated(namespace["document"])), end="")
 "#,
     ],
     package: concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/python/zirbana"),

@@ -332,13 +332,14 @@ Code inside an app cannot be a declaration, and it has a library of its own. Its
 
 The binding contract is defined once, as serialized messages, each one JSON value:
 
-| [INDEX] | [MESSAGE]   | [HOLDS]                                                                                      |
-| :-----: | :---------- | :------------------------------------------------------------------------------------------- |
-|  [01]   | Envelope    | The store's own row (id as text, read count, enqueued time, headers) and its payload as JSON |
-|  [02]   | Poll result | Work, a cancel with its reason (`timeout` or `shutdown`), or a shutdown                      |
-|  [03]   | Complete    | Completed, retry after a delay, or failed without retry                                      |
-|  [04]   | Send        | A payload with a dedup key, a delay, and headers its language's layer fills                  |
-|  [05]   | Shutdown    | Two phases, with a grace period between them                                                 |
+| [INDEX] | [MESSAGE]   | [HOLDS]                                                                                                                  |
+| :-----: | :---------- | :----------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Envelope    | The store's own row (id as text, read count, enqueued time, headers) and its payload as JSON                             |
+|  [02]   | Poll result | Work, a cancel with its reason (`timeout` or `shutdown`), or a shutdown                                                  |
+|  [03]   | Complete    | Completed, retry after a delay, or failed without retry                                                                  |
+|  [04]   | Send        | A payload with a dedup key, a delay, and headers its language's layer fills                                              |
+|  [05]   | Shutdown    | Two phases, with a grace period between them, sent as `{ "grace": <text> }`                                              |
+|  [06]   | Worker      | `source` as its link, `timeout` as stated text, and `retry` as `{ attempts, cap, dead }`, one per worker a binding opens |
 
 - Cancellation and shutdown reach a language through poll, as Temporal's activity task does `[B]`
 - A handler receives a context of id and attempt, and attempt is the envelope's read count

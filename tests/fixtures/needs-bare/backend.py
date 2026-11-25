@@ -1,3 +1,3 @@
-from zirbana import app, backend, emit, node, postgres
+from zirbana import app, backend, node, postgres
 
-emit(backend("studio", apps=[app("portfolio", node("./apps/portfolio"), needs={"db": postgres()})]))
+studio = backend("studio", apps=[app("portfolio", node("./apps/portfolio"), needs={"db": postgres()})])

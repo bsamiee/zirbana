@@ -1,3 +1,3 @@
-from zirbana import backend, daemon, emit
+from zirbana import backend, daemon
 
-emit(backend("tools", local={"daemons": [daemon("sync", command=("/opt/sync/sync", "--watch"), scope="system")]}))
+tools = backend("tools", local={"daemons": [daemon("sync", command=("/opt/sync/sync", "--watch"), scope="system")]})

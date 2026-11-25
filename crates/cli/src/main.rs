@@ -93,9 +93,6 @@ struct Host {
     path: OsString,
 }
 
-/// The definition in the directory a command runs in.
-const DEFINITION: &str = "backend.ts";
-
 /// What the engine was doing when the system refused it.
 #[derive(Debug, derive_more::Display)]
 enum Operation {
@@ -145,10 +142,16 @@ enum EngineError {
     File(#[from] io::Error),
     #[error("`ZIRBANA_LOG` holds no filter of events")]
     Log(#[from] ParseError),
-    #[error("definition `{DEFINITION}` failed")]
-    Failed(#[from] ExitStatusError),
-    #[error("definition `{DEFINITION}` printed no document: it has no default export, or one JSON cannot hold")]
-    Unprinted,
+    /// A directory holding no definition or two: each file a definition is written in, with whether the directory holds it.
+    #[error("this directory holds {}", fmt::from_fn(|out| match _0 {
+        [(typescript, false), (python, false)] => write!(out, "no definition, `{typescript}` or `{python}`"),
+        [(typescript, _), (python, _)] => write!(out, "both `{typescript}` and `{python}`, where a definition is one file"),
+    }))]
+    Definitions([(&'static str, bool); 2]),
+    #[error("definition `{definition}` failed")]
+    Failed { definition: &'static str, source: ExitStatusError },
+    #[error("definition `{0}` ended before its document was written")]
+    Unwritten(&'static str),
     /// A refused document, with the file and line of the writer's source where the builder of the nearest record holding the refused field was called,
     /// where the definition's run wrote one.
     #[error("the definition printed a document this engine refuses{}", fmt::from_fn(|out| written.iter().try_for_each(|(file, line)| write!(out, ", written at {}:{line}", file.display()))))]
@@ -231,7 +234,8 @@ impl From<EngineError> for ExitCode {
             | EngineError::Deadline(_)
             | EngineError::Encode(_) => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } => Self::Usage,
-            EngineError::Failed(_) | EngineError::Unprinted => Self::Config,
+            EngineError::Definitions([(_, false), (_, false)]) => Self::NoInput,
+            EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) => Self::Config,
             EngineError::Refused { source: _, written: _ } => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
             EngineError::Decode { operation: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { operation: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>

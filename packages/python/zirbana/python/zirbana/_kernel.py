@@ -1,26 +1,29 @@
-"""The kernel of the declaring package, written by hand: the release every document states, `emit`, which prints the one document of a definition, and what builders read."""
+"""The kernel of the declaring package, written by hand: the release every document states, what builders read, and what the runner writes of a definition's backend."""
 
-lazy import json
 import os
-import sys
+import traceback
 from collections.abc import Iterator, Mapping, Sequence
-from functools import cache, reduce
+from functools import reduce
 from importlib import metadata
 from typing import cast
 
-lazy from zirbana._generated import Document
-
-__all__ = ["Row", "emit", "keyed", "version", "written"]
+__all__ = ["Row", "backends", "declared", "keyed", "placed", "stated", "version", "written"]
 
 version = metadata.version("zirbana")
-"""Release of this package, which every document it prints states as its schema."""
+"""Release of this package, which every document it writes states as its schema."""
+
+backends: dict[int, object] = {}
+"""Each backend `backend(...)` returned, by its `id`, held so no other value takes that `id`, which the runner finds a definition's own among its module-level values by."""
 
 _written: dict[int, tuple[object, str, int]] = {}
-"""Each record a builder returned, by its `id`, held so no other value takes that `id`, with the file and line of the call that built it."""
+"""Each record a builder returned, by its `id`, held so no other value takes that `id`, with the file and line of the writer's call that built it."""
+
+_own = os.path.join(os.path.dirname(__file__), "")
+"""Folder of this package's modules, whose frames stand between a writer's call and the builder it calls."""
 
 
 class Row[R](dict[str, object]):
-    """A row a builder returned with the reference it attached, which `json.dumps` and `emit` leave out of the printed document."""
+    """A row a builder returned with the reference it attached, which the document the runner writes leaves out."""
 
     __slots__ = ("reference",)
     reference: R
@@ -31,26 +34,17 @@ class Row[R](dict[str, object]):
         self.reference = reference
 
 
-def emit(document: Document, /) -> None:
-    """Writes `document` as JSON to descriptor 0, the pipe the engine reads, leaving out each field a builder holds as `None` since its writer did not state it.
-
-    The definition's own prints keep stdout. Where the engine names a descriptor in `ZIRBANA_WRITTEN`, the file and line each record of `document` was built at
-    goes there first, by its path, beside the document and never inside it.
-    """
-    if (descriptor := os.environ.get("ZIRBANA_WRITTEN")) is not None:
-        relative = cache(os.path.relpath)
-        with open(int(descriptor), "w") as sites:
-            json.dump([(path, relative(file), line) for path, file, line in _placed(document, ())], sites)
-    with open(0, "w", closefd=False) as printed:
-        json.dump(_stated(document), printed)
-
-
 def written[V](value: V, /) -> V:
-    """`value`, recorded where it is a record with the file and line of the call to the builder that returns it, two frames above this one."""
+    """`value`, recorded where it is a record with the file and line of the first frame on the stack outside this package: the writer's call to the builder that returns it."""
     if isinstance(value, dict):
-        frame = sys._getframe(2)
-        _written[id(value)] = (value, frame.f_code.co_filename, frame.f_lineno)
+        _written[id(value)] = (value, *next((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None) if not frame.f_code.co_filename.startswith(_own)))
     return value
+
+
+def declared[V](value: V, /) -> V:
+    """`value`, recorded as a record a builder returned and as a backend a definition declares by holding it at module level."""
+    backends[id(value)] = value
+    return written(value)
 
 
 def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str]], /) -> V:
@@ -77,25 +71,27 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
     return cast(V, reduce(at, paths, value))
 
 
-def _placed(value: object, path: tuple[str | int, ...], /) -> Iterator[tuple[tuple[str | int, ...], str, int]]:
+def placed(value: object, path: tuple[str | int, ...] = (), /) -> Iterator[tuple[tuple[str | int, ...], str, int]]:
+    """Each record of `value` a builder returned, by its path of keys and indexes, with the file, relative to the working folder, and the line of the writer's call that built it."""
     if (site := _written.get(id(value))) is not None and site[0] is value:
-        yield (path, *site[1:])
+        yield (path, os.path.relpath(site[1]), site[2])
     match value:
         case Mapping():
             for key, item in value.items():
-                yield from _placed(item, (*path, key))
+                yield from placed(item, (*path, key))
         case [*items]:
             for index, item in enumerate(items):
-                yield from _placed(item, (*path, index))
+                yield from placed(item, (*path, index))
         case _:
             pass
 
 
-def _stated(value: object, /) -> object:
+def stated(value: object, /) -> object:
+    """`value` as its document holds it, each field a builder holds as `None`, since its writer did not state it, left out."""
     match value:
         case Mapping():
-            return frozendict((key, _stated(item)) for key, item in value.items() if item is not None)
+            return frozendict((key, stated(item)) for key, item in value.items() if item is not None)
         case [*items]:
-            return tuple(_stated(item) for item in items)
+            return tuple(stated(item) for item in items)
         case _:
             return value

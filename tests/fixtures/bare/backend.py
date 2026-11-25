@@ -1,3 +1,3 @@
-from zirbana import backend, emit
+from zirbana import backend
 
-emit(backend("tools"))
+tools = backend("tools")

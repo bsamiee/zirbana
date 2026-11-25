@@ -4,6 +4,7 @@
     "rootDir": "src",
     "outDir": "dist",
     "module": "nodenext",
+    "types": ["node"],
     "resolveJsonModule": true,
     "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
