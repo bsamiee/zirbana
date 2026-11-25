@@ -33,7 +33,7 @@ fn backend(account: Option<&str>, local: Option<&str>, environments: &str) -> St
     /// Apps an environment names: `portfolio` states a process `web` with a port, a process `work` without one, a plain setting, and a secret,
     /// and `docs` states no process.
     const APPS: &str = r#"[
-        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"uploads":{"queue":{"name":"uploads"}}},
+        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}},
          "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000},"work":{}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}}
     ]"#;

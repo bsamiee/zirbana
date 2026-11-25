@@ -24,6 +24,7 @@ mod resources;
 mod secrets;
 mod session;
 mod shares;
+mod spellings;
 mod store;
 mod streams;
 mod supervisor;

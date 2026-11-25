@@ -499,7 +499,7 @@ fn reverse_proxy_runs_on_each_machine_a_route_lands_on(#[case] zones: &str, #[ca
     || Ok(vec![thing(Kind::Instance, "main")?, thing(Kind::Instance, "own")?])
 )]
 #[case::a_queue_and_a_database_on_one_machine_read_from_another(
-    r#","needs":{"inbox":{"queue":{"name":"uploads"}}}"#,
+    r#","needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#,
     r#","needs":{"db":{"postgres":{}}}"#,
     concat!(
         r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:box","serves":[{"queue":{"name":"uploads"}}]},"#,
@@ -509,7 +509,7 @@ fn reverse_proxy_runs_on_each_machine_a_route_lands_on(#[case] zones: &str, #[ca
     || Ok(vec![thing(Kind::Instance, "main")?, thing(Kind::Instance, "own")?])
 )]
 #[case::a_queue_its_one_passing_app_reads_on_its_own_machine(
-    r#","needs":{"inbox":{"queue":{"name":"uploads"}}},"processes":{"web":{}}"#,
+    r#","needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}},"processes":{"web":{}}"#,
     r#","needs":{"db":{"postgres":{}}},"processes":{"web":{}}"#,
     concat!(
         r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:box","serves":[{"queue":{"name":"uploads"}}]},"#,
@@ -758,7 +758,7 @@ fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
 fn instance_serving_a_named_queue_holds_it() -> Outcome {
     let text = document(
         "",
-        &portfolio(r#","needs":{"inbox":{"queue":{"name":"uploads"}}}"#),
+        &portfolio(r#","needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#),
         &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:main"}},{{"part":"postgres","id":"instance:jobs","serves":[{{"queue":{{"name":"uploads"}}}}]}}]"#),
     );
     let held = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.resources.instances).map(|instance| (instance.placed.id, instance.shares)).collect::<Vec<_>>());
@@ -788,7 +788,8 @@ fn second_instance_of_one_member_stating_no_serves_is_refused(#[case] instances:
 /// The app `portfolio` holding the database `db` and passing the queue `uploads`, beside the app `resize` of no request, in an environment of
 /// these instances.
 fn passing(instances: &str) -> String {
-    let apps = [portfolio(r#","needs":{"db":{"postgres":{}},"inbox":{"queue":{"name":"uploads"}}}"#), r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}}}"#.to_owned()];
+    let apps =
+        [portfolio(r#","needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#), r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}}}"#.to_owned()];
     document("", &apps.join(","), &format!(r#"{ONE},"instances":[{instances}]"#))
 }
 

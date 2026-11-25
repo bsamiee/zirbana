@@ -117,5 +117,5 @@ export const fixtures = {
     jobs: "queue",
     media: {"bucket":{"cors":["https://example.com","http://localhost:3000"],"expire":"30d","public":true,"versions":true}},
     sessions: "kv",
-    uploads: {"queue":{"name":"uploads"}},
+    uploads: {"receive":{"queue":{"queue":{"name":"uploads"}}}},
 } as const;

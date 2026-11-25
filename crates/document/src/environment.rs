@@ -19,7 +19,7 @@ use zirbana_types::{
 };
 
 use crate::document::duplicates;
-use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Process, Program, Queue, Request, Setting, Zone};
+use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Process, Program, Queue, Setting, Zone, shared};
 
 /// An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.
 #[serde_as]
@@ -195,8 +195,8 @@ impl<'de> Tagged<'de> for Serve {
     where A: MapAccess<'de> {
         match &map.next_key::<String>()? {
             Some("queue") => match map.next_value_seed(Object::<Queue>(PhantomData))? {
-                Queue { name: Some(name), retention: _ } => Ok(Self::Shared(name)),
-                Queue { name: None, retention: _ } => Err(A::Error::missing_field("name")),
+                Queue { name: Some(name), retention: _, database: _ } => Ok(Self::Shared(name)),
+                Queue { name: None, retention: _, database: _ } => Err(A::Error::missing_field("name")),
             },
             Some(tag) => Err(A::Error::unknown_variant(tag, &["queue"])),
             None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
@@ -347,7 +347,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
         let app = found(environment, &subject, &reference.app)?;
         app.processes.get(&reference.process).ok_or_else(|| Refusal::Unresolved { subject, names: Subject::Process(reference.clone()), within: Box::new(Subject::from(&app.id)) })
     };
-    let requested = move |name: &Name| apps.iter().flat_map(|app| app.needs.values()).any(|request| matches!(request, Request::Queue(Queue { name: Some(queue), retention: _ }) if queue == name));
+    let requested = move |name: &Name| apps.iter().flat_map(|app| app.needs.values()).any(|request| shared(request) == Some(name));
     let zones = account.iter().flat_map(|account| account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id)).collect::<BTreeSet<_>>();
     // Each rule of one environment past its containers and daemons: a field naming a machine outside `machines`, once however many fields name it,
     // `servers` under a stated `'machine'`, an instance declared twice, an app the backend does not declare or `apps` leaves out, once however

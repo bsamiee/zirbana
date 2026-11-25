@@ -57,6 +57,10 @@ pub struct Interface {
     pub instance: (Category, Member),
     /// Longest name a share may hold inside its member, measured on its owner's text, or none where its member states no limit.
     pub limit: Option<usize>,
+    /// What a share's spelling writes for the `.` of its owner's text, which no member of the category refuses (decisions 271 and 446).
+    pub dot: char,
+    /// Endings a share's spelling may not take, since a member of the category refuses them, so a change of member refuses no share (decision 446).
+    pub endings: &'static [&'static str],
     /// Outputs every member of the category emits, each one an environment variable of an app after the name of its need.
     pub properties: &'static [Property],
 }
@@ -109,8 +113,11 @@ pub const fn secret(property: Property) -> bool {
 /// What each category states:
 /// - A share sits on an instance of its category's default member, and a queue's on the environment's PostgreSQL instance
 /// - PostgreSQL cuts an identifier past `MAX_IDENTIFIER_LENGTH` bytes, so a database's owner text stops short of it by `_owner`, leaving its migrator
-///   `<owner>_owner` whole (decision 327), a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past 47
-///   (decision 111), where the login role of each request of a queue, spelled from its own owner text, holds 63 (decisions 273 and 282)
+///   `<owner>_owner` whole (decision 327), and a bucket's name holds 63 characters at most (decision 273), where a queue's name is a value of the
+///   work schema's job table, which nothing cuts (decision 560), and the login role of a named queue's request holds 63
+///   (decision 273)
+/// - A share's spelling writes `.` as `_`, and as `-` in a bucket, which holds no `_`, and a bucket's never ends `-s3alias`, which SeaweedFS 4.55
+///   refuses (`weed/s3api/s3bucket/s3api_bucket.go:41-43`, decisions 271 and 274)
 /// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue its store, URL, and name, and a stream those and its retention
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
@@ -124,11 +131,15 @@ pub const fn interface(category: Category) -> Interface {
         Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache | Category::KeyValue => ((category, Member::Valkey), None, CACHE),
-        Category::Queue => ((Category::RelationalDatabase, Member::Postgres), Some(47), QUEUE),
+        Category::Queue => ((Category::RelationalDatabase, Member::Postgres), None, QUEUE),
         Category::Stream => ((category, Member::Valkey), None, STREAM),
         Category::ReverseProxy => ((category, Member::Traefik), None, &[]),
     };
-    Interface { instance, limit, properties }
+    let (dot, endings): (_, &[&str]) = match category {
+        Category::ObjectStorage => ('-', &["-s3alias"]),
+        Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy => ('_', &[]),
+    };
+    Interface { instance, limit, dot, endings, properties }
 }
 
 /// Each port an instance of a member listens on.
@@ -240,7 +251,7 @@ pub fn major(member: Member) -> Result<NonZero<u16>, MajorError> {
 pub fn creatable(name: &str) -> bool { include_str!("postgres.extensions").lines().any(|listed| listed == name) }
 
 /// Longest identifier PostgreSQL keeps, in bytes, past which it cuts a name in silence: the longest owner text of a named queue's request, whose
-/// login role takes that text (decisions 273 and 282).
+/// login role takes that text (decision 273).
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
 /// The containers one instance of a member's `machine` form runs: its server, and `PgBouncer` beside PostgreSQL (decision 269), each as the
@@ -284,6 +295,18 @@ impl PartialEq for Upload {
     fn eq(&self, other: &Self) -> bool {
         let Self { path, uid, gid, bytes } = self;
         (*path, *uid, *gid, bytes.expose_secret()) == (other.path, other.uid, other.gid, other.bytes.expose_secret())
+    }
+}
+
+/// The name of a derived instance of a member serving a category (decision 270).
+///
+/// It is the member's word, with the category's appended where the member serves more than one category, so Valkey's are `valkey-cache`,
+/// `valkey-key-value`, and `valkey-stream`.
+#[must_use]
+pub fn instance(category: Category, member: Member) -> String {
+    match FORMS.iter().filter(|(_, by, ..)| *by == member).count() {
+        0 | 1 => member.to_string(),
+        _ => format!("{member}-{category}"),
     }
 }
 

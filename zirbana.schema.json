@@ -2090,9 +2090,16 @@
       ]
     },
     "Queue": {
-      "description": "A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise.",
+      "description": "A queue an app requests by its name, its retention, its database, or more: the backend's where it states a name, and its app's alone otherwise.",
       "type": "object",
       "properties": {
+        "database": {
+          "description": "Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's\nreceiver states its own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "description": "Name of the queue, under which the backend owns it.",
           "type": [
@@ -2124,6 +2131,36 @@
         {
           "$ref": "#/$defs/ExecProbe"
         }
+      ]
+    },
+    "Receive": {
+      "description": "A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in\n(decision 559).",
+      "type": "object",
+      "properties": {
+        "database": {
+          "description": "Key of the PostgreSQL request of this app its work commits in, where it holds several.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queue": {
+          "description": "The queue, as `needs` prints its value.",
+          "type": "object",
+          "properties": {
+            "queue": {
+              "$ref": "#/$defs/Queue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "queue"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "queue"
       ]
     },
     "Renew": {
@@ -2249,7 +2286,7 @@
           }
         },
         {
-          "description": "A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.",
+          "description": "A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.",
           "type": "object",
           "properties": {
             "queue": {
@@ -2266,6 +2303,28 @@
               "name": "queue",
               "positional": [
                 "name"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.",
+          "type": "object",
+          "properties": {
+            "receive": {
+              "$ref": "#/$defs/Receive"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "receive"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "receive",
+              "positional": [
+                "queue"
               ]
             }
           }

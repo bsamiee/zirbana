@@ -10,7 +10,7 @@ import zirbana._generated.github as github
 import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Stream", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
+__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Receive", "ReceiveQueue", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "RequestReceive", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Stream", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "receive", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -496,8 +496,12 @@ class ProcessReference(TypedDict):
     """Its name under that app's `processes`."""
 
 class Queue(TypedDict):
-    """A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise."""
+    """A queue an app requests by its name, its retention, its database, or more: the backend's where it states a name, and its app's alone otherwise."""
 
+    database: NotRequired[str | None]
+    """Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+    receiver states its own.
+    """
     name: NotRequired[str | None]
     """Name of the queue, under which the backend owns it."""
     retention: NotRequired[Duration | None]
@@ -506,10 +510,25 @@ class Queue(TypedDict):
 type Ready = Literal["notify"] | HttpProbe | TcpProbe | ExecProbe
 """When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
 
+class Receive(TypedDict):
+    """A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in
+    (decision 559).
+    """
+
+    database: NotRequired[str | None]
+    """Key of the PostgreSQL request of this app its work commits in, where it holds several."""
+    queue: ReceiveQueue
+    """The queue, as `needs` prints its value."""
+
+class ReceiveQueue(TypedDict):
+    """The queue, as `needs` prints its value."""
+
+    queue: Queue
+
 type Renew = Literal["activity"]
 """What renews an expiring container's time."""
 
-type Request = RequestPostgres | RequestBucket | Literal["cache", "kv"] | RequestStream | RequestQueue | Literal["queue"]
+type Request = RequestPostgres | RequestBucket | Literal["cache", "kv"] | RequestStream | RequestQueue | RequestReceive | Literal["queue"]
 """A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend."""
 
 class RequestPostgres(TypedDict):
@@ -528,9 +547,14 @@ class RequestStream(TypedDict):
     stream: Stream
 
 class RequestQueue(TypedDict):
-    """A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise."""
+    """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise."""
 
     queue: Queue
+
+class RequestReceive(TypedDict):
+    """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it."""
+
+    receive: Receive
 
 type Restart = Literal["never", "on-failure", "always"]
 """Whether a kept thing starts again after it exits."""
@@ -869,27 +893,43 @@ def stream(*, retention: Duration | None = None) -> RequestStream:
 def queue() -> Literal["queue"]:
     """A queue its app alone holds, kept at its default retention."""
 @overload
-def queue(name: str, /, *, retention: Duration | None = None) -> RequestQueue:
-    """A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+def queue(name: str, /, *, database: str | None = None, retention: Duration | None = None) -> RequestQueue:
+    """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
 
     Args:
         name: Name of the queue, under which the backend owns it.
+        database: Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+            receiver states its own.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
 @overload
-def queue(*, retention: Duration) -> RequestQueue:
+def queue(*, database: str, retention: Duration | None = None) -> RequestQueue:
     ...
 @overload
-def queue(*, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+def queue(*, database: str | None = None, retention: Duration) -> RequestQueue:
     ...
-def queue(name: str | None = None, /, *, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
-    """A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+@overload
+def queue(*, database: str | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+    ...
+def queue(name: str | None = None, /, *, database: str | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+    """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
 
     Args:
         name: Name of the queue, under which the backend owns it.
+        database: Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+            receiver states its own.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
-    return _kernel.written("queue" if name is None and retention is None else {"queue": {"name": name, "retention": retention}})
+    return _kernel.written("queue" if name is None and database is None and retention is None else {"queue": {"name": name, "database": database, "retention": retention}})
+
+def receive(queue: ReceiveQueue, /, *, database: str | None = None) -> RequestReceive:
+    """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
+
+    Args:
+        queue: The queue, as `needs` prints its value.
+        database: Key of the PostgreSQL request of this app its work commits in, where it holds several.
+    """
+    return _kernel.written({"receive": {"queue": queue, "database": database}})
 
 def route(zone: cloudflare.Zone, target: Process | Container, /, *, path: str | None = None, subdomain: str | None = None) -> Route:
     """A host name and path under a zone of the account that reach a process or a container.

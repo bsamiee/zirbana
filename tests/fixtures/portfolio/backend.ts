@@ -1,4 +1,4 @@
-import { app, backend, bucket, cache, kv, node, postgres, queue, secret, setting, stream } from 'zirbana';
+import { app, backend, bucket, cache, kv, node, postgres, queue, receive, secret, setting, stream } from 'zirbana';
 
 const uploads = queue('uploads');
 const apiUrl = setting('<url>');
@@ -14,7 +14,7 @@ export default backend('studio', {
                 sessions: kv(),
                 events: stream(),
                 jobs: queue(),
-                uploads,
+                uploads: receive(uploads),
             },
             settings: { apiUrl, logLevel: setting('info'), stripeKey: secret() },
             processes: {

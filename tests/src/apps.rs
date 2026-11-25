@@ -2,17 +2,17 @@
 
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use jiff::ToSpan as _;
-use nonempty_collections::{NEVec, nebts, nev};
+use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
 use proptest::collection::vec;
 use proptest::sample::select;
 use proptest::{prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
-use zirbana_document::{App, Document, DocumentError, Image, Objects, Process, Queue, Reference, Request, Schema, Setting, Source, Stream};
+use zirbana_document::{App, Document, DocumentError, Image, Named, Objects, Process, Queue, Receive, Reference, Request, Schema, Setting, Source, Stream};
 use zirbana_types::{Attempts, By, Days, Duration, Field, Folder, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Origin, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden};
@@ -96,8 +96,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (Key::try_new("cache")?, Request::Cache),
                 (Key::try_new("sessions")?, Request::Kv),
                 (Key::try_new("events")?, Request::Stream(Stream { .. })),
-                (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: Duration::try_from(7.days())? })),
-                (Key::try_new("uploads")?, Request::Queue(Queue { name: Some(Name::try_new("uploads")?), retention: Duration::try_from(7.days())? })),
+                (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: Duration::try_from(7.days())?, database: None })),
+                (Key::try_new("uploads")?, Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: Duration::try_from(7.days())? }, database: None })),
             ]),
             settings: BTreeMap::from([
                 (Key::try_new("apiUrl")?, Setting::Plain("<url>".to_owned())),
@@ -131,7 +131,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
 
 #[test]
 fn queues_with_and_without_a_retention_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let queue = |name: Option<&str>, retention: Duration| -> Result<Request, Refusal> { Ok(Request::Queue(Queue { name: name.map(Name::try_new).transpose()?, retention })) };
+    let queue = |name: Option<&str>, retention: Duration| -> Result<Request, Refusal> { Ok(Request::Queue(Queue { name: name.map(Name::try_new).transpose()?, retention, database: None })) };
+    let received = |name: &str, retention: Duration| -> Result<Request, Refusal> { Ok(Request::Receive(Receive { queue: Named { name: Name::try_new(name)?, retention }, database: None })) };
     let (day, week, month) = (Duration::try_from(1.day())?, Duration::try_from(7.days())?, Duration::try_from(30.days())?);
     let needs = |entries: Vec<(&str, Request)>| entries.into_iter().map(|(key, request)| Key::try_new(key).map(|key| (key, request))).collect::<Result<BTreeMap<_, _>, _>>();
     let app = |name: &str, requests: BTreeMap<Key, Request>| -> Result<App, Refusal> {
@@ -139,12 +140,12 @@ fn queues_with_and_without_a_retention_decode_as_written() -> Result<(), Box<dyn
         Ok(App { id: Id { name: Name::try_new(name)? }, source, needs: requests, .. })
     };
     let portfolio = needs(vec![("jobs", queue(None, day)?), ("mail", queue(None, week)?), ("uploads", queue(Some("uploads"), month)?)])?;
-    let resize = needs(vec![("inbox", queue(Some("uploads"), month)?), ("thumbs", queue(Some("thumbs"), week)?)])?;
+    let resize = needs(vec![("inbox", received("uploads", month)?), ("thumbs", received("thumbs", week)?)])?;
     let want = Document { schema: Schema, backend: Name::try_new("studio")?, apps: vec![app("portfolio", portfolio)?, app("resize", resize)?], .. };
     assert_eq!(
         golden(include_str!("../fixtures/queue-retention/document.json"))?,
         want,
-        "decision [340]: `queue('uploads', {{ retention }})` and `queue({{ retention }})` beside `queue()` and `queue('thumbs')`"
+        "decision [340]: `queue('uploads', {{ retention }})` and `queue({{ retention }})` beside `queue()`, received as `receive(uploads)` and `receive(queue('thumbs'))`"
     );
     Ok(())
 }
@@ -351,6 +352,8 @@ fn text_no_key_holds_is_refused_as_a_key(#[case] key: &str) {
 #[case::without_its_kind("portfolio", Rule::Identity(Kind::App), "portfolio")]
 #[case::with_its_kind_capitalized("App:portfolio", Rule::Identity(Kind::App), "App:portfolio")]
 #[case::with_a_refused_name("app:Portfolio", Rule::Name, "Portfolio")]
+// Decision 365: PostgreSQL reserves each role beginning `pg_`, which an unnamed request of app `pg` would spell.
+#[case::named_pg("app:pg", Rule::Identity(Kind::App), "app:pg")]
 fn identity_of_another_kind_or_none_is_refused_as_written(#[case] id: &str, #[case] rule: Rule, #[case] found: &str) {
     assert_eq!(id.parse::<Id<{ Kind::App }>>().map(|_| ()), Err(Refusal::Value { rule, found: found.to_owned() }), "id: {id}");
 }
@@ -418,6 +421,15 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::origin_with_no_scheme(r#"{"files":{"bucket":{"cors":["*","example.com"]}}}"#, "apps[0].needs.files.bucket.cors[1]")]
 #[case::expire_of_no_whole_days(r#"{"files":{"bucket":{"expire":"36h"}}}"#, "apps[0].needs.files.bucket.expire")]
 #[case::queue_holding_neither_name_nor_retention(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
+// decision 559: a named queue's home is its receiver's to state, and `receive` takes a named queue's value alone.
+#[case::named_queue_stating_a_database(r#"{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#, "apps[0].needs.uploads.queue")]
+#[case::receive_of_a_private_queue(r#"{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#, "apps[0].needs.jobs.receive.queue")]
+#[case::receive_of_the_queue_word(r#"{"jobs":{"receive":{"queue":"queue"}}}"#, "apps[0].needs.jobs.receive.queue")]
+#[case::receive_of_a_database(r#"{"jobs":{"receive":{"queue":{"postgres":{}}}}}"#, "apps[0].needs.jobs.receive.queue")]
+#[case::receive_of_a_name_alone(r#"{"jobs":{"receive":{"queue":"uploads"}}}"#, "apps[0].needs.jobs.receive.queue")]
+#[case::receive_with_no_queue(r#"{"jobs":{"receive":{"database":"db"}}}"#, "apps[0].needs.jobs.receive")]
+#[case::receive_as_a_bare_word(r#"{"jobs":"receive"}"#, "apps[0].needs.jobs")]
+#[case::database_of_no_key_rule(r#"{"jobs":{"queue":{"database":"main-db"}}}"#, "apps[0].needs.jobs.queue.database")]
 #[case::retention_of_zero(r#"{"jobs":{"queue":{"retention":"0s"}}}"#, "apps[0].needs.jobs.queue.retention")]
 #[case::no_part_under_a_key(r#"{"db":{}}"#, "apps[0].needs.db")]
 fn refused_request_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) { assert_refused_at(needs, stated_requests, path, "needs"); }
@@ -465,22 +477,25 @@ fn one_app_identity_declared_twice_is_refused_by_its_kind_and_name() -> Result<(
 #[rstest]
 #[case::under_one_key("uploads")]
 #[case::under_two_keys("inbox")]
-fn one_shared_request_in_two_apps_is_kept_under_each_key(#[case] second: &str) -> Result<(), Box<dyn core::error::Error>> {
+fn one_named_queue_sent_by_one_app_and_received_by_another_is_kept_under_each_key(#[case] second: &str) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(
         r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{{"queue":{{"name":"uploads"}}}}}}}},
-            {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"{second}":{{"queue":{{"name":"uploads"}}}}}}}}]"#
+            {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"{second}":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}}}}}}}}}}]"#
     ));
-    let uploads = || -> Result<Request, Box<dyn core::error::Error>> { Ok(Request::Queue(Queue { name: Some(Name::try_new("uploads")?), retention: Duration::try_from(7.days())? })) };
-    let want = vec![BTreeMap::from([(Key::try_new("uploads")?, uploads()?)]), BTreeMap::from([(Key::try_new(second)?, uploads()?)])];
+    let (name, week) = (Name::try_new("uploads")?, Duration::try_from(7.days())?);
+    let sent = Request::Queue(Queue { name: Some(name.clone()), retention: week, database: None });
+    let received = Request::Receive(Receive { queue: Named { name, retention: week }, database: None });
+    let want = vec![BTreeMap::from([(Key::try_new("uploads")?, sent)]), BTreeMap::from([(Key::try_new(second)?, received)])];
     let got = golden(&text)?.apps.into_iter().map(|app| app.needs).collect::<Vec<_>>();
-    assert_eq!(got, want, "`SHAPE.md` section 03.3: a second app shares a named request by passing that same value: {text}");
+    assert_eq!(got, want, "`SHAPE.md` section 03.3 and decision 559: one named value, sent by one app and received by another: {text}");
     Ok(())
 }
 
 /// A document of apps `portfolio`, `resize`, and `docs`, each requesting the named queue `uploads` under its own key with this request's fields beside
-/// its name.
+/// its name, `resize` receiving it.
 fn uploads_in_three_apps(fields: [&str; 3]) -> String {
     let [portfolio, resize, docs] = fields.map(|fields| format!(r#"{{"queue":{{"name":"uploads"{fields}}}}}"#));
+    let resize = format!(r#"{{"receive":{{"queue":{resize}}}}}"#);
     document(&format!(
         r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{portfolio}}}}},
             {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"inbox":{resize}}}}},
@@ -500,11 +515,78 @@ fn one_named_queue_stated_with_two_retentions_is_refused_by_each_key_that_states
     Ok(())
 }
 
+/// A named queue's value as a sender's `needs` prints it, and as its receiver's.
+const SENT: &str = r#"{"queue":{"name":"uploads"}}"#;
+const RECEIVED: &str = r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#;
+
+/// Apps `portfolio`, `resize`, and `docs`, stating `uploads` under these requests.
+fn uploads_of(requests: [&str; 3]) -> String {
+    let [portfolio, resize, docs] = requests;
+    document(&format!(
+        r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{portfolio}}}}},
+            {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"inbox":{resize}}}}},
+            {{"id":"app:docs","source":{{"files":{{"folder":"./apps/docs/public"}}}},"needs":{{"outbox":{docs}}}}}]"#
+    ))
+}
+
+/// decision 559: a named queue has one home, its one receiver's, so one no app receives is refused by its name, and one two
+/// apps receive by both receivers, however many apps send to it.
+#[rstest]
+#[case::sent_by_three_and_received_by_none([SENT, SENT, SENT], &[])]
+#[case::received_by_two([RECEIVED, RECEIVED, SENT], &[("portfolio", "uploads"), ("resize", "inbox")])]
+#[case::received_by_all_three([RECEIVED, RECEIVED, RECEIVED], &[("portfolio", "uploads"), ("resize", "inbox"), ("docs", "outbox")])]
+fn named_queue_no_app_or_two_apps_receive_is_refused(#[case] requests: [&str; 3], #[case] receivers: &[(&str, &str)]) -> Result<(), Refusal> {
+    let key = |&(app, key): &(&str, &str)| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? })) };
+    let queue = Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? });
+    let want = match receivers.iter().map(key).collect::<Result<BTreeSet<_>, _>>().map(NEBTreeSet::try_from_set)? {
+        None => Refusal::Unhonored { subject: queue, field: Field::Name, by: By::Unreceived },
+        Some(by) => Refusal::Duplicate { subject: queue, by },
+    };
+    assert_refusals(&uploads_of(requests), checked, &[want], "one receiver per named queue");
+    Ok(())
+}
+
+/// decision 559: one receiver beside any number of senders is kept, and so is a named queue received with no sender.
+#[rstest]
+#[case::received_by_the_first([RECEIVED, SENT, SENT])]
+#[case::received_by_the_last([SENT, SENT, RECEIVED])]
+fn named_queue_one_app_receives_is_kept(#[case] requests: [&str; 3]) { assert_refusals(&uploads_of(requests), checked, &[], "one receiver"); }
+
+/// decision 559: a queue an app receives, its own or a named one, commits in the one PostgreSQL request of its app, in the one
+/// `database` names where it holds several, or in a database of its own where it holds none.
+#[rstest]
+#[case::received_beside_one_database(r#"{"db":{"postgres":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#)]
+#[case::received_with_no_database(r#"{"files":{"bucket":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#)]
+#[case::received_naming_one_of_two(r#"{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}},"database":"ledger"}}}"#)]
+#[case::private_naming_one_of_two(r#"{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"imports":{"queue":{"database":"warehouse"}}}"#)]
+#[case::private_naming_its_one(r#"{"db":{"postgres":{}},"jobs":{"queue":{"database":"db","retention":"1d"}}}"#)]
+#[case::private_beside_one_database(r#"{"db":{"postgres":{}},"jobs":"queue"}"#)]
+fn queue_an_app_receives_with_one_home_is_kept(#[case] needs: &str) { assert_refusals(&portfolio(&format!(r#""needs":{needs}"#)), checked, &[], needs); }
+
+/// decision 559: a `database` that names no PostgreSQL request of its app is refused as naming what the app does not hold,
+/// and one left out among several by the queue's key.
+#[rstest]
+#[case::received_among_two_naming_none(r#"{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#, "uploads", None)]
+#[case::private_word_among_two(r#"{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"jobs":"queue"}"#, "jobs", None)]
+#[case::private_retained_among_three(r#"{"a":{"postgres":{}},"b":{"postgres":{}},"c":{"postgres":{}},"jobs":{"queue":{"retention":"1d"}}}"#, "jobs", None)]
+#[case::received_naming_an_absent_key(r#"{"db":{"postgres":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}},"database":"ledger"}}}"#, "uploads", Some("ledger"))]
+#[case::private_naming_a_bucket(r#"{"db":{"postgres":{}},"files":{"bucket":{}},"jobs":{"queue":{"database":"files"}}}"#, "jobs", Some("files"))]
+#[case::private_naming_itself(r#"{"jobs":{"queue":{"database":"jobs"}}}"#, "jobs", Some("jobs"))]
+fn queue_an_app_receives_with_no_one_home_is_refused_by_its_key(#[case] needs: &str, #[case] key: &str, #[case] named: Option<&str>) -> Result<(), Refusal> {
+    let app = Subject::Thing { kind: Kind::App, name: Name::try_new("portfolio")? };
+    let want = match named {
+        None => Refusal::Unhonored { subject: owner(key)?, field: Field::Database, by: By::Databases },
+        Some(named) => Refusal::Unresolved { subject: owner(key)?, names: owner(named)?, within: Box::new(app) },
+    };
+    assert_refusals(&portfolio(&format!(r#""needs":{needs}"#)), checked, &[want], needs);
+    Ok(())
+}
+
 /// Each setting beside each property of each category is `tests/src/catalog.rs`'s, and these rows hold what it does not: a secret, a shared queue
 /// by its key, and two needs whose words join.
 #[rstest]
 #[case::secret_and_url_of_a_database(r#"{"db":{"postgres":{}}}"#, r#"{"dbUrl":"secret"}"#, "ZIRBANA_DB_URL", ["db", "dbUrl"])]
-#[case::setting_and_url_of_a_shared_queue_by_its_key(r#"{"uploads":{"queue":{"name":"inbox"}}}"#, r#"{"uploadsUrl":{"setting":"<url>"}}"#, "ZIRBANA_UPLOADS_URL", ["uploads", "uploadsUrl"])]
+#[case::received_queue_by_its_key(r#"{"uploads":{"receive":{"queue":{"queue":{"name":"inbox"}}}}}"#, r#"{"uploadsUrl":{"setting":"<url>"}}"#, "ZIRBANA_UPLOADS_URL", ["uploads", "uploadsUrl"])]
 #[case::pooled_url_of_a_database_and_url_of_a_queue(r#"{"db":{"postgres":{}},"dbPool":"queue"}"#, "{}", "ZIRBANA_DB_POOL_URL", ["db", "dbPool"])]
 fn keys_of_one_app_that_yield_one_variable_are_refused_by_it(#[case] needs: &str, #[case] settings: &str, #[case] variable: &str, #[case] keys: [&str; 2]) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
@@ -604,15 +686,16 @@ fn variable_naming_a_key_that_is_no_setting_of_its_app_is_refused(#[case] apps: 
 ///   named `uploads` under the key `inbox`, since a queue's variables follow its key
 /// - `resize`: settings `dbUrl` and `db`, the variable and the key of `pooled`'s database, since each app's names are its own
 /// - All three: the named queue `uploads` stated at 7 days once and at its default twice, and `thumbs` at one length in three units, a day of 24
-///   hours, and `env` naming a plain setting of its app from a node build, a .NET build of an empty default, and a Python build `files` builds from
+///   hours, each received by one app, `pooled` receiving among one database with no `database`, and `env` naming a plain setting of its app from a
+///   node build, a .NET build of an empty default, and a Python build `files` builds from
 #[test]
 fn apps_nearest_each_rule_are_kept() {
     let apps = r#"[
         {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl"}}},
-         "needs":{"db":{"postgres":{}},"inbox":{"queue":{"name":"uploads","retention":"7d"}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
+         "needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
          "settings":{"dbPool":{"setting":"8"},"uploadsUrl":{"setting":"<url>"},"apiUrl":{"setting":"<url>"}}},
         {"id":"app:resize","source":{"dotnet":{"project":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},
-         "needs":{"uploads":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"168h"}}},
+         "needs":{"uploads":{"queue":{"name":"uploads"}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs","retention":"168h"}}}}},
          "settings":{"dbUrl":{"setting":"<url>"},"db":{"setting":"main"},"apiUrl":{"setting":""}}},
         {"id":"app:docs","source":{"files":{"folder":"dist","from":{"python":{"folder":"./apps/docs","env":{"API_URL":"apiUrl"}}}}},
          "needs":{"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}

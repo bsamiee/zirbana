@@ -72,8 +72,8 @@ fn portfolio_db() -> Result<Share, Refusal> {
     Ok(Share { owner: private("portfolio", "db")?, kind: ShareKind::Database { extensions: BTreeSet::from(["vector".to_owned()]), structure: Some(structure) } })
 }
 
-/// `needs` of a named queue `uploads` under the key `inbox`.
-const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
+/// `needs` of a named queue `uploads` received under the key `inbox`.
+const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
 
 // --- [CATALOG]
 
@@ -85,7 +85,7 @@ const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
 #[case::object_storage(r#"{"bucket":{}}"#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"])]
 #[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
-#[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
+#[case::received_queue(r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#, &["STORE", "URL", "NAME"])]
 #[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "RETENTION"])]
 fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
     /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
@@ -255,19 +255,19 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
     Ok(())
 }
 
-/// Decisions 111, 273, and 327: pgmq accepts a queue name of 47 characters, a database's owner text runs to 57 so that its migrator's role fits
-/// in 63 bytes, and a bucket's owner text and a named queue's request, whose role takes its owner text, run to 63, so a name at its member's limit
-/// is kept, an app's name and its `.` counted.
+/// Decisions 111, 273, and 327: a database's owner text runs to 57 so that its migrator's role fits in 63 bytes, and a bucket's owner text and a
+/// named queue's request, whose role takes its owner text, run to 63, so a name at its member's limit is kept, an app's name and its `.` counted,
+/// where a queue's own name is a value of the work schema, which nothing cuts (decision 560).
 #[rstest]
-#[case::named_queue(
+#[case::named_queue_of_the_longest_name(
     "portfolio",
-    &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(47)),
-    || Ok(postgres([Share { owner: backend(&"u".repeat(47))?, kind: ShareKind::Queue }]))
+    &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"{}"}}}}}}}}}}"#, "u".repeat(63)),
+    || Ok(postgres([Share { owner: backend(&"u".repeat(63))?, kind: ShareKind::Queue }]))
 )]
-#[case::private_queue(
+#[case::private_queue_past_pgmqs_47(
     "portfolio",
-    &format!(r#"{{"{}":"queue"}}"#, "q".repeat(37)),
-    || Ok(postgres([Share { owner: private("portfolio", &"q".repeat(37))?, kind: ShareKind::Queue }]))
+    &format!(r#"{{"{}":"queue"}}"#, "q".repeat(70)),
+    || Ok(postgres([Share { owner: private("portfolio", &"q".repeat(70))?, kind: ShareKind::Queue }]))
 )]
 #[case::database(
     "portfolio",
@@ -303,7 +303,7 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case
 /// `pg_available_extensions` gives that no database creates (`research/behind/decisions-to-write.md` section 12).
 #[rstest]
 #[case::beside_one_the_image_holds(r#"["vector","timescaledb"]"#, &["timescaledb"])]
-// Decision 560: a queue is the work schema's SQL, and the image holds no pgmq.
+// decision 560: a queue is the work schema's SQL, and the image holds no pgmq.
 #[case::the_queue_extension_the_image_left(r#"["pgmq","pg_partman"]"#, &["pgmq"])]
 #[case::each_of_three(r#"["pg_search","timescaledb","pg_cron"]"#, &["pg_cron", "pg_search", "timescaledb"])]
 #[case::a_preload_alone(r#"["pg_stat_statements","auto_explain"]"#, &["auto_explain"])]
@@ -331,8 +331,6 @@ fn extension_this_repositorys_image_adds_is_kept(#[case] extension: &str) -> Res
 #[rstest]
 #[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), || private("portfolio", &"d".repeat(48)), 57)]
 #[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
-#[case::private_queue("portfolio", &format!(r#"{{"{}":"queue"}}"#, "q".repeat(38)), || private("portfolio", &"q".repeat(38)), 47)]
-#[case::named_queue("portfolio", &format!(r#"{{"inbox":{{"queue":{{"name":"{}"}}}}}}"#, "u".repeat(48)), || backend(&"u".repeat(48)), 47)]
 #[case::named_queue_request(&"p".repeat(58), INBOX, || private(&"p".repeat(58), "inbox"), 63)]
 fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
     #[case] name: &str,
@@ -345,27 +343,16 @@ fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
     Ok(())
 }
 
-#[test]
-fn named_queue_past_the_limit_is_refused_once_however_many_apps_pass_it() -> Result<(), Box<dyn Error>> {
-    let name = "u".repeat(48);
-    let needs = format!(r#"{{"inbox":{{"queue":{{"name":"{name}"}}}}}}"#);
-    let text = document(&[app("portfolio", &needs), app("resize", &needs), app("ingest", &needs)]);
-    assert_eq!(derived(&text, Os::Linux)?, Err(nev![Refusal::Unhonored { subject: Subject::Owner(backend(&name)?), field: Field::Name, by: By::Limit(47) }]), "one share, one refusal: {text}");
-    Ok(())
-}
-
 #[rstest]
 fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Refusal> {
-    let (queue, named, database) = ("q".repeat(48), "u".repeat(48), "d".repeat(64));
-    let inbox = format!(r#""inbox":{{"queue":{{"name":"{named}"}}}}"#);
-    let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{queue}":"queue",{inbox}}}"#);
-    let resize = format!(r#"{{"{database}":{{"postgres":{{"extensions":["pg_search"]}}}},{inbox}}}"#);
+    let (files, database) = ("f".repeat(64), "d".repeat(64));
+    let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["timescaledb","vector"]}}}},"{files}":{{"bucket":{{}}}},"inbox":{{"queue":{{"name":"uploads"}}}}}}"#);
+    let resize = format!(r#"{{"{database}":{{"postgres":{{"extensions":["pg_search"]}}}},"inbox":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}},"database":"{database}"}}}}}}"#);
     let text = document(&[app("portfolio", &portfolio), app("resize", &resize)]);
     let want = [
         Refusal::Unhonored { subject: Subject::Owner(private("portfolio", "db")?), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
         Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Extension("pg_search".to_owned()), by: By::Postgres },
-        Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &queue)?), field: Field::Name, by: By::Limit(47) },
-        Refusal::Unhonored { subject: Subject::Owner(backend(&named)?), field: Field::Name, by: By::Limit(47) },
+        Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &files)?), field: Field::Name, by: By::Limit(63) },
         Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Name, by: By::Limit(57) },
     ];
     assert_refusals(&text, |text| planned(text, system), &want, &format!("on {system:?}"));
@@ -399,15 +386,20 @@ fn need() -> impl Strategy<Value = Need> {
     ]
 }
 
-/// A request as a document writes it.
-fn written(need: &Need) -> String {
+/// A request as a document writes it, a named one as its receiver writes it where it `receives`, and a queue its app receives naming `home` as its
+/// `database` where the app holds several.
+fn written(need: &Need, receives: bool, home: Option<&str>) -> String {
     match need {
         Need::Postgres(extensions) => format!(r#"{{"postgres":{{"extensions":{}}}}}"#, serde_json::Value::from(extensions.clone())),
         Need::Bucket => r#"{"bucket":{}}"#.to_owned(),
         Need::Cache => r#""cache""#.to_owned(),
         Need::Kv => r#""kv""#.to_owned(),
         Need::Stream => r#"{"stream":{}}"#.to_owned(),
-        Need::Queue => r#""queue""#.to_owned(),
+        Need::Queue => home.map_or_else(|| r#""queue""#.to_owned(), |home| format!(r#"{{"queue":{{"database":"{home}"}}}}"#)),
+        Need::Shared(name) if receives => match home {
+            Some(home) => format!(r#"{{"receive":{{"queue":{{"queue":{{"name":"{name}"}}}},"database":"{home}"}}}}"#),
+            None => format!(r#"{{"receive":{{"queue":{{"queue":{{"name":"{name}"}}}}}}}}"#),
+        },
         Need::Shared(name) => format!(r#"{{"queue":{{"name":"{name}"}}}}"#),
     }
 }
@@ -429,7 +421,8 @@ fn placed(need: &Need, app: &str, key: &str) -> Result<((Category, Member), Shar
 proptest! {
     /// Decision 109 and SHAPE 03.3: every document of apps whose requests the resolver accepts derives, on a Mac and on Linux alike, one instance
     /// per category and member its requests land on, holding one share per unnamed request and one per named request however many apps pass it,
-    /// an unnamed queue under a key that a named queue's name spells kept apart from it.
+    /// an unnamed queue under a key that a named queue's name spells kept apart from it; the first app naming a named queue receives it, and an app
+    /// of several databases names the first as the home of each queue it receives (decision 559).
     #[test]
     fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
         apps in vec(
@@ -447,8 +440,15 @@ proptest! {
         ),
     ) {
         const APPS: [&str; 3] = ["portfolio", "resize", "ingest"];
+        let mut received = BTreeSet::new();
         let text = document(&iter::zip(APPS, &apps).map(|(name, needs)| {
-            app(name, &format!("{{{}}}", needs.iter().map(|(key, need)| format!(r#""{key}":{}"#, written(need))).collect::<Vec<_>>().join(",")))
+            let databases = needs.iter().filter(|(_, need)| matches!(need, Need::Postgres(_))).map(|(key, _)| *key).collect::<Vec<_>>();
+            let home = databases.first().copied().filter(|_| databases.len() > 1);
+            let requests = needs.iter().map(|(key, need)| {
+                let receives = matches!(need, Need::Shared(queue) if received.insert(*queue));
+                format!(r#""{key}":{}"#, written(need, receives, home))
+            });
+            app(name, &format!("{{{}}}", requests.collect::<Vec<_>>().join(",")))
         }).collect::<Vec<_>>());
         // A model: one instance per category and member some request lands on, holding each distinct share once.
         let landed = iter::zip(APPS, &apps).flat_map(|(app, needs)| needs.iter().map(move |(key, need)| placed(need, app, key))).collect::<Result<Vec<_>, _>>()?;
@@ -463,19 +463,19 @@ proptest! {
     }
 
     /// Decisions 111, 273, and 327: every request of an app of any name under a key of any length is kept while its owner's text is within its
-    /// limit, and refused by its owner one character past, where a cache's prefix and a stream take no limit and a named queue's request is limited
-    /// by the role its owner text names.
+    /// limit, and refused by its owner one character past, where a cache's prefix, a stream, and a private queue take no limit and the request
+    /// receiving a named queue is limited by the role its owner text names.
     #[test]
     fn every_request_is_kept_within_the_limit_of_its_owners_text_and_refused_past_it(
         need in need(),
-        name in "[a-z]([a-z0-9-]{0,61}[a-z0-9])?",
+        // A name of decision 92, two hyphens in a row refused at check, and other than `pg`, which decision 365 refuses there.
+        name in "[a-z]([a-z0-9-]{0,61}[a-z0-9])?".prop_filter("a name of its rule", |name| !name.contains("--") && name != "pg"),
         key in "[A-Za-z][A-Za-z0-9]{0,79}",
     ) {
         let limit = match &need {
             Need::Postgres(_) => Some(57),
             Need::Bucket | Need::Shared(_) => Some(63),
-            Need::Queue => Some(47),
-            Need::Cache | Need::Kv | Need::Stream => None,
+            Need::Queue | Need::Cache | Need::Kv | Need::Stream => None,
         };
         let want = match limit {
             Some(limit) if name.len() + 1 + key.len() > limit => {
@@ -486,6 +486,6 @@ proptest! {
                 Ok(alone(vec![machine(category, member, [share])]))
             }
         };
-        prop_assert_eq!(derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need)))]), Os::Linux)?, want, "app `{}`, key `{}`", name, key);
+        prop_assert_eq!(derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need, true, None)))]), Os::Linux)?, want, "app `{}`, key `{}`", name, key);
     }
 }

@@ -7,6 +7,7 @@ use nonempty_collections::NEBTreeSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::identity::reserved;
 use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, ZoneId};
 
 /// A relation a document breaks, with the subjects it names.
@@ -185,6 +186,8 @@ pub enum Field {
     Replicas,
     #[display("a `structure`")]
     Structure,
+    #[display("a `database`")]
+    Database,
     /// A file of a `structure` folder, by its path inside the folder.
     #[display("`{_0}` in `structure`")]
     Sql(String),
@@ -195,8 +198,12 @@ pub enum Field {
 pub enum By {
     #[display("which {_0} cannot honor")]
     Supervisor(Supervisor),
-    #[display("which PostgreSQL cannot install")]
+    /// An extension outside the PostgreSQL member's image, which PGDG may build for its major all the same (decision 448).
+    #[display("which the member's image does not hold")]
     Postgres,
+    /// A spelling one member of its category refuses inside it, a bucket ending `-s3alias` (decisions 274 and 447).
+    #[display("which its member refuses as a spelling")]
+    Spelling,
     #[display("past {_0} characters, the limit of its member")]
     Limit(usize),
     #[display("where an ephemeral container restarts `never`")]
@@ -244,19 +251,22 @@ pub enum By {
     Nested,
     #[display("whose `.sql` is written in another case, which a folder's transaction never runs")]
     Cased,
+    /// A named queue no app holds as `receive`, whose work then has no home (decision 559).
+    #[display("which no app receives")]
+    Unreceived,
+    /// A queue an app receives among several PostgreSQL requests of its own, none of which `database` names as its home.
+    #[display("left out, where its app holds more than one PostgreSQL request")]
+    Databases,
 }
 
 /// What a value written as text must be, in the words its refusal prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Rule {
-    #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most")]
+    #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most")]
     Name,
     #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
     Schema,
-    #[display("an identity written `{_0}:` and a name{}", match _0 {
-        Kind::Environment => " other than `local`",
-        Kind::App | Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => "",
-    })]
+    #[display("an identity written `{_0}:` and a name{}", fmt::from_fn(|formatter| reserved(*_0).map_or(Ok(()), |word| write!(formatter, " other than `{word}`"))))]
     Identity(Kind),
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,

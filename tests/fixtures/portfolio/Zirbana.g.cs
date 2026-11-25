@@ -159,5 +159,5 @@ public static class Fixtures
     public const string Jobs = "\"queue\"";
     public const string Media = "{\"bucket\":{\"cors\":[\"https://example.com\",\"http://localhost:3000\"],\"expire\":\"30d\",\"public\":true,\"versions\":true}}";
     public const string Sessions = "\"kv\"";
-    public const string Uploads = "{\"queue\":{\"name\":\"uploads\"}}";
+    public const string Uploads = "{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}";
 }

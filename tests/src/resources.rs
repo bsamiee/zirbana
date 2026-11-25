@@ -43,7 +43,7 @@ fn portfolio() -> Result<App, Refusal> {
                 json!({ "bucket": { "public": true, "cors": ["https://example.com", "http://localhost:3000"], "expire": "30d", "versions": true } }),
             )?,
             share("sessions", "SESSIONS", Category::KeyValue, Member::Valkey, json!("kv"))?,
-            share("uploads", "UPLOADS", Category::Queue, Member::Postgres, json!({ "queue": { "name": "uploads" } }))?,
+            share("uploads", "UPLOADS", Category::Queue, Member::Postgres, json!({ "receive": { "queue": { "queue": { "name": "uploads" } } } }))?,
         ]),
         settings: BTreeMap::from_iter([setting("apiUrl", "ZIRBANA_API_URL", false)?, setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?, setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]),
     })
@@ -548,7 +548,7 @@ fn python_queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
     "jobs": ["queue", "Jobs"],
     "media": [{ "bucket": { "public": true, "cors": ["https://example.com", "http://localhost:3000"], "expire": "30d", "versions": true } }, "Media"],
     "sessions": ["kv", "Sessions"],
-    "uploads": [{ "queue": { "name": "uploads" } }, "Uploads"],
+    "uploads": [{ "receive": { "queue": { "queue": { "name": "uploads" } } } }, "Uploads"],
 }))]
 #[case::no_process_of_another_app("resources-process.py", json!({}))]
 #[case::keys_spelled_as_names_python_or_the_file_holds("resources-reserved.py", json!({ "class_": ["queue", "Class"], "resources": ["cache", "Resources_"] }))]

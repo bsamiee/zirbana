@@ -455,8 +455,13 @@ export type ProcessReference = {
     readonly process: string;
 };
 
-/** A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise. */
+/** A queue an app requests by its name, its retention, its database, or more: the backend's where it states a name, and its app's alone otherwise. */
 export type Queue = {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database?: string;
     /** Name of the queue, under which the backend owns it. */
     readonly name?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -465,6 +470,19 @@ export type Queue = {
 
 /** When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
 export type Ready = "notify" | HttpProbe | TcpProbe | ExecProbe;
+
+/**
+ * A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in
+ * (decision 559).
+ */
+export type Receive = {
+    /** Key of the PostgreSQL request of this app its work commits in, where it holds several. */
+    readonly database?: string;
+    /** The queue, as `needs` prints its value. */
+    readonly queue: {
+        readonly queue: Queue;
+    };
+};
 
 /** What renews an expiring container's time. */
 export type Renew = "activity";
@@ -478,6 +496,8 @@ export type Request = {
     readonly stream: Stream;
 } | {
     readonly queue: Queue;
+} | {
+    readonly receive: Receive;
 } | "queue";
 
 /** Whether a kept thing starts again after it exits. */
@@ -949,39 +969,91 @@ export function stream(options: {
 /** A queue its app alone holds, kept at its default retention. */
 export function queue(): "queue";
 /**
- * A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+ * A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
  *
  * @param name Name of the queue, under which the backend owns it.
  */
 export function queue(name: string, options?: {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }): {
     readonly queue: Queue;
 };
 export function queue(options: {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database: string;
+    /** How long finished and dead work is kept: 7 days unless stated. */
+    readonly retention?: Duration;
+}): {
+    readonly queue: Queue;
+};
+export function queue(options: {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention: Duration;
 }): {
     readonly queue: Queue;
 };
 export function queue(options: {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }): "queue" | {
     readonly queue: Queue;
 };
 export function queue(name?: string | {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 }, options: {
+    /**
+     * Key of the PostgreSQL request of its app its work commits in, where it holds several: a private queue's alone, since a named queue's
+     * receiver states its own.
+     */
+    readonly database?: string;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
 } = {}): "queue" | {
     readonly queue: Queue;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
-    return _kernel.written(name === undefined && options.retention === undefined ? "queue" : { queue: { ...options, ...(name !== undefined && { name: name }) } });
+    return _kernel.written(name === undefined && options.database === undefined && options.retention === undefined ? "queue" : { queue: { ...options, ...(name !== undefined && { name: name }) } });
+}
+
+/**
+ * A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
+ *
+ * @param queue The queue, as `needs` prints its value.
+ */
+export function receive(queue: {
+    readonly queue: Queue;
+}, options: {
+    /** Key of the PostgreSQL request of this app its work commits in, where it holds several. */
+    readonly database?: string;
+} = {}): {
+    readonly receive: Receive;
+} {
+    return _kernel.written({ receive: { ...options, queue: queue } });
 }
 
 /**

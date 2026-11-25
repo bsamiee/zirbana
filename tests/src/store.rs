@@ -563,7 +563,7 @@ fn named(instances: BTreeMap<String, Instance>) -> Result<BTreeMap<Name, Instanc
 proptest! {
     /// Every record reads back as the value written, whatever its names, ports, and credentials hold (decision 455).
     #[test]
-    fn every_record_reads_back_as_written(instances in btree_map("[a-z]([a-z0-9-]{0,5}[a-z0-9])?", instances(), 0..4)) {
+    fn every_record_reads_back_as_written(instances in btree_map("[a-z](-?[a-z0-9]){0,6}", instances(), 0..4)) {
         let record = Record { instances: named(instances)? };
         prop_assert_eq!(plains(&read(&serde_json::to_vec_pretty(&record)?)?), plains(&record));
     }

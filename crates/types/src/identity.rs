@@ -19,9 +19,11 @@ use crate::{Refusal, Rule};
 #[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Name(String);
 
+/// Whether `name` is a lowercase letter and the rest of a label with no two hyphens in a row, which a member refusing `--` would refuse at a later
+/// growth step and a certificate authority refuses past punycode (decision 92), where a domain's labels keep `--` (decision 142).
 fn named(name: &str) -> Result<(), Refusal> {
     match name.as_bytes() {
-        [b'a'..=b'z', rest @ ..] if labelled(rest) => Ok(()),
+        [b'a'..=b'z', rest @ ..] if labelled(rest) && !name.contains("--") => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Name, found: name.to_owned() }),
     }
 }
@@ -125,6 +127,16 @@ pub enum Generated {
     KeyEncryptionKey,
 }
 
+/// The name no identity of a kind takes: an environment's `local`, whose daemons hold labels of this computer's (decision 145), and an app's `pg`,
+/// since PostgreSQL reserves each role beginning `pg_` and its unnamed requests' roles begin `<app>_` (decision 365).
+pub(crate) const fn reserved(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Environment => Some("local"),
+        Kind::App => Some("pg"),
+        Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => None,
+    }
+}
+
 /// Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(with = "String", rename = "Id_{KIND}", extend("x-zirbana" = { "kind": KIND.to_string() }))]
@@ -138,8 +150,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            // An environment takes no name of this computer's, whose daemons hold labels of `local` (decision 145).
-            Some((Ok(kind), name)) if kind == KIND && !matches!((kind, name), (Kind::Environment, "local")) => Name::try_new(name).map(|name| Self { name }),
+            Some((Ok(kind), name)) if kind == KIND && reserved(KIND).is_none_or(|word| word != name) => Name::try_new(name).map(|name| Self { name }),
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
         }
     }

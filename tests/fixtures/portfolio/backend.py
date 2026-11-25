@@ -1,4 +1,4 @@
-from zirbana import app, backend, bucket, cache, kv, node, postgres, queue, secret, setting, stream
+from zirbana import app, backend, bucket, cache, kv, node, postgres, queue, receive, secret, setting, stream
 
 uploads = queue("uploads")
 api_url = setting("<url>")
@@ -17,7 +17,7 @@ studio = backend(
                 "sessions": kv(),
                 "events": stream(),
                 "jobs": queue(),
-                "uploads": uploads,
+                "uploads": receive(uploads),
             },
             settings={"apiUrl": api_url, "logLevel": setting("info"), "stripeKey": secret()},
             processes={

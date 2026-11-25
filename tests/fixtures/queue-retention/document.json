@@ -10,7 +10,7 @@
         {
             "id": "app:resize",
             "source": { "node": { "folder": "./apps/resize" } },
-            "needs": { "inbox": { "queue": { "name": "uploads", "retention": "30d" } }, "thumbs": { "queue": { "name": "thumbs" } } }
+            "needs": { "inbox": { "receive": { "queue": { "queue": { "name": "uploads", "retention": "30d" } } } }, "thumbs": { "receive": { "queue": { "queue": { "name": "thumbs" } } } } }
         }
     ]
 }

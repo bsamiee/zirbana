@@ -22,7 +22,7 @@
                 "db": { "postgres": { "extensions": ["postgis", "pg_partman"] } },
                 "thumbs": { "bucket": {} },
                 "cache": "cache",
-                "inbox": { "queue": { "name": "uploads" } }
+                "inbox": { "receive": { "queue": { "queue": { "name": "uploads" } } } }
             }
         }
     ]

@@ -261,8 +261,8 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         "daemon sync: on web\n",
         "instance main: on box\n",
         "instance object-storage: at cloudflare.r2\n",
-        "instance reverse-proxy: on box\n",
-        "instance reverse-proxy: on web\n",
+        "instance traefik: on box\n",
+        "instance traefik: on web\n",
         "process portfolio.web: on web (1)\n",
         "process portfolio.work: on box (2), web (1)\n",
     );
@@ -272,8 +272,8 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         { "thing": "daemon", "name": "sync", "on": "web" },
         { "thing": "instance", "name": "main", "on": "box" },
         { "thing": "instance", "name": "object-storage", "at": "cloudflare.r2" },
-        { "thing": "instance", "name": "reverse-proxy", "on": "box" },
-        { "thing": "instance", "name": "reverse-proxy", "on": "web" },
+        { "thing": "instance", "name": "traefik", "on": "box" },
+        { "thing": "instance", "name": "traefik", "on": "web" },
         { "thing": "process", "name": "portfolio.web", "on": { "web": 1 } },
         { "thing": "process", "name": "portfolio.work", "on": { "box": 2, "web": 1 } },
     ] });

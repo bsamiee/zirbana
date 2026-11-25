@@ -1,4 +1,4 @@
-from zirbana import app, backblaze, backend, cloudflare, container, daemon, doppler, environment, file, files, instance, machine, node, place, postgres, queue, route, secret, set, setting, ssh
+from zirbana import app, backblaze, backend, cloudflare, container, daemon, doppler, environment, file, files, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh
 
 uploads = queue("uploads", retention="7d")
 
@@ -9,7 +9,7 @@ portfolio = app(
     settings={"logLevel": setting("info"), "stripeKey": secret()},
     processes={"web": {"entry": "dist/server.js", "port": 3000}, "work": {"entry": "dist/work.js", "replicas": 2}},
 )
-resize = app("resize", node("./apps/resize"), needs={"inbox": uploads}, processes={"work": {"entry": "dist/work.js"}})
+resize = app("resize", node("./apps/resize"), needs={"inbox": receive(uploads)}, processes={"work": {"entry": "dist/work.js"}})
 docs = app("docs", files("./apps/docs/public"))
 
 web = machine("web", ssh(host="203.0.113.7", user="deploy"))

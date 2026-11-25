@@ -57,10 +57,10 @@ fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box
 #[rstest]
 #[case::one_letter("a")]
 #[case::digits_and_hyphen_inside("to-ols1")]
-#[case::hyphens_in_a_row_inside("a--b")]
+#[case::hyphens_apart_inside("a-b-c")]
 #[case::sixty_three_characters("a23456789012345678901234567890123456789012345678901234567890123")]
 fn name_within_the_rule_is_kept_unchanged(#[case] name: &str) -> Result<(), Refusal> {
-    assert_eq!(Name::try_new(name)?.as_ref(), name, "a letter, then lowercase letters, digits, and inner hyphens, 63 characters at most");
+    assert_eq!(Name::try_new(name)?.as_ref(), name, "a letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most");
     Ok(())
 }
 
@@ -74,6 +74,10 @@ fn name_within_the_rule_is_kept_unchanged(#[case] name: &str) -> Result<(), Refu
 #[case::trailing_hyphen("tools-")]
 #[case::underscore("to_ols")]
 #[case::non_ascii("töols")]
+// Decision 92: two hyphens in a row, anywhere, which a member refusing `--` would refuse at a later growth step, punycode's `xn--` among them.
+#[case::hyphens_in_a_row_inside("a--b")]
+#[case::three_hyphens_in_a_row("a---b")]
+#[case::punycode_opening("xn--tools")]
 fn name_outside_the_rule_is_refused_as_written(#[case] name: &str) {
     assert_eq!(Name::try_new(name).map(|_| ()), Err(Refusal::Value { rule: Rule::Name, found: name.to_owned() }), "name: {name:?}");
 }
@@ -95,11 +99,11 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
 #[rstest]
 #[case::value_outside_the_name_rule(
     || Ok(Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() }),
-    "`Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most"
+    "`Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most"
 )]
 #[case::value_outside_an_identity_rule(
     || Ok(Refusal::Value { rule: Rule::Identity(Kind::App), found: "daemon:sync".to_owned() }),
-    "`daemon:sync` is not an identity written `app:` and a name"
+    "`daemon:sync` is not an identity written `app:` and a name other than `pg`"
 )]
 #[case::value_of_another_schema(|| Ok(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), format!("`9.9.9` is not the schema of this engine, `{VERSION}`"))]
 #[case::repeated_in_local(
@@ -136,11 +140,25 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
 )]
 #[case::unhonored_by_postgres(
     || Ok(Refusal::Unhonored { subject: key("db")?, field: Field::Extension("timescaledb".to_owned()), by: By::Postgres }),
-    "`portfolio.db` holds `timescaledb` in `extensions`, which PostgreSQL cannot install"
+    "`portfolio.db` holds `timescaledb` in `extensions`, which the member's image does not hold"
 )]
 #[case::unhonored_by_a_members_limit(
-    || Ok(Refusal::Unhonored { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), field: Field::Name, by: By::Limit(47) }),
-    "`uploads` holds a name, past 47 characters, the limit of its member"
+    || Ok(Refusal::Unhonored { subject: key("files")?, field: Field::Name, by: By::Limit(63) }),
+    "`portfolio.files` holds a name, past 63 characters, the limit of its member"
+)]
+// Decision 447: a spelling one member of its category refuses, in a clause as every other word.
+#[case::unhonored_by_a_members_spelling(
+    || Ok(Refusal::Unhonored { subject: key("s3alias")?, field: Field::Name, by: By::Spelling }),
+    "`portfolio.s3alias` holds a name, which its member refuses as a spelling"
+)]
+// decision 559: a named queue with no receiver, and a received queue with no home among several databases.
+#[case::named_queue_no_app_receives(
+    || Ok(Refusal::Unhonored { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), field: Field::Name, by: By::Unreceived }),
+    "`uploads` holds a name, which no app receives"
+)]
+#[case::received_queue_with_no_database_among_several(
+    || Ok(Refusal::Unhonored { subject: key("inbox")?, field: Field::Database, by: By::Databases }),
+    "`portfolio.inbox` holds a `database`, left out, where its app holds more than one PostgreSQL request"
 )]
 #[case::cycle(|| Ok(Refusal::Cycle { daemon: Id { name: Name::try_new("sync")? } }), "`daemon:sync` starts after itself, through `after`")]
 fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: String) -> Result<(), Refusal> {

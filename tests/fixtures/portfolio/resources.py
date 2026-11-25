@@ -149,5 +149,5 @@ fixtures: typing.Final = Fixtures(
     jobs=Fixture(request="\"queue\"", record=Jobs),
     media=Fixture(request="{\"bucket\":{\"cors\":[\"https://example.com\",\"http://localhost:3000\"],\"expire\":\"30d\",\"public\":true,\"versions\":true}}", record=Media),
     sessions=Fixture(request="\"kv\"", record=Sessions),
-    uploads=Fixture(request="{\"queue\":{\"name\":\"uploads\"}}", record=Uploads),
+    uploads=Fixture(request="{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}", record=Uploads),
 )

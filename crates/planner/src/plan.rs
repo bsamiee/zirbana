@@ -174,10 +174,15 @@ impl Plan {
             Self::Placed(Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }) => {
                 let containers = containers.iter().map(|container| row(Thing::Container, container.id.name.as_ref(), Said::On(container.on.name.as_ref())));
                 let daemons = daemons.iter().map(|daemon| row(Thing::Daemon, daemon.id.name.as_ref(), Said::On(daemon.on.name.as_ref())));
-                // A writer's instance is named by its identity, and a derived one by its category.
+                // A writer's instance is named by its identity, a derived one on a machine by its member (decision 270), and a vendor's service,
+                // which serves its category in place of a member (decision 169), by that category.
                 let instances = instances.iter().map(|instance| {
                     let Placed { id, form } = &instance.placed;
-                    let name = id.as_ref().map_or_else(|| Cow::Owned(instance.category.to_string()), |id| Cow::Borrowed(id.name.as_ref()));
+                    let name = match (id, form) {
+                        (Some(id), Form::Machine { member: _, on: _, keep: _ } | Form::Vendor(_)) => Cow::Borrowed(id.name.as_ref()),
+                        (None, Form::Machine { member, on: _, keep: _ }) => Cow::Owned(zirbana_catalog::instance(instance.category, *member)),
+                        (None, Form::Vendor(_)) => Cow::Owned(instance.category.to_string()),
+                    };
                     let said = match form {
                         Form::Machine { member: _, on, keep: _ } => Said::On(on.name.as_ref()),
                         Form::Vendor(vendor) => Said::At(vendor.to_string()),

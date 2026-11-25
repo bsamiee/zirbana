@@ -17,7 +17,7 @@
         {
             "id": "app:resize",
             "source": { "node": { "folder": "./apps/resize" } },
-            "needs": { "inbox": { "queue": { "name": "uploads", "retention": "7d" } } },
+            "needs": { "inbox": { "receive": { "queue": { "queue": { "name": "uploads", "retention": "7d" } } } } },
             "processes": { "work": { "entry": "dist/work.js" } }
         },
         { "id": "app:docs", "source": { "files": { "folder": "./apps/docs/public" } } }

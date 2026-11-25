@@ -21,7 +21,7 @@
             "needs": {
                 "db": { "postgres": { "extensions": ["postgis"] } },
                 "THUMBS": { "bucket": {} },
-                "uploads": { "queue": { "name": "uploads-in" } }
+                "uploads": { "receive": { "queue": { "queue": { "name": "uploads-in" } } } }
             }
         }
     ]

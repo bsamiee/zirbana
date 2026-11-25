@@ -428,5 +428,5 @@ pub mod fixtures {
     /// Key `sessions` of `needs`.
     pub const SESSIONS: &str = r#""kv""#;
     /// Key `uploads` of `needs`.
-    pub const UPLOADS: &str = r#"{"queue":{"name":"uploads"}}"#;
+    pub const UPLOADS: &str = r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#;
 }

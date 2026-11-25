@@ -7,7 +7,7 @@ use std::path::Path;
 
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
 use zirbana_catalog::{Base, Category, Crate, Files, MAX_IDENTIFIER_LENGTH, Member, Package, Postgres, Structure, creatable, interface, major, ports};
-use zirbana_document::{App, Bucket, Document, Environment, Hosting, Part, Queue, Request, Serve, Source, Zone};
+use zirbana_document::{App, Bucket, Document, Environment, Hosting, Named, Part, Queue, Receive, Request, Serve, Source, Zone};
 use zirbana_types::Supervisor::Docker;
 use zirbana_types::{By, Field, Folder, Id, Kind, Owner, Refusal, Restart, Start, Subject, grouped};
 
@@ -202,10 +202,20 @@ pub(crate) fn landed<'environment>(
     (held.into_iter().map(|((key, _), (row, placed))| (key, row, placed)), refused)
 }
 
-/// Each request of `apps` as the category of its share and that share, a named queue once however many apps pass it, beside each refusal a share
-/// forces: a structure folder its app's folder takes outside itself, an extension the member's image does not hold, a name past its member's
-/// limit, and a named queue's request whose login role is spelled from its own owner text, where a private queue's owner text is its queue's
-/// name, which pgmq holds shorter (decisions 111, 273, 282, and 549).
+/// The spelling of a share inside each member of its category (decisions 271 and 446).
+///
+/// It is its owner's text in lower case, with `.` written as its category writes it, so `portfolio.uploadQueue` is `portfolio_uploadqueue` and
+/// bucket `portfolio-files`.
+#[must_use]
+pub fn spelled(owner: &Owner, category: Category) -> String {
+    let dot = interface(category).dot;
+    owner.to_string().chars().map(|character| if character == '.' { dot } else { character.to_ascii_lowercase() }).collect()
+}
+
+/// Each request of `apps` as the category of its share and that share, a named queue once however many apps send to or receive it, beside each
+/// refusal a share forces: a structure folder its app's folder takes outside itself, an extension the member's image does not hold, a name past
+/// its member's limit, a spelling a member of its category refuses, and a named queue's request whose login role is spelled from its own owner
+/// text (decisions 111, 273, 274, 446 to 448, and 549).
 pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTreeSet<(Category, Share)>, Vec<Refusal>) {
     let (requests, escaped) = split(apps.into_iter().flat_map(|app| {
         // The folder a request's `structure` is read from: its app's own where its source names one, and else the definition file's, as
@@ -240,8 +250,9 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
                 Request::Bucket(_) => Ok((ShareKind::Bucket, owner, None)),
                 Request::Cache | Request::Kv => Ok((ShareKind::Prefix, owner, None)),
                 Request::Stream(_) => Ok((ShareKind::Stream, owner, None)),
-                Request::Queue(Queue { name: None, retention: _ }) => Ok((ShareKind::Queue, owner, None)),
-                Request::Queue(Queue { name: Some(name), retention: _ }) => Ok((ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner))),
+                Request::Queue(Queue { name: None, retention: _, database: _ }) => Ok((ShareKind::Queue, owner, None)),
+                Request::Queue(Queue { name: Some(name), retention: _, database: _ }) | Request::Receive(Receive { queue: Named { name, retention: _ }, database: _ }) =>
+                    Ok((ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner))),
             };
             let category = Category::from(request);
             kind.map_or_else(|refused| (None, vec![refused]), |(kind, holder, role)| (Some(((category, Share { owner: holder, kind }), role)), Vec::new()))
@@ -257,8 +268,11 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
         };
         let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
         let uninstallable = uninstallable.map(|extension| (Field::Extension(extension.clone()), By::Postgres));
-        let past = interface(*category).limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
-        uninstallable.chain(past).map(|(field, by)| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by })
+        let stated = interface(*category);
+        let past = stated.limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
+        let spelling = spelled(owner, *category);
+        let unspelled = stated.endings.iter().any(|ending| spelling.ends_with(ending)).then_some((Field::Name, By::Spelling));
+        uninstallable.chain(past).chain(unspelled).map(|(field, by)| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by })
     });
     let refused = iter::chain(escaped, forced).chain(roles).collect();
     (placed, refused)

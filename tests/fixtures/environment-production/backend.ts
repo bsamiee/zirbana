@@ -1,4 +1,4 @@
-import { app, backend, container, daemon, environment, file, files, instance, machine, node, place, postgres, queue, route, secret, set, setting, ssh } from 'zirbana';
+import { app, backend, container, daemon, environment, file, files, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh } from 'zirbana';
 import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
 import { doppler } from 'zirbana/doppler';
@@ -10,7 +10,7 @@ const portfolio = app('portfolio', node('./apps/portfolio'), {
     settings: { logLevel: setting('info'), stripeKey: secret() },
     processes: { web: { entry: 'dist/server.js', port: 3000 }, work: { entry: 'dist/work.js', replicas: 2 } },
 });
-const resize = app('resize', node('./apps/resize'), { needs: { inbox: uploads }, processes: { work: { entry: 'dist/work.js' } } });
+const resize = app('resize', node('./apps/resize'), { needs: { inbox: receive(uploads) }, processes: { work: { entry: 'dist/work.js' } } });
 const docs = app('docs', files('./apps/docs/public'));
 
 const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }));

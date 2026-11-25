@@ -1,4 +1,4 @@
-from zirbana import app, backend, bucket, cache, container, node, postgres, queue, stream
+from zirbana import app, backend, bucket, cache, container, node, postgres, queue, receive, stream
 
 uploads = queue("uploads")
 
@@ -18,6 +18,6 @@ studio = backend(
                 "uploads": uploads,
             },
         ),
-        app("resize", node("./apps/resize"), needs={"db": postgres(extensions=["postgis", "pg_partman"]), "thumbs": bucket(), "cache": cache(), "inbox": uploads}),
+        app("resize", node("./apps/resize"), needs={"db": postgres(extensions=["postgis", "pg_partman"]), "thumbs": bucket(), "cache": cache(), "inbox": receive(uploads)}),
     ],
 )

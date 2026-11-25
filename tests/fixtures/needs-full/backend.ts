@@ -1,4 +1,4 @@
-import { app, backend, bucket, cache, container, node, postgres, queue, stream } from 'zirbana';
+import { app, backend, bucket, cache, container, node, postgres, queue, receive, stream } from 'zirbana';
 
 const uploads = queue('uploads');
 
@@ -15,6 +15,6 @@ export default backend('studio', {
                 uploads,
             },
         }),
-        app('resize', node('./apps/resize'), { needs: { db: postgres({ extensions: ['postgis', 'pg_partman'] }), thumbs: bucket(), cache: cache(), inbox: uploads } }),
+        app('resize', node('./apps/resize'), { needs: { db: postgres({ extensions: ['postgis', 'pg_partman'] }), thumbs: bucket(), cache: cache(), inbox: receive(uploads) } }),
     ],
 });
