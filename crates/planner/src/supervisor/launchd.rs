@@ -8,10 +8,11 @@ use itertools::Itertools as _;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
-use zirbana_document::{Daemon, Limits, Logs, Scope};
+use zirbana_document::{CommandLine, Daemon, Limits, Logs, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Restart, Size, Stop};
+use zirbana_types::{Os, Restart, Size, Stop};
 
+use super::path;
 use crate::tend::MINUTES;
 
 /// One value of a property list.
@@ -24,13 +25,14 @@ enum Value<'job> {
     Dict(BTreeMap<&'job str, Self>),
 }
 
-/// The property list of a daemon's job `name` (decision 230), its output to `log` and its folder `cwd`, loading in each domain of its scope.
+/// The property list of a daemon's job `name` running `program` with its arguments (decision 230), its output to `log` and its folder `cwd`,
+/// loading in each domain of its scope.
 ///
-/// It holds the `PATH` of decision 232 where the daemon states none, and `command` as given.
-pub(super) fn job(name: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> io::Result<Vec<u8>> {
+/// It holds the `PATH` of decision 232 where the daemon states none.
+pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> io::Result<Vec<u8>> {
     let Daemon {
         id: _,
-        command,
+        command: CommandLine { program: _, arguments },
         binary: _,
         scope,
         env,
@@ -43,7 +45,7 @@ pub(super) fn job(name: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str
         on: _,
     } = daemon;
     let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles", Value::Integer(files.get().into()))])));
-    let variables = iter::once(("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")).chain(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    let variables = iter::once(("PATH", path(Os::Macos))).chain(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let job = [
         ("EnvironmentVariables", Some(Value::Dict(variables.map(|(key, value)| (key, Value::String(value))).collect()))),
         ("ExitTimeOut", Some(Value::Integer(within.seconds().into()))),
@@ -58,7 +60,7 @@ pub(super) fn job(name: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str
         ),
         ("Label", Some(Value::String(name))),
         ("LimitLoadToSessionType", Some(sessions(*scope))),
-        ("ProgramArguments", Some(Value::Array(iter::once(command.program.as_ref()).chain(command.arguments.iter().map(String::as_str)).map(Value::String).collect()))),
+        ("ProgramArguments", Some(Value::Array(iter::once(program).chain(arguments.iter().map(String::as_str)).map(Value::String).collect()))),
         ("RunAtLoad", Some(Value::Bool(true))),
         ("SoftResourceLimits", files()),
         ("StandardErrorPath", Some(Value::String(log))),

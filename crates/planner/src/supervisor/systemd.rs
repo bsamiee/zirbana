@@ -5,24 +5,24 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zirbana_document::{Daemon, Limits, Logs, Scope};
+use zirbana_document::{CommandLine, Daemon, Limits, Logs, Scope};
 use zirbana_resolver::Keep;
 use zirbana_types::{Attempts, Os, Ready, Restart, Size, Start, Stop};
 
-use super::folder;
+use super::{folder, path};
 use crate::tend::MINUTES;
 
-/// The unit of a daemon, starting after the daemons `after` names, reading its variables from `environment`, its output to `log`, and run in `cwd`.
+/// The unit of a daemon running `program`, after the daemons `after` names, reading `environment`, its output to `log`, and run in `cwd`.
 ///
 /// Each time is in whole seconds, each size in bytes, a signal is `SIG` and its name, and each daemon it starts after is its unit's name (decision
 /// 382), with the backoff of section 08.2 and the quoting of decision 384 in `ExecStart=`. A path or a user is written with `%` doubled, since
 /// systemd expands specifiers in each, and one holding a line break or a carriage return, which ends a line of a unit, fails. `'notify'` waits
 /// the 60 seconds of section 08.2 row 04 for its notice, a `'manual'` unit has no `[Install]` section, so no `enable` links it (section 08.2
 /// row 01), and its last section holds the limit its log rotates past (decision 485).
-pub(super) fn unit(daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = String>, environment: &str, log: &str, cwd: &str) -> io::Result<String> {
+pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = String>, environment: &str, log: &str, cwd: &str) -> io::Result<String> {
     let Daemon {
         id: _,
-        command,
+        command: CommandLine { program: _, arguments },
         binary: _,
         scope,
         env: _,
@@ -41,7 +41,7 @@ pub(super) fn unit(daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = Str
     };
     // A path or a user is read whole, so `%` is doubled and a line break, which would end the line, fails.
     let raw = |text: &str| if text.contains(['\n', '\r']) { Err(io::Error::new(io::ErrorKind::InvalidInput, "a line break ends a line of a unit")) } else { Ok(text.replace('%', "%%")) };
-    let line = iter::once(word(command.program.as_ref(), false)).chain(command.arguments.iter().map(|argument| word(argument, true)));
+    let line = iter::once(word(program, false)).chain(arguments.iter().map(|argument| word(argument, true)));
     let service = [
         Some(
             match ready {
@@ -91,7 +91,7 @@ pub(super) fn limit(text: &str) -> Option<Size> {
 /// where it holds `A-Z a-z 0-9 _ . / : @ + , = -` alone and else in double quotes with `\` and `"` escaped, a line break and a carriage return
 /// written as they are, which systemd keeps inside double quotes (decision 384).
 pub(super) fn environment(daemon: &Daemon<Keep, Scope>) -> String {
-    let variables = iter::once(("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin")).chain(daemon.env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    let variables = iter::once(("PATH", path(Os::Linux))).chain(daemon.env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let variables = variables.collect::<BTreeMap<_, _>>();
     variables.into_iter().fold(String::new(), |mut file, (key, value)| {
         file.extend([key, "=", &quoted(value), "\n"]);

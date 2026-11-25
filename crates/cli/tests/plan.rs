@@ -27,8 +27,10 @@ const PLACED: &str = concat!(
 );
 
 /// What a command of the engine ended with under a home of its own, its stderr and stdout, and each entry it left in that home.
+///
+/// The home sits in `/tmp`, since a plan of `local` on a Mac refuses a home past 55 bytes, where Lima's guest sockets sit (decision 205).
 fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Result<(Result<ExitCode, TryFromExitStatusError>, String, String, Vec<OsString>)> {
-    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, tempfile::Builder::new().prefix("zirbana-trial-").tempdir_in("/tmp")?);
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(command).current_dir(root.path()).env("HOME", home.path()).env_remove("ZIRBANA_LOG").envs(variables.iter().copied()).output()?;
     let left = fs_err::read_dir(home.path())?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
@@ -81,6 +83,25 @@ fn an_environment_named_is_planned_as_placed_and_refused_by_apply(
     #[case] stdout: &str,
 ) -> io::Result<()> {
     assert_eq!(ran(PLACED, command, &[])?, (status, stderr.to_owned(), stdout.to_owned(), Vec::new()), "{command:?}: nothing made under the engine's home");
+    Ok(())
+}
+
+/// Decision 419: a daemon's unqualified program that this computer holds nowhere along its supervisor's `PATH` (decision 232) is refused at
+/// planning, naming the daemon, the program, and `local`, before any change, and a program it holds plans the daemon's load.
+#[rstest]
+#[case::plan_of_a_program_held_nowhere(&["plan"], "zirbana-trial-absent", Ok(ExitCode::DataErr), true)]
+#[case::plan_of_a_program_held(&["plan"], "sleep", Ok(ExitCode::Ok), false)]
+fn a_daemon_whose_program_this_computer_lacks_is_refused_at_planning(
+    #[case] command: &[&str],
+    #[case] program: &str,
+    #[case] status: Result<ExitCode, TryFromExitStatusError>,
+    #[case] refused: bool,
+) -> io::Result<()> {
+    let definition = format!(r#"export default {{ schema: "<version>", backend: "zirbana-trial-program", local: {{ daemons: [{{ id: "daemon:sync", command: ["{program}", "600"] }}] }} }};"#);
+    let (got, stderr, stdout, _) = ran(&definition, command, &[])?;
+    let refusal = format!("error: the definition printed a document this engine refuses: `daemon:sync` names program `{program}`, which `local` does not hold\n");
+    let loaded = stdout.lines().any(|line| line == "daemon zirbana.zirbana-trial-program.local.sync: load");
+    assert_eq!((got, stderr == refusal, loaded), (status, refused, !refused), "{command:?} of `{program}`: {stderr}{stdout}");
     Ok(())
 }
 

@@ -8,7 +8,7 @@
 //!   `serde::Serialize`
 //! - `Install { version, differs, timer }` and `installed(version, differs, timer, held, loaded)`: the engine's own copy of `version`, written
 //!   where the copy on disk holds other bytes than the running engine, then the change of the `tend` timer, from the files `timer` renders, the
-//!   bytes the driver read at those paths, and whether the timer is loaded (decision [488])
+//!   bytes the driver read at those paths, and whether the timer is loaded, none where no supervisor of its scope runs (decision [488])
 //! - `Plan::Placed(Placement)`: a named environment as `zirbana_resolver::placed` places it, each thing on its machines or at its vendor's form
 //!
 //! The form of each line is the slice's own, since no decision states one: the guest's line `guest: <change>` first, with `container <name>:
@@ -186,30 +186,34 @@ fn timer_files(bytes: &[u8]) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Decision 488: the timer is loaded where it is not, reloaded where it is and its files hold other bytes, and left where neither holds, whatever
-/// its copy, whose difference the driver reads.
+/// its copy, whose difference the driver reads; where no supervisor of its scope runs, as a Linux computer with no user manager, its files are
+/// written where they differ and nothing is loaded (open row [195]).
 #[rstest]
-#[case::first_install(true, BTreeMap::new(), false, supervisor::Act::Load(timer_files(b"[Timer]\n")))]
-#[case::unloaded_with_its_files_written(false, timer_files(b"[Timer]\n"), false, supervisor::Act::Load(timer_files(b"[Timer]\n")))]
-#[case::loaded_with_its_files_written(false, timer_files(b"[Timer]\n"), true, supervisor::Act::Unchanged)]
+#[case::first_install(true, BTreeMap::new(), Some(false), supervisor::Act::Load(timer_files(b"[Timer]\n")))]
+#[case::unloaded_with_its_files_written(false, timer_files(b"[Timer]\n"), Some(false), supervisor::Act::Load(timer_files(b"[Timer]\n")))]
+#[case::loaded_with_its_files_written(false, timer_files(b"[Timer]\n"), Some(true), supervisor::Act::Unchanged)]
 // A file of other bytes, as a release naming another copy writes, reloads the loaded timer, and one file absent differs alike.
-#[case::loaded_with_a_file_of_other_bytes(true, timer_files(b"[Timer]\nOnCalendar=hourly\n"), true, supervisor::Act::Reload(timer_files(b"[Timer]\n")))]
+#[case::loaded_with_a_file_of_other_bytes(true, timer_files(b"[Timer]\nOnCalendar=hourly\n"), Some(true), supervisor::Act::Reload(timer_files(b"[Timer]\n")))]
 #[case::loaded_with_a_file_absent(
     false,
     BTreeMap::from([(PathBuf::from("/home/dev/.config/systemd/user/zirbana.tend.timer"), b"[Timer]\n".to_vec())]),
-    true,
+    Some(true),
     supervisor::Act::Reload(timer_files(b"[Timer]\n"))
 )]
+#[case::no_supervisor_and_no_files(true, BTreeMap::new(), None, supervisor::Act::Write(timer_files(b"[Timer]\n")))]
+#[case::no_supervisor_and_a_file_of_other_bytes(false, timer_files(b"[Timer]\nOnCalendar=hourly\n"), None, supervisor::Act::Write(timer_files(b"[Timer]\n")))]
+#[case::no_supervisor_and_its_files_written(false, timer_files(b"[Timer]\n"), None, supervisor::Act::Unchanged)]
 fn engine_installs_its_copy_where_it_differs_and_its_timer_where_its_files_differ_or_it_is_unloaded(
     #[case] differs: bool,
     #[case] held: BTreeMap<PathBuf, Vec<u8>>,
-    #[case] loaded: bool,
+    #[case] loaded: Option<bool>,
     #[case] act: supervisor::Act,
 ) {
     let install = installed("1.4.2", differs, timer_files(b"[Timer]\n"), &held, loaded);
     assert_eq!(
         install,
         Install { version: "1.4.2".to_owned(), differs, timer: change("zirbana.tend", Scope::User, act) },
-        "decision 488: copy differs {differs}, timer loaded {loaded}, held {:?}",
+        "decision 488: copy differs {differs}, timer loaded {loaded:?}, held {:?}",
         held.keys().collect::<Vec<_>>()
     );
 }

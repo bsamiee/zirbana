@@ -1,12 +1,13 @@
 //! `zirbana apply [environment]`: makes `local` on this computer match the definition in this directory, printing its plan before carrying it out,
 //! and refuses a named environment, whose machines no driver reaches before the machine step (decisions 490 and 491).
 //!
-//! On a Mac the engine's guest is carried out first under the lock of `lima/start.lock` (decision 415), Lima's home made and `limactl` and
-//! Docker's install script put at their pins before any step (decision 206), since its Docker answers only once it runs. Under the agent of
-//! `start: 'login'` the agent is booted out before a step of the guest and loaded again by the daemons' plan (decision 440). The containers and daemons are then planned against
-//! what Docker and the supervisor hold, the engine's own copy is written where it differs from this engine and the `tend` timer that runs it
-//! loaded where its files differ (decision 488), the containers carried out by the executor under the bound `--parallel` states or this
-//! computer's processors (decisions 399 and 407), and the daemons in their plan's order.
+//! Each daemon's program is found on this computer before any step (decision 419). On a Mac the engine's guest is then carried out under the
+//! lock of `lima/start.lock` (decision 415), Lima's home made and `limactl` and Docker's install script put at their pins before any step
+//! (decision 206), since its Docker answers only once it runs. Under the agent of `start: 'login'` the agent is booted out before a step of the
+//! guest and loaded again by the daemons' plan (decision 440). The containers and daemons are then planned against what Docker and the
+//! supervisor hold, the engine's own copy is written where it differs from this engine and the `tend` timer that runs it loaded where its files
+//! differ (decision 488), the containers carried out by the executor under the bound `--parallel` states or this computer's processors
+//! (decisions 399 and 407), and the daemons in their plan's order.
 
 use core::num::NonZero;
 use std::collections::BTreeSet;
@@ -21,7 +22,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::Steps;
 use zirbana_planner::guest::{Guest, agent, file};
 use zirbana_planner::plan::{Install, Plan};
-use zirbana_planner::supervisor::{Act, Change, Own, kept, own};
+use zirbana_planner::supervisor::{Act, Change, Own, kept, located, own};
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Name, Os};
 
@@ -30,14 +31,18 @@ use super::plan::{SYSTEM, changes, docker, folder, install, named, needed, proce
 use crate::{EngineError, Host, Operation};
 
 /// Carries out the plan of `local` on this computer, with at most `parallel` changes of its containers at once.
+///
+/// Each daemon's program is found on this computer before any step, so a program it lacks is refused with nothing changed (decision 419).
 pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), EngineError> {
     let (_, document) = emitted()?;
     if named(&document, environment)?.is_some() {
         return Err(EngineError::Unplaced { environment: environment.clone() });
     }
-    let Resources { containers: resolved, daemons: supervised, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
+    let Resources { containers: resolved, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
     let bound = parallel.map_or_else(processors, Ok)?;
     runtime()?.block_on(async {
+        let found = supervisor::found(SYSTEM, &stated).await?;
+        let supervised = located(stated, &found).map_err(refused)?;
         let folder = folder(host);
         // A guest that runs for no container stays as it is, since Docker starts only for a command that needs it (decision 208).
         let sizes = document.local.as_ref().map_or_default(|local| local.docker);

@@ -12,9 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zirbana_document::{Daemon, Scope};
+use itertools::Itertools as _;
+use nonempty_collections::NEVec;
+use zirbana_document::{Binary, CommandLine, Daemon, Program, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Name, Os, Refusal, Size, Start};
+use zirbana_types::{Name, Os, Refusal, Size, Start, Subject};
 
 /// One change of a host's daemons: its daemon's name, `zirbana.<backend>.<environment>.<name>`, the scope whose supervisor carries it out, and
 /// what it does (decisions 235, 405, 430, and 431).
@@ -93,27 +95,71 @@ pub enum Own<'name> {
 /// A daemon of `local` takes the prefix of its backend and environment, and a job of the engine's own [`OWN`] alone (decision 240). On a Mac it is
 /// its property list, in the folder of its scope or, for a `'manual'` daemon, in the engine's `daemons` folder, and on Linux its unit beside its
 /// environment file. Where the daemon states none they hold the `PATH` of decision 232, the engine's folder as its folder, and no user (decision
-/// 391), and `command` is written as given. A home that is no UTF-8 fails, since both files are text.
+/// 391). The program is its uploaded file in the engine's `daemons` folder where `binary` uploads one (decision 232), and as written otherwise,
+/// which [`located`] gives from `/`. A home that is no UTF-8 fails, since both files are text.
 pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let name = format!("{prefix}{}", daemon.id.name);
     let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path of the engine's folder is no UTF-8"));
     let log = text(kept(daemon.scope, home, Own::Log { name: &name }))?;
     let cwd = daemon.cwd.clone().map_or_else(|| text(kept(daemon.scope, home, Own::Folder)), Ok)?;
+    let program = match (&daemon.command.program, &daemon.binary) {
+        (Program::Bare(file), Binary::File(_)) => text(kept(daemon.scope, home, Own::Upload { name: &name, file }))?,
+        (program @ (Program::Bare(_) | Program::Absolute(_)), Binary::Present | Binary::File(_)) => program.as_ref().to_owned(),
+    };
     Ok(match os {
         Os::Macos => {
             let path = match daemon.keep.start {
                 Start::Manual => kept(daemon.scope, home, Own::Job { name: &name }),
                 Start::Boot | Start::Login => folder(os, daemon.scope, home).join(format!("{name}.plist")),
             };
-            BTreeMap::from([(path, launchd::job(&name, daemon, &log, &cwd)?)])
+            BTreeMap::from([(path, launchd::job(&name, &program, daemon, &log, &cwd)?)])
         }
         Os::Linux => {
             let variables = kept(daemon.scope, home, Own::Environment { name: &name });
             let after = daemon.after.iter().map(|before| format!("{prefix}{}", before.name));
-            let unit = systemd::unit(daemon, after, &text(variables.clone())?, &log, &cwd)?;
+            let unit = systemd::unit(&program, daemon, after, &text(variables.clone())?, &log, &cwd)?;
             BTreeMap::from([(folder(os, daemon.scope, home).join(format!("{name}.service")), unit.into_bytes()), (variables, systemd::environment(daemon).into_bytes())])
         }
     })
+}
+
+/// The `PATH` of decision 232, each supervisor's own search path.
+///
+/// A daemon that states none runs under it, and a driver finds an unqualified program along it, the first folder holding it first.
+#[must_use]
+pub const fn path(os: Os) -> &'static str {
+    match os {
+        Os::Macos => "/usr/bin:/bin:/usr/sbin:/sbin",
+        Os::Linux => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+    }
+}
+
+/// Each daemon with the unqualified program its host holds written from `/` (decisions 232, 419, and 441).
+///
+/// `found` holds each such program the driver found along [`path`], by its name, with its path.
+/// A program from `/` and one of an uploaded binary stay as written, and an unqualified one `found` lacks is refused as `Unresolved`, naming the
+/// daemon, the program, and `local`, beside every other refusal of the daemons.
+pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<String, String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
+    let (located, refused): (Vec<_>, Vec<_>) = daemons
+        .into_iter()
+        .map(|daemon| match (&daemon.command.program, &daemon.binary) {
+            (Program::Bare(program), Binary::Present) => match found.get(program) {
+                Some(path) => Ok(Daemon { command: CommandLine { program: Program::Absolute(path.clone()), ..daemon.command }, ..daemon }),
+                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.clone()), within: Box::new(Subject::Local) }),
+            },
+            (Program::Absolute(_), Binary::Present | Binary::File(_)) | (Program::Bare(_), Binary::File(_)) => Ok(daemon),
+        })
+        .partition_result();
+    NEVec::try_from_vec(refused).map_or(Ok(located), Err)
+}
+
+/// Whether `launchctl print-disabled <domain>` printed `label` as disabled.
+///
+/// Such an entry of launchd's database of overrides refuses the job's `bootstrap` until an `enable`, which writes an entry of its own that no
+/// command removes (section 08.2 row 01).
+#[must_use]
+pub fn disabled(printed: &str, label: &str) -> bool {
+    printed.lines().any(|line| line.trim_start().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
 }
 
 /// The status of a job from what its supervisor printed and its exit, `name` being the label or the unit's daemon.

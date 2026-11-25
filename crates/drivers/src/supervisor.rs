@@ -18,8 +18,8 @@ use std::process::{Output, Stdio};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
-use zirbana_document::{Daemon, Scope};
-use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, folder, kept, prefixed, status};
+use zirbana_document::{Binary, Daemon, Program, Scope};
+use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, disabled, folder, kept, path, prefixed, status};
 use zirbana_types::{Name, Os};
 
 /// What a host's supervisor or a file of it fails at, naming the command that ran.
@@ -67,8 +67,7 @@ pub async fn observed<K>(os: Os, home: &Path, backend: &Name, environment: &Name
         let read = match (os, scope) {
             (Os::Macos, Scope::User) => true,
             (Os::Macos, Scope::System) => held.keys().any(|path| !path.starts_with(home)) || wanted.iter().any(|daemon| daemon.scope == Scope::System),
-            (Os::Linux, Scope::User) => fs_err::tokio::try_exists(runtime().join("systemd/private")).await.map_err(JobError::File)?,
-            (Os::Linux, Scope::System) => fs_err::tokio::try_exists("/run/systemd/system").await.map_err(JobError::File)?,
+            (Os::Linux, Scope::User | Scope::System) => managed(scope).await?,
         };
         if !read {
             continue;
@@ -108,93 +107,145 @@ pub async fn observed_status(os: Os, scope: Scope, name: &str) -> Result<Status,
     Ok(status(os, name, exit, &output)?)
 }
 
-/// Whether a timer is loaded under a scope's supervisor.
+/// Whether a timer is loaded under a scope's supervisor, none where that supervisor does not run.
 ///
 /// On a Mac it is where `launchctl list <label>` reads as any status but unloaded (decision 233), a calendar job that never ran printing its
-/// `LastExitStatus` as 0, and on Linux where its timer unit is active, as the `enable --now` of its load leaves it (decision 489), a manager that
-/// does not answer holding none.
-pub async fn timed(os: Os, scope: Scope, name: &str) -> Result<bool, JobError> {
+/// `LastExitStatus` as 0, and a user's domain always runs. On Linux it is where its timer unit is active, as the `enable --now` of its load leaves
+/// it (decision 489), and none where the scope's manager runs no socket, as a container or a shell with no user session holds (open row 195).
+pub async fn timed(os: Os, scope: Scope, name: &str) -> Result<Option<bool>, JobError> {
     match os {
-        Os::Macos => Ok(observed_status(os, scope, name).await? != Status::Unloaded),
-        Os::Linux => Ok(ran(systemctl(scope).args(["is-active", "--quiet", &format!("{name}.timer")]), None).await?.1.status.success()),
+        Os::Macos => Ok(Some(observed_status(os, scope, name).await? != Status::Unloaded)),
+        Os::Linux if !managed(scope).await? => Ok(None),
+        Os::Linux => Ok(Some(ran(systemctl(scope).args(["is-active", "--quiet", &format!("{name}.timer")]), None).await?.1.status.success())),
     }
+}
+
+/// Each unqualified program of a daemon whose binary is present, by its name, with the first executable file of it along its supervisor's `PATH`.
+///
+/// The `PATH` is that of decision 232, and a program no folder of it holds is absent (decision 419).
+pub async fn found<K>(os: Os, daemons: &[Daemon<K, Scope>]) -> Result<BTreeMap<String, String>, JobError> {
+    let mut found = BTreeMap::new();
+    let bare = daemons.iter().filter_map(|daemon| match (&daemon.command.program, &daemon.binary) {
+        (Program::Bare(program), Binary::Present) => Some(program),
+        (Program::Bare(_), Binary::File(_)) | (Program::Absolute(_), Binary::Present | Binary::File(_)) => None,
+    });
+    for program in bare {
+        for file in path(os).split(':').map(|folder| format!("{folder}/{program}")) {
+            match fs_err::tokio::metadata(&file).await {
+                Ok(held) if held.is_file() && held.mode() & 0o111 != 0 => {
+                    found.insert(program.clone(), file);
+                    break;
+                }
+                Err(absent) if matches!(absent.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => (),
+                held => held.map(drop).map_err(JobError::File)?,
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Carries out one change of a host's daemons in its scope's domain (decisions 234, 239, 405, 430, and 431).
 ///
-/// Each file is written by rename at mode 0600, a unit at 0644 since systemd reads no secret from it. launchd boots out a job while `bootout`
-/// exits 0 or 36, for at most the `ExitTimeOut` of its property list on disk and a second more, after which launchd has killed it, until it exits
-/// 3 or 113, and loads a job by `bootstrap`, with `enable` before it for a property list in the supervisor's folder, which a domain loads at login
-/// or boot, and never for one in the engine's own (section 08.2 row 01). A user's job on a Mac takes `gui/<uid>` where the user owns
-/// `/dev/console` and `user/<uid>` otherwise (decision 231). systemd takes `revert`, dropping any drop-in a person made, `daemon-reload`, and
+/// Each file is written by rename at mode 0600, a unit at 0644 since systemd reads no secret from it, beside the engine's `logs` folder of its
+/// scope. On a Mac the change is launchd's, and on Linux systemd takes `revert`, dropping any drop-in a person made, `daemon-reload`, and
 /// `reenable`, which links a unit with an `[Install]` section and unlinks one without, then `restart`, a reload resetting the count of its starts
 /// first, and a timer, as `tend`'s, `daemon-reload` and `enable --now`, `restart` on a reload, and `disable --now` on a removal, never its service
-/// (decision 489). A removal stops its job, removes its files, reloads its manager, and resets a job it still lists as failed, so the manager
-/// collects it.
-pub async fn changed(os: Os, home: &Path, Change { name, scope, act }: &Change) -> Result<(), JobError> {
-    let (root, none) = (*scope == Scope::System, BTreeMap::new());
-    let (written, removed) = match act {
-        Act::Load(files) | Act::Reload(files) | Act::Write(files) => (files, BTreeSet::new()),
-        Act::Unchanged => return Ok(()),
-        Act::Remove(files) => (&none, files.clone()),
-    };
-    let job = written.keys().chain(&removed).find(|path| path.extension().is_some_and(|extension| extension == "plist" || extension == "service"));
-    let target = match (os, scope) {
-        (Os::Macos, Scope::System) => Some(format!("system/{name}")),
-        (Os::Macos, Scope::User) => {
-            let uid = rustix::process::getuid().as_raw();
-            let console = fs_err::tokio::metadata("/dev/console").await.map_err(JobError::File)?.uid();
-            Some(format!("{}/{uid}/{name}", if console == uid { "gui" } else { "user" }))
-        }
-        (Os::Linux, Scope::User | Scope::System) => None,
-    };
-    if let (Some(target), Act::Reload(_) | Act::Remove(_)) = (&target, act) {
-        // launchd kills a job the `ExitTimeOut` of its list after `bootout` asks it to stop, 10 seconds where no list on disk states one, as the
-        // engine writes a stop of no `within`.
-        let seconds = match job {
-            Some(file) => {
-                let (command, output) = ran(command(root, "plutil").args(["-extract", "ExitTimeOut", "raw", "-o", "-"]).arg(file), None).await?;
-                match (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().parse::<u64>()) {
-                    (true, Ok(seconds)) => seconds,
-                    (false, Ok(_) | Err(ParseIntError { .. })) => 10,
-                    (true, Err(ParseIntError { .. })) => return Err(JobError::Failed { command, output }),
+/// (decision 489); with no manager running, a timer's files are written and nothing else. A removal stops its job, removes its files, reloads
+/// its manager, and resets a job it still lists as failed, so the manager collects it.
+pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobError> {
+    /// Carries out one change of a Mac's daemons under launchd, in `gui/<uid>` where the user owns `/dev/console` and `user/<uid>` otherwise for
+    /// user scope (decision 231), and `system` for system scope.
+    ///
+    /// A reload or a removal boots out its job while `bootout` exits 0 or 36, for at most the `ExitTimeOut` of its property list on disk and a second
+    /// more, 10 seconds where no list states one, after which launchd has killed it, until it exits 3 or 113. A load or a reload writes its list and
+    /// `bootstrap`s it, with `enable` before it alone where launchd's database of overrides holds the label as disabled, which would refuse it, so a
+    /// label a person never disabled takes no entry there (section 08.2 row 01). A removal removes its files once its job is out.
+    async fn launchd(home: &Path, Change { name, scope, act }: &Change) -> Result<(), JobError> {
+        let root = *scope == Scope::System;
+        let domain = match scope {
+            Scope::System => "system".to_owned(),
+            Scope::User => {
+                let uid = rustix::process::getuid().as_raw();
+                let console = fs_err::tokio::metadata("/dev/console").await.map_err(JobError::File)?.uid();
+                format!("{}/{uid}", if console == uid { "gui" } else { "user" })
+            }
+        };
+        let target = format!("{domain}/{name}");
+        let (files, removed) = match act {
+            Act::Load(files) | Act::Reload(files) | Act::Write(files) => (Some(files), None),
+            Act::Remove(removed) => (None, Some(removed)),
+            Act::Unchanged => return Ok(()),
+        };
+        let job = files.into_iter().flat_map(BTreeMap::keys).chain(removed.into_iter().flatten()).find(|path| path.extension().is_some_and(|extension| extension == "plist"));
+        if let Act::Reload(_) | Act::Remove(_) = act {
+            // launchd kills a job the `ExitTimeOut` of its list after `bootout` asks it to stop, 10 seconds where no list on disk states one, as the
+            // engine writes a stop of no `within`.
+            let seconds = match job {
+                Some(file) => {
+                    let (command, output) = ran(command(root, "plutil").args(["-extract", "ExitTimeOut", "raw", "-o", "-"]).arg(file), None).await?;
+                    match (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().parse::<u64>()) {
+                        (true, Ok(seconds)) => seconds,
+                        (false, Ok(_) | Err(ParseIntError { .. })) => 10,
+                        (true, Err(ParseIntError { .. })) => return Err(JobError::Failed { command, output }),
+                    }
+                }
+                None => 10,
+            };
+            let until = Instant::now() + Duration::from_secs(seconds + 1);
+            loop {
+                let (command, output) = ran(command(root, "launchctl").args(["bootout", &target]), None).await?;
+                match output.status.code() {
+                    Some(3 | 113) => break,
+                    Some(0 | 36) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(100)).await,
+                    _ => return Err(JobError::Failed { command, output }),
                 }
             }
-            None => 10,
-        };
-        let until = Instant::now() + Duration::from_secs(seconds + 1);
-        loop {
-            let (command, output) = ran(command(root, "launchctl").args(["bootout", target]), None).await?;
-            match output.status.code() {
-                Some(3 | 113) => break,
-                Some(0 | 36) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(100)).await,
-                _ => return Err(JobError::Failed { command, output }),
-            }
         }
+        if let Some(files) = files {
+            written(root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
+        }
+        if let (Some(file), Act::Load(_) | Act::Reload(_)) = (job, act) {
+            // A list in the supervisor's folder that a person disabled is enabled, since launchd refuses its `bootstrap`, and none other, since an
+            // `enable` writes an entry no command removes.
+            let listed = file.starts_with(folder(Os::Macos, *scope, home));
+            let overrides = if listed { succeeded(ran(command(root, "launchctl").args(["print-disabled", &domain]), None).await?)?.stdout } else { Vec::new() };
+            if disabled(&String::from_utf8_lossy(&overrides), name) {
+                succeeded(ran(command(root, "launchctl").args(["enable", &target]), None).await?)?;
+            }
+            succeeded(ran(command(root, "launchctl").args([OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]), None).await?)?;
+        }
+        if let Some(removed) = removed.filter(|removed| !removed.is_empty()) {
+            succeeded(ran(command(root, "rm").arg("-f").args(removed), None).await?)?;
+        }
+        Ok(())
     }
-    for (path, bytes) in written {
-        // The bytes go to a file beside the path, at its mode, then by rename in place of it (rule 09 of section 02).
-        let script = r#"mkdir -p "${1%/*}" && umask 077 && cat > "$1.new" && chmod "$2" "$1.new" && mv -f "$1.new" "$1""#;
-        let mode = if path.extension().is_some_and(|extension| extension == "service") { "0644" } else { "0600" };
-        succeeded(ran(command(root, "sh").args([OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), path.as_os_str(), OsStr::new(mode)]), Some(bytes)).await?)?;
-    }
-    if !written.is_empty() {
-        succeeded(ran(command(root, "mkdir").arg("-p").arg(kept(*scope, home, Own::Folder).join("logs")), None).await?)?;
+    let Change { name, scope, act } = change;
+    let root = *scope == Scope::System;
+    if matches!(os, Os::Macos) {
+        return launchd(home, change).await;
     }
     // A change whose files hold a timer drives the timer, and never the service it starts (decision 489).
-    let timer = written.keys().chain(&removed).any(|path| path.extension().is_some_and(|extension| extension == "timer"));
-    let unit = format!("{name}.{}", if timer { "timer" } else { "service" });
-    let steps: &[&[&str]] = match (act, os, timer) {
-        (Act::Load(_), Os::Linux, false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["restart", &unit]],
-        (Act::Reload(_), Os::Linux, false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["reset-failed", &unit], &["restart", &unit]],
-        (Act::Write(_), Os::Linux, false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit]],
-        (Act::Remove(_), Os::Linux, false) => &[&["stop", &unit]],
-        (Act::Load(_), Os::Linux, true) => &[&["daemon-reload"], &["enable", "--now", &unit]],
-        (Act::Reload(_), Os::Linux, true) => &[&["daemon-reload"], &["restart", &unit]],
-        (Act::Write(_), Os::Linux, true) => &[&["daemon-reload"]],
-        (Act::Remove(_), Os::Linux, true) => &[&["disable", "--now", &unit]],
-        (Act::Load(_) | Act::Reload(_) | Act::Write(_) | Act::Remove(_), Os::Macos, _) | (Act::Unchanged, Os::Macos | Os::Linux, _) => &[],
+    let timers = |path: &PathBuf| path.extension().is_some_and(|extension| extension == "timer");
+    let timer = match act {
+        Act::Load(files) | Act::Reload(files) | Act::Write(files) => files.keys().any(timers),
+        Act::Remove(files) => files.iter().any(timers),
+        Act::Unchanged => return Ok(()),
     };
+    let unit = format!("{name}.{}", if timer { "timer" } else { "service" });
+    let steps: &[&[&str]] = match (act, timer) {
+        (Act::Load(_), false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["restart", &unit]],
+        (Act::Reload(_), false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["reset-failed", &unit], &["restart", &unit]],
+        (Act::Write(_), false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit]],
+        (Act::Remove(_), false) => &[&["stop", &unit]],
+        (Act::Load(_), true) => &[&["daemon-reload"], &["enable", "--now", &unit]],
+        (Act::Reload(_), true) => &[&["daemon-reload"], &["restart", &unit]],
+        // A timer is written alone where no manager runs to load it (open row [195]).
+        (Act::Write(_), true) | (Act::Unchanged, _) => &[],
+        (Act::Remove(_), true) => &[&["disable", "--now", &unit]],
+    };
+    if let Act::Load(files) | Act::Reload(files) | Act::Write(files) = act {
+        written(root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
+    }
     for arguments in steps {
         let (command, output) = ran(systemctl(*scope).args(*arguments), None).await?;
         // A unit no manager holds has nothing to stop.
@@ -202,17 +253,8 @@ pub async fn changed(os: Os, home: &Path, Change { name, scope, act }: &Change) 
             return Err(JobError::Failed { command, output });
         }
     }
-    if let (Some(target), Some(file), Act::Load(_) | Act::Reload(_)) = (&target, job, act) {
-        let domain = target.rsplit_once('/').map_or(target.as_str(), |(domain, _)| domain);
-        if file.starts_with(folder(os, *scope, home)) {
-            succeeded(ran(command(root, "launchctl").args(["enable", target]), None).await?)?;
-        }
-        succeeded(ran(command(root, "launchctl").args([OsStr::new("bootstrap"), OsStr::new(domain), file.as_os_str()]), None).await?)?;
-    }
-    if !removed.is_empty() {
-        succeeded(ran(command(root, "rm").arg("-f").args(&removed), None).await?)?;
-    }
-    if let (Act::Remove(_), Os::Linux) = (act, os) {
+    if let Act::Remove(files) = act {
+        succeeded(ran(command(root, "rm").arg("-f").args(files), None).await?)?;
         succeeded(ran(systemctl(*scope).arg("daemon-reload"), None).await?)?;
         let listed = succeeded(ran(systemctl(*scope).args(["list-units", "--type=service", "--all", "--plain", "--no-legend", "--full", &unit]), None).await?)?;
         if listed.stdout.split(u8::is_ascii_whitespace).any(|word| word == unit.as_bytes()) {
@@ -220,6 +262,28 @@ pub async fn changed(os: Os, home: &Path, Change { name, scope, act }: &Change) 
         }
     }
     Ok(())
+}
+
+/// Writes each file by rename at its mode, the bytes going to a file beside its path then in place of it (rule 09 of section 02), with the
+/// engine's `logs` folder a supervisor opens a daemon's output in.
+async fn written(root: bool, logs: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), JobError> {
+    let script = r#"mkdir -p "${1%/*}" "$3" && umask 077 && cat > "$1.new" && chmod "$2" "$1.new" && mv -f "$1.new" "$1""#;
+    for (path, bytes) in files {
+        let mode = if path.extension().is_some_and(|extension| extension == "service") { "0644" } else { "0600" };
+        let arguments = [OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), path.as_os_str(), OsStr::new(mode), logs.as_os_str()];
+        succeeded(ran(command(root, "sh").args(arguments), Some(bytes)).await?)?;
+    }
+    Ok(())
+}
+
+/// Whether the manager of a scope runs, where systemd's own socket of it exists: `/run/systemd/system` for the system's, and `systemd/private` of
+/// `/run/user/<uid>` for a user's (`sd_booted(3)`).
+async fn managed(scope: Scope) -> Result<bool, JobError> {
+    let socket = match scope {
+        Scope::System => PathBuf::from("/run/systemd/system"),
+        Scope::User => runtime().join("systemd/private"),
+    };
+    fs_err::tokio::try_exists(socket).await.map_err(JobError::File)
 }
 
 /// What a job's supervisor prints of its status, with its exit, an exit by a signal read as -1, which no reading takes as its own: `launchctl

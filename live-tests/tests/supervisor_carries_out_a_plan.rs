@@ -82,18 +82,34 @@ async fn awaited(label: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Sta
     if holds(&last) { Ok(last) } else { Err(io::Error::new(io::ErrorKind::TimedOut, format!("{label} reached no awaited status in ten seconds, last {last:?}"))) }
 }
 
+/// The user's domain as the driver takes it: `gui/<uid>` where the user owns `/dev/console`, and `user/<uid>` otherwise (decision 231).
+async fn domain() -> io::Result<String> {
+    let uid = rustix::process::getuid().as_raw();
+    Ok(format!("{}/{uid}", if fs_err::tokio::metadata("/dev/console").await?.uid() == uid { "gui" } else { "user" }))
+}
+
+/// The line of a label's entry in launchd's database of overrides, as `launchctl print-disabled` of the user's domain prints it, if any.
+async fn overridden(label: &str) -> io::Result<Option<String>> {
+    let printed = tokio::process::Command::new("launchctl").arg("print-disabled").arg(domain().await?).output().await?;
+    Ok(String::from_utf8_lossy(&printed.stdout).lines().find(|line| line.contains(&format!("\"{label}\""))).map(str::to_owned))
+}
+
 /// A user's change of a job of this label.
 fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act } }
 
+/// A login daemon's list sits in the user's agents and loads with no entry of launchd's database of overrides, since its label was never disabled
+/// (section 08.2 row 01, open row [161]).
 #[tokio::test]
 async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its_row() -> io::Result<()> {
-    const BACKEND: &str = "zirbana-trial-supervisor";
-    const LABEL: &str = "zirbana.zirbana-trial-supervisor.local.sleeper";
+    // A label no earlier run left in launchd's database of overrides, where each run before open row [161] closed left an `enabled` entry.
+    const BACKEND: &str = "zirbana-trial-supervisor-login";
+    const LABEL: &str = "zirbana.zirbana-trial-supervisor-login.local.sleeper";
     let home = home(LABEL)?;
     let path = home.folder.path();
     let rows = json!([{ "id": "daemon:sleeper", "command": ["/bin/sleep", "600"] }]);
     let (file, files) = one(path, BACKEND, &rows)?;
     assert_eq!(file, path.join(format!("Library/LaunchAgents/{LABEL}.plist")), "DESIGN 08.3[03]: a login daemon's list sits in the user's agents");
+    assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files.clone()))], "a first plan loads the job");
     let running = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
@@ -106,6 +122,7 @@ async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its
     assert_ne!(reloaded, running, "the reloaded job runs as a process of its own");
     assert_eq!(fs_err::tokio::read(&file).await?, files.get(&file).cloned().unwrap_or_default(), "the reload wrote the wanted bytes back");
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "the reloaded job is as wanted");
+    assert_eq!(overridden(LABEL).await?, None, "open row [161]: neither the load nor the reload of a label never disabled writes an entry of the database");
 
     let removal = change(LABEL, Act::Remove(files.keys().cloned().collect()));
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![removal], "decision 240: a job no row wants is removed with its file");
@@ -128,15 +145,8 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     let rows = json!([{ "id": "daemon:idler", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]);
     let (file, files) = one(path, BACKEND, &rows)?;
     assert_eq!(file, path.join(format!(".zirbana/daemons/{LABEL}.plist")), "DESIGN 08.2[01]: a manual daemon's list sits where no domain loads it");
-    // The user's domain as the driver takes it: `gui/<uid>` where the user owns `/dev/console`, and `user/<uid>` otherwise (decision 231).
-    let uid = rustix::process::getuid().as_raw();
-    let domain = format!("{}/{uid}", if fs_err::tokio::metadata("/dev/console").await?.uid() == uid { "gui" } else { "user" });
-    // The line of the label's entry in launchd's database of overrides, as `launchctl print-disabled` of the user's domain prints it, if any.
-    let overridden = async || -> io::Result<Option<String>> {
-        let printed = tokio::process::Command::new("launchctl").arg("print-disabled").arg(&domain).output().await?;
-        Ok(String::from_utf8_lossy(&printed.stdout).lines().find(|line| line.contains(&format!("\"{LABEL}\""))).map(str::to_owned))
-    };
-    assert_eq!(overridden().await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
+    let domain = domain().await?;
+    assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Write(files.clone()))], "a manual daemon is written");
     assert_eq!(observed_status(Os::Macos, Scope::User, LABEL).await.map_err(io::Error::other)?, Status::Unloaded, "and its job is not loaded");
@@ -154,7 +164,7 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "decision 405: a started manual job is reloaded");
     let reloaded = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
     assert_ne!(reloaded, running, "the reloaded manual job runs as a process of its own");
-    assert_eq!(overridden().await?, None, "decision 405: neither the write nor the reload enables or disables the manual job");
+    assert_eq!(overridden(LABEL).await?, None, "decision 405: neither the write nor the reload enables or disables the manual job");
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove(files.keys().cloned().collect()))], "its row's removal removes its file");
     assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");

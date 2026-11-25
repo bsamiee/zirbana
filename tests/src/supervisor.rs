@@ -29,7 +29,16 @@
 //!   daemon's own scope for a held file at a path its files lack, first; on systemd it removes the link of `enable` too
 //! - Changes of names in byte order of names
 //!
-//! Owed elsewhere, and tested nowhere here: a program that differs from its uploaded file's name or that its host lacks (decisions 383, 419),
+//! What each program is, by where it comes from (decisions 232, 383, 419, and 441), through `located(daemons, found)`, which takes the first
+//! executable file of each unqualified program along its supervisor's `PATH` that the driver found, by the program's name:
+//! - One from `/` is written as stated, and an unqualified one present on its host as the path `found` holds for it
+//! - An unqualified one `found` lacks is refused as `Unresolved`, naming the daemon, the program, and `local`, every refusal of one pass at once
+//! - One whose `binary` uploads a file is that file in the engine's `daemons` folder of its scope, `daemons/<name>/<file>` of decision 239
+//!
+//! `disabled(printed, label)` reads what `launchctl print-disabled <domain>` printed: whether launchd's database of overrides holds the label
+//! as disabled, which refuses its `bootstrap` until an `enable` (section 08.2 row 01).
+//!
+//! Owed elsewhere, and tested nowhere here: a program that differs from its uploaded file's name (decision 383), in `tests/src/resolver.rs`,
 //! the agent `zirbana.lima` (decision 209), in `tests/src/guest.rs`, and an uploaded binary and the own copy as changes of the plan (decision 241).
 
 use core::num::NonZero;
@@ -41,10 +50,10 @@ use std::string::FromUtf8Error;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{Daemon, Document, DocumentError, Scope};
-use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, files, kept, planned, prefixed, status, timer};
+use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program, Scope};
+use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, disabled, files, kept, located, planned, prefixed, status, timer};
 use zirbana_resolver::{Keep, Resources, resolved};
-use zirbana_types::{Name, Os, Refusal};
+use zirbana_types::{Kind, Name, Os, Refusal, Subject};
 
 use crate::document::golden;
 
@@ -601,6 +610,95 @@ fn systemctl_show_of_each_state_reads_as_its_status(#[case] output: String, #[ca
 fn systemctl_show_of_another_code_exit_or_text_fails_naming_its_command(#[case] exit: i32, #[case] output: String) {
     let want = format!("`systemctl show zirbana.tools.local.sync.service` exited {exit} with no status of its job: {output}");
     assert_matches!(status(Os::Linux, "zirbana.tools.local.sync", exit, &output), Err(refused) if refused.to_string() == want, "DESIGN [421]: {want}");
+}
+
+// --- [PROGRAM]
+
+/// The command of each daemon of a document on a system as `located` gives it against these programs found, by name, with their paths.
+fn commands_located(document: &Document, system: Os, found: &[(&str, &str)]) -> Result<Result<Vec<CommandLine>, NEVec<Refusal>>, Failure> {
+    let found = found.iter().map(|(program, path)| ((*program).to_owned(), (*path).to_owned())).collect();
+    Ok(located(resolved_daemons(document, system)?, &found).map(|daemons| daemons.into_iter().map(|daemon| daemon.command).collect()))
+}
+
+/// The refusal of decision 419 of the daemon `name` naming the unqualified `program`.
+fn unfound(name: &str, program: &str) -> Result<Refusal, Failure> {
+    Ok(Refusal::Unresolved { subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new(name)? }, names: Subject::Program(program.to_owned()), within: Box::new(Subject::Local) })
+}
+
+/// A program is written from `/` (decision 441), an unqualified one present on its host as the path the driver found along its supervisor's
+/// `PATH` (decision 232), and one from `/` as stated, whatever was found.
+#[rstest]
+#[case::found_on_a_mac(Os::Macos, r#"["sleep","600"]"#, &[("sleep", "/bin/sleep")], "/bin/sleep")]
+#[case::found_on_linux(Os::Linux, r#"["sleep","600"]"#, &[("sleep", "/usr/bin/sleep")], "/usr/bin/sleep")]
+#[case::stated_from_the_root(Os::Macos, r#"["/opt/sync/sleep","600"]"#, &[("sleep", "/bin/sleep")], "/opt/sync/sleep")]
+#[case::stated_from_the_root_and_found_nowhere(Os::Linux, r#"["/opt/sync/sleep","600"]"#, &[], "/opt/sync/sleep")]
+fn program_is_written_from_the_root_of_its_host(#[case] system: Os, #[case] command: &str, #[case] found: &[(&str, &str)], #[case] program: &str) -> Result<(), Failure> {
+    let document = local(&format!(r#"{{"id":"daemon:sync","command":{command}}}"#))?;
+    let want = vec![CommandLine { program: Program::Absolute(program.to_owned()), arguments: vec!["600".to_owned()] }];
+    assert_eq!(commands_located(&document, system, found)?, Ok(want), "DESIGN [232], [441]: {command} on {system:?}, found {found:?}");
+    Ok(())
+}
+
+/// An unqualified program its host holds nowhere along the `PATH` is refused, naming the daemon, the program, and `local` (decision 419), each
+/// daemon's refusal beside the other's in the order the document states them.
+#[rstest]
+#[case::nothing_found(&[], &["sync", "net"])]
+#[case::another_program_found(&[("sync-agent", "/usr/bin/sync-agent")], &["sync", "net"])]
+#[case::one_of_two_found(&[("net", "/usr/sbin/net")], &["sync"])]
+fn unqualified_program_its_host_lacks_is_refused(#[case] found: &[(&str, &str)], #[case] refused: &[&str]) -> Result<(), Failure> {
+    let document = local(r#"{"id":"daemon:sync","command":["sync","--watch"]},{"id":"daemon:net","command":["net"]}"#)?;
+    let want = refused.iter().map(|name| unfound(name, name)).collect::<Result<Vec<_>, _>>()?;
+    let got = commands_located(&document, Os::Linux, found)?.err().map(Vec::from);
+    assert_eq!(got, Some(want), "DESIGN [419]: found {found:?}");
+    Ok(())
+}
+
+#[test]
+fn refusal_of_a_program_its_host_lacks_names_the_daemon_the_program_and_local() -> Result<(), Failure> {
+    let refusal = unfound("sync", "sync")?;
+    assert_eq!(refusal.to_string(), "`daemon:sync` names program `sync`, which `local` does not hold", "DESIGN [419], open row [176]");
+    Ok(())
+}
+
+/// A program of an uploaded binary is that file in the engine's `daemons` folder of its scope, `daemons/<name>/<file>` (decisions 232, 239), and
+/// needs no search of its host.
+#[rstest]
+#[case::launchd(Os::Macos, "<string>/opt/sync/sync</string>", "<string>/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/sync</string>")]
+#[case::systemd(Os::Linux, "ExecStart=/opt/sync/sync", "ExecStart=/home/dev/.zirbana/daemons/zirbana.tools.local.sync/sync")]
+fn program_of_an_uploaded_binary_is_its_file_in_the_engine_s_folder(#[case] system: Os, #[case] stated: &str, #[case] uploaded: &str) -> Result<(), Failure> {
+    let document = local(r#"{"id":"daemon:sync","command":["sync","--watch"],"binary":{"file":"./bin/sync"}}"#)?;
+    let daemons = located(resolved_daemons(&document, system)?, &BTreeMap::new()).map_err(Failure::Resolved)?;
+    let [daemon] = <[_; 1]>::try_from(daemons).map_err(|daemons| Failure::Count(daemons.len()))?;
+    let service = rendered(system, &daemon)?.into_values().next().ok_or(Failure::Count(0))?;
+    let golden = match system {
+        Os::Macos => MAC_BARE,
+        Os::Linux => LINUX_BARE,
+    };
+    assert_eq!(String::from_utf8(service)?, edited(golden, &[(stated, uploaded)])?, "DESIGN [232], [239] on {system:?}: `binary: {{ file: './bin/sync' }}`");
+    Ok(())
+}
+
+// --- [OVERRIDES]
+
+/// Text `launchctl print-disabled gui/501` printed on macOS 27.2.1 on 2026-11-25, two entries of the owner's own and two of earlier trials.
+const OVERRIDES: &str = concat!(
+    "\tdisabled services = {\n",
+    "\t\t\"com.adobe.GC.AGM\" => disabled\n",
+    "\t\t\"zirbana.zirbana-trial-supervisor.local.idler\" => disabled\n",
+    "\t\t\"zirbana.zirbana-trial-supervisor-orphan.local.stray\" => enabled\n",
+    "\t\t\"dev.mise.pitchfork\" => enabled\n",
+    "\t}\n",
+);
+
+#[rstest]
+#[case::disabled("zirbana.zirbana-trial-supervisor.local.idler", true)]
+#[case::enabled("zirbana.zirbana-trial-supervisor-orphan.local.stray", false)]
+#[case::absent("zirbana.tools.local.sync", false)]
+// A label is the whole of its quoted text: one that begins a disabled label, or that it begins, is another.
+#[case::beginning_a_disabled_label("zirbana.zirbana-trial-supervisor.local", false)]
+#[case::past_a_disabled_label("zirbana.zirbana-trial-supervisor.local.idler.old", false)]
+fn override_database_reads_a_label_as_disabled_alone(#[case] label: &str, #[case] want: bool) {
+    assert_eq!(disabled(OVERRIDES, label), want, "section 08.2 row 01: `launchctl print-disabled` of {label}");
 }
 
 // --- [PLAN]

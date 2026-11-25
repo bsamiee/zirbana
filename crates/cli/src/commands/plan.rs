@@ -26,7 +26,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
-use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, own, prefixed, timer};
+use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, located, own, prefixed, timer};
 use zirbana_resolver::{Keep, Resources, placed, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
@@ -47,8 +47,10 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
     let plan = if let Some(named) = named(&document, environment)? {
         Plan::Placed(placed(&document, named).map_err(refused)?)
     } else {
-        let Resources { containers, daemons, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
+        let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
         runtime()?.block_on(async {
+            let found = supervisor::found(SYSTEM, &stated).await?;
+            let supervised = located(stated, &found).map_err(refused)?;
             let guest = match SYSTEM {
                 Os::Macos => Some(needed(&document, host).await?),
                 Os::Linux => None,
@@ -78,7 +80,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
                         Guest::Unchanged | Guest::Restart { running: _, edits: _ } => true,
                     }
             });
-            let (install, daemons) = (install(host).await?, changes(host, &document, environment, daemons).await?);
+            let (install, daemons) = (install(host).await?, changes(host, &document, environment, supervised).await?);
             Ok::<_, EngineError>(Plan::Local { guest, restarted, install, containers: steps, daemons })
         })?
     };
@@ -161,8 +163,9 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     Ok(installed(VERSION, differs, files, &held, timed(SYSTEM, Scope::User, &own(TEND)).await?))
 }
 
-/// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, from the files and jobs it holds
-/// (decision 235), and on a Mac the change of the guest's agent, wanted where `docker` of `local` states `start: 'login'` (decision 209).
+/// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, each program from `/` as [`located`]
+/// gives it, from the files and jobs it holds (decision 235), and on a Mac the change of the guest's agent, wanted where `docker` of `local`
+/// states `start: 'login'` (decision 209).
 pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
     let render = |source| EngineError::Io { operation: Operation::Render, source };
     let (held, loaded) = supervisor::observed(SYSTEM, &host.home.home, &document.backend, local, &daemons).await?;

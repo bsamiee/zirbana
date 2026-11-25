@@ -42,15 +42,17 @@ pub struct Install {
 
 /// The install of the engine of `version`, from what a driver read of this computer.
 ///
-/// It takes whether the copy differs, the files `timer` renders, the bytes a driver read at those paths, and whether the timer is loaded, which is
-/// then loaded where it is not, reloaded where it is and a file differs, and left as it is otherwise.
+/// It takes whether the copy differs, the files `timer` renders, the bytes a driver read at those paths, and whether the timer is loaded, none
+/// where no supervisor of its scope runs. The timer is then loaded where it is not, reloaded where it is and a file differs, written alone where a
+/// file differs and no supervisor runs to load it, as on a Linux computer with no user manager (open row 195), and left as it is otherwise.
 #[must_use]
-pub fn installed(version: &str, differs: bool, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: bool) -> Install {
+pub fn installed(version: &str, differs: bool, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: Option<bool>) -> Install {
     let differ = timer.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
     let act = match (loaded, differ) {
-        (false, _) => supervisor::Act::Load(timer),
-        (true, true) => supervisor::Act::Reload(timer),
-        (true, false) => supervisor::Act::Unchanged,
+        (Some(false), _) => supervisor::Act::Load(timer),
+        (Some(true), true) => supervisor::Act::Reload(timer),
+        (None, true) => supervisor::Act::Write(timer),
+        (Some(true) | None, false) => supervisor::Act::Unchanged,
     };
     Install { version: version.to_owned(), differs, timer: supervisor::Change { name: own(TEND), scope: Scope::User, act } }
 }

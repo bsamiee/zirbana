@@ -51,6 +51,9 @@ pub enum Subject {
     Process(ProcessReference),
     #[display("port `{_0}`")]
     Port(NonZero<u16>),
+    /// An unqualified program of a daemon's `command`, which its host finds along its supervisor's `PATH` (decisions 232 and 419).
+    #[display("program `{_0}`")]
+    Program(String),
     /// A row, boxed so that no variant outgrows the error a decode returns.
     #[display("{_0}")]
     Row(Box<Row>),

@@ -66,6 +66,7 @@ impl Drop for Home {
 }
 
 #[tokio::test]
+#[ignore = "its apply loads `zirbana.tend` in the owner's own launchd domain until the timer's label is a home's own (open row [195])"]
 async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_nothing() -> io::Result<()> {
     /// The backend of the case, whose container, network, and daemon are named under `zirbana.zirbana-trial-local.local`.
     const BACKEND: &str = "zirbana-trial-local";
@@ -85,7 +86,8 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
         })
     });
     let engine = built.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().next_back().ok_or_else(|| io::Error::other("cargo named no engine it built"))?;
-    let (root, home) = (TempDir::new()?, Home(tempfile::Builder::new().prefix("zirbana-trial-local-").tempdir_in("/tmp")?));
+    // The definition's folder sits in Cargo's folder of this workspace, where its runner finds the declaring package `zirbana` (decision 518).
+    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, Home(tempfile::Builder::new().prefix("zirbana-trial-local-").tempdir_in("/tmp")?));
     let (container, daemon) = (format!(r#"{{ id: "container:web", image: "{BASE}", command: ["sleep", "3600"] }}"#), r#"{ id: "daemon:sleeper", command: ["/bin/sleep", "600"] }"#);
     let definition = format!(r#"export default {{ schema: "{}", backend: "{BACKEND}", local: {{ containers: [{container}], daemons: [{daemon}] }} }};"#, env!("CARGO_PKG_VERSION"));
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
