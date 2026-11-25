@@ -18,7 +18,7 @@ const STORE: &str = "store";
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("{}", fmt::from_fn(|formatter| .0.iter().try_for_each(|Lost { instance, volume }| {
-        writeln!(formatter, "the store holds no record of `{instance}`, whose volume `{volume}` holds the password its part was made with")
+        writeln!(formatter, "the store lacks a secret `{instance}` reads, and its volume `{volume}` may hold data written under it")
     })))]
     Lost(NEVec<Lost>),
     #[error("`{}` holds no record this engine reads", file.display())]
@@ -36,12 +36,15 @@ pub fn files(folder: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].m
 /// The lock of `backend` is held across all three on a blocking task, so a second command waits and wakes at its release to read what the
 /// first wrote. A record no file holds reads as the empty record, and a refused change writes nothing. The staged file reaches the disk before
 /// its rename and the rename before the lock's release, since `persist` syncs neither (tempfile 3.27.0 `src/file/mod.rs:738-741`), and a crash
-/// between the two would otherwise leave an empty record under the old one's name.
+/// between the two would otherwise leave an empty record under the old one's name. Each folder a first write makes, `store` and the engine's
+/// folder where it is absent too, reaches the disk in its parent, which a sync of the folder alone does not reach (fsync(2)).
 pub async fn updated<F>(folder: &Path, backend: &Name, change: F) -> Result<Record, StoreError>
 where F: FnOnce(&Record) -> Result<Record, StoreError> + Send + 'static {
     let (store, [file, lock]) = (folder.join(STORE), files(folder, backend));
     let kept = task::spawn_blocking(move || {
+        let made = store.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).collect::<io::Result<Vec<_>>>()?.len();
         fs_err::create_dir_all(&store)?;
+        store.ancestors().skip(1).take(made).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())?;
         let held = fs_err::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;
         held.lock()?;
         let record = match fs_err::read(&file) {

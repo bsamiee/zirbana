@@ -1,14 +1,17 @@
-//! Trial [38] of `docs/ARCHITECTURE.md` section 09: the catalog's PostgreSQL Dockerfile, built through the driver's quiet `/build` with the
-//! `moby` exporter's options of decision 482 and `SOURCE_DATE_EPOCH`, reaches one platform manifest digest on each build, which a changed input
-//! moves; one index made of that manifest and pushed to two registries is pulled from each by that digest, the second with the first stopped,
-//! and a container created by `sha256:<digest>` names it (decisions 482 and 508); and Docker's older image store, where an image's id is its
-//! config digest, names a pulled image by that digest and finds none by the manifest's.
+//! Trial [38] of `docs/ARCHITECTURE.md` section 09 and slice S1 of `docs/research/phase-06-plan.md`: the catalog's PostgreSQL Dockerfile,
+//! built through the driver's quiet `/build` on the pin's base under the pin's `SOURCE_DATE_EPOCH`, reaches the pin's manifest and config
+//! digests of its platform from nothing, twice; the engine's pull of a part's image brings it by its routes in order, from the second registry
+//! where the first is stopped, and by a build where no registry answers, and refuses a build that reaches another digest, naming both; a
+//! container created by `sha256:<digest>` names it (decisions 482 and 508); and Docker's older image store, where an image's id is its config
+//! digest, names a pulled image by the pin's config digest and finds none by its manifest's.
 //!
 //! The registries are `registry:3` containers named `zirbana-trial-image-<case>-<letter>`, published on `127.0.0.1`, and the older store is
 //! Docker 29.10.0, the release `crates/drivers/src/docker/docker.pin` names, run with `--storage-driver=overlay2` as
 //! `zirbana-trial-image-older-docker`. The index is made by `docker buildx imagetools create`, the release's merge (`research/phase-06-plan.md`
 //! gap [04.1][13]). Each case removes what a killed run left under its names before it starts, and its containers with their volumes, its
-//! network, and each tag it made before it asserts. A build the case makes writes its time, and the index case the sizes it read.
+//! network, and the image it built or pulled with every name it holds before it asserts. A build the case makes writes its time, and the index
+//! case the sizes it read.
+#![feature(deref_patterns)]
 
 use core::future;
 use core::pin::pin;
@@ -16,29 +19,24 @@ use core::time::Duration;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::sync::Arc;
 
+use bollard::Docker;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest, PortBinding};
 use bollard::query_parameters::{BuildImageOptions, CreateContainerOptions, CreateImageOptions, LogsOptions, PushImageOptions, RemoveContainerOptions, RemoveImageOptions, TagImageOptions};
-use bollard::{API_DEFAULT_VERSION, BollardRequest, Docker};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use hyper::client::conn::http1;
-use hyper::header::{HOST, HeaderValue};
-use hyper::http::uri::PathAndQuery;
-use hyper::{Request, Uri};
-use hyper_util::rt::TokioIo;
+use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _, nev};
 use rstest::rstest;
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_drivers::docker::{built, digest};
+use zirbana_catalog::{Built, Digests, Member, Pin, pin};
+use zirbana_drivers::docker::{DriverError, built, changed, daemon, digest, reached};
+use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, image};
 
-/// The commit time of the repository's `HEAD` on 2026-11-24, standing for a release commit's.
-const EPOCH: u64 = 1_795_573_162;
-/// The repository each registry holds the image under.
+/// The repository each local registry holds the image under.
 const REPOSITORY: &str = "zirbana-trial-image-postgres";
 
 /// The layers of an OCI image manifest, which a pull downloads.
@@ -53,53 +51,48 @@ struct Layer {
     size: u64,
 }
 
-/// Docker of the `docker` program's current context through the engine's transport (`zirbana_drivers::docker::reached`), which adds to each
-/// `/build` the `moby` exporter's options of decision 482 as the raw query value `bollard-stubs` types no field for (open row 173).
+/// Docker of the `docker` program's current context through the engine's transport, which writes the `moby` exporter's options of decision 482
+/// into each `/build` (open row 173).
 async fn docker() -> Result<Docker, Error> {
-    const HOST_NAME: &str = "api.moby.localhost";
-    let outputs = Arc::<str>::from(serde_urlencoded::to_string([("outputs", r#"[{"Type":"moby","Attrs":{"rewrite-timestamp":"true","oci-mediatypes":"true","unpack":"false"}}]"#)])?);
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     let host = str::from_utf8(&output.stdout)?.trim_end();
-    let socket = Arc::<Path>::from(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?));
-    let transport = move |request: BollardRequest| {
-        let (socket, outputs) = (Arc::clone(&socket), Arc::clone(&outputs));
-        async move {
-            let (mut head, body) = request.into_parts();
-            let asked = head.uri.path_and_query().map_or("/", PathAndQuery::as_str);
-            let query = if head.uri.path() == "/build" { format!("{asked}&{outputs}") } else { asked.to_owned() };
-            head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{query}"))?;
-            head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
-            let (mut sender, connection) = http1::handshake(TokioIo::new(UnixStream::connect(&*socket).await?)).await?;
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop"))]
-            tokio::spawn(connection.with_upgrades());
-            Ok(sender.send_request(Request::from_parts(head, body)).await?)
-        }
-    };
-    // A quiet `/build` sends the head of its answer once the build ends, so the driver's 120 seconds (decision 397) end an amd64 build under
-    // emulation, which takes about 140, and the trial waits 600.
-    Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 600, API_DEFAULT_VERSION)
+    reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
-/// Builds the catalog's Dockerfile for `platform`, or the daemon's own where empty, under `epoch` as `tag`, from nothing where `fresh`, and
+/// The pin of the PostgreSQL member's image, which this repository builds.
+fn built_pin() -> Result<Built, Error> {
+    match pin(Member::Postgres).map_err(io::Error::other)? {
+        Pin::Built(built) => Ok(built),
+        Pin::Published(reference) => Err(io::Error::other(format!("PostgreSQL's pin names {reference}, which this repository does not build")).into()),
+    }
+}
+
+/// The image of a PostgreSQL part on this Docker, as the planner names it, with the platform and store the driver read of it.
+async fn part_image(docker: &Docker) -> Result<(Daemon, Image), Error> {
+    let daemon = daemon(docker).await.map_err(io::Error::other)?;
+    let image = image(Member::Postgres, &daemon).map_err(io::Error::other)?;
+    Ok((daemon, image))
+}
+
+/// Builds the catalog's Dockerfile for `platform`, or the daemon's own where empty, on the pin's base under `epoch` as `tag`, from nothing, and
 /// returns the id the build answered, as the driver reads it, with the time the build took written out. The base is pulled for that platform
 /// first, since a build with no session resolves none.
-async fn build(docker: &Docker, tag: &str, platform: &str, epoch: u64, fresh: bool) -> Result<String, Error> {
-    const DOCKERFILE: &str = include_str!("../../crates/catalog/src/postgres.Dockerfile");
-    let base = DOCKERFILE.lines().filter_map(|line| line.strip_prefix("FROM ")).find(|from| from.contains('@')).ok_or_else(|| io::Error::other("the Dockerfile names no base by digest"))?;
+async fn build(docker: &Docker, tag: &str, platform: &str, epoch: u64) -> Result<String, Error> {
+    let Built { repositories: _, base, epoch: _, platforms: _, dockerfile } = built_pin()?;
     let pull = CreateImageOptions { from_image: Some(base.to_owned()), platform: platform.to_owned(), ..CreateImageOptions::default() };
     docker.create_image(Some(pull), None, None).try_collect::<Vec<_>>().await?;
     let began = Instant::now();
     let options = BuildImageOptions {
         t: Some(tag.to_owned()),
         platform: platform.to_owned(),
-        nocache: fresh,
-        buildargs: Some(HashMap::from([("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string())])),
+        nocache: true,
+        buildargs: Some(HashMap::from([("BASE".to_owned(), base.to_owned()), ("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string())])),
         ..BuildImageOptions::default()
     };
-    let id = built(docker, options, DOCKERFILE.to_owned()).await.map_err(io::Error::other)?;
+    let id = built(docker, options, dockerfile.to_owned()).await.map_err(io::Error::other)?;
     let named = if platform.is_empty() { "the daemon's platform" } else { platform };
-    tokio::io::stdout().write_all(format!("{tag} for {named} under {epoch}, fresh {fresh}: {id} in {:.1} s\n", began.elapsed().as_secs_f64()).as_bytes()).await?;
+    tokio::io::stdout().write_all(format!("{tag} for {named} under {epoch}: {id} in {:.1} s\n", began.elapsed().as_secs_f64()).as_bytes()).await?;
     Ok(id)
 }
 
@@ -166,30 +159,88 @@ async fn pushed(docker: &Docker, id: &str, address: &str, tag: &str) -> Result<(
 #[case::arm64("linux/arm64")]
 #[case::amd64("linux/amd64")]
 #[tokio::test]
-async fn two_builds_reach_one_platform_manifest_digest_that_a_changed_input_moves(#[case] platform: &str) -> Result<(), Error> {
-    let docker = docker().await?;
-    let tags = ["first", "second", "moved"].map(|build| format!("{REPOSITORY}:{}-{build}", platform.replace('/', "-")));
-    let [first_tag, second_tag, moved_tag] = &tags;
+async fn two_builds_from_nothing_reach_the_pins_digests_of_their_platform(#[case] platform: &str) -> Result<(), Error> {
+    let (docker, pinned) = (docker().await?, built_pin()?);
+    let tags = ["first", "second"].map(|build| format!("{REPOSITORY}:{}-{build}", platform.replace('/', "-")));
+    let [first_tag, second_tag] = &tags;
     let outcome = async {
-        let first = build(&docker, first_tag, platform, EPOCH, true).await?;
-        let descriptor = docker.inspect_image(first_tag).await?.descriptor.map(|descriptor| (descriptor.media_type, descriptor.digest));
-        let second = build(&docker, second_tag, platform, EPOCH, true).await?;
-        let moved = build(&docker, moved_tag, platform, EPOCH + 1, false).await?;
-        Ok::<_, Error>((first, descriptor, second, moved))
+        let first = build(&docker, first_tag, platform, pinned.epoch).await?;
+        let descriptor = docker.inspect_image(first_tag).await?.descriptor.ok_or_else(|| io::Error::other("the build's image has no descriptor"))?;
+        let config = descriptor.annotations.and_then(|mut annotations| annotations.remove("config.digest"));
+        let second = build(&docker, second_tag, platform, pinned.epoch).await?;
+        Ok::<_, Error>((first, (descriptor.media_type, config), second))
     }
     .await;
     for tag in &tags {
         unpulled(&docker, tag).await?;
     }
-    let (first, descriptor, second, moved) = outcome?;
-    assert_eq!(descriptor, Some((Some("application/vnd.oci.image.manifest.v1+json".to_owned()), Some(first.clone()))), "decision 482: the build answers the digest of its one platform's OCI manifest");
+    let (first, (media, config), second) = outcome?;
+    let Digests { manifest, config: pinned_config } = pinned.platforms.get(platform).copied().ok_or_else(|| io::Error::other(format!("the pin names no image of {platform}")))?;
+    assert_eq!(first, manifest, "decision 482: a build from nothing on the pin's base under its epoch reaches its manifest digest of {platform}");
     assert_eq!(second, first, "decision 482: a second build from nothing under the same inputs reaches the first build's digest");
-    assert_ne!(moved, first, "a build whose `SOURCE_DATE_EPOCH` is one second later reaches another digest, so the equality above can fail");
+    assert_eq!(
+        (media.as_deref(), config.as_deref()),
+        (Some("application/vnd.oci.image.manifest.v1+json"), Some(pinned_config)),
+        "decision 482: one OCI manifest, whose config is the pin's config digest of {platform}"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn one_index_in_two_registries_is_pulled_from_each_by_its_platform_manifest_digest() -> Result<(), Error> {
+async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_created_by_its_digest() -> Result<(), Error> {
+    const CREATED: &str = "zirbana-trial-image-built-created";
+    let docker = docker().await?;
+    let (daemon, wanted) = part_image(&docker).await?;
+    removed(&docker, &[CREATED]).await?;
+    unpulled(&docker, &wanted.name).await?;
+    let outcome = async {
+        // No image of this repository is published before phase [08]'s release, so GHCR answers `denied` and Docker Hub `not found`.
+        Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
+        let held = docker.inspect_image(&wanted.name).await?.id;
+        let body = ContainerCreateBody { image: Some(wanted.name.clone()), ..ContainerCreateBody::default() };
+        docker.create_container(Some(CreateContainerOptions { name: Some(CREATED.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+        let created = docker.inspect_container(CREATED, None).await?;
+        Ok::<_, Error>((held, (created.config.and_then(|config| config.image), created.image)))
+    }
+    .await;
+    let swept = removed(&docker, &[CREATED]).await;
+    unpulled(&docker, &wanted.name).await?;
+    let (held, created) = outcome?;
+    swept?;
+    let host = if cfg!(target_arch = "aarch64") { "linux/arm64" } else { "linux/amd64" };
+    assert_eq!(daemon, Daemon { platform: host.to_owned(), store: Store::Containerd }, "Colima's Docker 29 runs this computer's platform on the containerd image store");
+    assert_eq!(held, Some(wanted.digest.clone()), "decision 482: where neither repository answers, the build of the catalog's Dockerfile holds the image at its pinned digest");
+    assert_eq!(created, (Some(wanted.name.clone()), Some(wanted.name)), "decisions 214 and 482: a container created by `sha256:<digest>` names that digest as its image");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_build_that_reaches_another_digest_is_refused_naming_both() -> Result<(), Error> {
+    let docker = docker().await?;
+    let (_, wanted) = part_image(&docker).await?;
+    let Some(Route::Build { dockerfile, base, platform, epoch, tag }) = wanted.routes.iter().last().cloned() else {
+        return Err(io::Error::other("the part's last route is no build").into());
+    };
+    // The same build one second later, which `rewrite-timestamp` writes into every file and the history.
+    let later = Route::Build { dockerfile, base, platform, epoch: epoch + 1, tag };
+    unpulled(&docker, &wanted.name).await?;
+    let refused = Box::pin(changed(&docker, Change::Pull(Image { routes: nev![later], ..wanted.clone() }))).await;
+    unpulled(&docker, tag).await?;
+    let failures = refused.err().ok_or_else(|| io::Error::other("a build at another epoch passed"))?.into_iter().collect::<Vec<_>>();
+    let [DriverError::Unreproduced { built, pinned }] = &failures else {
+        return Err(io::Error::other(format!("decision 482: {} failures in place of one naming both digests", failures.len())).into());
+    };
+    assert_eq!((pinned, built == pinned), (&wanted.digest, false), "decision 482: the build at another epoch reaches another digest than the pinned one");
+    assert_eq!(
+        failures.first().map(ToString::to_string),
+        Some(format!("the build reached {built}, where the catalog's pin names {}", wanted.digest)),
+        "decision 482: the refusal names the built digest and the pinned one"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_is_stopped() -> Result<(), Error> {
     const NETWORK: &str = "zirbana-trial-image-index";
     const CREATED: &str = "zirbana-trial-image-index-created";
     let (docker, tag) = (docker().await?, format!("{REPOSITORY}:index"));
@@ -199,13 +250,9 @@ async fn one_index_in_two_registries_is_pulled_from_each_by_its_platform_manifes
         Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
         Err(error) => return Err(error),
     }
-    let id = build(&docker, &tag, "", EPOCH, false).await?;
-    // The image id Docker holds after a pull of `reference` alone, with every name the image held removed first.
-    let pulled = async |reference: &str| {
-        unpulled(&docker, &id).await?;
-        docker.create_image(Some(CreateImageOptions { from_image: Some(reference.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
-        Ok::<_, Error>(docker.inspect_image(reference).await?.id)
-    };
+    let (_, wanted) = part_image(&docker).await?;
+    unpulled(&docker, &wanted.name).await?;
+    let id = build(&docker, &tag, "", built_pin()?.epoch).await?;
     let outcome = async {
         docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
         let (one, two) = (registry(&docker, first, NETWORK).await?, registry(&docker, second, NETWORK).await?);
@@ -219,35 +266,31 @@ async fn one_index_in_two_registries_is_pulled_from_each_by_its_platform_manifes
         let indexes = (index(&one).await?, index(&two).await?);
         let raw = Command::new("docker").args(["buildx", "imagetools", "inspect", "--raw", &format!("{one}/{REPOSITORY}@{id}")]).output().await?;
         let Manifest { layers } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&raw.stdout)).map_err(io::Error::other)?;
-        let from_first = pulled(&format!("{one}/{REPOSITORY}@{id}")).await?;
         docker.stop_container(first, None).await?;
-        let from_second = pulled(&format!("{two}/{REPOSITORY}@{id}")).await?;
-        let body = ContainerCreateBody { image: Some(id.clone()), ..ContainerCreateBody::default() };
-        docker.create_container(Some(CreateContainerOptions { name: Some(CREATED.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-        let created = docker.inspect_container(CREATED, None).await?;
+        unpulled(&docker, &id).await?;
+        // The part's image with these two registries as its routes, the stopped one first and no build after them.
+        let routes = nev![Route::Registry(format!("{one}/{REPOSITORY}@{id}")), Route::Registry(format!("{two}/{REPOSITORY}@{id}"))];
+        Box::pin(changed(&docker, Change::Pull(Image { routes, ..wanted.clone() }))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
+        let held = docker.inspect_image(&wanted.name).await?.repo_digests.unwrap_or_default();
         let compressed = layers.iter().map(|Layer { size }| size).sum::<u64>();
         tokio::io::stdout().write_all(format!("{id}: index {} in both, layers {compressed} bytes compressed\n", indexes.0).as_bytes()).await?;
-        Ok::<_, Error>((indexes, from_first, from_second, (created.config.and_then(|config| config.image), created.image)))
+        Ok::<_, Error>((indexes, held, two))
     }
     .await;
     let swept = removed(&docker, &[CREATED, first, second]).await;
     let unnetworked = docker.remove_network(NETWORK).await;
     unpulled(&docker, &id).await?;
-    let ((index_one, index_two), from_first, from_second, created) = outcome?;
+    let ((index_one, index_two), held, two) = outcome?;
     swept?;
     unnetworked?;
     assert_eq!(index_two, index_one, "decision 482: one index, pushed unchanged to two registries, holds one digest in both");
-    assert_eq!(
-        (from_first, from_second),
-        (Some(id.clone()), Some(id.clone())),
-        "decision 482: a pull by the platform manifest digest from each registry, the second with the first stopped, holds the image at that id"
-    );
-    assert_eq!(created, (Some(id.clone()), Some(id)), "decisions 214 and 482: a container created by `sha256:<digest>` names that digest as its image");
+    assert_eq!(id, wanted.digest, "decision 482: the image pushed is the pin's");
+    assert_eq!(held, [format!("{two}/{REPOSITORY}@{id}")], "decision 482: the pull passes the stopped registry and holds the image from the second at the pin's digest");
     Ok(())
 }
 
 #[tokio::test]
-async fn the_older_image_store_names_a_pulled_image_by_its_config_digest_and_not_its_manifest_digest() -> Result<(), Error> {
+async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_and_not_its_manifest_digest() -> Result<(), Error> {
     const NETWORK: &str = "zirbana-trial-image-older";
     const STORE: &str = "zirbana-trial-image-older-docker";
     const HELD: &str = "zirbana-trial-image-older-registry";
@@ -270,14 +313,10 @@ async fn the_older_image_store_names_a_pulled_image_by_its_config_digest_and_not
         Err(error) => return Err(error),
     }
     docker.create_image(Some(CreateImageOptions { from_image: Some(OLDER.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
-    let id = build(&docker, &tag, "", EPOCH, false).await?;
+    let (_, wanted) = part_image(&docker).await?;
+    let graph = image(Member::Postgres, &Daemon { store: Store::Graph, ..daemon(&docker).await.map_err(io::Error::other)? }).map_err(io::Error::other)?;
+    let id = build(&docker, &tag, "", built_pin()?.epoch).await?;
     let outcome = async {
-        let config = docker
-            .inspect_image(&id)
-            .await?
-            .descriptor
-            .and_then(|descriptor| descriptor.annotations?.remove("config.digest"))
-            .ok_or_else(|| io::Error::other("the image's descriptor names no config"))?;
         docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
         pushed(&docker, &id, &registry(&docker, HELD, NETWORK).await?, "older").await?;
         let host_config = HostConfig { privileged: Some(true), network_mode: Some(NETWORK.to_owned()), ..HostConfig::default() };
@@ -291,25 +330,26 @@ async fn the_older_image_store_names_a_pulled_image_by_its_config_digest_and_not
         };
         started(&docker, STORE, body, b"API listen on /var/run/docker.sock", None).await?;
         let reference = format!("{HELD}:5000/{REPOSITORY}@{id}");
-        let store = ran(&["docker", "info", "--format", "{{.Driver}} {{.DriverStatus}}"]).await?;
+        let store = ran(&["docker", "info", "--format", "{{.Driver}} {{json .DriverStatus}}"]).await?;
         let pull = ran(&["docker", "pull", "--quiet", &reference]).await?;
         let named = ran(&["docker", "image", "inspect", "--format", "{{.Id}}", &reference]).await?;
         let by_manifest = ran(&["docker", "create", &id]).await?;
-        let by_config = ran(&["docker", "create", &config]).await?;
-        Ok::<_, Error>((config, store, pull, named, by_manifest, by_config))
+        let by_config = ran(&["docker", "create", &graph.name]).await?;
+        Ok::<_, Error>((store, pull, named, by_manifest, by_config))
     }
     .await;
     let swept = removed(&docker, &[STORE, HELD]).await;
     let unnetworked = docker.remove_network(NETWORK).await;
     unpulled(&docker, &id).await?;
-    let (config, store, pull, named, by_manifest, by_config) = outcome?;
+    let (store, pull, named, by_manifest, by_config) = outcome?;
     swept?;
     unnetworked?;
+    assert_eq!((id.as_str(), wanted.name.as_str()), (wanted.digest.as_str(), id.as_str()), "the build reaches the pin, which the containerd store names the image by");
     assert_eq!(store.0, Some(0), "Docker 29.10.0 runs its older store: {}", store.1);
-    assert!(store.1.starts_with("overlay2 ") && !store.1.contains("io.containerd.snapshotter"), "Docker 29.10.0 under `--storage-driver=overlay2` holds images in the graph driver: {}", store.1);
+    assert!(store.1.starts_with("overlay2 ") && !store.1.contains("driver-type"), "Docker 29.10.0 under `--storage-driver=overlay2` holds images in the graph driver: {}", store.1);
     assert_eq!(pull.0, Some(0), "the older store pulls the platform manifest's digest from the registry: {}", pull.1);
-    assert_eq!(named, (Some(0), format!("{config}\n")), "the older store names the image it pulled by its config digest, {config}, where the containerd store names it {id}");
-    assert_eq!(by_manifest, (Some(1), format!("Error response from daemon: No such image: {id}\n")), "the older store finds no image by `sha256:<platform manifest digest>`, against decision 482");
-    assert_eq!(by_config.0, Some(0), "the older store creates a container by `sha256:<config digest>`: {}", by_config.1);
+    assert_eq!(named, (Some(0), format!("{}\n", graph.name)), "decision 482: the older store names the image it pulled by the pin's config digest, where the containerd store names it {id}");
+    assert_eq!(by_manifest, (Some(1), format!("Error response from daemon: No such image: {id}\n")), "decision 482: the older store finds no image by `sha256:<platform manifest digest>`");
+    assert_eq!(by_config.0, Some(0), "decision 482: the older store creates a container by the pin's `sha256:<config digest>`: {}", by_config.1);
     Ok(())
 }

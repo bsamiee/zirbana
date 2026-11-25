@@ -9,17 +9,19 @@
 //! - `carried(backend: &Name, container: &Container<Keep>, observed: &[ContainerInspectResponse], now: Timestamp) -> Result<Option<Timestamp>, jiff::Error>`:
 //!   the deadline `wanted` takes, none for a container that is not expiring, the readable `zirbana.deadline` label of the held container of its name, or
 //!   `now` plus its time (decision 432)
-//! - `Wanted { name: String, body: ContainerCreateBody, started: bool, helper: Option<ContainerCreateBody> }`
+//! - `Wanted { name: String, body: ContainerCreateBody, started: bool, helper: Option<ContainerCreateBody>, uploads: Vec<Upload>, routes: NEVec<Route> }`,
+//!   a declared container's one route the pull of its image (decision 217)
 //! - `config_hash(body: &ContainerCreateBody) -> Result<String, _>`: decisions 214 and 215 of `DESIGN.md` section 16
 //! - `network(backend: &Name) -> NetworkCreateRequest`: the bridge network of `local`
 //! - `planned(backend: &Name, wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &[ContainerInspectResponse], networks: &[Network], listed:
-//!   &[ContainerSummary], volumes: &BTreeSet<String>) -> Result<Steps, NEVec<HeldError>>`: the changes in their steps, each run after the one before
+//!   &[ContainerSummary], volumes: &[Volume]) -> Result<Steps, NEVec<HeldError>>`: the changes in their steps, each run after the one before
 //!   it ends, in no stated order inside a step, or each wanted name a container outside the project holds; `parts.rs` tests a part's
 //! - `Steps { prepared: Vec<Change>, wanted: Vec<Change>, pooled: Vec<Change>, cleared: Vec<Change> }`, the steps of decisions 399 and 460, empty by
 //!   default
-//! - `HeldError { name: String, id: Option<String> }`, a wanted name of a container or of the project's network held outside the project, `id` the
-//!   holder's first 12 digits, none where Docker gives it none
-//! - `Change::{Pull { image: String, digest: String }, CreateNetwork(NetworkCreateRequest), RemoveNetwork { name: String }, Create(Wanted), Recreate(Wanted),
+//! - `HeldError { name: String, holder: Holder }`, a wanted name of a container or of the project's network held outside the project, and
+//!   `Holder::{Container(Option<String>), Network(Option<String>), Volume}`, its holder with the first 12 digits of its id, none where Docker
+//!   gives it none
+//! - `Change::{Pull(Image { name: String, digest: String, routes: NEVec<Route> }), CreateNetwork(NetworkCreateRequest), RemoveNetwork { name: String }, Create(Wanted), Recreate(Wanted),
 //!   Update { name: String, body: ContainerUpdateBody }, Unchanged { name: String }, Remove { name: String }}`, each `name` a Docker name with no `/`
 //!
 //! A refusal of a `ready.within` past 2^53 − 1 nanoseconds (decision 359) is the resolver's, tested in `resolver.rs`. No container of `local`
@@ -35,7 +37,7 @@
 
 use core::convert::identity;
 use core::{iter, slice};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use bollard_stubs::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
@@ -52,7 +54,7 @@ use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_document::{Container, Document, DocumentError};
-use zirbana_planner::docker::{Change, HeldError, PartError, Steps, Wanted, carried, config_hash, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Holder, Image, PartError, Route, Steps, Wanted, carried, config_hash, network, planned, wanted};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
@@ -218,7 +220,7 @@ fn listed(project: Option<&str>, name: &str) -> Network {
 }
 
 /// The bridge network of a backend's `local`, by hand: named for its project and labelled by it alone (decisions 213 and 216).
-fn bridge(backend: &str) -> NetworkCreateRequest {
+pub(crate) fn bridge(backend: &str) -> NetworkCreateRequest {
     NetworkCreateRequest {
         name: format!("zirbana.{backend}.local"),
         driver: Some("bridge".to_owned()),
@@ -235,7 +237,7 @@ fn summary(names: &[&str], id: &str, labels: Option<HashMap<String, String>>) ->
 /// Changes in one order, by the image and digest or name each acts on, since no line orders the changes of a step.
 pub(crate) fn sorted(mut changes: Vec<Change>) -> Vec<Change> {
     changes.sort_by_cached_key(|change| match change {
-        Change::Pull { image, digest } => format!("{image}@{digest}"),
+        Change::Pull(Image { name, digest, routes: _ }) => format!("{name}@{digest}"),
         Change::CreateNetwork(network) => network.name.clone(),
         Change::Create(wanted) | Change::Recreate(wanted) => wanted.name.clone(),
         Change::RemoveNetwork { name } | Change::CreateVolume { name, body: _ } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
@@ -245,15 +247,18 @@ pub(crate) fn sorted(mut changes: Vec<Change>) -> Vec<Change> {
 
 /// The steps of backend `tools` for these wanted and observed containers and these listed networks, each settled.
 fn steps(wanted: &[Wanted], observed: &[ContainerInspectResponse], networks: &[Network]) -> Result<Steps, Failure> {
-    let Steps { prepared, wanted, pooled, cleared } = planned(&Name::try_new("tools")?, wanted, &[], observed, networks, &[], &BTreeSet::new()).map_err(Failure::Held)?;
+    let Steps { prepared, wanted, pooled, cleared } = planned(&Name::try_new("tools")?, wanted, &[], observed, networks, &[], &[]).map_err(Failure::Held)?;
     Ok(Steps { prepared: sorted(prepared), wanted: sorted(wanted), pooled: sorted(pooled), cleared: sorted(cleared) })
 }
 
 /// The network of backend `tools` as Docker lists it.
 fn listed_network() -> Network { listed(Some("tools.local"), "zirbana.tools.local") }
 
+/// The pull of a declared container's image at a digest, by the one route its reference names (decision 217).
+pub(crate) fn pulled(image: &str, digest: &str) -> Change { Change::Pull(Image { name: image.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry(image.to_owned())] }) }
+
 /// The pull of `<image>` at `DIGEST`, which each create and recreate of these tests runs.
-fn pull() -> Change { Change::Pull { image: "<image>".to_owned(), digest: DIGEST.to_owned() } }
+fn pull() -> Change { pulled("<image>", DIGEST) }
 
 /// The steps of a plan that leaves `search` of backend `tools` as Docker holds it and changes nothing else.
 fn kept() -> Steps { Steps { wanted: vec![Change::Unchanged { name: SEARCH.to_owned() }], ..Steps::default() } }
@@ -525,6 +530,8 @@ fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[v
         },
         started: true,
         helper: None,
+        uploads: Vec::new(),
+        routes: nev![Route::Registry("<image>".to_owned())],
     };
     // DESIGN 08.2 rows 02 and 05, [211] to [214], [217], [220], [256], [377] to [381], [392], and [405]: Docker's `local` log driver, `unless-stopped`
     // with no count, 10 seconds and the image's signal, the alias Colima gives on a Mac and the engine on Linux, started, no health check and no helper,
@@ -563,6 +570,8 @@ fn full_container_reaches_docker_as_it_states() -> Result<(), Failure> {
         },
         started: false,
         helper: None,
+        uploads: Vec::new(),
+        routes: nev![Route::Registry("<image>".to_owned())],
     };
     // DESIGN [377]: a command is Docker's `Cmd` and the image's entrypoint stays; Docker's `KEY=VALUE` in key order by rule [11] of `STANDARD.md`
     // section 02; DESIGN [221]: `CMD`, a start period of `within`, 1 s, 30 s, 5 s, and 3 retries, in nanoseconds; DESIGN [220]: 1500 ms rounded up;
@@ -582,11 +591,7 @@ fn backend_names_each_container_its_project_label_its_network_and_its_plan() -> 
     let networks = [listed(Some("shop.local"), "zirbana.shop.local"), listed_network()];
     let want =
         Steps { prepared: vec![Change::Remove { name: "zirbana.shop.local.old".to_owned() }], wanted: vec![Change::Unchanged { name: "zirbana.shop.local.search".to_owned() }], ..Steps::default() };
-    assert_eq!(
-        planned(&Name::try_new("shop")?, slice::from_ref(&shop), &[], &observed, &networks, &[], &BTreeSet::new()),
-        Ok(want),
-        "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`"
-    );
+    assert_eq!(planned(&Name::try_new("shop")?, slice::from_ref(&shop), &[], &observed, &networks, &[], &[]), Ok(want), "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`");
     Ok(())
 }
 
@@ -886,11 +891,11 @@ fn each_image_and_digest_a_create_runs_takes_one_pull_and_an_update_takes_none()
         name: "zirbana.tools.local.index".to_owned(),
         body: ContainerUpdateBody { restart_policy: Some(policy(RestartPolicyNameEnum::UNLESS_STOPPED, 0)), ..ContainerUpdateBody::default() },
     };
-    let pulls = [("<image>", DIGEST), ("<image>", MOVED), ("<other>", DIGEST)].map(|(image, digest)| Change::Pull { image: image.to_owned(), digest: digest.to_owned() });
+    let pulls = [("<image>", DIGEST), ("<image>", MOVED), ("<other>", DIGEST)].map(|(image, digest)| pulled(image, digest));
     let want = Steps { prepared: sorted(pulls.into()), wanted: sorted(vec![Change::Create(jobs.clone()), Change::Create(queue.clone()), Change::Create(search.clone()), update]), ..Steps::default() };
     // DESIGN [217]: one pull per image and digest a create runs, one image at two digests and two images at one digest among them, and none for
     // `<other>` at `MOVED`, which a container updated in place runs; `each_container_is_planned_on_its_own` holds two creates of one image and digest.
-    assert_eq!(steps(&[search, queue, jobs, index], &[held], &[listed_network()])?, want, "three creates over three images and digests, and one update");
+    assert_eq!(steps(&vec![search, queue, jobs, index].into_boxed_slice(), &[held], &[listed_network()])?, want, "three creates over three images and digests, and one update");
     Ok(())
 }
 
@@ -904,9 +909,9 @@ fn wanted_name_a_container_outside_its_project_holds_fails_the_plan_naming_that_
     let wanted = [named("search")?, named("cache")?];
     let id = "48468e13a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
     let listed = [summary(&[SEARCH], id, labelled.clone()), summary(&["zirbana.tools.local.other"], "77aa", Some(HashMap::new()))];
-    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &[], &listed, &BTreeSet::new());
+    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &[], &listed, &[]);
     // DESIGN [435]: a name held outside the project is refused before any change, naming its holder, and a held name no row wants is left as it is.
-    assert_eq!(refused, Err(nev![HeldError { name: SEARCH.to_owned(), id: Some("48468e13a0b1".to_owned()) }]), "`search` held by a container labelled {labelled:?}");
+    assert_eq!(refused, Err(nev![HeldError { name: SEARCH.to_owned(), holder: Holder::Container(Some("48468e13a0b1".to_owned())) }]), "`search` held by a container labelled {labelled:?}");
     Ok(())
 }
 
@@ -920,11 +925,14 @@ fn every_wanted_name_held_outside_its_project_is_named_whichever_name_of_its_hol
         // A name that begins with a wanted one is another name.
         summary(&["zirbana.tools.local.indexer"], "cd3456789abcdef0", None),
     ];
-    let want = nev![HeldError { name: SEARCH.to_owned(), id: Some("ab23456789ab".to_owned()) }, HeldError { name: "zirbana.tools.local.cache".to_owned(), id: Some("bc3456789abc".to_owned()) }];
-    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &[], &listed, &BTreeSet::new());
+    let want = nev![
+        HeldError { name: SEARCH.to_owned(), holder: Holder::Container(Some("ab23456789ab".to_owned())) },
+        HeldError { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Container(Some("bc3456789abc".to_owned())) }
+    ];
+    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &[], &listed, &[]);
     // DESIGN [435]: every held wanted name is refused in one plan, in the order of its rows, each naming its holder and what a person does.
     assert_eq!(refused, Err(want), "`search` and `cache` held, `indexer` listed");
-    let words = "the name `zirbana.tools.local.search` is held by `ab23456789ab`, which the engine did not make: remove or rename it, and run again";
+    let words = "the name `zirbana.tools.local.search` is held by the container `ab23456789ab`, which the engine did not make: remove or rename it, and run again";
     assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "DESIGN [435]: the name, its holder, and what a person does");
     Ok(())
 }
@@ -933,11 +941,11 @@ fn every_wanted_name_held_outside_its_project_is_named_whichever_name_of_its_hol
 fn wanted_name_held_by_an_object_docker_gives_no_id_still_fails_the_plan() -> Result<(), Failure> {
     let listed = [ContainerSummary { names: Some(vec![format!("/{SEARCH}")]), ..ContainerSummary::default() }];
     let network = Network { labels: None, ..listed_network() };
-    let refused = planned(&Name::try_new("tools")?, &[named("search")?], &[], &[], &[network], &listed, &BTreeSet::new());
-    let want = nev![HeldError { name: SEARCH.to_owned(), id: None }, HeldError { name: "zirbana.tools.local".to_owned(), id: None }];
+    let refused = planned(&Name::try_new("tools")?, &[named("search")?], &[], &[], &[network], &listed, &[]);
+    let want = nev![HeldError { name: SEARCH.to_owned(), holder: Holder::Container(None) }, HeldError { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(None) }];
     // DESIGN [435] and [478]: a held name fails the plan whatever its holder's answer lacks, so no apply meets Docker's 409.
     assert_eq!(refused, Err(want), "`search` and the network held by objects with no id");
-    let words = "the name `zirbana.tools.local.search` is held by an object Docker gives no id, which the engine did not make: remove or rename it, and run again";
+    let words = "the name `zirbana.tools.local.search` is held by a container Docker gives no id, which the engine did not make: remove or rename it, and run again";
     assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "DESIGN [435]: the name and what a person does");
     Ok(())
 }
@@ -951,9 +959,9 @@ fn network_name_a_network_outside_its_project_holds_fails_the_plan_where_a_conta
     let backend = Name::try_new("tools")?;
     // DESIGN [435]: Docker refuses a create of a held network name with 409 from API 1.44 (moby `daemon/libnetwork/controller.go:510-518`), so a
     // plan refuses it before an apply removes any orphan, and a backend with no row wants no network.
-    let want = nev![HeldError { name: "zirbana.tools.local".to_owned(), id: Some("abcdef012345".to_owned()) }];
-    assert_eq!(planned(&backend, &[named("search")?], &[], &[], slice::from_ref(&held), &[], &BTreeSet::new()), Err(want), "network labelled {labelled:?}");
-    assert_eq!(planned(&backend, &[], &[], &[], &[held], &[], &BTreeSet::new()), Ok(Steps::default()), "network labelled {labelled:?}, and no row");
+    let want = nev![HeldError { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(Some("abcdef012345".to_owned())) }];
+    assert_eq!(planned(&backend, &[named("search")?], &[], &[], slice::from_ref(&held), &[], &[]), Err(want), "network labelled {labelled:?}");
+    assert_eq!(planned(&backend, &[], &[], &[], &[held], &[], &[]), Ok(Steps::default()), "network labelled {labelled:?}, and no row");
     Ok(())
 }
 
@@ -963,7 +971,7 @@ fn wanted_name_its_own_project_holds_is_planned_from_what_is_observed() -> Resul
     let held = holding(&search);
     let listed = [summary(&[SEARCH], "id-zirbana.tools.local.search", held.config.clone().and_then(|config| config.labels))];
     // DESIGN [435]: the container the engine made under its project's label holds its own name.
-    assert_eq!(planned(&Name::try_new("tools")?, slice::from_ref(&search), &[], &[held], &[listed_network()], &listed, &BTreeSet::new()), Ok(kept()), "`search` held as wanted");
+    assert_eq!(planned(&Name::try_new("tools")?, slice::from_ref(&search), &[], &[held], &[listed_network()], &listed, &[]), Ok(kept()), "`search` held as wanted");
     Ok(())
 }
 
@@ -983,7 +991,7 @@ fn create_of_a_container_its_helper_probes_pulls_the_helper_at_its_pin(
     #[case] helped: bool,
 ) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
-    let pin = Change::Pull { image: PIN.to_owned(), digest: PIN.rsplit_once('@').map_or_default(|(_, digest)| digest.to_owned()) };
+    let pin = pulled(PIN, PIN.rsplit_once('@').map_or(PIN, |(_, digest)| digest));
     let Steps { prepared, wanted, pooled, cleared } = planned(&search);
     let want = Steps { prepared: sorted(iter::chain(prepared, helped.then_some(pin)).collect()), wanted, pooled, cleared };
     // DESIGN [400] and [223]: each change `apply` makes is one `plan` names, the image of the helper by its pin's digest among them.

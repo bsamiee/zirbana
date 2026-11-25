@@ -3,37 +3,48 @@
 //! containers of `local` by the one `planned`, with no Docker and no clock.
 //!
 //! Interface these tests are written against, in `zirbana_planner::docker`, beside the one `tests/src/docker.rs` states:
-//! - `part(backend: &Name, instance: &Name, member: Member, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os)
-//!   -> Result<Machine<Wanted>, PartError>`: each container of the part as `wanted` gives a declared one, under the secrets its `machine` holds
-//!   and the loopback port the store kept for each container port, or each declared container that takes one of its names
-//! - `PartError::{Refused(NEVec<Refusal>), Hash(serde_json::Error)}`
-//! - `planned(.., wanted: &[Wanted], parts: &[Machine<Wanted>], .., volumes: &BTreeSet<String>)`, each volume Docker holds by its name, and
-//!   `Steps { prepared, wanted, pooled, cleared }`, a pooler's change in `pooled`, which runs once every server of `wanted` is ready
+//! - `image(member: Member, daemon: &Daemon) -> Result<Image, PartError>`: the image a part of `member` runs on a Docker of this platform and image
+//!   store, and its routes in order (decision 482)
+//! - `part(backend: &Name, instance: &Name, image: Image, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os)
+//!   -> Result<Machine<Wanted>, PartError>`: each container of the part as `wanted` gives a declared one, created from `image`, under the secrets its `machine` holds,
+//!   the files it reads at its first start, and the loopback port the store kept for each container port, or each declared container that takes
+//!   one of its names
+//! - `PartError::{Refused(NEVec<Refusal>), Unported { container: Name, port: NonZero<u16> }, Unbuilt { platform: String }, Pin(serde_json::Error),
+//!   Hash(serde_json::Error)}`
+//! - `Wanted { .., uploads: Vec<Upload>, routes: NEVec<Route> }`, each file the driver puts into the created container before its first start, and
+//!   each way Docker comes to hold its image
+//! - `Daemon { platform: String, store: Store }`, `Store::{Containerd, Graph}`, `Image { name, digest, routes }`, `Route::{Registry(String),
+//!   Build { dockerfile, base, platform, epoch, tag }}`, and `Change::Pull(Image)`
+//! - `planned(.., wanted: &[Wanted], parts: &[Machine<Wanted>], .., volumes: &[Volume])`, each volume Docker holds, and `Steps { prepared, wanted,
+//!   pooled, cleared }`, a pooler's change in `pooled`, which runs once every server of `wanted` is ready
 //! - `Change::CreateVolume { name: String, body: VolumeCreateRequest }`, the body naming no volume, as `Update` holds its container's name
+//! - `published(observed: &[ContainerInspectResponse]) -> BTreeSet<u16>`, each loopback port a held container publishes
 //!
-//! Expected values are literals of decisions 213, 214, 216, 254, 259 to 270, 284, 360 to 362, 378, 449, 457 to 460, 482 with 512, 494, and 524
-//! of `DESIGN.md` section 16, row 08 of its section 08.2 table of kept things, and finding 4.3 of `research/behind/docker-api-150-newest.md`,
-//! each hash computed by hand over RFC 8785 bytes. Owed elsewhere: the files a part's containers read at their first start, the bind of a kept
-//! port before a create, and the port Docker drew, read back, all the driver's (slice S6); the shares on a part (slices S7 to S9); and the
-//! instance's name, which the caller derives under decision 270 (slice S2).
+//! Expected values are literals of decisions 213, 214, 216, 254, 259 to 270, 284, 360 to 362, 378, 435, 449, 452, 457 to 460, 482, 494, 509, and 524
+//! of `DESIGN.md` section 16, the digests of `crates/catalog/src/postgres.pin` as trial 38 built them, row 08 of its section 08.2 table of kept
+//! things, and finding 4.3 of `research/behind/docker-api-150-newest.md`, each hash computed by hand over RFC 8785 bytes, and decision 360 as slice
+//! S6 amends it: the store draws a part's every port before its first create, so each create sends one body. Owed elsewhere: the bind of a kept port
+//! and the draw of a new one, the store's (`store.rs`), and the upload, the volume's create, and the port reached, Docker's
+//! (`live-tests/tests/parts_start_under_up.rs`); the shares on a part (slices S7 to S9); and the instance's name, which the caller derives under
+//! decision 270 (slice S2).
 
-use core::iter;
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard_stubs::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HealthConfig, HostConfig, Mount, MountType, Network, NetworkingConfig, PortBinding, RestartPolicy,
-    RestartPolicyNameEnum, VolumeCreateRequest,
+    RestartPolicyNameEnum, Volume, VolumeCreateRequest,
 };
 use nonempty_collections::{NEVec, nebts, nev};
 use rstest::rstest;
 use secrecy::SecretString;
-use zirbana_catalog::{Category, Machine, Member, machine};
+use zirbana_catalog::{Category, Machine, Member, Server, Upload, machine};
 use zirbana_document::Container;
-use zirbana_planner::docker::{Change, PartError, Steps, Wanted, network, part, planned};
+use zirbana_planner::docker::{Change, Daemon, HeldError, Holder, Image, PartError, Route, Steps, Store, Wanted, image, part, planned};
 use zirbana_resolver::Keep;
-use zirbana_types::{Generated, Kind, Name, Os, Refusal, Rule, Subject};
+use zirbana_types::{ExecProbe, Generated, Kind, Name, Os, Ready, Refusal, Rule, Subject};
 
-use crate::docker::{Failure, PIN, document, logs, resolved_of};
+use crate::docker::{Failure, PIN, document, logs, pulled, resolved_of};
 use crate::probe::{curl, split};
 
 /// The instance's generated password, 32 letters and digits (decision 286).
@@ -44,9 +55,9 @@ const ACCESS_KEY_ID: &str = "AK7m2Qx9Zr4Vt1Lp8Wc3Nb6Hd5Fs0Gy";
 const SECRET_ACCESS_KEY: &str = "Sk1n6Bm3Vc8Xz0Lk5Jh2Gf7Dd4Sa9Qw";
 const KEY_ENCRYPTION_KEY: &str = "3f9a0c47e1b25d86a4c0f17e93b2d58c6e0a1f4b7c29d83e5f60a7b1c4d92e08";
 
-/// Each member's pin as `crates/catalog/src/*.pin` writes it on 2026-11-24: PostgreSQL's stock image by the tag's digest until slice S1 (decision
-/// 512), and Valkey's on the GitHub Container Registry (decision 524).
-const POSTGRES: &str = "postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1";
+/// PostgreSQL's image on an amd64 Docker of the containerd store: its manifest digest of `linux/amd64` in `postgres.pin`, which a build from
+/// nothing reached twice (trial 38, decision 482); and Valkey's pin on the GitHub Container Registry (decision 524).
+const POSTGRES: &str = "sha256:477d306013f6107dbea66ea3f203172e5154822d3e8b7c9964e6b299a9339bfb";
 const VALKEY: &str = "ghcr.io/valkey-io/valkey:9.2.0@sha256:1c2b25b09f354c66fe994733acdf12fcfd4bdf6f3bd92b88a93a70378d884056";
 
 /// What the store keeps for one instance: a secret of every word, each of its own text.
@@ -57,22 +68,39 @@ fn kept() -> BTreeMap<Generated, SecretString> {
         .collect()
 }
 
-/// The containers of instance `instance` of a member in a category of backend `tools` on Linux, beside these declared containers of `local`,
-/// under the loopback ports the store kept by container port.
+/// An amd64 Docker of the containerd image store, Docker 29's default for a new install.
+fn amd64() -> Daemon { Daemon { platform: "linux/amd64".to_owned(), store: Store::Containerd } }
+
+/// The routes of PostgreSQL's image of `platform` at its manifest digest: each repository of decision 509 in order, then a build on the pin's base
+/// under its epoch, tagged as the first repository (decision 482).
+fn built_routes(platform: &str, manifest: &str) -> NEVec<Route> {
+    let build = Route::Build {
+        dockerfile: include_str!("../../crates/catalog/src/postgres.Dockerfile"),
+        base: "postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
+        platform: platform.to_owned(),
+        epoch: 1_795_573_162,
+        tag: "ghcr.io/bsamiee/zirbana-postgres:19",
+    };
+    nev![Route::Registry(format!("ghcr.io/bsamiee/zirbana-postgres:19@{manifest}")), Route::Registry(format!("docker.io/bsamiee/zirbana-postgres:19@{manifest}")), build]
+}
+
+/// The containers of instance `instance` of a member in a category of backend `tools` on an amd64 Linux, beside these declared containers of
+/// `local`, under the loopback ports the store kept by container port.
 fn planned_part(category: Category, member: Member, instance: &str, ports: &[(u16, u16)], containers: &[Container<Keep>]) -> Result<Machine<Wanted>, Failure> {
     let instance = Name::try_new(instance)?;
     let machine = machine(category, member, &instance, &kept()).ok_or(Failure::Unformed)?;
-    Ok(part(&Name::try_new("tools")?, &instance, member, machine, &ports.iter().copied().collect(), containers, Os::Linux)?)
+    Ok(part(&Name::try_new("tools")?, &instance, &image(member, &amd64())?, machine, &ports.iter().copied().collect(), containers, Os::Linux)?)
 }
 
-/// Each refusal of the part `planned_part` plans with no port kept, or none where it plans one.
+/// Each refusal of the part `planned_part` plans with a port kept for each container port of every member, or none where it plans one.
 fn refused_of(category: Category, member: Member, instance: &str, containers: &[Container<Keep>]) -> Result<Option<NEVec<Refusal>>, Failure> {
+    let ports = [(5432, 49153), (6432, 49154), (6379, 49155), (8333, 49160)].into_iter().collect();
     let instance = Name::try_new(instance)?;
     let machine = machine(category, member, &instance, &kept()).ok_or(Failure::Unformed)?;
-    match part(&Name::try_new("tools")?, &instance, member, machine, &BTreeMap::new(), containers, Os::Linux) {
+    match part(&Name::try_new("tools")?, &instance, &image(member, &amd64())?, machine, &ports, containers, Os::Linux) {
         Ok(Machine { server: _, pooler: _ }) => Ok(None),
         Err(PartError::Refused(refused)) => Ok(Some(refused)),
-        Err(PartError::Hash(source)) => Err(source.into()),
+        Err(failed @ (PartError::Unported { container: _, port: _ } | PartError::Unbuilt { platform: _ } | PartError::Pin(_) | PartError::Hash(_))) => Err(failed.into()),
     }
 }
 
@@ -158,9 +186,9 @@ fn postgresql_server_reaches_docker_with_its_password_its_volume_and_its_kept_po
     //   '"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","pg_isready","--host=127.0.0.1","--port=5432"],"Timeout":5000000000},' \
     //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.postgres","Target":"/var/lib/postgresql","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
-    //   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}},"Image":"postgres:19@sha256:aaa10f7b…a4d1",' \
+    //   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}},"Image":"sha256:477d3060…9bfb",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["postgres"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "155be6736fab03b48415e2773daafb0cfbcda81e6dcd17a5878be2c05a07d006";
+    let hash = "fde694563111ff04fd86fcd6cff3936c9d7fc137216c3ce96240d78e4fc2c694";
     let want = Wanted {
         name: "zirbana.tools.local.postgres".to_owned(),
         body: ContainerCreateBody {
@@ -193,12 +221,42 @@ fn postgresql_server_reaches_docker_with_its_password_its_volume_and_its_kept_po
         },
         started: true,
         helper: None,
+        uploads: Vec::new(),
+        routes: built_routes("linux/amd64", POSTGRES),
     };
-    // DESIGN [213] and [270]: named and aliased by its instance; [482] with [512]: the member's pin as written; [268] and [259]: its command and
+    // DESIGN [213] and [270]: named and aliased by its instance; [482]: created from the manifest digest of this Docker's platform, pulled from
+    // GHCR, then Docker Hub, then built (decision 509); [268] and [259]: its command and
     // its `pg_isready` as a health check; [378]: the image's own `SIGINT`; section 08.2 row 08: `'manual'`, `'never'`, and ephemeral, which `up`
     // starts; [457]: its volume at the image's `VOLUME`; [254], [284], and [360]: 5432 on loopback at the kept port, in the hash (gap 04.5[04]).
     let part = planned_part(Category::RelationalDatabase, Member::Postgres, "postgres", &[(5432, 49153), (6432, 49154)], &[])?;
     assert_eq!(part.server, want, "the server of `postgres`");
+    Ok(())
+}
+
+/// Decision 482: a part of this repository's image is created from the digest its Docker's store names the image of its platform by, the
+/// manifest's on the containerd store and the config's on the graph driver's, and pulled by the manifest's from GHCR, then Docker Hub, then
+/// built, each digest as `postgres.pin` holds it from trial 38's builds.
+#[rstest]
+#[case::arm64_containerd("linux/arm64", Store::Containerd, "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973")]
+#[case::arm64_graph("linux/arm64", Store::Graph, "sha256:fd8075535a23464fca471e89970793048736a2d3305836c4e7d51ca1534cbea9")]
+#[case::amd64_graph("linux/amd64", Store::Graph, "sha256:6fc7c8baf200032a8a6f3b47902ca2516bdca1a396e9dd6018c82ad9c23fe727")]
+fn postgresql_image_is_the_digest_its_dockers_store_names_its_platforms_image_by(#[case] platform: &str, #[case] store: Store, #[case] id: &str) -> Result<(), Failure> {
+    let manifest = match platform {
+        "linux/arm64" => "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973",
+        _ => POSTGRES,
+    };
+    let want = Image { name: id.to_owned(), digest: id.to_owned(), routes: built_routes(platform, manifest) };
+    assert_eq!(image(Member::Postgres, &Daemon { platform: platform.to_owned(), store })?, want, "{platform} on {store:?}");
+    Ok(())
+}
+
+/// Decisions 201 and 482: the catalog builds its image for amd64 and arm64 alone, so a part on a Docker of another platform is refused naming it,
+/// where a member whose project publishes its image takes that reference on any platform (decision 524).
+#[test]
+fn part_on_a_platform_the_pin_builds_no_image_of_is_refused_naming_it() -> Result<(), Failure> {
+    let riscv = Daemon { platform: "linux/riscv64".to_owned(), store: Store::Containerd };
+    assert_matches!(image(Member::Postgres, &riscv), Err(PartError::Unbuilt { platform }) if platform == "linux/riscv64", "PostgreSQL on riscv64");
+    assert_eq!(image(Member::Valkey, &riscv)?, Image { name: VALKEY.to_owned(), digest: digest(VALKEY).to_owned(), routes: nev![Route::Registry(VALKEY.to_owned())] }, "Valkey on riscv64");
     Ok(())
 }
 
@@ -208,10 +266,10 @@ fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result
     const LOOP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";
     // printf '%s' '{"Cmd":["pgbouncer","/etc/pgbouncer/pgbouncer.ini"],"ExposedPorts":{"6432/tcp":{}},"HostConfig":{"AutoRemove":true,' \
     //   '"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local",' \
-    //   '"PortBindings":{"6432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49154"}]}},"Image":"postgres:19@sha256:aaa10f7b…a4d1",' \
+    //   '"PortBindings":{"6432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49154"}]}},"Image":"sha256:477d3060…9bfb",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["postgres-pgbouncer"]}}},"StopTimeout":10,"User":"postgres"}' \
     //   | shasum -a 256
-    let hash = "6d7d8873b6f8c59796a0ac4c35245845d9641a5fac523a51890a94c608b9b924";
+    let hash = "36168fdb98d6a2d7d33ee1e3b9386c013205316aa7e81cb788d01ba9285711eb";
     let body = ContainerCreateBody {
         image: Some(POSTGRES.to_owned()),
         cmd: Some(vec!["pgbouncer".to_owned(), "/etc/pgbouncer/pgbouncer.ini".to_owned()]),
@@ -230,23 +288,37 @@ fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result
         host_config: Some(HostConfig { network_mode: Some("container:zirbana.tools.local.postgres-pgbouncer".to_owned()), log_config: Some(logs()), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
+    // Gap 04.3[15] of the plan, as decision 494 states them: the fallback to the server's alias and the instance's password in plain text, each
+    // file owned by `postgres` of the image, uid and gid 999, which decision 452 uploads before the first start.
+    let ini = concat!(
+        "[databases]\n* = host=postgres port=5432\n\n",
+        "[pgbouncer]\nlisten_addr = *\nauth_type = scram-sha-256\nauth_file = /etc/pgbouncer/userlist.txt\nauth_user = postgres\npool_mode = transaction\n",
+        "ignore_startup_parameters = extra_float_digits\n",
+    );
+    let uploads = vec![
+        Upload { path: "/etc/pgbouncer/pgbouncer.ini", uid: 999, gid: 999, bytes: ini.as_bytes().to_vec().into() },
+        Upload { path: "/etc/pgbouncer/userlist.txt", uid: 999, gid: 999, bytes: format!("\"postgres\" \"{PASSWORD}\"\n").into_bytes().into() },
+    ];
     // DESIGN [269] and [494]: the member's image, `pgbouncer` over its file as `postgres`, ready by `{ tcp: 6432 }`, which the helper probes since
     // `postgres:19` holds no client of it (decision 223); [460]: its name and alias; [360]: 6432 at its own kept port; no volume and no variable.
     let part = planned_part(Category::RelationalDatabase, Member::Postgres, "postgres", &[(5432, 49153), (6432, 49154)], &[])?;
-    assert_eq!(part.pooler, Some(Wanted { name: "zirbana.tools.local.postgres-pgbouncer".to_owned(), body, started: true, helper: Some(helper) }), "the pooler of `postgres`");
+    let want = Wanted { name: "zirbana.tools.local.postgres-pgbouncer".to_owned(), body, started: true, helper: Some(helper), uploads, routes: built_routes("linux/amd64", POSTGRES) };
+    assert_eq!(part.pooler, Some(want), "the pooler of `postgres`");
     Ok(())
 }
 
 #[test]
-fn valkey_cache_reaches_docker_with_no_host_port_where_the_store_kept_none() -> Result<(), Failure> {
+fn valkey_cache_reaches_docker_with_its_acl_file_and_its_kept_port() -> Result<(), Failure> {
     // printf '%s' '{"Cmd":["valkey-server","--aclfile","/data/users.acl","--dir","/data","--maxmemory","512mb","--maxmemory-policy","allkeys-lru",' \
     //   '"--save","","--appendonly","no"],"Env":["VALKEYCLI_AUTH=k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0"],"ExposedPorts":{"6379/tcp":{}},' \
     //   '"Healthcheck":{"Interval":30000000000,"Retries":3,"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","valkey-cli","-e","ping"],' \
     //   '"Timeout":5000000000},"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.valkey-cache","Target":"/data","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
-    //   '"PortBindings":{"6379/tcp":[{"HostIp":"127.0.0.1","HostPort":""}]}},"Image":"ghcr.io/valkey-io/valkey:9.2.0@sha256:1c2b25b0…4056",' \
+    //   '"PortBindings":{"6379/tcp":[{"HostIp":"127.0.0.1","HostPort":"49155"}]}},"Image":"ghcr.io/valkey-io/valkey:9.2.0@sha256:1c2b25b0…4056",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["valkey-cache"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "63139e5ec31261ebff05825a0cc5b9a13cb7ecc332617ede5db4a263e80ebea2";
+    let hash = "6e9255ae6da8b55a23e9e7f1599f1fe8765537cbb2280e69a7d1b41d7c3d04e7";
+    // The default user under `printf '%s' "$PASSWORD" | shasum -a 256`, owned by `valkey` of the image, uid and gid 999 (decisions 262 and 452).
+    let acl = "user default on #9f0a4b7e543c9cafd85b719bf7a989310a2902053ea6c7fcdad4600143cabede ~* &* +@all\n";
     let cmd = ["valkey-server", "--aclfile", "/data/users.acl", "--dir", "/data", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"];
     let want = Wanted {
         name: "zirbana.tools.local.valkey-cache".to_owned(),
@@ -259,16 +331,18 @@ fn valkey_cache_reaches_docker_with_no_host_port_where_the_store_kept_none() -> 
             stop_timeout: Some(10),
             labels: Some(held("valkey-cache", hash, digest(VALKEY))),
             networking_config: Some(aliased("valkey-cache")),
-            host_config: Some(hosted(Some(mounted("valkey-cache", "/data")), published("6379/tcp", ""))),
+            host_config: Some(hosted(Some(mounted("valkey-cache", "/data")), published("6379/tcp", "49155"))),
             ..ContainerCreateBody::default()
         },
         started: true,
         helper: None,
+        uploads: vec![Upload { path: "/data/users.acl", uid: 999, gid: 999, bytes: acl.as_bytes().to_vec().into() }],
+        routes: nev![Route::Registry(VALKEY.to_owned())],
     };
-    // DESIGN [260], [262], [263], and [524]; finding 4.3 and [360]: a binding of loopback with an empty `HostPort`, which Docker draws at the first
-    // start, never an empty list; Docker's own `SIGTERM`, since the image states none (gap 04.3[09]).
-    let part = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[], &[])?;
-    assert_eq!((part.server, part.pooler), (want, None), "the cache instance, its port never published");
+    // DESIGN [260], [262], [263], [452], and [524]; finding 4.3 and [360]: a binding of loopback at the kept port; Docker's own `SIGTERM`, since
+    // the image states none (gap 04.3[09]).
+    let part = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
+    assert_eq!((part.server, part.pooler), (want, None), "the cache instance and its ACL file");
     Ok(())
 }
 
@@ -300,7 +374,8 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
     let part = planned_part(Category::ObjectStorage, Member::Seaweedfs, "seaweedfs", &[(8333, 49160)], &[])?;
     // DESIGN [261], [265], [266], and [524]: its command and keys, no health check, and its `{ http: ':8333/healthz' }` probed by the helper of
     // decision 223 in its own namespace, as `wanted` probes a declared container (decision 408).
-    assert_eq!(Wanted { helper: None, ..part.server.clone() }, Wanted { name: "zirbana.tools.local.seaweedfs".to_owned(), body, started: true, helper: None }, "the server of `seaweedfs`");
+    let want = Wanted { name: "zirbana.tools.local.seaweedfs".to_owned(), body, started: true, helper: None, uploads: Vec::new(), routes: nev![Route::Registry(SEAWEEDFS.to_owned())] };
+    assert_eq!(Wanted { helper: None, ..part.server.clone() }, want, "the server of `seaweedfs`");
     let (beside, program, flags, url) = curl("60", "http://127.0.0.1:8333/healthz");
     let namespace = beside.host_config.map(|host| HostConfig { network_mode: Some("container:zirbana.tools.local.seaweedfs".to_owned()), ..host });
     assert_eq!(part.server.helper.as_ref().map(split), Some((ContainerCreateBody { host_config: namespace, ..beside }, program, flags, url)), "its helper");
@@ -308,11 +383,9 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
 }
 
 #[rstest]
-#[case::none_kept(&[], "")]
-#[case::its_own_kept(&[(6379, 49155)], "49155")]
-// A port another container port keeps is no port of this one.
-#[case::another_ports_kept(&[(5432, 49153)], "")]
-fn published_port_binds_loopback_at_the_port_the_store_kept_for_it_or_lets_docker_draw_one(#[case] ports: &[(u16, u16)], #[case] host: &str) -> Result<(), Failure> {
+#[case::its_own(&[(6379, 49155)], "49155")]
+#[case::beside_another_container_ports(&[(5432, 49153), (6379, 49170)], "49170")]
+fn published_port_binds_loopback_at_the_port_the_store_kept_for_it(#[case] ports: &[(u16, u16)], #[case] host: &str) -> Result<(), Failure> {
     let part = planned_part(Category::Cache, Member::Valkey, "valkey-cache", ports, &[])?;
     let host_config = part.server.body.host_config.clone().unwrap_or_default();
     // DESIGN [254], [284], and [360], finding 4.3: one binding of `127.0.0.1` and `HostPort` stated, and the container port exposed beside it.
@@ -320,13 +393,61 @@ fn published_port_binds_loopback_at_the_port_the_store_kept_for_it_or_lets_docke
     Ok(())
 }
 
-#[test]
-fn kept_port_reaches_the_config_hash() -> Result<(), Failure> {
-    let hash = |ports: &[(u16, u16)]| -> Result<Option<String>, Failure> {
-        Ok(planned_part(Category::Cache, Member::Valkey, "valkey-cache", ports, &[])?.server.body.labels.and_then(|labels| labels.get("zirbana.config-hash").cloned()))
-    };
+#[rstest]
+#[case::none_kept(Category::Cache, Member::Valkey, "valkey-cache", &[], "valkey-cache", 6379)]
+#[case::another_ports_alone(Category::Cache, Member::Valkey, "valkey-cache", &[(5432, 49153)], "valkey-cache", 6379)]
+#[case::the_poolers_lacked(Category::RelationalDatabase, Member::Postgres, "postgres", &[(5432, 49153)], "postgres-pgbouncer", 6432)]
+fn container_port_the_store_kept_no_loopback_port_for_refuses_the_part(
+    #[case] category: Category,
+    #[case] member: Member,
+    #[case] instance: &str,
+    #[case] ports: &[(u16, u16)],
+    #[case] container: &str,
+    #[case] port: u16,
+) {
+    // DESIGN [360] as slice S6 amends it: the store draws every port before a part's first create, so a create with no `HostPort` is never sent.
+    assert_matches!(
+        planned_part(category, member, instance, ports, &[]),
+        Err(Failure::Part(PartError::Unported { container: refused, port: unported })) if refused.to_string() == container && unported.get() == port,
+        "ports kept: {ports:?}"
+    );
+}
+
+#[rstest]
+// The body of `valkey_cache_reaches_docker_with_its_acl_file_and_its_kept_port` with each `HostPort`, under `shasum -a 256`.
+#[case::first(49155, "6e9255ae6da8b55a23e9e7f1599f1fe8765537cbb2280e69a7d1b41d7c3d04e7")]
+#[case::next(49156, "81c1c107f0e06642c1b492e08fe5b74b0c91b65267c76a774647b24110779726")]
+fn kept_port_reaches_the_config_hash(#[case] port: u16, #[case] hash: &str) -> Result<(), Failure> {
+    let part = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, port)], &[])?;
     // Gap 04.5[04] of the plan: the hash covers `HostPort`, since the store keeps the port and a later create sends the same body (decision 360).
-    assert_ne!(hash(&[])?, hash(&[(6379, 49155)])?, "no port kept against 49155 kept");
+    assert_eq!(part.server.body.labels.as_ref().and_then(|labels| labels.get("zirbana.config-hash")).map(String::as_str), Some(hash), "{port} kept");
+    Ok(())
+}
+
+#[test]
+fn part_on_a_mac_reaches_this_computer_through_its_guest_alone() -> Result<(), Failure> {
+    let instance = Name::try_new("valkey-cache")?;
+    let on = |system| -> Result<Wanted, Failure> {
+        let form = machine(Category::Cache, Member::Valkey, &instance, &kept()).ok_or(Failure::Unformed)?;
+        Ok(part(&Name::try_new("tools")?, &instance, &image(Member::Valkey, &amd64())?, form, &BTreeMap::from([(6379, 49155)]), &[], system)?.server)
+    };
+    let (linux, mac) = (on(Os::Linux)?, on(Os::Macos)?);
+    let host = |wanted: &Wanted| wanted.body.host_config.clone().unwrap_or_default();
+    // DESIGN [256]: `host-gateway` on Linux alone, since the guest's own file maps the name on a Mac, and every other field alike.
+    assert_eq!(host(&mac), HostConfig { extra_hosts: None, ..host(&linux) }, "the part's host config on a Mac");
+    Ok(())
+}
+
+#[test]
+fn part_whose_body_the_canonicalizer_refuses_fails_as_a_hash() -> Result<(), Failure> {
+    let instance = Name::try_new("valkey-cache")?;
+    let form = machine(Category::Cache, Member::Valkey, &instance, &kept()).ok_or(Failure::Unformed)?;
+    // 2^53 + 1 nanoseconds, which no double holds, as a start period (decisions 214 and 359): no member states one, so the catalog's form is
+    // written over by hand.
+    let within = serde_path_to_error::deserialize(serde_json::Value::from("104d 5h 59m 59s 254ms 740us 993ns"))?;
+    let form = Machine { server: Server { ready: Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within }), ..form.server }, ..form };
+    let refused = part(&Name::try_new("tools")?, &instance, &image(Member::Valkey, &amd64())?, form, &BTreeMap::from([(6379, 49155)]), &[], Os::Linux);
+    assert_matches!(refused, Err(PartError::Hash(error)) if error.classify() == serde_json::error::Category::Data, "a start period of 2^53 + 1 ns");
     Ok(())
 }
 
@@ -349,29 +470,38 @@ fn declared_container_under_a_name_of_a_part_refuses_the_part_naming_both(#[case
     Ok(())
 }
 
-#[test]
-fn declared_container_under_another_instances_name_refuses_nothing() -> Result<(), Failure> {
-    // DESIGN [449]: the names of `postgres` and its pooler belong to PostgreSQL's part alone.
-    let refused = refused_of(Category::Cache, Member::Valkey, "valkey-cache", &[declared("postgres")?, declared("postgres-pgbouncer")?])?;
-    assert_eq!(refused, None, "the cache beside `postgres` and `postgres-pgbouncer`");
+#[rstest]
+// DESIGN [449]: the names of `postgres` and its pooler belong to PostgreSQL's part alone.
+#[case::another_instances_names(Category::Cache, Member::Valkey, "valkey-cache", &["postgres", "postgres-pgbouncer"])]
+// DESIGN [213]: a name is equal or another, so one that begins or ends with a part's name takes none of its names.
+#[case::names_its_own_begin_or_end(Category::RelationalDatabase, Member::Postgres, "postgres", &["postgres-replica", "postgres-pgbouncer2", "pgbouncer"])]
+fn declared_container_under_no_name_of_a_part_refuses_nothing(#[case] category: Category, #[case] member: Member, #[case] instance: &str, #[case] names: &[&str]) -> Result<(), Failure> {
+    let containers = names.iter().map(|name| declared(name)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(refused_of(category, member, instance, &containers)?, None, "`{instance}` beside {names:?}");
     Ok(())
 }
 
-#[test]
-fn pooler_whose_name_passes_63_characters_is_refused() -> Result<(), Failure> {
-    // 54 letters and `-pgbouncer` make 64, past a name's 63 (decision 142's labels, `Rule::Name`).
-    let instance = "p".repeat(54);
-    let want = nev![Refusal::Value { rule: Rule::Name, found: format!("{instance}-pgbouncer") }];
-    assert_eq!(refused_of(Category::RelationalDatabase, Member::Postgres, &instance, &[])?, Some(want), "an instance of 54 letters");
+#[rstest]
+// 53 letters and `-pgbouncer` make 63, a name's longest (decision 92, `Rule::Name`).
+#[case::longest(53, None)]
+#[case::one_past(54, Some(format!("{}-pgbouncer", "p".repeat(54))))]
+fn pooler_name_holds_63_characters_and_one_past_is_refused(#[case] letters: usize, #[case] found: Option<String>) -> Result<(), Failure> {
+    let want = found.map(|found| nev![Refusal::Value { rule: Rule::Name, found }]);
+    assert_eq!(refused_of(Category::RelationalDatabase, Member::Postgres, &"p".repeat(letters), &[])?, want, "an instance of {letters} letters");
     Ok(())
 }
 
 // --- [STEPS]
 
+/// The volume Docker holds under a name of backend `tools`, labelled as the plan creates it, by its project and its instance's identity.
+fn held_volume(instance: &str) -> Volume {
+    let name = format!("container:{instance}");
+    Volume { name: format!("zirbana.tools.local.{instance}"), labels: labels([("zirbana.project", "tools.local"), ("zirbana.name", name.as_str())]), ..Volume::default() }
+}
+
 /// The steps of backend `tools` for these declared containers and parts over what Docker holds, each step sorted by name.
-fn steps(wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &[ContainerInspectResponse], networks: &[Network], volumes: &[&str]) -> Result<Steps, Failure> {
-    let volumes = volumes.iter().map(|volume| (*volume).to_owned()).collect::<BTreeSet<_>>();
-    let Steps { prepared, wanted, pooled, cleared } = planned(&Name::try_new("tools")?, wanted, parts, observed, networks, &[], &volumes).map_err(Failure::Held)?;
+fn steps(wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &[ContainerInspectResponse], networks: &[Network], volumes: &[Volume]) -> Result<Steps, Failure> {
+    let Steps { prepared, wanted, pooled, cleared } = planned(&Name::try_new("tools")?, wanted, parts, observed, networks, &[], volumes).map_err(Failure::Held)?;
     let sort = |changes: Vec<Change>| crate::docker::sorted(changes);
     Ok(Steps { prepared: sort(prepared), wanted: sort(wanted), pooled: sort(pooled), cleared: sort(cleared) })
 }
@@ -388,17 +518,18 @@ fn listed() -> Network { Network { name: Some("zirbana.tools.local".to_owned()),
 
 #[test]
 fn part_takes_its_volume_and_network_first_then_its_server_then_its_pooler() -> Result<(), Failure> {
-    let postgres = planned_part(Category::RelationalDatabase, Member::Postgres, "postgres", &[], &[])?;
+    let postgres = planned_part(Category::RelationalDatabase, Member::Postgres, "postgres", &[(5432, 49153), (6432, 49154)], &[])?;
     let pooler = postgres.pooler.clone().ok_or(Failure::Containers(1))?;
-    let pulls = [(POSTGRES, digest(POSTGRES)), (PIN, digest(PIN))].map(|(image, digest)| Change::Pull { image: image.to_owned(), digest: digest.to_owned() });
+    let own = Change::Pull(Image { name: POSTGRES.to_owned(), digest: POSTGRES.to_owned(), routes: built_routes("linux/amd64", POSTGRES) });
+    let pulls = [own, pulled(PIN, digest(PIN))];
     let want = Steps {
-        prepared: crate::docker::sorted(iter::chain(pulls, [Change::CreateNetwork(network(&Name::try_new("tools")?)), volume("postgres")]).collect()),
+        prepared: crate::docker::sorted(iter::chain(pulls, [Change::CreateNetwork(crate::docker::bridge("tools")), volume("postgres")]).collect()),
         wanted: vec![Change::Create(postgres.server.clone())],
         pooled: vec![Change::Create(pooler)],
         cleared: vec![],
     };
-    // DESIGN [460]: volume, network, server, its gate, `PgBouncer`, its gate; [457]: a volume change of its own; [217] and [223]: the member's pin
-    // and the helper that probes `PgBouncer`, each pulled once.
+    // DESIGN [460]: volume, network, server, its gate, `PgBouncer`, its gate; [457]: a volume change of its own; [482]: the member's image by its
+    // routes, once for both containers; [223]: the helper that probes `PgBouncer` at its pin.
     assert_eq!(steps(&[], &[postgres], &[], &[], &[])?, want, "`postgres` on a Docker holding nothing");
     Ok(())
 }
@@ -408,16 +539,33 @@ fn volume_docker_holds_is_kept_and_a_part_held_as_wanted_is_left() -> Result<(),
     let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
     let want = Steps { wanted: vec![Change::Unchanged { name: "zirbana.tools.local.valkey-cache".to_owned() }], ..Steps::default() };
     // DESIGN [216] and [270]: the engine never recreates a volume, and a second `up` finds its volume again by name.
-    let held = holding(&cache.server);
-    assert_eq!(steps(&[], &[cache], &[held], &[listed()], &["zirbana.tools.local.valkey-cache"])?, want, "the cache held");
+    let (held, other) = (holding(&cache.server), Volume { name: "zirbana.tools.local.old".to_owned(), ..Volume::default() });
+    // DESIGN [435]: a volume no wanted container mounts is no wanted name, whoever made it.
+    assert_eq!(steps(&[], &[cache], &[held], &[listed()], &[held_volume("valkey-cache"), other])?, want, "the cache held, beside a volume of no label");
+    Ok(())
+}
+
+#[rstest]
+#[case::unlabelled(&[])]
+#[case::another_projects(&[("zirbana.project", "shop.local"), ("zirbana.name", "container:valkey-cache")])]
+fn volume_of_a_wanted_name_held_outside_the_project_refuses_the_plan(#[case] held: &[(&str, &str)]) -> Result<(), Failure> {
+    let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
+    let volume = Volume { name: "zirbana.tools.local.valkey-cache".to_owned(), labels: held.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(), ..Volume::default() };
+    let want = NEVec::new(HeldError { name: "zirbana.tools.local.valkey-cache".to_owned(), holder: Holder::Volume });
+    // DESIGN section 13 and [435]: the engine mounts no data it did not make, and a volume holds no id but its name; [216]: its project label.
+    let refused = planned(&Name::try_new("tools")?, &[], &[cache], &[], &[listed()], &[], &[volume]);
+    assert_eq!(refused, Err(want), "volume labelled {held:?}");
+    // DESIGN [270]: the volume shares its container's name, so the words name a volume, which Docker never renames.
+    let words = "the name `zirbana.tools.local.valkey-cache` is held by a volume, which the engine did not make: remove it, and run again";
+    assert_eq!(refused.err().map(|refusals| refusals.first().to_string()).as_deref(), Some(words), "volume labelled {held:?}");
     Ok(())
 }
 
 #[test]
 fn declared_containers_and_parts_are_planned_alike_in_one_plan() -> Result<(), Failure> {
     let search = crate::docker::search("", Os::Linux)?;
-    let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[], &[])?;
-    let pulls = [("<image>", crate::docker::DIGEST), (VALKEY, digest(VALKEY))].map(|(image, digest)| Change::Pull { image: image.to_owned(), digest: digest.to_owned() });
+    let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
+    let pulls = [pulled("<image>", crate::docker::DIGEST), pulled(VALKEY, digest(VALKEY))];
     let want = Steps {
         prepared: crate::docker::sorted(iter::chain(pulls, [volume("valkey-cache")]).collect()),
         wanted: crate::docker::sorted(vec![Change::Create(search.clone()), Change::Create(cache.server.clone())]),
@@ -430,15 +578,47 @@ fn declared_containers_and_parts_are_planned_alike_in_one_plan() -> Result<(), F
 }
 
 #[rstest]
+#[case::neither_held(&[], &["valkey-cache", "valkey-stream"])]
+#[case::the_caches_held(&["valkey-cache"], &["valkey-stream"])]
+fn each_part_takes_the_volume_docker_lacks_of_its_own(#[case] held: &[&str], #[case] made: &[&str]) -> Result<(), Failure> {
+    let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
+    let stream = planned_part(Category::Stream, Member::Valkey, "valkey-stream", &[(6379, 49156)], &[])?;
+    let volumes = held.iter().map(|instance| held_volume(instance)).collect::<Vec<_>>();
+    let want = Steps {
+        prepared: iter::once(pulled(VALKEY, digest(VALKEY))).chain(made.iter().map(|instance| volume(instance))).collect(),
+        wanted: vec![Change::Create(cache.server.clone()), Change::Create(stream.server.clone())],
+        ..Steps::default()
+    };
+    // DESIGN [270] and [457]: a volume of each part's own, made where Docker holds none of its name, whichever other it holds; [217]: two parts of
+    // one image at one digest take one pull.
+    // Two parts outgrow the array clippy allows on the stack, so a vector holds them.
+    let parts = vec![cache, stream];
+    assert_eq!(steps(&[], &parts, &[], &[listed()], &volumes)?, want, "the cache and the stream, volumes held: {held:?}");
+    Ok(())
+}
+
+#[rstest]
 #[case::beside_a_declared_container(true)]
 #[case::alone(false)]
 fn apply_leaves_a_part_its_session_holds_and_the_network_it_joins(#[case] beside: bool) -> Result<(), Failure> {
-    let (search, cache) = (crate::docker::search("", Os::Linux)?, planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[], &[])?);
+    let (search, cache) = (crate::docker::search("", Os::Linux)?, planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?);
     let wanted = beside.then(|| search.clone()).into_iter().collect::<Vec<_>>();
     let observed = [holding(&search), holding(&cache.server)].into_iter().skip(usize::from(!beside)).collect::<Vec<_>>();
     let unchanged = beside.then(|| Change::Unchanged { name: search.name.clone() }).into_iter().collect();
     // DESIGN [458]: `apply` of `local` plans no part, and a container holding `zirbana.session` is no orphan; [380]: the network stays while a
     // container of the project joins it, since Docker refuses to remove one a container joins.
-    assert_eq!(steps(&wanted, &[], &observed, &[listed()], &["zirbana.tools.local.valkey-cache"])?, Steps { wanted: unchanged, ..Steps::default() }, "beside `search`: {beside}");
+    assert_eq!(steps(&wanted, &[], &observed, &[listed()], &[held_volume("valkey-cache")])?, Steps { wanted: unchanged, ..Steps::default() }, "beside `search`: {beside}");
+    Ok(())
+}
+
+#[test]
+fn ports_a_held_part_publishes_are_the_ports_the_store_keeps_free_of_a_bind() -> Result<(), Failure> {
+    let postgres = planned_part(Category::RelationalDatabase, Member::Postgres, "postgres", &[(5432, 49153), (6432, 49154)], &[])?;
+    let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
+    let pooler = postgres.pooler.as_ref().ok_or(Failure::Containers(1))?;
+    // A declared container that publishes nothing adds no port.
+    let held = [holding(&postgres.server), holding(pooler), holding(&cache.server), holding(&crate::docker::search("", Os::Linux)?)];
+    // DESIGN [459] as slice S6 amends it: a running part holds its own port, which a bind finds taken and no draw replaces.
+    assert_eq!(zirbana_planner::docker::published(&held), BTreeSet::from([49153, 49154, 49155]), "the server, its pooler, and the cache, held");
     Ok(())
 }

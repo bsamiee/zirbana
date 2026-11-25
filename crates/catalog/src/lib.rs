@@ -9,7 +9,8 @@
 use core::num::{NonZero, ParseIntError};
 use std::collections::BTreeMap;
 
-use secrecy::{SecretSlice, SecretString};
+use nonempty_collections::NEVec;
+use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
 use zirbana_types::{Command, Generated, Name, Ready};
 
 mod bases;
@@ -81,19 +82,6 @@ pub const fn interface(category: Category) -> Interface {
     Interface { instance, limit, properties }
 }
 
-/// The image a member's instance runs, by digest, as its pin file states it: one pin per product, so Valkey's serves a cache and a stream alike.
-#[must_use]
-pub const fn image(member: Member) -> &'static str {
-    match member {
-        Member::Postgres => include_str!("postgres.pin"),
-        Member::Valkey => include_str!("valkey.pin"),
-        Member::Seaweedfs => include_str!("seaweedfs.pin"),
-        Member::Rustfs => include_str!("rustfs.pin"),
-        Member::Traefik => include_str!("traefik.pin"),
-    }
-    .trim_ascii_end()
-}
-
 /// Each port an instance of a member listens on.
 ///
 /// An instance publishes them on its machine's private address where a process on another machine reaches it (decisions 258 and 528): its
@@ -109,22 +97,98 @@ pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
     }
 }
 
-/// The major a member's instance holds, the first number of its pin's tag, and the one major a writer's `major` names until the catalog keeps an
-/// image of an older one (decision 174 and DESIGN 06.7).
-///
-/// # Errors
-/// The text where the pin's tag opens with no whole number.
-pub fn major(member: Member) -> Result<NonZero<u16>, ParseIntError> {
-    let pin = image(member);
-    let reference = pin.split_once('@').map_or(pin, |(reference, _)| reference);
-    let tag = reference.rsplit_once(':').map_or(reference, |(_, tag)| tag);
-    tag.split_once('.').map_or(tag, |(major, _)| major).parse()
+/// The image a member's instance runs, as its pin file states it (decisions 482 and 524).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pin {
+    /// Its project's image, pulled from one registry and created by this reference, which names its index digest.
+    Published(&'static str),
+    /// This repository's image, built from the catalog's Dockerfile.
+    Built(Built),
 }
 
-/// Extensions no database of the member's image creates, each refused at planning by name (DESIGN 06.6 and decision 364).
+/// This repository's image of a member (decision 482).
 ///
-/// `timescaledb` and `pg_search` install on no PostgreSQL 19, and `pg_cron` enters no image (decision 319).
-pub const UNINSTALLABLE: [&str; 3] = ["timescaledb", "pg_search", "pg_cron"];
+/// It is pulled by its platform's manifest digest from each repository in turn, or built here from its Dockerfile on `base` under `epoch` as
+/// `SOURCE_DATE_EPOCH`, which reaches that same digest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Built {
+    /// Each repository it is published to at its tag, in the order a pull tries them: the GitHub Container Registry, then Docker Hub (decision 509).
+    #[serde(borrow)]
+    pub repositories: NEVec<&'static str>,
+    /// The image its Dockerfile is built on, by digest, which a build pulls first, since a build with no session pulls none.
+    pub base: &'static str,
+    /// The seconds since the epoch its files and history are written at.
+    pub epoch: u64,
+    /// Each platform it is built for, as Docker writes one, with its digests.
+    #[serde(borrow)]
+    pub platforms: BTreeMap<&'static str, Digests>,
+    /// The definition it is built from.
+    #[serde(skip, default = "postgres_dockerfile")]
+    pub dockerfile: &'static str,
+}
+
+/// The digests of one platform's image (decision 482).
+///
+/// Its manifest's names it on a pull and in the containerd image store, and its config's in Docker's graph-driver store, each store refusing
+/// the other's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Digests {
+    pub manifest: &'static str,
+    pub config: &'static str,
+}
+
+/// The definition of the PostgreSQL member's image (decision 443).
+const fn postgres_dockerfile() -> &'static str { include_str!("postgres.Dockerfile") }
+
+/// The pin of a member's image: one pin per product, so Valkey's serves a cache and a stream alike.
+///
+/// # Errors
+/// The decoder's, where `postgres.pin` holds no record of a built image.
+pub fn pin(member: Member) -> Result<Pin, serde_path_to_error::Error<serde_json::Error>> {
+    match member {
+        Member::Postgres => serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(include_str!("postgres.pin"))).map(Pin::Built),
+        Member::Valkey => Ok(Pin::Published(include_str!("valkey.pin").trim_ascii_end())),
+        Member::Seaweedfs => Ok(Pin::Published(include_str!("seaweedfs.pin").trim_ascii_end())),
+        Member::Rustfs => Ok(Pin::Published(include_str!("rustfs.pin").trim_ascii_end())),
+        Member::Traefik => Ok(Pin::Published(include_str!("traefik.pin").trim_ascii_end())),
+    }
+}
+
+/// What reading a member's major from its pin fails at.
+#[derive(Debug, thiserror::Error)]
+pub enum MajorError {
+    #[error(transparent)]
+    Pin(#[from] serde_path_to_error::Error<serde_json::Error>),
+    /// The text where the pin's tag opens with no whole number.
+    #[error(transparent)]
+    Tag(#[from] ParseIntError),
+}
+
+/// The major a member's instance holds, the first number of its pin's tag (decision 174 and DESIGN 06.7).
+///
+/// A built image's tag is its first repository's, and the major is the one a writer's `major` names until the catalog keeps an image of an
+/// older one.
+///
+/// # Errors
+/// The pin's, or the text where its tag opens with no whole number.
+pub fn major(member: Member) -> Result<NonZero<u16>, MajorError> {
+    let pinned = pin(member)?;
+    let reference = match &pinned {
+        Pin::Published(reference) => reference.split_once('@').map_or(*reference, |(reference, _)| reference),
+        Pin::Built(Built { repositories, base: _, epoch: _, platforms: _, dockerfile: _ }) => repositories.first(),
+    };
+    let tag = reference.rsplit_once(':').map_or(reference, |(_, tag)| tag);
+    Ok(tag.split_once('.').map_or(tag, |(major, _)| major).parse()?)
+}
+
+/// Whether a database of the PostgreSQL member's image creates the extension `name` (decisions 364 and 443).
+///
+/// It does for each name `pg_available_extension_versions` of the built image gives, as `postgres.extensions` lists them, and any other is
+/// refused at planning by name.
+#[must_use]
+pub fn creatable(name: &str) -> bool { include_str!("postgres.extensions").lines().any(|listed| listed == name) }
 
 /// Longest identifier PostgreSQL keeps, in bytes, past which it cuts a name in silence: the longest owner text of a named queue's request, whose
 /// login role takes that text (decisions 273 and 282).
@@ -158,12 +222,20 @@ pub struct Server {
 }
 
 /// A file put into a created container before its first start, owned by its image's user (decision 452).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Upload {
     pub path: &'static str,
     pub uid: u32,
     pub gid: u32,
     pub bytes: SecretSlice<u8>,
+}
+
+/// Two uploads are one where their path, owner, and bytes are, which `secrecy` compares for no secret of its own.
+impl PartialEq for Upload {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { path, uid, gid, bytes } = self;
+        (*path, *uid, *gid, bytes.expose_secret()) == (other.path, other.uid, other.gid, other.bytes.expose_secret())
+    }
 }
 
 /// Each member's `machine` form by the category it serves: the secrets its containers read, and its containers under the secrets the store kept.

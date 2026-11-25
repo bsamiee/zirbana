@@ -15,9 +15,11 @@
 //! (decision 286); a changed structure folder refused by comparing this hash (decision 337); a share retired once no app asks for it (decision
 //! 463); and the record on the disk after a crash, which a read-back cannot show (row 188 of `STANDARD.md` section 08).
 
+use core::net::Ipv4Addr;
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -28,15 +30,15 @@ use proptest::collection::{btree_map, btree_set};
 use proptest::option;
 use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::subsequence;
-use rand::SeedableRng as _;
 use rand::rngs::StdRng;
+use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::Value;
 use serde_json::error::Category::{Data, Syntax};
 use tokio::runtime::{Builder, Handle};
 use zirbana_catalog::{Category, Member, machine, secrets};
-use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, drawn, files, replaced, structure_hash, updated};
+use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, drawn, files, ported, structure_hash, updated};
 use zirbana_types::{Generated, Name, Refusal, read};
 
 /// The full golden record: one PostgreSQL instance holding every field of the record, each at a value that is not empty.
@@ -253,11 +255,17 @@ fn a_golden_record_reads_as_its_value(#[case] golden: &str, #[case] value: fn() 
 }
 
 #[test]
-fn a_record_printed_shows_no_secret_of_an_instance_or_a_share() -> Result<(), Failure> {
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What `Debug` prints is the behavior under test: no secret in it"))]
-    let printed = format!("{:?}", full()?);
-    let shown = [ONE, TWO, THREE].into_iter().filter(|secret| printed.contains(secret)).collect::<Vec<_>>();
-    assert!(shown.is_empty(), "shows {shown:?}: {printed}");
+fn a_record_printed_is_alike_whatever_secrets_it_holds() -> Result<(), Failure> {
+    // Decision 538: no secret shows in any form, its text, a digest, or an encoding, so two records apart in every secret alone print alike.
+    /// A second key-encryption key, by `secrets.token_hex(32)` once.
+    const OTHER_KEK: &str = "807a17f4de925ee096f0dcfbb2b94429ec79743b42fec70dc183324506702650";
+    let held = |[password, key, secret, role, migrator]: [&str; 5], kek: &str| {
+        let share = Share { secrets: [("portfolio", role), ("portfolio_owner", migrator)].map(|(word, text)| (word.to_owned(), text.into())).into(), structure: None };
+        let seaweedfs = [(Generated::AccessKeyId, key), (Generated::SecretAccessKey, secret), (Generated::KeyEncryptionKey, kek)];
+        record([("postgres", instance(&[(Generated::Password, password)], &[(5432, 49153)], &[("portfolio", share)])), ("seaweedfs", instance(&seaweedfs, &[(8333, 49156)], &[]))])
+    };
+    let printed = |texts, kek| held(texts, kek).map(|record| format!("{record:?}"));
+    assert_eq!(printed([ONE, TWO, THREE, FIVE, ONE], KEK)?, printed([TWO, THREE, FIVE, ONE, TWO], OTHER_KEK)?, "every secret of an instance and of a share apart");
     Ok(())
 }
 
@@ -379,18 +387,23 @@ fn a_record_lost_while_its_volume_holds_the_password_is_refused_naming_each_inst
     let parts = iter::zip(wanted, &kept).map(|(name, volume_name)| Ok(Part { instance: Name::try_new(*name)?, volume: volume_name, secrets: PASSWORD })).collect::<Result<Vec<_>, Refusal>>()?;
     let observed = volumes.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
     let want = lost.iter().map(|name| Ok(Lost { instance: Name::try_new(*name)?, volume: volume(name) })).collect::<Result<Vec<_>, Refusal>>()?;
-    let got = drawn(&Record::default(), &parts, &observed, StdRng::seed_from_u64(456));
+    let (mut random, mut control) = (StdRng::seed_from_u64(456), StdRng::seed_from_u64(456));
+    let got = drawn(&Record::default(), &parts, &observed, &mut random);
     assert_matches!(&got, Err(refused) if refused.len().get() == want.len() && want.iter().all(|refusal| refused.contains(refusal)), "decision 456, volumes {observed:?}, want {want:?}");
+    assert_eq!(random.random::<u64>(), control.random::<u64>(), "decision 456: nothing drawn from the random source");
     Ok(())
 }
 
 #[test]
-fn a_lost_record_is_told_naming_each_instance_and_its_volume() -> Result<(), Refusal> {
-    let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: "data-one".to_owned() }, Lost { instance: Name::try_new("valkey-cache")?, volume: "data-two".to_owned() }];
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What the refusal tells a person is the behavior under test: each name in it"))]
+fn a_lost_secret_is_told_naming_each_instance_and_its_volume() -> Result<(), Refusal> {
+    // Decision 456 as amended: a record that holds an instance but lacks one secret it reads is lost alike, so the refusal claims no missing
+    // record and no password, and names each instance and its volume, one line each.
+    let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: "data-one".to_owned() }, Lost { instance: Name::try_new("seaweedfs")?, volume: "data-two".to_owned() }];
     let told = StoreError::Lost(lost).to_string();
-    let unnamed = ["postgres", "data-one", "valkey-cache", "data-two"].into_iter().filter(|name| !told.contains(name)).collect::<Vec<_>>();
-    assert!(unnamed.is_empty(), "decision 456 names each instance and its volume, and {told:?} lacks {unnamed:?}");
+    let want = "the store lacks a secret `postgres` reads, and its volume `data-one` may hold data written under it
+the store lacks a secret `seaweedfs` reads, and its volume `data-two` may hold data written under it
+";
+    assert_eq!(told, want, "decision 456");
     Ok(())
 }
 
@@ -432,30 +445,44 @@ fn drawn_secrets_hold_digits_and_letters_of_both_cases() -> Result<(), Failure> 
     Ok(())
 }
 
+/// A loopback port no process holds at this instant, which the system drew for a listener that closed.
+fn free() -> io::Result<u16> { Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port()) }
+
+/// Whether a bind of `127.0.0.1:<port>` takes the port now.
+fn bindable(port: u16) -> bool { TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() }
+
 #[test]
-fn no_kept_port_before_a_first_start_leaves_nothing_to_replace() -> Result<(), Failure> {
+fn each_wanted_port_with_none_kept_is_drawn_free_and_apart() -> Result<(), Failure> {
     let unstarted = unstarted()?;
-    let (kept, named) = replaced(&unstarted, &BTreeSet::from([49153]));
-    assert_eq!((plains(&kept), named), (plains(&unstarted), BTreeSet::new()), "decision 360: Docker draws the first port");
+    let (postgres, cache) = (Name::try_new("postgres")?, Name::try_new("valkey-cache")?);
+    let wanted = [(&postgres, 5432), (&postgres, 6432), (&cache, 6379)];
+    let (kept, named) = ported(&unstarted, wanted, &BTreeSet::new())?;
+    let drawn = wanted.map(|(instance, port)| kept.instances.get(instance).and_then(|held| held.ports.get(&port)).copied()).into_iter().collect::<Option<BTreeSet<_>>>();
+    // DESIGN [360] as slice S6 amends it: each port is drawn before the first create, three ports for three container ports, each one a bind takes.
+    assert_eq!(drawn.as_ref().map(|ports| (ports.len(), ports.iter().all(|port| bindable(*port)))), Some((3, true)), "ports drawn: {drawn:?}");
+    let unported = |record: &Record| plains(record).into_iter().map(|(name, (secrets, _, shares))| (name, secrets, shares)).collect::<Vec<_>>();
+    assert_eq!((unported(&kept), named), (unported(&unstarted), BTreeSet::new()), "every secret kept, `seaweedfs` untouched, and nothing replaced");
     Ok(())
 }
 
 #[rstest]
-#[case::every_kept_port_free(&[], &[(5432, 49153), (6432, 49154)], &[(6379, 49155)], &[])]
-#[case::a_taken_port_no_part_kept(&[51000], &[(5432, 49153), (6432, 49154)], &[(6379, 49155)], &[])]
-#[case::the_server_s(&[49153], &[(6432, 49154)], &[(6379, 49155)], &[("postgres", 5432, 49153)])]
-#[case::the_pooler_s(&[49154], &[(5432, 49153)], &[(6379, 49155)], &[("postgres", 6432, 49154)])]
-#[case::the_cache_s(&[49155], &[(5432, 49153), (6432, 49154)], &[], &[("valkey-cache", 6379, 49155)])]
-#[case::two_at_once(&[49153, 49155, 51000], &[(6432, 49154)], &[], &[("postgres", 5432, 49153), ("valkey-cache", 6379, 49155)])]
-fn a_kept_port_another_process_holds_leaves_the_record_and_is_named_replaced(
-    #[case] taken: &[u16],
-    #[case] postgres: &[(u16, u16)],
-    #[case] cache: &[(u16, u16)],
-    #[case] named: &[(&str, u16, u16)],
-) -> Result<(), Failure> {
-    let want = named.iter().map(|(instance, port, was)| Ok(Replaced { instance: Name::try_new(*instance)?, port: *port, was: *was })).collect::<Result<BTreeSet<_>, Refusal>>()?;
-    let (kept, replaced) = replaced(&started(&[(5432, 49153), (6432, 49154)], &[(6379, 49155)])?, &taken.iter().copied().collect());
-    assert_eq!((plains(&kept), replaced), (plains(&started(postgres, cache)?), want), "decisions 332, 360, and 459: taken {taken:?}, every secret and share kept");
+#[case::free(false, false, true, false)]
+#[case::taken_by_another_process(true, false, true, true)]
+#[case::taken_by_a_container_of_the_project(true, true, true, false)]
+#[case::taken_and_of_an_instance_no_command_wants(true, false, false, false)]
+fn a_kept_port_stays_unless_another_process_holds_it_and_its_instance_is_wanted(#[case] bound: bool, #[case] published: bool, #[case] wanted: bool, #[case] replaced: bool) -> Result<(), Failure> {
+    let was = free()?;
+    let holder = bound.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, was))).transpose()?;
+    let (postgres, cache) = (Name::try_new("postgres")?, Name::try_new("valkey-cache")?);
+    let wanted = if wanted { (&postgres, 5432) } else { (&cache, 6379) };
+    let (kept, named) = ported(&started(&[(5432, was)], &[])?, [wanted], &published.then_some(was).into_iter().collect())?;
+    drop(holder);
+    let now = kept.instances.get(&postgres).and_then(|instance| instance.ports.get(&5432)).copied().ok_or_else(|| Failure::Missing(postgres.clone()))?;
+    let want = replaced.then(|| Replaced { instance: postgres.clone(), port: 5432, was }).into_iter().collect::<BTreeSet<_>>();
+    // DESIGN [332], [360], and [459] as slice S6 amends them: a kept port stays while it is free or a running part of the project holds it, and
+    // another process's port is drawn again and named; an instance no command wants is never bound.
+    assert_eq!((now == was, named), (!replaced, want), "kept {was}, bound {bound}, published {published}");
+    assert!(now == was || bindable(now), "the port drawn in place of {was}, {now}, is free");
     Ok(())
 }
 

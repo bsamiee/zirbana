@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCreateRequest};
+use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCreateRequest, VolumeCreateRequest};
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
@@ -76,13 +76,22 @@ fn a_plan_on_a_mac_whose_guest_does_not_run_starts_it_and_plans_its_containers_o
 
 #[test]
 fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_takes() -> serde_json::Result<()> {
+    // A part's image of this repository, by its repositories in order and then a build (decision 482), whose Dockerfile no line prints.
+    const GHCR: &str = "ghcr.io/bsamiee/zirbana-postgres:19";
+    const MEMBER: &str = "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973";
     // A wanted container of this name, whose body no line prints.
-    let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, helper: None };
+    let wanted =
+        |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, helper: None, uploads: Vec::new(), routes: nev![docker::Route::Registry(String::new())] };
     let network = NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() };
+    let build = docker::Route::Build { dockerfile: "", base: "postgres:19@sha256:aa", platform: "linux/arm64".to_owned(), epoch: 1, tag: "ghcr.io/bsamiee/zirbana-postgres:19" };
+    let member_routes =
+        nev![docker::Route::Registry(format!("ghcr.io/bsamiee/zirbana-postgres:19@{MEMBER}")), docker::Route::Registry(format!("docker.io/bsamiee/zirbana-postgres:19@{MEMBER}")), build];
     let containers = Steps {
         prepared: vec![
-            docker::Change::Pull { image: "busybox:1.37.0".to_owned(), digest: format!("sha256:{}", "7".repeat(64)) },
+            docker::Change::Pull(docker::Image { name: "busybox:1.37.0".to_owned(), digest: format!("sha256:{}", "7".repeat(64)), routes: nev![docker::Route::Registry("busybox:1.37.0".to_owned())] }),
+            docker::Change::Pull(docker::Image { name: MEMBER.to_owned(), digest: MEMBER.to_owned(), routes: member_routes }),
             docker::Change::CreateNetwork(network),
+            docker::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: VolumeCreateRequest::default() },
             docker::Change::Remove { name: "zirbana.tools.local.old".to_owned() },
         ],
         wanted: vec![
@@ -91,7 +100,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
             docker::Change::Update { name: "zirbana.tools.local.queue".to_owned(), body: ContainerUpdateBody::default() },
             docker::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
         ],
-        pooled: vec![],
+        pooled: vec![docker::Change::Create(wanted("zirbana.tools.local.postgres-pgbouncer"))],
         cleared: vec![docker::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned() }],
     };
     let daemons = vec![
@@ -106,12 +115,17 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         "engine 1.4.2: unchanged\n",
         "timer zirbana.tend: unchanged\n",
         "image busybox:1.37.0: pull\n",
+        "image ghcr.io/bsamiee/zirbana-postgres:19@sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973, ",
+        "docker.io/bsamiee/zirbana-postgres:19@sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973, ",
+        "a build of ghcr.io/bsamiee/zirbana-postgres:19 for linux/arm64: pull\n",
         "network zirbana.tools.local: create\n",
+        "volume zirbana.tools.local.postgres: create\n",
         "container zirbana.tools.local.old: remove\n",
         "container zirbana.tools.local.search: create\n",
         "container zirbana.tools.local.cache: recreate\n",
         "container zirbana.tools.local.queue: update\n",
         "container zirbana.tools.local.mail: unchanged\n",
+        "container zirbana.tools.local.postgres-pgbouncer: create\n",
         "network zirbana.tools.other: remove\n",
         "daemon zirbana.tools.local.sync: remove\n",
         "daemon zirbana.tools.local.sync: load\n",
@@ -119,7 +133,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         "daemon zirbana.tools.local.backfill: write\n",
         "daemon zirbana.tools.local.exporter: unchanged\n",
     );
-    assert_eq!(plan.to_string(), text, "decisions 399, 400, and 405: a computer with no guest prints no guest's line, and every change in the order of its steps");
+    assert_eq!(plan.to_string(), text, "decisions 399, 400, 405, 457, 460, and 482: a computer with no guest prints no guest's line, and every change in the order of its steps");
     let row = |thing: &str, name: &str, change: &str| json!({ "thing": thing, "name": name, "change": change });
     let rows = json!({
         "engine": unchanged_rows(),
@@ -127,12 +141,15 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         "restarted": [],
         "containers": [
             row("image", "busybox:1.37.0", "pull"),
+            row("image", &format!("{GHCR}@{MEMBER}, docker.io/bsamiee/zirbana-postgres:19@{MEMBER}, a build of {GHCR} for linux/arm64"), "pull"),
             row("network", "zirbana.tools.local", "create"),
+            row("volume", "zirbana.tools.local.postgres", "create"),
             row("container", "zirbana.tools.local.old", "remove"),
             row("container", "zirbana.tools.local.search", "create"),
             row("container", "zirbana.tools.local.cache", "recreate"),
             row("container", "zirbana.tools.local.queue", "update"),
             row("container", "zirbana.tools.local.mail", "unchanged"),
+            row("container", "zirbana.tools.local.postgres-pgbouncer", "create"),
             row("network", "zirbana.tools.other", "remove"),
         ],
         "daemons": [

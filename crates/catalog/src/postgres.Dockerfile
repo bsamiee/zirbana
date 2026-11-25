@@ -1,12 +1,14 @@
-# The PostgreSQL member's image (decisions 201, 443, and 482): the pinned `postgres:19`, PGDG's packages at the versions below, and pgmq's
-# files, built through Docker's quiet `/build` to one digest under `SOURCE_DATE_EPOCH`, `rewrite-timestamp`, and OCI media types.
+# The PostgreSQL member's image (decisions 201, 443, and 482): `postgres:19` at the digest `postgres.pin` names as `base`, PGDG's packages at
+# the versions below, and pgmq's files, built through Docker's quiet `/build` to one digest under the pin's `SOURCE_DATE_EPOCH`,
+# `rewrite-timestamp`, and OCI media types.
+ARG BASE
 
 # pgmq is SQL alone and PGDG builds no package of it for 19 (decision 323): its tag's tree, fetched by Git and refused where the tag's commit
 # is another.
 FROM scratch AS pgmq
 ADD https://github.com/pgmq/pgmq.git?ref=v1.13.2&checksum=51468f6ba2afeb4a4a9a67e9a532f37b590a0929 /
 
-FROM postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1
+FROM ${BASE}
 
 # Debian comes from the dated snapshot the base names in a comment of its own sources, so a newer base moves it, and PGDG from its archive,
 # which keeps every version it published, each package and each PGDG dependency named at its version: pg_partman 5.5.1 (decision 318),

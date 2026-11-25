@@ -11,7 +11,6 @@
 
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;
 
@@ -85,14 +84,14 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
             target_os = "macos" => Os::Macos,
             _ => Os::Linux,
         };
-        let (held, networks, listed) = observed(&docker, &document.backend).await?;
+        let (held, networks, listed, volumes) = observed(&docker, &document.backend).await?;
         let pulled = digest(&docker, BASE).await?;
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
         let wanted = containers
             .iter()
             .map(|container| Ok(wanted(&document.backend, container, ContainerCreateBody::default(), system, &pulled, carried(&document.backend, container, &held, now)?)?))
             .collect::<Result<Vec<_>, Unrenewed>>()?;
-        let steps = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &BTreeSet::new()).map_err(Unrenewed::Held)?;
+        let steps = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unrenewed::Held)?;
         applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
     };
     // The `zirbana.deadline` label of the container `search`.
@@ -134,7 +133,7 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         // A changed variable recreates the container ten minutes on (decision 213).
         apply(&local(r#""EXTRA":"1""#)?, created.checked_add(10.minutes())?).await?;
         let relabelled = labelled().await?;
-        let (_, _, listed) = observed(&docker, &local("")?.backend).await?;
+        let (_, _, listed, _) = observed(&docker, &local("")?.backend).await?;
         let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|name| name == &format!("/{NAME}"))).ok_or(Unrenewed::Unlisted)?;
         let first = renewed(&docker, &file, &container, relabelled, created.checked_add(20.minutes())?).await?;
         pinged("24", "1400").await?;

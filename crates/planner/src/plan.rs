@@ -130,8 +130,9 @@ struct Row<'plan> {
     said: Said<'plan>,
 }
 
-/// The rows of a plan: of `local`, what its guest needs with each container its restart stops, the engine's copy and its timer, each change of its containers in the order of their
-/// steps, and each change of its daemons; of a named environment, each container, daemon, instance, and process it runs.
+/// The rows of a plan: of `local`, what its guest needs with each container its restart stops, the engine's copy and its timer, each change of
+/// its containers in the order of their steps, and each change of its daemons; of a named environment, each container, daemon, instance, and
+/// process it runs.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Rows<'plan> {
@@ -153,18 +154,19 @@ impl Plan {
                 });
                 let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
                 let containers = containers.as_ref().map(|Steps { prepared, wanted, pooled, cleared }| {
+                    // A pull is named by its routes in the order the driver tries them (decision 482).
                     let changed = |change: &'plan docker::Change| match change {
-                        docker::Change::Pull { image, digest: _ } => (Thing::Image, image.as_str(), Act::Pull),
-                        docker::Change::CreateNetwork(network) => (Thing::Network, network.name.as_str(), Act::Create),
-                        docker::Change::RemoveNetwork { name } => (Thing::Network, name.as_str(), Act::Remove),
-                        docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, name.as_str(), Act::Create),
-                        docker::Change::Create(made) => (Thing::Container, made.name.as_str(), Act::Create),
-                        docker::Change::Recreate(made) => (Thing::Container, made.name.as_str(), Act::Recreate),
-                        docker::Change::Update { name, body: _ } => (Thing::Container, name.as_str(), Act::Update),
-                        docker::Change::Unchanged { name } => (Thing::Container, name.as_str(), Act::Unchanged),
-                        docker::Change::Remove { name } => (Thing::Container, name.as_str(), Act::Remove),
+                        docker::Change::Pull(image) => (Thing::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Act::Pull),
+                        docker::Change::CreateNetwork(network) => (Thing::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
+                        docker::Change::RemoveNetwork { name } => (Thing::Network, Cow::Borrowed(name.as_str()), Act::Remove),
+                        docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, Cow::Borrowed(name.as_str()), Act::Create),
+                        docker::Change::Create(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
+                        docker::Change::Recreate(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
+                        docker::Change::Update { name, body: _ } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Update),
+                        docker::Change::Unchanged { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
+                        docker::Change::Remove { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Remove),
                     };
-                    iter::chain(prepared, wanted).chain(pooled).chain(cleared).map(changed).map(|(thing, name, act)| row(thing, name, Said::Change(act))).collect()
+                    iter::chain(prepared, wanted).chain(pooled).chain(cleared).map(changed).map(|(thing, name, act)| Row { thing, name, said: Said::Change(act) }).collect()
                 });
                 let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act }| row(Thing::Daemon, name, Said::Change(act.into())));
                 Rows::Local { guest, restarted, engine, containers, daemons: daemons.collect() }
@@ -197,8 +199,7 @@ impl Plan {
 }
 
 /// One line per row, `<thing> <name>: <said>`: of `local`, `guest: <change>` first with a row of each container its restart stops, then the
-/// engine's two rows, and a line in place of the
-/// containers while their Docker does not answer.
+/// engine's two rows, and a line in place of the containers while their Docker does not answer.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let line = |out: &mut fmt::Formatter<'_>, Row { thing, name, said }: &Row<'_>| writeln!(out, "{thing} {name}: {said}");
@@ -218,8 +219,8 @@ impl fmt::Display for Plan {
     }
 }
 
-/// The same rows as JSON: of `local`, an object of `guest`, `restarted`, `engine`, `containers`, and `daemons`, `null` for a guest of no Mac and for containers
-/// no plan reached; of a named environment, an object of `placed`.
+/// The same rows as JSON: of `local`, an object of `guest`, `restarted`, `engine`, `containers`, and `daemons`, `null` for a guest of no Mac and
+/// for containers no plan reached; of a named environment, an object of `placed`.
 impl Serialize for Plan {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {

@@ -1,12 +1,13 @@
 //! `zirbana plan [environment]`: what an apply of an environment would change, printed as text or as JSON, with nothing changed (decisions 424,
 //! 425, and 490).
 //!
-//! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its guest needs on a Mac, and
-//! plans its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment and prints what runs on which
-//! machine, since no driver reaches a machine before the machine step. The steps `apply` shares sit here, since an apply is this plan carried out.
+//! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its guest needs on a Mac, and plans
+//! its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment and
+//! prints what runs on which machine, since no driver reaches a machine before the machine step. The steps `apply` shares sit here, since an
+//! apply is this plan carried out.
 
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -128,7 +129,7 @@ pub(crate) async fn docker(host: &Host, arguments: &[&str]) -> Result<Docker, En
 /// The steps that bring a backend's containers on Docker to those resolved, each image's digest read and each expiring container's deadline
 /// carried at this instant, at most `bound` digests read at once (decisions 217, 226, and 432).
 pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Container<Keep>], bound: NonZero<usize>) -> Result<Steps, EngineError> {
-    let (held, networks, listed) = observed(docker, backend).await?;
+    let (held, networks, listed, volumes) = observed(docker, backend).await?;
     let now = Timestamp::now();
     let wanted = stream::iter(containers)
         .map(async |container| {
@@ -138,7 +139,7 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
         .buffered(bound.get())
         .try_collect::<Vec<_>>()
         .await?;
-    planned(backend, &wanted, &[], &held, &networks, &listed, &BTreeSet::new()).map_err(EngineError::Held)
+    planned(backend, &wanted, &[], &held, &networks, &listed, &volumes).map_err(EngineError::Held)
 }
 
 /// What `apply` of `local` installs of this engine under the user's home, against the copy and the timer's files this computer holds and whether

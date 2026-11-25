@@ -5,9 +5,9 @@
 //! [359], [377], [379], [381], and [408] to [410] of its section 16, and the picks of `research/phase-05-plan.md` section 04.3 rows [01] to [03],
 //! [06], and [08], with the trials of `research/ready-probes.md` section 02 rows [18] to [26]. The interface these tests call, in
 //! `zirbana_planner::docker`, over `bollard_stubs::models`:
-//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: Os, digest: &str, deadline: Option<Timestamp>)`,
-//!   whose `helper: Option<ContainerCreateBody>` is the helper that probes one resolved container of `local`, where its `ready` is `{ http }` or
-//!   `{ tcp }`, and `None` for `{ exec }`
+//! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, base: ContainerCreateBody, system: Os, digest: &str,
+//!   deadline: Option<Timestamp>)`, whose `helper: Option<ContainerCreateBody>` is the helper that probes one resolved container of `local`, where
+//!   its `ready` is `{ http }` or `{ tcp }`, and `None` for `{ exec }`; `parts.rs` holds the helper of a part's container
 //!
 //! A `{ http }` command is compared as curl reads it, its program first, its URL last, and each flag with the value after it in one order, since no
 //! line orders curl's flags, and a `{ tcp }` command is compared whole. A helper passes on exit 0 and fails on any other, which the driver reads from

@@ -211,7 +211,7 @@ impl From<EngineError> for ExitCode {
             DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ } => Self::Protocol,
             DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
-            DriverError::Renewal(_) => Self::DataErr,
+            DriverError::Renewal(_) | DriverError::Unreproduced { built: _, pinned: _ } => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
         };
         match value {

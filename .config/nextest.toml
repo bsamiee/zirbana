@@ -42,12 +42,16 @@ success-output = "immediate"                               # The case writes eac
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter     = "binary_id(zirbana-live-tests::tend_sweeps_this_computer) | binary_id(zirbana-live-tests::session_outlives_its_caller)"
+filter     = "binary_id(zirbana-live-tests::tend_sweeps_this_computer) | binary_id(zirbana-live-tests::session_outlives_its_caller) | binary_id(zirbana-live-tests::parts_start_under_up)"
 test-group = "sweep"
 
 [[profile.live.overrides]]
 filter           = "binary_id(zirbana-live-tests::tend_sweeps_this_computer)"
 threads-required = "num-test-threads" # Its sweep reads and removes the objects every other case makes on this Docker, as the expiring container of `traffic_renews_a_deadline`
+
+[[profile.live.overrides]]
+filter       = "binary_id(zirbana-live-tests::parts_start_under_up)"
+slow-timeout = { period = "120s", terminate-after = 5 } # PostgreSQL's case builds the member image, 30 to 90 s from nothing on arm64, then starts its part twice, each start gated by `pg_isready` and `PgBouncer`'s probe
 
 [[profile.live.overrides]]
 filter         = "binary_id(zirbana-live-tests::lima_alone_runs_docker)"
@@ -57,11 +61,11 @@ test-group     = "lima"
 
 [[profile.live.overrides]]
 filter         = "binary_id(zirbana-live-tests::postgres_image_holds_its_extensions) | binary_id(zirbana-live-tests::member_image_reaches_one_digest)"
-slow-timeout   = { period = "120s", terminate-after = 5 } # A build from nothing took 30 to 90 s on arm64 and 103 to 139 s for amd64 under emulation, whose case took 247 s
+slow-timeout   = { period = "120s", terminate-after = 15 } # A build from nothing took 30 to 100 s on arm64 and 103 to 484 s for amd64 under emulation, whose case builds twice
 success-output = "immediate"                               # The cases write each build's digest and time and the image's compressed size
 test-group     = "image"
 
 [test-groups]
 image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time
-sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, and both cases of trial [03] hold their runner's one label, so none of them overlaps another
+sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of trial [03] hold their runner's one label, and the parts of slice S6 hold a session label no session process holds, so none of them overlaps another
 lima  = { max-threads = 1 } # Each case runs a Lima guest, and the cases of the trial of Lima alone each run one of 2 GiB and time it, so none of them overlaps another

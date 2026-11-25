@@ -150,6 +150,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         DriverError::Docker(bollard::errors::Error::DockerResponseServerError { status_code, message: _ }) => Ok((Gate::Refused(status_code), left)),
         error @ (DriverError::Outdated { message: _ }
         | DriverError::Moved { image: _, digest: _ }
+        | DriverError::Unreproduced { built: _, pinned: _ }
         | DriverError::Registry { image: _, source: _ }
         | DriverError::Unanswered { subject: _ }
         | DriverError::Record { file: _, source: _ }

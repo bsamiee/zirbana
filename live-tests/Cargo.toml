@@ -30,13 +30,12 @@ jiff.workspace = true
 nonempty-collections.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rstest.workspace = true
-rusty-s3.workspace = true
 rustix.workspace = true
+rusty-s3.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde_urlencoded.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

@@ -3,7 +3,6 @@
 
 use core::error::Error;
 use core::iter;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEVec, nebts, nev};
@@ -11,7 +10,7 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Category, Member, image, major, ports};
+use zirbana_catalog::{Built, Category, Digests, Member, Pin, major, pin, ports};
 use zirbana_document::Reference;
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Os, Owner, Refusal, Subject};
@@ -122,28 +121,43 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
     Ok(())
 }
 
-/// DESIGN 06.2, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: PostgreSQL 19,
-/// Valkey 9.2.0, SeaweedFS 4.55, and `RustFS` 1.0.6 (`research/resolver.md` 02.7); decision 524: from the GitHub Container Registry where its
-/// project publishes the same digest there, and from Docker Hub for PostgreSQL alone, until slice S1 builds this repository's image.
+/// DESIGN 06.2, 06.4, and 06.7: each member runs its project's image by digest, and holds the major of the release its tag names: Valkey 9.2.0,
+/// SeaweedFS 4.55, and `RustFS` 1.0.6 (`research/resolver.md` 02.7); decision 524: from the GitHub Container Registry where its project publishes
+/// there.
 #[rstest]
-#[case::postgres(Member::Postgres, "postgres", 19)]
 #[case::valkey(Member::Valkey, "ghcr.io/valkey-io/valkey", 9)]
 #[case::seaweedfs(Member::Seaweedfs, "ghcr.io/chrislusf/seaweedfs", 4)]
 #[case::rustfs(Member::Rustfs, "ghcr.io/rustfs/rustfs", 1)]
-fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Refusal> {
-    let pin = image(member);
-    Reference::try_new(pin)?;
-    assert_eq!((pin.split_once(':').map(|(name, _)| name), major(member).map(NonZero::get)), (Some(repository), Ok(want)), "{member:?}: {pin}");
+fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Box<dyn Error>> {
+    let Pin::Published(reference) = pin(member)? else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
+    Reference::try_new(reference)?;
+    assert_eq!((reference.split_once(':').map(|(name, _)| name), major(member)?.get()), (Some(repository), want), "{repository}: {reference}");
     Ok(())
 }
 
 /// DESIGN 06.3 and decision 524: the reverse proxy runs Traefik's own image of v3.8.0, its newest release (`research/resolver.md` 02.7), by
 /// digest from the GitHub Container Registry, where its project publishes it.
 #[test]
-fn reverse_proxy_runs_traefiks_own_image_by_digest() -> Result<(), Refusal> {
-    let pin = image(Member::Traefik);
-    Reference::try_new(pin)?;
-    assert_eq!(pin.split_once('@').map(|(tagged, _)| tagged), Some("ghcr.io/traefik/traefik:v3.8.0"), "{pin}");
+fn reverse_proxy_runs_traefiks_own_image_by_digest() -> Result<(), Box<dyn Error>> {
+    let Pin::Published(reference) = pin(Member::Traefik)? else { return Err("Traefik's pin names an image this repository builds".into()) };
+    Reference::try_new(reference)?;
+    assert_eq!(reference.split_once('@').map(|(tagged, _)| tagged), Some("ghcr.io/traefik/traefik:v3.8.0"), "{reference}");
+    Ok(())
+}
+
+/// Decisions 201, 482, and 509: PostgreSQL runs this repository's image, published to the GitHub Container Registry and then Docker Hub under
+/// the owner's namespace at the tag of its major, 19, built on `postgres:19` by digest under one epoch for both architectures, each by its
+/// manifest's digest and its config's (decision 443 and `research/behind/decisions-to-write.md` section 12).
+#[test]
+fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest() -> Result<(), Box<dyn Error>> {
+    let Pin::Built(Built { repositories, base, epoch: _, platforms, dockerfile }) = pin(Member::Postgres)? else { return Err("PostgreSQL's pin names its project's image".into()) };
+    let digested = |digest: &str| digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    let shapes = platforms.iter().map(|(platform, Digests { manifest, config })| (*platform, digested(manifest), digested(config), manifest != config)).collect::<Vec<_>>();
+    assert_eq!(repositories, nev!["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "decisions 482 and 509: GHCR, then Docker Hub");
+    assert_eq!(major(Member::Postgres)?.get(), 19, "DESIGN 06.7: the major its tag names");
+    assert_eq!(shapes, [("linux/amd64", true, true, true), ("linux/arm64", true, true, true)], "decision 201: both architectures, each by two digests that differ");
+    assert!(base.starts_with("postgres:19@sha256:") && digested(base.trim_start_matches("postgres:19@")), "decision 443: built on the `19` tag by digest: {base}");
+    assert!(dockerfile.contains("FROM ${BASE}"), "decision 443: the catalog's Dockerfile, built on the pin's base");
     Ok(())
 }
 
@@ -281,16 +295,31 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case
 
 // --- [REFUSED]
 
-/// DESIGN 06.6 and decision 364: `timescaledb` and `pg_search` do not install on 19, and `pg_cron` enters no image, so each is refused at planning
-/// by name, beside an extension the image holds, which is kept.
+/// DESIGN 06.6 and decisions 364 and 443: an extension no name of `pg_available_extension_versions` of the member's image gives is refused at
+/// planning by name, beside one it gives, which is kept: `timescaledb` and `pg_search` install on no PostgreSQL 19, `pg_cron` enters no image
+/// (decision 319), `auto_explain` is a preload alone (gap 04.1[05] of `research/phase-06-plan.md`), and `postgis-3` is a name
+/// `pg_available_extensions` gives that no database creates (`research/behind/decisions-to-write.md` section 12).
 #[rstest]
 #[case::beside_one_the_image_holds(r#"["vector","timescaledb"]"#, &["timescaledb"])]
 #[case::each_of_three(r#"["pg_search","timescaledb","pg_cron"]"#, &["pg_cron", "pg_search", "timescaledb"])]
-fn extension_postgres_nineteen_cannot_install_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str]) -> Result<(), Refusal> {
+#[case::a_preload_alone(r#"["pg_stat_statements","auto_explain"]"#, &["auto_explain"])]
+#[case::a_versioned_name(r#"["postgis","postgis-3"]"#, &["postgis-3"])]
+fn extension_the_members_image_does_not_hold_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str]) -> Result<(), Refusal> {
     let text = document(&[app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))]);
     let owner = private("portfolio", "db")?;
     let want = refused.iter().map(|extension| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field: Field::Extension((*extension).to_owned()), by: By::Postgres });
     assert_refusals(&text, |text| planned(text, Os::Linux), &want.collect::<Vec<_>>(), extensions);
+    Ok(())
+}
+
+/// Decisions 318, 323, and 444: the extensions this repository's image adds to the stock one are kept, each a name its build lists.
+#[rstest]
+#[case::bm25_search("pg_textsearch")]
+#[case::queues("pgmq")]
+#[case::partitions("pg_partman")]
+fn extension_this_repositorys_image_adds_is_kept(#[case] extension: &str) -> Result<(), Box<dyn Error>> {
+    let needs = format!(r#"{{"db":{{"postgres":{{"extensions":["{extension}"]}}}}}}"#);
+    assert_eq!(derived(&document(&[app("portfolio", &needs)]), Os::Linux)?, Ok(alone(vec![postgres([database("portfolio", "db", &[extension])?])])), "extension {extension}");
     Ok(())
 }
 

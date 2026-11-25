@@ -1,13 +1,14 @@
-//! Trial [12] of `docs/ARCHITECTURE.md` section 09: the PostgreSQL member's image, built from `crates/catalog/src/postgres.Dockerfile` through
-//! the driver's quiet `/build`, starts under the command and the variable the catalog's `machine` form gives (decisions 268 and 453), lists in
-//! `pg_available_extension_versions` the names `crates/catalog/src/postgres.extensions` holds (decision 443), creates each of them in one
-//! database, runs the worker of `pg_partman` on the `queue` database (decision 318), sends and reads through pgmq (decision 323), and runs `PgBouncer`
-//! by the catalog's command and two files, which takes a client to the server (decisions 269 and 494).
+//! Trial [12] of `docs/ARCHITECTURE.md` section 09: the PostgreSQL member's image, as the engine's pull of a part brings it where no registry
+//! answers, built from `crates/catalog/src/postgres.Dockerfile` through the driver's quiet `/build` to the pin's digest, starts under the command and
+//! the variable the catalog's `machine` form gives (decisions 268 and 453), lists in `pg_available_extension_versions` the names
+//! `crates/catalog/src/postgres.extensions` holds (decision 443), creates each of them in one database, runs the worker of `pg_partman` on the
+//! `queue` database (decision 318), sends and reads through pgmq (decision 323), and runs `PgBouncer` by the catalog's command and two files, which
+//! takes a client to the server (decisions 269 and 494).
 //!
-//! Each case reaches the daemon of the `docker` program's current context through the engine's transport, pulls the Dockerfile's base by
-//! digest, builds the image as `zirbana-trial-image-postgres:extensions`, and starts the instance `zirbana-trial-image-<case>` on the network
-//! of that name. It removes what a killed run left under those names before it starts, and its containers with their volumes, the network,
-//! and the tag before it asserts. The cases run one at a time, since each builds the one image (`.config/nextest.toml`).
+//! Each case reaches the daemon of the `docker` program's current context through the engine's transport, brings the part's image by the
+//! planner's routes, and starts the instance `zirbana-trial-image-<case>` on the network of that name from `sha256:<digest>`. It removes what a
+//! killed run left under those names before it starts, and its containers with their volumes, the network, and the image with every name it
+//! holds before it asserts. The cases run one at a time, since each builds the one image (`.config/nextest.toml`).
 
 use core::iter;
 use core::time::Duration;
@@ -18,14 +19,16 @@ use std::path::Path;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest};
-use bollard::query_parameters::{BuildImageOptions, CreateContainerOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, UploadToContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, UploadToContainerOptions};
 use bollard::{Docker, body_full};
 use futures::TryStreamExt as _;
+use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Category, Machine, Member, Server, machine};
-use zirbana_drivers::docker::{built, reached};
+use zirbana_drivers::docker::{changed, daemon, reached};
+use zirbana_planner::docker::{Change, image};
 use zirbana_types::{Generated, Name, Ready};
 
 const EXTENSIONS: &str = include_str!("../../crates/catalog/src/postgres.extensions");
@@ -83,15 +86,14 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
     }
 }
 
-/// Builds the member's image, starts the instance `zirbana-trial-image-<case>` with its `PgBouncer` where `fronted`, waits on each by the
-/// catalog's `ready`, runs `case` over the server's container and the pooler's, and removes both, their volumes, the network, and the tag.
+/// Brings the member's image, starts the instance `zirbana-trial-image-<case>` with its `PgBouncer` where `fronted`, waits on each by the
+/// catalog's `ready`, runs `case` over the server's container and the pooler's, and removes both, their volumes, the network, and the image.
 async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &str, &str) -> Result<T, Error>) -> Result<T, Error> {
-    const DOCKERFILE: &str = include_str!("../../crates/catalog/src/postgres.Dockerfile");
-    const IMAGE: &str = "zirbana-trial-image-postgres:extensions";
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     let host = str::from_utf8(&output.stdout)?.trim_end();
     let docker = reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))?;
+    let wanted = image(Member::Postgres, &daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
     let instance = format!("zirbana-trial-image-{case}").parse::<Name>().map_err(io::Error::other)?;
     let (server, pooler) = (instance.to_string(), format!("{instance}-pooler"));
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
@@ -110,7 +112,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     // Each container runs the case's image on the instance's network, with the files the catalog puts into it before its first start.
     let started = async |name: &str, container: &Server| {
         let body = ContainerCreateBody {
-            image: Some(IMAGE.to_owned()),
+            image: Some(wanted.name.clone()),
             cmd: Some(container.command.iter().cloned().collect()),
             env: Some(container.env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             user: container.user.map(str::to_owned),
@@ -133,10 +135,8 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         docker.start_container(name, None).await
     };
     swept().await?;
-    let base = DOCKERFILE.lines().filter_map(|line| line.strip_prefix("FROM ")).find(|from| from.contains('@')).ok_or_else(|| io::Error::other("the Dockerfile names no base by digest"))?;
-    docker.create_image(Some(CreateImageOptions { from_image: Some(base.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     let outcome = async {
-        built(&docker, BuildImageOptions { t: Some(IMAGE.to_owned()), ..BuildImageOptions::default() }, DOCKERFILE.to_owned()).await.map_err(io::Error::other)?;
+        Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.create_network(NetworkCreateRequest { name: server.clone(), ..NetworkCreateRequest::default() }).await?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
         let Machine { server: database, pooler: pool } =
@@ -159,7 +159,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     }
     .await;
     let removed = swept().await;
-    let untagged = docker.remove_image(IMAGE, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await;
+    let untagged = docker.remove_image(&wanted.name, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await;
     let outcome = outcome?;
     removed?;
     untagged?;

@@ -5,7 +5,7 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
-use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface, major, ports};
+use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, creatable, interface, major, ports};
 use zirbana_document::{App, Bucket, Document, Environment, Hosting, Part, Queue, Request, Serve, Zone};
 use zirbana_types::Supervisor::Docker;
 use zirbana_types::{By, Field, Id, Kind, Owner, Refusal, Restart, Start, Subject, grouped};
@@ -106,7 +106,7 @@ pub(crate) fn instances(
             Ok(None) => {
                 let keep = keep(stated.and_then(|instance| instance.keep.clone()).unwrap_or_default(), Start::Boot, Restart::Always);
                 let (landed, unplaced) = machine(stated_on).map_or_else(|fault| (None, fault), |on| (Some(on), None));
-                let older = raised.filter(|raised| major(member) != Ok(*raised)).map(|_| (Field::Major, By::Catalog));
+                let older = raised.filter(|raised| !major(member).is_ok_and(|major| major == *raised)).map(|_| (Field::Major, By::Catalog));
                 let faults = iter::chain(older, unhonored_by(Docker, &keep, None)).chain(unplaced).collect();
                 (landed.map(|on| Form::Machine { member, on, keep }), faults)
             }
@@ -225,7 +225,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
             ShareKind::Database { extensions } => Some(extensions),
             ShareKind::Bucket | ShareKind::Prefix | ShareKind::Queue | ShareKind::Stream => None,
         };
-        let uninstallable = extensions.into_iter().flatten().filter(|extension| UNINSTALLABLE.contains(&extension.as_str()));
+        let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
         let uninstallable = uninstallable.map(|extension| (Field::Extension(extension.clone()), By::Postgres));
         let past = interface(*category).limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
         uninstallable.chain(past).map(|(field, by)| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by })

@@ -1,7 +1,10 @@
 //! A backend's record as data: what it holds, its bytes, what a command draws and keeps, and the hash a database share holds.
 
 use core::iter;
+use core::net::Ipv4Addr;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::TcpListener;
 
 use nonempty_collections::NEVec;
 use rand::distr::{Alphanumeric, SampleString as _};
@@ -109,14 +112,46 @@ where R: CryptoRng {
     )
 }
 
-/// The record without each kept loopback port that a bind of `127.0.0.1:<port>` found `taken`, so Docker draws a new one, and each port so
-/// replaced (decisions 332 and 459).
-#[must_use]
-pub fn replaced(record: &Record, taken: &BTreeSet<u16>) -> (Record, BTreeSet<Replaced>) {
-    let mut kept = record.clone();
-    let named =
-        kept.instances.iter_mut().flat_map(|(instance, held)| held.ports.extract_if(.., |_, was| taken.contains(was)).map(|(port, was)| Replaced { instance: instance.clone(), port, was })).collect();
-    (kept, named)
+/// The record with a loopback port for each wanted container port of each instance, drawn before its first create, and each kept port it
+/// replaced (decisions 332, 360, and 459).
+///
+/// A kept port stays where a container of the project publishes it, `published`, or a bind of `127.0.0.1:<port>` takes it, and every other is
+/// drawn by a bind of `127.0.0.1:0`, which the system answers with a free port, drawn again where the record keeps it. Each listener holds its
+/// port until every port is drawn, so no two draws meet, and closes before any create, so Docker binds the port next.
+pub fn ported<'wanted>(record: &Record, wanted: impl IntoIterator<Item = (&'wanted Name, u16)>, published: &BTreeSet<u16>) -> io::Result<(Record, BTreeSet<Replaced>)> {
+    let kept = record.instances.values().flat_map(|instance| instance.ports.values().copied()).collect::<BTreeSet<_>>();
+    let bound = |port: u16| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
+    // A drawn port the record keeps stays bound until the draws end, so the next bind draws another.
+    let drawn = |listeners: &mut Vec<TcpListener>| loop {
+        match bound(0)? {
+            (port, listener) if kept.contains(&port) => listeners.push(listener),
+            (port, listener) => {
+                listeners.push(listener);
+                break Ok::<_, io::Error>(port);
+            }
+        }
+    };
+    let start = (record.clone(), BTreeSet::new(), Vec::new());
+    let (ported, replaced, _listeners) = wanted.into_iter().try_fold(start, |(mut ported, mut replaced, mut listeners), (instance, port)| {
+        let now = match ported.instances.get(instance).and_then(|held| held.ports.get(&port)).copied() {
+            Some(was) if published.contains(&was) => was,
+            Some(was) => match bound(was) {
+                Ok((now, listener)) => {
+                    listeners.push(listener);
+                    now
+                }
+                Err(taken) if taken.kind() == io::ErrorKind::AddrInUse => {
+                    replaced.insert(Replaced { instance: instance.clone(), port, was });
+                    drawn(&mut listeners)?
+                }
+                Err(source) => return Err(source),
+            },
+            None => drawn(&mut listeners)?,
+        };
+        ported.instances.entry(instance.clone()).or_default().ports.insert(port, now);
+        Ok((ported, replaced, listeners))
+    })?;
+    Ok((ported, replaced))
 }
 
 /// The lowercase hex SHA-256 of a database request's document form and each file of its structure folder (decision 363).

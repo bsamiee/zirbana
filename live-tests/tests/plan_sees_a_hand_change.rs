@@ -17,7 +17,6 @@ use core::error::Error;
 use core::pin::pin;
 use core::time::Duration;
 use core::{future, iter, slice};
-use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -34,7 +33,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_document::{Container, DocumentError, decoded};
 use zirbana_drivers::docker::{DriverError, observed, reached};
-use zirbana_planner::docker::{Change, HeldError, Steps, Wanted, network, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Holder, Image, Route, Steps, Wanted, network, planned, wanted};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
@@ -96,8 +95,8 @@ async fn docker() -> Result<Docker, Unplanned> {
 
 /// The plan of the container `search` of a backend, from what the driver observes of a daemon.
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
-    let (containers, networks, listed) = observed(docker, backend).await?;
-    Ok(planned(backend, slice::from_ref(search), &[], &containers, &networks, &listed, &BTreeSet::new()))
+    let (containers, networks, listed, volumes) = observed(docker, backend).await?;
+    Ok(planned(backend, slice::from_ref(search), &[], &containers, &networks, &listed, &volumes))
 }
 
 /// Creates the network and the container `search` of backend `zirbana-trial-<case>` on a daemon from the planner's bodies, its image pulled.
@@ -159,7 +158,7 @@ async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), 
 async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<dyn Error>> {
     let (_, [before, after]) = around("hand-limit", async |search| cli(&["update", "--memory", "64m", "--memory-swap", "64m", &search.name]).await).await?;
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
-    let ((_, search), pull) = (search("hand-limit")?, Change::Pull { image: BASE.to_owned(), digest: DIGEST.to_owned() });
+    let ((_, search), pull) = (search("hand-limit")?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
     assert_eq!(
         after,
         Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
@@ -172,7 +171,7 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
 async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_as_a_recreate() -> Result<(), Box<dyn Error>> {
     let (_, [before, after]) = recreated("hand-owned", &["zirbana.project", "zirbana.name"]).await?;
     assert_eq!(before, Ok(kept("hand-owned")), "the container as the engine creates it is planned unchanged");
-    let ((_, search), pull) = (search("hand-owned")?, Change::Pull { image: BASE.to_owned(), digest: DIGEST.to_owned() });
+    let ((_, search), pull) = (search("hand-owned")?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
     assert_eq!(
         after,
         Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
@@ -197,7 +196,7 @@ async fn container_made_again_by_hand_under_every_label_is_planned_as_unchanged(
 async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
     let (id, [before, after]) = recreated("hand-bare", &[]).await?;
     assert_eq!(before, Ok(kept("hand-bare")), "the container as the engine creates it is planned unchanged");
-    let held = HeldError { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), id: Some(id.get(..12).unwrap_or(&id).to_owned()) };
+    let held = HeldError { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), holder: Holder::Container(Some(id.get(..12).unwrap_or(&id).to_owned())) };
     assert_eq!(after, Err(nev![held]), "a wanted name held by a container with no project label fails `plan`, naming that container, and the engine removes and renames nothing it did not make");
     Ok(())
 }
@@ -211,7 +210,7 @@ async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holde
     let removed = cli(&["network", "rm", &name]).await;
     let planned = planned?;
     removed?;
-    let held = HeldError { name, id: Some(id.get(..12).unwrap_or(&id).to_owned()) };
+    let held = HeldError { name, holder: Holder::Network(Some(id.get(..12).unwrap_or(&id).to_owned())) };
     assert_eq!(planned, Err(nev![held]), "DESIGN [435]: a network of the project's name with no project label fails `plan`, where Docker refuses its create with 409");
     Ok(())
 }

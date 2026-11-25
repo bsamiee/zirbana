@@ -335,18 +335,26 @@ fn pgbouncer_auth_file_doubles_each_quote_of_the_password() -> Outcome {
     Ok(())
 }
 
-/// A form printed through `Debug`, as a failed assertion or a log line prints it, shows no secret it was given, in a variable or in a file.
+/// Decision 538: a form printed through `Debug`, as a failed assertion or a log line prints it, shows no secret it was given in any form, its
+/// text, a digest, or an encoding, in a variable, an argument, or a file, so two forms apart in every secret alone print alike.
 #[rstest]
 #[case::postgres(Category::RelationalDatabase, Member::Postgres)]
 #[case::cache(Category::Cache, Member::Valkey)]
 #[case::stream(Category::Stream, Member::Valkey)]
 #[case::key_value(Category::KeyValue, Member::Valkey)]
 #[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
-fn a_form_printed_shows_no_secret(#[case] category: Category, #[case] member: Member) -> Outcome {
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What `Debug` prints is the behavior under test: no secret in it"))]
-    let printed = format!("{:?}", machine_of(category, member, PASSWORD)?);
-    let shown = [PASSWORD, ACCESS_KEY_ID, SECRET_ACCESS_KEY, KEY_ENCRYPTION_KEY].into_iter().filter(|secret| printed.contains(secret)).collect::<Vec<_>>();
-    assert!(printed.contains("server") && shown.is_empty(), "{category:?} of {member:?} shows {shown:?}: {printed}");
+fn a_form_printed_is_alike_whatever_secrets_it_reads(#[case] category: Category, #[case] member: Member) -> Outcome {
+    /// SeaweedFS's other admin key and secret, written by hand in the form of decision 286, and another key-encryption key, by
+    /// `secrets.token_hex(32)` once.
+    const OTHER: [(Generated, &str); 3] = [
+        (Generated::AccessKeyId, "Zq5Wd0Mn7Kx2Rb9Ct4Lv1Hs8Gp3Fy6Ja"),
+        (Generated::SecretAccessKey, "Ty8Pw3Ne6Rk1Vm4Xb9Lq2Hc7Js0Gd5Fe"),
+        (Generated::KeyEncryptionKey, "807a17f4de925ee096f0dcfbb2b94429ec79743b42fec70dc183324506702650"),
+    ];
+    let name = Name::try_new(INSTANCE)?;
+    let other = iter::chain([(Generated::Password, "Pn6Ys1Kd8Wq3Mz0Vb5Rt2Hx9Lc4Gf7Ju")], OTHER).map(|(secret, text)| (secret, text.into())).collect();
+    let printed = |secrets: &BTreeMap<Generated, SecretString>| machine(category, member, &name, secrets).map(|formed| format!("{formed:?}")).ok_or(Failure::Unformed);
+    assert_eq!(printed(&kept(PASSWORD))?, printed(&other)?, "{category:?} of {member:?}, every secret apart");
     Ok(())
 }
 

@@ -22,12 +22,12 @@ use std::process::Stdio;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, RestartPolicyNameEnum};
 use bollard::query_parameters::{RemoveImageOptions, WaitContainerOptions};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, decoded};
 use zirbana_drivers::docker::{Docker, DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, HeldError, Steps, planned, wanted};
+use zirbana_planner::docker::{Change, HeldError, Image, Route, Steps, planned, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
 
@@ -91,18 +91,22 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
         .then(async |container| Ok::<_, Unapplied>(wanted(&document.backend, &container, ContainerCreateBody::default(), system, &digest(docker, &container.image).await?, None)?))
         .try_collect::<Vec<_>>()
         .await?;
-    let (held, networks, listed) = observed(docker, &document.backend).await?;
+    let (held, networks, listed, volumes) = observed(docker, &document.backend).await?;
     // The changes of one step in one order, by the image or name each acts on, since no line orders the changes of a step.
     let sorted = |mut step: Vec<Change>| {
         step.sort_by_cached_key(|change| match change {
-            Change::Pull { image, digest: _ } => image.clone(),
             Change::CreateNetwork(created) => created.name.clone(),
             Change::Create(made) | Change::Recreate(made) => made.name.clone(),
-            Change::RemoveNetwork { name } | Change::CreateVolume { name, body: _ } | Change::Update { name, body: _ } | Change::Unchanged { name } | Change::Remove { name } => name.clone(),
+            Change::Pull(Image { name, digest: _, routes: _ })
+            | Change::RemoveNetwork { name }
+            | Change::CreateVolume { name, body: _ }
+            | Change::Update { name, body: _ }
+            | Change::Unchanged { name }
+            | Change::Remove { name } => name.clone(),
         });
         step
     };
-    let Steps { prepared, wanted: kept, pooled, cleared } = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &BTreeSet::new()).map_err(Unapplied::Held)?;
+    let Steps { prepared, wanted: kept, pooled, cleared } = planned(&document.backend, &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unapplied::Held)?;
     Ok(Steps { prepared: sorted(prepared), wanted: sorted(kept), pooled: sorted(pooled), cleared: sorted(cleared) })
 }
 
@@ -157,7 +161,7 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let run = Box::pin(async {
         let steps = plan(&docker, &first).await?;
         let read = steps.prepared.iter().find_map(|change| match change {
-            Change::Pull { image: _, digest } => Some(digest.clone()),
+            Change::Pull(Image { name: _, digest, routes: _ }) => Some(digest.clone()),
             Change::CreateNetwork(_)
             | Change::RemoveNetwork { name: _ }
             | Change::CreateVolume { name: _, body: _ }
@@ -176,10 +180,10 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
         cli(&["start", &name("temp")]).await?;
         apply(&second).await?;
         let (search, cache) = (inspected("search").await?, inspected("cache").await?);
-        let (held_second, _, _) = observed(&docker, &first.backend).await?;
+        let (held_second, _, _, _) = observed(&docker, &first.backend).await?;
         let after_second = (plan(&docker, &second).await?, search, cache, held_second.into_iter().filter_map(|held| held.name).collect::<Vec<_>>());
         apply(&last).await?;
-        let (containers, networks, _) = observed(&docker, &first.backend).await?;
+        let (containers, networks, _, _) = observed(&docker, &first.backend).await?;
         let networks = networks.iter().filter(|held| held.labels.as_ref().and_then(|labels| labels.get("zirbana.project")).is_some_and(|project| *project == format!("zirbana-trial-{CASE}.local")));
         Ok::<_, Unapplied>((read, pulled, made, after_first, after_second, plan(&docker, &last).await?, containers.len(), networks.count()))
     })
@@ -237,7 +241,10 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_and_that_digest() -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;
     let moved = format!("sha256:{}", "0".repeat(64));
-    let failures = Box::pin(changed(&docker, Change::Pull { image: BASE.to_owned(), digest: moved.clone() })).await.err().ok_or("a pull Docker holds at no such digest passed")?;
+    let failures = Box::pin(changed(&docker, Change::Pull(Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![Route::Registry(BASE.to_owned())] })))
+        .await
+        .err()
+        .ok_or("a pull Docker holds at no such digest passed")?;
     let words = format!("`{BASE}` is no longer at {moved}, the digest `plan` read for it");
     assert_eq!(
         failures.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -303,7 +310,7 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
         exited("changed").await?;
         exited("dropped").await?;
         applied(|change| changed(&docker, change), BOUND, steps).await.map_err(Unapplied::Applied)?;
-        let (held, _, _) = observed(&docker, &first.backend).await?;
+        let (held, _, _, _) = observed(&docker, &first.backend).await?;
         Ok::<_, Unapplied>(held.into_iter().map(|held| (held.name, held.config.and_then(|config| config.env).unwrap_or_default().contains(&"EXTRA=1".to_owned()))).collect::<Vec<_>>())
     }
     .await;
