@@ -3,6 +3,8 @@
 
 mod description;
 pub mod python;
+mod refusal;
+mod schema;
 pub mod typescript;
 
-pub use description::{CodegenError, Fault, Unbuilt};
+pub use refusal::{CodegenError, Fault, Named, Unbuilt, Unmade};

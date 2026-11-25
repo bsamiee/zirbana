@@ -50,18 +50,18 @@ expression: members
   },
   "zirbana-codegen": {
     "dependencies": 10,
-    "files": 7,
-    "lines": 3724,
-    "wide_lines": 264,
+    "files": 11,
+    "lines": 4342,
+    "wide_lines": 331,
     "structs": 11,
-    "enums": 14,
-    "variants": 62,
+    "enums": 17,
+    "variants": 73,
     "traits": 0,
-    "aliases": 1,
-    "functions": 78,
+    "aliases": 3,
+    "functions": 88,
     "long_functions": 6,
-    "long_files": 3,
-    "public": 10
+    "long_files": 2,
+    "public": 12
   },
   "zirbana-document": {
     "dependencies": 13,

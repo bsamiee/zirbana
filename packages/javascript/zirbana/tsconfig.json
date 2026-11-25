@@ -1,5 +1,7 @@
 {
   "compilerOptions": {
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
     "composite": true,
     "rootDir": "src",
     "outDir": "dist",

@@ -32,7 +32,7 @@ export function r2(bucket?: string): "cloudflare.r2" | {
 export function zone(name: string): {
     readonly "cloudflare.zone": CloudflareZone;
 } {
-    return _kernel.written({ "cloudflare.zone": { id: `zone:${name}` } });
+    return _kernel.written({ "cloudflare.zone": { id: _kernel.named("zone", name, "zone") } });
 }
 
 export const cloudflare = { r2, zone } as const;

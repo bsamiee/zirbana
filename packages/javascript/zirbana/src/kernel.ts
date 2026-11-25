@@ -26,13 +26,13 @@ export function written<Value>(value: Value): Value {
 
 /**
  * Each row of `rows` copied with the reference `of` makes of its key attached under `reference`, so one row passed to two builders carries each one's,
- * under the keys `rows` holds. It is absent where `rows` is, as the document leaves it out, so a row read off a builder given none fails where it is read.
+ * under the keys `rows` holds.
  */
 export function attach<Rows extends { readonly [key: string]: object }, Reference>(
-    rows: Rows | undefined,
+    rows: Rows,
     of: (key: string) => Reference,
 ): { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } } {
-    return (rows && Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, { ...row, [reference]: of(key) }]))) as { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } };
+    return Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, { ...row, [reference]: of(key) }])) as { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } };
 }
 
 /**
@@ -50,4 +50,60 @@ export function keyed<Value>(value: Value, keys: { readonly [key: string]: unkno
         return step in held ? { ...held, [step]: at(Reflect.get(held, step), rest) } : held;
     };
     return paths.reduce<unknown>(at, value) as Value;
+}
+
+/** A kind of thing a field refers to: the word that opens its identity, the field that holds it, and the tags a vendor's builder holds that field under. */
+type Kind = readonly [word: string, field: string, tags: ReadonlyArray<string>];
+
+/** A refusal of the value `field` of `builder` was given, which takes what `wanted` names. */
+const refused = (builder: string, field: string, wanted: string, value: unknown): TypeError =>
+    new TypeError(`${builder}(): \`${field}\` takes ${wanted}, and was given ${typeof value === 'function' ? value.name : String(JSON.stringify(value) ?? value)}`);
+
+/** The identity of a thing of kind `kind` that a builder returned, which `value` holds under one of `tags`, or in place where `tags` holds none. */
+const identity = (value: unknown, [word, field, tags]: Kind): string | undefined => {
+    if (typeof value !== 'object' || value === null || !(called in value)) return undefined;
+    const held: unknown = tags.length === 0 ? value : tags.filter((tag) => tag in value).map((tag) => Reflect.get(value, tag))[0];
+    const id: unknown = typeof held === 'object' && held !== null ? Reflect.get(held, field) : undefined;
+    return typeof id === 'string' && id.startsWith(`${word}:`) ? id : undefined;
+};
+
+/** The identity `<word>:<name>` of the thing `builder` makes of the name it was given: refused where that name is no text. */
+export function named<Word extends string>(word: Word, name: string, builder: string): `${Word}:${string}` {
+    if (typeof name !== 'string') throw refused(builder, 'name', 'text', name);
+    return `${word}:${name}`;
+}
+
+/** The identity of the thing of `kind` that `value`, the value `field` of `builder` was given, is: refused where no builder of that kind returned it. */
+export function thing<Word extends string>(value: object, kind: readonly [word: Word, field: string, tags: ReadonlyArray<string>], builder: string, field: string): `${Word}:${string}` {
+    const id = identity(value, kind);
+    if (id === undefined) throw refused(builder, field, `a ${kind[0]} a builder returned`, value);
+    return id as `${Word}:${string}`;
+}
+
+/** The reference a builder attached to `value`, the row `field` of `builder` was given: refused where no builder attached one. */
+export function row<Reference>(value: { readonly [reference]: Reference }, builder: string, field: string): Reference {
+    if (typeof value !== 'object' || value === null || !(reference in value)) throw refused(builder, field, 'a row a builder returned', value);
+    return value[reference];
+}
+
+/**
+ * `value` as its document prints it, of the type `Printed`, the field holding it states: the reference attached to it where `rows` and it is a row, the
+ * identity of the thing it is where it is one of `kinds`, and itself otherwise, a value of the union printed whole.
+ */
+export function among<Printed>(value: unknown, kinds: ReadonlyArray<Kind>, rows: boolean): Printed {
+    const attached = rows && typeof value === 'object' && value !== null && reference in value ? Reflect.get(value, reference) : undefined;
+    return (attached ?? kinds.map((kind) => identity(value, kind)).find((id) => id !== undefined) ?? value) as Printed;
+}
+
+/** The word of the builder `value` is among `words`, the builders `field` of `builder` takes uncalled: refused where it is none of them. */
+export function word<Word extends string>(value: unknown, words: ReadonlyArray<readonly [builder: unknown, word: Word]>, builder: string, field: string): Word {
+    const found = words.find(([taken]) => taken === value);
+    if (found === undefined) throw refused(builder, field, `one of the builders ${words.map(([taken]) => String(Reflect.get(Object(taken), 'name'))).join(', ')}, uncalled`, value);
+    return found[1];
+}
+
+/** Each item of `items`, a list of at least one, as `each` prints it, a list of at least one too. */
+export function some<Item, Printed>(items: readonly [Item, ...ReadonlyArray<Item>], each: (item: Item) => Printed): readonly [Printed, ...ReadonlyArray<Printed>] {
+    const [first, ...rest] = items;
+    return [each(first), ...rest.map(each)];
 }

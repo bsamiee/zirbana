@@ -39,4 +39,4 @@ def zone(name: str, /) -> ZoneCloudflareZone:
     Args:
         name: Identity of this zone: `zone:` and its domain.
     """
-    return _kernel.written({"cloudflare.zone": {"id": ZoneId(f"zone:{name}")}})
+    return _kernel.written({"cloudflare.zone": {"id": ZoneId(_kernel.named("zone", name, "zone"))}})

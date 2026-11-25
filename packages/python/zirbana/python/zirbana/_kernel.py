@@ -3,12 +3,12 @@
 import copy
 import os
 import traceback
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import reduce
 from importlib import metadata
 from typing import cast
 
-__all__ = ["Declared", "Row", "keyed", "placed", "stated", "version", "written"]
+__all__ = ["Declared", "Row", "among", "keyed", "named", "placed", "row", "stated", "thing", "version", "word", "written"]
 
 version = metadata.version("zirbana")
 """Release of this package, which every document it writes states as its schema."""
@@ -103,3 +103,59 @@ def stated(value: object, /) -> object:
             return tuple(stated(item) for item in items)
         case _:
             return value
+
+
+type _Kind = tuple[str, str, tuple[str, ...]]
+"""A kind of thing a field refers to: the word that opens its identity, the field that holds it, and the tags a vendor's builder holds that field under."""
+
+
+def _refused(builder: str, field: str, wanted: str, value: object, /) -> TypeError:
+    """A refusal of the value `field` of `builder` was given, which takes what `wanted` names."""
+    return TypeError(f"{builder}(): `{field}` takes {wanted}, and was given {value!r}")
+
+
+def _identity(value: object, kind: _Kind, /) -> str | None:
+    """The identity of a thing of `kind` that a builder returned, which `value` holds under one of its tags, or in place where it holds none."""
+    word, field, tags = kind
+    if not isinstance(value, _Written):
+        return None
+    held = next((value[tag] for tag in tags if tag in value), None) if tags else value
+    found = held.get(field) if isinstance(held, Mapping) else None
+    return found if isinstance(found, str) and found.startswith(f"{word}:") else None
+
+
+def named(word: str, name: object, builder: str, /) -> str:
+    """The identity `<word>:<name>` of the thing `builder` makes of the name it was given: refused where that name is no text."""
+    if not isinstance(name, str):
+        raise _refused(builder, "name", "text", name)
+    return f"{word}:{name}"
+
+
+def thing(value: object, kind: _Kind, builder: str, field: str, /) -> str:
+    """The identity of the thing of `kind` that `value`, the value `field` of `builder` was given, is: refused where no builder of that kind returned it."""
+    found = _identity(value, kind)
+    if found is None:
+        raise _refused(builder, field, f"a {kind[0]} a builder returned", value)
+    return found
+
+
+def row(value: object, builder: str, field: str, /) -> object:
+    """The reference a builder attached to `value`, the row `field` of `builder` was given: refused where no builder attached one."""
+    if not isinstance(value, Row):
+        raise _refused(builder, field, "a row a builder returned", value)
+    return cast(Row[object], value).reference
+
+
+def among(value: object, kinds: Sequence[_Kind], rows: bool, /) -> object:
+    """`value` as its document prints it: the reference attached to it where `rows` and it is a row, the identity of the thing it is where it is one of `kinds`, and itself otherwise, a value of the union printed whole."""
+    if rows and isinstance(value, Row):
+        return cast(Row[object], value).reference
+    return next((found for kind in kinds if (found := _identity(value, kind)) is not None), value)
+
+
+def word(value: object, words: Sequence[tuple[Callable[..., object], str]], builder: str, field: str, /) -> str:
+    """The word of the builder `value` is among `words`, the builders `field` of `builder` takes uncalled: refused where it is none of them."""
+    found = next((said for taken, said in words if taken is value), None)
+    if found is None:
+        raise _refused(builder, field, f"one of the builders {', '.join(str(getattr(taken, "__name__", taken)) for taken, _ in words)}, uncalled", value)
+    return found
