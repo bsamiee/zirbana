@@ -174,14 +174,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 26,
     "files": 22,
-    "lines": 10005,
-    "wide_lines": 656,
+    "lines": 9973,
+    "wide_lines": 651,
     "structs": 1,
     "enums": 12,
     "variants": 53,
     "traits": 0,
     "aliases": 6,
-    "functions": 598,
+    "functions": 593,
     "long_functions": 1,
     "public": 0
   },

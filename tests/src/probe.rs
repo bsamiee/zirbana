@@ -7,15 +7,16 @@
 //! `zirbana_planner::docker`, over `bollard_stubs::models`:
 //! - `wanted(backend: &Name, container: &zirbana_document::Container<zirbana_resolver::Keep>, system: Os, digest: &str, deadline: Option<Timestamp>)`,
 //!   whose `helper: Option<ContainerCreateBody>` is the helper that probes one resolved container of `local`, where its `ready` is `{ http }` or
-//!   `{ tcp }`, and `None` for `{ exec }`, `notify`, and no `ready`
+//!   `{ tcp }`, and `None` for `{ exec }`
 //!
 //! A `{ http }` command is compared as curl reads it, its program first, its URL last, and each flag with the value after it in one order, since no
 //! line orders curl's flags, and a `{ tcp }` command is compared whole. A helper passes on exit 0 and fails on any other, which the driver reads from
 //! `wait_container` (decision [410]), so no function here reads an outcome.
 //!
 //! Owed elsewhere, and tested nowhere here:
-//! - A `{ http }` with no port on a container that states none (decision [224]), which `resolved` refuses as `Unhonored` by Docker, tested in
-//!   `resolver.rs`, so no such container reaches `wanted`
+//! - A `{ http }` with no port on a container that states none (decision [224]), which `resolved` refuses as `Unhonored` by Docker, and `notify` on
+//!   a container (section 08.2 row [04]), each tested in `resolver.rs`, so no such container reaches `wanted`
+//! - No helper for a container with no `ready`, which `docker.rs` tests through the bare golden document's `Wanted` whole
 //! - A daemon's probe at `127.0.0.1` through `hyper` (decision [225]), the driver's own
 //! - The pull of the helper's image, which `docker.rs` tests among a plan's pulls, its create, the wait sent after its start, its removal when the
 //!   probed container exits (decision [410]), and the pass rule over each port kind of `research/ready-probes.md` section 02 row [20]: live cases of
@@ -26,26 +27,21 @@ use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerCreateBody, HostConfig};
 use proptest::prelude::{prop_assert_eq, proptest};
+use proptest::sample::select;
 use rstest::rstest;
-use zirbana_document::{Container, Document};
 use zirbana_planner::docker::wanted;
-use zirbana_resolver::{Keep, Os};
-use zirbana_types::Ready;
+use zirbana_resolver::Os;
 
 use crate::docker::{Failure, PIN, document, logs, nanoseconds, resolved_of};
-use crate::document::golden;
 
-/// The helper the driver wants for a resolved container of a document's backend on Linux, whatever its image's digest.
-fn helper(document: &Document, container: &Container<Keep>) -> Result<Option<ContainerCreateBody>, Failure> { Ok(wanted(&document.backend, container, Os::Linux, "sha256:unread", None)?.helper) }
-
-/// The helper of the one container of a backend's `local`, written as a document writes it.
-fn helped(backend: &str, row: &str) -> Result<Option<ContainerCreateBody>, Failure> {
+/// The helper of the one container of a backend's `local`, written as a document writes it, on a system, whatever its image's digest.
+fn helped(backend: &str, row: &str, system: Os) -> Result<Option<ContainerCreateBody>, Failure> {
     let document = document(backend, row)?;
-    helper(&document, &resolved_of(&document, Os::Linux)?)
+    Ok(wanted(&document.backend, &resolved_of(&document, system)?, system, "sha256:unread", None)?.helper)
 }
 
-/// The helper of the container `search` of image `<image>` of backend `tools` whose `keep.ready` is this value.
-fn search(ready: &str) -> Result<Option<ContainerCreateBody>, Failure> { helped("tools", &format!(r#"{{"id":"container:search","image":"<image>","keep":{{"ready":{ready}}}}}"#)) }
+/// The helper on a system of the container `search` of image `<image>` of backend `tools` whose `keep.ready` is this value.
+fn search(ready: &str, system: Os) -> Result<Option<ContainerCreateBody>, Failure> { helped("tools", &format!(r#"{{"id":"container:search","image":"<image>","keep":{{"ready":{ready}}}}}"#), system) }
 
 /// Each flag of a command with the value after it, a value being an argument that starts with no `-`, in one order, each repeat kept.
 type Flags = Vec<(String, Option<String>)>;
@@ -98,14 +94,6 @@ fn curl(seconds: &str, url: &str) -> (ContainerCreateBody, Option<String>, Flags
 
 // --- [HELPER]
 
-#[test]
-fn tcp_probe_of_the_full_golden_document_is_one_loop_of_nc() -> Result<(), Failure> {
-    let document = golden(include_str!("../fixtures/local-full/document.json"))?;
-    // DESIGN [409]: the loop of BusyBox's `nc` in the pinned image's `sh`, with the port and the 30 seconds `within` of the golden document states.
-    assert_eq!(helper(&document, &resolved_of(&document, Os::Linux)?)?, Some(tcp("7700", "30")), "helper of `{{ tcp: 7700, within: '30s' }}`");
-    Ok(())
-}
-
 #[rstest]
 // DESIGN [212], [213], [223], and [377]: pinned, in `container:<name>`, labelled `probe` and never removing itself, `curl` as its `Cmd`; DESIGN [211]:
 // its log driver; DESIGN [222]: 60 seconds; DESIGN [379]: nothing else; DESIGN [408] and `phase-05-plan.md` 04.3[06]: HTTP to loopback.
@@ -115,20 +103,17 @@ fn tcp_probe_of_the_full_golden_document_is_one_loop_of_nc() -> Result<(), Failu
 #[case::highest_port(r#"{"http":":65535/health"}"#, "60", "http://127.0.0.1:65535/health")]
 #[case::query_as_written(r#"{"http":":9100/metrics?full=1"}"#, "60", "http://127.0.0.1:9100/metrics?full=1")]
 #[case::escape_as_written(r#"{"http":":9100/a%20b"}"#, "60", "http://127.0.0.1:9100/a%20b")]
-#[case::one_second(r#"{"http":":8080/health","within":"1s"}"#, "1", "http://127.0.0.1:8080/health")]
-#[case::an_hour_and_a_half(r#"{"http":":8080/health","within":"1h 30m"}"#, "5400", "http://127.0.0.1:8080/health")]
-// A day counts 24 hours (`Duration` of `zirbana_types`).
-#[case::one_day(r#"{"http":":8080/health","within":"1d"}"#, "86400", "http://127.0.0.1:8080/health")]
-// DESIGN [408]: whole seconds rounded up, since curl reads a time below a millisecond as no limit.
-#[case::one_nanosecond(r#"{"http":":8080/health","within":"1ns"}"#, "1", "http://127.0.0.1:8080/health")]
-#[case::half_a_second(r#"{"http":":8080/health","within":"500ms"}"#, "1", "http://127.0.0.1:8080/health")]
-#[case::a_second_and_a_half(r#"{"http":":8080/health","within":"1500ms"}"#, "2", "http://127.0.0.1:8080/health")]
-#[case::a_nanosecond_past_a_day(r#"{"http":":8080/health","within":"1d 1ns"}"#, "86401", "http://127.0.0.1:8080/health")]
 // DESIGN [408]: `--globoff` keeps the path as written, and curl encodes `{` and `}` itself (`research/ready-probes.md` 02[24]).
 #[case::glob_characters_as_written(r#"{"http":":8080/a[1]{b}"}"#, "60", "http://127.0.0.1:8080/a[1]{b}")]
+#[case::one_second(r#"{"http":":8080/health","within":"1s"}"#, "1", "http://127.0.0.1:8080/health")]
+// DESIGN [408]: whole seconds rounded up, since curl reads a time below a millisecond as no limit, and a day counts 24 hours (`Duration` of
+// `zirbana_types`).
+#[case::one_nanosecond(r#"{"http":":8080/health","within":"1ns"}"#, "1", "http://127.0.0.1:8080/health")]
+#[case::a_second_and_a_half(r#"{"http":":8080/health","within":"1500ms"}"#, "2", "http://127.0.0.1:8080/health")]
+#[case::a_nanosecond_past_a_day(r#"{"http":":8080/health","within":"1d 1ns"}"#, "86401", "http://127.0.0.1:8080/health")]
 fn http_port_path_and_time_reach_the_command_of_its_helper(#[case] ready: &str, #[case] seconds: &str, #[case] url: &str) -> Result<(), Failure> {
     // DESIGN [408], `phase-05-plan.md` 04.3[06]: the path as written after loopback and its port, and `within` in seconds.
-    assert_eq!(search(ready)?.as_ref().map(split), Some(curl(seconds, url)), "ready: {ready}");
+    assert_eq!(search(ready, Os::Linux)?.as_ref().map(split), Some(curl(seconds, url)), "ready: {ready}");
     Ok(())
 }
 
@@ -136,14 +121,12 @@ fn http_port_path_and_time_reach_the_command_of_its_helper(#[case] ready: &str, 
 #[case::default_time(r#"{"tcp":8080}"#, "8080", "60")]
 #[case::lowest_port(r#"{"tcp":1}"#, "1", "60")]
 #[case::highest_port(r#"{"tcp":65535}"#, "65535", "60")]
-#[case::an_hour_and_a_half(r#"{"tcp":7700,"within":"1h 30m"}"#, "7700", "5400")]
 // DESIGN [409]: whole seconds rounded up.
 #[case::one_nanosecond(r#"{"tcp":7700,"within":"1ns"}"#, "7700", "1")]
-#[case::a_quarter_second(r#"{"tcp":7700,"within":"250ms"}"#, "7700", "1")]
 #[case::a_nanosecond_past_a_day(r#"{"tcp":7700,"within":"1d 1ns"}"#, "7700", "86401")]
 fn tcp_port_and_time_reach_the_loop_of_its_helper(#[case] ready: &str, #[case] port: &str, #[case] seconds: &str) -> Result<(), Failure> {
     // DESIGN [409]: the port as `$0` and `within` in seconds as `$1` of the loop; DESIGN [222]: 60 seconds unless `within` states another.
-    assert_eq!(search(ready)?, Some(tcp(port, seconds)), "ready: {ready}");
+    assert_eq!(search(ready, Os::Linux)?, Some(tcp(port, seconds)), "ready: {ready}");
     Ok(())
 }
 
@@ -151,7 +134,7 @@ fn tcp_port_and_time_reach_the_loop_of_its_helper(#[case] ready: &str, #[case] p
 #[case::search_of_tools("tools", "search")]
 #[case::cache_of_shop("shop", "cache")]
 fn helper_names_the_probed_container_of_its_backend(#[case] backend: &str, #[case] name: &str) -> Result<(), Failure> {
-    let helper = helped(backend, &format!(r#"{{"id":"container:{name}","image":"<image>","keep":{{"ready":{{"tcp":8080}}}}}}"#))?;
+    let helper = helped(backend, &format!(r#"{{"id":"container:{name}","image":"<image>","keep":{{"ready":{{"tcp":8080}}}}}}"#), Os::Linux)?;
     // DESIGN [213]: the probed container is `zirbana.<backend>.local.<name>`; DESIGN [212]: every helper's project is `probe`, whatever its backend.
     assert_eq!(helper.map(|body| ContainerCreateBody { cmd: None, ..body }), Some(beside(backend, name)), "container {name} of backend {backend}");
     Ok(())
@@ -161,7 +144,7 @@ fn helper_names_the_probed_container_of_its_backend(#[case] backend: &str, #[cas
 #[case::port_of_its_container(r#"{"http":"/health"}"#, "http://127.0.0.1:8080/health")]
 #[case::port_of_its_probe(r#"{"http":":9090/health"}"#, "http://127.0.0.1:9090/health")]
 fn http_probe_asks_its_own_port_and_the_port_of_its_container_where_it_names_none(#[case] ready: &str, #[case] url: &str) -> Result<(), Failure> {
-    let helper = helped("tools", &format!(r#"{{"id":"container:search","image":"<image>","port":8080,"keep":{{"ready":{ready}}}}}"#))?;
+    let helper = helped("tools", &format!(r#"{{"id":"container:search","image":"<image>","port":8080,"keep":{{"ready":{ready}}}}}"#), Os::Linux)?;
     // DESIGN [224]: the `port` of its container, where the probe names none.
     assert_eq!(helper.as_ref().map(split), Some(curl("60", url)), "ready {ready} of a container on port 8080");
     Ok(())
@@ -170,25 +153,7 @@ fn http_probe_asks_its_own_port_and_the_port_of_its_container_where_it_names_non
 #[test]
 fn exec_probe_is_a_health_check_and_takes_no_helper() -> Result<(), Failure> {
     // DESIGN [221]: `{ exec }` is Docker's health check, waited on as `healthy`.
-    assert_eq!(search(r#"{"exec":["search","--check"],"within":"30s"}"#)?, None, "ready: `{{ exec }}`");
-    Ok(())
-}
-
-#[test]
-fn container_with_no_ready_takes_no_helper() -> Result<(), Failure> {
-    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
-    // DESIGN 08.2[04]: ready once started.
-    assert_eq!(helper(&document, &resolved_of(&document, Os::Linux)?)?, None, "the bare golden document");
-    Ok(())
-}
-
-#[test]
-fn notify_takes_no_helper() -> Result<(), Failure> {
-    // `resolved` refuses `notify` on a container (DESIGN 08.2[04]), so the row sets it on a resolved container by hand.
-    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
-    let resolved = resolved_of(&document, Os::Linux)?;
-    let notify = Container { keep: Keep { ready: Some(Ready::Notify), ..resolved.keep }, ..resolved };
-    assert_eq!(helper(&document, &notify)?, None, "DESIGN 08.2[04]: `notify` is systemd's word, and no helper hears it");
+    assert_eq!(search(r#"{"exec":["search","--check"],"within":"30s"}"#, Os::Linux)?, None, "ready: `{{ exec }}`");
     Ok(())
 }
 
@@ -196,25 +161,29 @@ fn notify_takes_no_helper() -> Result<(), Failure> {
 
 proptest! {
     /// Every stated port and path reaches the helper's URL as loopback, that port, and the path as written, and every `within` reaches `--retry` and
-    /// `--retry-max-time` as its count of seconds rounded up, a whole count drawn as often as any time (DESIGN [408], `phase-05-plan.md` 04.3[06]).
+    /// `--retry-max-time` as its count of seconds rounded up, a whole count drawn as often as any time, in one body on every system (DESIGN [408],
+    /// `phase-05-plan.md` 04.3[06]).
     #[test]
     fn every_port_path_and_time_reaches_the_http_helper(
         port in 1_u16..=65_535,
         path in "/[a-z0-9._~\\[\\]{}-]{0,12}(/[a-z0-9._~\\[\\]{}-]{1,8}){0,2}",
         nanoseconds in nanoseconds(),
+        system in select(&[Os::Macos, Os::Linux]),
     ) {
-        let helper = search(&format!(r#"{{"http":":{port}{path}","within":"{nanoseconds}ns"}}"#))?;
+        let helper = search(&format!(r#"{{"http":":{port}{path}","within":"{nanoseconds}ns"}}"#), system)?;
         let url = ["http://127.0.0.1:", &port.to_string(), &path].concat();
         prop_assert_eq!(helper.as_ref().map(split), Some(curl(&nanoseconds.div_ceil(1_000_000_000).to_string(), &url)));
     }
 
-    /// Every stated port and every `within` reach the loop of a `{ tcp }` helper as its two arguments, the time in seconds rounded up (DESIGN [409]).
+    /// Every stated port and every `within` reach the loop of a `{ tcp }` helper as its two arguments, the time in seconds rounded up, in one body on
+    /// every system (DESIGN [409]).
     #[test]
     fn every_port_and_time_reaches_the_tcp_loop(
         port in 1_u16..=65_535,
         nanoseconds in nanoseconds(),
+        system in select(&[Os::Macos, Os::Linux]),
     ) {
-        let helper = search(&format!(r#"{{"tcp":{port},"within":"{nanoseconds}ns"}}"#))?;
+        let helper = search(&format!(r#"{{"tcp":{port},"within":"{nanoseconds}ns"}}"#), system)?;
         prop_assert_eq!(helper, Some(tcp(&port.to_string(), &nanoseconds.div_ceil(1_000_000_000).to_string())));
     }
 }

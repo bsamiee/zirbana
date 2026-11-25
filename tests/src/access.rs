@@ -16,12 +16,14 @@
 //! `live-tests/tests/docker_answers_at_the_named_version.rs`.
 
 use core::{assert_matches, iter};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use proptest::prelude::{prop, prop_assert_eq, proptest};
+use proptest::collection::vec;
+use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_planner::access::{Unregrouped, endpoint, installing, outdated, regrouped, user};
 use zirbana_resolver::Os;
@@ -30,23 +32,23 @@ use zirbana_resolver::Os;
 /// name `docker` begins.
 const GROUPS: &str = "root:x:0:\nsudo:x:27:zirbana-trial\ndocker-users:x:990:zirbana\ndocker:x:989:ann,zirbana-trial,bob\nzirbana-trial:x:1000:\n";
 
-/// An `/etc/passwd` where `ann`'s group id is 1000, the user id of `zirbana-trial`, and `bob`'s is 1001, no user's id.
-const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\nbob:x:1003:1001::/home/bob:/bin/sh\n";
-
+// The guest under Lima alone of open row [186] of `STANDARD.md` moves the socket to `lima/zirbana/sock/docker.sock` (decision [396]), and the
+// release to 29.10.1 (decision [203]): until it lands, these two tests hold the code's Colima socket and its 29.10.0.
 #[rstest]
 #[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/colima/zirbana/docker.sock")]
 #[case::linux(Os::Linux, "/var/run/docker.sock")]
-fn the_endpoint_is_the_engine_s_colima_guest_on_a_mac_and_the_system_daemon_on_linux(#[case] os: Os, #[case] socket: &str) {
-    assert_eq!(endpoint(os, Path::new("/Users/zirbana-trial/.zirbana")), Path::new(socket), "the socket of {os:?} for the engine's folder /Users/zirbana-trial/.zirbana");
+fn the_endpoint_is_the_engine_s_colima_guest_on_a_mac_and_the_system_daemon_on_linux(#[case] os: Os, #[case] socket: PathBuf) {
+    assert_eq!(endpoint(os, Path::new("/Users/zirbana-trial/.zirbana")), socket, "the socket of {os:?} for the engine's folder /Users/zirbana-trial/.zirbana");
 }
 
 #[rstest]
-#[case::docker_28(400, "client version 1.53 is too new. Maximum supported API version is 1.48", true)]
-#[case::docker_29(400, "client version 1.99 is too new. Maximum supported API version is 1.54", true)]
+#[case::older_daemon(400, "client version 1.53 is too new. Maximum supported API version is 1.48", true)]
 #[case::another_refusal(400, "invalid filter 'zirbana-trial'", false)]
 #[case::too_new_of_another_subject(400, "request body version 1.53 is too new", false)]
+#[case::client_version_past_the_start(400, "error: client version 1.53 is too new", false)]
 #[case::too_old(400, "client version 1.53 is too old. Minimum supported API version is 1.54", false)]
-#[case::another_status(500, "client version 1.53 is too new. Maximum supported API version is 1.48", false)]
+#[case::status_below(399, "client version 1.53 is too new. Maximum supported API version is 1.48", false)]
+#[case::status_above(401, "client version 1.53 is too new. Maximum supported API version is 1.48", false)]
 fn only_a_400_calling_the_client_version_too_new_is_an_older_daemon_s_refusal(#[case] status: u16, #[case] message: &str, #[case] older: bool) {
     assert_eq!(outdated(status, message), older, "status {status} with {message:?}, moby `daemon/server/middleware/version.go`");
 }
@@ -56,6 +58,8 @@ fn only_a_400_calling_the_client_version_too_new_is_an_older_daemon_s_refusal(#[
 #[case::root(0, Some("root"))]
 #[case::an_id_held_as_a_group_alone(1001, None)]
 fn a_user_id_names_the_user_whose_third_field_it_is(#[case] uid: u32, #[case] name: Option<&str>) {
+    // `ann`'s group id is 1000, the user id of `zirbana-trial`, and `bob`'s is 1001, no user's id.
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\nbob:x:1003:1001::/home/bob:/bin/sh\n";
     assert_eq!(user(PASSWD, uid), name, "user id {uid}");
 }
 
@@ -78,7 +82,7 @@ fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_wor
     assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "decision 204: `sg docker -c` and one line");
     let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
     let want = words.iter().flat_map(|word| [word.as_bytes(), b"\0"]).flatten().copied().collect::<Vec<_>>();
-    // Decision 204: the line `/bin/sh -c` reads starts the program by `exec`, each word reaching it whole, none split, expanded, or joined.
+    // Decision 204: each word reaches the program whole through the line `/bin/sh -c` reads, none split, expanded, or joined.
     assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {line:?}`");
     Ok(())
 }
@@ -105,15 +109,15 @@ fn a_group_id_that_is_no_number_is_refused() {
 }
 
 proptest! {
-    /// Every word, a quote, a space, a line break, `$`, and a backquote among its characters and the empty word included, reaches the program
-    /// whole through the `/bin/sh -c` that `sg -c` hands its line to (decision 204), none split, expanded, or joined. One word at least follows
-    /// the format, since `printf` with none prints it once.
+    /// Every word of bytes but NUL, text past UTF-8 and the empty word included, reaches the program whole through the `/bin/sh -c` that `sg -c`
+    /// hands its line to (decision 204, ledger row [46] of `STANDARD.md`), none split, expanded, or joined. One word at least follows the format,
+    /// since `printf` with none prints it once.
     #[test]
-    fn every_word_reaches_its_program_whole_through_the_shell_sg_starts(words in prop::collection::vec("[ -~\n]{0,6}", 1..5)) {
-        let invocation = iter::chain(["printf", "%s\\0"], words.iter().map(String::as_str));
+    fn every_word_reaches_its_program_whole_through_the_shell_sg_starts(words in vec(vec(1_u8..=255, 0..7), 1..5)) {
+        let invocation = iter::chain([OsString::from("printf"), OsString::from("%s\\0")], words.iter().cloned().map(OsString::from_vec));
         let [_, _, _, line] = regrouped(GROUPS, "zirbana-trial", &[1000], invocation).map_err(io::Error::other)?;
         let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
-        let want = words.iter().flat_map(|word| [word.as_bytes(), b"\0"]).flatten().copied().collect::<Vec<_>>();
+        let want = words.iter().flat_map(|word| [word.as_slice(), b"\0"]).flatten().copied().collect::<Vec<_>>();
         prop_assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {:?}`", line);
     }
 }

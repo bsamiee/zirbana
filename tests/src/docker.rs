@@ -49,7 +49,7 @@ use proptest::strategy::Strategy;
 use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
-use zirbana_document::{Container, Document, DocumentError, decoded};
+use zirbana_document::{Container, Document, DocumentError};
 use zirbana_planner::docker::{Change, HeldError, Steps, Wanted, carried, config_hash, network, planned, wanted};
 use zirbana_resolver::{Keep, Os, resolved};
 use zirbana_types::{Name, Refusal};
@@ -73,11 +73,13 @@ const SMALL_HASH: &str = "823630984c60f1669a0d7674bb8047ebc91401ebd60dec1537efdd
 /// Docker's name for the container `search` of backend `tools`.
 const SEARCH: &str = "zirbana.tools.local.search";
 
+/// The hash of the bare `search` of backend `tools` on Linux, by hand, over its RFC 8785 bytes with its labels and restart policy cleared:
+/// `printf '%s' '{"HostConfig":{"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local"},' \
+///   '"Image":"<image>","NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopTimeout":10}' | shasum -a 256`.
+const BARE_LINUX_HASH: &str = "feca0cf89b3245e27489745d408b576d80a2c2bba245f3d13790a60e7656a161";
+
 /// The container `search` of backend `tools`, expiring two days after it is made.
 const EXPIRING: &str = r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d"}}}"#;
-
-/// The container `search` of backend `tools`, expiring two days after it is made and renewed by traffic.
-const RENEWED: &str = r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":"activity"}}}"#;
 
 /// 2026-11-26T10:00:00Z, as seconds since the epoch.
 const NOV_26: Timestamp = Timestamp::constant(1_795_687_200, 0);
@@ -106,7 +108,7 @@ pub(crate) enum Failure {
 
 /// A document of a backend whose `local` holds this one container, decoded.
 pub(crate) fn document(backend: &str, container: &str) -> Result<Document, DocumentError> {
-    decoded(format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{container}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())
+    golden(&format!(r#"{{"schema":"<version>","backend":"{backend}","local":{{"containers":[{container}]}}}}"#))
 }
 
 /// The one container the resolver gives a document on a system: the only place the suite names the resolver's output, and it reads no field of it.
@@ -250,6 +252,9 @@ fn pull() -> Change { Change::Pull { image: "<image>".to_owned(), digest: DIGEST
 /// The steps of a plan that leaves `search` of backend `tools` as Docker holds it and changes nothing else.
 fn kept() -> Steps { Steps { wanted: vec![Change::Unchanged { name: SEARCH.to_owned() }], ..Steps::default() } }
 
+/// The steps of a plan that creates a wanted container of `<image>` at `DIGEST` and changes nothing else.
+fn created(wanted: &Wanted) -> Steps { Steps { prepared: vec![pull()], wanted: vec![Change::Create(wanted.clone())], cleared: vec![] } }
+
 /// The steps of a plan that recreates a wanted container of `<image>` at `DIGEST` and changes nothing else.
 fn remade(wanted: &Wanted) -> Steps { Steps { prepared: vec![pull()], wanted: vec![Change::Recreate(wanted.clone())], cleared: vec![] } }
 
@@ -387,10 +392,11 @@ fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes(#[c
 #[case::extra_host(hosted(|host| HostConfig { extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_owned()]), ..host }))]
 #[case::network_mode(hosted(|host| HostConfig { network_mode: Some("zirbana.tools.local".to_owned()), ..host }))]
 #[case::privileged(hosted(|host| HostConfig { privileged: Some(true), ..host }))]
+#[case::removal_at_stop(hosted(|host| HostConfig { auto_remove: Some(true), ..host }))]
 fn hash_covers_every_other_field_docker_fixes_at_create(#[case] changed: ContainerCreateBody) -> Result<(), Failure> {
     // DESIGN [214]: the hash covers exactly what Docker receives, but for the cleared fields, where a field the create body of `wanted` fills is
-    // tested through it in `each_field_docker_fixes_at_create_changes_the_config_hash`, and an image and a variable by a property.
-    assert_ne!(config_hash(&changed)?, config_hash(&small())?, "changed body: {changed:?}");
+    // tested through the hashes of the bare and the full container, but for `AutoRemove`, here, and an image and a variable by a property.
+    assert_ne!(config_hash(&changed)?, SMALL_HASH, "changed body: {changed:?}");
     Ok(())
 }
 
@@ -416,15 +422,19 @@ fn resource_docker_updates_in_place_sits_outside_the_hash_and_is_planned_as_an_u
     let hash = config_hash(&ContainerCreateBody { host_config: Some(limited.clone()), ..ContainerCreateBody::default() })?;
     assert_eq!(hash, "8cbcb6cc585ff0b34f1fce07d506c3557123fa387d3c61d5b64da63028dfd6e2", "{field} held at {limited:?}");
     let policy = policy(RestartPolicyNameEnum::UNLESS_STOPPED, 0);
-    let held = |host: HostConfig| ContainerInspectResponse { host_config: Some(HostConfig { restart_policy: Some(policy.clone()), ..host }), ..holding(&search) };
-    // DESIGN [218]: no update clears a limit no row wants, and Docker's zero, empty text, or empty list for one a body leaves out reads as unset.
-    assert_eq!(steps(slice::from_ref(&search), &[held(limited.clone())], &[listed_network()])?, remade(&search), "{field} held past its zero");
-    assert_eq!(steps(slice::from_ref(&search), &[held(unset)], &[listed_network()])?, kept(), "{field} held at its zero");
+    let host = |limits: &HostConfig| Some(HostConfig { restart_policy: Some(policy.clone()), ..limits.clone() });
+    let held = |limits: &HostConfig| ContainerInspectResponse { host_config: host(limits), ..holding(&search) };
+    let stated = |limits: &HostConfig| [Wanted { body: ContainerCreateBody { host_config: host(limits), ..search.body.clone() }, ..search.clone() }];
+    // DESIGN [218]: no update clears a limit no row wants, Docker's zero, empty text, or empty list reads as unset on either side, and a limit held as
+    // stated is no change.
+    assert_eq!(steps(slice::from_ref(&search), &[held(&limited)], &[listed_network()])?, remade(&search), "{field} held past its zero");
+    assert_eq!(steps(slice::from_ref(&search), &[held(&unset)], &[listed_network()])?, kept(), "{field} held at its zero");
+    assert_eq!(steps(&stated(&unset), &[held(&HostConfig::default())], &[listed_network()])?, kept(), "{field} stated at its zero, held unset");
+    assert_eq!(steps(&stated(&limited), &[held(&limited)], &[listed_network()])?, kept(), "{field} stated and held as {limit}");
     // DESIGN [218] and [392]: a resource a row states and Docker holds otherwise is an update holding it beside the wanted restart policy.
-    let stated = Wanted { body: ContainerCreateBody { host_config: Some(HostConfig { restart_policy: Some(policy.clone()), ..limited }), ..search.body.clone() }, ..search.clone() };
     let update = serde_path_to_error::deserialize::<_, ContainerUpdateBody>(json!({ field: limit, "RestartPolicy": { "Name": "unless-stopped", "MaximumRetryCount": 0 } }))?;
     let want = Steps { wanted: vec![Change::Update { name: SEARCH.to_owned(), body: update }], ..Steps::default() };
-    assert_eq!(steps(slice::from_ref(&stated), &[held(HostConfig::default())], &[listed_network()])?, want, "{field} stated as {limit}, held unset");
+    assert_eq!(steps(&stated(&limited), &[held(&HostConfig::default())], &[listed_network()])?, want, "{field} stated as {limit}, held unset");
     Ok(())
 }
 
@@ -486,13 +496,10 @@ fn resource_docker_fixes_at_create_sits_in_the_hash_and_a_held_one_changes_no_pl
 
 #[rstest]
 fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    // The body's RFC 8785 bytes with its labels and restart policy cleared, by hand, `"ExtraHosts":["host.docker.internal:host-gateway"],` first in
-    // `HostConfig` on Linux:
-    // printf '%s' '{"HostConfig":{"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local"},"Image":"<image>",' \
-    //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopTimeout":10}' | shasum -a 256
+    // `BARE_LINUX_HASH` with no `ExtraHosts` on a Mac.
     let (hash, extra_hosts) = match system {
         Os::Macos => ("479ce70a20b23890c70d4f861bfe1f62a820534c0cd07a339f0ff505f442184c", None),
-        Os::Linux => ("feca0cf89b3245e27489745d408b576d80a2c2bba245f3d13790a60e7656a161", Some(vec!["host.docker.internal:host-gateway".to_owned()])),
+        Os::Linux => (BARE_LINUX_HASH, Some(vec!["host.docker.internal:host-gateway".to_owned()])),
     };
     let want = Wanted {
         name: SEARCH.to_owned(),
@@ -573,21 +580,6 @@ fn backend_names_each_container_its_project_label_its_network_and_its_plan() -> 
     Ok(())
 }
 
-#[rstest]
-#[case::image(r#"{"id":"container:search","image":"<other>"}"#)]
-#[case::command(r#"{"id":"container:search","image":"<image>","command":["search","--serve"]}"#)]
-#[case::variable(r#"{"id":"container:search","image":"<image>","env":{"LOG":"warn"}}"#)]
-#[case::stop_time(r#"{"id":"container:search","image":"<image>","keep":{"stop":{"within":"30s"}}}"#)]
-#[case::stop_signal(r#"{"id":"container:search","image":"<image>","keep":{"stop":{"signal":"INT"}}}"#)]
-#[case::health_check(r#"{"id":"container:search","image":"<image>","keep":{"ready":{"exec":["true"]}}}"#)]
-#[case::removal_at_stop(r#"{"id":"container:search","image":"<image>","lifetime":"ephemeral"}"#)]
-fn each_field_docker_fixes_at_create_changes_the_config_hash(#[case] stated: &str) -> Result<(), Failure> {
-    let (plain, stated) = (search("", Os::Linux)?, dated(stated, None)?);
-    // DESIGN [214]: the hash covers what Docker receives, the image as its row writes it, and each of these reaches it.
-    assert_ne!(label(&stated.body, "zirbana.config-hash"), label(&plain.body, "zirbana.config-hash"), "container: {stated:?}");
-    Ok(())
-}
-
 #[test]
 fn digest_of_a_pull_moves_the_image_label_alone() -> Result<(), Failure> {
     let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
@@ -599,30 +591,24 @@ fn digest_of_a_pull_moves_the_image_label_alone() -> Result<(), Failure> {
 }
 
 #[rstest]
-#[case::always_by_default("", RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::always_started_by_hand(r#","keep":{"start":"manual","restart":"always"}"#, RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::never(r#","keep":{"start":"manual","restart":"never"}"#, RestartPolicyNameEnum::NO, 0)]
-#[case::on_failure_unlimited_by_default(r#","keep":{"start":"manual","restart":"on-failure"}"#, RestartPolicyNameEnum::ON_FAILURE, 0)]
+#[case::always_by_default("")]
+#[case::always_started_by_hand(r#","keep":{"start":"manual","restart":"always"}"#)]
+#[case::expiring_renewed_by_activity(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#)]
+#[case::never(r#","keep":{"start":"manual","restart":"never"}"#, RestartPolicyNameEnum::NO)]
+#[case::on_failure_unlimited_by_default(r#","keep":{"start":"manual","restart":"on-failure"}"#, RestartPolicyNameEnum::ON_FAILURE)]
 #[case::on_failure_once(r#","keep":{"start":"manual","restart":"on-failure","attempts":1}"#, RestartPolicyNameEnum::ON_FAILURE, 1)]
 #[case::on_failure_thrice(r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#, RestartPolicyNameEnum::ON_FAILURE, 3)]
 #[case::on_failure_at_the_largest_count(r#","keep":{"start":"manual","restart":"on-failure","attempts":4294967295}"#, RestartPolicyNameEnum::ON_FAILURE, 4_294_967_295)]
-fn restart_and_attempts_reach_docker_as_its_restart_policy(#[case] fields: &str, #[case] name: RestartPolicyNameEnum, #[case] retries: i64) -> Result<(), Failure> {
+fn restart_and_attempts_reach_docker_as_its_restart_policy_and_leave_the_config_hash(
+    #[case] fields: &str,
+    #[case(default(RestartPolicyNameEnum::UNLESS_STOPPED))] name: RestartPolicyNameEnum,
+    #[case(default)] retries: i64,
+) -> Result<(), Failure> {
+    let body = search(fields, Os::Linux)?.body;
     // DESIGN 08.2[02] and [03] and [392]: `no`, `on-failure`, `unless-stopped`, and `on-failure:N` alone, N up to the largest count a document holds,
-    // and a count of 0 stated outside a count, as Docker reports it.
-    assert_eq!(host(&search(fields, Os::Linux)?.body).restart_policy, Some(policy(name, retries)), "fields: {fields}");
-    Ok(())
-}
-
-#[rstest]
-#[case::never(r#","keep":{"start":"manual","restart":"never"}"#)]
-#[case::on_failure(r#","keep":{"start":"manual","restart":"on-failure"}"#)]
-#[case::on_failure_thrice(r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#)]
-#[case::always_started_by_hand(r#","keep":{"start":"manual","restart":"always"}"#)]
-#[case::expiring(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#)]
-fn restart_attempts_and_an_expiring_lifetime_leave_the_config_hash(#[case] fields: &str) -> Result<(), Failure> {
-    let (plain, stated) = (search("", Os::Linux)?, search(fields, Os::Linux)?);
-    // DESIGN [214] and [218]: Docker changes a restart policy in place, and a lifetime and its renewal sit in labels the hash clears.
-    assert_eq!(label(&stated.body, "zirbana.config-hash"), label(&plain.body, "zirbana.config-hash"), "fields: {fields}");
+    // and a count of 0 stated outside a count, as Docker reports it; DESIGN [214] and [218]: Docker changes a restart policy in place, and a
+    // lifetime and its renewal sit in labels the hash clears.
+    assert_eq!((host(&body).restart_policy, label(&body, "zirbana.config-hash")), (Some(policy(name, retries)), Some(BARE_LINUX_HASH)), "fields: {fields}");
     Ok(())
 }
 
@@ -700,10 +686,9 @@ fn probe_through_the_helper_states_no_health_check(#[case] fields: &str) -> Resu
 #[rstest]
 #[case::tools("tools")]
 #[case::shop("shop")]
-fn network_of_local_is_a_bridge_labelled_by_its_project_alone(#[case] backend: &str) -> Result<(), Failure> {
+fn network_of_local_is_a_bridge_labelled_by_its_project_alone(#[case] backend: Name) {
     // DESIGN [213] and [216]: named for its project, a bridge, the project label and no other, and no field past these.
-    assert_eq!(network(&Name::try_new(backend)?), bridge(backend), "backend {backend}");
-    Ok(())
+    assert_eq!(network(&backend), bridge(backend.as_ref()), "backend {backend}");
 }
 
 // --- [PLAN]
@@ -711,8 +696,7 @@ fn network_of_local_is_a_bridge_labelled_by_its_project_alone(#[case] backend: &
 #[test]
 fn container_docker_lacks_is_created() -> Result<(), Failure> {
     let search = search("", Os::Linux)?;
-    let want = Steps { prepared: vec![pull()], wanted: vec![Change::Create(search.clone())], cleared: vec![] };
-    assert_eq!(steps(slice::from_ref(&search), &[], &[listed_network()])?, want, "DESIGN [217] and [218]: a wanted container with no observed one, and the image it runs");
+    assert_eq!(steps(slice::from_ref(&search), &[], &[listed_network()])?, created(&search), "DESIGN [217] and [218]: a wanted container with no observed one, and the image it runs");
     Ok(())
 }
 
@@ -734,10 +718,10 @@ fn container_docker_holds_as_wanted_is_left_as_it_is(#[case] fields: &str, #[cas
 }
 
 #[rstest]
-#[case::always_where_unless_stopped_is_wanted("", Some(restarting(RestartPolicyNameEnum::ALWAYS, 0)), RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::no_where_unless_stopped_is_wanted("", Some(restarting(RestartPolicyNameEnum::NO, 0)), RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::none_where_unless_stopped_is_wanted("", Some(HostConfig::default()), RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
-#[case::no_host_config_where_unless_stopped_is_wanted("", None, RestartPolicyNameEnum::UNLESS_STOPPED, 0)]
+#[case::always_where_unless_stopped_is_wanted("", Some(restarting(RestartPolicyNameEnum::ALWAYS, 0)))]
+#[case::no_where_unless_stopped_is_wanted("", Some(restarting(RestartPolicyNameEnum::NO, 0)))]
+#[case::none_where_unless_stopped_is_wanted("", Some(HostConfig::default()))]
+#[case::no_host_config_where_unless_stopped_is_wanted("", None)]
 #[case::fewer_retries_than_wanted(r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#, Some(restarting(RestartPolicyNameEnum::ON_FAILURE, 1)), RestartPolicyNameEnum::ON_FAILURE, 3)]
 #[case::unlimited_where_a_count_is_wanted(
     r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#,
@@ -748,8 +732,8 @@ fn container_docker_holds_as_wanted_is_left_as_it_is(#[case] fields: &str, #[cas
 fn container_whose_restart_policy_differs_is_updated_in_place(
     #[case] fields: &str,
     #[case] observed: Option<HostConfig>,
-    #[case] name: RestartPolicyNameEnum,
-    #[case] retries: i64,
+    #[case(default(RestartPolicyNameEnum::UNLESS_STOPPED))] name: RestartPolicyNameEnum,
+    #[case(default)] retries: i64,
 ) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
     let held = ContainerInspectResponse { host_config: observed.clone(), ..holding(&search) };
@@ -814,11 +798,7 @@ fn container_of_another_project_under_a_wanted_name_is_never_kept() -> Result<()
     let search = search("", Os::Linux)?;
     let held = relabelled(holding(&search), "zirbana.project", "shop.local");
     // DESIGN [219] and [435]: a held container is its project's by its label alone, so one another project labels is neither kept nor changed.
-    assert_eq!(
-        steps(slice::from_ref(&search), &[held], &[listed_network()])?,
-        Steps { prepared: vec![pull()], wanted: vec![Change::Create(search.clone())], cleared: vec![] },
-        "`search` labelled `shop.local`"
-    );
+    assert_eq!(steps(slice::from_ref(&search), &[held], &[listed_network()])?, created(&search), "`search` labelled `shop.local`");
     Ok(())
 }
 
@@ -867,16 +847,16 @@ fn network_and_image_come_before_the_first_container_of_a_project() -> Result<()
 }
 
 #[rstest]
-#[case::its_own_under_another_name(vec![listed_network(), listed(Some("tools.local"), "zirbana.tools.local.old")], vec![], &["zirbana.tools.local.old"])]
+#[case::its_own_under_another_name(vec![listed_network(), listed(Some("tools.local"), "zirbana.tools.local.old")], _, &["zirbana.tools.local.old"])]
 // A network of the project under another name stands in for none, so the one its containers join is created as the other is removed.
 #[case::its_own_under_another_name_alone(vec![listed(Some("tools.local"), "zirbana.tools.local.old")], vec![Change::CreateNetwork(bridge("tools"))], &["zirbana.tools.local.old"])]
-#[case::another_backend(vec![listed_network(), listed(Some("shop.local"), "zirbana.shop.local")], vec![], &[])]
-#[case::a_project_its_own_begins(vec![listed_network(), listed(Some("tools.local.extra"), "zirbana.tools.local.extra")], vec![], &[])]
-#[case::no_label(vec![listed_network(), listed(None, "zirbana.tools.local.old")], vec![], &[])]
+#[case::another_backend(vec![listed_network(), listed(Some("shop.local"), "zirbana.shop.local")])]
+#[case::a_project_its_own_begins(vec![listed_network(), listed(Some("tools.local.extra"), "zirbana.tools.local.extra")])]
+#[case::no_label(vec![listed_network(), listed(None, "zirbana.tools.local.old")])]
 fn network_of_its_own_project_no_container_joins_is_removed_after_every_container_and_no_other_is_planned(
     #[case] networks: Vec<Network>,
-    #[case] first: Vec<Change>,
-    #[case] removed: &[&str],
+    #[case(default)] first: Vec<Change>,
+    #[case(default)] removed: &[&str],
 ) -> Result<(), Failure> {
     let search = search("", Os::Linux)?;
     let last = removed.iter().map(|name| Change::RemoveNetwork { name: (*name).to_owned() }).collect();
@@ -917,8 +897,6 @@ fn wanted_name_a_container_outside_its_project_holds_fails_the_plan_naming_that_
     let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &listed);
     // DESIGN [435]: a name held outside the project is refused before any change, naming its holder, and a held name no row wants is left as it is.
     assert_eq!(refused, Err(nev![HeldError { name: SEARCH.to_owned(), id: "48468e13a0b1".to_owned() }]), "`search` held by a container labelled {labelled:?}");
-    let words = "the name `zirbana.tools.local.search` is held by `48468e13a0b1`, which the engine did not make: remove or rename it, and run again";
-    assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "DESIGN [435]: the name, its holder, and what a person does");
     Ok(())
 }
 
@@ -933,8 +911,11 @@ fn every_wanted_name_held_outside_its_project_is_named_whichever_name_of_its_hol
         summary(&["zirbana.tools.local.indexer"], "cd3456789abcdef0", None),
     ];
     let want = nev![HeldError { name: SEARCH.to_owned(), id: "ab23456789ab".to_owned() }, HeldError { name: "zirbana.tools.local.cache".to_owned(), id: "bc3456789abc".to_owned() }];
-    // DESIGN [435]: every held wanted name is refused in one plan, in the order of its rows.
-    assert_eq!(planned(&Name::try_new("tools")?, &wanted, &[], &[], &listed), Err(want), "`search` and `cache` held, `indexer` listed");
+    let refused = planned(&Name::try_new("tools")?, &wanted, &[], &[], &listed);
+    // DESIGN [435]: every held wanted name is refused in one plan, in the order of its rows, each naming its holder and what a person does.
+    assert_eq!(refused, Err(want), "`search` and `cache` held, `indexer` listed");
+    let words = "the name `zirbana.tools.local.search` is held by `ab23456789ab`, which the engine did not make: remove or rename it, and run again";
+    assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "DESIGN [435]: the name, its holder, and what a person does");
     Ok(())
 }
 
@@ -964,17 +945,26 @@ fn wanted_name_its_own_project_holds_is_planned_from_what_is_observed() -> Resul
 }
 
 #[rstest]
-#[case::http_started(r#","keep":{"ready":{"http":":8080/health"}}"#, true)]
-#[case::tcp_started(r#","keep":{"ready":{"tcp":8080}}"#, true)]
+#[case::http_started(r#","keep":{"ready":{"http":":8080/health"}}"#, |_| vec![], created, true)]
+#[case::tcp_started(r#","keep":{"ready":{"tcp":8080}}"#, |_| vec![], created, true)]
+// A recreate creates the container again, and one left as it is starts no helper (DESIGN [400]).
+#[case::tcp_recreated(r#","keep":{"ready":{"tcp":8080}}"#, |held| vec![relabelled(held, "zirbana.image", MOVED)], remade, true)]
+#[case::tcp_unchanged(r#","keep":{"ready":{"tcp":8080}}"#, |held| vec![held], |_: &_| kept(), false)]
 // No helper runs for a container `apply` leaves stopped (DESIGN [405]).
-#[case::tcp_manual(r#","keep":{"start":"manual","ready":{"tcp":8080}}"#, false)]
-#[case::exec_started(r#","keep":{"ready":{"exec":["true"]}}"#, false)]
-fn create_of_a_container_its_helper_probes_pulls_the_helper_at_its_pin(#[case] fields: &str, #[case] helped: bool) -> Result<(), Failure> {
+#[case::tcp_manual(r#","keep":{"start":"manual","ready":{"tcp":8080}}"#, |_| vec![], created, false)]
+#[case::exec_started(r#","keep":{"ready":{"exec":["true"]}}"#, |_| vec![], created, false)]
+fn create_of_a_container_its_helper_probes_pulls_the_helper_at_its_pin(
+    #[case] fields: &str,
+    #[case] observed: fn(ContainerInspectResponse) -> Vec<ContainerInspectResponse>,
+    #[case] planned: fn(&Wanted) -> Steps,
+    #[case] helped: bool,
+) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
     let pin = Change::Pull { image: PIN.to_owned(), digest: PIN.rsplit_once('@').map_or_default(|(_, digest)| digest.to_owned()) };
-    let prepared = iter::chain([pull()], helped.then_some(pin)).collect::<Vec<_>>();
+    let Steps { prepared, wanted, cleared } = planned(&search);
+    let want = Steps { prepared: sorted(iter::chain(prepared, helped.then_some(pin)).collect()), wanted, cleared };
     // DESIGN [400] and [223]: each change `apply` makes is one `plan` names, the image of the helper by its pin's digest among them.
-    assert_eq!(steps(slice::from_ref(&search), &[], &[listed_network()])?, Steps { prepared: sorted(prepared), wanted: vec![Change::Create(search.clone())], cleared: vec![] }, "fields: {fields}");
+    assert_eq!(steps(slice::from_ref(&search), &observed(holding(&search)), &[listed_network()])?, want, "fields: {fields}");
     Ok(())
 }
 
@@ -994,7 +984,7 @@ fn container_starts_once_created_where_its_start_is_boot(#[case] fields: &str, #
 #[rstest]
 #[case::two_days_ahead(EXPIRING, NOV_26, "2026-11-26T10:00:00Z")]
 #[case::at_a_year_start(EXPIRING, NEW_YEAR, "2027-01-01T00:00:00Z")]
-#[case::renewed_by_activity(RENEWED, NOV_26, "2026-11-26T10:00:00Z")]
+#[case::renewed_by_activity(r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":"activity"}}}"#, NOV_26, "2026-11-26T10:00:00Z")]
 fn expiring_container_carries_its_deadline_as_an_rfc3339_label_in_utc(#[case] stated: &str, #[case] deadline: Timestamp, #[case] want: &str) -> Result<(), Failure> {
     assert_eq!(label(&dated(stated, Some(deadline))?.body, "zirbana.deadline"), Some(want), "DESIGN [212], [226]: container {stated}, deadline {}", deadline.as_second());
     Ok(())
@@ -1013,9 +1003,8 @@ fn renewed_container_carries_its_time_as_a_label(#[case] stated: &str, #[case] w
 #[test]
 fn deadline_sits_in_a_label_outside_the_create_body_and_its_config_hash() -> Result<(), Failure> {
     let (first, second) = (dated(EXPIRING, Some(NOV_26))?, dated(EXPIRING, Some(NEW_YEAR))?);
-    assert_ne!(label(&first.body, "zirbana.deadline"), label(&second.body, "zirbana.deadline"), "two deadlines reach two labels");
-    // DESIGN [214]: labels sit outside the hash, so the deadline changes neither the body Docker fixes nor its hash.
-    assert_eq!(label(&first.body, "zirbana.config-hash"), label(&second.body, "zirbana.config-hash"), "DESIGN [214]");
+    // DESIGN [214]: labels sit outside the hash, so the deadline changes neither the body Docker fixes nor its hash, the bare body's.
+    assert_eq!([&first, &second].map(|wanted| label(&wanted.body, "zirbana.config-hash")), [Some(BARE_LINUX_HASH); 2], "DESIGN [214]");
     assert_eq!(ContainerCreateBody { labels: None, ..first.body }, ContainerCreateBody { labels: None, ..second.body }, "DESIGN [214]: every field but labels");
     Ok(())
 }
@@ -1030,16 +1019,16 @@ fn held_container_whose_deadline_label_alone_differs_is_left_as_it_is() -> Resul
 
 #[rstest]
 // DESIGN [212], 07.1: a changed time changes the label the plan compares where `renew` is stated, so its deadline stays in force by a recreate.
-#[case::renewed_by_activity(r#","renew":"activity""#, |wanted| remade(&wanted))]
+#[case::renewed_by_activity(r#","renew":"activity""#, remade)]
 // The first deadline is all a time decides where no traffic renews (DESIGN [226]).
-#[case::not_renewed("", |_| kept())]
-fn held_container_whose_time_changed_is_recreated_where_renew_is_stated(#[case] renew: &str, #[case] planned: fn(Wanted) -> Steps) -> Result<(), Failure> {
+#[case::not_renewed("", |_: &_| kept())]
+fn held_container_whose_time_changed_is_recreated_where_renew_is_stated(#[case] renew: &str, #[case] planned: fn(&Wanted) -> Steps) -> Result<(), Failure> {
     let stated = |time: &str| format!(r#"{{"id":"container:search","image":"<image>","lifetime":{{"expiring":{{"time":"{time}"{renew}}}}}}}"#);
     let held = holding(&dated(&stated("1d"), Some(NOV_26))?);
     let deadline = carried_of(&stated("2d"), slice::from_ref(&held), "2026-11-25T12:00:00Z".parse()?)?;
     assert_eq!(deadline, Some(NOV_26), "DESIGN [226]: the held deadline carried, renew `{renew}`");
     let wanted = dated(&stated("2d"), deadline)?;
-    assert_eq!(steps(slice::from_ref(&wanted), &[held], &[listed_network()])?, planned(wanted), "time 1d held, 2d wanted, renew `{renew}`");
+    assert_eq!(steps(slice::from_ref(&wanted), &[held], &[listed_network()])?, planned(&wanted), "time 1d held, 2d wanted, renew `{renew}`");
     Ok(())
 }
 
