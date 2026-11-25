@@ -1,6 +1,8 @@
 //! Per language: builders of a declaring package, and the file each app reads its resources through.
 #![feature(deref_patterns, iterator_try_collect, normalize_lexically)]
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 use zirbana_catalog::{Category, Member, Property};
 use zirbana_types::{Key, Name};
@@ -15,20 +17,19 @@ pub use refusal::{CodegenError, Fault, Named, Unbuilt, Unmade};
 
 /// One app as each language's writer of its file reads it (decision 471).
 ///
-/// It holds every key of its `needs` and every setting, in the order its file lists them, each with the variable of each value, whose name the
-/// document computes.
+/// It holds each key of its `needs` and of its settings once, in the order of the keys, which its file lists them in, each with the variable of
+/// each value, whose name the document computes.
 #[derive(Debug)]
 pub struct App {
     /// The app's name, which a refusal of its file names in the `exec` command that starts it.
     pub name: Name,
-    pub needs: Vec<Need>,
-    pub settings: Vec<Setting>,
+    pub needs: BTreeMap<Key, Need>,
+    pub settings: BTreeMap<Key, Setting>,
 }
 
-/// A key of `needs`, what it names, and each property it gives with the variable holding it.
+/// What a key of `needs` names, and each property it gives with the variable holding it.
 #[derive(Debug)]
 pub struct Need {
-    pub key: Key,
     pub needed: Needed,
     pub variables: Vec<(Property, String)>,
 }
@@ -45,10 +46,9 @@ pub enum Needed {
     Process,
 }
 
-/// A setting, the variable holding it, and whether it is a secret, which a printed record hides (decision 500).
+/// The variable holding a setting, and whether it is a secret, which a printed record hides (decision 500).
 #[derive(Debug)]
 pub struct Setting {
-    pub key: Key,
     pub variable: String,
     pub secret: bool,
 }

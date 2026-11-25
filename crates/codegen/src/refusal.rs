@@ -8,7 +8,7 @@ use std::path::{NormalizeError, PathBuf};
 pub enum CodegenError {
     #[error("`{}` could not be read", config.display())]
     Unread { config: PathBuf, source: io::Error },
-    #[error("`{}` holds no object of compiler options", config.display())]
+    #[error("`{}` is no config as TypeScript reads one: JSON with comments and trailing commas, holding an object of compiler options", config.display())]
     Config { config: PathBuf, source: jsonc_parser::errors::ParseError },
     #[error("`{}` extends `{extends}`, a package, whose config the engine finds no path to", config.display())]
     Package { config: PathBuf, extends: String },

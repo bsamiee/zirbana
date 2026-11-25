@@ -15,21 +15,21 @@ use zirbana_codegen::{App, CodegenError, Need, Needed, Setting};
 use zirbana_types::{Key, Name, Refusal};
 
 /// A setting under `key`, read from `variable`.
-fn setting(key: &str, variable: &str, secret: bool) -> Result<Setting, Refusal> { Ok(Setting { key: Key::try_new(key)?, variable: variable.to_owned(), secret }) }
+fn setting(key: &str, variable: &str, secret: bool) -> Result<(Key, Setting), Refusal> { Ok((Key::try_new(key)?, Setting { variable: variable.to_owned(), secret })) }
 
 #[test]
 fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<(), Box<dyn core::error::Error>> {
     // A key sharing a part of `category` on `member`, its request as the document states it, each property its variable after `shouted`.
-    let share = |key: &str, shouted: &str, category: Category, member: Member, request: Value| -> Result<Need, Refusal> {
+    let share = |key: &str, shouted: &str, category: Category, member: Member, request: Value| -> Result<(Key, Need), Refusal> {
         let variables = interface(category).properties.iter().map(|property| (*property, format!("ZIRBANA_{shouted}_{property}"))).collect();
-        Ok(Need { key: Key::try_new(key)?, needed: Needed::Share { category, member, request }, variables })
+        Ok((Key::try_new(key)?, Need { needed: Needed::Share { category, member, request }, variables }))
     };
     let app = App {
         name: Name::try_new("portfolio")?,
-        needs: vec![
+        needs: BTreeMap::from_iter([
             share("cache", "CACHE", Category::Cache, Member::Valkey, json!("cache"))?,
             share("db", "DB", Category::RelationalDatabase, Member::Postgres, json!({ "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } }))?,
-            share("events", "EVENTS", Category::Stream, Member::Valkey, json!("stream"))?,
+            share("events", "EVENTS", Category::Stream, Member::Valkey, json!({ "stream": { "retention": "3d" } }))?,
             share("files", "FILES", Category::ObjectStorage, Member::Seaweedfs, json!({ "bucket": {} }))?,
             share("jobs", "JOBS", Category::Queue, Member::Postgres, json!("queue"))?,
             share(
@@ -41,8 +41,8 @@ fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<
             )?,
             share("sessions", "SESSIONS", Category::KeyValue, Member::Valkey, json!("kv"))?,
             share("uploads", "UPLOADS", Category::Queue, Member::Postgres, json!({ "queue": { "name": "uploads" } }))?,
-        ],
-        settings: vec![setting("apiUrl", "ZIRBANA_API_URL", false)?, setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?, setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?],
+        ]),
+        settings: BTreeMap::from_iter([setting("apiUrl", "ZIRBANA_API_URL", false)?, setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?, setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]),
     };
     assert_eq!(written(&app)?, include_str!("../fixtures/portfolio/resources.ts"), "decisions [293], [297], [376], [496], [500] to [502], every category and both settings");
     Ok(())
@@ -50,28 +50,35 @@ fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<
 
 #[test]
 fn process_of_another_app_gives_its_host_and_port_and_no_fixture() -> Result<(), Box<dyn core::error::Error>> {
-    let api = Need { key: Key::try_new("api")?, needed: Needed::Process, variables: vec![(Property::Host, "ZIRBANA_API_HOST".to_owned()), (Property::Port, "ZIRBANA_API_PORT".to_owned())] };
-    let app = App { name: Name::try_new("web")?, needs: vec![api], settings: vec![setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?] };
+    let api = Need { needed: Needed::Process, variables: vec![(Property::Host, "ZIRBANA_API_HOST".to_owned()), (Property::Port, "ZIRBANA_API_PORT".to_owned())] };
+    let app = App { name: Name::try_new("web")?, needs: BTreeMap::from([(Key::try_new("api")?, api)]), settings: BTreeMap::from_iter([setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?]) };
     assert_eq!(written(&app)?, include_str!("../fixtures/resources-process.ts"), "decision [533], with no secret to hide");
     Ok(())
 }
 
 #[test]
+fn secret_setting_alone_is_sealed_over_no_open_field_with_no_port_or_word_read() -> Result<(), Box<dyn core::error::Error>> {
+    let app = App { name: Name::try_new("billing")?, needs: BTreeMap::new(), settings: BTreeMap::from_iter([setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]) };
+    assert_eq!(written(&app)?, include_str!("../fixtures/resources-secret.ts"), "decisions [496] and [500]: no helper the record reads none of");
+    Ok(())
+}
+
+#[test]
 fn app_without_needs_or_settings_reads_no_variable() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App { name: Name::try_new("portfolio")?, needs: Vec::new(), settings: Vec::new() };
+    let app = App { name: Name::try_new("portfolio")?, needs: BTreeMap::new(), settings: BTreeMap::new() };
     assert_eq!(written(&app)?, include_str!("../fixtures/app/resources.ts"), "the identity and source alone");
     Ok(())
 }
 
 /// What Node prints of a golden file's `resources()` under these variables and no other of the engine's: its record as `JSON.stringify` writes it beside
-/// one read of it, which may call `inspect` of `node:util`, or the message it fails with.
+/// one read of it, which may call `inspect` of `node:util` or `resources()` again, or the message it fails with.
 fn ran(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
     const RUN: &str = r#"
 const [file, read] = process.argv.slice(1);
 const [{ resources }, { inspect }] = await Promise.all([import(file), import("node:util")]);
 try {
     const found = resources();
-    process.stdout.write(`${JSON.stringify(found)} ${new Function("found", "inspect", `return ${read}`)(found, inspect)}`);
+    process.stdout.write(`${JSON.stringify(found)} ${new Function("found", "inspect", "resources", `return ${read}`)(found, inspect, resources)}`);
 } catch (error) {
     process.stdout.write(error.message);
 }
@@ -96,14 +103,16 @@ fn file_fails_once_naming_every_variable_unset_or_malformed(#[case] variables: &
 }
 
 #[test]
-fn file_reads_a_port_as_a_number_and_hides_no_value_without_a_secret() -> io::Result<()> {
-    let found = ran("resources-process.ts", &[("ZIRBANA_API_HOST", "127.0.0.1"), ("ZIRBANA_API_PORT", "65535"), ("ZIRBANA_LOG_LEVEL", "info")], "typeof found.api.port")?;
-    assert_eq!(found, r#"{"api":{"host":"127.0.0.1","port":65535},"logLevel":"info"} number"#, "decision [533]: a process gives its host and port alone");
+fn file_reads_a_port_as_a_number_at_each_call_and_hides_no_value_without_a_secret() -> io::Result<()> {
+    let replaced = r#"(process.env = { ZIRBANA_API_HOST: "10.0.0.2", ZIRBANA_API_PORT: "1", ZIRBANA_LOG_LEVEL: "debug" }, `${typeof found.api.port} ${JSON.stringify(resources())}`)"#;
+    let found = ran("resources-process.ts", &[("ZIRBANA_API_HOST", "127.0.0.1"), ("ZIRBANA_API_PORT", "65535"), ("ZIRBANA_LOG_LEVEL", "info")], replaced)?;
+    let want = r#"{"api":{"host":"127.0.0.1","port":65535},"logLevel":"info"} number {"api":{"host":"10.0.0.2","port":1},"logLevel":"debug"}"#;
+    assert_eq!(found, want, "decisions [297] and [533]: a process gives its host and port alone, read from the variables as they stand at each call");
     Ok(())
 }
 
 /// Every variable of app `portfolio`'s golden file, each secret holding `hush`, which no printed form of a record may show.
-const PORTFOLIO: [(&str, &str); 41] = [
+const PORTFOLIO: [(&str, &str); 42] = [
     ("ZIRBANA_API_URL", "https://api.example.com"),
     ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
     ("ZIRBANA_CACHE_PASSWORD", "hush-cache"),
@@ -119,6 +128,7 @@ const PORTFOLIO: [(&str, &str); 41] = [
     ("ZIRBANA_DB_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db"),
     ("ZIRBANA_DB_USER", "portfolio_db"),
     ("ZIRBANA_EVENTS_NAME", "portfolio.events"),
+    ("ZIRBANA_EVENTS_RETENTION", "3d"),
     ("ZIRBANA_EVENTS_STORE", "valkey"),
     ("ZIRBANA_EVENTS_URL", "redis://e:hush-events@127.0.0.1:6381"),
     ("ZIRBANA_FILES_ACCESS_KEY_ID", "fk"),
@@ -153,7 +163,7 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::R
     let want = [
         r#"{"cache":{"host":"127.0.0.1","port":6380,"user":"portfolio.cache","prefix":"portfolio.cache:","password":"<hidden>","url":"<hidden>"},"#,
         r#""db":{"host":"127.0.0.1","port":5432,"user":"portfolio_db","database":"portfolio_db","password":"<hidden>","url":"<hidden>","poolUrl":"<hidden>"},"#,
-        r#""events":{"store":"valkey","name":"portfolio.events","url":"<hidden>"},"#,
+        r#""events":{"store":"valkey","name":"portfolio.events","retention":"3d","url":"<hidden>"},"#,
         r#""files":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-files","accessKeyId":"fk","forcePathStyle":true,"#,
         r#""requestChecksumCalculation":"WHEN_REQUIRED","secretAccessKey":"<hidden>"},"jobs":{"store":"postgres","name":"portfolio_jobs","url":"<hidden>"},"#,
         r#""media":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-media","accessKeyId":"mk","forcePathStyle":true,"#,
@@ -176,19 +186,20 @@ fn record_printed_by_inspect_shows_each_secret_as_a_getter() -> io::Result<()> {
 
 #[test]
 fn queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
-    let refused = ran("portfolio/resources.ts", &[("ZIRBANA_JOBS_STORE", "valkey")], "found")?;
-    assert!(refused.contains(r#"ZIRBANA_JOBS_STORE holds "valkey", not "postgres", "#), "decision [376]: {refused}");
+    let variables = PORTFOLIO.map(|(name, value)| (name, if name == "ZIRBANA_JOBS_STORE" { "valkey" } else { value }));
+    let want = r#"app portfolio cannot read its resources: ZIRBANA_JOBS_STORE holds "valkey", not "postgres": start it with `zirbana exec portfolio -- <command>`"#;
+    assert_eq!(ran("portfolio/resources.ts", &variables, "found")?, want, "decision [376]: the member its request resolved to, alone");
     Ok(())
 }
 
 /// The folder of app `portfolio` at `/repo/apps/portfolio`.
 const FOLDER: &str = "/repo/apps/portfolio";
 
-/// Where the app's file goes in a tree of these files, each a path and its text, the app's folder listing every file directly in it.
+/// Where the app's file goes in a tree of these files, each a path and its text, the app's folder listing every file directly in it in the order given,
+/// as a directory's listing comes in no order.
 fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
-    let tree = files.iter().map(|(file, text)| (PathBuf::from(file), *text)).collect::<BTreeMap<_, _>>();
-    let names = tree.keys().filter(|file| file.parent() == Some(Path::new(FOLDER))).filter_map(|file| file.file_name()?.to_str());
-    path(Path::new(FOLDER), names, |file| tree.get(file).map(|text| (*text).to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into()))
+    let names = files.iter().map(|(file, _)| Path::new(file)).filter(|file| file.parent() == Some(Path::new(FOLDER))).filter_map(|file| file.file_name()?.to_str());
+    path(Path::new(FOLDER), names, |file| files.iter().find(|(path, _)| Path::new(path) == file).map(|(_, text)| (*text).to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
 #[rstest]
@@ -236,6 +247,27 @@ fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
     ],
     "/repo/apps/portfolio"
 )]
+#[case::extended_by_an_absolute_path(
+    &[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "/repo/tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/src" } }"#)],
+    "/repo/apps/portfolio/src"
+)]
+#[case::extended_from_the_folder_of_the_config_extending_it(
+    &[
+        ("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "../../config/app.json" }"#),
+        ("/repo/config/app.json", r#"{ "extends": "./base.json" }"#),
+        ("/repo/config/base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/src" } }"#),
+    ],
+    "/repo/apps/portfolio/src"
+)]
+#[case::extended_by_a_dotted_name_without_its_extension(
+    &[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "./tsconfig.base" }"#), ("/repo/apps/portfolio/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "lib" } }"#)],
+    "/repo/apps/portfolio/lib"
+)]
+#[case::paths_written_with_backslashes(
+    &[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": ".\\base" }"#), ("/repo/apps/portfolio/base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}\\src\\app" } }"#)],
+    "/repo/apps/portfolio/src/app"
+)]
+#[case::build_info_beside_the_configs(&[("/repo/apps/portfolio/tsconfig.tsbuildinfo", "{ \"root\": [")], "/repo/apps/portfolio")]
 #[case::configs_sharing_a_base_that_states_no_root(
     &[
         ("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": ["./src.json", "./a.json", "./b.json"] }"#),
@@ -252,18 +284,36 @@ fn file_sits_in_the_deepest_root_of_every_config(#[case] files: &[(&str, &str)],
 }
 
 #[test]
-fn roots_where_neither_holds_the_other_are_refused_by_config() {
-    let refused = placed(&[
-        ("/repo/apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#),
-        ("/repo/apps/portfolio/tsconfig.lib.json", r#"{ "compilerOptions": { "rootDir": "lib" } }"#),
-    ]);
-    assert_matches!(refused, Err(CodegenError::Roots { config, root, place }) if config == Path::new("/repo/apps/portfolio/tsconfig.lib.json") && root == Path::new("/repo/apps/portfolio/lib") && place == Path::new("/repo/apps/portfolio/src"));
+fn folder_written_through_another_is_read_as_its_normal_form() -> Result<(), CodegenError> {
+    let config = Path::new("/repo/apps/portfolio/tsconfig.json");
+    let placed = path(Path::new("/repo/x/../apps/portfolio"), ["tsconfig.json"], |file| {
+        (file == config).then(|| r#"{ "compilerOptions": { "rootDir": "./src" } }"#.to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into())
+    })?;
+    assert_eq!(placed, Path::new("/repo/apps/portfolio/src/zirbana/resources.ts"), "decision [344]: a folder holds a root by its components, as `tsc` resolves each path");
+    Ok(())
+}
+
+/// Two configs listed either way: the file sits in the first config's root, by name, so the second's is refused.
+const SPLIT: [(&str, &str); 2] =
+    [("/repo/apps/portfolio/tsconfig.lib.json", r#"{ "compilerOptions": { "rootDir": "lib" } }"#), ("/repo/apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)];
+
+#[rstest]
+#[case::roots_where_neither_holds_the_other(&SPLIT, "/repo/apps/portfolio/tsconfig.lib.json", "/repo/apps/portfolio/lib", "/repo/apps/portfolio/src")]
+#[case::the_same_listed_the_other_way(&[SPLIT[1], SPLIT[0]], "/repo/apps/portfolio/tsconfig.lib.json", "/repo/apps/portfolio/lib", "/repo/apps/portfolio/src")]
+#[case::root_a_base_states_from_its_own_folder_outside_the_app(
+    &[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)],
+    "/repo/apps/portfolio/tsconfig.json",
+    "/repo/src",
+    FOLDER
+)]
+fn root_that_holds_no_folder_the_file_sits_in_is_refused_by_config(#[case] files: &[(&str, &str)], #[case] by: &str, #[case] stated: &str, #[case] sits: &str) {
+    assert_matches!(placed(files), Err(CodegenError::Roots { config, root, place }) if config == Path::new(by) && root == Path::new(stated) && place == Path::new(sits));
 }
 
 #[test]
-fn root_a_base_states_from_its_own_folder_outside_the_app_is_refused() {
-    let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)]);
-    assert_matches!(refused, Err(CodegenError::Roots { config, root, place }) if config == Path::new("/repo/apps/portfolio/tsconfig.json") && root == Path::new("/repo/src") && place == Path::new(FOLDER));
+fn root_rising_above_the_root_of_the_tree_is_refused_at_its_config() {
+    let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "../../../../out" } }"#)]);
+    assert_matches!(refused, Err(CodegenError::Above { config, path, source: _ }) if config == Path::new("/repo/apps/portfolio/tsconfig.json") && path == Path::new("/repo/apps/portfolio/../../../../out"));
 }
 
 #[rstest]
@@ -274,15 +324,26 @@ fn extends_into_a_package_is_refused_by_name(#[case] extends: &str) {
     assert_matches!(refused, Err(CodegenError::Package { config, extends: named }) if config == Path::new("/repo/apps/portfolio/tsconfig.json") && named == extends);
 }
 
-#[test]
-fn extends_naming_no_file_is_refused_at_the_path_it_tried_last() {
-    let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "./absent" }"#)]);
-    assert_matches!(refused, Err(CodegenError::Unread { config, source }) if config == Path::new("/repo/apps/portfolio/absent.json") && source.kind() == io::ErrorKind::NotFound);
+#[rstest]
+#[case::without_its_extension(r#"{ "extends": "./absent" }"#)]
+#[case::with_its_extension(r#"{ "extends": "./absent.json" }"#)]
+#[case::beside_a_root_of_its_own(r#"{ "extends": "./absent", "compilerOptions": { "rootDir": "src" } }"#)]
+fn extends_naming_no_file_is_refused_at_the_path_it_tried_last(#[case] text: &str) {
+    let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", text)]);
+    let tried = Path::new("/repo/apps/portfolio/absent.json");
+    assert_matches!(refused, Err(CodegenError::Unread { config, source }) if config == tried && source.kind() == io::ErrorKind::NotFound, "TS5083 of `tsc -p`, own root or none");
 }
 
-#[test]
-fn config_that_is_no_object_of_options_is_refused_at_its_path() {
-    let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "compilerOptions": { "rootDir": 3 } }"#)]);
+/// Each text `tsc -p` of TypeScript 7.1 refuses: TS5024, TS1005, TS1327, and TS5092.
+#[rstest]
+#[case::root_of_a_number(r#"{ "compilerOptions": { "rootDir": 3 } }"#)]
+#[case::options_as_a_list(r#"{ "compilerOptions": ["src"] }"#)]
+#[case::comma_left_out(r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)]
+#[case::single_quotes("{ 'compilerOptions': { 'rootDir': 'src' } }")]
+#[case::names_without_quotes(r#"{ compilerOptions: { rootDir: "src" } }"#)]
+#[case::config_as_a_list(r#"["src"]"#)]
+fn config_that_is_no_object_of_options_is_refused_at_its_path(#[case] text: &str) {
+    let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", text)]);
     assert_matches!(refused, Err(CodegenError::Config { config, source: _ }) if config == Path::new("/repo/apps/portfolio/tsconfig.json"));
 }
 

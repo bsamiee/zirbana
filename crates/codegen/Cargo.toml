@@ -2,7 +2,7 @@
 name = "zirbana-codegen"
 version.workspace = true
 edition.workspace = true
-description = "Per language: builders of a declaring package"
+description = "Per language: builders of a declaring package, and the file each app reads its resources through"
 publish = false
 
 [lib]

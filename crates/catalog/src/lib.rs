@@ -81,6 +81,8 @@ pub enum Property {
     Prefix,
     Store,
     Name,
+    /// How long a stream keeps an entry no group read, as its request states it (decisions 333 and 470).
+    Retention,
 }
 
 /// Whether a property's value holds a credential, which a record of an app's file printed or logged hides: a password, each URL holding it, and an
@@ -99,7 +101,8 @@ pub const fn secret(property: Property) -> bool {
         | Property::AccessKeyId
         | Property::Prefix
         | Property::Store
-        | Property::Name => false,
+        | Property::Name
+        | Property::Retention => false,
     }
 }
 
@@ -108,20 +111,21 @@ pub const fn secret(property: Property) -> bool {
 /// - PostgreSQL cuts an identifier past `MAX_IDENTIFIER_LENGTH` bytes, so a database's owner text stops short of it by `_owner`, leaving its migrator
 ///   `<owner>_owner` whole (decision 327), a bucket's name holds 63 characters at most (decision 273), and pgmq refuses a queue name past 47
 ///   (decision 111), where the login role of each request of a queue, spelled from its own owner text, holds 63 (decisions 273 and 282)
-/// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
+/// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue its store, URL, and name, and a stream those and its retention
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
-    use Property::{AccessKeyId, Bucket, Database, Endpoint, Host, Name, Password, PoolUrl, Port, Prefix, Region, SecretAccessKey, Store, Url, User};
+    use Property::{AccessKeyId, Bucket, Database, Endpoint, Host, Name, Password, PoolUrl, Port, Prefix, Region, Retention, SecretAccessKey, Store, Url, User};
     const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl];
     const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey];
     const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url];
     const QUEUE: &[Property] = &[Store, Url, Name];
+    const STREAM: &[Property] = &[Store, Url, Name, Retention];
     let (instance, limit, properties): (_, _, &[Property]) = match category {
         Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache | Category::KeyValue => ((category, Member::Valkey), None, CACHE),
         Category::Queue => ((Category::RelationalDatabase, Member::Postgres), Some(47), QUEUE),
-        Category::Stream => ((category, Member::Valkey), None, QUEUE),
+        Category::Stream => ((category, Member::Valkey), None, STREAM),
         Category::ReverseProxy => ((category, Member::Traefik), None, &[]),
     };
     Interface { instance, limit, properties }

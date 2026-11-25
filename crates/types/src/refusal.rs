@@ -237,7 +237,7 @@ pub enum Rule {
     Days,
     #[display("an origin: `*`, or a scheme, `://`, and a host, with an optional `:<port>` after it")]
     Origin,
-    #[display("a key: a letter, then letters and digits")]
+    #[display("a key: a letter, then letters and digits, other than `toJSON`")]
     Key,
     #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
     Reference,

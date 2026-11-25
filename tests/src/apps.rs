@@ -330,9 +330,11 @@ fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn
     Ok(())
 }
 
-#[test]
-fn empty_text_is_refused_as_a_key() {
-    assert_eq!(Key::try_new("").map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: String::new() }), "decision [104]: a key opens with a letter");
+#[rstest]
+#[case::empty("")]
+#[case::the_member_a_printed_record_is_written_by("toJSON")]
+fn text_no_key_holds_is_refused_as_a_key(#[case] key: &str) {
+    assert_eq!(Key::try_new(key).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }), "decision [104]: a key opens with a letter, and decision [500]: none shadows `toJSON`");
 }
 
 #[rstest]

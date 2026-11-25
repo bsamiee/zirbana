@@ -6,7 +6,11 @@
     "module": "nodenext",
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "noUnusedLocals": true,
+    "noUncheckedIndexedAccess": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "types": []
   },
   "references": [{ "path": "../../packages/javascript/zirbana" }]
 }

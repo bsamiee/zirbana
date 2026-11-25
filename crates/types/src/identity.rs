@@ -71,13 +71,14 @@ fn originated(origin: &str) -> Result<(), Refusal> {
     (origin == "*" || origin.split_once("://").is_some_and(|(named, rest)| scheme(named) && located(rest))).ok_or_else(|| Refusal::Value { rule: Rule::Origin, found: origin.to_owned() })
 }
 
-/// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor.
+/// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor,
+/// other than `toJSON`, which a field of TypeScript's record would shadow its prototype's `toJSON` by, printing every secret (decision 500).
 #[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Key(String);
 
 fn keyed(key: &str) -> Result<(), Refusal> {
     match key.as_bytes() {
-        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) => Ok(()),
+        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && key != "toJSON" => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }),
     }
 }

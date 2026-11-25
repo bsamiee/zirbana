@@ -78,11 +78,11 @@ const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
 #[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
 #[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
-#[case::stream(r#""stream""#, &["STORE", "URL", "NAME"])]
+#[case::stream(r#""stream""#, &["STORE", "URL", "NAME", "RETENTION"])]
 fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
     /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
     /// yields `ZIRBANA_MAIN_POOL_URL`.
-    const PROPERTIES: [(&str, &str); 15] = [
+    const PROPERTIES: [(&str, &str); 16] = [
         ("HOST", "Host"),
         ("PORT", "Port"),
         ("USER", "User"),
@@ -98,6 +98,7 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
         ("ACCESS_KEY_ID", "AccessKeyId"),
         ("SECRET_ACCESS_KEY", "SecretAccessKey"),
         ("PREFIX", "Prefix"),
+        ("RETENTION", "Retention"),
     ];
     let settings = PROPERTIES.iter().map(|(_, word)| format!(r#""main{word}":{{"setting":"<value>"}}"#)).collect::<Vec<_>>().join(",");
     let fields = format!(r#""needs":{{"main":{request}}},"settings":{{{settings}}}"#);
