@@ -26,7 +26,7 @@ Then, in `code:refactor`'s order, remove, restructure, and deepen:
 - Make it cheaper: one pass in place of 2, a borrow where an allocation was, no feature or derive that buys nothing
 - Measure run-time cost at a relevant bound, never claim it from changed syntax
 - In `deepen`, close each weakness of `KNOWN` test-first, its row failing before the smallest code passes it, or return it with what stops it
-- Land each finding of `REPORTS` after your own rebuild, applied, bettered, or refused with a fact as `.claude/briefs/land.md` states
+- Land each finding of `REPORTS` after your own rebuild, applied, bettered, or refused with a fact
 
 Limits:
 - Every input the specs accept is served after: a dropped case is a regression, and an input only the old code accepted goes with its test

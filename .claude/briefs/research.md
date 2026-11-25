@@ -17,16 +17,14 @@ How facts are found:
 - Everything a product provides for the question is listed, not the part in use, with what it replaces in hand-written code or a second tool
 - Claims a run on this computer settles are run
 
-Each `plan` holds contradictions and stale lines with their right text, slices in build order with what each reads, adds, tests, and tries, gaps marked `fact`, `default`, or `owner`, and the trials this computer can run, run. It tries each crate the phase first uses against `deny.toml` in a scratch crate of your folder that depends on it. Send up to 3 fresh Opus agents, each on one topic the inventory ranks, writing only into your folder.
+Each `plan` holds contradictions and stale lines with their right text, slices in build order with what each reads, adds, tests, and tries, gaps marked `fact`, `default`, or `owner`, and the trials this computer can run, run. It tries each crate the phase first uses against `deny.toml` in a scratch crate of your folder that depends on it.
 
 Your file takes its neighbors' form: an opening paragraph of what it holds, when, and from where, then numbered sections of tables and short lists, then what stayed unverified. In `plan` and `open-rows` it ends with drafted decisions, `[new-1]` onward, in the form of `docs/DESIGN.md` section 16, each naming the decision it replaces or amends.
-
-In every mode but `facts`, your file is a draft. Before you report, send a fresh Opus agent through the Agent tool to follow `.claude/briefs/second-round.md` with `MODE` `draft`, your file as `TARGET`, and none of your reasons. Land each fault in your file or refuse it with a fact. With no Agent tool, say so in your first line: your file goes to the directing session's second round.
 
 Report:
 1. Each finding that changes a decision or a line of code, most important first, with its source
 2. Each line of a governing document the facts contradict, as `path:line` with the fact
 3. Each crate, extension, or tool the repository should name: its concern, version, member, and what it replaces
-4. Each drafted decision by number and subject, and what the second round changed
+4. Each drafted decision by number and subject
 
 Arguments: `SCRATCH`, `BASE`, `NAME`, `TARGET`, `FILES`, `READS`, `MODE`; optional: `KNOWN`, `LIVE`, `OWNER`, `WORDS`

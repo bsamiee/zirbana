@@ -53,32 +53,23 @@ Research files by phase:
 
 ## [03]-[TEAM]
 
-Twenty standing slots hold one facet each, and five more stay free for whatever waits longest. Each task is one brief of `.claude/briefs`, each brief rests on `.claude/briefs/common.md`, and each is one role of `[WORK_THROUGHPUT]` in the owner's global instructions:
+Eleven standing slots hold one facet each, and free slots take whatever waits longest. Each task is one brief of `.claude/briefs`, each brief rests on `.claude/briefs/common.md`, and each is one role of `[WORK_THROUGHPUT]` in the owner's global instructions:
 
-| [INDEX] | [RUNNER] | [BRIEF]                     | [ROLE]             | [FACET]                                                                       | [REFILLED_BY]                                            |
-| :-----: | :------- | :-------------------------- | :----------------- | :---------------------------------------------------------------------------- | :------------------------------------------------------- |
-|  [01]   | Opus     | `front.md`                  | Landing            | First open slice, built test-first                                            | Next slice whose inputs are committed                    |
-|  [02]   | Opus     | `front.md`                  | Landing            | A slice that reads none of slot [01]'s types                                  | Same                                                     |
-|  [03]   | Opus     | `ahead.md`                  | Landing            | Tests of the slice after a running front, from specs alone                    | Decisions written for a coming slice                     |
-|  [04]   | Opus     | `rebuild.md`                | Reviewer/Rebuilder | Consumer set a front just landed, by an agent that did not write it           | Each front commit                                        |
-|  [05]   | Opus     | `rebuild.md`, `deepen`      | Reviewer/Rebuilder | A consumer set that re-entered, or named weaknesses of landed code            | Each re-entry list, each open row that names landed code |
-|  [06]   | Opus     | `land.md`                   | Reviewer/Rebuilder | Review, investigation, and second-round reports on code                       | Each such report                                         |
-|  [07]   | Opus     | `land.md`                   | Reviewer/Rebuilder | Audits of tests and surviving mutants                                         | Each such report                                         |
-|  [08]   | Opus     | `specs.md`                  | Landing            | Decided text into the specs, each row checked against the run it cites        | Each return that holds drafted rows                      |
-|  [09]   | Opus     | `research.md`, `open-rows`  | Researcher         | Rows of `docs/STANDARD.md` section 08 no owner decision or trial must settle  | Its own return, with the rows added since                |
-|  [10]   | Opus     | `research.md`               | Researcher         | Inventory of the phase two ahead, then each topic that inventory ranks        | Each plan or facts return                                |
-|  [11]   | Opus     | `design.md`                 | Researcher         | One topic of the whole product as one form                                    | Next topic `docs/research/coverage.md` ranks             |
-|  [12]   | `agy`    | `review.md`                 | Auditor            | Code of the last rebuilt consumer set                                         | Each rebuild or land commit                              |
-|  [13]   | `agy`    | `tests.md`                  | Auditor            | Tests of the last rebuilt consumer set, then each phase's from [00] onward    | Same, then the next phase in order                       |
-|  [14]   | `agy`    | `investigate.md`            | Researcher         | `structure`: crates, folders, names, files of one helper, where tests sit     | Each phase landing                                       |
-|  [15]   | `agy`    | `investigate.md`            | Researcher         | `tooling`: every config, the gate, and these tools against newest releases    | Each phase landing, each release of a tool the gate runs |
-|  [16]   | `agy`    | `investigate.md`            | Researcher         | `crates`: dependencies at newest, hand-written code a crate owns              | Each phase landing                                       |
-|  [17]   | `agy`    | `investigate.md`            | Researcher         | `product`: joins between the product's own crates, categories, dangling items | Each design return and phase landing                     |
-|  [18]   | `agy`    | `investigate.md`            | Researcher         | `approach`: one landed phase's mechanisms against named peers                 | Next landed phase in order, from [00]                    |
-|  [19]   | `codex`  | `mutation.md`               | Auditor            | Tests of one crate the last landing changed                                   | Each landing                                             |
-|  [20]   | `codex`  | `second-round.md`, `landed` | Auditor            | Diff of the last rebuild or deepen                                            | Each rebuild commit                                      |
+| [INDEX] | [RUNNER] | [BRIEF]                    | [ROLE]             | [FACET]                                                                      | [REFILLED_BY]                                      |
+| :-----: | :------- | :------------------------- | :----------------- | :--------------------------------------------------------------------------- | :------------------------------------------------- |
+|  [01]   | Opus     | `front.md`                 | Landing            | First open slice, built test-first                                           | Next slice whose inputs are committed              |
+|  [02]   | Opus     | `front.md`                 | Landing            | A slice that reads none of slot [01]'s types                                 | Same                                               |
+|  [03]   | Opus     | `ahead.md`                 | Landing            | Tests of the slice after a running front, from specs alone                   | Decisions written for a coming slice               |
+|  [04]   | Opus     | `rebuild.md`               | Reviewer/Rebuilder | Consumer set a front just landed, by an agent that did not write it          | Each front commit                                  |
+|  [05]   | Opus     | `rebuild.md`               | Reviewer/Rebuilder | A consumer set that re-entered, with each report on it                       | Each re-entry list, each review or mutation report |
+|  [06]   | Opus     | `specs.md`                 | Landing            | Decided text into the specs, each row checked against the run it cites       | Each return that holds drafted rows                |
+|  [07]   | Opus     | `research.md`, `open-rows` | Researcher         | Rows of `docs/STANDARD.md` section 08 no owner decision or trial must settle | Its own return, with the rows added since          |
+|  [08]   | Opus     | `research.md`              | Researcher         | The phase two ahead, then each question a coming slice waits on              | Each return                                        |
+|  [09]   | `agy`    | `review.md`                | Auditor            | Code and tests of the last rebuilt consumer set                              | Each rebuild commit                                |
+|  [10]   | `codex`  | `mutation.md`              | Auditor            | Tests of one crate the last landing changed                                  | Each landing                                       |
+|  [11]   | `codex`  | `review.md`                | Auditor            | Diff of the last rebuild                                                     | Each rebuild commit                                |
 
-Free slots take a trial (`trial.md`) before the slice that rests on it, a third front, a second crate under `mutation.md`, a `codex` second round of a draft that shapes the product, and `prose.md` (Doc-cleaner) where a phase ended or durable documents changed.
+Free slots take a trial (`trial.md`) before the slice that rests on it, a third front, a second crate under `mutation.md` and `prose.md` (Doc-cleaner) where a phase ended or durable documents changed.
 
 Dispatch:
 - A dispatch is a brief, unchanged, then one `Arguments:` block of the slots `.claude/briefs/common.md` defines, and whatever two dispatches add by hand enters a brief or that file in the commit that notices it
@@ -87,12 +78,10 @@ Dispatch:
 - No file is any agent's and no work waits on another agent's scope: the owner's global `AGENTS` lines are the whole rule, and no dispatch, brief, or report adds to it
 - A private copy is made only by a run that changes code to see a test fail, and reading agents read files as their `BASE` holds them
 - A rebuild takes a whole consumer set: a crate or a concern with every reader and its tests, so a faulty public shape changes with its consumers
-- A report lands through `land.md` by an agent of another runner, finding by finding, each held against what changed in its file since the report's `BASE`
-- A design or research result that shapes the product takes a second round by a fresh agent (`second-round.md`), given the draft and the goal and none of its writer's reasons, before `specs.md` writes it as a decision
-- A question goes out as the question, its goal, and its sources, under `research.md` in `facts`, with no drafted answer, option, lean, or expected finding of the sender, and `second-round.md` judges one finished draft and answers no question
+- A question goes out as the question, its goal, and its sources, under `research.md` in `facts`, with no drafted answer, option, lean, or expected finding of the sender
 - Agents sent one brief, one question file, or one premise are one voice: agreement between them stands only where each cites a source or a run of its own
 - A new or changed brief is tried once on a target whose answer is known before a standing slot rests on it
-- No turn of the directing session ends with a slot empty: before it stops, it lists the twenty slots with what each runs and fills the rest, so one long agent never leaves the others idle
+- No turn of the directing session ends with a slot empty: before it stops, it lists the slots with what each runs and fills the rest, so one long agent never leaves the others idle
 - A slot whose returns are thin gets a stronger brief or a better target, found by one or two agents sent to map what the repository still owes, before it is ever left to rest
 - A decision is sent to work the moment `specs.md` writes it: the next dispatch that touches its subject names its number in `READS`, and no agent reopens a decision without a new fact
 - Each dispatch that lets an agent call a model states a dollar cap, and `df -h` is read whenever many agents build
@@ -102,7 +91,7 @@ Dispatch:
 
 Phases:
 - Slices run in order where one reads another's types, and at once everywhere else, as section 06 of `docs/STANDARD.md` states
-- A phase is prepared by four tasks, each started when the one before returns: an inventory two phases ahead, deeper research on each topic that inventory ranks, drafted decisions one phase ahead, and tests while its predecessor is built
+- A phase is prepared by three tasks, each started when the one before returns: research two phases ahead that ends in drafted decisions, those decisions written one phase ahead, and tests while its predecessor is built
 - Each preparing task is handed every earlier finding that bears on its phase, named by file: research, decisions, audits of related code, and trials already run
 - The directing session accepts drafted decisions into `docs/DESIGN.md`, and brings the owner only a choice that changes what a consumer writes or sees, with its research
 - A preparing task starts only when its inputs are settled: no inventory of a phase whose predecessor's shape is still open, and no tests on an undecided gap
@@ -111,17 +100,15 @@ Phases:
 - A trial of `docs/ARCHITECTURE.md` section 09 runs as a task of its own before the slice that rests on it
 
 Behind:
-- The five facets of `investigate.md` run over landed phases as research runs ahead of coming ones, and their reports land as audits do
 - Passes remove, rebuild, and deepen: hand-written code a crate provides, text standing for a kind, and each type no consumer reads go
 - No pass adds a type, a public item, or a line without a capability of the specs it gives
 - Files fresh from a front task take one rebuild by an Opus agent that did not write them
-- Rebuilt files take review and landing passes while a pass still lands a fault, a reduction, or real depth, and a file a pass leaves unchanged waits
+- Rebuilt files take review passes while a pass still lands a fault, a reduction, or real depth, and a file a pass leaves unchanged waits
 - A waiting file re-enters when it changes, when a crate, a rule, or a decision it rests on changes, or when research names something for it
 - The directing session lists what re-entered at each landing and each research return, and refills each slot that has work
 - Depth is capability: a limited feature completed across its whole scope, a missing one added, a ledger crate used further, never growth at random
 - A pass is judged by what it landed, and a wider line, a longer function, or a denser chain in place of a declaration is growth
 - Tests take the same passes: a test that cannot fail is deleted, and expected values come from specs
-- Land tasks explore nothing again: each finding is applied, bettered by a stronger form, or refused with a fact
 
 Research:
 - Researchers read existing documents first, then newest sources: PostgreSQL and its extensions, crates, tools, and peers

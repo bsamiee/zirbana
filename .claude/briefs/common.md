@@ -35,6 +35,7 @@ Runs:
 - Run a test you must see red, a break, or a live case in your `check` folder, laid out by `.claude/tools/check.sh NAME --prepare -- <path>...`
 - That call lays `HEAD` and your named paths at `SCRATCH/agents/NAME/check` with a build folder of its own, and each later call lays them again
 - Run one heavy build, image, or guest at a time
+- Run each command in the foreground, and start no shell that waits on a file or on another command's output: an agent you send returns its report as its final message
 - Leave the metrics snapshot as `HEAD` holds it, since the gate writes it, and copy each other snapshot your change alters into the project from your `check` folder, where `INSTA_UPDATE=always` writes it
 
 Checks, once, at the end, with `ZIRBANA_SCRATCH=SCRATCH .claude/tools/check.sh NAME -p <package>... -- <path>...`:
