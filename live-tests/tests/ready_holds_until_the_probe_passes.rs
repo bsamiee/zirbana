@@ -5,8 +5,8 @@
 //! Each case declares the container `search` of the backend `zirbana-trial-<case>` with one `ready`, resolves it, and makes it as `apply`
 //! will: the project's network and the container of `wanted`, named `zirbana.zirbana-trial-<case>.local.search`, from `traefik/whoami`, an image
 //! with no shell that serves HTTP on port 80. A container `zirbana-trial-<case>-ports` in the same namespace serves the other port kinds of
-//! `research/ready-probes.md` section 02 row [20]: 9002 accepts and closes, 9003 resets after it accepts, 9006 opens 3 seconds after its start,
-//! and 9009 holds nothing. The case removes both containers and the network before it asserts. The driver removes the helper on every path out
+//! `research/ready-probes.md` section 02 row [20]: 9002 accepts and closes, 9003 resets after it accepts, 9005 answers 503 with a `Retry-After`
+//! of 30 seconds, 9006 opens 3 seconds after its start, and 9009 holds nothing. The case removes both containers and the network before it asserts. The driver removes the helper on every path out
 //! of its start.
 
 use core::error::Error;
@@ -43,8 +43,6 @@ enum Gate {
     Failed(i64),
     Exited,
     Unhealthy,
-    /// Docker refused a call with this status.
-    Refused(u16),
 }
 
 /// When a case stops the probed container.
@@ -98,7 +96,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
     let ports = format!("{backend}-ports");
-    let script = "nc -lk -p 9002 -e true & socat TCP-LISTEN:9003,fork,reuseaddr,linger=0 EXEC:true & sleep 3; exec nc -lk -p 9006 -e true";
+    let script = concat!(
+        r"nc -lk -p 9002 -e true & nc -lk -p 9005 -e printf 'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' & ",
+        "socat TCP-LISTEN:9003,fork,reuseaddr,linger=0 EXEC:true & sleep 3; exec nc -lk -p 9006 -e true",
+    );
     let server = ContainerCreateBody {
         image: Some(PORTS.to_owned()),
         entrypoint: Some(vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()]),
@@ -147,7 +148,6 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         DriverError::Unready { name: _, reason: Unready::Failed { code } } => Ok((Gate::Failed(code), left)),
         DriverError::Unready { name: _, reason: Unready::Exited } => Ok((Gate::Exited, left)),
         DriverError::Unready { name: _, reason: Unready::Unhealthy } => Ok((Gate::Unhealthy, left)),
-        DriverError::Docker(bollard::errors::Error::DockerResponseServerError { status_code, message: _ }) => Ok((Gate::Refused(status_code), left)),
         error @ (DriverError::Outdated { message: _ }
         | DriverError::Moved { image: _, digest: _ }
         | DriverError::Unreproduced { built: _, pinned: _ }
@@ -176,11 +176,14 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[case::http_answers("ready-http-answers", r#"{"http":":80/health","within":"10s"}"#, Stop::Never, Gate::Ready)]
 // curl's 7, a refused connection, after its last retry (decision 408).
 #[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"3s"}"#, Stop::Never, Gate::Failed(7))]
+// curl's 22 for an answer of 503 whose `Retry-After` outlasts `within`, which curl's own retries passed with exit 0 (`quay.io/curl/curl` 8.23.0,
+// 2026-11-25).
+#[case::http_unavailable("ready-http-unavailable", r#"{"http":":9005/health","within":"3s"}"#, Stop::Never, Gate::Failed(22))]
 // curl's 56, a reset, from a port that accepts and closes with the request unread (`research/ready-probes.md` section 02 row [22]).
 #[case::http_unanswered("ready-http-unanswered", r#"{"http":":9002/health","within":"3s"}"#, Stop::Never, Gate::Failed(56))]
-// A helper cannot join the namespace of a container that is not running, Docker's conflict (moby `daemon/container_operations.go:992`), and the
-// driver removes the helper whose start failed.
-#[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Stop::Before, Gate::Refused(409))]
+// A helper cannot join the namespace of a container that is not running, Docker's conflict (moby `daemon/container_operations.go:991-993`),
+// which finds the probed container exited (decisions 223 and 411), and the driver removes the helper whose start failed.
+#[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Stop::Before, Gate::Exited)]
 // The helper outlives the namespace it probes, so the driver removes it once the probed container exits (decision 410).
 #[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, Stop::During, Gate::Exited)]
 // `CMD` runs the image's own program with no shell (decision 221).

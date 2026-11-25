@@ -8,10 +8,10 @@
 
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::thread;
+use std::{env, thread};
 
 use bollard_stubs::models::ContainerCreateBody;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
@@ -42,7 +42,6 @@ pub(crate) const SYSTEM: Os = cfg_select! {
 /// Plans an environment and prints the plan.
 pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), EngineError> {
     let (written, document) = emitted()?;
-    let again: &[&str] = if json { &["plan", "local", "--json"] } else { &["plan", "local"] };
     let bound = processors()?;
     let plan = if let Some(named) = named(&document, environment)? {
         Plan::Placed(placed(&document, named).map_err(|refusals| written.refused(refusals))?)
@@ -58,7 +57,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
                 Os::Macos => matches!(guest, Some(Guest::Made { running: true, edits: _ })),
                 Os::Linux => fs_err::tokio::try_exists(endpoint(SYSTEM, &folder(host))).await?,
             };
-            let docker = if answers { Some(docker(host, again).await?) } else { None };
+            let docker = if answers { Some(docker(host).await?) } else { None };
             // Each container a planned restart of a running guest stops, named before `apply` stops it (decision 515).
             let restarted = match (&guest, &docker) {
                 (Some(Guest::Made { running: true, edits: Some(_) }), Some(docker)) => guest::running(docker).await?,
@@ -113,11 +112,12 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
 }
 
 /// Docker of this computer: the guest's on a Mac, and the system's daemon on Linux, installed where absent, which runs this command again in its
-/// place under group `docker`, with its `arguments` after the engine and its home and `PATH`, where its socket refuses this process (decisions
-/// 203, 204, and 396).
-pub(crate) async fn docker(host: &Host, arguments: &[&str]) -> Result<Docker, EngineError> {
+/// place under group `docker`, with every argument it was given after the engine and its home and `PATH` after them, which replace any it was
+/// given, where its socket refuses this process (decisions 203, 204, and 396).
+pub(crate) async fn docker(host: &Host) -> Result<Docker, EngineError> {
     let socket = endpoint(SYSTEM, &folder(host));
-    let again = arguments.iter().map(OsStr::new).chain([OsStr::new("--home"), host.home.home.as_os_str(), OsStr::new("--path"), &host.path]);
+    #[expect(clippy::disallowed_methods, reason = "A run again under `sg` takes every argument as this process was given it, which no parser writes back")]
+    let again = env::args_os().skip(1).chain([OsString::from("--home"), host.home.home.clone().into_os_string(), OsString::from("--path"), host.path.clone()]);
     if matches!(SYSTEM, Os::Linux)
         && let Some(mut again) = accessed(&socket, again).await?
     {
@@ -147,7 +147,7 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
 pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let home = &host.home.home;
-    let differs = !current(&std::env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
+    let differs = !current(&env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
     let files = timer(SYSTEM, Scope::User, home, VERSION).map_err(|source| EngineError::Io { operation: Operation::Render, source })?;
     let held = contents(files.keys().map(PathBuf::as_path)).await?;
     Ok(installed(VERSION, differs, files, &held, timed(SYSTEM, Scope::User, &own(TEND)).await?))

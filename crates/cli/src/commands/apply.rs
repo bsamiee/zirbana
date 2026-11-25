@@ -51,13 +51,13 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
                 let needed = needed(&document, host, !resolved.is_empty()).await?;
                 // Each container a restart of the running guest stops, named before the guest stops (decision 515).
                 let restarted = match &needed {
-                    Some(Guest::Made { running: true, edits: Some(_) }) => guest::running(&docker(host, &["apply", "local"]).await?).await?,
+                    Some(Guest::Made { running: true, edits: Some(_) }) => guest::running(&docker(host).await?).await?,
                     Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None => Vec::new(),
                 };
                 let changing = needed.as_ref().filter(|needed| !matches!(needed, Guest::Made { running: true, edits: None }));
                 if changing.is_some() && sizes.start == Some(DockerStart::Login) {
                     let name = own(agent(&host.home.home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?.id.name.as_ref());
-                    supervisor::changed(SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()) }).await?;
+                    supervisor::changed(SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None }).await?;
                 }
                 if let Some(changing) = changing {
                     let unread = |source| EngineError::System { operation: Operation::Memory, source };
@@ -71,13 +71,12 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
             Os::Linux => (None, Vec::new(), None),
         };
         // Docker is reached where a container wants it or where it runs, to remove what the backend holds there, and is installed for a container
-        // alone; run again under group `docker`, the command keeps its bound.
+        // alone; run again under group `docker`, the command keeps every argument it was given.
         let reach = match SYSTEM {
             Os::Macos => guest.is_some(),
             Os::Linux => !resolved.is_empty() || fs_err::tokio::try_exists(endpoint(SYSTEM, &folder)).await?,
         };
-        let bound_text = bound.to_string();
-        let docker = if reach { Some(docker(host, &["apply", "local", "--parallel", &bound_text]).await?) } else { None };
+        let docker = if reach { Some(docker(host).await?) } else { None };
         let planned = match &docker {
             Some(docker) => steps(docker, &document.backend, &resolved, bound).await?,
             None => Steps::default(),

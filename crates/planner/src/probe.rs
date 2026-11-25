@@ -14,16 +14,17 @@ use crate::docker::{PROBE, PROJECT, logs};
 ///
 /// `{ exec }` is a `CMD` health check of decision 221's times and a start period of its `within`. The helper runs `quay.io/curl/curl` 8.23.0 by
 /// the digest of `probe.pin` in the container's namespace, labelled `probe` for the driver that removes it (decisions 212, 213, and 223), trying
-/// loopback each second until `within` ends in whole seconds rounded up: curl's own retries for `{ http }` over HTTP alone, with the path as
-/// written (decisions 408 and 412), and a loop of `BusyBox`'s `nc` for `{ tcp }` (decision 409). A `{ http }` that names no port asks `port`
-/// (decision 224).
+/// loopback each second until `within` ends in whole seconds rounded up, by one loop of `sh` over its probe: one `curl` for `{ http }` over HTTP
+/// alone, with the path as written (decisions 408 and 412), since curl's own retries exit 0 on a 503 whose `Retry-After` outlasts them, and
+/// `BusyBox`'s `nc -z` for `{ tcp }` (decision 409). A `{ http }` that names no port asks `port` (decision 224).
 pub(crate) fn gated(name: &str, ready: Option<&Ready>, port: Option<NonZero<u16>>) -> (Option<HealthConfig>, Option<ContainerCreateBody>) {
     const PIN: &str = include_str!("probe.pin").trim_ascii_end();
-    // The port is `$0` and the seconds `$1`, and the loop bounds itself, since `BusyBox`'s `timeout` runs it as PID 1, which ignores `TERM`.
-    const LOOP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";
-    let probe = |cmd: Vec<String>| ContainerCreateBody {
+    // The seconds are `$0` and the probe the words after them, and the loop bounds itself, since `BusyBox`'s `timeout` runs it as PID 1, which
+    // ignores `TERM`, exiting with the probe's last code: curl's own for `{ http }`, and 1 for `{ tcp }`.
+    const LOOP: &str = "end=$(($(date +%s)+$0)); until \"$@\"; do code=$?; [ $(date +%s) -lt $end ] || exit $code; sleep 1; done";
+    let probe = |seconds: i64, words: &[&str]| ContainerCreateBody {
         image: Some(PIN.to_owned()),
-        cmd: Some(cmd),
+        cmd: Some(iter::chain(["sh", "-c", LOOP, &seconds.to_string()], words.iter().copied()).map(str::to_owned).collect()),
         labels: Some(HashMap::from([(PROJECT.to_owned(), PROBE.to_owned())])),
         host_config: Some(HostConfig { network_mode: Some(format!("container:{name}")), log_config: Some(logs()), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
@@ -42,13 +43,10 @@ pub(crate) fn gated(name: &str, ready: Option<&Ready>, port: Option<NonZero<u16>
             None,
         ),
         Some(Ready::Http(HttpProbe { http, within })) => {
-            let (seconds, url) = (within.seconds().to_string(), http.port.or(port).map(|port| format!("http://127.0.0.1:{port}{}", http.path.as_ref())));
-            let seconds = seconds.as_str();
-            let curl =
-                ["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", "--retry", seconds, "--retry-delay", "1", "--retry-all-errors", "--retry-max-time", seconds];
-            (None, url.map(|url| probe(iter::chain(curl, [url.as_str()]).map(str::to_owned).collect())))
+            let url = http.port.or(port).map(|port| format!("http://127.0.0.1:{port}{}", http.path.as_ref()));
+            (None, url.map(|url| probe(within.seconds(), &["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", &url])))
         }
-        Some(Ready::Tcp(TcpProbe { tcp, within })) => (None, Some(probe(["sh", "-c", LOOP, &tcp.to_string(), &within.seconds().to_string()].map(str::to_owned).into()))),
+        Some(Ready::Tcp(TcpProbe { tcp, within })) => (None, Some(probe(within.seconds(), &["nc", "-z", "-w", "1", "127.0.0.1", &tcp.to_string()]))),
         Some(Ready::Notify) | None => (None, None),
     }
 }

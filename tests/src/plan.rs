@@ -37,7 +37,7 @@ use zirbana_planner::supervisor;
 use zirbana_resolver::placed;
 
 /// A change of a daemon of this name in a scope, which no line prints.
-fn change(name: &str, scope: Scope, act: supervisor::Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope, act } }
+fn change(name: &str, scope: Scope, act: supervisor::Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope, act, upload: None } }
 
 /// The files of a daemon's change, which no line prints.
 fn files() -> BTreeMap<PathBuf, Vec<u8>> { BTreeMap::from([(PathBuf::from("/home/ada/Library/LaunchAgents/zirbana.tools.local.sync.plist"), b"<plist/>".to_vec())]) }

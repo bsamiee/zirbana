@@ -72,7 +72,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
     let writes = [("zirbana.tend", timer(Os::Linux, Scope::User, path, "1.4.2")?), ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path)?)];
     for (name, files) in &writes {
-        changed(Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()) }).await.map_err(io::Error::other)?;
+        changed(Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None }).await.map_err(io::Error::other)?;
     }
     // Each entry of the three folders the writes reach, by its path, with its mode, a folder not made failing the reading.
     let folders = [".config/systemd/user", ".zirbana/daemons", ".zirbana/logs"].map(|folder| path.join(folder));
@@ -88,7 +88,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
         assert_eq!(&fs_err::tokio::read(file).await?, bytes, "the written bytes of {}", file.display());
     }
     for (name, files) in &writes {
-        changed(Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()) }).await.map_err(io::Error::other)?;
+        changed(Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None }).await.map_err(io::Error::other)?;
     }
     assert_eq!(tokio::task::spawn_blocking(listed).await.map_err(io::Error::from)??, BTreeMap::new(), "a removal removes each file it names");
     Ok(())

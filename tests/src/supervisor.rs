@@ -706,6 +706,24 @@ fn program_of_an_uploaded_binary_is_its_file_in_the_engine_s_folder(#[case] syst
     Ok(())
 }
 
+/// A load of a daemon whose binary is uploaded copies `file(...)` as written to its program's file in the engine's `daemons` folder, and a plan
+/// that changes nothing copies nothing (DESIGN [241], [420]).
+#[rstest]
+#[case::launchd(Os::Macos, "/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd")]
+#[case::systemd(Os::Linux, "/home/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd")]
+fn load_of_an_uploaded_binary_copies_its_file_and_an_unchanged_plan_none(#[case] system: Os, #[case] copy: &str) -> Result<(), Failure> {
+    let document = local(r#"{"id":"daemon:sync","command":["syncd","--watch"],"binary":{"file":"./bin/syncd"}}"#)?;
+    let daemons = located(resolved_daemons(&document, system)?, &found(&[])).map_err(Failure::Resolved)?;
+    let wanted = daemons.iter().map(|daemon| rendered(system, daemon)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
+    let (prefix, home) = (prefixed(&Name::try_new("tools")?, &Name::try_new("local")?), Path::new(home_of(system)));
+    let running = BTreeMap::from([((SYNC.to_owned(), Scope::User), Status::Running { pid: NonZero::<u32>::MIN })]);
+    let (first, again) = (planned(system, &prefix, home, &daemons, &BTreeMap::new(), &BTreeMap::new())?, planned(system, &prefix, home, &daemons, &wanted, &running)?);
+    let load = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(wanted), upload: Some((PathBuf::from(copy), PathBuf::from("./bin/syncd"))) };
+    let unchanged = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None };
+    assert_eq!((first, again), (vec![load], vec![unchanged]), "{system:?}: `binary: {{ file: './bin/syncd' }}`");
+    Ok(())
+}
+
 // --- [OVERRIDES]
 
 /// Text `launchctl print-disabled gui/501` printed on macOS 27.2.1 on 2026-11-25, two entries of the owner's own and two of earlier trials.
@@ -755,7 +773,7 @@ const RUNNING_JOB: Status = Status::Running { pid: NonZero::new(4_242).unwrap() 
 fn held(files: &[(&str, &[u8])]) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, bytes)| (PathBuf::from(path), bytes.to_vec())).collect() }
 
 /// A removal of a name in a scope, of these files.
-fn removal(name: &str, scope: Scope, files: &[&str]) -> Change { Change { name: name.to_owned(), scope, act: Act::Remove(files.iter().map(PathBuf::from).collect()) } }
+fn removal(name: &str, scope: Scope, files: &[&str]) -> Change { Change { name: name.to_owned(), scope, act: Act::Remove(files.iter().map(PathBuf::from).collect()), upload: None } }
 
 /// The home every file of a system is rendered under.
 const fn home_of(system: Os) -> &'static str {
@@ -821,7 +839,7 @@ fn launchd_daemon_is_planned_from_its_bytes_on_disk_and_the_status_of_its_job(
     #[case] want: fn(BTreeMap<PathBuf, Vec<u8>>) -> Act,
 ) -> Result<(), Failure> {
     let (changes, wanted) = planned_sync(Os::Macos, fields, &[file], status)?;
-    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: want(wanted) }], "fields: {fields}, held: {file:?}, job: {status:?}");
+    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: want(wanted), upload: None }], "fields: {fields}, held: {file:?}, job: {status:?}");
     Ok(())
 }
 
@@ -833,7 +851,7 @@ fn job_listed_as_unloaded_is_loaded(#[values(Os::Macos, Os::Linux)] system: Os) 
     let wanted = rendered(system, &daemon)?;
     let loaded = BTreeMap::from([((SYNC.to_owned(), Scope::User), Status::Unloaded)]);
     let changes = planned(system, &prefixed(&Name::try_new("tools")?, &Name::try_new("local")?), Path::new(home_of(system)), &[daemon], &wanted, &loaded)?;
-    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(wanted) }], "{system:?}: its files as wanted");
+    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(wanted), upload: None }], "{system:?}: its files as wanted");
     Ok(())
 }
 
@@ -869,7 +887,7 @@ fn systemd_daemon_is_planned_from_the_bytes_of_its_unit_and_its_environment_file
     #[case] want: fn(BTreeMap<PathBuf, Vec<u8>>) -> Act,
 ) -> Result<(), Failure> {
     let (changes, wanted) = planned_sync(Os::Linux, fields, &[service, environment], status)?;
-    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: want(wanted) }], "fields: {fields}, unit: {service:?}, environment file: {environment:?}");
+    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: want(wanted), upload: None }], "fields: {fields}, unit: {service:?}, environment file: {environment:?}");
     Ok(())
 }
 
@@ -880,7 +898,7 @@ fn systemd_daemon_is_planned_from_the_bytes_of_its_unit_and_its_environment_file
 fn daemon_under_system_scope_is_planned_in_the_system_folders(#[case] system: Os, #[case] paths: &[&str]) -> Result<(), Failure> {
     let (changes, wanted) = planned_sync(system, r#","scope":"system""#, &[], Status::Unloaded)?;
     assert_eq!(wanted.keys().collect::<Vec<_>>(), paths.iter().map(Path::new).collect::<Vec<_>>(), "the files of a system daemon, whatever the home");
-    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::System, act: Act::Load(wanted) }], "a system daemon with no file");
+    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::System, act: Act::Load(wanted), upload: None }], "a system daemon with no file");
     Ok(())
 }
 
@@ -978,7 +996,7 @@ fn loaded_job_whose_file_is_gone_is_removed_in_its_scope(#[case] system: Os, #[c
 fn loaded_name_outside_the_prefix_is_no_removal(#[case] listed: &[(&str, Scope)]) -> Result<(), Failure> {
     let daemon = daemon_of(&sync("")?, Os::Macos, "sync")?;
     let wanted = rendered(Os::Macos, &daemon)?;
-    let want = vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged }];
+    let want = vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None }];
     assert_eq!(plan(Os::Macos, &[(daemon, RUNNING_JOB)], &wanted, listed)?, want, "DESIGN [240], [431]: listed {listed:?}");
     Ok(())
 }
@@ -1030,7 +1048,7 @@ fn daemon_whose_scope_changed_leaves_its_old_scope_before_its_change(
     let daemon = daemon_of(&sync(fields)?, system, "sync")?;
     let (scope, wanted) = (daemon.scope, rendered(system, &daemon)?);
     let files = files.iter().map(|path| (*path, b"<held>".as_slice())).collect::<Vec<_>>();
-    let want = vec![removed, Change { name: SYNC.to_owned(), scope, act: act(wanted) }];
+    let want = vec![removed, Change { name: SYNC.to_owned(), scope, act: act(wanted), upload: None }];
     assert_eq!(plan(system, &[(daemon, status)], &held(&files), listed)?, want, "held {files:?}, listed {listed:?}, job in its own scope: {status:?}");
     Ok(())
 }
@@ -1041,7 +1059,7 @@ fn daemon_whose_scope_changed_leaves_its_old_scope_before_its_change(
 fn launchd_daemon_turned_manual_leaves_its_folder_and_is_written_unloaded() -> Result<(), Failure> {
     let daemon = daemon_of(&sync(r#","keep":{"start":"manual"}"#)?, Os::Macos, "sync")?;
     let wanted = rendered(Os::Macos, &daemon)?;
-    let want = vec![removal(SYNC, Scope::User, &[AGENT]), Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Write(wanted) }];
+    let want = vec![removal(SYNC, Scope::User, &[AGENT]), Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Write(wanted), upload: None }];
     assert_eq!(plan(Os::Macos, &[(daemon, RUNNING_JOB)], &held(&[(AGENT, b"<held>")]), &[])?, want, "a running login daemon turned manual");
     Ok(())
 }
@@ -1055,7 +1073,7 @@ fn file_of_the_wanted_length_with_one_byte_changed_is_reloaded(#[values(Os::Maco
     for byte in edited.values_mut().filter_map(|bytes| bytes.first_mut()) {
         *byte ^= 0x20;
     }
-    let want = vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Reload(wanted) }];
+    let want = vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Reload(wanted), upload: None }];
     assert_eq!(plan(system, &[(daemon, RUNNING_JOB)], &edited, &[])?, want, "each file's first byte changed");
     Ok(())
 }
@@ -1081,7 +1099,7 @@ fn every_daemon_and_every_file_of_its_prefix_takes_its_changes_in_byte_order_of_
         [(agents("tools.local.sync"), b"<sync, edited>".to_vec()), (old.clone(), b"<old>".to_vec()), (lima, b"<lima>".to_vec()), (shop, b"<shop>".to_vec())]
             .map(|(path, bytes)| (PathBuf::from(path), bytes)),
     );
-    let change = |name: &str, act| Change { name: format!("zirbana.tools.local.{name}"), scope: Scope::User, act };
+    let change = |name: &str, act| Change { name: format!("zirbana.tools.local.{name}"), scope: Scope::User, act, upload: None };
     let want = vec![
         change("cache", Act::Load(cache)),
         change("net", Act::Unchanged),

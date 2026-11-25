@@ -55,7 +55,7 @@ pub fn installed(version: &str, differs: bool, timer: BTreeMap<PathBuf, Vec<u8>>
         (None, true) => supervisor::Act::Write(timer),
         (Some(true) | None, false) => supervisor::Act::Unchanged,
     };
-    Install { version: version.to_owned(), differs, timer: supervisor::Change { name: own(TEND), scope: Scope::User, act } }
+    Install { version: version.to_owned(), differs, timer: supervisor::Change { name: own(TEND), scope: Scope::User, act, upload: None } }
 }
 
 /// What a row names.
@@ -168,7 +168,7 @@ impl Plan {
                     };
                     iter::chain(prepared, wanted).chain(pooled).chain(cleared).map(changed).map(|(thing, name, act)| Row { thing, name, said: Said::Change(act) }).collect()
                 });
-                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act }| row(Thing::Daemon, name, Said::Change(act.into())));
+                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act, upload: _ }| row(Thing::Daemon, name, Said::Change(act.into())));
                 Rows::Local { guest, restarted, engine, containers, daemons: daemons.collect() }
             }
             Self::Placed(Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }) => {

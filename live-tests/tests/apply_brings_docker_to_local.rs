@@ -2,7 +2,8 @@
 //! pull an image by its tag at the digest `plan` read, create the project's network and its containers, start each whose `start` is `'boot'`,
 //! recreate, update in place, and remove what the document no longer holds, a running ephemeral container among them, and leave a plan with
 //! nothing to do, a pull that finds another digest than the plan's fails naming both, an image written with no tag is pulled at `latest` alone,
-//! and a plan whose containers removed themselves since it was made is carried out (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and 428).
+//! a plan whose containers removed themselves since it was made is carried out, and a removal waits out a stop that outlasts the client's own
+//! timeout (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and 428).
 //! The order and the bound of the executor's steps are tested with no Docker in `tests/src/executor.rs`.
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. Each case's backend is
@@ -14,6 +15,7 @@
 
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
@@ -318,5 +320,27 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
     let held = run?;
     removed?;
     assert_eq!(held, [(Some(format!("/{}", name("changed"))), true)], "a recreate of a container gone since `plan` creates it, and a removal of one finds it removed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_waits_out_a_stop_past_the_clients_timeout() -> Result<(), Box<dyn Error>> {
+    const CASE: &str = "apply-slow-stop";
+    // A client that waits 2 seconds for the head of an answer, below the 4 seconds Docker waits out the stop of a process that ignores `TERM`, as
+    // `sleep` running as PID 1 does, before it answers (decision 403).
+    let docker = reached(&socket().await?)?.with_timeout(Duration::from_secs(2));
+    cleared(CASE).await?;
+    let slow = local(CASE, &format!(r#"{{"id":"container:slow","image":"{BASE}","command":["sleep","60"],"keep":{{"stop":{{"within":"4s"}}}}}}"#))?;
+    let run = async {
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &slow).await?).await.map_err(Unapplied::Applied)?;
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &local(CASE, "")?).await?).await.map_err(Unapplied::Applied)?;
+        let (held, _, _, _) = observed(&docker, &slow.backend).await?;
+        Ok::<_, Unapplied>(held.into_iter().map(|held| held.name).collect::<Vec<_>>())
+    }
+    .await;
+    let removed = cleared(CASE).await;
+    let held = run?;
+    removed?;
+    assert_eq!(held, Vec::<Option<String>>::new(), "the removal of a container whose stop outlasts the client's timeout ends with the container gone");
     Ok(())
 }

@@ -21,11 +21,15 @@ use zirbana_types::{Name, Os, Refusal, Size, Start, Subject};
 
 /// One change of a host's daemons: its daemon's name, `zirbana.<backend>.<environment>.<name>`, the scope whose supervisor carries it out, and
 /// what it does (decisions 235, 405, 430, and 431).
+///
+/// A load, a reload, or a write copies its daemon's uploaded binary first, by its file in the engine's `daemons` folder and its source (decision
+/// 241).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub name: String,
     pub scope: Scope,
     pub act: Act,
+    pub upload: Option<(PathBuf, PathBuf)>,
 }
 
 /// What a change does, with every file its supervisor reads by path and its bytes, or every file it removes.
@@ -81,6 +85,8 @@ pub enum Own<'name> {
     Environment { name: &'name str },
     /// The property list of a daemon whose start is `'manual'`, which no domain of launchd loads at login or boot.
     Job { name: &'name str },
+    /// The folder of a daemon's uploaded binary.
+    Uploads { name: &'name str },
     /// A daemon's uploaded binary, by its file's name.
     Upload { name: &'name str, file: &'name str },
     /// The engine's own copy of this version.
@@ -103,10 +109,7 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
     let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path of the engine's folder is no UTF-8"));
     let log = text(kept(daemon.scope, home, Own::Log { name: &name }))?;
     let cwd = daemon.cwd.clone().map_or_else(|| text(kept(daemon.scope, home, Own::Folder)), Ok)?;
-    let program = match (&daemon.command.program, &daemon.binary) {
-        (Program::Bare(file), Binary::File(_)) => text(kept(daemon.scope, home, Own::Upload { name: &name, file }))?,
-        (program @ (Program::Bare(_) | Program::Absolute(_)), Binary::Present | Binary::File(_)) => program.as_ref().to_owned(),
-    };
+    let program = uploaded(prefix, daemon, home).map_or_else(|| Ok(daemon.command.program.as_ref().to_owned()), |(copy, _)| text(copy))?;
     Ok(match os {
         Os::Macos => {
             let path = match daemon.keep.start {
@@ -122,6 +125,18 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
             BTreeMap::from([(folder(os, daemon.scope, home).join(format!("{name}.service")), unit.into_bytes()), (variables, systemd::environment(daemon).into_bytes())])
         }
     })
+}
+
+/// The file a daemon's binary is uploaded to and the file it is copied from, where its `binary` uploads one (decisions 232, 241, and 420).
+///
+/// The first is its program's name in the engine's `daemons` folder of its scope, and the second the path `file(...)` states, which a relative
+/// path reads from the definition's folder, where the engine runs. A program from `/` names no upload, and runs as written.
+#[must_use]
+pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Option<(PathBuf, PathBuf)> {
+    match (&daemon.command.program, &daemon.binary) {
+        (Program::Bare(file), Binary::File(source)) => Some((kept(daemon.scope, home, Own::Upload { name: &format!("{prefix}{}", daemon.id.name), file }), PathBuf::from(source))),
+        (Program::Bare(_) | Program::Absolute(_), Binary::Present) | (Program::Absolute(_), Binary::File(_)) => None,
+    }
 }
 
 /// The `PATH` of decision 232, each supervisor's own search path.
@@ -223,7 +238,9 @@ pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, Par
 ///
 /// A wanted daemon's bytes differ where a file of `files` is absent from `held` or holds other bytes, and its job is loaded where its status is
 /// any but `Unloaded` and no removal of its own scope came before: a loaded job whose bytes differ is reloaded, an unloaded one loaded, and a
-/// manual one written and left unloaded (decisions 233, 235, and 405).
+/// manual one written and left unloaded (decisions 233, 235, and 405). Each change but `Unchanged` of a daemon whose binary is uploaded carries
+/// that upload, and a driver leaves a daemon's files out of `held` where its uploaded file differs from its source, so it reads as differing
+/// (decision 241).
 pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], held: &BTreeMap<PathBuf, Vec<u8>>, loaded: &BTreeMap<(String, Scope), Status>) -> io::Result<Vec<Change>> {
     // A word after the prefix that is no name carries no daemon's name (decision 240), and a name refuses nothing else.
     let under = |word: &str| match Name::try_new(word) {
@@ -252,7 +269,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
             if own.is_none() || !paths.is_empty() {
                 cleared |= own.is_some();
                 paths.extend(systemd::link(os, scope, home, &name));
-                plan.push(Change { name: name.clone(), scope, act: Act::Remove(paths) });
+                plan.push(Change { name: name.clone(), scope, act: Act::Remove(paths), upload: None });
             }
         }
         let Some((daemon, files)) = daemon.zip(files) else { continue };
@@ -264,7 +281,8 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
             (true, true, true) => Act::Write(files),
             (false, false, _) | (true, false, true) => Act::Unchanged,
         };
-        plan.push(Change { name, scope: daemon.scope, act });
+        let upload = uploaded(prefix, daemon, home).filter(|_| !matches!(act, Act::Unchanged));
+        plan.push(Change { name, scope: daemon.scope, act, upload });
     }
     Ok(plan)
 }
@@ -294,6 +312,7 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Own::Log { name } => folder.join(format!("logs/{name}.log")),
         Own::Environment { name } => folder.join(format!("daemons/{name}.env")),
         Own::Job { name } => folder.join(format!("daemons/{name}.plist")),
+        Own::Uploads { name } => folder.join(format!("daemons/{name}")),
         Own::Upload { name, file } => folder.join(format!("daemons/{name}/{file}")),
         Own::Engine { version } => folder.join(format!("engine/{version}/zirbana")),
         Own::Deadline { name } => folder.join(format!("deadlines/{name}")),

@@ -23,8 +23,10 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_document::{Binary, Daemon, Program, Scope};
-use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, disabled, folder, kept, prefixed, status};
+use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, disabled, folder, kept, prefixed, status, uploaded};
 use zirbana_types::{Name, Os};
+
+use crate::tend::current;
 
 /// What a host's supervisor or a file of it fails at, naming the command that ran.
 #[derive(Debug, thiserror::Error)]
@@ -46,7 +48,8 @@ pub enum JobError {
 /// `/run/systemd/system` exists, a user's manager where its socket under `/run/user/<uid>` does, and on a Mac the user's domain always and the
 /// system's where a held file or one of `wanted` is of system scope, since only root lists it. A unit whose `NeedDaemonReload` is set, or that a
 /// drop-in under its scope's folder changes, as `systemctl edit` writes, is left out of the files, so the plan reads its bytes as differing
-/// (decision 235).
+/// (decision 235), as is each file of a wanted daemon whose uploaded binary differs from its source, read side by side as streams (decision 241),
+/// a source that is absent failing before any step.
 pub async fn observed<K>(os: Os, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<K, Scope>]) -> Result<(BTreeMap<PathBuf, Vec<u8>>, BTreeMap<(String, Scope), Status>), JobError> {
     let prefix = prefixed(backend, environment);
     let mut held = BTreeMap::new();
@@ -100,6 +103,15 @@ pub async fn observed<K>(os: Os, home: &Path, backend: &Name, environment: &Name
             if output.lines().any(|line| line == "NeedDaemonReload=yes") || drop_ins.map(Path::new).any(|path| path.starts_with(&mine)) {
                 held.remove(&mine.join(format!("{name}.service")));
             }
+        }
+    }
+    for daemon in wanted {
+        if let Some((copy, source)) = uploaded(&prefix, daemon, home)
+            && !current(&source, &copy).await.map_err(JobError::File)?
+        {
+            // A file carries the daemon its first dot-free word after the prefix names (decision 240).
+            let carried = |path: &PathBuf| path.file_name().and_then(OsStr::to_str).and_then(|file| file.strip_prefix(&prefix)?.split_once('.')).map(|(word, _)| Name::try_new(word));
+            held.retain(|path, _| !carried(path).is_some_and(|name| name.is_ok_and(|name| name == daemon.id.name)));
         }
     }
     Ok((held, loaded))
@@ -175,8 +187,9 @@ pub async fn found<K>(folders: &str, daemons: &[Daemon<K, Scope>]) -> Result<BTr
 /// folder of its scope. On a Mac the change is launchd's, and on Linux systemd takes `revert`, dropping any drop-in a person made,
 /// `daemon-reload`, and `reenable`, which links a unit with an `[Install]` section and unlinks one without, then `restart`, a reload resetting
 /// the count of its starts first, and a timer, as `tend`'s, `daemon-reload` and `enable --now`, `restart` on a reload, and `disable --now` on a
-/// removal, never its service (decision 489). A removal stops its job, removes its files, reloads its manager, and resets a job it still lists
-/// as failed, so the manager collects it. With no manager of its scope running, a write and a removal change the files alone, since no manager
+/// removal, never its service (decision 489). A load, a reload, or a write first copies its upload in place of its file (decision 241). A removal
+/// stops its job, removes its files and its folder of uploads, reloads its manager, and resets a job it still lists as failed, so the manager
+/// collects it. With no manager of its scope running, a write and a removal change the files alone, since no manager
 /// holds a job to change (open row 195).
 pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobError> {
     /// Carries out one change of a Mac's daemons under launchd, in `gui/<uid>` where the user owns `/dev/console` and `user/<uid>` otherwise for
@@ -185,8 +198,8 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
     /// A reload or a removal boots out its job while `bootout` exits 0 or 36, for at most the `ExitTimeOut` of its property list on disk and a second
     /// more, 10 seconds where no list states one, after which launchd has killed it, until it exits 3 or 113. A load or a reload writes its list and
     /// `bootstrap`s it, with `enable` before it alone where launchd's database of overrides holds the label as disabled, which would refuse it, so a
-    /// label a person never disabled takes no entry there (section 08.2 row 01). A removal removes its files once its job is out.
-    async fn launchd(home: &Path, Change { name, scope, act }: &Change) -> Result<(), JobError> {
+    /// label a person never disabled takes no entry there (section 08.2 row 01). A removal removes its files and its uploads once its job is out.
+    async fn launchd(home: &Path, Change { name, scope, act, upload }: &Change) -> Result<(), JobError> {
         let root = *scope == Scope::System;
         let domain = match scope {
             Scope::System => "system".to_owned(),
@@ -228,6 +241,7 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
             }
         }
         if let Some(files) = files {
+            placed(root, upload.as_ref()).await?;
             written(root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
         }
         if let (Some(file), Act::Load(_) | Act::Reload(_)) = (job, act) {
@@ -240,12 +254,12 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
             }
             succeeded(ran(command(root, "launchctl").args([OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]), None).await?)?;
         }
-        if let Some(removed) = removed.filter(|removed| !removed.is_empty()) {
-            succeeded(ran(command(root, "rm").arg("-f").args(removed), None).await?)?;
+        if let Some(removed) = removed {
+            succeeded(ran(command(root, "rm").arg("-rf").args(removed).arg(kept(*scope, home, Own::Uploads { name })), None).await?)?;
         }
         Ok(())
     }
-    let Change { name, scope, act } = change;
+    let Change { name, scope, act, upload } = change;
     let root = *scope == Scope::System;
     if matches!(os, Os::Macos) {
         return launchd(home, change).await;
@@ -275,6 +289,7 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
         (Act::Remove(_), true) => &[&["disable", "--now", &unit]],
     };
     if let Act::Load(files) | Act::Reload(files) | Act::Write(files) = act {
+        placed(root, upload.as_ref()).await?;
         written(root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
     }
     for arguments in steps {
@@ -285,7 +300,7 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
         }
     }
     if let Act::Remove(files) = act {
-        succeeded(ran(command(root, "rm").arg("-f").args(files), None).await?)?;
+        succeeded(ran(command(root, "rm").arg("-rf").args(files).arg(kept(*scope, home, Own::Uploads { name })), None).await?)?;
         if !running {
             return Ok(());
         }
@@ -296,6 +311,18 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
         }
     }
     Ok(())
+}
+
+/// Copies a daemon's binary from its source to its file in the engine's `daemons` folder at mode 0755 by rename, streamed, so a job running the
+/// file before runs it until its reload (decision 241): as the engine itself under user scope, and as root through `sudo -n sh` and `cp`.
+async fn placed(root: bool, upload: Option<&(PathBuf, PathBuf)>) -> Result<(), JobError> {
+    let Some((copy, source)) = upload else { return Ok(()) };
+    if root {
+        let script = r#"mkdir -p "${2%/*}" && staged=$(mktemp "${2%/*}/.tmpXXXXXX") && cp "$1" "$staged" && chmod 0755 "$staged" && mv -f "$staged" "$2""#;
+        succeeded(ran(command(root, "sh").args([OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), source.as_os_str(), copy.as_os_str()]), None).await?)?;
+        return Ok(());
+    }
+    crate::tend::copied(source, copy).await.map_err(JobError::File)
 }
 
 /// Writes each file by rename at its mode, the bytes going to a file of a name of its own beside its path then in place of it, with the engine's

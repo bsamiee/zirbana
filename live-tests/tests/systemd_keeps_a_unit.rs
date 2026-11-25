@@ -112,7 +112,7 @@ fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap
 }
 
 /// A change of a daemon's name under a scope.
-fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act } }
+fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act, upload: None } }
 
 /// A removal of a unit with these files and the link `enable` made of it.
 fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -> Change {

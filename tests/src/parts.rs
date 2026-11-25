@@ -45,7 +45,7 @@ use zirbana_resolver::Keep;
 use zirbana_types::{ExecProbe, Generated, Kind, Name, Os, Ready, Refusal, Rule, Subject};
 
 use crate::docker::{Failure, PIN, document, logs, pulled, resolved_of};
-use crate::probe::{curl, split};
+use crate::probe::{LOOP, http};
 
 /// The instance's generated password, 32 letters and digits (decision 286).
 const PASSWORD: &str = "k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0";
@@ -264,8 +264,6 @@ fn part_on_a_platform_the_pin_builds_no_image_of_is_refused_naming_it() -> Resul
 
 #[test]
 fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result<(), Failure> {
-    // The loop of decision 409 over `{ tcp: 6432 }` for 60 seconds, in PgBouncer's namespace.
-    const LOOP: &str = "end=$(($(date +%s)+$1)); until nc -z -w 1 127.0.0.1 $0; do [ $(date +%s) -lt $end ] || exit 1; sleep 1; done";
     // printf '%s' '{"Cmd":["pgbouncer","/etc/pgbouncer/pgbouncer.ini"],"ExposedPorts":{"6432/tcp":{}},"HostConfig":{"AutoRemove":true,' \
     //   '"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local",' \
     //   '"PortBindings":{"6432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49154"}]}},"Image":"sha256:477d3060…9bfb",' \
@@ -287,7 +285,8 @@ fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result
     };
     let helper = ContainerCreateBody {
         image: Some(PIN.to_owned()),
-        cmd: Some(["sh", "-c", LOOP, "6432", "60"].map(str::to_owned).into()),
+        // The loop of decision 409 over `{ tcp: 6432 }` for 60 seconds, in PgBouncer's namespace.
+        cmd: Some(["sh", "-c", LOOP, "60", "nc", "-z", "-w", "1", "127.0.0.1", "6432"].map(str::to_owned).into()),
         labels: Some(labels([("zirbana.project", "probe")])),
         host_config: Some(HostConfig { network_mode: Some("container:zirbana.tools.local.postgres-pgbouncer".to_owned()), log_config: Some(logs()), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
@@ -381,9 +380,9 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
     // decision 223 in its own namespace, as `wanted` probes a declared container (decision 408).
     let want = Wanted { name: "zirbana.tools.local.seaweedfs".to_owned(), body, started: true, helper: None, uploads: Vec::new(), routes: nev![Route::Registry(SEAWEEDFS.to_owned())] };
     assert_eq!(Wanted { helper: None, ..part.server.clone() }, want, "the server of `seaweedfs`");
-    let (beside, program, flags, url) = curl("60", "http://127.0.0.1:8333/healthz");
-    let namespace = beside.host_config.map(|host| HostConfig { network_mode: Some("container:zirbana.tools.local.seaweedfs".to_owned()), ..host });
-    assert_eq!(part.server.helper.as_ref().map(split), Some((ContainerCreateBody { host_config: namespace, ..beside }, program, flags, url)), "its helper");
+    let probe = http("60", "http://127.0.0.1:8333/healthz");
+    let namespace = probe.host_config.map(|host| HostConfig { network_mode: Some("container:zirbana.tools.local.seaweedfs".to_owned()), ..host });
+    assert_eq!(part.server.helper, Some(ContainerCreateBody { host_config: namespace, ..probe }), "its helper");
     Ok(())
 }
 

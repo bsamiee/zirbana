@@ -220,7 +220,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             daemon,
             path,
         )?;
-        changed(Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered) }).await?;
+        changed(Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None }).await?;
         let log = kept(Scope::User, path, Own::Log { name: WRITER });
         let started = Instant::now();
         // The log is absent until the daemon's first line.
@@ -239,7 +239,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             .replace("<string>zirbana.tend</string>", &format!("<string>{LABEL}</string>"))
             .replace("<string>tend</string>", &format!("<string>tend</string>\n\t\t<string>--home</string>\n\t\t<string>{}</string>", path.display()));
         let job = BTreeMap::from([(kept(Scope::User, path, Own::Job { name: LABEL }), trial.into_bytes())]);
-        changed(Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job) }).await?;
+        changed(Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
         // The run has ended once its job holds no process and either the expired container is gone or the run failed, read each half second for a

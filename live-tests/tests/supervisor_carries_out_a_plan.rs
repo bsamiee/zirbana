@@ -1,6 +1,6 @@
 //! The supervisor driver's half of the daemons slice on launchd: the files and jobs `zirbana_drivers::supervisor::observed` reads, the plan
 //! `zirbana_planner::supervisor::planned` gives against them, and each change `zirbana_drivers::supervisor::changed` carries out, until a plan
-//! of the same document changes nothing (`docs/DESIGN.md` sections 08.2 and 08.4, decisions 231, 234, 235, 239, 240, 405, and 431).
+//! of the same document changes nothing (`docs/DESIGN.md` sections 08.2 and 08.4, decisions 231, 234, 235, 239, 240, 241, 405, and 431).
 //!
 //! Each case's daemon is of a backend of its own, `zirbana-trial-<case>`, so its label and file are `zirbana.zirbana-trial-<case>.local.<name>`
 //! and no case removes another's job, which a plan of its backend would (decision 431). The home every path of a case sits under is a folder of
@@ -95,7 +95,7 @@ async fn overridden(label: &str) -> io::Result<Option<String>> {
 }
 
 /// A user's change of a job of this label.
-fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act } }
+fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act, upload: None } }
 
 /// A login daemon's list sits in the user's agents and loads with no entry of launchd's database of overrides, since its label was never disabled
 /// (section 08.2 row 01, open row [161]).
@@ -188,5 +188,43 @@ async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "decision 431: a listed job no file holds is removed");
     assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal boots out its job");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
+    Ok(())
+}
+
+/// A daemon whose binary is uploaded runs its copy in the engine's `daemons` folder, written at mode 0755 from the source `file(...)` names,
+/// which a change of the source reloads and a removal of its row removes with its folder (decision 241).
+#[tokio::test]
+async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_removed_with_its_row() -> io::Result<()> {
+    const BACKEND: &str = "zirbana-trial-supervisor-upload";
+    const LABEL: &str = "zirbana.zirbana-trial-supervisor-upload.local.napper";
+    let home = home(LABEL)?;
+    let path = home.folder.path();
+    let source = path.join("bin/napper");
+    fs_err::tokio::create_dir_all(path.join("bin")).await?;
+    fs_err::tokio::write(&source, b"#!/bin/sh\nexec /bin/sleep 600\n").await?;
+    fs_err::tokio::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).await?;
+    let rows = json!([{ "id": "daemon:napper", "command": ["napper"], "binary": { "file": source } }]);
+    let (_, files) = one(path, BACKEND, &rows)?;
+    let (folder, copy) = (path.join(format!(".zirbana/daemons/{LABEL}")), path.join(format!(".zirbana/daemons/{LABEL}/napper")));
+    let uploaded = |act| Change { name: LABEL.to_owned(), scope: Scope::User, act, upload: Some((copy.clone(), source.clone())) };
+
+    assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(Act::Load(files.clone()))], "a first plan loads the job with its upload");
+    let running = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
+    assert_eq!(
+        (fs_err::tokio::read(&copy).await?, fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777),
+        (b"#!/bin/sh\nexec /bin/sleep 600\n".to_vec(), 0o755),
+        "decision 241: the copy holds the source's bytes at mode 0755"
+    );
+    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a copy that holds its source's bytes changes nothing");
+
+    fs_err::tokio::write(&source, b"#!/bin/sh\n# the next release\nexec /bin/sleep 600\n").await?;
+    assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(Act::Reload(files.clone()))], "a changed source reloads the job with its upload");
+    let reloaded = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
+    assert_ne!(reloaded, running, "the reloaded job runs the new copy as a process of its own");
+    assert_eq!(fs_err::tokio::read(&copy).await?, b"#!/bin/sh\n# the next release\nexec /bin/sleep 600\n".to_vec(), "the copy holds the new source's bytes");
+
+    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove(files.keys().cloned().collect()))], "its row's removal removes its job");
+    assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
+    assert!(!fs_err::tokio::try_exists(&folder).await?, "decision 241: the removal takes its folder of uploads with it");
     Ok(())
 }

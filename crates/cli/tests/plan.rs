@@ -43,6 +43,8 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
 #[case::plan_of_local_by_name(&["plan", "local"])]
 #[case::apply(&["apply"])]
 #[case::apply_of_local_by_name_and_bound(&["apply", "local", "--parallel", "2"])]
+// Decision 204: a run again under `sg docker` sends every argument it was given, then its home and `PATH` again, the last of each standing.
+#[case::apply_run_again_with_its_home_named_twice(&["apply", "-q", "--home", "/var/empty", "--path", "/usr/bin", "--home", "/var/empty", "--path", "/usr/bin"])]
 fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_computer(#[case] command: &[&str]) -> io::Result<()> {
     /// A definition whose container starts at its user's login, which Docker cannot honor on either system (`DESIGN.md` section 08.2), each record
     /// built on a line of its own, so the refusal names the line of the container's builder (decision 451).

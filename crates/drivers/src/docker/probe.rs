@@ -23,7 +23,7 @@ pub enum Unready {
     /// Its helper exited with this code: curl's own for `{ http }`, and 1 for `{ tcp }`.
     #[error("its probe exited with {code}")]
     Failed { code: i64 },
-    /// It exited before its helper did, or before Docker reported it `healthy`.
+    /// It exited before its helper started, before its helper exited, or before Docker reported it `healthy`.
     #[error("it exited before its probe passed")]
     Exited,
     /// Docker reported it no `healthy` within the start period of its health check.
@@ -47,7 +47,12 @@ pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DriverE
             // A wait answers an exit code above 0 as bollard's error, and its own code otherwise.
             let outcome = async {
                 warned(&id, warnings);
-                docker.start_container(&id, None).await?;
+                // Docker refuses a helper the namespace of a container that is no longer running, which exited before its probe passed (moby
+                // `daemon/container_operations.go:991-993`, decision 411).
+                match docker.start_container(&id, None).await {
+                    Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => return Err(unready(Unready::Exited)),
+                    started => started?,
+                }
                 let (mut exits, mut probed) = (docker.wait_container(&id, None), docker.wait_container(&wanted.name, None));
                 match future::select(exits.try_next(), probed.try_next()).await {
                     Either::Left((Ok(Some(ContainerWaitResponse { status_code: 0, .. })), _)) => Ok(()),

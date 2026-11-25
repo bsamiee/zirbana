@@ -223,7 +223,8 @@ fn warned(name: &str, warnings: impl IntoIterator<Item = String>) {
 /// digest is pulled at `latest`, since Docker pulls every tag of one otherwise (moby `api/swagger.yaml`, `fromImage`), and the digest it then
 /// holds is checked (decision 401).
 /// A recreate follows Compose's order: the new container is created as `<id12>_<name>` beside the old, which is stopped, removed, and replaced
-/// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout (decision 403). A removal ends
+/// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout (decision 403), which the wait
+/// for its answer adds to the client's own (decision 397). A removal ends
 /// once Docker holds the container no more, an ephemeral one that runs among them (decision 406), and a container gone since `plan`, as `AutoRemove`
 /// removes one, is removed already and created under its name. Each create logs Docker's warnings and fails on none, and a part's files enter
 /// its container between its create and its start, the new one's of a recreate before the old one stops. A container `apply` starts is gated on
@@ -233,7 +234,9 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
     let removed = async |name: &str| -> Result<(), DriverError> {
         let Some(held) = gone(docker.inspect_container(name, None).await)? else { return Ok(()) };
         let automatic = held.host_config.is_some_and(|host| host.auto_remove == Some(true)) && held.state.is_some_and(|state| state.running == Some(true));
-        gone(docker.stop_container(name, None).await)?;
+        // Docker answers a stop once the container stopped, its `StopTimeout` after the signal at most, so the wait for that answer adds it.
+        let stop = held.config.and_then(|config| config.stop_timeout).map_or(0, |seconds| seconds.max(0).cast_unsigned());
+        gone(docker.clone().with_timeout(docker.timeout() + Duration::from_secs(stop)).stop_container(name, None).await)?;
         if automatic {
             let wait = Some(WaitContainerOptions { condition: "removed".to_owned() });
             gone(docker.wait_container(name, wait).try_for_each(async |_| Ok(())).await.or_else(|error| match error {
