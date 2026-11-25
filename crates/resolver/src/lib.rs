@@ -17,8 +17,8 @@ pub use local::resolved;
 pub use parts::{Form, Instance, Placed, Share, ShareKind};
 pub use processes::Run;
 use zirbana_catalog::{Category, Member};
-use zirbana_document::{App, Container, Daemon, Environment, Scope};
-use zirbana_types::{Id, Kind, Restart, Start};
+use zirbana_document::{App, Container, Daemon, Environment, Queue, Request, Scope};
+use zirbana_types::{Id, Kind, Name, Restart, Start};
 
 /// What an environment runs: each container and daemon as stated with its `keep` and its machine resolved, and each instance the requests of its
 /// apps derive or its writer states.
@@ -60,6 +60,9 @@ const fn offered(form: zirbana_document::Form) -> Category {
         zirbana_document::Form::Backblaze | zirbana_document::Form::Cloudflare => Category::ObjectStorage,
     }
 }
+
+/// Whether an app passes the queue the backend owns under `name` (SHAPE 03.3).
+fn passes(app: &App, name: &Name) -> bool { app.needs.values().any(|request| matches!(request, Request::Queue(Queue { name: Some(passed), retention: _ }) if passed == name)) }
 
 /// Each app an environment runs: every app of the backend, unless its `apps` narrows them.
 fn runs<'document>(apps: &'document [App], environment: &Environment) -> Vec<&'document App> { apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect() }

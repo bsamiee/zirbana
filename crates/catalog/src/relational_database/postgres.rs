@@ -57,6 +57,9 @@ impl<'de> Tagged<'de> for Structure {
     }
 }
 
+/// Ports PostgreSQL and `PgBouncer` listen on in their network.
+pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
+
 /// The image's `postgres` under decision 268's settings and 19.0's own for the rest (decision 453), ready by `pg_isready` (decision 259), and
 /// `PgBouncer` as `postgres`, since it refuses root and the image's entrypoint runs any command but `postgres` as root, over its two files
 /// (decisions 269 and 494).
@@ -64,14 +67,13 @@ impl<'de> Tagged<'de> for Structure {
 /// Each file is owned by `postgres`, uid and gid 999 (docker-library/postgres `19/trixie/Dockerfile:11-13`), and the password's every `"` is
 /// doubled in the auth file, as `PgBouncer` reads a field (`PgBouncer` 1.26.1 `doc/config.md:1643`).
 pub(crate) fn machine(instance: &Name, secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {
-    const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
-    const POOLER: NonZero<u16> = NonZero::new(6432).unwrap();
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERLIST: &str = "/etc/pgbouncer/userlist.txt";
+    let [port, pooler] = PORTS;
     let password = secrets.get(&Generated::Password)?;
     let ini = format!(
         "[databases]
-* = host={instance} port={PORT}
+* = host={instance} port={port}
 
 [pgbouncer]
 listen_addr = *
@@ -94,18 +96,18 @@ ignore_startup_parameters = extra_float_digits
             command: NEVec::from(("postgres".to_owned(), settings.into_iter().flat_map(|setting| ["-c", setting]).map(str::to_owned).collect())),
             env: BTreeMap::from([("POSTGRES_PASSWORD", password.clone())]),
             user: None,
-            port: PORT,
+            port,
             volume: Some("/var/lib/postgresql"),
-            ready: Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={PORT}")], .. }),
+            ready: Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}")], .. }),
             uploads: Vec::new(),
         },
         pooler: Some(Server {
             command: nev!["pgbouncer".to_owned(), INI.to_owned()],
             env: BTreeMap::new(),
             user: Some("postgres"),
-            port: POOLER,
+            port: pooler,
             volume: None,
-            ready: Ready::Tcp(TcpProbe { tcp: POOLER, .. }),
+            ready: Ready::Tcp(TcpProbe { tcp: pooler, .. }),
             uploads: vec![
                 Upload { path: INI, uid: 999, gid: 999, bytes: ini.into_bytes().into() },
                 Upload { path: USERLIST, uid: 999, gid: 999, bytes: format!("\"postgres\" \"{}\"\n", password.expose_secret().replace('"', "\"\"")).into_bytes().into() },

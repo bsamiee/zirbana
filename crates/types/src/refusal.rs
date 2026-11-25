@@ -153,6 +153,8 @@ pub enum Field {
     Place,
     #[display("a `serves`")]
     Serves,
+    #[display("a `replicas`")]
+    Replicas,
 }
 
 /// What refuses a field: the supervisor that keeps it, PostgreSQL, a member's limit, or another statement of the document.
@@ -200,6 +202,8 @@ pub enum By {
     Second,
     #[display("where `binary` uploads a file of another name")]
     Upload,
+    #[display("fewer than the machines its `place` rows name")]
+    Fewer,
 }
 
 /// What a value written as text must be, in the words its refusal prints.

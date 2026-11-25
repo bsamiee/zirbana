@@ -1,16 +1,18 @@
-//! The share each request of an app derives, the instance each share lands on, and the form each instance of a named environment takes.
+//! The share each request of an app derives, the instance each share lands on, the form each instance of a named environment takes, and the
+//! host ports its parts publish.
 
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEBTreeSet;
-use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface, major};
+use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface, major, ports};
 use zirbana_document::{App, Bucket, Document, Environment, Hosting, Part, Queue, Request, Serve, Zone};
 use zirbana_types::Supervisor::Docker;
-use zirbana_types::{By, Field, Id, Kind, Owner, Refusal, Restart, Start, Subject};
+use zirbana_types::{By, Field, Id, Kind, Owner, Refusal, Restart, Start, Subject, grouped};
 
+use crate::processes::Run;
 use crate::rules::unhonored_by;
-use crate::{Keep, keep, membered, offered, split};
+use crate::{Keep, keep, membered, offered, passes, split};
 
 /// A running part, one per category and member the requests of the apps derive where no writer states one, holding each share placed on it.
 ///
@@ -116,6 +118,26 @@ pub(crate) fn instances(
     (instances, iter::chain(served, placing).collect())
 }
 
+/// Each host port two holders take on one machine, refused as that port by both (decision 528): an app process publishes none, and a part that a
+/// process on another machine reads, through a share of its app or a queue it passes, publishes each port of its member on its own machine's
+/// private address (decision 258), named by its identity or, where derived, by each share it holds.
+pub(crate) fn collided(instances: &[Instance<Placed>], processes: &[Run], here: &[&App]) -> impl Iterator<Item = Refusal> {
+    let reads = |owner: &Owner, run: &Run| match owner {
+        Owner::App { app, key: _ } => run.process.app == *app,
+        Owner::Backend { name } => here.iter().any(|app| app.id == run.process.app && passes(app, name)),
+    };
+    let held = instances.iter().filter_map(|Instance { category: _, shares, placed: Placed { id, form } }| match form {
+        Form::Machine { member, on, keep: _ } => {
+            let reached = shares.iter().any(|share| processes.iter().any(|run| reads(&share.owner, run) && run.on.keys().any(|machine| machine != on)));
+            let holder = || id.as_ref().map_or_else(|| shares.iter().map(|share| Subject::Owner(share.owner.clone())).collect(), |id| vec![Subject::from(id)]);
+            reached.then(|| ports(*member).iter().map(move |port| ((on, *port), [holder()])))
+        }
+        Form::Vendor(_) => None,
+    });
+    let holders = grouped::<_, _, Vec<_>>(held.flatten()).into_iter().filter(|(_, holders)| holders.len() > 1);
+    holders.filter_map(|((_, port), holders)| NEBTreeSet::try_from_set(holders.into_iter().flatten().collect()).map(|by| Refusal::Duplicate { subject: Subject::Port(port), by }))
+}
+
 /// Each share on the instance that holds it, in order of category and member with every writer's instance beside them: the writer's instance of
 /// its category and member whose `serves` names its app or its shared name, else one naming an app that passes that name, else the first that
 /// states no `serves`, else the instance its requests derive, one per category and member (decisions 109, 153, and 154).
@@ -150,8 +172,7 @@ pub(crate) fn landed<'environment>(
     };
     let passed = |instance: &zirbana_document::Instance, owner: &Owner| {
         instance.serves.iter().flatten().any(|serve| match (serve, owner) {
-            (Serve::App(app), Owner::Backend { name: of }) =>
-                runs.iter().any(|run| run.id == *app && run.needs.values().any(|request| matches!(request, Request::Queue(Queue { name: Some(name), retention: _ }) if name == of))),
+            (Serve::App(app), Owner::Backend { name: of }) => runs.iter().any(|run| run.id == *app && passes(run, of)),
             (Serve::App(_), Owner::App { app: _, key: _ }) | (Serve::Shared(_), Owner::App { app: _, key: _ } | Owner::Backend { name: _ }) => false,
         })
     };
@@ -177,7 +198,7 @@ pub(crate) fn landed<'environment>(
 }
 
 /// Each request of `apps` as the category of its share and that share, a named queue once however many apps pass it, beside each refusal a share
-/// forces: an extension PostgreSQL 19 cannot install, a name past its member's limit, and a named queue's request whose login role is spelled
+/// forces: an extension the member's image does not hold, a name past its member's limit, and a named queue's request whose login role is spelled
 /// from its own owner text, where a private queue's owner text is its queue's name, which pgmq holds shorter (decisions 111, 273, and 282).
 pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTreeSet<(Category, Share)>, Vec<Refusal>) {
     let (placed, roles) = apps

@@ -33,6 +33,8 @@ pub enum Category {
     KeyValue,
     Queue,
     Stream,
+    /// Public traffic of an environment's routes, with its TLS, which an environment holds for every app and no app requests (DESIGN 06.3).
+    ReverseProxy,
 }
 
 /// A product the catalog integrates, in one category or two.
@@ -42,6 +44,7 @@ pub enum Member {
     Valkey,
     Seaweedfs,
     Rustfs,
+    Traefik,
 }
 
 /// What a category states, as data the resolver and the document read.
@@ -67,12 +70,13 @@ pub const fn interface(category: Category) -> Interface {
     const BUCKET: &[&str] = &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"];
     const CACHE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"];
     const QUEUE: &[&str] = &["STORE", "URL", "NAME"];
-    let (instance, limit, properties) = match category {
+    let (instance, limit, properties): (_, _, &[&str]) = match category {
         Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache | Category::KeyValue => ((category, Member::Valkey), None, CACHE),
         Category::Queue => ((Category::RelationalDatabase, Member::Postgres), Some(47), QUEUE),
         Category::Stream => ((category, Member::Valkey), None, QUEUE),
+        Category::ReverseProxy => ((category, Member::Traefik), None, &[]),
     };
     Interface { instance, limit, properties }
 }
@@ -85,8 +89,24 @@ pub const fn image(member: Member) -> &'static str {
         Member::Valkey => include_str!("valkey.pin"),
         Member::Seaweedfs => include_str!("seaweedfs.pin"),
         Member::Rustfs => include_str!("rustfs.pin"),
+        Member::Traefik => include_str!("traefik.pin"),
     }
     .trim_ascii_end()
+}
+
+/// Each port an instance of a member listens on.
+///
+/// An instance publishes them on its machine's private address where a process on another machine reaches it (decisions 258 and 528): its
+/// servers', and a reverse proxy's two entrypoints, HTTP redirected to HTTPS (DESIGN 06.3). `RustFS` states no `machine` form yet, so none.
+#[must_use]
+pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
+    match member {
+        Member::Postgres => &relational_database::postgres::PORTS,
+        Member::Valkey => &[valkey::PORT],
+        Member::Seaweedfs => &[object_storage::seaweedfs::S3],
+        Member::Rustfs => &[],
+        Member::Traefik => const { &[NonZero::new(80).unwrap(), NonZero::new(443).unwrap()] },
+    }
 }
 
 /// The major a member's instance holds, the first number of its pin's tag, and the one major a writer's `major` names until the catalog keeps an

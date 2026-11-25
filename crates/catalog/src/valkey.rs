@@ -11,6 +11,9 @@ use zirbana_types::{ExecProbe, Generated, Ready};
 
 use crate::{Machine, Server, Upload};
 
+/// Port a Valkey server listens on in its network.
+pub(crate) const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
+
 /// The server of a Valkey instance under the settings of its category (decisions 260, 262 to 264, and 493).
 ///
 /// Its ACL file holds the default user alone under the SHA-256 of its password and is owned by `valkey`, uid and gid 999 (valkey-container
@@ -24,7 +27,7 @@ pub(crate) fn machine(settings: &[&str], secrets: &BTreeMap<Generated, SecretStr
             command: NEVec::from(("valkey-server".to_owned(), arguments.collect())),
             env: BTreeMap::from([("VALKEYCLI_AUTH", password.clone())]),
             user: None,
-            port: const { NonZero::new(6379).unwrap() },
+            port: PORT,
             volume: Some("/data"),
             ready: Ready::Exec(ExecProbe { exec: nev!["valkey-cli".to_owned(), "-e".to_owned(), "ping".to_owned()], .. }),
             uploads: vec![Upload { path: ACL, uid: 999, gid: 999, bytes: format!("user default on #{} ~* &* +@all\n", hex::encode(Sha256::digest(password.expose_secret()))).into_bytes().into() }],

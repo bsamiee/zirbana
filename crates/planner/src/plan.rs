@@ -178,7 +178,7 @@ impl Plan {
                 let processes = processes.iter().map(|Run { process, on, keep: _ }| Row {
                     thing: Thing::Process,
                     name: Cow::Owned(format!("{}.{}", process.app.name, process.process)),
-                    said: Said::On(on.iter().map(|machine| machine.name.as_ref()).collect()),
+                    said: Said::On(on.keys().map(|machine| machine.name.as_ref()).collect()),
                 });
                 // No order of the resolver's is stated, so the rows take the order of their things, then of their names.
                 let mut placed = containers.chain(daemons).chain(instances).chain(processes).collect::<Vec<_>>();

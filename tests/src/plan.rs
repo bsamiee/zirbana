@@ -230,7 +230,8 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
 #[test]
 fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(
-        r#"{{"schema":"{}","backend":"studio","account":{{"secrets":{{"doppler.project":{{"name":"studio"}}}},"store":{{"backblaze.b2":{{"bucket":"studio-state"}}}},"network":"tailscale.tailnet"}},
+        r#"{{"schema":"{}","backend":"studio","account":{{"secrets":{{"doppler.project":{{"name":"studio"}}}},"store":{{"backblaze.b2":{{"bucket":"studio-state"}}}},"network":"tailscale.tailnet",
+        "zones":[{{"cloudflare.zone":{{"id":"zone:example.com"}}}}]}},
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"files":{{"bucket":{{}}}}}},
         "processes":{{"web":{{"port":3000}},"work":{{}}}}}}],
         "environments":[{{"id":"environment:production","on":"machine:web","forms":["cloudflare.r2"],
@@ -249,6 +250,7 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         "daemon sync: on web\n",
         "instance main: on box\n",
         "instance object-storage: at cloudflare.r2\n",
+        "instance reverse-proxy: on web\n",
         "process portfolio.web: on web\n",
         "process portfolio.work: on web\n",
     );
@@ -258,6 +260,7 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         { "thing": "daemon", "name": "sync", "on": ["web"] },
         { "thing": "instance", "name": "main", "on": ["box"] },
         { "thing": "instance", "name": "object-storage", "at": "cloudflare.r2" },
+        { "thing": "instance", "name": "reverse-proxy", "on": ["web"] },
         { "thing": "process", "name": "portfolio.web", "on": ["web"] },
         { "thing": "process", "name": "portfolio.work", "on": ["web"] },
     ] });

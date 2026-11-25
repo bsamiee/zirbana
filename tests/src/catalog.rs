@@ -11,7 +11,7 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Category, Member, image, major};
+use zirbana_catalog::{Category, Member, image, major, ports};
 use zirbana_document::Reference;
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved};
 use zirbana_types::{By, Field, Id, Key, Name, Os, Owner, Refusal, Subject};
@@ -135,6 +135,27 @@ fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] m
     Reference::try_new(pin)?;
     assert_eq!((pin.split_once(':').map(|(name, _)| name), major(member).map(NonZero::get)), (Some(repository), Ok(want)), "{member:?}: {pin}");
     Ok(())
+}
+
+/// DESIGN 06.3 and decision 524: the reverse proxy runs Traefik's own image of v3.8.0, its newest release (`research/resolver.md` 02.7), by
+/// digest from the GitHub Container Registry, where its project publishes it.
+#[test]
+fn reverse_proxy_runs_traefiks_own_image_by_digest() -> Result<(), Refusal> {
+    let pin = image(Member::Traefik);
+    Reference::try_new(pin)?;
+    assert_eq!(pin.split_once('@').map(|(tagged, _)| tagged), Some("ghcr.io/traefik/traefik:v3.8.0"), "{pin}");
+    Ok(())
+}
+
+/// Decision 528: an instance publishes the ports its member's servers listen on, PostgreSQL 5432 with `PgBouncer`'s 6432 (decisions 259 and 269),
+/// Valkey 6379 (decision 262), SeaweedFS's S3 8333 (decision 265), and a reverse proxy its entrypoints 80 and 443 (DESIGN 06.3).
+#[rstest]
+#[case::postgres(Member::Postgres, &[5432, 6432])]
+#[case::valkey(Member::Valkey, &[6379])]
+#[case::seaweedfs(Member::Seaweedfs, &[8333])]
+#[case::traefik(Member::Traefik, &[80, 443])]
+fn member_publishes_the_ports_its_servers_listen_on(#[case] member: Member, #[case] want: &[u16]) {
+    assert_eq!(ports(member).iter().map(|port| port.get()).collect::<Vec<_>>(), want, "{member:?}");
 }
 
 // --- [GOLDEN]

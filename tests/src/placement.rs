@@ -1,7 +1,7 @@
 //! The resolver over each named environment: the form each category takes, the machine each thing lands on, each default a writer leaves to
 //! what a thing is and where it runs, each route derived, and every refusal planning makes of them.
 
-use core::num::NonZero;
+use core::num::{NonZero, TryFromIntError};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
@@ -27,6 +27,8 @@ enum Failure {
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error(transparent)]
+    Count(#[from] TryFromIntError),
 }
 
 /// What a test returns: nothing, or the first fault of its own arrangement.
@@ -59,7 +61,14 @@ fn planned(text: &str) -> Result<Planned, serde_path_to_error::Error<serde_json:
                 Instance { category, shares, placed }
             })
             .collect::<Vec<_>>();
-        instances.sort_by(|one, other| (one.category, &one.placed.id).cmp(&(other.category, &other.placed.id)));
+        // Two derived instances of one category, a reverse proxy's on each of two machines among them, part by their machines.
+        instances.sort_by_cached_key(|Instance { category, shares: _, placed: Placed { id, form } }| {
+            let on = match form {
+                Form::Machine { member: _, on, keep: _ } => Some(on.clone()),
+                Form::Vendor(_) => None,
+            };
+            (*category, id.clone(), on)
+        });
         processes.sort_by(|one, other| one.process.cmp(&other.process));
         routes.sort_by_cached_key(|route| Subject::from(route));
         Placement { resources: Resources { containers, daemons, instances }, processes, routes }
@@ -80,6 +89,20 @@ fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
 
 /// A part self-hosted in a container, and an app process, are kept at boot, always (DESIGN 08.2 kept things 05 and 06).
 fn always() -> Result<Keep, Refusal> { kept(Start::Boot, Restart::Always) }
+
+/// Replicas of a process on each machine named, as a run holds them.
+fn spread(counts: &[(&str, u16)]) -> Result<BTreeMap<Id<{ Kind::Machine }>, NonZero<u16>>, Failure> {
+    counts.iter().map(|(machine, count)| Ok((Id { name: Name::try_new(*machine)? }, NonZero::try_from(*count)?))).collect()
+}
+
+/// The reverse proxy instance on a machine: Traefik, the category's default, derived and kept as a part is (DESIGN 06.3, decision 529).
+fn proxy(machine: &str) -> Result<Instance<Placed>, Refusal> {
+    Ok(Instance {
+        category: Category::ReverseProxy,
+        shares: Vec::new(),
+        placed: Placed { id: None, form: Form::Machine { member: Member::Traefik, on: Id { name: Name::try_new(machine)? }, keep: always()? } },
+    })
+}
 
 /// One environment placing these resources, processes, and routes.
 fn only(name: &str, resources: Resources<Id<{ Kind::Machine }>, Placed>, processes: Vec<Run>, routes: Vec<Route>) -> Result<Planned, Refusal> {
@@ -158,8 +181,9 @@ fn production_golden_is_refused_for_its_hosted_parts_and_its_unjoined_machines()
 }
 
 /// The production golden self-hosted on the account's private network: each thing on its own `on` or on `web`, a daemon under system scope
-/// starting at boot (DESIGN 08.3 row 03, open row 121), the queue `uploads` on `jobs`, whose `serves` names it, and `main` holding no share, `work` of
-/// `portfolio` on `box` by its place row, and the three routes as stated, since two zones derive none (SHAPE 03.5).
+/// starting at boot (DESIGN 08.3 row 03, open row 121), the queue `uploads` on `jobs`, whose `serves` names it, and `main` holding no share, both
+/// replicas of `work` of `portfolio` on `box` by its one place row (decision 527), the three routes as stated, since two zones derive none (SHAPE
+/// 03.5), and a reverse proxy of Traefik on `web` and on `box`, where those routes land (decision 529).
 #[test]
 fn production_golden_self_hosted_places_every_part_and_process() -> Outcome {
     let (web, on_box) = (Id { name: Name::try_new("web")? }, Id { name: Name::try_new("box")? });
@@ -192,18 +216,20 @@ fn production_golden_self_hosted_places_every_part_and_process() -> Outcome {
         Instance {
             category: Category::RelationalDatabase,
             shares: vec![Share { owner: Owner::Backend { name: Name::try_new("uploads")? }, kind: ShareKind::Queue }],
-            placed: Placed { id: Some(Id { name: Name::try_new("jobs")? }), form: Form::Machine { member: Member::Postgres, on: web.clone(), keep: always()? } },
+            placed: Placed { id: Some(Id { name: Name::try_new("jobs")? }), form: Form::Machine { member: Member::Postgres, on: web, keep: always()? } },
         },
         Instance {
             category: Category::RelationalDatabase,
             shares: Vec::new(),
-            placed: Placed { id: Some(Id { name: Name::try_new("main")? }), form: Form::Machine { member: Member::Postgres, on: on_box.clone(), keep: minute } },
+            placed: Placed { id: Some(Id { name: Name::try_new("main")? }), form: Form::Machine { member: Member::Postgres, on: on_box, keep: minute } },
         },
+        proxy("box")?,
+        proxy("web")?,
     ];
     let processes = vec![
-        Run { process: process("portfolio", "web")?, on: BTreeSet::from([web.clone()]), keep: always()? },
-        Run { process: process("portfolio", "work")?, on: BTreeSet::from([on_box]), keep: always()? },
-        Run { process: process("resize", "work")?, on: BTreeSet::from([web]), keep: always()? },
+        Run { process: process("portfolio", "web")?, on: spread(&[("web", 1)])?, keep: always()? },
+        Run { process: process("portfolio", "work")?, on: spread(&[("box", 2)])?, keep: always()? },
+        Run { process: process("resize", "work")?, on: spread(&[("web", 1)])?, keep: always()? },
     ];
     let (com, org) = (ZoneId { domain: Domain::try_new("example.com")? }, ZoneId { domain: Domain::try_new("example.org")? });
     let mut routes = vec![
@@ -316,7 +342,7 @@ fn process_keep_docker_cannot_honor_is_refused(#[case] web: &str, #[case] fields
 }
 
 /// SHAPE 03.5 and decision 40: a routed process on two machines is refused under `'machine'`, its route stated or derived from one zone and one
-/// port, and an unrouted one runs on both.
+/// port, and an unrouted one runs a replica on each (decision 527).
 #[rstest]
 #[case::stated_route("", r#","routes":[{"zone":"zone:example.com","target":{"app":"app:portfolio","process":"web"}}]"#, true)]
 #[case::derived_route(ZONE, "", true)]
@@ -324,13 +350,12 @@ fn process_keep_docker_cannot_honor_is_refused(#[case] web: &str, #[case] fields
 fn process_on_two_machines_is_refused_where_a_route_reaches_it(#[case] zones: &str, #[case] routes: &str, #[case] routed: bool) -> Outcome {
     let rows = r#","place":[{"process":{"app":"app:portfolio","process":"web"},"machine":"machine:web"},{"process":{"app":"app:portfolio","process":"web"},"machine":"machine:box"}]"#;
     let zones = if routes.is_empty() { zones.to_owned() } else { r#","zones":[{"cloudflare.zone":{"id":"zone:example.com"}},{"cloudflare.zone":{"id":"zone:example.org"}}]"#.to_owned() };
-    let text = document(&format!("{NETWORK}{zones}"), &portfolio(r#","processes":{"web":{"port":3000}}"#), &format!(r#"{TWO},"on":"machine:web"{rows}{routes}"#));
+    let text = document(&format!("{NETWORK}{zones}"), &portfolio(r#","processes":{"web":{"port":3000,"replicas":2}}"#), &format!(r#"{TWO},"on":"machine:web"{rows}{routes}"#));
     if routed {
         assert_planned_refuses(&text, &[unhonored(Subject::Process(process("portfolio", "web")?), Field::Place, By::Routed)], "decision 40");
     } else {
         let runs = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.processes).map(|run| (run.process, run.on)).collect::<Vec<_>>());
-        let both = BTreeSet::from([Id { name: Name::try_new("web")? }, Id { name: Name::try_new("box")? }]);
-        assert_eq!(runs, Ok(vec![(process("portfolio", "web")?, both)]), "decision 40, an unrouted process");
+        assert_eq!(runs, Ok(vec![(process("portfolio", "web")?, spread(&[("box", 1), ("web", 1)])?)]), "decision 40, an unrouted process");
     }
     Ok(())
 }
@@ -369,6 +394,123 @@ fn parts_and_processes_on_two_machines_need_the_accounts_network(#[case] network
     let text = document(network, &portfolio(r#","needs":{"db":{"postgres":{}}}"#), &format!(r#"{TWO},"on":"machine:web","instances":[{{"part":"postgres","id":"instance:main","on":"machine:box"}}]"#));
     let want = if refused { vec![unhonored(thing(Kind::Environment, "production")?, Field::Machines, By::NoNetwork)] } else { Vec::new() };
     assert_planned_refuses(&text, &want, "decision 44");
+    Ok(())
+}
+
+/// The process `work` of `portfolio`, of no port, with these fields, on `web` unless place rows name these machines, of `box`, `edge`, and `web`.
+fn worked(fields: &str, machines: &[&str]) -> String {
+    /// Machines `box`, `edge`, and `web`, owned, of an environment.
+    const THREE: &str = concat!(
+        r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:edge","capacity":{"ssh":{"host":"203.0.113.9"}}},"#,
+        r#"{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#
+    );
+    let rows = machines.iter().map(|machine| format!(r#"{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:{machine}"}}"#)).collect::<Vec<_>>().join(",");
+    document(NETWORK, &portfolio(&format!(r#","processes":{{"work":{{{fields}}}}}"#)), &format!(r#"{THREE},"on":"machine:web","place":[{rows}]"#))
+}
+
+/// Decision 527: under `'machine'` `replicas` is a process's total, each machine its place rows name taking that total divided by their count
+/// and the first machines by name one more for the remainder, in whichever order its rows are written, and with no row its environment's `on`
+/// takes them all, one where it states none (SHAPE 03.3).
+#[rstest]
+#[case::left_out_on_its_environments_machine("", &[], &[("web", 1)])]
+#[case::four_on_its_environments_machine(r#""replicas":4"#, &[], &[("web", 4)])]
+#[case::as_many_as_its_machines(r#""replicas":2"#, &["web", "box"], &[("box", 1), ("web", 1)])]
+#[case::one_left_over_two_machines(r#""replicas":3"#, &["web", "box"], &[("box", 2), ("web", 1)])]
+#[case::two_left_over_three_machines(r#""replicas":5"#, &["web", "edge", "box"], &[("box", 2), ("edge", 2), ("web", 1)])]
+#[case::one_left_over_three_machines(r#""replicas":7"#, &["edge", "web", "box"], &[("box", 3), ("edge", 2), ("web", 2)])]
+fn replicas_spread_as_a_total_over_the_machines_place_rows_name(#[case] fields: &str, #[case] machines: &[&str], #[case] want: &[(&str, u16)]) -> Outcome {
+    let runs = planned(&worked(fields, machines))?.map(|placed| placed.into_values().flat_map(|placement| placement.processes).map(|run| run.on).collect::<Vec<_>>());
+    assert_eq!(runs, Ok(vec![spread(want)?]), "replicas {fields} over {machines:?}");
+    Ok(())
+}
+
+/// Decision 527: `replicas` fewer than the machines a process's place rows name is refused by that process, its default of one among them.
+#[rstest]
+#[case::left_out_over_two_machines("", &["web", "box"])]
+#[case::two_over_three_machines(r#""replicas":2"#, &["web", "edge", "box"])]
+fn replicas_fewer_than_the_machines_place_rows_name_are_refused(#[case] fields: &str, #[case] machines: &[&str]) -> Outcome {
+    assert_planned_refuses(&worked(fields, machines), &[unhonored(Subject::Process(process("portfolio", "work")?), Field::Replicas, By::Fewer)], fields);
+    Ok(())
+}
+
+/// Decisions 529 and 530: a reverse proxy instance runs on each machine a route lands on, its target's, and on no other, and under `hosting:
+/// 'vendor'` the account's DNS vendor proxies each record in front of that same instance, which stays on its machine.
+#[rstest]
+#[case::no_route("", "", &[])]
+#[case::derived_route_to_a_process_on_its_environments_machine(ZONE, "", &["web"])]
+#[case::route_to_a_process_its_place_row_moves(ZONE, r#","place":[{"process":{"app":"app:portfolio","process":"web"},"machine":"machine:box"}]"#, &["box"])]
+#[case::routes_to_a_process_and_a_container_on_two_machines(ZONE, r#","routes":[{"zone":"zone:example.com","target":"container:search","subdomain":"search"}]"#, &["box", "web"])]
+#[case::under_vendor_hosting(ZONE, r#","hosting":"vendor""#, &["web"])]
+fn reverse_proxy_runs_on_each_machine_a_route_lands_on(#[case] zones: &str, #[case] fields: &str, #[case] machines: &[&str]) -> Outcome {
+    let search = r#","containers":[{"id":"container:search","image":"<image>","port":8080,"on":"machine:box"}]"#;
+    let text = document(&format!("{NETWORK}{zones}"), &portfolio(r#","processes":{"web":{"port":3000}}"#), &format!(r#"{TWO},"on":"machine:web"{search}{fields}"#));
+    let proxies = planned(&text)?.map(|placed| {
+        let instances = placed.into_values().flat_map(|placement| placement.resources.instances);
+        instances.filter(|instance| instance.category == Category::ReverseProxy).collect::<Vec<_>>()
+    });
+    assert_eq!(proxies, Ok(machines.iter().map(|machine| proxy(machine)).collect::<Result<Vec<_>, _>>()?), "zones: {zones}, fields: {fields}");
+    Ok(())
+}
+
+/// Decision 528: an app process publishes no host port, so two processes of one port share a machine, and a part a process on another machine
+/// reads, through its app's share or a queue its app passes, publishes each port of its member on its own machine's private address (decision
+/// 258), so two of one member there are refused as each port by both, PostgreSQL's 5432 and `PgBouncer`'s 6432 (decision 269), a derived one
+/// named by its share.
+#[rstest]
+#[case::two_processes_of_one_port_on_one_machine(r#","processes":{"web":{"port":3000}}"#, r#","processes":{"web":{"port":3000}}"#, r#","on":"machine:web""#, &[], || Ok(vec![]))]
+#[case::two_databases_on_one_machine_read_from_another(
+    r#","needs":{"db":{"postgres":{}}}"#,
+    r#","needs":{"db":{"postgres":{}}}"#,
+    r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:box"},{"part":"postgres","id":"instance:own","on":"machine:box","serves":["app:resize"]}]"#,
+    &[5432, 6432],
+    || Ok(vec![thing(Kind::Instance, "main")?, thing(Kind::Instance, "own")?])
+)]
+#[case::a_queue_and_a_database_on_one_machine_read_from_another(
+    r#","needs":{"inbox":{"queue":{"name":"uploads"}}}"#,
+    r#","needs":{"db":{"postgres":{}}}"#,
+    concat!(
+        r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:box","serves":[{"queue":{"name":"uploads"}}]},"#,
+        r#"{"part":"postgres","id":"instance:own","on":"machine:box","serves":["app:resize"]}]"#
+    ),
+    &[5432, 6432],
+    || Ok(vec![thing(Kind::Instance, "main")?, thing(Kind::Instance, "own")?])
+)]
+#[case::a_derived_database_beside_a_writers_read_from_another(
+    r#","needs":{"db":{"postgres":{}}},"processes":{"web":{}}"#,
+    r#","needs":{"db":{"postgres":{}}},"processes":{"web":{}}"#,
+    concat!(
+        r#","on":"machine:box","instances":[{"part":"postgres","id":"instance:own","serves":["app:resize"]}],"#,
+        r#""place":[{"process":{"app":"app:portfolio","process":"web"},"machine":"machine:web"},{"process":{"app":"app:resize","process":"web"},"machine":"machine:web"}]"#
+    ),
+    &[5432, 6432],
+    || Ok(vec![Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? }), thing(Kind::Instance, "own")?])
+)]
+#[case::two_databases_on_the_machine_that_reads_them(
+    r#","needs":{"db":{"postgres":{}}}"#,
+    r#","needs":{"db":{"postgres":{}}}"#,
+    r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:web"},{"part":"postgres","id":"instance:own","on":"machine:web","serves":["app:resize"]}]"#,
+    &[],
+    || Ok(vec![])
+)]
+#[case::one_database_on_each_machine(
+    r#","needs":{"db":{"postgres":{}}}"#,
+    r#","needs":{"db":{"postgres":{}}}"#,
+    r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:box"},{"part":"postgres","id":"instance:own","on":"machine:web","serves":["app:resize"]}]"#,
+    &[],
+    || Ok(vec![])
+)]
+fn two_holders_of_one_host_port_on_one_machine_are_refused_by_both(
+    #[case] portfolio_fields: &str,
+    #[case] resize: &str,
+    #[case] fields: &str,
+    #[case] ports: &[u16],
+    #[case] by: fn() -> Result<Vec<Subject>, Failure>,
+) -> Outcome {
+    let apps = [portfolio(portfolio_fields), format!(r#"{{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}}{resize}}}"#)].join(",");
+    let text = document(NETWORK, &apps, &format!("{TWO}{fields}"));
+    let (ports, by) = (ports.iter().map(|port| NonZero::try_from(*port)).collect::<Result<Vec<_>, _>>()?, by()?.into_iter().collect());
+    let want = NEBTreeSet::try_from_set(by).into_iter().flat_map(|by| ports.iter().map(move |port| Refusal::Duplicate { subject: Subject::Port(*port), by: by.clone() })).collect::<Vec<_>>();
+    assert_planned_refuses(&text, &want, fields);
     Ok(())
 }
 

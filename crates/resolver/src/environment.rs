@@ -1,5 +1,6 @@
 //! A named environment placed: the form each category takes, the machine each thing lands on, and each route, beside every refusal of them.
 
+use core::iter;
 use std::collections::BTreeSet;
 
 use nonempty_collections::{NEVec, nev};
@@ -8,8 +9,8 @@ use zirbana_document::{Document, Environment, Route, Scheduling, Scope};
 use zirbana_types::Supervisor::Systemd;
 use zirbana_types::{By, Field, Id, Kind, Refusal, Subject};
 
-use crate::parts::{Form, Placed, instances, requested};
-use crate::processes::{Run, processes};
+use crate::parts::{Form, Placed, collided, instances, requested};
+use crate::processes::{Run, processes, proxies};
 use crate::rules::kept;
 use crate::{Resources, membered, offered, runs};
 
@@ -24,7 +25,8 @@ pub struct Placement {
 /// Resolves one named environment of a document, and every refusal of it joined.
 ///
 /// It gives the form each category takes, the machine each thing lands on, each default its writer leaves to what a thing is and where it runs,
-/// and each route derived. A stated `'cluster'` is refused until the cluster step (decision 156), beside the rules that read no cluster:
+/// each route derived, and a reverse proxy instance on each machine a route lands on (decision 529), refusing two holders of one host port on
+/// one machine (decision 528). A stated `'cluster'` is refused until the cluster step (decision 156), beside the rules that read no cluster:
 /// `servers` it leaves out over several machines (decision 165), two forms or members of one category (decision 164), its requests, and its
 /// daemons, which stay units of systemd under a cluster (decision 37).
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
@@ -65,9 +67,11 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         Form::Machine { member: _, on, keep: _ } => Some(on),
         Form::Vendor(_) => None,
     });
-    let machines = parts.chain(processes.iter().flat_map(|run| &run.on)).collect::<BTreeSet<_>>();
+    let machines = parts.chain(processes.iter().flat_map(|run| run.on.keys())).collect::<BTreeSet<_>>();
     let unjoined = machines.len() > 1 && document.account.as_ref().is_none_or(|account| account.network.is_none());
     let unjoined = unjoined.then(|| Refusal::Unhonored { subject: within.clone(), field: Field::Machines, by: By::NoNetwork });
-    let refused = broken.chain(kept).chain(requested).chain(placing).chain(running).chain(unjoined).collect();
+    let collided = collided(&instances, &processes, &here);
+    let refused = broken.chain(kept).chain(requested).chain(placing).chain(running).chain(unjoined).chain(collided).collect();
+    let instances = iter::chain(instances, proxies(&routes, &processes, &containers)).collect();
     NEVec::try_from_vec(refused).map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes }), Err)
 }
