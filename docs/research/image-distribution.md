@@ -71,7 +71,11 @@ Build times, run:
 |  [06]   | Trial [12] for `research/phase-06-plan.md`, through `docker build`                         | 1 m 36 s, its `RUN` 66.7 s                 |
 
 - Neither image holds pgschema, which decision [355] builds from its tag with Go, or `pg_textsearch`, so the member image's own time is longer by those steps
-- Its `amd64` half under emulation failed at 6 minutes in `python3-psycopg2`'s install (`research/phase-06-plan.md` gap [04.1][07]), so no time from this Mac covers both platforms
+- Its `amd64` half under emulation, with every PGDG package pinned, built twice to one digest in 103 to 139 s on 2026-11-24, where a build before those pins failed at 6 minutes in `python3-psycopg2`'s install (`live-tests/tests/member_image_reaches_one_digest.rs`)
+- Quiet `/build` sends the head of its answer when the build ends, so a build from nothing passes the driver's 120 s limit of decision [397] under emulation and came within 30 s of it on arm64, and the trial's transport waits 600 s
+- Member image measured 263 MB compressed on arm64 where the stock image is 168 MB, about 95 MB of it new to a computer that holds `postgres:19`, with PostGIS and GDAL 232 MiB of the unpacked growth
+- Member image with every PGDG package pinned `=<version>` from `trixie-pgdg-archive` and Debian read from `snapshot.debian.org` at one date gave one digest on two builds within one day, 2026-11-24, `snapshot.debian.org` serving each build unthrottled, `amd64` under emulation included, and `ADD <git URL>?ref=<tag>&checksum=<commit>` of pgmq's repository gave one layer digest (`live-tests/tests/member_image_reaches_one_digest.rs`)
+- Graph-driver store refused a create by `sha256:<manifest digest>` and took `sha256:<config digest>` (decision [482])
 
 ## [03]-[WHAT_THE_ENGINE_READS]
 
@@ -216,11 +220,7 @@ How named projects publish an image to several registries and let a consumer bui
 
 ## [08]-[UNVERIFIED]
 
-- Unverified: a build of the member image with every PGDG package pinned `=<version>` from `trixie-pgdg-archive` and Debian read from `snapshot.debian.org` at one date, giving one digest on two days, settled by building section 02 row [09]'s Dockerfile so pinned on two days and comparing
-- Unverified: whether `snapshot.debian.org` serves 110 packages of one build without throttling, settled by that same build timed
-- Unverified: `amd64` reproducibility and time, settled by section 02 row [09] on a native `amd64` runner, then that digest against an emulated build's
-- Unverified: whether a create by `sha256:<digest>` works on the graph-driver store, where an image `Id` is its config digest, settled by a pull and a create on a Docker that runs `overlay2` without the containerd store
-- Unverified: whether `ADD <git URL>?ref=<tag>&checksum=<commit>` of pgmq's repository under `SOURCE_DATE_EPOCH` gives one layer digest on two builds, settled by two builds of that line
+- Unverified: one digest from builds on two different days, settled by a build on a later day compared with the pin
 - Unverified: whether Docker Hub counts a `GET` of an index as a pull beside each platform manifest; one live sequence fell by one at the first index `GET` and not on repeats
 - Unverified: GHCR's anonymous quota, which only third-party 429 bodies quote
 - Unverified: whether Docker-Sponsored Open Source accepts a personal namespace or only an organization's, settled by Docker's answer to an application
