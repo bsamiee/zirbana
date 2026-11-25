@@ -100,7 +100,7 @@ export default backend('<name>', {
 - `machine` takes a value its vendor's module produces, whose plan (`size`) and region (`region`) each complete from known names and accept any string
 - A machine a project already owns takes `ssh({ host, user })` in that place, as section 03.4 draws
 - A second machine is one more `machine(...)` line, and a hundred are a hundred lines of one form
-- A name a writer chooses is a lowercase letter, then lowercase letters, digits, and inner hyphens, 63 characters at most, since it becomes a host name, a unit name, and a label
+- A name a writer chooses is a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most, since it becomes a host name, a unit name, and a label
 - `network` of `account` names the private network machines join, the tailnet its credential owns
 - `network` is optional: with none, machines are reached at their public address
 - `secrets` of `account` names the secret store, which holds secret values, each vendor's credential, the root key of stored state, and the key of an owned machine
@@ -226,7 +226,7 @@ app('legacy', image('<registry>/legacy@sha256:<digest>'), {...});
 - `kv()` requests key-value data that is kept and never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
 - `kv()` data sits on a server of its own, so no stream and no cache shares its memory, and a write past its limit is refused and never evicts a kept key
 - `entry` of a process row is a file of app code inside the built app, and what that code does is section 05
-- `replicas` of a process row is how many copies run in total, with a default of one
+- `replicas` of a process row is how many copies run in total, with a default of one, and under `'machine'` of one per machine its `place` rows name
 - A process with no `port` receives the same connection values and no route
 - An app names no machine, vendor, port of a part, or credential
 - Leaving `processes` out declares one `web` process with no port, and no place row or route can name it
@@ -326,7 +326,7 @@ environment('fleet', {
 - `on` is a field of each thing an environment declares: an instance, a container, a daemon
 - An app names no machine, and an app process that runs elsewhere is one `place(process, machine)` row
 - The process of a `place` row prints as its app's identity and its name
-- Under `'machine'` replicas of a process spread evenly over the machines its `place` rows name, in name order, and fewer replicas than those machines are refused
+- Under `'machine'` replicas of a process spread evenly over the machines its `place` rows name, in name order, and a stated `replicas` fewer than those machines is refused
 - Replicas of a routed process on two machines are refused under `'machine'`
 - Parts and processes on two machines of one environment reach each other over the account's private network, and with no `network` such a placement is refused at planning
 - Under `'cluster'` an environment's `on` is refused, since the scheduler places what no row constrains

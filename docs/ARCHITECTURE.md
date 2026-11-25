@@ -119,7 +119,7 @@ Drivers make resources real. Each one reads a live system and changes it, and `p
 - Driver [01] reads an app's paths in `docker/context.rs`, "context" being Docker's word, and its build request holds the Dockerfile alone, since the builder fetches the snapshot with Git `[I]`
 - A pnpm or Cargo closure is read from the snapshot's manifests and lockfile, and a uv or .NET closure by that tool's own command in a container of that base, kept under the tree ids of those manifests `[I]`
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
-- Drivers implement the traits of procedures that `types` defines, against which each form of a catalog member writes its share procedure, backup, restore, and upgrade
+- Drivers implement the traits of procedures that `types` defines, against which each form of a catalog member writes its backup, restore, and upgrade, and hold each form's share procedure, chosen by a `match` over its member form with no trait (`DESIGN.md` decision [461])
 - A cluster driver joins this table at step [08] of section 08: it reaches K3s through the Kubernetes API, and cluster objects are its record
 - No cluster module exists before that step: the word sits in `types`, and a plan refuses it by name
 
@@ -482,7 +482,6 @@ flowchart BT
     drivers["drivers"] --> types
     drivers --> store
     drivers --> planner
-    drivers --> resolver
     drivers --> document
     codegen["codegen"] --> types
     cli["zirbana-cli, the binary"] --> resolver
@@ -495,7 +494,7 @@ flowchart BT
 ```
 
 - `zirbana-cli` uses every engine crate, and the diagram draws its direct edges to the top of each chain
-- The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
+- The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them, the share procedure excepted, which takes no trait (`DESIGN.md` decision [461]) `[R]`
 - `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` reach no crate that does I/O, directly or through another, which a test of the `tests` package checks over the resolved graph
 - A plan names a procedure as data, and `executor` looks it up
 - `planner` takes the resources `resolver` gives and live state as values
@@ -504,7 +503,7 @@ flowchart BT
 - `drivers` alone names `bollard`, beside the trials of `live-tests`
 - `executor` hands each change of the plan to `drivers` as the planner's own value, whose Docker bodies are `bollard`'s models by re-export, and `drivers` turns it into its calls
 - `codegen` reads the interface description for builders and one record per app for each app's file, so it names `types` alone
-- `xtask` derives the interface description: `xtask` uses `codegen` and `document`, which names each crate that owns option types
+- `xtask` derives the interface description: `xtask` uses `codegen`, `document`, which names each crate that owns option types, and `types`, whose `read` decodes a package's manifest
 - No worker crate uses an engine crate and the reverse, the `tests` package may use both, and `live-tests` alone uses a worker crate and `drivers`, so a store is tested on real Docker
 
 ### [06.4]-[RULES]
@@ -542,7 +541,7 @@ One catalog member is one implementation of one interface, which is what makes r
 - A member states its options, its image pin, and its forms
 - A form states its resources, readiness, share procedure, backup and restore, and upgrade
 - Options, pins, and resources are data that `resolver` reads
-- Share procedure, backup, restore, and upgrade are procedures: a form writes each as code against the traits of `types`, and a driver carries out each step
+- Share procedure, backup, restore, and upgrade are procedures: a form writes backup, restore, and upgrade as code against the traits of `types`, `drivers` holds each form's share procedure (`DESIGN.md` decision [461]), and a driver carries out each step
 - An option has an annotation of the forms that support it, which reaches each generated builder's doc comment and each refusal at planning
 - An embedded member states a volume, a path output, and a backup command alone
 - No cluster form file exists before step [08] of section 08
