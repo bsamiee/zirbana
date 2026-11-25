@@ -7,7 +7,8 @@ def align(block):
     n=len(rows[0])
     if any(len(r)!=n for r in rows): return block
     sep=rows[1]
-    w=[max(len(r[i]) for j,r in enumerate(rows) if j!=1) for i in range(n)]
+    # A separator holds a dash between its colons, so a column is three wide where centered and two where not.
+    w=[max(3 if sep[i].startswith(':') and sep[i].endswith(':') else 2,*(len(r[i]) for j,r in enumerate(rows) if j!=1)) for i in range(n)]
     out=[]
     for j,r in enumerate(rows):
         cs=[]

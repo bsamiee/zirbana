@@ -6,7 +6,8 @@ description = "Background work of any program: poll and complete on serialized m
 publish = false
 
 [lib]
-test = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
 
 [dependencies]
 croner.workspace = true

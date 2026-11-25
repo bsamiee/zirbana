@@ -5,9 +5,13 @@ edition.workspace = true
 description = "Names, identities, keep, lifetimes, measures, refusals, and the forms a document's values decode by"
 publish = false
 
+[lib]
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+
 [dependencies]
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["as_ref"] }
+derive_more = { workspace = true, features = ["as_ref", "from_str"] }
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 nutype.workspace = true

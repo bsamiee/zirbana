@@ -5,6 +5,12 @@ edition.workspace = true
 description = "One Cargo package; fixtures holds golden documents"
 publish = false
 
+[package.metadata.cargo-shear]
+ignored = ["proc-macro2"] # Read by no code, named for the `span-locations` feature the metrics test reads through `syn`
+
+[lib]
+doctest = false # No doc comment holds an example to run
+
 [dev-dependencies]
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
@@ -36,6 +42,3 @@ zirbana-types.workspace = true
 
 [lints]
 workspace = true
-
-[package.metadata.cargo-shear]
-ignored = ["proc-macro2"] # Read by no code, named for the `span-locations` feature the metrics test reads through `syn`

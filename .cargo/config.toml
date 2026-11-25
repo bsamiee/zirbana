@@ -8,7 +8,11 @@ fingerprint = "content"       # Freshness by checksum, which `-Zchecksum-freshne
 [env]
 DYLINT_RUSTFLAGS = "-Zflatten-format-args=no"
 
+[resolver]
+feature-unification = "workspace" # A build of one package takes the features the workspace's build unified, so an agent's `-p` check reuses the gate's units
+
 [unstable]
-checksum-freshness = true
-fine-grain-locking = true # Agents share one checkout, and a build locks its own units in place of the whole build folder
-gc                 = true
+checksum-freshness  = true
+feature-unification = true
+fine-grain-locking  = true # Agents share one checkout, and a build locks its own units in place of the whole build folder
+gc                  = true

@@ -1,6 +1,6 @@
 //! Tests of the workspace as one package: golden documents under `fixtures`, and the metrics of every crate.
 #![cfg(test)]
-#![feature(default_field_values)]
+#![feature(default_field_values, deref_patterns)]
 
 mod access;
 mod apps;

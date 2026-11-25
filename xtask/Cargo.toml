@@ -5,6 +5,9 @@ edition.workspace = true
 description = "Codegen and checks that need the Rust types"
 publish = false
 
+[lib]
+doctest = false # No doc comment holds an example to run
+
 [dependencies]
 zirbana-document.workspace = true
 zirbana-codegen.workspace = true

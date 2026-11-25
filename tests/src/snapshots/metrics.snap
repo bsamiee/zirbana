@@ -15,6 +15,7 @@ expression: members
     "aliases": 0,
     "functions": 21,
     "long_functions": 0,
+    "long_files": 0,
     "public": 3
   },
   "zirbana-catalog": {
@@ -29,6 +30,7 @@ expression: members
     "aliases": 0,
     "functions": 14,
     "long_functions": 0,
+    "long_files": 0,
     "public": 58
   },
   "zirbana-cli": {
@@ -43,6 +45,7 @@ expression: members
     "aliases": 0,
     "functions": 69,
     "long_functions": 4,
+    "long_files": 2,
     "public": 0
   },
   "zirbana-codegen": {
@@ -57,6 +60,7 @@ expression: members
     "aliases": 1,
     "functions": 78,
     "long_functions": 6,
+    "long_files": 3,
     "public": 10
   },
   "zirbana-document": {
@@ -71,6 +75,7 @@ expression: members
     "aliases": 0,
     "functions": 30,
     "long_functions": 1,
+    "long_files": 1,
     "public": 143
   },
   "zirbana-drivers": {
@@ -85,6 +90,7 @@ expression: members
     "aliases": 0,
     "functions": 47,
     "long_functions": 2,
+    "long_files": 0,
     "public": 44
   },
   "zirbana-executor": {
@@ -99,6 +105,7 @@ expression: members
     "aliases": 0,
     "functions": 1,
     "long_functions": 0,
+    "long_files": 0,
     "public": 1
   },
   "zirbana-live-tests": {
@@ -113,6 +120,7 @@ expression: members
     "aliases": 2,
     "functions": 229,
     "long_functions": 13,
+    "long_files": 3,
     "public": 0
   },
   "zirbana-planner": {
@@ -127,6 +135,7 @@ expression: members
     "aliases": 0,
     "functions": 73,
     "long_functions": 0,
+    "long_files": 0,
     "public": 121
   },
   "zirbana-providers": {
@@ -141,6 +150,7 @@ expression: members
     "aliases": 0,
     "functions": 0,
     "long_functions": 0,
+    "long_files": 0,
     "public": 21
   },
   "zirbana-resolver": {
@@ -155,6 +165,7 @@ expression: members
     "aliases": 1,
     "functions": 16,
     "long_functions": 0,
+    "long_files": 0,
     "public": 31
   },
   "zirbana-store": {
@@ -169,20 +180,22 @@ expression: members
     "aliases": 0,
     "functions": 6,
     "long_functions": 0,
+    "long_files": 0,
     "public": 28
   },
   "zirbana-tests": {
     "dependencies": 27,
     "files": 23,
-    "lines": 11265,
-    "wide_lines": 775,
-    "structs": 3,
-    "enums": 13,
-    "variants": 62,
+    "lines": 11359,
+    "wide_lines": 791,
+    "structs": 4,
+    "enums": 14,
+    "variants": 64,
     "traits": 0,
     "aliases": 8,
-    "functions": 670,
+    "functions": 679,
     "long_functions": 1,
+    "long_files": 12,
     "public": 0
   },
   "zirbana-types": {
@@ -197,6 +210,7 @@ expression: members
     "aliases": 1,
     "functions": 41,
     "long_functions": 0,
+    "long_files": 0,
     "public": 73
   },
   "zirbana-worker": {
@@ -211,6 +225,7 @@ expression: members
     "aliases": 0,
     "functions": 68,
     "long_functions": 0,
+    "long_files": 1,
     "public": 36
   }
 }

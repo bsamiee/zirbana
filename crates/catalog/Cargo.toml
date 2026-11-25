@@ -5,6 +5,10 @@ edition.workspace = true
 description = "One folder per category, one file per member until its second form; bases"
 publish = false
 
+[lib]
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+
 [dependencies]
 derive_more.workspace = true
 hex.workspace = true

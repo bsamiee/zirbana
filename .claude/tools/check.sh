@@ -17,17 +17,18 @@ done
 [ $prepare -eq 1 ] || [ ${#packages[@]} -gt 0 ] || { echo "check.sh: no package named after -p"; exit 2; }
 C=$S/agents/$name/check
 mkdir -p "$C"
-# Every file of the last run goes but the build folder, then HEAD, then the named paths as the project holds them now.
-find "$C" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+# Every file of the last run goes but the build folder and the two environments, then HEAD, then the named paths as the project holds them now.
+find "$C" -mindepth 1 -maxdepth 1 ! -name target ! -name .venv ! -name node_modules -exec rm -rf {} +
 git -C "$R" archive HEAD | tar -x -C "$C"
-for p in ${paths[@]+"${paths[@]}"}; do
-  if [ -e "$R/$p" ]; then mkdir -p "$C/$(dirname "$p")"; rsync -a --delete "$R/$p" "$C/$(dirname "$p")/"; else rm -rf "${C:?}/$p"; fi
+for p in ${paths[@]+"${paths[@]%/}"}; do # A trailing slash would make rsync lay the folder's contents over its parent, deleting its siblings there
+  if [ -e "$R/$p" ] || [ -L "$R/$p" ]; then mkdir -p "$C/$(dirname "$p")"; rsync -a --delete "$R/$p" "$C/$(dirname "$p")/"; else rm -rf "${C:?}/$p"; fi
 done
 if [ ! -d "$C/target" ]; then
   warm=$S/verify/target; [ -d "$warm" ] || warm=$R/target
   if [ -d "$warm" ]; then cp -c -R "$warm" "$C/target"; fi
 fi
-cd "$C" && mise trust -q . 2>/dev/null
+cd "$C" || exit 2
+mise trust -q . 2> /dev/null
 echo "[check] base $(git -C "$R" rev-parse --short HEAD), paths: ${paths[*]:-none}"
 if [ $prepare -eq 1 ]; then echo "[check] prepared $C"; exit 0; fi
 failed=0
@@ -37,15 +38,31 @@ ran() {
   tail -6 "$C/check.log"; echo "[check] exit=$code"
   [ $code -eq 0 ] || failed=1
 }
+flags=(); for p in "${packages[@]}"; do flags+=(-p "$p"); done
+# The engine's `emit` tests run each fixture's definition against the built declaring package and the Python environment, which the gate builds
+# before its tests, so this copy builds both as the gate does.
+case " ${packages[*]} " in
+  *" zirbana-cli "*)
+    ran pnpm install --frozen-lockfile --prefer-offline
+    ran pnpm exec tsc --build tests/fixtures
+    ran uv sync --directory packages/python/zirbana
+    ;;
+esac
 ran cargo fmt --all --check
-for p in "${packages[@]}"; do
-  ran cargo clippy -p "$p" --all-targets
-  ran cargo dylint --all -p "$p" --fail-on-no-libraries -- --all-targets
-  ran cargo doc -p "$p" --no-deps --document-private-items
-  ran cargo nextest run -p "$p" --no-tests pass -E 'not test(metrics_match_their_snapshot)'
-done
-# A manifest or a ban list among the paths brings the bans, as the gate runs them, and the generated files are compared always.
-case " ${paths[*]:-} " in *Cargo.toml*|*deny.toml*) ran cargo deny check -A unused-wrapper -A license-not-encountered ;; esac
+ran cargo clippy "${flags[@]}" --all-targets
+ran cargo dylint --all "${flags[@]}" --fail-on-no-libraries -- --lib --bins --tests
+ran cargo doc "${flags[@]}" --no-deps --document-private-items
+ran cargo nextest run "${flags[@]}" --no-tests pass -E 'not test(metrics_match_their_snapshot)'
+case " ${packages[*]} " in *" zirbana-worker "*) ran env RUSTFLAGS= cargo +stable check -p zirbana-worker --tests --config 'build.fingerprint="mtime"' ;; esac
+# A manifest, the lockfile, or a ban list among the paths brings the bans and the unused dependencies, as the gate runs them, and the
+# generated files are compared always.
+case " ${paths[*]:-} " in
+  *Cargo.toml* | *Cargo.lock* | *deny.toml*)
+    ran cargo deny check -D warnings
+    ran cargo shear --deny-warnings --check-test-targets --exclude zirbana-worker
+    ran cargo shear --deny-warnings -p zirbana-worker
+    ;;
+esac
 ran cargo xtask check
 # The build folder goes at the end: a clone costs under a minute, and a kept one cost the disk of every agent of a day.
 rm -rf "$C/target"

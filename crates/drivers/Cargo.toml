@@ -5,6 +5,10 @@ edition.workspace = true
 description = "Drivers make resources real: each one reads a live system, compares, and changes it"
 publish = false
 
+[lib]
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+
 [dependencies]
 bollard.workspace = true
 flate2.workspace = true

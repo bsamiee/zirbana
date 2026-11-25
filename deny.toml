@@ -1,15 +1,20 @@
+# --- [GRAPH] ----------------------------------------------------------------------------
+
+[graph]
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] # The targets of `rust-toolchain.toml`, so a crate of another platform alone, as a wasm32 `chrono`, fails no ban
+
 # --- [ADVISORIES] -----------------------------------------------------------------------
 
 [advisories]
-unsound = "all"
-yanked  = "deny"
+unmaintained = "all" # cargo-deny 0.22 reads the workspace's own crates alone by default
+unsound      = "all"
+yanked       = "deny"
 
 # --- [BANS] -----------------------------------------------------------------------------
-# Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate of the
-# workspace that may name the row's crate in its manifest, whether or not one does yet, so the gate allows
-# `unused-wrapper`; a row naming only its own crate refuses every dependent, and a row with none refuses the
-# crate outright. What the pure crates link through every edge, direct or not, is a test in
-# `tests/src/metrics.rs`, since `wrappers` reads direct edges alone.
+# Rows of `deny` state the edges of `docs/ARCHITECTURE.md` section 06.3 the workspace holds: `wrappers` lists each crate that names the
+# row's crate in its manifest, and the gate denies a wrapper no edge meets, so a new edge enters this file with its manifest row. A crate
+# no other may name, `xtask` and `zirbana-worker`, and what the pure crates link through every edge, direct or not, are tests in
+# `tests/src/metrics.rs`, since `wrappers` reads direct edges alone and an empty list refuses the crate outright.
 
 [bans]
 multiple-versions             = "deny"
@@ -21,22 +26,21 @@ skip                          = [ # One row per older release a dependency's mac
 ]
 wildcards                     = "deny"
 allow-wildcard-paths          = true
-workspace-dependencies        = { unused = "allow" } # Cargo's own `unused_workspace_dependencies` lint, denied in `Cargo.toml`, fails an unused row
+workspace-default-features    = "deny"
+workspace-dependencies        = { unused = "allow", duplicates = "deny", include-path-dependencies = true } # A member names each crate through its `[workspace.dependencies]` row once, and Cargo's own `unused_workspace_dependencies` lint, denied in `Cargo.toml`, fails an unused row
 std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
-    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver", "zirbana-tests"] },
+    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana-document", "zirbana-tests"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-store", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-store", wrappers = ["zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
-    { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
-    { crate = "zirbana-worker", wrappers = ["zirbana-tests", "zirbana-live-tests"] },
-    { crate = "xtask", wrappers = ["xtask"], reason = "Its library reaches engine crates, which no worker crate may" },
+    { crate = "zirbana-codegen", wrappers = ["xtask"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     # --- [REFUSED]
     { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },
@@ -55,15 +59,20 @@ deny                          = [
     { crate = "service-manager", reason = "It runs on the local host alone, loads through the legacy `launchctl load`, and reads no drift" },
     { crate = "git2", reason = "It runs no external filter, so a large-file-storage path stores wrongly" },
     { crate = "openssl-sys", reason = "rustls is the one TLS stack" },
+    { crate = "native-tls", reason = "rustls is the one TLS stack" },
+    { crate = "ring", reason = "aws-lc-rs is the one provider of rustls, and ring pulls a second windows-sys" },
+    { crate = "rustls-graviola", reason = "graviola panics on an x86_64 CPU without adx, aes, avx, avx2, bmi1, and pclmulqdq" },
     { crate = "reqwest", reason = "hyper is the one HTTP client" },
     { crate = "ureq", reason = "hyper is the one HTTP client" },
     { crate = "isahc", reason = "hyper is the one HTTP client" },
+    { crate = "async-std", reason = "tokio is the one async runtime" },
+    { crate = "smol", reason = "tokio is the one async runtime" },
 ]
 
 # --- [LICENSES] -------------------------------------------------------------------------
 
 [licenses]
-allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "MPL-2.0", "Unicode-3.0", "Zlib"]
+allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
 private = { ignore = true }
 
 # --- [SOURCES] --------------------------------------------------------------------------

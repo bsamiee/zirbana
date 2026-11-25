@@ -5,6 +5,10 @@ edition.workspace = true
 description = "Everything stored: the file form of `local`, one record per backend in the engine's folder"
 publish = false
 
+[lib]
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+
 [dependencies]
 fs-err.workspace = true
 hex.workspace = true

@@ -1,10 +1,18 @@
 [tools]
-node = "26.13.1"
-pnpm = "12.23.0"
-python = "3.15.2"
-uv = "0.13.9"
-dotnet = "11.0.100"
-zig = "0.17.1" # C compiler of each musl build, which aws-lc-sys needs
+node                         = "26.13.1"
+pnpm                         = "12.23.0"
+python                       = "3.15.2"
+uv                           = "0.13.10"
+dotnet                       = "11.0.100"
+zig                          = "0.17.1"  # C compiler of each musl build, which aws-lc-sys needs
+cargo-deny                   = "0.22.1"
+cargo-insta                  = "1.49.0"
+cargo-nextest                = "0.9.152"
+"github:Boshen/cargo-shear"  = "1.14.1"
+"github:trailofbits/dylint"  = "6.4.0"  # `cargo-dylint` and `dylint-link`
+"cargo:cargo-mutants"        = "27.1.0" # Built from its crate, since its releases hold no build for an arm64 Mac
+shellcheck                   = "0.11.0"
+tombi                        = "1.11.3"
 
 [env]
 _.path = ["{{env.HOME}}/.cargo/bin"] # rustup's own cargo ahead of mise's shim, which fails inside the Git checkout of the lint library and reads no `rust-toolchain.toml`
@@ -22,17 +30,22 @@ description = "Write uv.lock of the Python workspace"
 run = "uv lock"
 
 [tasks.gate]
-description = "Every check a change passes before it lands: format, clippy, the shared lint library, docs, bans, stale generated files and versions, TypeScript, Python, and tests with the census"
+description = "Every check a change passes before it lands: format, clippy, the shared lint library, docs, bans, unused dependencies, stale generated files and versions, scripts, TOML, TypeScript, Python, and tests with the census"
 run = [
     "cargo fmt --all --check",
-    "cargo clippy --workspace --all-targets --all-features",
-    "cargo dylint --all --workspace --fail-on-no-libraries -- --all-features", # Without the flag dylint exits 0 when no library loads, and every custom lint passes unrun; arguments after `--` reach `cargo check`
-    "cargo doc --workspace --all-features --no-deps --document-private-items",
-    "cargo deny check -A unused-wrapper -A license-not-encountered",
+    "cargo clippy --workspace --all-targets",
+    "cargo dylint --all --workspace --fail-on-no-libraries -- --lib --bins --tests", # Without the flag dylint exits 0 when no library loads, and every custom lint passes unrun; arguments after `--` reach `cargo check`, where `--all-targets` would check each library's harness that `test = false` leaves unbuilt
+    "cargo doc --workspace --no-deps --document-private-items",
+    "cargo deny check -D warnings", # A wrapper or a license no crate meets is a warning of its own, so every row states an edge or a license the graph holds
+    "cargo shear --deny-warnings --check-test-targets --exclude zirbana-worker", # A dependency no target reads, `[dev-dependencies]` included, which Cargo's own lint leaves unread, and a library harness that holds no test or hides one
+    "cargo shear --deny-warnings -p zirbana-worker", # The worker apart, since the `cfg_attr(all(test, ...))` of `crates/worker/src/decisions.rs` reads as a test to `--check-test-targets`
     "cargo xtask check",
+    "shellcheck -s bash -S style .claude/tools/*.sh",
+    "tombi lint", # Each TOML file against its schema: a key Cargo, uv, or a tool does not read, a value of the wrong type, and tables out of order
     "pnpm install --frozen-lockfile",
     "pnpm exec tsc --build tests/fixtures", # Type-checks the fixtures and builds the declaring package they import, which the golden tests run
+    "uv run --directory packages/python/zirbana ruff check",
     "uv run --directory packages/python/zirbana pytest", # Runs each fixture's Python definition against its golden document, and ty over the package and every definition
-    "RUSTFLAGS= cargo +stable check -p zirbana-worker --tests --config 'build.fingerprint=\"mtime\"'", # Decision 504: a consumer's app builds the worker on stable Rust; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, --tests leaves out the library's empty harness, and the fingerprint setting silences stable's warnings on the unstable key
-    "cargo nextest run --workspace",
+    "RUSTFLAGS= cargo +stable check -p zirbana-worker --tests --config 'build.fingerprint=\"mtime\"'", # Decision 504: a consumer's app builds the worker on stable Rust; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, --tests leaves out the library's empty harness, and the fingerprint setting silences stable's warnings on the unstable key, where stable still names the nightly `resolver.feature-unification` it ignores
+    "cargo insta test --workspace --test-runner nextest --check --unreferenced reject --disable-nextest-doctest", # A changed, pending, or orphaned snapshot fails, and `--check` holds `INSTA_UPDATE` at `no`; doctests stay out, as under nextest alone
 ]

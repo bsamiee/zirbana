@@ -10,7 +10,7 @@ requires-python = ">=3.15"
 dynamic = ["version"]
 
 [dependency-groups]
-dev = ["pytest>=9.2.0", "ty>=0.0.109"]
+dev = ["pytest>=9.2.0", "ruff>=0.17.6", "ty>=0.0.109"]
 
 [tool.maturin]
 bindings = "bin"
@@ -19,3 +19,13 @@ python-source = "python"
 
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "../../../Cargo.toml" }] # The workspace version, which maturin builds into the package's metadata and `version` reads
+
+[tool.pytest]
+strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
+
+[tool.ruff]
+line-length    = 200
+extend-exclude = ["python/zirbana/_generated"] # The builders `crates/codegen` writes, whose form its golden tests hold
+
+[tool.ruff.lint.per-file-ignores]
+"python/zirbana/definition.py" = ["BLE001", "S102"] # The runner executes the definition's source and reports any throw of it as `python backend.py` reports it

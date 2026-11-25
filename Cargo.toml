@@ -39,7 +39,7 @@ clap-verbosity-flag = { version = "3.0.4", default-features = false, features = 
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["display", "from_str"] } # The words of a fieldless enum, printed and read
+derive_more = { version = "2.1.1", default-features = false, features = ["display"] } # The words of a fieldless enum, printed
 heck        = { version = "0.5.0", default-features = false }                                    # Variable names from keys: upper case with an underscore at each word boundary
 
 # --- [SECRETS]
@@ -60,7 +60,7 @@ genco = { version = "0.20.1", default-features = false, features = ["alloc"] } #
 
 # --- [NEWTYPES]
 
-nutype = { version = "0.8.0", default-features = false, features = ["derive_unchecked", "serde"] } # Checked values whose constructor is their one way in, decoded through their own `FromStr` where nutype appends text
+nutype = { version = "0.8.0", default-features = false, features = ["derive_unchecked"] } # Checked values whose constructor is their one way in, decoded through their own `FromStr` where nutype appends text
 
 # --- [COLLECTIONS]
 
@@ -70,7 +70,7 @@ nonempty-collections = { version = "1.4.0", default-features = false, features =
 
 # --- [TIME_AND_SIZE]
 
-bytesize = { version = "2.7.0", default-features = false, features = ["std"] }          # Sizes a document writes as text with a unit, SI and IEC
+bytesize = { version = "2.7.0", default-features = false }                              # Sizes a document writes as text with a unit, SI and IEC
 croner   = { version = "5.0.0", default-features = false, features = ["jiff"] }         # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
 jiff     = { version = "1.0.2", default-features = false, features = ["std"] }          # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 
@@ -143,7 +143,7 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] } # Wo
 
 # --- [TESTING]
 
-insta  = { version = "1.49.0", default-features = false, features = ["json"] } # Golden documents and the census as committed snapshots
+insta  = { version = "1.49.0", default-features = false, features = ["json"] } # The census as a committed snapshot, where golden documents are JSON a person wrote
 proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
 tempfile = { version = "3.27.0", default-features = false } # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into (decision 517)
@@ -196,6 +196,7 @@ multiple_unsafe_ops_per_block = "deny" # Unsafe operations sharing one `unsafe` 
 panic                         = "deny" # `panic!` calls, expected failures use the result type
 todo                          = "deny" # `todo!` placeholders, work runs to completion
 undocumented_unsafe_blocks    = "deny" # `unsafe` blocks without a `// SAFETY:` comment in a crate allowing `unsafe_code`
+unnecessary_safety_comment    = "deny" # `// SAFETY:` comments on safe code, each one stands over an `unsafe` block
 unimplemented                 = "deny" # `unimplemented!` placeholders, work runs to completion
 unreachable                   = "deny" # `unreachable!` calls, invalid states stay unrepresentable at construction
 unwrap_used                   = "deny" # `unwrap` on `Option` and `Result`, consumers compose without unwrapping
