@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools as _;
 use zirbana_document::{CommandLine, Daemon, Limits, Logs, Scope};
 use zirbana_resolver::Keep;
 use zirbana_types::{Attempts, Os, Ready, Restart, Size, Start, Stop};
@@ -50,7 +51,7 @@ pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iter
             }
             .to_owned(),
         ),
-        Some(format!("ExecStart={}", line.collect::<Vec<_>>().join(" "))),
+        Some(format!("ExecStart={}", line.format(" "))),
         Some(format!("EnvironmentFile={}", raw(environment)?)),
         Some(format!("WorkingDirectory={}", raw(cwd)?)),
         user.as_deref().map(raw).transpose()?.map(|user| format!("User={user}")),
@@ -71,8 +72,8 @@ pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iter
         Start::Manual => String::new(),
         Start::Boot | Start::Login => format!("\n[Install]\nWantedBy={}\n", target(*scope)),
     };
-    let unit = ordered.chain([limited]).collect::<Vec<_>>().join("\n");
-    Ok(format!("[Unit]\n{unit}\n\n[Service]\n{}\n{installed}\n[{SECTION}]\n{KEY}={limit}\n", service.into_iter().flatten().collect::<Vec<_>>().join("\n")))
+    let (unit, service) = (ordered.chain([limited]).format("\n"), service.into_iter().flatten().format("\n"));
+    Ok(format!("[Unit]\n{unit}\n\n[Service]\n{service}\n{installed}\n[{SECTION}]\n{KEY}={limit}\n"))
 }
 
 /// The section of a unit, which systemd ignores whole as its name opens with `X-`, and its key that holds the size in bytes the log rotates past
@@ -81,10 +82,19 @@ const SECTION: &str = "X-Zirbana";
 const KEY: &str = "LogsMaxSize";
 
 /// The size a unit's section of the limit holds under its key, none where it holds no count above zero there.
+///
+/// systemd reads a section its unit names twice as one, and the last assignment of a key as its value, so the key's last line under any header
+/// of the section decides.
 #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
 pub(super) fn limit(text: &str) -> Option<Size> {
-    let section = text.lines().skip_while(|line| line.trim().strip_prefix('[').and_then(|line| line.strip_suffix(']')) != Some(SECTION)).skip(1);
-    section.take_while(|line| !line.trim_start().starts_with('[')).find_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == KEY)?.1.trim().parse().ok().map(Size))
+    let lines = text.lines().map(str::trim).scan(false, |within, line| match line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+        Some(section) => {
+            *within = section == SECTION;
+            Some(None)
+        }
+        None => Some(within.then_some(line)),
+    });
+    lines.flatten().filter_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == KEY)).last()?.1.trim().parse().ok().map(Size)
 }
 
 /// The environment file of a daemon: each variable with the `PATH` of decision 232 where it states none, in byte order of names, a value bare
@@ -115,6 +125,9 @@ pub(super) fn timer(program: &str) -> [(&'static str, String); 2] {
         ("service", format!("[Service]\nType=oneshot\nExecStart={} tend\nNice=1\nIOSchedulingClass=idle\n", word(program, false))),
     ]
 }
+
+/// Whether a unit's text names `program` as the first word of its `ExecStart=`, as [`word`] writes it.
+pub(super) fn names(text: &str, program: &str) -> bool { text.contains(&word(program, false)) }
 
 /// The target a unit of a scope is wanted by: `default.target` of a user's manager, and `multi-user.target` of the system's.
 const fn target(scope: Scope) -> &'static str {

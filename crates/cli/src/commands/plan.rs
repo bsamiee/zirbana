@@ -26,7 +26,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
-use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, located, own, prefixed, timer};
+use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, located, own, path, prefixed, timer};
 use zirbana_resolver::{Keep, Resources, placed, resolved};
 use zirbana_types::{Name, Os};
 
@@ -49,7 +49,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
     } else {
         let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
         runtime()?.block_on(async {
-            let found = supervisor::found(SYSTEM, &stated).await?;
+            let found = supervisor::found(path(SYSTEM), &stated).await?;
             let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
             let guest = needed(&document, host, !containers.is_empty()).await?;
             // Docker answers where the guest runs, or on Linux where its socket is, since a plan installs and starts nothing, and a backend of no

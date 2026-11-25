@@ -9,6 +9,7 @@ mod systemd;
 
 use core::num::{NonZero, ParseIntError};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -136,14 +137,14 @@ pub const fn path(os: Os) -> &'static str {
 
 /// Each daemon with the unqualified program its host holds written from `/` (decisions 232, 419, and 441).
 ///
-/// `found` holds each such program the driver found along [`path`], by its name, with its path.
-/// A program from `/` and one of an uploaded binary stay as written, and an unqualified one `found` lacks is refused as `Unresolved`, naming the
-/// daemon, the program, and `local`, beside every other refusal of the daemons.
-pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<String, String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
+/// `found` holds each such program the driver found along [`path`] for the scope of a daemon that names it, by that scope and its name, with its
+/// path. A program from `/` and one of an uploaded binary stay as written, and an unqualified one `found` lacks is refused as `Unresolved`,
+/// naming the daemon, the program, and `local`, beside every other refusal of the daemons.
+pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
     let (located, refused): (Vec<_>, Vec<_>) = daemons
         .into_iter()
         .map(|daemon| match (&daemon.command.program, &daemon.binary) {
-            (Program::Bare(program), Binary::Present) => match found.get(program) {
+            (Program::Bare(program), Binary::Present) => match found.get(&(daemon.scope, program.clone())) {
                 Some(path) => Ok(Daemon { command: CommandLine { program: Program::Absolute(path.clone()), ..daemon.command }, ..daemon }),
                 None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.clone()), within: Box::new(Subject::Local) }),
             },
@@ -159,7 +160,7 @@ pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<String, Strin
 /// command removes (section 08.2 row 01).
 #[must_use]
 pub fn disabled(printed: &str, label: &str) -> bool {
-    printed.lines().any(|line| line.trim_start().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
+    printed.lines().any(|line| line.trim().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
 }
 
 /// The status of a job from what its supervisor printed and its exit, `name` being the label or the unit's daemon.
@@ -300,15 +301,25 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
     }
 }
 
-/// The size in bytes a daemon's log rotates past, as its own supervisor file holds it: a key of a property list on a Mac and of a unit on Linux,
-/// which each module writes and reads by one name (decision 485). A file that holds none, as an environment file, a timer's, or one an engine
-/// before that decision wrote, gives none.
+/// The size in bytes a daemon's log rotates past, as its own supervisor file at `path` holds it: a key of a property list on a Mac and of a unit
+/// on Linux, which each module writes and reads by one name (decision 485). Any other file, as an environment file whose variable holds that
+/// key's text (decision 384), and one that holds none, as a timer's or one an engine before that decision wrote, gives none.
 #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
-pub(crate) fn limit(os: Os, bytes: &[u8]) -> Option<Size> {
-    match os {
-        Os::Macos => launchd::limit(bytes),
-        Os::Linux => systemd::limit(core::str::from_utf8(bytes).ok()?),
+pub(crate) fn limit(os: Os, path: &Path, bytes: &[u8]) -> Option<Size> {
+    match (os, path.extension().and_then(OsStr::to_str)) {
+        (Os::Macos, Some("plist")) => launchd::limit(bytes),
+        (Os::Linux, Some("service")) => systemd::limit(core::str::from_utf8(bytes).ok()?),
+        (Os::Macos | Os::Linux, _) => None,
     }
+}
+
+/// Whether a supervisor's file names `program` as its writer writes a program, which a sweep finds an own copy by: as XML text on a Mac
+/// (decision 230) and as the first word of `ExecStart=` on Linux (decision 384), a file that is no UTF-8 naming none.
+pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
+    core::str::from_utf8(bytes).is_ok_and(|text| match os {
+        Os::Macos => launchd::names(text, program),
+        Os::Linux => systemd::names(text, program),
+    })
 }
 
 /// The word of the `tend` timer, whose name [`own`] gives on every host, its label on a Mac and its units' name on Linux.

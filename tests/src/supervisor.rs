@@ -30,9 +30,10 @@
 //! - Changes of names in byte order of names
 //!
 //! What each program is, by where it comes from (decisions 232, 383, 419, and 441), through `located(daemons, found)`, which takes the first
-//! executable file of each unqualified program along its supervisor's `PATH` that the driver found, by the program's name:
+//! file of each unqualified program along its supervisor's `PATH` that the driver found its scope runs, by that scope and the program's name:
 //! - One from `/` is written as stated, and an unqualified one present on its host as the path `found` holds for it
-//! - An unqualified one `found` lacks is refused as `Unresolved`, naming the daemon, the program, and `local`, every refusal of one pass at once
+//! - An unqualified one `found` lacks for the daemon's own scope is refused as `Unresolved`, naming the daemon, the program, and `local`, every
+//!   refusal of one pass at once
 //! - One whose `binary` uploads a file is that file in the engine's `daemons` folder of its scope, `daemons/<name>/<file>` of decision 239
 //!
 //! `disabled(printed, label)` reads what `launchctl print-disabled <domain>` printed: whether launchd's database of overrides holds the label
@@ -44,7 +45,9 @@
 use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf8Error;
 
@@ -194,11 +197,8 @@ fn golden_document_renders_its_golden_unit_and_environment_file(#[files("fixture
 #[case::ready_on_a_command(r#","keep":{"ready":{"exec":["/opt/sync/sync","--check"]}}"#, &[])]
 // launchd sends `TERM` then `KILL` alone, and no key states a signal (DESIGN 08.2[05]).
 #[case::stop_signal_stated(r#","keep":{"stop":{"signal":"TERM"}}"#, &[])]
-// `stop.within` rounded up to whole seconds, a day counting 24 hours (DESIGN [220]).
-#[case::stop_within_one_nanosecond(r#","keep":{"stop":{"within":"1ns"}}"#, &[("<integer>10</integer>", "<integer>1</integer>")])]
-#[case::stop_within_one_second(r#","keep":{"stop":{"within":"1s"}}"#, &[("<integer>10</integer>", "<integer>1</integer>")])]
+// `stop.within` in whole seconds rounded up (DESIGN [220]), as `tests/src/local.rs` reads each boundary of it.
 #[case::stop_within_a_second_and_a_nanosecond(r#","keep":{"stop":{"within":"1s 1ns"}}"#, &[("<integer>10</integer>", "<integer>2</integer>")])]
-#[case::stop_within_a_day(r#","keep":{"stop":{"within":"1d"}}"#, &[("<integer>10</integer>", "<integer>86400</integer>")])]
 #[case::one_open_file(
     r#","limits":{"files":1}"#,
     &[
@@ -295,11 +295,8 @@ fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home
 #[case::ready_on_a_port(r#","keep":{"ready":{"tcp":9100,"within":"30s"}}"#, &[])]
 #[case::ready_on_a_path(r#","keep":{"ready":{"http":":9100/metrics"}}"#, &[])]
 #[case::ready_on_a_command(r#","keep":{"ready":{"exec":["/opt/sync/sync","--check"]}}"#, &[])]
-// `stop.within` rounded up to whole seconds, a day counting 24 hours (DESIGN [220]).
-#[case::stop_within_one_nanosecond(r#","keep":{"stop":{"within":"1ns"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=1")])]
-#[case::stop_within_one_second(r#","keep":{"stop":{"within":"1s"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=1")])]
+// `stop.within` in whole seconds rounded up (DESIGN [220]), as `tests/src/local.rs` reads each boundary of it.
 #[case::stop_within_a_second_and_a_nanosecond(r#","keep":{"stop":{"within":"1s 1ns"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=2")])]
-#[case::stop_within_a_day(r#","keep":{"stop":{"within":"1d"}}"#, &[("TimeoutStopSec=10", "TimeoutStopSec=86400")])]
 // 8 GiB is 8 × 1024³ bytes, past `u32::MAX`, and 100 MB is 100 × 1000² bytes, where systemd's own `M` is 1024² (DESIGN [382]).
 #[case::memory_past_four_gibibytes(r#","limits":{"memory":"8GiB"}"#, &[("Type=exec", "Type=exec\nMemoryMax=8589934592")])]
 #[case::memory_in_decimal_units(r#","limits":{"memory":"100 MB"}"#, &[("Type=exec", "Type=exec\nMemoryMax=100000000")])]
@@ -375,6 +372,7 @@ fn daemon_after_others_orders_and_wants_each_unit(#[case] after: &str, #[case] o
     Ok(())
 }
 
+/// Every path of the unit sits under its home, `%` doubled in each, since systemd expands specifiers in every path it reads (DESIGN [384]).
 #[test]
 fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Result<(), Failure> {
     let document = golden(
@@ -387,16 +385,16 @@ fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Res
         LINUX_BARE,
         &[
             ("[Unit]\n", "[Unit]\nAfter=zirbana.search-tools.home.net.service\nWants=zirbana.search-tools.home.net.service\n"),
-            ("EnvironmentFile=/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env", "EnvironmentFile=/home/ops/.zirbana/daemons/zirbana.search-tools.home.exporter.env"),
-            ("WorkingDirectory=/home/dev/.zirbana", "WorkingDirectory=/home/ops/.zirbana"),
-            ("StandardOutput=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log", "StandardOutput=append:/home/ops/.zirbana/logs/zirbana.search-tools.home.exporter.log"),
-            ("StandardError=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log", "StandardError=append:/home/ops/.zirbana/logs/zirbana.search-tools.home.exporter.log"),
+            ("EnvironmentFile=/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env", "EnvironmentFile=/home/ops%%1/.zirbana/daemons/zirbana.search-tools.home.exporter.env"),
+            ("WorkingDirectory=/home/dev/.zirbana", "WorkingDirectory=/home/ops%%1/.zirbana"),
+            ("StandardOutput=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log", "StandardOutput=append:/home/ops%%1/.zirbana/logs/zirbana.search-tools.home.exporter.log"),
+            ("StandardError=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log", "StandardError=append:/home/ops%%1/.zirbana/logs/zirbana.search-tools.home.exporter.log"),
         ],
     )?;
-    let paths = ["/home/ops/.config/systemd/user/zirbana.search-tools.home.exporter.service", "/home/ops/.zirbana/daemons/zirbana.search-tools.home.exporter.env"].map(PathBuf::from);
-    let [(unit, service), (variables, environment)] = <[_; 2]>::try_from(texts(&document, Os::Linux, "exporter", "home", "/home/ops")?).map_err(|files| Failure::Count(files.len()))?;
-    assert_eq!([unit, variables], paths, "DESIGN 08.3[03], [239]: the unit and its environment file of search-tools, home, exporter under /home/ops");
-    assert_eq!(sections(&service), sections(&want), "DESIGN 08.4[01], [236], [239]: search-tools, home, exporter, /home/ops");
+    let paths = ["/home/ops%1/.config/systemd/user/zirbana.search-tools.home.exporter.service", "/home/ops%1/.zirbana/daemons/zirbana.search-tools.home.exporter.env"].map(PathBuf::from);
+    let [(unit, service), (variables, environment)] = <[_; 2]>::try_from(texts(&document, Os::Linux, "exporter", "home", "/home/ops%1")?).map_err(|files| Failure::Count(files.len()))?;
+    assert_eq!([unit, variables], paths, "DESIGN 08.3[03], [239]: the unit and its environment file of search-tools, home, exporter under /home/ops%1");
+    assert_eq!(sections(&service), sections(&want), "DESIGN 08.4[01], [236], [239], [384]: search-tools, home, exporter, /home/ops%1");
     assert_eq!(environment, LINUX_BARE_ENVIRONMENT, "environment file of search-tools, home, exporter");
     Ok(())
 }
@@ -423,13 +421,25 @@ fn command_becomes_exec_start_in_its_order(#[case] command: &str, #[case] line: 
     Ok(())
 }
 
-/// A path or a user systemd reads whole, holding a line break that would end its line and begin another directive, fails the unit.
+/// A path or a user systemd reads whole, holding a line break that would end its line and begin another directive, fails the unit: a stated
+/// folder or user, and a home under which the environment file and the log sit, with the folder stated so the home reaches those two alone.
 #[rstest]
-#[case::folder(r#","cwd":"/srv/a\nExecStartPre=/bin/false""#)]
-#[case::folder_with_a_carriage_return(r#","cwd":"/srv/a\rb""#)]
-#[case::user(r#","scope":"system","user":"backup\nUser=root""#)]
-fn path_or_user_holding_a_line_break_fails_its_unit(#[case] fields: &str) -> Result<(), Failure> {
-    assert_matches!(unit_of(&sync(fields)?), Err(Failure::Io(error)) if error.kind() == io::ErrorKind::InvalidInput, "fields: {fields}");
+#[case::folder(r#","cwd":"/srv/a\nExecStartPre=/bin/false""#, LINUX_HOME)]
+#[case::folder_with_a_carriage_return(r#","cwd":"/srv/a\rb""#, LINUX_HOME)]
+#[case::user(r#","scope":"system","user":"backup\nUser=root""#, LINUX_HOME)]
+#[case::home(r#","cwd":"/srv/sync""#, "/home/a\nExecStartPre=/bin/false")]
+fn path_or_user_holding_a_line_break_fails_its_unit(#[case] fields: &str, #[case] home: &str) -> Result<(), Failure> {
+    assert_matches!(texts(&sync(fields)?, Os::Linux, "sync", "local", home), Err(Failure::Io(error)) if error.kind() == io::ErrorKind::InvalidInput, "fields: {fields}, home: {home:?}");
+    Ok(())
+}
+
+/// A home that is no UTF-8 fails a daemon's files and the timer's, since each file is text naming a path under it.
+#[rstest]
+fn home_of_no_utf_8_fails_its_files(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
+    let home = Path::new(OsStr::from_bytes(b"/home/\xFF"));
+    let daemon = daemon_of(&sync("")?, system, "sync")?;
+    let kinds = [files(system, &prefixed(&Name::try_new("tools")?, &Name::try_new("local")?), &daemon, home).map(drop), timer(system, Scope::User, home, "1.4.2").map(drop)];
+    assert_matches!(kinds.map(|kind| kind.map_err(|error| error.kind())), [Err(io::ErrorKind::InvalidData), Err(io::ErrorKind::InvalidData)], "{system:?}");
     Ok(())
 }
 
@@ -506,6 +516,8 @@ const EXITED: &str = concat!(
 #[case::not_loaded("zirbana.test.absent", 113, "Could not find service \"zirbana.test.absent\" in domain for port\n", Status::Unloaded)]
 #[case::not_loaded_with_no_output("zirbana.test.absent", 113, "", Status::Unloaded)]
 #[case::not_loaded_beside_a_printed_job("zirbana.test.absent", 113, RUNNING, Status::Unloaded)]
+// A process id is any count of 32 bits above zero, past `i32::MAX`.
+#[case::running_as_the_last_process_id("zirbana.test.fresh", 0, "{\n\t\"PID\" = 4294967295;\n};\n", Status::Running { pid: const { NonZero::new(u32::MAX).unwrap() } })]
 fn launchctl_list_decodes_into_the_status_of_its_job(#[case] label: &str, #[case] exit: i32, #[case] output: &str, #[case] want: Status) -> Result<(), Failure> {
     assert_eq!(status(Os::Macos, label, exit, output)?, want, "DESIGN [233], `launchctl list {label}`, exit {exit}, output: {output}");
     Ok(())
@@ -569,6 +581,9 @@ fn shown(pid: u32, code: u8, status: u8) -> String { format!("MainPID={pid}\nExe
 
 #[rstest]
 #[case::no_file_never_loaded(shown(0, 0, 0), Status::Unloaded)]
+// Code 0 states no run, so no status beside it reads as one (DESIGN [421]).
+#[case::never_loaded_beside_a_status(shown(0, 0, 1), Status::Unloaded)]
+#[case::running_as_the_last_process_id(shown(u32::MAX, 0, 0), Status::Running { pid: const { NonZero::new(u32::MAX).unwrap() } })]
 #[case::enabled_and_started(shown(159, 0, 0), Status::Running { pid: const { NonZero::new(159).unwrap() } })]
 // A daemon a person stopped reads the signal of the stop and stays as left.
 #[case::stopped_by_systemctl_stop(shown(0, 2, 15), Status::Signalled { signal: const { NonZero::new(15).unwrap() } })]
@@ -614,10 +629,12 @@ fn systemctl_show_of_another_code_exit_or_text_fails_naming_its_command(#[case] 
 
 // --- [PROGRAM]
 
-/// The command of each daemon of a document on a system as `located` gives it against these programs found, by name, with their paths.
-fn commands_located(document: &Document, system: Os, found: &[(&str, &str)]) -> Result<Result<Vec<CommandLine>, NEVec<Refusal>>, Failure> {
-    let found = found.iter().map(|(program, path)| ((*program).to_owned(), (*path).to_owned())).collect();
-    Ok(located(resolved_daemons(document, system)?, &found).map(|daemons| daemons.into_iter().map(|daemon| daemon.command).collect()))
+/// Programs the driver found, by the scope it searched for and the program's name, with their paths.
+fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), String> { programs.iter().map(|(scope, program, path)| ((*scope, (*program).to_owned()), (*path).to_owned())).collect() }
+
+/// The command of each daemon of a document on Linux as `located` gives it against these programs found.
+fn commands_located(document: &Document, programs: &[(Scope, &str, &str)]) -> Result<Result<Vec<CommandLine>, NEVec<Refusal>>, Failure> {
+    Ok(located(resolved_daemons(document, Os::Linux)?, &found(programs)).map(|daemons| daemons.into_iter().map(|daemon| daemon.command).collect()))
 }
 
 /// The refusal of decision 419 of the daemon `name` naming the unqualified `program`.
@@ -626,55 +643,66 @@ fn unfound(name: &str, program: &str) -> Result<Refusal, Failure> {
 }
 
 /// A program is written from `/` (decision 441), an unqualified one present on its host as the path the driver found along its supervisor's
-/// `PATH` (decision 232), and one from `/` as stated, whatever was found.
+/// `PATH` for its scope (decision 232), each daemon's in the order the document states them, and one from `/` as stated, whatever was found.
 #[rstest]
-#[case::found_on_a_mac(Os::Macos, r#"["sleep","600"]"#, &[("sleep", "/bin/sleep")], "/bin/sleep")]
-#[case::found_on_linux(Os::Linux, r#"["sleep","600"]"#, &[("sleep", "/usr/bin/sleep")], "/usr/bin/sleep")]
-#[case::stated_from_the_root(Os::Macos, r#"["/opt/sync/sleep","600"]"#, &[("sleep", "/bin/sleep")], "/opt/sync/sleep")]
-#[case::stated_from_the_root_and_found_nowhere(Os::Linux, r#"["/opt/sync/sleep","600"]"#, &[], "/opt/sync/sleep")]
-fn program_is_written_from_the_root_of_its_host(#[case] system: Os, #[case] command: &str, #[case] found: &[(&str, &str)], #[case] program: &str) -> Result<(), Failure> {
-    let document = local(&format!(r#"{{"id":"daemon:sync","command":{command}}}"#))?;
-    let want = vec![CommandLine { program: Program::Absolute(program.to_owned()), arguments: vec!["600".to_owned()] }];
-    assert_eq!(commands_located(&document, system, found)?, Ok(want), "DESIGN [232], [441]: {command} on {system:?}, found {found:?}");
+#[case::found_along_its_path(r#"{"id":"daemon:sync","command":["syncd","600"]}"#, &[(Scope::User, "syncd", "/usr/bin/syncd")], &["/usr/bin/syncd"])]
+#[case::each_of_two_found(
+    r#"{"id":"daemon:sync","command":["syncd","600"]},{"id":"daemon:net","command":["netd","600"]}"#,
+    &[(Scope::User, "netd", "/usr/sbin/netd"), (Scope::User, "syncd", "/usr/bin/syncd")],
+    &["/usr/bin/syncd", "/usr/sbin/netd"]
+)]
+#[case::stated_from_the_root(
+    r#"{"id":"daemon:sync","command":["/opt/sync/syncd","600"]}"#,
+    &[(Scope::User, "/opt/sync/syncd", "/usr/bin/syncd"), (Scope::User, "syncd", "/usr/bin/syncd")],
+    &["/opt/sync/syncd"]
+)]
+#[case::stated_from_the_root_and_found_nowhere(r#"{"id":"daemon:sync","command":["/opt/sync/syncd","600"]}"#, &[], &["/opt/sync/syncd"])]
+// Each scope takes the file found for its own, as root runs a file this user may not.
+#[case::found_for_its_scope(
+    r#"{"id":"daemon:sync","command":["syncd","600"],"scope":"system"}"#,
+    &[(Scope::User, "syncd", "/usr/bin/syncd"), (Scope::System, "syncd", "/usr/sbin/syncd")],
+    &["/usr/sbin/syncd"]
+)]
+fn program_is_written_from_the_root_of_its_host(#[case] daemons: &str, #[case] programs: &[(Scope, &str, &str)], #[case] want: &[&str]) -> Result<(), Failure> {
+    let want = want.iter().map(|program| CommandLine { program: Program::Absolute((*program).to_owned()), arguments: vec!["600".to_owned()] }).collect();
+    assert_eq!(commands_located(&local(daemons)?, programs)?, Ok(want), "DESIGN [232], [441]: {daemons}, found {programs:?}");
     Ok(())
 }
 
-/// An unqualified program its host holds nowhere along the `PATH` is refused, naming the daemon, the program, and `local` (decision 419), each
-/// daemon's refusal beside the other's in the order the document states them.
+/// An unqualified program its host holds nowhere along the `PATH` of its daemon's scope is refused, naming the daemon, the program, and `local`
+/// (decision 419), each daemon's refusal beside the other's in the order the document states them.
 #[rstest]
-#[case::nothing_found(&[], &["sync", "net"])]
-#[case::another_program_found(&[("sync-agent", "/usr/bin/sync-agent")], &["sync", "net"])]
-#[case::one_of_two_found(&[("net", "/usr/sbin/net")], &["sync"])]
-fn unqualified_program_its_host_lacks_is_refused(#[case] found: &[(&str, &str)], #[case] refused: &[&str]) -> Result<(), Failure> {
-    let document = local(r#"{"id":"daemon:sync","command":["sync","--watch"]},{"id":"daemon:net","command":["net"]}"#)?;
-    let want = refused.iter().map(|name| unfound(name, name)).collect::<Result<Vec<_>, _>>()?;
-    let got = commands_located(&document, Os::Linux, found)?.err().map(Vec::from);
-    assert_eq!(got, Some(want), "DESIGN [419]: found {found:?}");
-    Ok(())
-}
-
-#[test]
-fn refusal_of_a_program_its_host_lacks_names_the_daemon_the_program_and_local() -> Result<(), Failure> {
-    let refusal = unfound("sync", "sync")?;
-    assert_eq!(refusal.to_string(), "`daemon:sync` names program `sync`, which `local` does not hold", "DESIGN [419], open row [176]");
+#[case::nothing_found(&[], &[("sync", "syncd"), ("net", "netd")])]
+#[case::another_program_found(&[(Scope::User, "syncd-agent", "/usr/bin/syncd-agent")], &[("sync", "syncd"), ("net", "netd")])]
+#[case::one_of_two_found(&[(Scope::User, "netd", "/usr/sbin/netd")], &[("sync", "syncd")])]
+// Root runs a file this user may not, so a program found for system scope is no finding for a daemon of user scope.
+#[case::found_for_the_system_alone(&[(Scope::System, "syncd", "/usr/sbin/syncd"), (Scope::User, "netd", "/usr/sbin/netd")], &[("sync", "syncd")])]
+fn unqualified_program_its_host_lacks_is_refused(#[case] programs: &[(Scope, &str, &str)], #[case] refused: &[(&str, &str)]) -> Result<(), Failure> {
+    let document = local(r#"{"id":"daemon:sync","command":["syncd","--watch"]},{"id":"daemon:net","command":["netd"]}"#)?;
+    let want = refused.iter().map(|(daemon, program)| unfound(daemon, program)).collect::<Result<Vec<_>, _>>()?;
+    let got = commands_located(&document, programs)?.err().map(Vec::from);
+    assert_eq!(got, Some(want), "DESIGN [419]: found {programs:?}");
+    let printed = got.as_deref().and_then(<[_]>::first).map(ToString::to_string);
+    assert_eq!(printed.as_deref(), Some("`daemon:sync` names program `syncd`, which `local` does not hold"), "DESIGN [419]: the first refusal as printed");
     Ok(())
 }
 
 /// A program of an uploaded binary is that file in the engine's `daemons` folder of its scope, `daemons/<name>/<file>` (decisions 232, 239), and
 /// needs no search of its host.
 #[rstest]
-#[case::launchd(Os::Macos, "<string>/opt/sync/sync</string>", "<string>/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/sync</string>")]
-#[case::systemd(Os::Linux, "ExecStart=/opt/sync/sync", "ExecStart=/home/dev/.zirbana/daemons/zirbana.tools.local.sync/sync")]
+#[case::launchd(Os::Macos, "<string>/opt/sync/sync</string>", "<string>/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd</string>")]
+#[case::systemd(Os::Linux, "ExecStart=/opt/sync/sync", "ExecStart=/home/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd")]
 fn program_of_an_uploaded_binary_is_its_file_in_the_engine_s_folder(#[case] system: Os, #[case] stated: &str, #[case] uploaded: &str) -> Result<(), Failure> {
-    let document = local(r#"{"id":"daemon:sync","command":["sync","--watch"],"binary":{"file":"./bin/sync"}}"#)?;
-    let daemons = located(resolved_daemons(&document, system)?, &BTreeMap::new()).map_err(Failure::Resolved)?;
+    let document = local(r#"{"id":"daemon:sync","command":["syncd","--watch"],"binary":{"file":"./bin/syncd"}}"#)?;
+    // A program of that name along the `PATH` is no upload's.
+    let daemons = located(resolved_daemons(&document, system)?, &found(&[(Scope::User, "syncd", "/usr/bin/syncd")])).map_err(Failure::Resolved)?;
     let [daemon] = <[_; 1]>::try_from(daemons).map_err(|daemons| Failure::Count(daemons.len()))?;
     let service = rendered(system, &daemon)?.into_values().next().ok_or(Failure::Count(0))?;
     let golden = match system {
         Os::Macos => MAC_BARE,
         Os::Linux => LINUX_BARE,
     };
-    assert_eq!(String::from_utf8(service)?, edited(golden, &[(stated, uploaded)])?, "DESIGN [232], [239] on {system:?}: `binary: {{ file: './bin/sync' }}`");
+    assert_eq!(String::from_utf8(service)?, edited(golden, &[(stated, uploaded)])?, "DESIGN [232], [239] on {system:?}: `binary: {{ file: './bin/syncd' }}`");
     Ok(())
 }
 
@@ -697,6 +725,7 @@ const OVERRIDES: &str = concat!(
 // A label is the whole of its quoted text: one that begins a disabled label, or that it begins, is another.
 #[case::beginning_a_disabled_label("zirbana.zirbana-trial-supervisor.local", false)]
 #[case::past_a_disabled_label("zirbana.zirbana-trial-supervisor.local.idler.old", false)]
+#[case::ending_a_disabled_label("local.idler", false)]
 fn override_database_reads_a_label_as_disabled_alone(#[case] label: &str, #[case] want: bool) {
     assert_eq!(disabled(OVERRIDES, label), want, "section 08.2 row 01: `launchctl print-disabled` of {label}");
 }
@@ -793,6 +822,18 @@ fn launchd_daemon_is_planned_from_its_bytes_on_disk_and_the_status_of_its_job(
 ) -> Result<(), Failure> {
     let (changes, wanted) = planned_sync(Os::Macos, fields, &[file], status)?;
     assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: want(wanted) }], "fields: {fields}, held: {file:?}, job: {status:?}");
+    Ok(())
+}
+
+/// A job its supervisor lists as unloaded, as `systemctl show` reads a unit no manager runs, is loaded as one no supervisor lists (DESIGN [235],
+/// [421]).
+#[rstest]
+fn job_listed_as_unloaded_is_loaded(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
+    let daemon = daemon_of(&sync("")?, system, "sync")?;
+    let wanted = rendered(system, &daemon)?;
+    let loaded = BTreeMap::from([((SYNC.to_owned(), Scope::User), Status::Unloaded)]);
+    let changes = planned(system, &prefixed(&Name::try_new("tools")?, &Name::try_new("local")?), Path::new(home_of(system)), &[daemon], &wanted, &loaded)?;
+    assert_eq!(changes, vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(wanted) }], "{system:?}: its files as wanted");
     Ok(())
 }
 
@@ -914,16 +955,18 @@ fn held_file_of_its_own_prefix_no_row_wants_is_removed_and_every_other_is_left(#
     Ok(())
 }
 
-/// A name the supervisor of a scope lists as loaded that no row wants and no held file carries is unloaded in that scope (DESIGN [431]), on
-/// systemd with the link a person's deletion of its unit left dangling.
+/// Each name the supervisor of a scope lists as loaded that no row wants and no held file carries is unloaded in that scope (DESIGN [431]), on
+/// systemd with the link a person's deletion of its unit left dangling, in the folder of the target its scope's units are wanted by.
 #[rstest]
-#[case::user_job_on_a_mac(Os::Macos, Scope::User, &[])]
-#[case::system_job_on_a_mac(Os::Macos, Scope::System, &[])]
-#[case::user_unit(Os::Linux, Scope::User, &["/home/dev/.config/systemd/user/default.target.wants/zirbana.tools.local.web.service"])]
-#[case::system_unit(Os::Linux, Scope::System, &["/etc/systemd/system/multi-user.target.wants/zirbana.tools.local.web.service"])]
-fn loaded_job_whose_file_is_gone_is_removed_in_its_scope(#[case] system: Os, #[case] scope: Scope, #[case] links: &[&str]) -> Result<(), Failure> {
-    let want = vec![removal("zirbana.tools.local.web", scope, links)];
-    assert_eq!(plan(system, &[], &BTreeMap::new(), &[("zirbana.tools.local.web", scope)])?, want, "loaded `zirbana.tools.local.web` under {scope:?}, nothing held");
+#[case::user_jobs_on_a_mac(Os::Macos, Scope::User, None)]
+#[case::system_jobs_on_a_mac(Os::Macos, Scope::System, None)]
+#[case::user_units(Os::Linux, Scope::User, Some("/home/dev/.config/systemd/user/default.target.wants"))]
+#[case::system_units(Os::Linux, Scope::System, Some("/etc/systemd/system/multi-user.target.wants"))]
+fn loaded_job_whose_file_is_gone_is_removed_in_its_scope(#[case] system: Os, #[case] scope: Scope, #[case] links: Option<&str>) -> Result<(), Failure> {
+    let names = ["zirbana.tools.local.api", "zirbana.tools.local.web"];
+    let link = |name: &str| links.map(|folder| format!("{folder}/{name}.service"));
+    let want = names.iter().map(|name| removal(name, scope, &link(name).as_deref().into_iter().collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(plan(system, &[], &BTreeMap::new(), &names.map(|name| (name, scope)))?, want, "loaded {names:?} under {scope:?}, nothing held");
     Ok(())
 }
 
@@ -1074,8 +1117,19 @@ fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[c
 
 // --- [TIMER]
 
-#[test]
-fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy() -> Result<(), Failure> {
+/// The `tend` job of a scope on a Mac: a user's in its agents folder and both of its domains (DESIGN [251]), and the system's in its daemons
+/// folder and its domain, each running the own copy of its scope (DESIGN [205]).
+#[rstest]
+#[case::user_agent(Scope::User, "/Users/dev/Library/LaunchAgents/zirbana.tend.plist", &[])]
+#[case::system_daemon(
+    Scope::System,
+    "/Library/LaunchDaemons/zirbana.tend.plist",
+    &[
+        ("\t\t<string>Aqua</string>\n\t\t<string>Background</string>\n", "\t\t<string>System</string>\n"),
+        ("/Users/dev/.zirbana/engine/1.4.2/zirbana", "/var/lib/zirbana/engine/1.4.2/zirbana"),
+    ]
+)]
+fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy(#[case] scope: Scope, #[case] path: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Failure> {
     /// The property list of `zirbana.tend` for engine 1.4.2 under `MAC_HOME`, written by hand in the form `plutil -convert xml1` writes: the own copy
     /// and `tend` (DESIGN 08.4[07], [241]), at minutes 0, 15, 30, and 45 (DESIGN 08.5, [250]), in both domains of a user (DESIGN [251]), at low I/O priority
     /// and `Nice` 1 as `com.apple.newsyslog` runs.
@@ -1110,9 +1164,9 @@ fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy() -> Result<(), Failur
         "</dict>\n",
         "</plist>\n",
     );
-    let files = timer(Os::Macos, Scope::User, Path::new(MAC_HOME), "1.4.2")?;
-    let want = held(&[("/Users/dev/Library/LaunchAgents/zirbana.tend.plist", TEND_AGENT.as_bytes())]);
-    assert_eq!(files, want, "DESIGN 08.5, [241], [250], [251]: engine 1.4.2 under {MAC_HOME}");
+    let files = timer(Os::Macos, scope, Path::new(MAC_HOME), "1.4.2")?;
+    let want = held(&[(path, edited(TEND_AGENT, edits)?.as_bytes())]);
+    assert_eq!(files, want, "DESIGN 08.5, [241], [250], [251]: engine 1.4.2 under {scope:?} of {MAC_HOME}");
     Ok(())
 }
 

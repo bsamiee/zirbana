@@ -22,7 +22,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::Steps;
 use zirbana_planner::guest::{Guest, agent, file};
 use zirbana_planner::plan::{Install, Plan};
-use zirbana_planner::supervisor::{Act, Change, Own, kept, located, own};
+use zirbana_planner::supervisor::{Act, Change, Own, kept, located, own, path};
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Name, Os};
 
@@ -41,7 +41,7 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
     let Resources { containers: resolved, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
     let bound = parallel.map_or_else(processors, Ok)?;
     runtime()?.block_on(async {
-        let found = supervisor::found(SYSTEM, &stated).await?;
+        let found = supervisor::found(path(SYSTEM), &stated).await?;
         let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
         let folder = folder(host);
         let sizes = document.local.as_ref().map_or_default(|local| local.docker);

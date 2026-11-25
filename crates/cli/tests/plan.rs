@@ -94,9 +94,11 @@ fn an_environment_named_is_planned_as_placed_and_refused_by_apply(
 }
 
 /// Decision 419: a daemon's unqualified program that this computer holds nowhere along its supervisor's `PATH` (decision 232) is refused at
-/// planning, naming the daemon, the program, and `local`, before any change, and a program it holds plans the daemon's load.
+/// planning, naming the daemon, the program, and `local`, before any change, by `plan` and by `apply` alike, and a program it holds plans the
+/// daemon's load, each leaving the engine's home empty.
 #[rstest]
 #[case::plan_of_a_program_held_nowhere(&["plan"], "zirbana-trial-absent", Ok(ExitCode::DataErr), true)]
+#[case::apply_of_a_program_held_nowhere(&["apply"], "zirbana-trial-absent", Ok(ExitCode::DataErr), true)]
 #[case::plan_of_a_program_held(&["plan"], "sleep", Ok(ExitCode::Ok), false)]
 fn a_daemon_whose_program_this_computer_lacks_is_refused_at_planning(
     #[case] command: &[&str],
@@ -105,10 +107,10 @@ fn a_daemon_whose_program_this_computer_lacks_is_refused_at_planning(
     #[case] refused: bool,
 ) -> io::Result<()> {
     let definition = format!(r#"export default {{ schema: "<version>", backend: "zirbana-trial-program", local: {{ daemons: [{{ id: "daemon:sync", command: ["{program}", "600"] }}] }} }};"#);
-    let (got, stderr, stdout, _) = ran(&definition, command, &[])?;
+    let (got, stderr, stdout, left) = ran(&definition, command, &[])?;
     let refusal = format!("error: the definition printed a document this engine refuses: `daemon:sync` names program `{program}`, which `local` does not hold\n");
     let loaded = stdout.lines().any(|line| line == "daemon zirbana.zirbana-trial-program.local.sync: load");
-    assert_eq!((got, stderr == refusal, loaded), (status, refused, !refused), "{command:?} of `{program}`: {stderr}{stdout}");
+    assert_eq!((got, stderr == refusal, loaded, left), (status, refused, !refused, Vec::new()), "{command:?} of `{program}`: {stderr}{stdout}");
     Ok(())
 }
 

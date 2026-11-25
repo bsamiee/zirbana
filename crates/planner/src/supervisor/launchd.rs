@@ -121,8 +121,7 @@ pub(super) fn timer(name: &str, scope: Scope, program: &str) -> io::Result<Vec<u
 fn plist(job: BTreeMap<&str, Value<'_>>) -> io::Result<Vec<u8>> {
     fn written<W>(writer: &mut Writer<W>, value: &Value<'_>) -> io::Result<()>
     where W: io::Write {
-        // `plutil` writes `&`, `<`, and `>` as entities and every other character as it is, where quick-xml's `partial_escape` writes `\r` as `&#13;`.
-        let text = |text: &str| BytesText::from_escaped(text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+        let text = |text: &str| BytesText::from_escaped(escaped(text));
         match value {
             Value::String(string) => writer.create_element("string").write_text_content(text(string))?,
             Value::Integer(integer) => writer.create_element("integer").write_text_content(BytesText::from_escaped(integer.to_string()))?,
@@ -149,6 +148,13 @@ fn plist(job: BTreeMap<&str, Value<'_>>) -> io::Result<Vec<u8>> {
     writer.write_indent()?;
     Ok(writer.into_inner())
 }
+
+/// Whether a property list's text names `program`, as its writer escapes it.
+pub(super) fn names(text: &str, program: &str) -> bool { text.contains(&escaped(program)) }
+
+/// Text as `plutil` writes it inside an element: `&`, `<`, and `>` as entities and every other character as it is, where quick-xml's
+/// `partial_escape` writes `\r` as `&#13;` (decision 230).
+fn escaped(text: &str) -> String { text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
 
 /// The session types of a scope's launchd domains: `Aqua` and `Background` for a user's `gui/<uid>` and `user/<uid>`, and `System` for the system,
 /// since launchd refuses a job whose list names another domain's session.

@@ -109,7 +109,7 @@ enum Operation {
     Memory,
     #[display("read the process table for process {_0}, its parent, and its start")]
     Process(u32),
-    #[display("write a daemon's property list")]
+    #[display("render a supervisor's file")]
     Render,
     #[display("lock `{_0}` of the engine's folder")]
     Lock(&'static str),

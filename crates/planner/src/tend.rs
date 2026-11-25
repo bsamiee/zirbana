@@ -13,7 +13,7 @@ use zirbana_types::{Lifetime, Os, Size};
 
 use crate::deadline::Record;
 use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};
-use crate::supervisor::limit;
+use crate::supervisor::{limit, names};
 
 /// Minutes between two sweeps, at which the timer of each host runs `tend` (decision 250).
 pub(crate) const MINUTES: u8 = 15;
@@ -114,8 +114,9 @@ pub struct Trim {
 /// What a sweep trims of what was held (decisions 236, 241, 485, and 486).
 ///
 /// A held file carries the daemon named by its file's name before its extension, with the limit the first of its files that states one holds.
-/// An own copy goes where no held file holds its path, a daemon's log `<name>.log` rotates once its length passes its limit, and every file
-/// `<name>.log` and `<name>.log.1` to `<name>.log.4` of a `<name>` under `zirbana.` that no held file carries goes.
+/// An own copy goes where no held file holds its path as its supervisor writes a program, a copy whose path is no UTF-8 staying, a daemon's log
+/// `<name>.log` rotates once its length passes its limit, and every file `<name>.log` and `<name>.log.1` to `<name>.log.4` of a `<name>` under
+/// `zirbana.` that no held file carries goes.
 #[must_use]
 pub fn trimmed(os: Os, held: &Held) -> Trim {
     /// A file of a daemon's log by that daemon's name, and whether it is the live file, which holds no number after `.log`.
@@ -128,16 +129,13 @@ pub fn trimmed(os: Os, held: &Held) -> Trim {
         name.starts_with("zirbana.").then_some((name, live))
     }
     let Held { copies, jobs, logs } = held;
-    let carried = jobs.iter().filter_map(|(path, bytes)| Some((path.file_stem()?.to_str()?, limit(os, bytes))));
+    let carried = jobs.iter().filter_map(|(path, bytes)| Some((path.file_stem()?.to_str()?, limit(os, path, bytes))));
     let carried = carried.fold(BTreeMap::<&str, Option<Size>>::new(), |mut carried, (name, limit)| {
         let stated = carried.entry(name).or_default();
         *stated = stated.or(limit);
         carried
     });
-    let named = |copy: &PathBuf| {
-        let copy = copy.as_os_str().as_encoded_bytes();
-        jobs.values().any(|bytes| bytes.windows(copy.len()).any(|window| window == copy))
-    };
+    let named = |copy: &PathBuf| copy.to_str().is_none_or(|copy| jobs.values().any(|bytes| names(os, bytes, copy)));
     Trim {
         copies: copies.iter().filter(|(_, copy)| !named(copy)).map(|(version, _)| version.clone()).collect(),
         rotated: logs
