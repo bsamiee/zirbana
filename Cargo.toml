@@ -80,6 +80,10 @@ jiff     = { version = "1.0.3", default-features = false, features = ["alloc"] }
 fs-err = { version = "3.3.2", default-features = false }   # File calls whose `io::Error` names operation and path
 ignore = { version = "0.4.35", default-features = false }  # Walks of a folder under its ignore files, outside a build's snapshot
 
+# --- [GIT]
+
+gix = { version = "0.91.0", default-features = false, features = ["status", "sha1"] } # A build's snapshot in process: status of HEAD, index, and disk, the clean filters, the tree editor, a commit, and its ref
+
 # --- [BUILD]
 
 cargo_metadata = { version = "0.23.1", default-features = false }                                        # Workspace members and their dependencies as Cargo resolves them

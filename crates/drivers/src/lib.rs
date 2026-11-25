@@ -3,6 +3,7 @@
 
 pub mod docker;
 pub mod fetch;
+pub mod git;
 pub mod postgres;
 pub mod supervisor;
 pub mod tend;

@@ -19,10 +19,15 @@ yanked       = "deny"
 [bans]
 multiple-versions             = "deny"
 multiple-versions-include-dev = true
-skip                          = [ # One row per older release a dependency's macros still pin, each leaving when its owner moves
+skip                          = [ # One row per older release a dependency's macros still pin, or that gix's own graph holds, each leaving when its owner moves
     { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and the census" },
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
     { crate = "relative-path@1.9", reason = "rstest's macros pin it, beside the 2.0 genco reads" },
+    { crate = "hashbrown@0.14", reason = "gix 0.91.0's gix-tempfile turns on dashmap 6.2.1 by its default `hp-hashmap`, which gix-lock and gix-index name; dashmap 7 is no release (owner's gap 04.7 row 01 of research/phase-07-plan.md)" },
+    { crate = "hashbrown@0.16", reason = "clru 0.6.3, the newest, names it under gix-pack 0.78.0, beside the 0.17 of gix-hashtable" },
+    { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
+    { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },
+    { crate = "parking_lot_core@0.9", reason = "parking_lot 0.12's, beside the 0.10 of parking_lot 0.13" },
 ]
 wildcards                     = "deny"
 allow-wildcard-paths          = true
