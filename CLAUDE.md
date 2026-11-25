@@ -89,6 +89,8 @@ Dispatch:
 - A rebuild takes a whole consumer set: a crate or a concern with every reader and its tests, so a faulty public shape changes with its consumers
 - A report lands through `land.md` by an agent of another runner, finding by finding, each held against what changed in its file since the report's `BASE`
 - A design or research result that shapes the product takes a second round by a fresh agent (`second-round.md`), given the draft and the goal and none of its writer's reasons, before `specs.md` writes it as a decision
+- A question goes out as the question, its goal, and its sources, under `research.md` in `facts`, with no drafted answer, option, lean, or expected finding of the sender, and `second-round.md` judges one finished draft and answers no question
+- Agents sent one brief, one question file, or one premise are one voice: agreement between them stands only where each cites a source or a run of its own
 - A new or changed brief is tried once on a target whose answer is known before a standing slot rests on it
 - No turn of the directing session ends with a slot empty: before it stops, it lists the twenty slots with what each runs and fills the rest, so one long agent never leaves the others idle
 - A slot whose returns are thin gets a stronger brief or a better target, found by one or two agents sent to map what the repository still owes, before it is ever left to rest
