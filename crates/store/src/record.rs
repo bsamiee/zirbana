@@ -1,14 +1,17 @@
 //! A backend's record as data: what it holds, its bytes, what a command draws and keeps, and the hash a database share holds.
 
 use core::iter;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 
 use nonempty_collections::NEVec;
 use rand::distr::{Alphanumeric, SampleString as _};
 use rand::{CryptoRng, RngExt as _};
+use rustix::io::{Errno, FdFlags, fcntl_setfd};
+use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
@@ -115,30 +118,51 @@ where R: CryptoRng {
 /// The record with a loopback port for each wanted container port of each instance, drawn before its first create, and each kept port it
 /// replaced (decisions 332, 360, and 459).
 ///
-/// A kept port stays where a container of the project publishes it, `published`, or a bind of `127.0.0.1:<port>` takes it, and every other is
-/// drawn by a bind of `127.0.0.1:0`, which the system answers with a free port, drawn again where the record keeps it. Each listener holds its
-/// port until every port is drawn, so no two draws meet, and closes before any create, so Docker binds the port next.
+/// A kept port stays where a container of the project publishes it, `published`, or where it is free on both addresses `localhost` reaches, and
+/// every other is drawn by a bind of `127.0.0.1:0`, which the system answers with a free port, drawn again where the record keeps it or `[::1]`
+/// holds it. Each listener holds its port until every port is drawn, so no two draws meet and a container port asked twice takes one, and
+/// closes before any create, so Docker binds the port next.
 pub fn ported<'wanted>(record: &Record, wanted: impl IntoIterator<Item = (&'wanted Name, u16)>, published: &BTreeSet<u16>) -> io::Result<(Record, BTreeSet<Replaced>)> {
     let kept = record.instances.values().flat_map(|instance| instance.ports.values().copied()).collect::<BTreeSet<_>>();
-    let bound = |port: u16| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
-    // A drawn port the record keeps stays bound until the draws end, so the next bind draws another.
-    let drawn = |listeners: &mut Vec<TcpListener>| loop {
-        match bound(0)? {
-            (port, listener) if kept.contains(&port) => listeners.push(listener),
-            (port, listener) => {
-                listeners.push(listener);
+    // A bind of `[::1]:<port>` with `IPV6_V6ONLY` and no `SO_REUSEADDR`, which a `[::1]` or dual-stack holder refuses, where `std`'s bind of
+    // `127.0.0.1`, whose `SO_REUSEADDR` takes a removed part's port while its clients' connections close, sees neither (section 05.3 of
+    // `research/phase-06-plan.md`), or none on a computer with no IPv6 loopback, where nothing holds one. Apple's systems take no
+    // `SOCK_CLOEXEC`, so the flag `std` sets on its own sockets is set after.
+    let six = |port: u16| -> rustix::io::Result<Option<OwnedFd>> {
+        let socket = match socket(AddressFamily::INET6, SocketType::STREAM, None) {
+            Err(Errno::AFNOSUPPORT) => return Ok(None),
+            made => made?,
+        };
+        fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+        sockopt::set_ipv6_v6only(&socket, true)?;
+        match bind(&socket, &SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
+            Err(Errno::ADDRNOTAVAIL) => Ok(None),
+            bound => bound.map(|()| Some(socket)),
+        }
+    };
+    // A drawn port the record keeps or `[::1]` holds stays bound until the draws end, so the next bind draws another.
+    let drawn = |listeners: &mut Vec<(TcpListener, Option<OwnedFd>)>| loop {
+        let four = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = four.local_addr()?.port();
+        match six(port) {
+            Ok(six) if !kept.contains(&port) => {
+                listeners.push((four, six));
                 break Ok::<_, io::Error>(port);
             }
+            Ok(six) => listeners.push((four, six)),
+            Err(Errno::ADDRINUSE) => listeners.push((four, None)),
+            Err(failed) => return Err(failed.into()),
         }
     };
     let start = (record.clone(), BTreeSet::new(), Vec::new());
+    let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
     let (ported, replaced, _listeners) = wanted.into_iter().try_fold(start, |(mut ported, mut replaced, mut listeners), (instance, port)| {
-        let now = match ported.instances.get(instance).and_then(|held| held.ports.get(&port)).copied() {
+        let now = match record.instances.get(instance).and_then(|held| held.ports.get(&port)).copied() {
             Some(was) if published.contains(&was) => was,
-            Some(was) => match bound(was) {
-                Ok((now, listener)) => {
-                    listeners.push(listener);
-                    now
+            Some(was) => match TcpListener::bind((Ipv4Addr::LOCALHOST, was)).and_then(|four| Ok((four, six(was)?))) {
+                Ok(held) => {
+                    listeners.push(held);
+                    was
                 }
                 Err(taken) if taken.kind() == io::ErrorKind::AddrInUse => {
                     replaced.insert(Replaced { instance: instance.clone(), port, was });

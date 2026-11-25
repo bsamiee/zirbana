@@ -37,6 +37,8 @@ pub const DEADLINE: &str = "zirbana.deadline";
 /// and 361).
 pub const SESSION: &str = "zirbana.session";
 pub const ENGINE: &str = "zirbana.engine";
+/// The hash of the files a part's container takes before its first start, which its create body never holds (open row 201).
+const UPLOADS: &str = "zirbana.uploads";
 
 /// The `zirbana.project` of a probe helper (decision 223).
 pub const PROBE: &str = "probe";
@@ -256,9 +258,10 @@ pub fn wanted(backend: &Name, container: &Container<Keep>, base: ContainerCreate
 /// The containers of the development part `instance` of a member on this computer, created from its `image`, each as `wanted` gives a declared
 /// container of its name.
 ///
-/// Each reads the secrets its `machine` holds, takes the files it reads at its first start, and publishes the loopback port the store kept for
-/// its container port, which the store draws before a first create, so a port it lacks refuses the part (decisions 213, 254, 269, 270, 284, 360
-/// to 362, and 452).
+/// Each reads the secrets its `machine` holds, takes the files it reads at its first start under the label `zirbana.uploads`, SHA-256 over the
+/// RFC 8785 array of each file's path, owner, and bytes in hex, since no create body holds them and a file a newer catalog writes recreates it
+/// (open row 201), and publishes the loopback port the store kept for its container port, which the store draws before a first create, so a
+/// port it lacks refuses the part (decisions 213, 254, 269, 270, 284, 360 to 362, and 452).
 ///
 /// A part is kept as a development part is, `'manual'`, `'never'`, and ephemeral, so Docker removes it at its stop and keeps its volume, and the
 /// `up` or `exec` whose session label it holds starts it (section 08.2 kept thing 08, decisions 336 and 361). Its server keeps its data in the
@@ -279,12 +282,15 @@ pub fn part(backend: &Name, instance: &Name, image: &Image, machine: Machine, po
         let exposed = format!("{port}/tcp");
         let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(name(backend, &row)), typ: Some(MountType::VOLUME), ..Mount::default() }]);
         let port_bindings = Some(HashMap::from([(exposed.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(host_port) }]))]));
+        let files = uploads.iter().map(|Upload { path, uid, gid, bytes }| (path, uid, gid, hex::encode(bytes.expose_secret()))).collect::<Vec<_>>();
+        let uploaded = (!files.is_empty()).then(|| serde_jcs::to_vec(&files).map(|bytes| (UPLOADS, hex::encode(Sha256::digest(bytes))))).transpose()?;
+        let labels = iter::chain([(SESSION, project(backend)), (ENGINE, env!("CARGO_PKG_VERSION").to_owned())], uploaded).map(|(key, value)| (key.to_owned(), value));
         let base = ContainerCreateBody {
             // `wanted` leaves out a list that holds no variable.
             env: Some(env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             user: user.map(str::to_owned),
             exposed_ports: Some(vec![exposed]),
-            labels: Some(HashMap::from([(SESSION.to_owned(), project(backend)), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])),
+            labels: Some(labels.collect()),
             host_config: Some(HostConfig { mounts, port_bindings, ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
@@ -395,7 +401,7 @@ pub fn planned(
     let ours = observed.iter().filter(|held| label(held, PROJECT) == Some(&project)).filter_map(|held| Some((named(held)?, held))).collect::<BTreeMap<_, _>>();
     let changed = |row: &Wanted| {
         let Some(held) = ours.get(row.name.as_str()) else { return Change::Create(row.clone()) };
-        let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME].into_iter().any(|key| row.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
+        let relabelled = [CONFIG_HASH, IMAGE, LIFETIME, RENEW, TIME, UPLOADS].into_iter().any(|key| row.body.labels.as_ref().and_then(|labels| labels.get(key)) != label(held, key));
         let unset = HostConfig::default();
         match updated(row.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(|_| !relabelled) {
             None => Change::Recreate(row.clone()),

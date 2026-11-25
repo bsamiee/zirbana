@@ -2,8 +2,8 @@
 //! answers, built from `crates/catalog/src/postgres.Dockerfile` through the driver's quiet `/build` to the pin's digest, starts under the command and
 //! the variable the catalog's `machine` form gives (decisions 268 and 453), lists in `pg_available_extension_versions` the names
 //! `crates/catalog/src/postgres.extensions` holds (decision 443), creates each of them in one database, runs the worker of `pg_partman` on the
-//! `queue` database (decision 318), sends and reads through pgmq (decision 323), and runs `PgBouncer` by the catalog's command and two files, which
-//! takes a client to the server (decisions 269 and 494).
+//! `queue` database (decision 318), sends and reads through pgmq (decision 323), and runs `PgBouncer` by the catalog's command and the two files the
+//! driver's create puts into its container, which takes a client to the server (decisions 269, 452, and 494).
 //!
 //! Each case reaches the daemon of the `docker` program's current context through the engine's transport, brings the part's image by the
 //! planner's routes, and starts the instance `zirbana-trial-image-<case>` on the network of that name from `sha256:<digest>`. It removes what a
@@ -16,11 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
+use bollard::Docker;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest};
-use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, UploadToContainerOptions};
-use bollard::{Docker, body_full};
+use bollard::query_parameters::{LogsOptions, RemoveContainerOptions, RemoveImageOptions};
 use futures::TryStreamExt as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -28,7 +28,7 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Category, Machine, Member, Server, machine};
 use zirbana_drivers::docker::{changed, daemon, reached};
-use zirbana_planner::docker::{Change, image};
+use zirbana_planner::docker::{Change, Wanted, image};
 use zirbana_types::{Generated, Name, Ready};
 
 const EXTENSIONS: &str = include_str!("../../crates/catalog/src/postgres.extensions");
@@ -109,7 +109,8 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             Err(error) => Err(error),
         }
     };
-    // Each container runs the case's image on the instance's network, with the files the catalog puts into it before its first start.
+    // Each container runs the case's image on the instance's network, and the driver's create puts into it the files the catalog states before
+    // its first start (decision 452).
     let started = async |name: &str, container: &Server| {
         let body = ContainerCreateBody {
             image: Some(wanted.name.clone()),
@@ -119,19 +120,8 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             host_config: Some(HostConfig { network_mode: Some(server.clone()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-        if !container.uploads.is_empty() {
-            let mut archive = tar::Builder::new(Vec::new());
-            container.uploads.iter().try_for_each(|upload| {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(u64::try_from(upload.bytes.expose_secret().len()).map_err(io::Error::other)?);
-                header.set_mode(0o600);
-                header.set_uid(upload.uid.into());
-                header.set_gid(upload.gid.into());
-                archive.append_data(&mut header, upload.path.trim_start_matches('/'), upload.bytes.expose_secret())
-            })?;
-            docker.upload_to_container(name, Some(UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() }), body_full(archive.into_inner()?.into())).await?;
-        }
+        let made = Wanted { name: name.to_owned(), body, started: false, helper: None, routes: wanted.routes.clone(), uploads: container.uploads.clone() };
+        Box::pin(changed(&docker, Change::Create(made))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.start_container(name, None).await
     };
     swept().await?;

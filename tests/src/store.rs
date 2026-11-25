@@ -15,7 +15,7 @@
 //! (decision 286); a changed structure folder refused by comparing this hash (decision 337); a share retired once no app asks for it (decision
 //! 463); and the record on the disk after a crash, which a read-back cannot show (row 188 of `STANDARD.md` section 08).
 
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
@@ -445,11 +445,18 @@ fn drawn_secrets_hold_digits_and_letters_of_both_cases() -> Result<(), Failure> 
     Ok(())
 }
 
-/// A loopback port no process holds at this instant, which the system drew for a listener that closed.
-fn free() -> io::Result<u16> { Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port()) }
+/// Whether a bind of each loopback address, `127.0.0.1` and `[::1]`, takes the port now, the two `localhost` reaches.
+fn free(port: u16) -> bool { [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().all(|address| TcpListener::bind((address, port)).is_ok()) }
 
-/// Whether a bind of `127.0.0.1:<port>` takes the port now.
-fn bindable(port: u16) -> bool { TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() }
+/// A loopback port no process holds at this instant on either address, which the system drew for a listener that closed.
+fn unheld() -> io::Result<u16> {
+    loop {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+        if free(port) {
+            return Ok(port);
+        }
+    }
+}
 
 #[test]
 fn each_wanted_port_with_none_kept_is_drawn_free_and_apart() -> Result<(), Failure> {
@@ -458,31 +465,53 @@ fn each_wanted_port_with_none_kept_is_drawn_free_and_apart() -> Result<(), Failu
     let wanted = [(&postgres, 5432), (&postgres, 6432), (&cache, 6379)];
     let (kept, named) = ported(&unstarted, wanted, &BTreeSet::new())?;
     let drawn = wanted.map(|(instance, port)| kept.instances.get(instance).and_then(|held| held.ports.get(&port)).copied()).into_iter().collect::<Option<BTreeSet<_>>>();
-    // DESIGN [360] as slice S6 amends it: each port is drawn before the first create, three ports for three container ports, each one a bind takes.
-    assert_eq!(drawn.as_ref().map(|ports| (ports.len(), ports.iter().all(|port| bindable(*port)))), Some((3, true)), "ports drawn: {drawn:?}");
+    // DESIGN [360] as slice S6 amends it: each port is drawn before the first create, three ports for three container ports, each one a bind takes
+    // on both addresses `localhost` reaches (decision [459]).
+    assert_eq!(drawn.as_ref().map(|ports| (ports.len(), ports.iter().all(|port| free(*port)))), Some((3, true)), "ports drawn: {drawn:?}");
     let unported = |record: &Record| plains(record).into_iter().map(|(name, (secrets, _, shares))| (name, secrets, shares)).collect::<Vec<_>>();
     assert_eq!((unported(&kept), named), (unported(&unstarted), BTreeSet::new()), "every secret kept, `seaweedfs` untouched, and nothing replaced");
     Ok(())
 }
 
 #[rstest]
-#[case::free(false, false, true, false)]
-#[case::taken_by_another_process(true, false, true, true)]
-#[case::taken_by_a_container_of_the_project(true, true, true, false)]
-#[case::taken_and_of_an_instance_no_command_wants(true, false, false, false)]
-fn a_kept_port_stays_unless_another_process_holds_it_and_its_instance_is_wanted(#[case] bound: bool, #[case] published: bool, #[case] wanted: bool, #[case] replaced: bool) -> Result<(), Failure> {
-    let was = free()?;
-    let holder = bound.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, was))).transpose()?;
+#[case::free(None, false, true, false)]
+#[case::taken_by_another_process(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), false, true, true)]
+// DESIGN [459]: `localhost` reaches `[::1]` first, where `std`'s bind of `127.0.0.1` sees no holder.
+#[case::taken_on_the_ipv6_loopback(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), false, true, true)]
+#[case::taken_on_both_families_at_once(Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), false, true, true)]
+#[case::taken_by_a_container_of_the_project(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), true, true, false)]
+#[case::taken_and_of_an_instance_no_command_wants(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), false, false, false)]
+fn a_kept_port_stays_unless_another_process_holds_it_and_its_instance_is_wanted(
+    #[case] holder: Option<IpAddr>,
+    #[case] published: bool,
+    #[case] wanted: bool,
+    #[case] replaced: bool,
+) -> Result<(), Failure> {
+    let was = unheld()?;
+    let held = holder.map(|address| TcpListener::bind((address, was))).transpose()?;
     let (postgres, cache) = (Name::try_new("postgres")?, Name::try_new("valkey-cache")?);
     let wanted = if wanted { (&postgres, 5432) } else { (&cache, 6379) };
     let (kept, named) = ported(&started(&[(5432, was)], &[])?, [wanted], &published.then_some(was).into_iter().collect())?;
-    drop(holder);
+    drop(held);
     let now = kept.instances.get(&postgres).and_then(|instance| instance.ports.get(&5432)).copied().ok_or_else(|| Failure::Missing(postgres.clone()))?;
     let want = replaced.then(|| Replaced { instance: postgres.clone(), port: 5432, was }).into_iter().collect::<BTreeSet<_>>();
     // DESIGN [332], [360], and [459] as slice S6 amends them: a kept port stays while it is free or a running part of the project holds it, and
-    // another process's port is drawn again and named; an instance no command wants is never bound.
-    assert_eq!((now == was, named), (!replaced, want), "kept {was}, bound {bound}, published {published}");
-    assert!(now == was || bindable(now), "the port drawn in place of {was}, {now}, is free");
+    // another process's port, on either address `localhost` reaches, is drawn again and named; an instance no command wants is never bound.
+    assert_eq!((now == was, named), (!replaced, want), "kept {was}, held by {holder:?}, published {published}");
+    assert!(now == was || free(now), "the port drawn in place of {was}, {now}, is free");
+    Ok(())
+}
+
+#[rstest]
+#[case::drawn(false)]
+#[case::kept(true)]
+fn a_container_port_named_twice_takes_one_port_and_replaces_none(#[case] kept: bool) -> Result<(), Failure> {
+    let postgres = Name::try_new("postgres")?;
+    let held = started(&kept.then(unheld).transpose()?.map(|was| (5432, was)).into_iter().collect::<Vec<_>>(), &[])?;
+    let (after, named) = ported(&held, [(&postgres, 5432), (&postgres, 5432)], &BTreeSet::new())?;
+    let ports = after.instances.get(&postgres).map(|instance| instance.ports.len());
+    // DESIGN [332] and [360]: a port the pass itself holds is no other process's, so asking twice for one container port replaces nothing.
+    assert_eq!((ports, named), (Some(1), BTreeSet::new()), "5432 named twice, a port kept: {kept}");
     Ok(())
 }
 

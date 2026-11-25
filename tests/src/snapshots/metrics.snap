@@ -154,10 +154,10 @@ expression: members
     "public": 1
   },
   "zirbana-live-tests": {
-    "dependencies": 31,
+    "dependencies": 30,
     "files": 23,
-    "lines": 6301,
-    "wide_lines": 439,
+    "lines": 6291,
+    "wide_lines": 440,
     "structs": 31,
     "enums": 19,
     "variants": 96,
@@ -171,8 +171,8 @@ expression: members
   "zirbana-planner": {
     "dependencies": 19,
     "files": 12,
-    "lines": 2084,
-    "wide_lines": 65,
+    "lines": 2090,
+    "wide_lines": 66,
     "structs": 17,
     "enums": 20,
     "variants": 86,
@@ -214,9 +214,9 @@ expression: members
     "public": 31
   },
   "zirbana-store": {
-    "dependencies": 14,
+    "dependencies": 15,
     "files": 3,
-    "lines": 237,
+    "lines": 261,
     "wide_lines": 5,
     "structs": 7,
     "enums": 1,
@@ -231,14 +231,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 24,
-    "lines": 11521,
+    "lines": 11571,
     "wide_lines": 813,
     "structs": 4,
     "enums": 13,
     "variants": 61,
     "traits": 0,
     "aliases": 8,
-    "functions": 689,
+    "functions": 691,
     "long_functions": 1,
     "long_files": 13,
     "public": 0

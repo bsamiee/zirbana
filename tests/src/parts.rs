@@ -5,12 +5,12 @@
 //! Interface these tests are written against, in `zirbana_planner::docker`, beside the one `tests/src/docker.rs` states:
 //! - `image(member: Member, daemon: &Daemon) -> Result<Image, PartError>`: the image a part of `member` runs on a Docker of this platform and image
 //!   store, and its routes in order (decision 482)
-//! - `part(backend: &Name, instance: &Name, image: Image, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os)
-//!   -> Result<Machine<Wanted>, PartError>`: each container of the part as `wanted` gives a declared one, created from `image`, under the secrets its `machine` holds,
-//!   the files it reads at its first start, and the loopback port the store kept for each container port, or each declared container that takes
-//!   one of its names
-//! - `PartError::{Refused(NEVec<Refusal>), Unported { container: Name, port: NonZero<u16> }, Unbuilt { platform: String }, Pin(serde_json::Error),
-//!   Hash(serde_json::Error)}`
+//! - `part(backend: &Name, instance: &Name, image: &Image, machine: Machine, ports: &BTreeMap<u16, u16>, containers: &[Container<Keep>], system: Os)
+//!   -> Result<Machine<Wanted>, PartError>`: each container of the part as `wanted` gives a declared one, created from `image`, under the
+//!   secrets its `machine` holds, the files it reads at its first start with their hash as its label `zirbana.uploads`, and the loopback port
+//!   the store kept for each container port, or each declared container that takes one of its names
+//! - `PartError::{Refused(NEVec<Refusal>), Unported { container: Name, port: NonZero<u16> }, Unbuilt { platform: String },
+//!   Pin(serde_path_to_error::Error<serde_json::Error>), Hash(serde_json::Error)}`
 //! - `Wanted { .., uploads: Vec<Upload>, routes: NEVec<Route> }`, each file the driver puts into the created container before its first start, and
 //!   each way Docker comes to hold its image
 //! - `Daemon { platform: String, store: Store }`, `Store::{Containerd, Graph}`, `Image { name, digest, routes }`, `Route::{Registry(String),
@@ -110,11 +110,11 @@ fn declared(name: &str) -> Result<Container<Keep>, Failure> { resolved_of(&docum
 /// Labels as Docker holds them.
 fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> { pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
 
-/// The labels of a part's container under this alias, hash, and digest: its project, its identity, its lifetime, and the session of `up`
-/// (decisions 212, 248, 361, and 380).
-fn held(alias: &str, hash: &str, digest: &str) -> HashMap<String, String> {
+/// The labels of a part's container under this alias, hash, and digest: its project, its identity, its lifetime, the session of `up`
+/// (decisions 212, 248, 361, and 380), and the hash of the files it takes before its first start where it takes any (open row 201).
+fn held(alias: &str, hash: &str, digest: &str, uploads: Option<&str>) -> HashMap<String, String> {
     let name = format!("container:{alias}");
-    labels([
+    let mut held = labels([
         ("zirbana.project", "tools.local"),
         ("zirbana.name", name.as_str()),
         ("zirbana.config-hash", hash),
@@ -122,7 +122,9 @@ fn held(alias: &str, hash: &str, digest: &str) -> HashMap<String, String> {
         ("zirbana.lifetime", "ephemeral"),
         ("zirbana.session", "tools.local"),
         ("zirbana.engine", env!("CARGO_PKG_VERSION")),
-    ])
+    ]);
+    held.extend(uploads.map(|uploads| ("zirbana.uploads".to_owned(), uploads.to_owned())));
+    held
 }
 
 /// The one published port of a container on loopback at a host port, empty where Docker draws it (finding 4.3 and decision 360).
@@ -214,7 +216,7 @@ fn postgresql_server_reaches_docker_with_its_password_its_volume_and_its_kept_po
             exposed_ports: Some(vec!["5432/tcp".to_owned()]),
             healthcheck: Some(check(&["pg_isready", "--host=127.0.0.1", "--port=5432"])),
             stop_timeout: Some(10),
-            labels: Some(held("postgres", hash, digest(POSTGRES))),
+            labels: Some(held("postgres", hash, digest(POSTGRES), None)),
             networking_config: Some(aliased("postgres")),
             host_config: Some(hosted(Some(mounted("postgres", "/var/lib/postgresql")), published("5432/tcp", "49153"))),
             ..ContainerCreateBody::default()
@@ -276,7 +278,9 @@ fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result
         user: Some("postgres".to_owned()),
         exposed_ports: Some(vec!["6432/tcp".to_owned()]),
         stop_timeout: Some(10),
-        labels: Some(held("postgres-pgbouncer", hash, digest(POSTGRES))),
+        // Open row 201: `printf '%s' '[["/etc/pgbouncer/pgbouncer.ini",999,999,"<hex>"],["/etc/pgbouncer/userlist.txt",999,999,"<hex>"]]' |
+        // shasum -a 256`, each `<hex>` the bytes of a file below as `xxd -p` writes them, the array of RFC 8785 the label hashes.
+        labels: Some(held("postgres-pgbouncer", hash, digest(POSTGRES), Some("f4a99b0dec4ee192d1812a5ca2643284df186ad33e1a33b944850c20c102e910"))),
         networking_config: Some(aliased("postgres-pgbouncer")),
         host_config: Some(hosted(None, published("6432/tcp", "49154"))),
         ..ContainerCreateBody::default()
@@ -329,7 +333,8 @@ fn valkey_cache_reaches_docker_with_its_acl_file_and_its_kept_port() -> Result<(
             exposed_ports: Some(vec!["6379/tcp".to_owned()]),
             healthcheck: Some(check(&["valkey-cli", "-e", "ping"])),
             stop_timeout: Some(10),
-            labels: Some(held("valkey-cache", hash, digest(VALKEY))),
+            // Open row 201: `printf '%s' '[["/data/users.acl",999,999,"<hex>"]]' | shasum -a 256`, `<hex>` the ACL file below as `xxd -p` writes it.
+            labels: Some(held("valkey-cache", hash, digest(VALKEY), Some("21aadfb88d7f079e0adf100ead3d3dde4583903a4bcfbab823a8be22eb1b6788"))),
             networking_config: Some(aliased("valkey-cache")),
             host_config: Some(hosted(Some(mounted("valkey-cache", "/data")), published("6379/tcp", "49155"))),
             ..ContainerCreateBody::default()
@@ -366,7 +371,7 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
         env: Some(env.into()),
         exposed_ports: Some(vec!["8333/tcp".to_owned()]),
         stop_timeout: Some(10),
-        labels: Some(held("seaweedfs", hash, digest(SEAWEEDFS))),
+        labels: Some(held("seaweedfs", hash, digest(SEAWEEDFS), None)),
         networking_config: Some(aliased("seaweedfs")),
         host_config: Some(hosted(Some(mounted("seaweedfs", "/data")), published("8333/tcp", "49160"))),
         ..ContainerCreateBody::default()
@@ -542,6 +547,22 @@ fn volume_docker_holds_is_kept_and_a_part_held_as_wanted_is_left() -> Result<(),
     let (held, other) = (holding(&cache.server), Volume { name: "zirbana.tools.local.old".to_owned(), ..Volume::default() });
     // DESIGN [435]: a volume no wanted container mounts is no wanted name, whoever made it.
     assert_eq!(steps(&[], &[cache], &[held], &[listed()], &[held_volume("valkey-cache"), other])?, want, "the cache held, beside a volume of no label");
+    Ok(())
+}
+
+#[rstest]
+#[case::another_file(Some("0".repeat(64)))]
+#[case::no_record_of_its_files(None)]
+fn part_whose_files_docker_holds_another_record_of_is_recreated(#[case] uploads: Option<String>) -> Result<(), Failure> {
+    let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
+    let held = holding(&cache.server);
+    let labels =
+        cache.server.body.labels.clone().map(|labels| labels.into_iter().filter(|(key, _)| key != "zirbana.uploads").chain(uploads.clone().map(|hash| ("zirbana.uploads".to_owned(), hash))).collect());
+    let held = ContainerInspectResponse { config: Some(ContainerConfig { labels, ..held.config.unwrap_or_default() }), ..held };
+    let want = Steps { prepared: vec![pulled(VALKEY, digest(VALKEY))], wanted: vec![Change::Recreate(cache.server.clone())], ..Steps::default() };
+    // Open row 201: a file no create body holds, which a newer catalog writes otherwise, recreates the part as its body would, so a running
+    // part never keeps an older engine's file.
+    assert_eq!(steps(&[], &[cache], &[held], &[listed()], &[held_volume("valkey-cache")])?, want, "files held as {uploads:?}");
     Ok(())
 }
 

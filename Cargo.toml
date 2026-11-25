@@ -107,7 +107,7 @@ tar    = { version = "0.4.46", default-features = false }                       
 
 # --- [HOST]
 
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] } # Ids and groups of this process, and whether it may run a file
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] } # Ids and groups of this process, and whether it may run a file, and the store's bind of `[::1]` with `IPV6_V6ONLY`, which `std` states no member for
 
 # --- [RANDOM]
 
