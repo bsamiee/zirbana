@@ -1,6 +1,6 @@
-# The PostgreSQL member's image (decisions 201, 443, and 482): `postgres:19` at the digest `postgres.pin` names as `base`, PGDG's packages at
-# the versions below, and pgmq's files, built through Docker's quiet `/build` to one digest under the pin's `SOURCE_DATE_EPOCH`,
-# `rewrite-timestamp`, and OCI media types.
+# The PostgreSQL member's image (decisions 201, 443, 482, and 524): `postgres:19` from ECR Public at the digest `postgres.pin` names as `base`,
+# PGDG's packages at the versions below, and pgmq's files, built through Docker's quiet `/build` to one digest under the pin's
+# `SOURCE_DATE_EPOCH`, `rewrite-timestamp`, and OCI media types.
 ARG BASE
 
 # pgmq is SQL alone and PGDG builds no package of it for 19 (decision 323): its tag's tree, fetched by Git and refused where the tag's commit

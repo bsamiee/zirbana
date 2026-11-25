@@ -4,6 +4,10 @@
   "description": "Declaring, test fixtures, CLI, engine",
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "zirbana": "dist/engine.js"
+  },
+  "files": ["dist"],
   "exports": {
     ".": {
       "types": "./dist/generated/zirbana.d.ts",

@@ -44,7 +44,7 @@ const UPLOADS: &str = "zirbana.uploads";
 pub const PROBE: &str = "probe";
 
 /// One container as the driver creates it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Wanted {
     /// Docker's name for it, with no `/`.
     pub name: String,
@@ -58,6 +58,16 @@ pub struct Wanted {
     pub routes: NEVec<Route>,
     /// Each file put into it once created and before its first start, a part's alone (decision 452).
     pub uploads: Vec<Upload>,
+}
+
+/// Each variable of its body by its name alone, since a part's hold the secrets of its instance, which `catalog::Server` shows by no `Debug`.
+impl fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, body, started, helper, routes, uploads } = self;
+        let env = body.env.as_ref().map(|env| env.iter().map(|pair| format!("{}=[REDACTED]", pair.split_once('=').map_or(pair.as_str(), |(variable, _)| variable))).collect());
+        let body = ContainerCreateBody { env, ..body.clone() };
+        f.debug_struct("Wanted").field("name", name).field("body", &body).field("started", started).field("helper", helper).field("routes", routes).field("uploads", uploads).finish()
+    }
 }
 
 /// An image a create names, which Docker holds where it holds that name with its id or a repository digest at `digest`, and the routes that

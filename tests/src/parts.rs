@@ -76,7 +76,7 @@ fn amd64() -> Daemon { Daemon { platform: "linux/amd64".to_owned(), store: Store
 fn built_routes(platform: &str, manifest: &str) -> NEVec<Route> {
     let build = Route::Build {
         dockerfile: include_str!("../../crates/catalog/src/postgres.Dockerfile"),
-        base: "postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
+        base: "public.ecr.aws/docker/library/postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
         platform: platform.to_owned(),
         epoch: 1_795_573_162,
         tag: "ghcr.io/bsamiee/zirbana-postgres:19",
@@ -355,14 +355,26 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
     // SeaweedFS's pin on the GitHub Container Registry (decision 524).
     const SEAWEEDFS: &str = "ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9";
     // printf '%s' '{"Cmd":["server","-ip=127.0.0.1","-ip.bind=0.0.0.0","-s3","-volume.preStopSeconds=1","-master.telemetry=false",' \
-    //   '"-s3.autoCreateBucket=false","-s3.iam.readOnly=false","-s3.port=8333"],"Env":["AWS_ACCESS_KEY_ID=AK7m2Qx9Zr4Vt1Lp8Wc3Nb6Hd5Fs0Gy",' \
+    //   '"-s3.autoCreateBucket=false","-s3.iam.readOnly=false","-s3.allowedOrigins=","-s3.port=8333"],' \
+    //   '"Env":["AWS_ACCESS_KEY_ID=AK7m2Qx9Zr4Vt1Lp8Wc3Nb6Hd5Fs0Gy",' \
     //   '"AWS_SECRET_ACCESS_KEY=Sk1n6Bm3Vc8Xz0Lk5Jh2Gf7Dd4Sa9Qw","WEED_S3_SSE_KEK=3f9a0c47…2e08"],"ExposedPorts":{"8333/tcp":{}},' \
     //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.seaweedfs","Target":"/data","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
     //   '"PortBindings":{"8333/tcp":[{"HostIp":"127.0.0.1","HostPort":"49160"}]}},"Image":"ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aea…42b9",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["seaweedfs"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "363d53bd4f995910b2798a9fd475014e15c30aa3ec112ac9614a4c611cefaef4";
-    let cmd = ["server", "-ip=127.0.0.1", "-ip.bind=0.0.0.0", "-s3", "-volume.preStopSeconds=1", "-master.telemetry=false", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false", "-s3.port=8333"];
+    let hash = "285d0d6e2dc4a525327d62164d302001a084802cf1d025394cbd47f8e5b55bdf";
+    let cmd = [
+        "server",
+        "-ip=127.0.0.1",
+        "-ip.bind=0.0.0.0",
+        "-s3",
+        "-volume.preStopSeconds=1",
+        "-master.telemetry=false",
+        "-s3.autoCreateBucket=false",
+        "-s3.iam.readOnly=false",
+        "-s3.allowedOrigins=",
+        "-s3.port=8333",
+    ];
     let env = [format!("AWS_ACCESS_KEY_ID={ACCESS_KEY_ID}"), format!("AWS_SECRET_ACCESS_KEY={SECRET_ACCESS_KEY}"), format!("WEED_S3_SSE_KEK={KEY_ENCRYPTION_KEY}")];
     let body = ContainerCreateBody {
         image: Some(SEAWEEDFS.to_owned()),
@@ -383,6 +395,25 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
     let probe = http("60", "http://127.0.0.1:8333/healthz");
     let namespace = probe.host_config.map(|host| HostConfig { network_mode: Some("container:zirbana.tools.local.seaweedfs".to_owned()), ..host });
     assert_eq!(part.server.helper, Some(ContainerCreateBody { host_config: namespace, ..probe }), "its helper");
+    Ok(())
+}
+
+#[rstest]
+#[case::postgresql(Category::RelationalDatabase, Member::Postgres, "postgres", &[(5432, 49153), (6432, 49154)], "POSTGRES_PASSWORD")]
+#[case::valkey(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], "VALKEYCLI_AUTH")]
+#[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs, "seaweedfs", &[(8333, 49160)], "WEED_S3_SSE_KEK")]
+fn part_printed_for_debugging_names_its_variables_and_shows_none_of_their_secrets(
+    #[case] category: Category,
+    #[case] member: Member,
+    #[case] instance: &str,
+    #[case] ports: &[(u16, u16)],
+    #[case] variable: &str,
+) -> Result<(), Failure> {
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no secret"))]
+    let printed = format!("{:?}", planned_part(category, member, instance, ports, &[])?);
+    let shown = [PASSWORD, ACCESS_KEY_ID, SECRET_ACCESS_KEY, KEY_ENCRYPTION_KEY].into_iter().filter(|secret| printed.contains(secret)).collect::<Vec<_>>();
+    // `catalog::Server` shows no secret by its `Debug`, and the containers of its part hold them in their variables as Docker reads them.
+    assert_eq!((printed.contains(variable), shown), (true, Vec::new()), "{member:?}: {printed}");
     Ok(())
 }
 

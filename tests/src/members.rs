@@ -202,15 +202,24 @@ fn valkey_runs_the_settings_of_its_category(#[case] category: Category, #[case] 
 /// Decisions 265 and 454 as amended: SeaweedFS runs one node serving S3 on 8333 with these flags and no other, under `server`, the image
 /// entrypoint's own case, which passes `-dir=/data`, `-volume.max=0`, and `-master.volumeSizeLimitMB=1024` where the command holds none
 /// (SeaweedFS 4.55 `docker/entrypoint.sh:116-122`), since `weed server` runs as `weed weed server` (`docker/entrypoint.sh:152-153`);
-/// `-s3.allowedOrigins` keeps its `*` and `-metricsPort` its 0 by their absence.
+/// `-s3.allowedOrigins=` empty, so a bucket answers a browser's preflight by its own rule alone, and `-metricsPort` keeps its 0 by its absence.
 #[test]
 fn seaweedfs_runs_one_node_with_the_flags_of_decision_265_alone() -> Outcome {
     let server = machine_of(Category::ObjectStorage, Member::Seaweedfs, PASSWORD)?.server;
     let words = argv(&server);
-    let want =
-        BTreeSet::from(["-ip=127.0.0.1", "-ip.bind=0.0.0.0", "-s3", "-s3.port=8333", "-volume.preStopSeconds=1", "-master.telemetry=false", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"]);
+    let want = BTreeSet::from([
+        "-ip=127.0.0.1",
+        "-ip.bind=0.0.0.0",
+        "-s3",
+        "-s3.port=8333",
+        "-volume.preStopSeconds=1",
+        "-master.telemetry=false",
+        "-s3.autoCreateBucket=false",
+        "-s3.iam.readOnly=false",
+        "-s3.allowedOrigins=",
+    ]);
     let (head, flags) = words.split_at(1.min(words.len()));
-    assert_eq!((head, flags.iter().copied().collect::<BTreeSet<_>>(), flags.len()), (&["server"][..], want, 8), "{words:?}");
+    assert_eq!((head, flags.iter().copied().collect::<BTreeSet<_>>(), flags.len()), (&["server"][..], want, 9), "{words:?}");
     Ok(())
 }
 

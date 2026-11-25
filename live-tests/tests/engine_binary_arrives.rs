@@ -265,18 +265,19 @@ fn packed(case: Platform) -> io::Result<Trial> {
         Ok(entry)
     });
     let npm = npm.collect::<io::Result<Vec<_>>>()?;
+    // The declaring package as its registry carries it: its own manifest and built modules, and the optional dependency of each platform
+    // package at the engine's version, which its release writes, since no registry holds one before it.
+    let declaring = Path::new(WORKSPACE).join("packages/javascript/zirbana");
+    let mut tsc = Command::new("pnpm");
+    tsc.args(["exec", "tsc", "--build"]).arg(&declaring).current_dir(WORKSPACE);
+    prepared(tsc)?;
+    let mut manifest = decoded::<serde_json::Map<String, Value>>(&fs_err::read_to_string(declaring.join("package.json"))?)?;
     let names = PLATFORMS.into_iter().map(facts).map(|platform| (format!("@zirbana/cli-{}-{}", platform.os, platform.cpu), Value::from(VERSION)));
-    let manifest = json!({
-        "name": "zirbana",
-        "version": VERSION,
-        "description": "Declaring, test fixtures, CLI, engine",
-        "type": "module",
-        "bin": { "zirbana": "bin/zirbana.js" },
-        "files": ["bin"],
-        "optionalDependencies": names.collect::<serde_json::Map<_, _>>(),
-    });
-    written(&root.join("npm/zirbana/package.json"), &manifest.to_string())?;
-    written(&root.join("npm/zirbana/bin/zirbana.js"), &material("npm/zirbana.js")?)?;
+    manifest.insert("optionalDependencies".to_owned(), Value::Object(names.collect()));
+    written(&root.join("npm/zirbana/package.json"), &Value::Object(manifest).to_string())?;
+    let mut copy = Command::new("cp");
+    copy.arg("-R").arg(declaring.join("dist")).arg(root.join("npm/zirbana"));
+    prepared(copy)?;
     let launcher = pack("npm/zirbana")?;
 
     let mut maturin = Command::new("uvx");
@@ -300,16 +301,15 @@ fn packed(case: Platform) -> io::Result<Trial> {
     let nupkg = format!("Zirbana.{VERSION}.nupkg");
     let nuget = (nupkg.clone(), fs_err::metadata(root.join("feed").join(nupkg))?.len(), Some(NUGET_LIMIT));
 
-    let definition = format!("export default {{ schema: \"{VERSION}\", backend: \"tools\" }};\n");
-    let dependent = json!({ "private": true, "devDependencies": { "zirbana": format!("file:../../packed/{}", launcher.filename) } }).to_string();
+    let definition = "import { backend } from 'zirbana';\n\nexport default backend('tools');\n";
+    let dependent = json!({ "private": true, "type": "module", "devDependencies": { "zirbana": format!("file:../../packed/{}", launcher.filename) } }).to_string();
     let files = [
-        ("npm/backend.ts", definition.clone()),
+        ("npm/backend.ts", definition.to_owned()),
         ("npm/package.json", dependent.clone()),
-        ("pnpm/backend.ts", definition.clone()),
+        ("pnpm/backend.ts", definition.to_owned()),
         ("pnpm/package.json", dependent),
-        ("uv/backend.ts", definition.clone()),
+        ("uv/backend.py", "from zirbana import backend\n\ntools = backend(\"tools\")\n".to_owned()),
         ("uv/pyproject.toml", material("uv/pyproject.toml")?),
-        ("dotnet/backend.ts", definition),
         ("dotnet/zirbana-trial-backend.cs", material("nuget/zirbana-trial-backend.cs")?),
         ("dotnet/nuget.config", material("nuget/nuget.config")?),
         ("dotnet-test/Trial.Tests.csproj", material("nuget/Trial.Tests.csproj")?),
@@ -343,14 +343,16 @@ fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<St
         Manager { project: "npm", install: ("npm", &["install", "--ignore-scripts", "--no-audit", "--no-fund"]), run: ("npx", &["--no", "--", "zirbana", "emit"]), prints: Prints::Document },
         Manager { project: "pnpm", install: ("pnpm", &["install"]), run: ("pnpm", &["exec", "zirbana", "emit"]), prints: Prints::Document },
         Manager { project: "uv", install: ("uv", &["sync", "--no-build"]), run: ("uv", &["run", "zirbana", "emit"]), prints: Prints::Document },
-        Manager { project: "dotnet", install: ("dotnet", &["build", "zirbana-trial-backend.cs"]), run: ("dotnet", &["zirbana-trial-backend.cs", "emit"]), prints: Prints::Document },
+        Manager { project: "dotnet", install: ("dotnet", &["build", "zirbana-trial-backend.cs"]), run: ("dotnet", &["zirbana-trial-backend.cs", "--version"]), prints: Prints::Version },
         Manager { project: "dotnet-test", install: ("dotnet", &["build"]), run: ("dotnet", &["test", "--no-build"]), prints: Prints::Version },
     ];
     const REACHED: &str = concat!(
-        r#"const zirbana = require("node:module").createRequire(require.resolve("zirbana/package.json")); "#,
+        r#"const zirbana = require("node:module").createRequire(require("node:fs").realpathSync("node_modules/zirbana/package.json")); "#,
         r#"console.log(process.argv.slice(1).filter((name) => { try { return zirbana.resolve(`${name}/package.json`); } catch { return false; } }).join(" "));"#,
     );
-    let (document, version) = (format!("{{\"schema\":\"{VERSION}\",\"backend\":\"tools\"}}"), format!("zirbana {VERSION}\n"));
+    // The document `backend('tools')` of either language declares, as `tests/fixtures/bare/document.json` holds it, which each runner writes as
+    // its own language spells JSON.
+    let (document, version) = (json!({ "schema": VERSION, "backend": "tools" }), format!("zirbana {VERSION}\n"));
     let (own, names) = (format!("@zirbana/cli-{}-{}\n", platform.os, platform.cpu), PLATFORMS.map(|each| format!("@zirbana/cli-{}-{}", facts(each).os, facts(each).cpu)));
     let reach = [&["-e", REACHED][..], &names.each_ref().map(String::as_str)].concat();
     let kept = |folder: &&Path| folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("zirbana-trial-backend-"));
@@ -367,7 +369,13 @@ fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<St
         writeln!(report, "[{label} {project}] install wrote:\n{}{}", installed.stdout, installed.stderr)?;
         writeln!(report, "[{label} {project}] start wrote:\n{}{}", started.stdout, started.stderr)?;
         let printed = match prints {
-            Prints::Document => started.stdout == document,
+            Prints::Document => match serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(&started.stdout)) {
+                Ok(printed) => printed == document,
+                Err(unread) => {
+                    writeln!(report, "[{label} {project}] what it printed reads as no document: {unread}")?;
+                    false
+                }
+            },
             Prints::Version => started.stdout.contains(&version),
         };
         if !(installed.status.success() && started.status.success() && printed) {

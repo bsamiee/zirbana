@@ -1,6 +1,6 @@
 {
   "repositories": ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"],
-  "base": "postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
+  "base": "public.ecr.aws/docker/library/postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
   "epoch": 1795573162,
   "platforms": {
     "linux/amd64": { "manifest": "sha256:477d306013f6107dbea66ea3f203172e5154822d3e8b7c9964e6b299a9339bfb", "config": "sha256:6fc7c8baf200032a8a6f3b47902ca2516bdca1a396e9dd6018c82ad9c23fe727" },

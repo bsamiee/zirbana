@@ -146,7 +146,8 @@ fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] m
 }
 
 /// Decisions 201, 482, and 509: PostgreSQL runs this repository's image, published to the GitHub Container Registry and then Docker Hub under
-/// the owner's namespace at the tag of its major, 19, built on `postgres:19` by digest under one epoch for both architectures, each by its
+/// the owner's namespace at the tag of its major, 19, built on `postgres:19` from ECR Public, the first registry of decision 524 that publishes
+/// it, by digest under one epoch for both architectures, each by its
 /// manifest's digest and its config's (decision 443 and `research/behind/decisions-to-write.md` section 12).
 #[test]
 fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest() -> Result<(), Box<dyn Error>> {
@@ -156,7 +157,8 @@ fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest(
     assert_eq!(repositories, nev!["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "decisions 482 and 509: GHCR, then Docker Hub");
     assert_eq!(major(Member::Postgres)?.get(), 19, "DESIGN 06.7: the major its tag names");
     assert_eq!(shapes, [("linux/amd64", true, true, true), ("linux/arm64", true, true, true)], "decision 201: both architectures, each by two digests that differ");
-    assert!(base.starts_with("postgres:19@sha256:") && digested(base.trim_start_matches("postgres:19@")), "decision 443: built on the `19` tag by digest: {base}");
+    let library = "public.ecr.aws/docker/library/postgres:19@";
+    assert!(base.starts_with(library) && digested(base.trim_start_matches(library)), "decisions 443 and 524: built on the `19` tag by digest from ECR Public: {base}");
     assert!(dockerfile.contains("FROM ${BASE}"), "decision 443: the catalog's Dockerfile, built on the pin's base");
     Ok(())
 }
