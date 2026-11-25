@@ -44,14 +44,21 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
 #[case::apply(&["apply"])]
 #[case::apply_of_local_by_name_and_bound(&["apply", "local", "--parallel", "2"])]
 fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_computer(#[case] command: &[&str]) -> io::Result<()> {
-    /// A definition whose container starts at its user's login, which Docker cannot honor on either system (`DESIGN.md` section 08.2).
+    /// A definition whose container starts at its user's login, which Docker cannot honor on either system (`DESIGN.md` section 08.2), each record
+    /// built on a line of its own, so the refusal names the line of the container's builder (decision 451).
     const REFUSED: &str = concat!(
-        r#"export default { schema: "<version>", backend: "tools", local: { containers: [{ id: "container:web", image: "busybox@sha256:"#,
-        r#"80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6", keep: { start: "login" } }] } };"#,
+        "import { backend, container } from \"zirbana\";\n",
+        "const web = container(\"web\", { image: \"busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6\", keep: { start: \"login\" } });\n",
+        "export default backend(\"tools\", { local: { containers: [web] } });\n",
     );
     assert_eq!(
         ran(REFUSED, command, &[])?,
-        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses: `container:web` holds a `keep.start`, which Docker cannot honor\n".into(), String::new(), Vec::new()),
+        (
+            Ok(ExitCode::DataErr),
+            "error: the definition printed a document this engine refuses, written at backend.ts:2: `container:web` holds a `keep.start`, which Docker cannot honor\n".into(),
+            String::new(),
+            Vec::new()
+        ),
         "{command:?}: the status of refused data, the refusal on stderr, nothing printed as a plan, and nothing made under the engine's home"
     );
     Ok(())

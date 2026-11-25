@@ -46,9 +46,8 @@ export function keyed<Value>(value: Value, keys: { readonly [key: string]: unkno
     };
     const at = (held: unknown, [step, ...rest]: ReadonlyArray<string>): unknown => {
         if (typeof held !== 'object' || held === null) return held;
-        const entries: { readonly [key: string]: unknown } = { ...held };
-        if (step === undefined) return Object.fromEntries(Object.entries(entries).map(([key, item]) => [key, named(item)]));
-        return step in entries ? { ...entries, [step]: at(entries[step], rest) } : held;
+        if (step === undefined) return Object.fromEntries(Object.entries(held).map(([key, item]) => [key, named(item)]));
+        return step in held ? { ...held, [step]: at(Reflect.get(held, step), rest) } : held;
     };
     return paths.reduce<unknown>(at, value) as Value;
 }

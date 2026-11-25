@@ -34,15 +34,19 @@ fn folder(files: &[(&str, &str)]) -> io::Result<TempDir> {
     Ok(root)
 }
 
-/// The engine run in `root` with `arguments`, and `PATH` holding the repository's Python environment first, as `uv run` puts it, so `python3` imports
-/// `zirbana`, then the caller's own, where Node and the repository's `node_modules` are found.
+/// `PATH` holding the repository's Python environment first, as `uv run` puts it, so `python3` imports `zirbana`, then the caller's own, where Node and
+/// the repository's `node_modules` are found.
 #[expect(clippy::disallowed_methods, reason = "The child's `PATH` extends the test's own, which no argument of a test harness parses")]
-fn engine(root: &Path, arguments: &[&str]) -> io::Result<Command> {
+fn path() -> io::Result<OsString> {
     let python = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/bin"))?;
     let caller = env::var_os("PATH");
-    let path = env::join_paths(iter::once(python).chain(caller.iter().flat_map(env::split_paths))).map_err(io::Error::other)?;
+    env::join_paths(iter::once(python).chain(caller.iter().flat_map(env::split_paths))).map_err(io::Error::other)
+}
+
+/// The engine run in `root` with `arguments` under [`path`].
+fn engine(root: &Path, arguments: &[&str]) -> io::Result<Command> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-    command.args(arguments).current_dir(root).env("PATH", path);
+    command.args(arguments).current_dir(root).env("PATH", path()?);
     Ok(command)
 }
 
@@ -50,6 +54,14 @@ fn engine(root: &Path, arguments: &[&str]) -> io::Result<Command> {
 #[expect(clippy::disallowed_methods, reason = "Any JSON decodes into a `Value`, so its decode fails only at a line and column, with no field path to name")]
 fn printed(output: &Output) -> (Result<ExitCode, TryFromExitStatusError>, String, Option<Value>) {
     (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), serde_json::from_slice(&output.stdout).ok())
+}
+
+/// Asserts that `stream` names each of `parts` after the one before it.
+#[track_caller]
+fn assert_named_in_order(stream: &str, parts: &[&str]) {
+    let mut rest = stream;
+    let named = parts.iter().copied().take_while(|part| rest.split_once(part).map(|(_, after)| rest = after).is_some()).collect::<Vec<_>>();
+    assert_eq!(named, parts, "the parts the stream names, in order: {stream}");
 }
 
 #[test]
@@ -107,6 +119,7 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_writes_and_warning
         (Ok(ExitCode::Ok), document.replace("<version>", VERSION).into()),
         "status, and stdout the document alone, in the key order its runner wrote, which neither sorted keys nor the fields of `Document` follow: {stderr}"
     );
+    // Writes through a buffer and around it reach stderr in no order a runtime states.
     assert_eq!(named.iter().copied().filter(|part| stderr.contains(part)).collect::<Vec<_>>(), named, "the parts stderr names: {stderr}");
     Ok(())
 }
@@ -251,13 +264,47 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     ExitCode::DataErr,
     &["refuses, written at backend.ts:2: local.daemons[0].id: "],
 )]
+#[case::field_of_a_record_built_in_another_module_of_the_writer(
+    &[
+        ("part.ts", "import { daemon } from \"zirbana\";\nexport const second = daemon(\"Second\", { command: [\"second\"] });\n"),
+        ("backend.ts", "import { backend } from \"zirbana\";\nimport { second } from \"./part.ts\";\nexport default backend(\"tools\", { local: { daemons: [second] } });\n"),
+    ],
+    ExitCode::DataErr,
+    &["refuses, written at part.ts:2: local.daemons[0].id: "],
+)]
+// A frame of code `new Function` compiled names no file, and one of a `vm` context names the file its caller gave, which is no path: the writer's call is
+// the first frame past each.
+#[case::field_of_a_record_built_by_a_function_of_no_file(
+    &[("backend.ts", "import { backend } from \"zirbana\";\nexport default new Function(\"backend\", \"return backend('Tools');\")(backend);\n")],
+    ExitCode::DataErr,
+    &["refuses, written at backend.ts:2: backend: "],
+)]
+#[case::field_of_a_record_built_in_a_context_of_another_name(
+    &[("backend.ts", "import vm from \"node:vm\";\nimport { backend } from \"zirbana\";\nexport default vm.runInNewContext(\"backend('Tools')\", { backend }, { filename: \"virtual.ts\" });\n")],
+    ExitCode::DataErr,
+    &["refuses, written at backend.ts:3: backend: "],
+)]
+// A rule across records names the record that repeats the subject of its first refusal.
 #[case::rule_across_records_of_builders(
     &[("backend.ts", concat!(
-        "import { backend, daemon } from \"zirbana\";\n",
-        "export default backend(\"tools\", { local: { daemons: [daemon(\"api\", { command: [\"a\"] }), daemon(\"api\", { command: [\"b\"] })] } });\n",
+        "import { backend, daemon } from \"zirbana\";\nconst first = daemon(\"api\", { command: [\"a\"] });\n",
+        "const second = daemon(\"api\", { command: [\"b\"] });\nexport default backend(\"tools\", { local: { daemons: [first, second] } });\n",
     ))],
     ExitCode::DataErr,
-    &["this engine refuses: ", "daemon:api"],
+    &["refuses, written at backend.ts:3: ", "`daemon:api`"],
+)]
+#[case::document_already_in_its_folder(
+    &[("backend.ts", concat!(
+        r#"import { writeFileSync } from "node:fs"; writeFileSync(`${process.env.ZIRBANA_OUTDIR}/document.json`, "{}"); "#,
+        r#"export default { schema: "<version>", backend: "tools" };"#,
+    ))],
+    ExitCode::Config,
+    &["EEXIST", FAILED],
+)]
+#[case::document_the_engine_cannot_read(
+    &[("backend.ts", r#"import { mkdirSync } from "node:fs"; mkdirSync(`${process.env.ZIRBANA_OUTDIR}/document.json`); process.exit(0);"#)],
+    ExitCode::IoErr,
+    &["document.json"],
 )]
 #[case::folder_holding_both_definitions(
     &[("backend.ts", DOCUMENT), ("backend.py", "from zirbana import backend\n\ntools = backend(\"tools\")\n")],
@@ -271,7 +318,7 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     &["a logs end", "definition broke after its logs", FAILED_PYTHON],
 )]
 #[case::python_failing_after_a_document_it_refuses(
-    &[("backend.py", "from zirbana import backend\n\ntools = backend(\"Tools\")\nraise SystemExit(3)\n")],
+    &[("backend.py", "import atexit, os\nfrom zirbana import backend\n\ntools = backend(\"Tools\")\natexit.register(os._exit, 3)\n")],
     ExitCode::Config,
     &[FAILED_PYTHON, "exit status: 3"],
 )]
@@ -290,6 +337,26 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     &[("backend.py", "from zirbana import backend\n\ntools = backend(\"tools\")\nshops = backend(\"shops\")\n")],
     ExitCode::Config,
     &["`backend.py` declares 2 backends", "`tools`", "`shops`", FAILED_PYTHON],
+)]
+#[case::python_declaring_two_backends_of_one_name(
+    &[("backend.py", "from zirbana import backend\n\ntools = backend(\"tools\")\nshops = backend(\"tools\")\n")],
+    ExitCode::Config,
+    &["`backend.py` declares 2 backends", "`tools`", "`shops`", FAILED_PYTHON],
+)]
+#[case::python_declaring_a_backend_no_builder_returned(
+    &[("backend.py", "tools = {\"schema\": \"<version>\", \"backend\": \"tools\"}\n")],
+    ExitCode::Config,
+    &["`backend.py` declares no backend", FAILED_PYTHON],
+)]
+#[case::python_declaring_a_backend_json_cannot_hold(
+    &[("backend.py", "from zirbana import backend, container\n\ntools = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"<image>\", keep={\"attempts\": float(\"nan\")})]})\n")],
+    ExitCode::Config,
+    &["`backend.py` declares a backend JSON cannot hold: ", FAILED_PYTHON],
+)]
+#[case::python_document_already_in_its_folder(
+    &[("backend.py", "import os\nfrom zirbana import backend\n\nopen(os.path.join(os.environ[\"ZIRBANA_OUTDIR\"], \"document.json\"), \"x\").close()\ntools = backend(\"tools\")\n")],
+    ExitCode::Config,
+    &["FileExistsError", FAILED_PYTHON],
 )]
 #[case::python_field_of_the_record_of_its_backend(
     &[("backend.py", "from zirbana import backend\n\ntools = backend(\"Tools\")\n")],
@@ -321,16 +388,19 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     &["refuses, written at part.py:2: local.daemons[0].id: "],
 )]
 #[case::python_rule_across_records_of_builders(
-    &[("backend.py", "from zirbana import backend, daemon\ntools = backend(\"tools\", local={\"daemons\": [daemon(\"api\", command=[\"a\"]), daemon(\"api\", command=[\"b\"])]})\n")],
+    &[("backend.py", concat!(
+        "from zirbana import backend, daemon\nfirst = daemon(\"api\", command=[\"a\"])\nsecond = daemon(\"api\", command=[\"b\"])\n",
+        "tools = backend(\"tools\", local={\"daemons\": [first, second]})\n",
+    ))],
     ExitCode::DataErr,
-    &["this engine refuses: ", "daemon:api"],
+    &["refuses, written at backend.py:3: ", "`daemon:api`"],
 )]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
     let output = engine(root.path(), &["emit"])?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout: {stderr}");
-    assert_eq!(named.iter().copied().filter(|part| stderr.contains(part)).collect::<Vec<_>>(), named, "the parts stderr names: {stderr}");
+    assert_named_in_order(&stderr, named);
     Ok(())
 }
 
@@ -383,21 +453,85 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
     let output = engine(root.path(), &["emit"])?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout: {stderr}");
-    assert_eq!(named.iter().copied().filter(|part| stderr.contains(part)).collect::<Vec<_>>(), named, "the parts stderr names: {stderr}");
+    assert_named_in_order(&stderr, named);
     Ok(())
 }
 
+/// A runtime on `PATH` that cannot start, or one that writes the document itself in place of the runner, under a `PATH` of the folder alone.
 #[rstest]
-#[case::node_absent_from_path("backend.ts", "node", &[])]
-#[case::node_not_executable("backend.ts", "node", &[("node", "#!/bin/sh\n")])]
-#[case::python_absent_from_path("backend.py", "python3", &[])]
-#[case::python_not_executable("backend.py", "python3", &[("python3", "#!/bin/sh\n")])]
-fn runtime_that_cannot_start_exits_unavailable(#[case] file: &str, #[case] program: &str, #[case] programs: &[(&str, &str)]) -> io::Result<()> {
-    let root = folder(&[programs, &[(file, DOCUMENT)]].concat())?;
-    let output = engine(root.path(), &["emit"])?.env("PATH", ".").output()?;
+#[case::node_absent_from_path("backend.ts", &[], ExitCode::Unavailable, &["could not start node: "])]
+#[case::node_not_executable("backend.ts", &[("node", "#!/bin/sh\n", 0o644)], ExitCode::Unavailable, &["could not start node: "])]
+#[case::python_absent_from_path("backend.py", &[], ExitCode::Unavailable, &["could not start python3: "])]
+#[case::python_not_executable("backend.py", &[("python3", "#!/bin/sh\n", 0o644)], ExitCode::Unavailable, &["could not start python3: "])]
+// A runtime that writes no map of where its records were written, or one no list of sites spells, gets the refusal's sentence alone
+// (`ARCHITECTURE.md` section 04.2).
+#[case::runtime_writing_no_map(
+    "backend.ts",
+    &[("node", "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n", 0o755)],
+    ExitCode::DataErr,
+    &["this engine refuses: backend: "],
+)]
+#[case::runtime_writing_a_map_of_no_sites(
+    "backend.ts",
+    &[(
+        "node",
+        concat!(
+            "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n",
+            "printf '%s' '[[[], \"backend.ts\", 0]]' > \"$ZIRBANA_OUTDIR/written.json\"\n",
+        ),
+        0o755,
+    )],
+    ExitCode::DataErr,
+    &["this engine refuses: backend: "],
+)]
+fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[case] programs: &[(&str, &str, u32)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
+    let root = folder(&[(file, DOCUMENT)])?;
+    programs.iter().try_for_each(|(program, script, mode)| {
+        fs_err::write(root.path().join(program), script.replace("<version>", VERSION))?;
+        fs_err::set_permissions(root.path().join(program), Permissions::from_mode(*mode))
+    })?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("emit").current_dir(root.path()).env("PATH", ".").output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Unavailable), b"".as_slice()), "status, and an empty stdout");
-    assert!(stderr.contains(&format!("could not start {program}: ")), "stderr names the program that did not start: {stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(status), b"".as_slice()), "status, and an empty stdout: {stderr}");
+    assert_named_in_order(&stderr, named);
+    Ok(())
+}
+
+/// The runner of each language, run by hand with no folder or no definition named, ends before it reads the definition, naming what it lacks.
+#[rstest]
+#[case::typescript_with_no_folder("node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#, "backend.ts"], &[], "ZIRBANA_OUTDIR names no folder")]
+#[case::python_with_no_folder("python3", &["-m", "zirbana.definition", "backend.py"], &[], "ZIRBANA_OUTDIR names no folder")]
+#[case::typescript_with_no_definition("node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#], &[("ZIRBANA_OUTDIR", ".")], "no definition named")]
+fn runner_run_by_hand_ends_naming_what_it_lacks(#[case] program: &str, #[case] arguments: &[&str], #[case] variables: &[(&str, &str)], #[case] named: &str) -> io::Result<()> {
+    let root = folder(&[("backend.ts", DOCUMENT), ("backend.py", "from zirbana import backend\n\ntools = backend(\"tools\")\n")])?;
+    let output = Command::new(program).args(arguments).current_dir(root.path()).env("PATH", path()?).env_remove("ZIRBANA_OUTDIR").envs(variables.iter().copied()).output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!((output.status.code(), output.stdout.as_slice()), (Some(1), b"".as_slice()), "status, and an empty stdout: {stderr}");
+    assert_named_in_order(&stderr, &[named]);
+    Ok(())
+}
+
+/// A definition reading stdin reads its end at once, where the engine's own stdin holds bytes (decision 517).
+#[test]
+fn definition_reading_stdin_reads_none_of_the_engines() -> io::Result<()> {
+    let root = folder(&[("input", "held"), ("backend.ts", r#"import { readFileSync } from "node:fs"; export default { schema: "<version>", backend: readFileSync(0, "utf8") || "tools" };"#)])?;
+    let output = engine(root.path(), &["emit"])?.stdin(fs_err::File::open(root.path().join("input"))?.into_file()).output()?;
+    assert_eq!(printed(&output), (Ok(ExitCode::Ok), String::new(), Some(serde_json::json!({ "schema": VERSION, "backend": "tools" }))), "status, an empty stderr, and a document of no input");
+    Ok(())
+}
+
+/// A caller's `PYTHONINSPECT`, which reports the runner's own exit after a throw, leaves the report of a failing definition as `python backend.py` prints
+/// it (decision 518).
+#[test]
+fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Result<()> {
+    let root = folder(&[("backend.py", "raise RuntimeError(\"definition broke\")\n")])?;
+    let output = engine(root.path(), &["emit"])?.env("PYTHONINSPECT", "1").output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        (ExitCode::try_from(output.status), stderr.matches("Traceback").count(), stderr.contains("SystemExit")),
+        (Ok(ExitCode::Config), 1, false),
+        "status, one traceback, and no exit of the runner: {stderr}"
+    );
     Ok(())
 }
 
@@ -441,7 +575,7 @@ fn stdout_the_engine_cannot_write_exits_io_err(#[case] definition: &str) -> io::
 #[rstest]
 #[case::help(r#"exec "$0" --help > out"#, &[])]
 #[case::usage(r#"exec "$0" frobnicate 2> out"#, &[])]
-#[case::refusal(r#"exec "$0" emit 2> out"#, &[("backend.ts", REFUSED)])]
+#[case::failure(r#"exec "$0" emit 2> out"#, &[])]
 fn report_into_a_file_past_its_size_limit_exits_io_err(#[case] command: &str, #[case] files: &[(&str, &str)]) -> io::Result<()> {
     let root = folder(files)?;
     let output = Command::new("sh").args(["-c", &format!(r#"trap "" XFSZ; ulimit -f 0; {command}"#), env!("CARGO_BIN_EXE_zirbana")]).current_dir(&root).output()?;
@@ -461,7 +595,7 @@ fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] argumen
     let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "status, and an empty stdout: {arguments:?}");
-    assert_eq!(named.iter().copied().filter(|part| stderr.contains(part)).collect::<Vec<_>>(), named, "the parts stderr names: {stderr}");
+    assert_named_in_order(&stderr, named);
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! The engine: one program holding every piece of logic, with a command line.
 
-#![feature(closure_lifetime_binder, error_reporter, exit_status_error, try_blocks)]
+#![feature(closure_lifetime_binder, deref_patterns, error_reporter, exit_status_error, try_blocks)]
 
 use core::fmt;
 use core::num::NonZero;
@@ -151,8 +151,8 @@ enum EngineError {
     Failed { definition: &'static str, source: ExitStatusError },
     #[error("definition `{0}` ended before its document was written")]
     Unwritten(&'static str),
-    /// A refused document, with the file and line of the writer's source where the builder of the nearest record holding the refused field was called,
-    /// where the definition's run wrote one.
+    /// A refused document, with the file and line of the writer's source where the builder of the nearest record holding the refused field, or the
+    /// subject of the first refusal, was called, where the definition's run wrote one.
     #[error("the definition printed a document this engine refuses{}", fmt::from_fn(|out| written.iter().try_for_each(|(file, line)| write!(out, ", written at {}:{line}", file.display()))))]
     Refused { source: zirbana_document::DocumentError, written: Option<(PathBuf, NonZero<u32>)> },
     #[error("the definition holds no environment `{environment}`, where it holds `local`{}", held.iter().format_with("", |name, out| out(&format_args!(", `{name}`"))))]

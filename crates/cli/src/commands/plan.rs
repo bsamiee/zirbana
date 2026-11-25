@@ -15,9 +15,8 @@ use std::thread;
 use bollard_stubs::models::ContainerCreateBody;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use tokio::runtime::{Builder, Runtime};
-use zirbana_document::{Container, Daemon, DockerStart, Document, DocumentError, Environment, Scope};
+use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Scope};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::supervisor::{self, timed};
@@ -28,7 +27,7 @@ use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, located, own, prefixed, timer};
 use zirbana_resolver::{Keep, Resources, placed, resolved};
-use zirbana_types::{Name, Os, Refusal};
+use zirbana_types::{Name, Os};
 
 use super::emit::emitted;
 use crate::{EngineError, Host, Operation};
@@ -41,16 +40,16 @@ pub(crate) const SYSTEM: Os = cfg_select! {
 
 /// Plans an environment and prints the plan.
 pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), EngineError> {
-    let (_, document) = emitted()?;
+    let (written, document) = emitted()?;
     let again: &[&str] = if json { &["plan", "local", "--json"] } else { &["plan", "local"] };
     let bound = processors()?;
     let plan = if let Some(named) = named(&document, environment)? {
-        Plan::Placed(placed(&document, named).map_err(refused)?)
+        Plan::Placed(placed(&document, named).map_err(|refusals| written.refused(refusals))?)
     } else {
-        let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
+        let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
         runtime()?.block_on(async {
             let found = supervisor::found(SYSTEM, &stated).await?;
-            let supervised = located(stated, &found).map_err(refused)?;
+            let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
             let guest = match SYSTEM {
                 Os::Macos => Some(needed(&document, host).await?),
                 Os::Linux => None,
@@ -101,9 +100,6 @@ pub(crate) fn named<'document>(document: &'document Document, environment: &Name
             .ok_or_else(|| EngineError::Absent { environment: environment.clone(), held: document.environments.iter().map(|held| held.id.name.clone()).collect() }),
     }
 }
-
-/// The resolver's refusals of a document as the engine's refusal of it, which names no line, since no path of the document holds a relation.
-pub(crate) const fn refused(refusals: NEVec<Refusal>) -> EngineError { EngineError::Refused { source: DocumentError::Rules(refusals), written: None } }
 
 /// A runtime on this thread alone, since each command awaits one thing after another and fans out within a stream alone.
 pub(crate) fn runtime() -> Result<Runtime, EngineError> { Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start("a runtime"), source }) }

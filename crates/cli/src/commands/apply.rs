@@ -27,22 +27,22 @@ use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Name, Os};
 
 use super::emit::emitted;
-use super::plan::{SYSTEM, changes, docker, folder, install, named, needed, processors, refused, runtime, steps};
+use super::plan::{SYSTEM, changes, docker, folder, install, named, needed, processors, runtime, steps};
 use crate::{EngineError, Host, Operation};
 
 /// Carries out the plan of `local` on this computer, with at most `parallel` changes of its containers at once.
 ///
 /// Each daemon's program is found on this computer before any step, so a program it lacks is refused with nothing changed (decision 419).
 pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), EngineError> {
-    let (_, document) = emitted()?;
+    let (written, document) = emitted()?;
     if named(&document, environment)?.is_some() {
         return Err(EngineError::Unplaced { environment: environment.clone() });
     }
-    let Resources { containers: resolved, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
+    let Resources { containers: resolved, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
     let bound = parallel.map_or_else(processors, Ok)?;
     runtime()?.block_on(async {
         let found = supervisor::found(SYSTEM, &stated).await?;
-        let supervised = located(stated, &found).map_err(refused)?;
+        let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
         let folder = folder(host);
         // A guest that runs for no container stays as it is, since Docker starts only for a command that needs it (decision 208).
         let sizes = document.local.as_ref().map_or_default(|local| local.docker);

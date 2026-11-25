@@ -1,5 +1,6 @@
 """The kernel of the declaring package, written by hand: the release every document states, what builders read, and what the runner writes of a definition's backend."""
 
+import copy
 import os
 import traceback
 from collections.abc import Iterator, Mapping, Sequence
@@ -68,7 +69,10 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
             case []:
                 return {key: named(item) for key, item in held.items()}
             case [step, *rest] if step in held:
-                return {**held, step: at(held[step], rest)}
+                # A copy of a record a builder returned keeps its type and its site.
+                copied = copy.copy(held) if isinstance(held, dict) else dict(held)
+                copied[step] = at(held[step], rest)
+                return copied
             case _:
                 return held
 

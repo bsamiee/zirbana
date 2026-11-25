@@ -7,6 +7,10 @@ default-filter = "not package(zirbana-live-tests)" # Live trials run apart, as `
 leak-timeout   = { period = "200ms", result = "fail" }
 slow-timeout   = { period = "60s", terminate-after = 3 }
 
+[[profile.default.overrides]]
+filter       = "binary_id(zirbana-cli::emit)"
+slow-timeout = { period = "15s", terminate-after = 2 } # Each case of `emit` ends in under a second, so a definition the runner leaves running fails in 30 s, where it held the run 180
+
 [profile.live] # Each setting of the default profile but its filter, and the overrides below
 default-filter = "package(zirbana-live-tests)" # Every live trial, or the one `-E 'binary_id(zirbana-live-tests::<case>)'` names
 
