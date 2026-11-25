@@ -278,6 +278,8 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
                 serve.wait().await.map_err(starting)?;
                 time::sleep(Duration::from_millis(50)).await;
             } else if let ResponsePayload::Error(answer) = decoded(&line, Operation::Start("the session process"))?.payload {
+                // A process that reported its failure ends at once, and is waited for, so none outlives the command that started it.
+                serve.wait().await.map_err(starting)?;
                 return Err(EngineError::Unserved { operation: Operation::Start("its listener"), answer: answer.into_owned() });
             }
         }

@@ -51,7 +51,7 @@ expression: members
   "zirbana-cli": {
     "dependencies": 33,
     "files": 8,
-    "lines": 1261,
+    "lines": 1263,
     "wide_lines": 58,
     "structs": 5,
     "enums": 6,
