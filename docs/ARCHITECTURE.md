@@ -228,19 +228,20 @@ Golden documents are data under `tests/fixtures`, one folder per case holding a 
 
 How a definition runs, with no host for any language inside the engine:
 
-| [INDEX] | [LANGUAGE] | [A_CONSUMER_RUNS]        | [WHAT_RUNS_THE_FILE]                                                         |
-| :-----: | :--------- | :----------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | TypeScript | `npx zirbana plan`       | Node, started by the engine on `backend.ts` with no build step               |
-|  [02]   | Python     | `uv run zirbana plan`    | Python, started by the engine                                                |
-|  [03]   | C#         | `dotnet backend.cs plan` | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it holds |
-|  [04]   | Any        | `zirbana logs <name>`    | The same: a command that starts from a definition emits again                |
+| [INDEX] | [LANGUAGE] | [A_CONSUMER_RUNS]        | [WHAT_RUNS_THE_FILE]                                                                                 |
+| :-----: | :--------- | :----------------------- | :--------------------------------------------------------------------------------------------------- |
+|  [01]   | TypeScript | `npx zirbana plan`       | Node on `PATH`, started by the engine with the package's runner `zirbana/definition` on `backend.ts` |
+|  [02]   | Python     | `uv run zirbana plan`    | `python3` on `PATH`, started by the engine as `python3 -m zirbana.definition backend.py`             |
+|  [03]   | C#         | `dotnet backend.cs plan` | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it holds                         |
+|  [04]   | Any        | `zirbana logs <name>`    | The same: a command that starts from a definition emits again                                        |
 
-- A definition is a program that writes one document, and the engine reads that document from a pipe of its own, so what a definition prints never reaches it
-- Beside the document a definition writes, on the descriptor `ZIRBANA_WRITTEN` names, a map from a document path to the file and line of the writer's source that wrote it, and a refusal of a path names the nearest one that map holds (`DESIGN.md` decision [451]); a runtime that writes no map gets the refusal's sentence alone
-- For TypeScript the engine imports `backend.ts` in Node and prints its default export as JSON, and a TypeScript definition calls no `emit`
-- The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, an unreadable one 77, a folder in its place 74, Node not startable 69, a definition that fails or exports no default 78, a refused document 65
+- A definition is a module whose backend value its declaring package's runner writes as `document.json` into a folder the engine names in `ZIRBANA_OUTDIR`, and the engine reads it after the definition exits 0, so what a definition prints never reaches it
+- Beside it the runner writes `written.json`, a map from a document path to the file and line of the writer's source that wrote it, and a refusal of a path names the nearest one that map holds (`DESIGN.md` decision [451]); a runtime that writes no map gets the refusal's sentence alone
+- A TypeScript definition's backend is its default export, and a Python definition's is the one module-level value `backend(...)` returned; neither calls `emit`
+- A folder holds `backend.ts` or `backend.py`, and both is refused
+- The engine prints a document unchanged once its shape accepts it, and tells failures apart by exit status: no definition 66, an unreadable one 77, a folder in its place 74, a runtime not startable 69, a definition that fails or writes no document 78, a refused document 65
 - A reader that closes stdout early ends any command as a success, and any other failed write exits by its `io::Error`
-- What a definition itself writes to stdout goes to stderr, and the document is the default export alone
+- What a definition itself writes to stdout goes to stderr
 - `zirbana emit` prints that same document for tests and for CI
 - Declaring needs no live protocol, since a declaration is plain data and passes no handle or callback
 - A call of an act from a declaring package starts the engine with arguments and reads JSON back

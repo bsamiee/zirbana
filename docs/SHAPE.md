@@ -427,7 +427,8 @@ import { resources } from './zirbana/resources.ts';
 
 const { db, files } = resources();
 await using sql = postgres(db.poolUrl);
-const s3 = new S3Client({ ...files, credentials: files });
+const { endpoint, region, forcePathStyle, requestChecksumCalculation } = files;
+const s3 = new S3Client({ endpoint, region, forcePathStyle, requestChecksumCalculation, credentials: files });
 db.port;                   // number
 db.poolURL;                // compile error
 ```
@@ -634,7 +635,7 @@ One declaration, three languages, one document. Declaring is built for TypeScrip
 ```python
 web = machine("web", hetzner.server(size="<plan>", region="<region>"))
 portfolio = app("portfolio", node("./apps/portfolio"), needs={"db": postgres(extensions=["vector"])})
-emit(backend("<name>", apps=[portfolio], environments=[environment("production", machines=[web])]))
+site = backend("<name>", apps=[portfolio], environments=[environment("production", machines=[web])])
 ```
 
 ```csharp
@@ -657,9 +658,9 @@ Document each of them produces, in part:
 }
 ```
 
-- A definition is a program that prints one document, and that is the whole contract of a language
-- The engine starts that program and reads its output: Node on `backend.ts`, whose default export is the backend
-- A Python or C# definition prints its own document through one `emit` call
+- A definition is a module whose backend value its declaring package's runner writes as one document, and that is the whole contract of a language
+- The engine starts the declaring package's runner on that file and reads what it writes: Node on `backend.ts`, whose default export is the backend, and `python3` on `backend.py`, whose backend is the one module-level value `backend(...)` returned
+- A Python definition calls no `emit`, and a C# definition prints its own document through one `Emit` call
 - A C# definition is a one-file program, and it names this product's package and version on its first line and enters no app's project file
 - `Zirbana` brings its static usings, so a one-file definition calls `Machine`, `App`, and `Emit` with no `using` line
 - A command reaches the engine through each language's own runner: `npx zirbana plan`, `uv run zirbana plan`, `dotnet backend.cs plan`
