@@ -140,28 +140,33 @@ def test_runner_writes_any_sequence_and_mapping_and_leaves_out_none_alone(tmp_pa
     ), "status, nothing on stdout or stderr, the document, and the sites of the records each sequence and mapping holds"
 
 
-@pytest.mark.parametrize(
-    "declaration",
-    [
-        pytest.param('from zirbana import container, daemon\nd = daemon("b", command=("x",), after=[container("a", image="img")])\n', id="reference_of_another_kind"),
-        pytest.param('from zirbana import daemon\nd = daemon("b", command=("x",), after=["daemon:a"])\n', id="reference_as_text"),
-        pytest.param('from zirbana import container\nc = container("a", image="img", keep={"restart": "sometimes"})\n', id="word_outside_its_set"),
-        pytest.param('from zirbana import container\nc = container("a", "img")\n', id="keyword_by_position"),
-        pytest.param('from zirbana import backend\nb = backend(backend="tools")\n', id="positional_by_keyword"),
-        pytest.param('from zirbana import container\nc = container("a", image="img", keep={"backoff": "10s"})\n', id="key_of_no_field"),
-        pytest.param('from zirbana import daemon\nd = daemon(command=("x",))\n', id="required_positional_left_out"),
-        pytest.param('from zirbana import container\nc = container("a")\n', id="required_keyword_left_out"),
-        pytest.param('from zirbana import container\nc = container("a", image="img", bogus=1)\n', id="keyword_of_no_field"),
-        pytest.param('from zirbana import app\na = app("docs", {"files": {}})\n', id="required_key_of_a_record_left_out"),
-        pytest.param('from zirbana import app\na = app("docs", {"files": {"folder": "dist", "from": "bad"}})\n', id="key_python_spells_not_of_the_wrong_type"),
-        pytest.param('from zirbana import Container\nc: Container = {"id": "container:a", "image": "img"}\n', id="identity_as_text"),
-        pytest.param('from zirbana import Container, DaemonId\nc: Container = {"id": DaemonId("daemon:a"), "image": "img"}\n', id="identity_of_another_kind"),
-    ],
-)
-def test_ty_refuses_a_declaration_the_shapes_refuse(tmp_path: Path, declaration: str) -> None:
-    (tmp_path / "backend.py").write_text(declaration)
-    checked = _checked(tmp_path / "backend.py")
-    refusals = [line for line in checked.stdout.splitlines() if ": error[" in line]
-    rules = {(line.split(":")[1], line.split("error[")[1].split("]")[0]) for line in refusals}
-    # Each refusal sits on the line of the declaration, and none is of a name the package lacks, whatever a release of ty calls its rule.
-    assert (checked.returncode, checked.stderr, {line for line, _ in rules}, any(rule.startswith("unresolved-") for _, rule in rules)) == (1, "", {"2"}, False), f"{declaration}{checked.stdout}"
+REFUSED = {
+    "reference_of_another_kind": 'from zirbana import container, daemon\nd = daemon("b", command=("x",), after=[container("a", image="img")])\n',
+    "reference_as_text": 'from zirbana import daemon\nd = daemon("b", command=("x",), after=["daemon:a"])\n',
+    "word_outside_its_set": 'from zirbana import container\nc = container("a", image="img", keep={"restart": "sometimes"})\n',
+    "keyword_by_position": 'from zirbana import container\nc = container("a", "img")\n',
+    "positional_by_keyword": 'from zirbana import backend\nb = backend(backend="tools")\n',
+    "key_of_no_field": 'from zirbana import container\nc = container("a", image="img", keep={"backoff": "10s"})\n',
+    "required_positional_left_out": 'from zirbana import daemon\nd = daemon(command=("x",))\n',
+    "required_keyword_left_out": 'from zirbana import container\nc = container("a")\n',
+    "keyword_of_no_field": 'from zirbana import container\nc = container("a", image="img", bogus=1)\n',
+    "required_key_of_a_record_left_out": 'from zirbana import app\na = app("docs", {"files": {}})\n',
+    "key_python_spells_not_of_the_wrong_type": 'from zirbana import app\na = app("docs", {"files": {"folder": "dist", "from": "bad"}})\n',
+    "identity_as_text": 'from zirbana import Container\nc: Container = {"id": "container:a", "image": "img"}\n',
+    "identity_of_another_kind": 'from zirbana import Container, DaemonId\nc: Container = {"id": DaemonId("daemon:a"), "image": "img"}\n',
+}
+"""Each declaration the shapes refuse, by what it holds wrong, on the second line of its own file."""
+
+
+def test_ty_refuses_each_declaration_the_shapes_refuse_at_its_line(tmp_path: Path) -> None:
+    for name, declaration in REFUSED.items():
+        (tmp_path / f"{name}.py").write_text(declaration)
+    checked = _checked(*(tmp_path / f"{name}.py" for name in REFUSED))
+    found: dict[str, set[tuple[str, str]]] = {name: set() for name in REFUSED}
+    for line in checked.stdout.splitlines():
+        if ": error[" in line:
+            file, at, *_ = line.split(":")
+            found.setdefault(Path(file).stem, set()).add((at, line.split("error[")[1].split("]")[0]))
+    # Each refusal sits on the line of its declaration, and none is of a name the package lacks, whatever a release of ty calls its rule.
+    held = {name: ({at for at, _ in rules}, any(rule.startswith("unresolved-") for _, rule in rules)) for name, rules in found.items()}
+    assert (checked.returncode, checked.stderr, held) == (1, "", dict.fromkeys(REFUSED, ({"2"}, False))), checked.stdout

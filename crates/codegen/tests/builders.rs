@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use zirbana_codegen::{CodegenError, Fault, Named, Unbuilt, Unmade, python, typescript};
 
 /// A language's generator, with what checks a writer's calls against its modules and runs them: a program, run in the folder of its declaring package, and its
-/// arguments, the last a loader taking the calls, then the path and the text of each module, and the text its checker prints before the line of each refusal
-/// of the calls.
+/// arguments, the last a loader taking the calls, the wrong calls, then the path and the text of each module, and the text its checker prints before the line
+/// of each refusal of the wrong calls.
 #[derive(Clone, Copy)]
 struct Runner {
     generate: fn(&Value) -> Result<Vec<(PathBuf, String)>, CodegenError>,
@@ -29,7 +29,7 @@ struct Runner {
 }
 
 /// TypeScript: `tsc` under the package's own compiler options, strict and with `exactOptionalPropertyTypes`, over the modules, the package's manifest and
-/// kernel, and the calls, then Node, which prints the `document` the calls export.
+/// kernel, the calls, and the wrong calls, then Node, which prints the `document` the calls export.
 const TYPESCRIPT: Runner = Runner {
     generate: typescript::builders::modules,
     program: "node",
@@ -42,7 +42,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-const [calls, ...files] = process.argv.slice(1);
+const [calls, wrong, ...files] = process.argv.slice(1);
 const folder = mkdtempSync(join(tmpdir(), "zirbana-"));
 const compilerOptions = {
     noEmit: true, strict: true, exactOptionalPropertyTypes: true, module: "nodenext", resolveJsonModule: true, rewriteRelativeImportExtensions: true,
@@ -50,26 +50,27 @@ const compilerOptions = {
 };
 try {
     const written = files.flatMap((name, index) => (index % 2 ? [] : [[name, files[index + 1]]]));
-    for (const [name, source] of [...written, ["src/calls.ts", calls], ["tsconfig.json", JSON.stringify({ compilerOptions, include: ["src"] })]]) {
+    for (const [name, source] of [...written, ["src/calls.ts", calls], ["src/wrong.ts", wrong], ["tsconfig.json", JSON.stringify({ compilerOptions, include: ["src"] })]]) {
         mkdirSync(dirname(join(folder, name)), { recursive: true });
         writeFileSync(join(folder, name), source);
     }
     for (const name of ["package.json", "src/kernel.ts"]) cpSync(name, join(folder, name));
-    let refused;
+    let refused = "";
     try { execFileSync("../../../node_modules/.bin/tsc", ["--project", folder], { encoding: "utf8" }); } catch (error) { if (typeof error.status !== "number") throw error; refused = error.stdout; }
-    if (refused === undefined) process.stdout.write(JSON.stringify((await import(pathToFileURL(join(folder, "src/calls.ts")).href)).document));
-    else { process.stdout.write(refused); process.exitCode = 2; }
+    process.stderr.write(refused);
+    process.stdout.write(JSON.stringify((await import(pathToFileURL(join(folder, "src/calls.ts")).href)).document));
+    process.exitCode = refused ? 2 : 0;
 } finally {
     rmSync(folder, { recursive: true, force: true });
 }
 "#,
     ],
     package: concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/javascript/zirbana"),
-    marker: "src/calls.ts(",
+    marker: "src/wrong.ts(",
 };
 
-/// Python: `ty` over the private `_generated` package, a copy of the kernel, and the calls, which read the package as `g`, in the package's environment, then
-/// Python, which prints the `document` the calls bind as the kernel's `stated` holds it.
+/// Python: `ty` over the private `_generated` package, a copy of the kernel, the calls, and the wrong calls, which read the package as `g`, in the package's
+/// environment, then Python, which prints the `document` the calls bind as the kernel's `stated` holds it.
 const PYTHON: Runner = Runner {
     generate: python::builders::modules,
     program: "uv",
@@ -81,31 +82,30 @@ const PYTHON: Runner = Runner {
         r#"
 import json, pathlib, shutil, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory() as root:
-    check = "import zirbana._generated as g" + sys.argv[1]
+    check, wrong = ("import zirbana._generated as g" + calls for calls in sys.argv[1:3])
     settings = '[environment]\nroot = ["python"]\npython-version = "3.15"\n'
-    for name, source in [*zip(sys.argv[2::2], sys.argv[3::2]), ("python/zirbana/__init__.py", ""), ("check.py", check), ("ty.toml", settings)]:
+    for name, source in [*zip(sys.argv[3::2], sys.argv[4::2]), ("python/zirbana/__init__.py", ""), ("check.py", check), ("wrong.py", wrong), ("ty.toml", settings)]:
         path = pathlib.Path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source)
     shutil.copy("python/zirbana/_kernel.py", pathlib.Path(root, "python/zirbana/_kernel.py"))
-    command = (sys.executable, "-m", "ty", "check", "--error-on-warning", "--output-format", "concise", "python", "check.py")
+    command = (sys.executable, "-m", "ty", "check", "--error-on-warning", "--output-format", "concise", "python", "check.py", "wrong.py")
     checked = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
-    if checked.returncode:
-        print(checked.stdout, end="")
-        sys.exit(2)
+    print(checked.stdout, end="", file=sys.stderr)
     sys.path.insert(0, str(pathlib.Path(root, "python")))
     from zirbana._kernel import stated
     namespace = {}
     exec(compile(check, "check.py", "exec"), namespace)
     print(json.dumps(stated(namespace["document"])), end="")
+    sys.exit(2 if checked.returncode else 0)
 "#,
     ],
     package: concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/python/zirbana"),
-    marker: "check.py:",
+    marker: "wrong.py:",
 };
 
-/// What keeps a writer's calls from printing a document or a refusal of theirs: the generator's refusal, the loader failing to start, the document it prints,
-/// a line number of a refusal, or what the loader printed where a checker refuses a generated module or the calls fail as they run.
+/// What keeps a writer's calls from printing a document and the refusals of the wrong calls: the generator's refusal, the loader failing to start, the document
+/// it prints, a line number of a refusal, or what the loader printed where a checker refuses a generated module or the calls, or the calls fail as they run.
 #[derive(Debug, thiserror::Error)]
 enum Unran {
     #[error(transparent)]
@@ -120,25 +120,24 @@ enum Unran {
     Failed(Output),
 }
 
-/// Writes the modules `runner` generates of `description` beside a copy of its package's kernel, checks `calls` with them, and runs them, in a folder the loader
-/// removes after: the `document` the calls bind, printed as a definition prints it, or the line of `calls` of each refusal of the checker.
-fn ran(runner: Runner, description: &Value, calls: &str) -> Result<Result<Value, Vec<u32>>, Unran> {
+/// Writes the modules `runner` generates of `description` beside a copy of its package's kernel, checks `calls` and `wrong` with them in one run of the checker,
+/// and runs `calls`, in a folder the loader removes after: the `document` the calls bind, printed as a definition prints it, and the line of `wrong` of each
+/// refusal of the checker, which refuses nothing else.
+fn ran(runner: Runner, description: &Value, calls: &str, wrong: &str) -> Result<(Value, Vec<u32>), Unran> {
     let modules = (runner.generate)(description)?;
     let files = modules.iter().flat_map(|(path, source)| [path.as_os_str(), OsStr::new(source)]);
-    let output = Command::new(runner.program).current_dir(runner.package).args(runner.arguments).arg(calls).args(files).output()?;
-    let printed = String::from_utf8_lossy(&output.stdout);
-    match output.status.code() {
-        Some(0) => Ok(Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&output.stdout))?)),
-        Some(2) => printed
-            .lines()
-            .filter(|line| line.contains(": error"))
-            .map(|line| match line.split_once(runner.marker) {
-                Some((_, at)) => at.split_once(|character: char| !character.is_ascii_digit()).map_or(at, |(digits, _)| digits).parse().map_err(Unran::from),
-                None => Err(Unran::Failed(output.clone())),
-            })
-            .collect::<Result<BTreeSet<u32>, _>>()
-            .map(|lines| Err(lines.into_iter().collect())),
-        Some(_) | None => Err(Unran::Failed(output)),
+    let output = Command::new(runner.program).current_dir(runner.package).args(runner.arguments).args([calls, wrong]).args(files).output()?;
+    let refused = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains(": error") || line.contains(": warning"))
+        .map(|line| match line.split_once(runner.marker) {
+            Some((_, at)) => at.split_once(|character: char| !character.is_ascii_digit()).map_or(at, |(digits, _)| digits).parse().map_err(Unran::from),
+            None => Err(Unran::Failed(output.clone())),
+        })
+        .collect::<Result<BTreeSet<u32>, _>>()?;
+    match (output.status.code(), refused.is_empty()) {
+        (Some(0), true) | (Some(2), false) => Ok((serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&output.stdout))?, refused.into_iter().collect())),
+        (Some(_) | None, _) => Err(Unran::Failed(output)),
     }
 }
 
@@ -222,19 +221,21 @@ fn each_module_holds_its_builders_and_takes_arguments_in_call_order(
     let built = (runner.generate)(&description)?.into_iter().map(|(path, source)| (path, source.starts_with(comment))).collect::<Vec<_>>();
     assert_eq!(built, paths.map(|path| (PathBuf::from(path), true)), "a file per module, a vendor's one below the root's, each opening with a comment");
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!({
-            "backend": "studio",
-            "schema": RELEASE,
-            "machines": [
-                { "size": "cx22", "region": "fsn1", "release": RELEASE, "zone": "zone:example.com" },
-                { "size": "cx32", "region": "hel1", "release": RELEASE, "labels": { "tier": "web" }, "version": "2" },
-            ],
-        })),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!({
+                "backend": "studio",
+                "schema": RELEASE,
+                "machines": [
+                    { "size": "cx22", "region": "fsn1", "release": RELEASE, "zone": "zone:example.com" },
+                    { "size": "cx32", "region": "hel1", "release": RELEASE, "labels": { "tier": "web" }, "version": "2" },
+                ],
+            }),
+            refused.to_vec()
+        ),
         "each argument at its position in call order, each option a key and one not passed left out, the kernel's release filled, which a field named \
-         `version` hides not, and a zone printed as its identity"
+         `version` hides not, and a zone printed as its identity, and of the wrong calls, a field taken by position passed as an option, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a field taken by position passed as an option, each refused");
     Ok(())
 }
 
@@ -298,18 +299,17 @@ fn builder_takes_the_name_of_its_identity_and_a_reference_takes_the_thing_it_ref
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "id": "container:search", "hosts": ["host:box"], "image": "<image>", "on": "host:box" },
-            { "id": "daemon:first", "command": ["first"], "peers": ["container:search"] },
-            { "id": "daemon:sync", "command": ["sync"], "peers": ["container:search"], "after": ["daemon:first"], "spares": ["host:box"], "watch": "container:search" },
-        ])),
-        "an identity printed `<kind>:<name>`, and each thing a field refers to, alone, in a list, or in a list of at least one, printed as its identity field"
-    );
-    assert_eq!(
-        ran(runner, &description, wrong)?,
-        Err(refused.to_vec()),
-        "an identity as text where its thing is wanted, a thing of another kind, and text where a document holds an identity of its kind, each refused, and in \
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                { "id": "container:search", "hosts": ["host:box"], "image": "<image>", "on": "host:box" },
+                { "id": "daemon:first", "command": ["first"], "peers": ["container:search"] },
+                { "id": "daemon:sync", "command": ["sync"], "peers": ["container:search"], "after": ["daemon:first"], "spares": ["host:box"], "watch": "container:search" },
+            ]),
+            refused.to_vec()
+        ),
+        "an identity printed `<kind>:<name>`, and each thing a field refers to, alone, in a list, or in a list of at least one, printed as its identity field, and of the wrong calls, \
+         an identity as text where its thing is wanted, a thing of another kind, and text where a document holds an identity of its kind, each refused, and in \
          TypeScript an empty list of at least one"
     );
     Ok(())
@@ -321,14 +321,14 @@ fn builder_takes_the_name_of_its_identity_and_a_reference_takes_the_thing_it_ref
     r#"
 import { route, spread, zone } from "./generated/zirbana.ts";
 const [site, docs] = [zone("example.com"), zone("example.org")];
-export const document = [route(site), route(site, docs, "edge"), spread([]), spread([site], [docs])];
+export const document = [route(site), route(site, docs, "edge"), route(site, undefined, undefined, { note: "n" }), spread([]), spread([site], [docs])];
 "#
 )]
 #[case::python(
     PYTHON,
     r#"
 site, docs = g.zone("example.com"), g.zone("example.org")
-document = [g.route(site), g.route(site, docs, "edge"), g.spread([]), g.spread([site], [docs])]
+document = [g.route(site), g.route(site, docs, "edge"), g.route(site, note="n"), g.spread([]), g.spread([site], [docs])]
 "#
 )]
 fn positional_reference_takes_the_thing_and_an_optional_positional_may_be_left_out(#[case] runner: Runner, #[case] calls: &str) -> Result<(), Unran> {
@@ -340,7 +340,7 @@ fn positional_reference_takes_the_thing_and_an_optional_positional_may_be_left_o
             "Id_zone": { "type": "string", "x-zirbana": { "kind": "zone" } },
             "Route": {
                 "type": "object",
-                "properties": { "fallback": zone, "label": { "type": "string" }, "release": { "type": "string", "x-zirbana": { "fill": "version" } }, "zone": zone },
+                "properties": { "fallback": zone, "label": { "type": "string" }, "note": { "type": "string" }, "release": { "type": "string", "x-zirbana": { "fill": "version" } }, "zone": zone },
                 "required": ["release", "zone"],
                 "x-zirbana": { "builder": { "name": "route", "module": "zirbana", "positional": ["zone", "fallback", "label"] } },
             },
@@ -359,26 +359,31 @@ fn positional_reference_takes_the_thing_and_an_optional_positional_may_be_left_o
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "zone": "zone:example.com", "release": RELEASE },
-            { "zone": "zone:example.com", "fallback": "zone:example.org", "label": "edge", "release": RELEASE },
-            { "zones": [] },
-            { "zones": ["zone:example.com"], "spares": ["zone:example.org"] },
-        ])),
-        "a thing taken by position, alone, in a list, or in a list of at least one, printed as its identity, each optional one left out, and the release filled after"
+        ran(runner, &description, calls, "")?,
+        (
+            json!([
+                { "zone": "zone:example.com", "release": RELEASE },
+                { "zone": "zone:example.com", "fallback": "zone:example.org", "label": "edge", "release": RELEASE },
+                { "zone": "zone:example.com", "note": "n", "release": RELEASE },
+                { "zones": [] },
+                { "zones": ["zone:example.com"], "spares": ["zone:example.org"] },
+            ]),
+            Vec::new()
+        ),
+        "a thing taken by position, alone, in a list, or in a list of at least one, printed as its identity, each optional one left out, in TypeScript as \
+         `undefined` before an option, and the release filled after"
     );
     Ok(())
 }
 
 #[rstest]
 #[case::typescript(TYPESCRIPT, r#"
-import { activity, ephemeral, expiring, file, node, pair, wrap, type Lifetime } from "./generated/zirbana.ts";
+import { activity, ephemeral, expiring, file, node, pair, stop, wrap, type Lifetime } from "./generated/zirbana.ts";
 const time: string = expiring("2d").expiring.time;
 const stable: Lifetime = "stable";
 export const document = [
     node("./apps/docs"), pair({ pair: { host: "db" } }), wrap({ package: { folder: "./sql" } }), file("./bin/sync"),
-    ephemeral(), expiring(time), expiring("2d", { renew: activity() }), stable,
+    ephemeral(), expiring(time), expiring("2d", { renew: activity() }), stable, stop("TERM"),
 ];
 "#, r#"
 import { expiring, type Lifetime } from "./generated/zirbana.ts";
@@ -390,7 +395,7 @@ time: str = g.expiring("2d")["expiring"]["time"]
 stable: g.Lifetime = "stable"
 document = [
     g.node("./apps/docs"), g.pair(pair={"host": "db"}), g.wrap(package={"folder": "./sql"}), g.file("./bin/sync"),
-    g.ephemeral(), g.expiring(time), g.expiring("2d", renew=g.activity()), stable,
+    g.ephemeral(), g.expiring(time), g.expiring("2d", renew=g.activity()), stable, g.stop("TERM"),
 ]
 "#, r#"
 g.expiring("2d", renew="traffic")
@@ -402,6 +407,7 @@ fn form_of_a_union_is_tagged_by_its_key_and_a_record_that_is_no_form_never_is(#[
         &json!({ "backend": { "type": "string" } }),
         &json!(["backend"]),
         &json!({
+            "Action": { "oneOf": [{ "type": "object", "properties": { "stop": { "$ref": "#/$defs/Signal" } }, "required": ["stop"], "x-zirbana": built("stop", json!(["stop"])) }] },
             "Base": { "oneOf": [{ "type": "object", "properties": { "node": { "$ref": "#/$defs/Package" } }, "required": ["node"], "x-zirbana": built("node", json!(["folder"])) }] },
             "Binary": {
                 "oneOf": [
@@ -430,25 +436,30 @@ fn form_of_a_union_is_tagged_by_its_key_and_a_record_that_is_no_form_never_is(#[
             "Package": { "type": "object", "properties": { "folder": { "type": "string" } }, "required": ["folder"] },
             "Pair": { "type": "object", "properties": { "pair": { "type": "object", "properties": { "host": { "type": "string" } }, "required": ["host"] } }, "x-zirbana": built("pair", json!([])) },
             "Renew": { "oneOf": [{ "const": "activity", "type": "string", "x-zirbana": built("activity", json!([])) }] },
+            "Signal": { "enum": ["HUP", "TERM"], "type": "string" },
             "Wrap": { "type": "object", "properties": { "package": { "$ref": "#/$defs/Package" } }, "x-zirbana": built("wrap", json!([])) },
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "node": { "folder": "./apps/docs" } },
-            { "pair": { "host": "db" } },
-            { "package": { "folder": "./sql" } },
-            { "file": "./bin/sync" },
-            "ephemeral",
-            { "expiring": { "time": "2d" } },
-            { "expiring": { "time": "2d", "renew": "activity" } },
-            "stable",
-        ])),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                { "node": { "folder": "./apps/docs" } },
+                { "pair": { "host": "db" } },
+                { "package": { "folder": "./sql" } },
+                { "file": "./bin/sync" },
+                "ephemeral",
+                { "expiring": { "time": "2d" } },
+                { "expiring": { "time": "2d", "renew": "activity" } },
+                "stable",
+                { "stop": "TERM" },
+            ]),
+            refused.to_vec()
+        ),
         "a form whose one key holds a record, named or in place, tagged by it and typed as that form, a record of one record field and a form of one plain field \
-         left as they are, a form with no field its word, and a word no builder makes stated as text"
+         left as they are, a form with no field its word, a word no builder makes stated as text, and a form whose one key names a closed set of words taking \
+         that word by position, untagged, and of the wrong calls, a word outside its set, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a word outside its set, each refused");
     Ok(())
 }
 
@@ -502,11 +513,11 @@ fn closed_words_counts_and_records_with_no_builder_are_checked_where_a_writer_st
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([{ "keep": { "attempts": "unlimited", "cpus": 2, "pids": 64, "public": false, "signal": "TERM" } }, { "keep": { "attempts": 3 } }, {}])),
-        "a record with no builder stated in place, each word, count, and truth it holds, `null` leaving each field optional wherever it is listed, and `null` its own shape"
+        ran(runner, &description, calls, wrong)?,
+        (json!([{ "keep": { "attempts": "unlimited", "cpus": 2, "pids": 64, "public": false, "signal": "TERM" } }, { "keep": { "attempts": 3 } }, {}]), refused.to_vec()),
+        "a record with no builder stated in place, each word, count, and truth it holds, `null` leaving each field optional wherever it is listed, and `null` its own shape, and of the wrong calls, \
+         a word outside its set, text for a count, a key no field holds, and text for a truth, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a word outside its set, text for a count, a key no field holds, and text for a truth, each refused");
     Ok(())
 }
 
@@ -547,8 +558,8 @@ fn builder_of_a_word_and_a_record_of_one_tag_returns_the_word_where_its_one_argu
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([{ "store": "cloudflare.r2" }, { "store": { "cloudflare.r2": { "bucket": "state" } } }, { "store": { "cloudflare.r2": { "bucket": "" } } }, { "store": "cloudflare.d1" }])),
+        ran(runner, &description, calls, "")?,
+        (json!([{ "store": "cloudflare.r2" }, { "store": { "cloudflare.r2": { "bucket": "state" } } }, { "store": { "cloudflare.r2": { "bucket": "" } } }, { "store": "cloudflare.d1" }]), Vec::new()),
         "one builder `r2` returning its word with no bucket and its tag holding any bucket given, an empty one included, and `cloudflare.d1`, another word of the \
          union, stated as text"
     );
@@ -604,20 +615,22 @@ fn builder_of_a_word_and_a_record_of_one_tag_takes_options_after_its_one_argumen
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!({
-            "needs": {
-                "jobs": "queue",
-                "mail": { "queue": { "retention": "1d" } },
-                "thumbs": { "queue": { "name": "thumbs" } },
-                "uploads": { "queue": { "name": "uploads", "retention": "7d" } },
-                "empty": "queue",
-            },
-        })),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!({
+                "needs": {
+                    "jobs": "queue",
+                    "mail": { "queue": { "retention": "1d" } },
+                    "thumbs": { "queue": { "name": "thumbs" } },
+                    "uploads": { "queue": { "name": "uploads", "retention": "7d" } },
+                    "empty": "queue",
+                },
+            }),
+            refused.to_vec()
+        ),
         "decisions [182] and [340]: the word with no argument and no option, the record holding the name, the options, or both, typed as that record where an \
-         option is passed alone, and in Python each overload with its form's doc"
+         option is passed alone, and in Python each overload with its form's doc, and of the wrong calls, the argument as an option, an option by position, and an option of another type, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "the argument as an option, an option by position, and an option of another type, each refused");
     Ok(())
 }
 
@@ -674,17 +687,19 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "part": "postgres", "id": "instance:main" },
-            { "part": "cache", "id": "instance:sessions", "spare": "postgres" },
-            { "part": "bucket", "id": "instance:files" },
-            { "part": "cache" },
-        ])),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                { "part": "postgres", "id": "instance:main" },
+                { "part": "cache", "id": "instance:sessions", "spare": "postgres" },
+                { "part": "bucket", "id": "instance:files" },
+                { "part": "cache" },
+            ]),
+            refused.to_vec()
+        ),
         "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by, an optional one left out where absent, and a vendor's \
-         builder taking the root's builders"
+         builder taking the root's builders, and of the wrong calls, a builder of a word the field does not hold, the word as text, and the builder called, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a builder of a word the field does not hold, the word as text, and the builder called, each refused");
     Ok(())
 }
 
@@ -739,11 +754,11 @@ fn list_takes_an_app_and_a_named_request_by_value_and_prints_each_as_its_own_fie
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([{ "serves": ["app:resize", { "queue": { "name": "uploads", "retention": "7d" } }] }, { "serves": [{ "queue": { "name": "thumbs" } }] }, {}])),
-        "decision [153]: an app printed as its identity and a named queue as `needs` prints it, each passed by value"
+        ran(runner, &description, calls, wrong)?,
+        (json!([{ "serves": ["app:resize", { "queue": { "name": "uploads", "retention": "7d" } }] }, { "serves": [{ "queue": { "name": "thumbs" } }] }, {}]), refused.to_vec()),
+        "decision [153]: an app printed as its identity and a named queue as `needs` prints it, each passed by value, and of the wrong calls, \
+         a request of another form and an app's identity as text, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a request of another form and an app's identity as text, each refused");
     Ok(())
 }
 
@@ -803,16 +818,18 @@ fn union_built_in_two_vendor_modules_sits_in_the_root_module_and_one_vendor_hold
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "forms": ["backblaze.b2", "cloudflare.r2"], "zone": "cloudflare.zone" },
-            { "id": "machine:edge", "size": "cx22", "disk": { "gigabytes": 10 } },
-            { "id": "machine:jobs", "plan": "s-1vcpu", "disk": { "size": 20 } },
-        ])),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                { "forms": ["backblaze.b2", "cloudflare.r2"], "zone": "cloudflare.zone" },
+                { "id": "machine:edge", "size": "cx22", "disk": { "gigabytes": 10 } },
+                { "id": "machine:jobs", "plan": "s-1vcpu", "disk": { "size": 20 } },
+            ]),
+            refused.to_vec()
+        ),
         "a union two vendors build exported by the root, one vendor alone builds exported by that vendor, and two vendor modules that read each other, \
-         each builder returning its form"
+         each builder returning its form, and of the wrong calls, the union two vendors build, read off one vendor's module, refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "the union two vendors build, read off one vendor's module, refused");
     Ok(())
 }
 
@@ -860,8 +877,8 @@ fn known_names_beside_any_text_keep_their_completion(#[case] runner: Runner, #[c
          Python, and text beside a count or a record as text, each line of the document's type"
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!({ "attempts": 3, "location": "hel1", "region": "fsn1", "size": "cx43", "structure": { "folder": "./sql" } })),
+        ran(runner, &description, calls, "")?,
+        (json!({ "attempts": 3, "location": "hel1", "region": "fsn1", "size": "cx43", "structure": { "folder": "./sql" } }), Vec::new()),
         "a known word and any text each accepted and printed as written"
     );
     Ok(())
@@ -923,19 +940,22 @@ fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_val
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            {
-                "serves": ["app:front", "bucket", { "queue": "send" }],
-                "target": { "queue": "jobs" },
-                "maybe": ["bucket", "app:maybe"],
-                "queues": [{ "queue": "mail" }, "app:mailer"],
-                "reserve": [{ "queue": "spill" }, "app:reserve"],
-                "spare": "app:spare",
-            },
-            { "serves": [{ "queue": "only" }], "target": "app:target", "queues": [], "spare": "bucket" },
-            { "serves": ["app:ro"], "target": "bucket", "queues": [] },
-        ])),
+        ran(runner, &description, calls, "")?,
+        (
+            json!([
+                {
+                    "serves": ["app:front", "bucket", { "queue": "send" }],
+                    "target": { "queue": "jobs" },
+                    "maybe": ["bucket", "app:maybe"],
+                    "queues": [{ "queue": "mail" }, "app:mailer"],
+                    "reserve": [{ "queue": "spill" }, "app:reserve"],
+                    "spare": "app:spare",
+                },
+                { "serves": [{ "queue": "only" }], "target": "app:target", "queues": [], "spare": "bucket" },
+                { "serves": ["app:ro"], "target": "bucket", "queues": [] },
+            ]),
+            Vec::new()
+        ),
         "each app printed as its identity field, whatever it is named, each request as given, in every placement, and each option left out absent"
     );
     Ok(())
@@ -986,7 +1006,7 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), Unran> {
          included, a line of its comment and of the function's"
     );
     let calls = "\nimport { backend } from \"./generated/zirbana.ts\";\nexport const document = backend(\"tools\");\n";
-    assert_eq!(ran(TYPESCRIPT, &description, calls)?, Ok(json!({ "backend": "tools" })), "the module parses with every comment closed where it should be");
+    assert_eq!(ran(TYPESCRIPT, &description, calls, "")?, (json!({ "backend": "tools" }), Vec::new()), "the module parses with every comment closed where it should be");
     Ok(())
 }
 
@@ -1001,7 +1021,8 @@ proptest! {
     }
 }
 
-/// Python alone, whose docstring a quote or a backslash would end or escape: a doc of that text, of one line or of many, stays inside its docstring.
+/// Python alone, whose docstring a quote or a backslash would end or escape and which lists each argument under `Args:`: a doc of that text, of one line or of
+/// many, stays inside its docstring, and a builder of no doc keeps that list.
 #[test]
 fn doc_text_stays_inside_its_docstring_on_every_line() -> Result<(), Unran> {
     let description = json!({
@@ -1011,78 +1032,33 @@ fn doc_text_stays_inside_its_docstring_on_every_line() -> Result<(), Unran> {
         "properties": { "backend": { "description": "Name, in \"\"\"quotes\"\"\", ending in \\\nUnique per account.", "type": "string" } },
         "required": ["backend"],
         "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": ["backend"] } },
-        "$defs": { "Blank": { "description": "", "type": "object", "properties": {} }, "Empty": { "description": "No fields.", "type": "object", "properties": {} } },
+        "$defs": {
+            "Bare": {
+                "type": "object",
+                "properties": { "name": { "description": "Name.", "type": "string" } },
+                "required": ["name"],
+                "x-zirbana": { "builder": { "name": "bare", "module": "zirbana", "positional": ["name"] } },
+            },
+            "Blank": { "description": "", "type": "object", "properties": {} },
+            "Empty": { "description": "No fields.", "type": "object", "properties": {} },
+        },
     });
     let calls = r#"
+import inspect
 assert g.Document.__doc__ == 'Backend "tools", ending in \\', g.Document.__doc__
 assert g.backend.__doc__ == 'Backend "tools", ending in \\\n\nArgs:\n    backend: Name, in """quotes""", ending in \\\n        Unique per account.\n', g.backend.__doc__
 assert g.Empty.__doc__ == "No fields.", g.Empty.__doc__
 assert g.Blank.__doc__ is None, g.Blank.__doc__
+assert inspect.getdoc(g.bare) == "Args:\n    name: Name.", g.bare.__doc__
 document = g.backend("tools")
 "#;
     assert_eq!(
-        ran(PYTHON, &description, calls)?,
-        Ok(json!({ "backend": "tools" })),
+        ran(PYTHON, &description, calls, "")?,
+        (json!({ "backend": "tools" }), Vec::new()),
         "each quote and backslash of a doc kept in its docstring, of one line or of many, each line of a parameter's doc a line of its entry under `Args`, \
-         and a record of no field holding its doc alone, or nothing where its doc holds no text"
+         a record of no field holding its doc alone, or nothing where its doc holds no text, and a builder of no doc each argument indented under `Args:` as \
+         Python reads the docstring, with no line of doc above it"
     );
-    Ok(())
-}
-
-/// Python alone, whose docstring lists each argument under `Args:`: a builder of no doc keeps that list.
-#[test]
-fn builder_of_no_doc_keeps_each_argument_under_args() -> Result<(), Unran> {
-    let description = json!({
-        "title": "Document",
-        "type": "object",
-        "properties": { "backend": { "description": "Name.", "type": "string" } },
-        "required": ["backend"],
-        "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": ["backend"] } },
-    });
-    let calls = "\nimport inspect\nassert inspect.getdoc(g.backend) == \"Args:\\n    backend: Name.\", g.backend.__doc__\ndocument = g.backend(\"tools\")\n";
-    assert_eq!(ran(PYTHON, &description, calls)?, Ok(json!({ "backend": "tools" })), "each argument indented under `Args:` as Python reads the docstring, with no line of doc above it");
-    Ok(())
-}
-
-/// TypeScript alone, whose list of at least one is a tuple and whose options follow an optional positional passed as `undefined`.
-#[test]
-fn list_of_no_least_count_takes_no_item_and_an_optional_option_may_follow_an_optional_positional() -> Result<(), Unran> {
-    let calls = "\nimport { backend } from \"./generated/zirbana.ts\";\nexport const document = [backend([]), backend([\"web\"], \"edge\"), backend([], undefined, { note: \"n\" })];\n";
-    let description = json!({
-        "title": "Document",
-        "type": "object",
-        "properties": { "label": { "type": "string" }, "note": { "type": "string" }, "tags": { "type": "array", "items": { "type": "string" }, "minItems": 0 } },
-        "required": ["tags"],
-        "x-zirbana": { "builder": { "name": "backend", "module": "zirbana", "positional": ["tags", "label"] } },
-    });
-    assert_eq!(
-        ran(TYPESCRIPT, &description, calls)?,
-        Ok(json!([{ "tags": [] }, { "tags": ["web"], "label": "edge" }, { "tags": [], "note": "n" }])),
-        "a list of at least none empty, an optional positional left out or given, and an optional option after it"
-    );
-    Ok(())
-}
-
-/// One language, since the reader both generators call decides whether a form is tagged.
-#[test]
-fn form_whose_one_key_holds_no_record_stays_untagged() -> Result<(), Unran> {
-    let calls = "\nimport { stop } from \"./generated/zirbana.ts\";\nexport const document = stop(\"TERM\");\n";
-    let description = rooted(
-        &json!({ "action": { "$ref": "#/$defs/Action" } }),
-        &json!([]),
-        &json!({
-            "Action": {
-                "oneOf": [{
-                    "type": "object",
-                    "properties": { "stop": { "$ref": "#/$defs/Signal" } },
-                    "required": ["stop"],
-                    "x-zirbana": { "builder": { "name": "stop", "module": "zirbana", "positional": ["stop"] } },
-                }],
-            },
-            "Signal": { "enum": ["HUP", "TERM"], "type": "string" },
-        }),
-    );
-    assert_eq!(ran(TYPESCRIPT, &description, calls)?, Ok(json!({ "stop": "TERM" })), "a form whose one key names a closed set of words takes that word by position");
     Ok(())
 }
 
@@ -1124,8 +1100,8 @@ fn vendor_modules_two_levels_down_read_the_kernel_and_each_other_and_the_root_re
     let built = (runner.generate)(&description)?.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
     assert_eq!(built, paths.map(PathBuf::from), "a vendor two levels down, two folders down");
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([{ "app": "web-app:docs", "machine": { "size": "cx22", "release": RELEASE } }, { "machine": { "plan": "s-1vcpu", "release": RELEASE, "app": "web-app:api" } }])),
+        ran(runner, &description, calls, "")?,
+        (json!([{ "app": "web-app:docs", "machine": { "size": "cx22", "release": RELEASE } }, { "machine": { "plan": "s-1vcpu", "release": RELEASE, "app": "web-app:api" } }]), Vec::new()),
         "two vendor modules two folders below the root, one taking the app the other exports, each reading the kernel, and the root taking the app of one, its \
          identity named in upper camel case from its kind"
     );
@@ -1163,8 +1139,8 @@ fn option_of_a_key_no_identifier_spells_prints_the_identity_of_each_thing_it_ref
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([{ "run-after": ["host:box"], "on-host": "host:box" }, {}])),
+        ran(runner, &description, calls, "")?,
+        (json!([{ "run-after": ["host:box"], "on-host": "host:box" }, {}]), Vec::new()),
         "an option whose key no identifier spells, read and printed as the identity of each thing it refers to, alone or in a list, and absent where left out"
     );
     Ok(())
@@ -1178,8 +1154,8 @@ fn key_of_any_spelling_is_typed_and_printed_as_written() -> Result<(), Unran> {
     let description = rooted(&json!({ "record": { "$ref": "#/$defs/Record" } }), &json!([]), &json!({ "Record": { "type": "object", "properties": properties, "required": keys } }));
     let record = Value::Object(keys.iter().map(|key| ((*key).to_owned(), json!(key))).collect());
     assert_eq!(
-        ran(TYPESCRIPT, &description, &format!("\nimport {{ backend }} from \"./generated/zirbana.ts\";\nexport const document = backend({{ record: {record} }});\n"))?,
-        Ok(json!({ "record": record })),
+        ran(TYPESCRIPT, &description, &format!("\nimport {{ backend }} from \"./generated/zirbana.ts\";\nexport const document = backend({{ record: {record} }});\n"), "")?,
+        (json!({ "record": record }), Vec::new()),
         "every key, an identifier, a keyword, a name Python renames, or none of them, a key of its record's type, printed as written"
     );
     Ok(())
@@ -1239,13 +1215,16 @@ fn names_follow_each_languages_spelling_while_keys_keep_their_own(#[case] runner
         },
     });
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "from": "node" },
-            { "from": "node", "on-failure": "retry", "retry-on": "timeout" },
-            { "logLevel": "debug", "Class": "hot" },
-            { "folder": { "path": "dist" }, "base": { "name": "web" }, "from": "node", "on-failure": "retry" },
-        ])),
+        ran(runner, &description, calls, "")?,
+        (
+            json!([
+                { "from": "node" },
+                { "from": "node", "on-failure": "retry", "retry-on": "timeout" },
+                { "logLevel": "debug", "Class": "hot" },
+                { "folder": { "path": "dist" }, "base": { "name": "web" }, "from": "node", "on-failure": "retry" },
+            ]),
+            Vec::new()
+        ),
         "SHAPE.md section 07.1: each builder and parameter named as its language names one, in Python snake case with an underscore after a keyword and a key \
          no name spells taken as a name Python spells, by position or as a keyword, and each key printed as written"
     );
@@ -1315,20 +1294,22 @@ fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_i
     );
     let env = |key: &str| json!({ "API_URL": key, "COPY": { "setting": "https://api.example.com" }, "LEVEL": { "setting": "info" }, "LOOSE": { "setting": "loose" } });
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            {
-                "id": "app:portfolio",
-                "settings": { "apiUrl": { "setting": "https://api.example.com" }, "debug": { "setting": "info" }, "info": { "setting": "info" } },
-                "source": { "node": { "folder": "./apps/portfolio", "env": env("apiUrl") } },
-            },
-            { "id": "app:mirror", "settings": { "url": { "setting": "https://api.example.com" } }, "source": { "node": { "folder": "./apps/portfolio", "env": env("url") } } },
-            { "id": "app:ingest", "source": { "python": { "folder": "./apps/ingest", "env": { "API_URL": { "setting": "https://api.example.com" }, "NAMED": "apiUrl" } } } },
-        ])),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                {
+                    "id": "app:portfolio",
+                    "settings": { "apiUrl": { "setting": "https://api.example.com" }, "debug": { "setting": "info" }, "info": { "setting": "info" } },
+                    "source": { "node": { "folder": "./apps/portfolio", "env": env("apiUrl") } },
+                },
+                { "id": "app:mirror", "settings": { "url": { "setting": "https://api.example.com" } }, "source": { "node": { "folder": "./apps/portfolio", "env": env("url") } } },
+                { "id": "app:ingest", "source": { "python": { "folder": "./apps/ingest", "env": { "API_URL": { "setting": "https://api.example.com" }, "NAMED": "apiUrl" } } } },
+            ]),
+            refused.to_vec()
+        ),
         "decision [195]: the key of the one setting holding the same object, the value as passed where two keys, none, or only an equal object hold it, each \
-         app keying its own copy of one source, and a source a writer states whole typed to hold a key or a value"
+         app keying its own copy of one source, and a source a writer states whole typed to hold a key or a value, and of the wrong calls, a setting's key as text, where its value is wanted, refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a setting's key as text, where its value is wanted, refused");
     Ok(())
 }
 
@@ -1391,11 +1372,14 @@ fn builder_whose_own_record_holds_the_keyed_field_prints_its_keys_and_a_builder_
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "node": { "folder": "./one", "env": { "A": "mine" }, "settings": { "mine": { "setting": "a" } } } },
-            { "node": { "folder": "./two", "env": { "B": { "setting": "a" } }, "settings": { "elsewhere": { "setting": "b" } } } },
-        ])),
+        ran(runner, &description, calls, "")?,
+        (
+            json!([
+                { "node": { "folder": "./one", "env": { "A": "mine" }, "settings": { "mine": { "setting": "a" } } } },
+                { "node": { "folder": "./two", "env": { "B": { "setting": "a" } }, "settings": { "elsewhere": { "setting": "b" } } } },
+            ]),
+            Vec::new()
+        ),
         "decision [195]: the nearest builder whose record holds `settings` prints the key, and the value as passed where none of its own holds it, whatever the app above holds"
     );
     Ok(())
@@ -1446,8 +1430,8 @@ fn keyed_maps_under_two_fields_and_by_two_fields_each_print_the_keys_of_their_ow
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!({ "source": { "env": { "LEVEL": "level" }, "mounts": { "TOKEN": "token" } }, "check": { "env": { "LEVEL": "level" } } })),
+        ran(runner, &description, calls, "")?,
+        (json!({ "source": { "env": { "LEVEL": "level" }, "mounts": { "TOKEN": "token" } }, "check": { "env": { "LEVEL": "level" } } }), Vec::new()),
         "two fields above maps keyed by one field, and two maps under one field keyed by two fields, one taken by position, each printed with the keys of its own"
     );
     Ok(())
@@ -1522,22 +1506,25 @@ fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prin
     );
     let reference = |app: &str, process: &str| json!({ "app": format!("app:{app}"), "process": process });
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "id": "app:portfolio", "processes": { "web": { "port": 3000 }, "work": { "entry": "w.js" } } },
-            { "process": reference("portfolio", "work"), "machine": "box" },
-            { "process": reference("first", "web"), "machine": "one" },
-            { "process": reference("second", "web"), "machine": "two" },
-            { "target": reference("portfolio", "web") },
-            { "target": "container:search" },
-            { "process": reference("crons", "nightly"), "machine": "box" },
-        ])),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                { "id": "app:portfolio", "processes": { "web": { "port": 3000 }, "work": { "entry": "w.js" } } },
+                { "process": reference("portfolio", "work"), "machine": "box" },
+                { "process": reference("first", "web"), "machine": "one" },
+                { "process": reference("second", "web"), "machine": "two" },
+                { "target": reference("portfolio", "web") },
+                { "target": "container:search" },
+                { "process": reference("crons", "nightly"), "machine": "box" },
+            ]),
+            refused.to_vec()
+        ),
         "decision [150]: the app printed with no reference, each place and route printing the reference of its row and leaving out one not passed, as SHAPE.md section 03.5 draws \
          `place(portfolio.processes.work, box)`, one row passed to two apps carrying each app's, a container beside it printed as its identity, a row of a \
          second map passed without the first, and in Python a \
-         row no app returned refused at the call, naming builder and field"
+         row no app returned refused at the call, naming builder and field, and of the wrong calls, \
+          a process of an app stating none refused, and in TypeScript a process its app does not declare and a row no app returned"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a process of an app stating none refused, and in TypeScript a process its app does not declare and a row no app returned");
     Ok(())
 }
 
@@ -1565,8 +1552,11 @@ fn map_attached_and_taken_by_position_is_typed_present_only_where_a_call_passes_
         }),
     );
     let calls = "\ndocument = [g.pick(g.pool(\"a\", {\"j\": {\"port\": 1}})[\"jobs\"][\"j\"]), g.pool(\"b\")]\n";
-    assert_eq!(ran(PYTHON, &description, calls)?, Ok(json!([{ "job": { "pool": "pool:a", "job": "j" } }, { "id": "pool:b" }])), "a row of a map passed by position, printed as its reference");
-    assert_eq!(ran(PYTHON, &description, "\ng.pick(g.pool(\"b\")[\"jobs\"][\"j\"])\n")?, Err(vec![2]), "a row of a map the call left out, refused");
+    assert_eq!(
+        ran(PYTHON, &description, calls, "\ng.pick(g.pool(\"b\")[\"jobs\"][\"j\"])\n")?,
+        (json!([{ "job": { "pool": "pool:a", "job": "j" } }, { "id": "pool:b" }]), vec![2]),
+        "a row of a map passed by position, printed as its reference, and of the wrong calls, a row of a map the call left out, refused"
+    );
     Ok(())
 }
 
@@ -1632,8 +1622,8 @@ fn step_refuses_at_the_call_a_value_no_builder_of_its_kind_returned_naming_build
     );
     let printed = refusals.iter().map(|refusal| json!(refusal)).chain([json!({ "id": "container:found", "on": "host:box" })]).collect::<Vec<_>>();
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(Value::Array(printed)),
+        ran(runner, &description, calls, "")?,
+        (Value::Array(printed), Vec::new()),
         "SHAPE.md section 07.1: text, a record no builder returned, and a thing of another kind where a host is wanted, and text where a builder is taken \
          uncalled, each refused at the call naming its builder and field, beside a host a builder returned, printed as its identity"
     );
@@ -1697,17 +1687,19 @@ fn builder_of_a_word_of_one_shape_and_a_record_of_another_takes_an_overload_for_
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!({
-            "database": "cloudflare.d1",
-            "forms": ["cloudflare.r2", "backblaze.b2"],
-            "primary": { "cloudflare.d1": { "name": "main" } },
-            "store": { "cloudflare.r2": { "bucket": "state" } },
-        })),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!({
+                "database": "cloudflare.d1",
+                "forms": ["cloudflare.r2", "backblaze.b2"],
+                "primary": { "cloudflare.d1": { "name": "main" } },
+                "store": { "cloudflare.r2": { "bucket": "state" } },
+            }),
+            refused.to_vec()
+        ),
         "one builder `r2` returning the word of `Form` with no bucket and the record of `Bucket` with one, and one `d1` of a word whose shape the reader meets \
-         first and a record it meets after"
+         first and a record it meets after, and of the wrong calls, the word where a bucket is wanted and the record where a form is wanted, each refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "the word where a bucket is wanted and the record where a form is wanted, each refused");
     Ok(())
 }
 
@@ -1767,15 +1759,17 @@ fn reference_to_a_thing_whose_builder_tags_it_prints_the_identity_under_its_tag(
         }),
     );
     assert_eq!(
-        ran(runner, &description, calls)?,
-        Ok(json!([
-            { "zone": "zone:example.com", "mirrors": ["zone:example.org"], "spare": "zone:example.dev" },
-            { "zone": "zone:example.net", "fallback": "zone:example.io", "spare": "none" },
-        ])),
+        ran(runner, &description, calls, wrong)?,
+        (
+            json!([
+                { "zone": "zone:example.com", "mirrors": ["zone:example.org"], "spare": "zone:example.dev" },
+                { "zone": "zone:example.net", "fallback": "zone:example.io", "spare": "none" },
+            ]),
+            refused.to_vec()
+        ),
         "a zone taken as the value either vendor's builder tags, and its identity read under whichever tag it holds, alone, left out, in a list, or beside a \
-         word of a union"
+         word of a union, and of the wrong calls, a zone's identity as text, refused"
     );
-    assert_eq!(ran(runner, &description, wrong)?, Err(refused.to_vec()), "a zone's identity as text, refused");
     Ok(())
 }
 
@@ -1820,19 +1814,6 @@ items: g.Items = [{"key": "k"}]
 labels: g.Labels = {"a": {"text": "t"}}
 document = [backup, store, items, labels, g.http("/health", options={"timeout": 3}), g.database(limits={"max": 2}), g.store(limits={"max": 3})]
 "#;
-    assert_eq!(
-        ran(PYTHON, &description, calls)?,
-        Ok(json!([
-            { "backblaze": { "bucket": "b" } },
-            { "backblaze": { "region": "r" } },
-            [{ "key": "k" }],
-            { "a": { "text": "t" } },
-            { "http": "/health", "options": { "timeout": 3 } },
-            { "database": { "limits": { "max": 2 } } },
-            { "store": { "limits": { "max": 3 } } },
-        ])),
-        "two unions tagging a record by one key, a list's item, a map's value, and each parameter, each typed by the fields where it sits"
-    );
     let wrong = r#"
 backup: g.Backup = {"backblaze": {"region": "r"}}
 store: g.Store = {"backblaze": {"bucket": "b"}}
@@ -1840,7 +1821,23 @@ items: g.Items = [{"name": "k"}]
 labels: g.Labels = {"a": {"name": "t"}}
 g.store(limits={"min": 1})
 "#;
-    assert_eq!(ran(PYTHON, &description, wrong)?, Err(vec![2, 3, 4, 5, 6]), "the fields of another place, each refused");
+    assert_eq!(
+        ran(PYTHON, &description, calls, wrong)?,
+        (
+            json!([
+                { "backblaze": { "bucket": "b" } },
+                { "backblaze": { "region": "r" } },
+                [{ "key": "k" }],
+                { "a": { "text": "t" } },
+                { "http": "/health", "options": { "timeout": 3 } },
+                { "database": { "limits": { "max": 2 } } },
+                { "store": { "limits": { "max": 3 } } },
+            ]),
+            vec![2, 3, 4, 5, 6]
+        ),
+        "two unions tagging a record by one key, a list's item, a map's value, and each parameter, each typed by the fields where it sits, and of the wrong calls, \
+         the fields of another place, each refused"
+    );
     Ok(())
 }
 
@@ -1866,8 +1863,8 @@ fn builder_of_a_shape_another_module_exports_reads_each_class_its_parameters_tak
     );
     let calls = "\ndocument = [g.digitalocean.droplet(\"s-1vcpu\", backup={\"days\": 7}), g.digitalocean.vm(\"s-1vcpu\", backup={\"days\": 7})]\n";
     assert_eq!(
-        ran(PYTHON, &description, calls)?,
-        Ok(json!([{ "plan": "s-1vcpu", "backup": { "days": 7 } }, { "digitalocean.vm": { "plan": "s-1vcpu", "backup": { "days": 7 } } }])),
+        ran(PYTHON, &description, calls, "")?,
+        (json!([{ "plan": "s-1vcpu", "backup": { "days": 7 } }, { "digitalocean.vm": { "plan": "s-1vcpu", "backup": { "days": 7 } } }]), Vec::new()),
         "the class of the record `backup` holds read off the module that defines it, under a form with fields or a tagged one"
     );
     Ok(())
@@ -1888,8 +1885,8 @@ fn every_key_stays_the_key_of_its_record_whether_or_not_python_spells_it_as_a_na
         keys.len()
     );
     assert_eq!(
-        ran(PYTHON, &rooted(&json!({}), &json!([]), &Value::Object(shapes)), &calls)?,
-        Ok(json!(keys.iter().map(|key| [key]).collect::<Vec<_>>())),
+        ran(PYTHON, &rooted(&json!({}), &json!([]), &Value::Object(shapes)), &calls, "")?,
+        (json!(keys.iter().map(|key| [key]).collect::<Vec<_>>()), Vec::new()),
         "every keyword, name Python renames or not, and text no name spells, the key of its record"
     );
     Ok(())

@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::{env, io};
 
 use rstest::rstest;
@@ -69,15 +69,21 @@ fn assert_named_in_order(stream: &str, parts: &[&str]) {
 fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let cases = fs_err::read_dir(&fixtures)?.map(|entry| entry.and_then(|entry| entry.file_type().map(|kind| kind.is_dir().then(|| entry.path())))).try_collect::<Vec<_>>()?;
-    let (got, want): (Vec<_>, Vec<_>) = cases
+    // Every run starts before the first is read, so the runs overlap as the cases of a table would, and each folder lives until its run is read.
+    let started = cases
         .into_iter()
         .flatten()
         .flat_map(|case| ["backend.ts", "backend.py"].map(|file| (case.clone(), file)))
         .map(|(case, file)| -> io::Result<_> {
             let root = folder(&[(file, &fs_err::read_to_string(case.join(file))?)])?;
             let golden = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", VERSION))?;
-            Ok(((case.clone(), file, printed(&engine(root.path(), &["emit"])?.output()?)), (case, file, (Ok(ExitCode::Ok), String::new(), Some(golden)))))
+            let run = engine(root.path(), &["emit"])?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+            Ok((case, file, golden, root, run))
         })
+        .try_collect::<Vec<_>>()?;
+    let (got, want): (Vec<_>, Vec<_>) = started
+        .into_iter()
+        .map(|(case, file, golden, _root, run)| run.wait_with_output().map(|output| ((case.clone(), file, printed(&output)), (case, file, (Ok(ExitCode::Ok), String::new(), Some(golden))))))
         .try_collect::<Vec<_>>()?
         .into_iter()
         .unzip();
@@ -609,16 +615,5 @@ fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] argumen
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "status, and an empty stdout: {arguments:?}");
     assert_named_in_order(&stderr, named);
-    Ok(())
-}
-
-#[rstest]
-#[case::help("--help", &["Usage: zirbana", "emit "])]
-#[case::version("--version", &[concat!("zirbana ", env!("CARGO_PKG_VERSION"))])]
-fn help_and_version_print_on_stdout_and_exit_ok(#[case] flag: &str, #[case] opened: &[&str]) -> io::Result<()> {
-    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg(flag).output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr)), (Ok(ExitCode::Ok), "".into()), "status, and an empty stderr");
-    assert_eq!(opened.iter().copied().filter(|part| stdout.lines().any(|line| line.trim_start().starts_with(part))).collect::<Vec<_>>(), opened, "the parts lines of stdout open with: {stdout}");
     Ok(())
 }

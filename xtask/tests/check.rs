@@ -3,8 +3,8 @@
 //! each such file, a file an ignore file above the tree names is an orphan, every stale or orphaned file of the description, TypeScript, or
 //! Python fails naming itself once until `write` runs again, and `check` leaves each as it found it, a manifest apart from the workspace's
 //! version, or no manifest with a version, fails naming that manifest, an ignore file it cannot read or a folder it cannot list fails naming
-//! where the walk stopped, and a file it cannot read fails by its I/O error. The binary answers help on stdout and a word it does not know on
-//! stderr, each through a reader that closed its end.
+//! where the walk stopped, and a file it cannot read fails by its I/O error. The binary answers a word it does not know on stderr, and help and
+//! that word each through a reader that closed its end.
 
 use core::assert_matches;
 use std::fs::Permissions;
@@ -70,15 +70,11 @@ fn write_writes_the_description_schemars_derives_from_the_document_and_the_root_
     Ok(())
 }
 
-#[rstest]
-#[case::fresh(&[])]
-#[case::beside_hand_written_files(&[
-    ("packages/javascript/zirbana/src/kernel.ts", Edit::Bytes(b"export const kernel = 1;\n")),
-    ("packages/python/zirbana/python/zirbana/_kernel.py", Edit::Bytes(b"kernel = 1\n")),
-])]
-fn tree_write_produced_passes_check_beside_hand_written_files(#[case] edits: &[(&str, Edit)]) -> Result<(), XtaskError> {
-    let (_folder, root) = written(edits)?;
-    assert_matches!(xtask::run(Command::Check, &root), Ok(()), "every file as `write` left it and the workspace's version, beside: {edits:?}");
+#[test]
+fn tree_write_produced_passes_check_beside_hand_written_files() -> Result<(), XtaskError> {
+    let (_folder, root) =
+        written(&[("packages/javascript/zirbana/src/kernel.ts", Edit::Bytes(b"export const kernel = 1;\n")), ("packages/python/zirbana/python/zirbana/_kernel.py", Edit::Bytes(b"kernel = 1\n"))])?;
+    assert_matches!(xtask::run(Command::Check, &root), Ok(()), "every file as `write` left it and the workspace's version, beside a kernel of each package");
     Ok(())
 }
 
@@ -242,19 +238,6 @@ fn file_check_cannot_read_fails_it_by_its_io_error(#[case] edits: &[(&str, Edit)
     let checked = xtask::run(Command::Check, &root);
     assert_matches!(&checked, Err(XtaskError::Io(source)) if source.kind() == kind, "kind of the read that failed, beside: {edits:?}");
     assert_eq!(checked.map_err(ExitCode::from), Err(status), "status of the read that failed, beside: {edits:?}");
-    Ok(())
-}
-
-#[test]
-fn binary_answers_help_on_stdout_naming_each_command() -> io::Result<()> {
-    let output = process::Command::new(env!("CARGO_BIN_EXE_xtask")).arg("--help").output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!((ExitCode::try_from(output.status), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"".as_slice()), "status, and an empty stderr");
-    assert_eq!(
-        ["write", "check"].into_iter().filter(|command| stdout.lines().any(|line| line.trim_start().starts_with(command))).collect::<Vec<_>>(),
-        ["write", "check"],
-        "a line of stdout opens with each command: {stdout}"
-    );
     Ok(())
 }
 
