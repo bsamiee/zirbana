@@ -1564,6 +1564,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-s3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c091b4ca9c4d51c1a959fa746cc74f5a612a2242070a4ae7b14e22b04c71f8c"
+dependencies = [
+ "aws-lc-rs",
+ "jiff 1.0.2",
+ "percent-encoding",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2689,13 +2702,17 @@ dependencies = [
  "cargo_metadata",
  "fs-err",
  "futures",
+ "hex",
+ "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "jiff 1.0.2",
  "nonempty-collections",
  "rand",
  "rstest",
  "rustix",
+ "rusty-s3",
  "secrecy",
  "serde",
  "serde_json",

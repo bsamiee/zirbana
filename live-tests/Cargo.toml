@@ -21,12 +21,16 @@ bollard = { workspace = true, features = ["http", "pipe"] }
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
+hex.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
-hyper-util.workspace = true
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 jiff.workspace = true
 nonempty-collections.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rstest.workspace = true
+rusty-s3.workspace = true
 rustix.workspace = true
 secrecy.workspace = true
 serde.workspace = true
