@@ -17,14 +17,43 @@ use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use serde_with::{MapPreventDuplicates, serde_as};
+use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 
-/// What a worker states as `retry`, its default the value a worker that states none takes.
-#[derive(Debug, Clone, Copy)]
+/// The message a binding opens a worker with.
+#[serde_as]
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    /// Where its work comes from.
+    pub source: Source,
+    /// How long one piece of work can take, with no end where it states none.
+    #[serde_as(deserialize_as = "Option<Time>")]
+    pub timeout: Option<Duration>,
+    /// Its retries.
+    #[serde(default)]
+    pub retry: Retry,
+}
+
+/// Where a worker's work comes from, tagged by the word of its store.
+///
+/// A form with no field reads past any other key beside its tag, as serde reads every internally tagged form, which decision 442 accepts of
+/// a message only a binding this product generates writes.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "store", rename_all = "lowercase")]
+pub enum Source {
+    /// A queue held in memory, as `memory()` returns it.
+    Memory,
+}
+
+/// What a worker states as `retry`, each field it leaves out taking its default, the value a worker that states none takes.
+#[serde_as]
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Retry {
     /// Deliveries a piece of work takes before it goes to its dead place, every delivery counted.
     pub attempts: NonZero<u32>,
     /// The longest delay of a retry the handler states no delay for.
+    #[serde_as(deserialize_as = "Time")]
     pub cap: Duration,
 }
 
@@ -34,7 +63,24 @@ impl Default for Retry {
     fn default() -> Self { Self { attempts: const { NonZero::new(5).unwrap() }, cap: Duration::from_mins(5) } }
 }
 
+/// The message a binding asks a worker's shutdown with.
+#[serde_as]
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shutdown {
+    /// How long running work has to finish before it is cancelled.
+    #[serde_as(deserialize_as = "Time")]
+    pub grace: Duration,
+}
+
+#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Decision 504: field defaults are a nightly feature"))]
+impl Default for Shutdown {
+    /// A grace of 8 seconds, inside the 10 seconds Docker waits between `TERM` and `KILL` (decision 321).
+    fn default() -> Self { Self { grace: Duration::from_secs(8) } }
+}
+
 /// How a handler ended one piece of work, as its binding sends it.
+#[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
@@ -43,7 +89,7 @@ pub enum Outcome {
     /// The handler asked for a retry.
     Retry {
         /// The delay it states, or none where it threw.
-        #[serde(default, deserialize_with = "duration")]
+        #[serde_as(deserialize_as = "Option<Time>")]
         delay: Option<Duration>,
     },
     /// The handler failed its work without retry.
@@ -60,7 +106,7 @@ pub struct Message {
     /// The dedup key: a send of a key some waiting or running message holds returns that message.
     pub key: Option<String>,
     /// How long the message stays hidden after its send.
-    #[serde(default, deserialize_with = "duration")]
+    #[serde_as(deserialize_as = "Option<Time>")]
     pub delay: Option<Duration>,
     /// Text by name its language's layer fills, `traceparent` of its current span among them, that reaches the work's envelope.
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
@@ -208,14 +254,17 @@ impl FromStr for Cron {
     }
 }
 
-/// Reads a time of a message as a document's: text jiff reads, above zero, with a day of 24 hours, as every day of UTC is.
-fn duration<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
-where D: Deserializer<'de> {
-    Option::<Span>::deserialize(deserializer)?
-        .map(|span| match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
+/// A time of a message, read as a document's: text jiff reads, above zero, with a day of 24 hours, as every day of UTC is.
+struct Time;
+
+impl<'de> DeserializeAs<'de, Duration> for Time {
+    fn deserialize_as<D>(deserializer: D) -> Result<Duration, D::Error>
+    where D: Deserializer<'de> {
+        let span = Span::deserialize(deserializer)?;
+        match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
             Ok(length) if length.is_positive() => Ok(length.unsigned_abs()),
             Ok(_) => Err(D::Error::custom(format_args!("`{span:#}` is not above zero"))),
             Err(source) => Err(D::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
-        })
-        .transpose()
+        }
+    }
 }

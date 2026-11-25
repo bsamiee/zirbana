@@ -216,16 +216,16 @@ expression: members
   "zirbana-worker": {
     "dependencies": 10,
     "files": 6,
-    "lines": 1295,
-    "wide_lines": 55,
-    "structs": 6,
-    "enums": 9,
-    "variants": 22,
+    "lines": 1401,
+    "wide_lines": 57,
+    "structs": 9,
+    "enums": 10,
+    "variants": 23,
     "traits": 0,
     "aliases": 0,
-    "functions": 68,
+    "functions": 73,
     "long_functions": 0,
     "long_files": 1,
-    "public": 36
+    "public": 43
   }
 }

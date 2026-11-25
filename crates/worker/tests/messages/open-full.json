@@ -1,0 +1,1 @@
+{ "source": { "store": "memory" }, "timeout": "2m", "retry": { "attempts": 3, "cap": "90s" } }

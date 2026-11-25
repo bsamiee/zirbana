@@ -131,19 +131,19 @@ fn lease_renews_at_half_its_length_and_never_at_or_after_timeout(#[case] timeout
     assert_eq!(renewals(Some(timeout)).collect::<Vec<_>>(), want.iter().copied().map(Duration::from_secs).collect::<Vec<_>>());
 }
 
-/// A day holds 5760 renewals of 15 seconds, the last at 24 hours (decisions 97 and 309).
 #[test]
-fn lease_with_no_timeout_renews_every_fifteen_seconds_without_stopping() {
+fn lease_with_no_timeout_renews_every_fifteen_seconds_from_its_start() {
     assert_eq!(renewals(None).take(4).collect::<Vec<_>>(), [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(45), Duration::from_mins(1)]);
-    assert_eq!(renewals(None).nth(5_759), Some(Duration::from_hours(24)));
 }
 
-/// `u64::MAX` is a multiple of 15, so the most whole seconds a duration holds is a renewal, and a timeout on them stops one renewal short.
+/// `u64::MAX` is a multiple of 15, so the most whole seconds a duration holds is a renewal, and a timeout on them stops one renewal short,
+/// where a lease with no timeout renews until the longest duration, never stopping (decisions 97 and 309).
 #[rstest]
-#[case::longest_timeout(Duration::MAX, Duration::from_secs(u64::MAX))]
-#[case::timeout_on_the_most_whole_seconds(Duration::from_secs(u64::MAX), Duration::from_secs(u64::MAX).saturating_sub(Duration::from_secs(15)))]
-fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeout(#[case] timeout: Duration, #[case] last: Duration) {
-    assert_eq!(renewals(Some(timeout)).next_back(), Some(last), "last renewal under timeout {timeout:?}");
+#[case::no_timeout(None, Duration::from_secs(u64::MAX))]
+#[case::longest_timeout(Some(Duration::MAX), Duration::from_secs(u64::MAX))]
+#[case::timeout_on_the_most_whole_seconds(Some(Duration::from_secs(u64::MAX)), Duration::from_secs(u64::MAX).saturating_sub(Duration::from_secs(15)))]
+fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeout(#[case] timeout: Option<Duration>, #[case] last: Duration) {
+    assert_eq!(renewals(timeout).next_back(), Some(last), "last renewal under timeout {timeout:?}");
 }
 
 #[rstest]

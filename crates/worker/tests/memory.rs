@@ -15,7 +15,7 @@ use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Deserializer, Value, json};
 use serde_path_to_error::Track;
-use zirbana_worker::{Memory, Outcome, Poll, Reason, Retry, Timestamp};
+use zirbana_worker::{Memory, Outcome, Poll, Reason, Timestamp};
 
 /// The instant `second` seconds and `nanosecond` nanoseconds after 2026-11-24T03:00:00Z, the instant each test starts from.
 const fn at(second: i64, nanosecond: i32) -> Timestamp { Timestamp::constant(1_795_489_200 + second, nanosecond) }
@@ -50,6 +50,9 @@ fn dead(queue: &Memory) -> Vec<(&str, u32, Option<&str>, &str)> {
     queue.dead().iter().map(|envelope| (envelope.id.as_str(), envelope.attempt.get(), envelope.headers.get("dead").map(String::as_str), envelope.payload.get())).collect()
 }
 
+/// The opening message of a worker on the memory store that states no `timeout` and no `retry`.
+const BARE: &str = r#"{"source":{"store":"memory"}}"#;
+
 /// Second attempt, the first a retry or a lapsed lease reaches.
 const SECOND: NonZero<u32> = NonZero::new(2).unwrap();
 
@@ -57,7 +60,7 @@ const SECOND: NonZero<u32> = NonZero::new(2).unwrap();
 
 #[test]
 fn work_holds_the_id_its_send_returned_and_the_instant_it_was_sent() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{},"delay":"10s"}"#)?, at(0, 0));
     let got = queue.poll(at(10, 0));
     assert!(matches!(&got, Some(Poll::Work(envelope)) if envelope.id == id && envelope.attempt == NonZero::<u32>::MIN && envelope.enqueued == at(0, 0)), "sent at {}: {got:?}", at(0, 0));
@@ -66,7 +69,7 @@ fn work_holds_the_id_its_send_returned_and_the_instant_it_was_sent() -> Result<(
 
 #[test]
 fn delayed_message_is_hidden_until_its_delay_has_passed() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{"id":"<id>"},"delay":"10s"}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(9, 999_999_999)))?, None, "a nanosecond before its delay ends");
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Work { id, attempt: 1, payload: json!({ "id": "<id>" }) }), "as its delay ends");
@@ -75,7 +78,7 @@ fn delayed_message_is_hidden_until_its_delay_has_passed() -> Result<(), Box<dyn 
 
 #[test]
 fn keyed_send_returns_the_message_that_waits_out_its_delay_and_leaves_its_delay_as_it_was() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let delayed = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>","delay":"10s"}"#)?, at(0, 0));
     assert_eq!(queue.send(decoded(r#"{"payload":{"n":2},"key":"<id>","delay":"2s"}"#)?, at(3, 0)), delayed);
     assert_eq!(seen(queue.poll(at(9, 999_999_999)))?, None, "a nanosecond before the first send's delay ends");
@@ -86,7 +89,7 @@ fn keyed_send_returns_the_message_that_waits_out_its_delay_and_leaves_its_delay_
 
 #[test]
 fn keyed_send_returns_the_message_its_handler_holds_and_changes_none_of_it() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let held = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>","headers":{"Tenant":"first"}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: held.clone(), attempt: 1, payload: json!({ "n": 1 }) }), "setup: the keyed message is held");
     assert_eq!(queue.send(decoded(r#"{"payload":{"n":2},"key":"<id>","headers":{"Tenant":"second"}}"#)?, at(1, 0)), held);
@@ -103,7 +106,7 @@ fn keyed_send_returns_the_message_its_handler_holds_and_changes_none_of_it() -> 
 
 #[test]
 fn keyed_send_returns_the_message_that_waits_for_its_retry() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let waiting = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>"}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: waiting.clone(), attempt: 1, payload: json!({ "n": 1 }) }), "setup: the keyed message is held");
     queue.complete(&waiting, NonZero::<u32>::MIN, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, at(0, 0));
@@ -116,7 +119,7 @@ fn keyed_send_returns_the_message_that_waits_for_its_retry() -> Result<(), Box<d
 #[case::completes(Outcome::Completed)]
 #[case::dies(Outcome::Failed)]
 fn key_is_free_again_once_its_message_finishes_and_every_other_key_still_names_its_message(#[case] outcome: Outcome) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let finished = queue.send(decoded(r#"{"payload":{"n":1},"key":"a"}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: finished.clone(), attempt: 1, payload: json!({ "n": 1 }) }), "setup: the message of key a is held");
     let waiting = queue.send(decoded(r#"{"payload":{"n":2},"key":"b"}"#)?, at(0, 0));
@@ -136,7 +139,7 @@ proptest! {
     /// Up to two dozen sends, past the tenth id, each with an optional key drawn from three, the empty key among them, so that most repeat.
     #[test]
     fn sends_of_one_key_share_one_message_and_every_other_send_is_its_own(keys in prop::collection::vec(prop::option::of(prop::sample::select(&["", "a", "b"][..])), 0..24)) {
-        let mut queue = Memory::new(Retry::default(), None);
+        let mut queue = Memory::new(decoded(BARE)?);
         let ids = keys
             .iter()
             .enumerate()
@@ -163,15 +166,16 @@ proptest! {
 
 #[test]
 fn headers_a_send_carries_reach_its_work_and_its_dead_envelope() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
-    let id = queue.send(decoded(r#"{"payload":{},"headers":{"traceparent":"<traceparent>","tenant":"<tenant>"}}"#)?, at(0, 0));
-    let want = BTreeMap::from([("tenant".to_owned(), "<tenant>".to_owned()), ("traceparent".to_owned(), "<traceparent>".to_owned())]);
+    let mut queue = Memory::new(decoded(BARE)?);
+    let id = queue.send(decoded(r#"{"payload":{},"headers":{"traceparent":"<traceparent>","tenant":"<tenant>","dead":"<dead>"}}"#)?, at(0, 0));
+    let header = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    let want = BTreeMap::from([header("dead", "<dead>"), header("tenant", "<tenant>"), header("traceparent", "<traceparent>")]);
     let got = queue.poll(at(0, 0));
     assert!(matches!(&got, Some(Poll::Work(envelope)) if envelope.id == id && envelope.headers == want), "work of {want:?}: {got:?}");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(1, 0));
     let dead = queue.dead().iter().map(|envelope| (envelope.id.as_str(), &envelope.headers)).collect::<Vec<_>>();
-    // Decisions 303 and 390: the dead place adds header `dead` naming the cause beside the headers its send carried
-    let killed = iter::chain(want, [("dead".to_owned(), "failed".to_owned())]).collect::<BTreeMap<_, _>>();
+    // Decisions 303 and 390: the dead place writes header `dead` naming the cause, over one its send carried, beside the others it carried
+    let killed = BTreeMap::from([header("dead", "failed"), header("tenant", "<tenant>"), header("traceparent", "<traceparent>")]);
     assert_eq!(dead, [(id.as_str(), &killed)], "the dead envelope of a failed send");
     Ok(())
 }
@@ -182,7 +186,7 @@ fn headers_a_send_carries_reach_its_work_and_its_dead_envelope() -> Result<(), B
 #[case::members_out_of_order_with_spaces(r#"{ "b" : 1 , "a" : [ 2 ] }"#)]
 #[case::text_with_escapes(r#""a b\n""#)]
 fn payload_reaches_its_work_its_retry_and_its_dead_envelope_as_the_text_its_send_held(#[case] payload: &str) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(&format!(r#"{{"payload":{payload}}}"#))?, at(0, 0));
     let first = queue.poll(at(0, 0));
     assert!(matches!(&first, Some(Poll::Work(envelope)) if envelope.id == id && envelope.payload.get() == payload), "payload {payload}: {first:?}");
@@ -198,11 +202,12 @@ fn payload_reaches_its_work_its_retry_and_its_dead_envelope_as_the_text_its_send
 
 #[test]
 fn work_stays_held_while_a_handler_with_no_timeout_runs() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id, attempt: 1, payload: json!({}) }), "setup: the message is held");
     assert_eq!(seen(queue.poll(at(30, 0)))?, None, "one lease after it was handed out");
-    assert_eq!(seen(queue.poll(at(86_400, 0)))?, None, "a day after it was handed out");
+    // Decision 309: renewals never stop, so no instant a timestamp holds lapses the lease
+    assert_eq!(seen(queue.poll(Timestamp::MAX))?, None, "at the last instant a timestamp holds");
     Ok(())
 }
 
@@ -213,7 +218,7 @@ fn work_stays_held_while_a_handler_with_no_timeout_runs() -> Result<(), Box<dyn 
 // Renewed last at 249 999 999 990 s, the greatest multiple of 15 s below its timeout
 #[case::of_millennia(250_000_000_000, 250_000_000_020)]
 fn timeout_cancels_work_and_its_lease_lapses_one_lease_after_its_last_renewal(#[case] timeout: i64, #[case] lapse: i64) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(timeout.unsigned_abs())));
+    let mut queue = Memory::new(decoded(&format!(r#"{{"source":{{"store":"memory"}},"timeout":"{timeout}s"}}"#))?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     assert_eq!(seen(queue.poll(at(timeout - 1, 999_999_999)))?, None, "a nanosecond before its timeout of {timeout} s");
@@ -225,7 +230,7 @@ fn timeout_cancels_work_and_its_lease_lapses_one_lease_after_its_last_renewal(#[
 
 #[test]
 fn work_due_later_holds_back_neither_due_work_nor_its_timeout() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s"}"#)?);
     let later = queue.send(decoded(r#"{"payload":{"n":1},"delay":"1m"}"#)?, at(0, 0));
     let due = queue.send(decoded(r#"{"payload":{"n":2},"delay":"4s"}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(4, 0)))?, Some(Seen::Work { id: due.clone(), attempt: 1, payload: json!({ "n": 2 }) }), "{later} waits");
@@ -236,7 +241,7 @@ fn work_due_later_holds_back_neither_due_work_nor_its_timeout() -> Result<(), Bo
 
 #[test]
 fn timeout_seen_late_ends_the_lease_one_lease_after_its_last_renewal() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(20)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"20s"}"#)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     // Renewed at 15 s alone, the last before its timeout of 20 s, a lease of 30 s ends at 45 s
@@ -251,7 +256,7 @@ fn timeout_seen_late_ends_the_lease_one_lease_after_its_last_renewal() -> Result
 #[case::thrown(Outcome::Retry { delay: None })]
 #[case::failed(Outcome::Failed)]
 fn late_handler_changes_nothing_the_next_reader_holds(#[case] late: Outcome) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s"}"#)?);
     let id = queue.send(decoded(r#"{"payload":{},"key":"<id>"}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the first reader holds it");
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Cancel { id: id.clone(), reason: Reason::Timeout }), "setup: the first reader is cancelled");
@@ -266,7 +271,7 @@ fn late_handler_changes_nothing_the_next_reader_holds(#[case] late: Outcome) -> 
 
 #[test]
 fn complete_before_any_read_changes_nothing() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(0, 0));
     assert_eq!(dead(&queue), Vec::new(), "a failure no reader held");
@@ -282,7 +287,7 @@ fn complete_before_any_read_changes_nothing() -> Result<(), Box<dyn Error>> {
 #[case::issued_id_with_a_leading_zero(Some("01"), NonZero::<u32>::MIN)]
 #[case::issued_id_with_a_sign(Some("+1"), NonZero::<u32>::MIN)]
 fn complete_naming_no_read_of_a_held_message_changes_nothing(#[case] named: Option<&str>, #[case] attempt: NonZero<u32>) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(named.unwrap_or(&id), attempt, Outcome::Failed, at(1, 0));
@@ -294,7 +299,7 @@ fn complete_naming_no_read_of_a_held_message_changes_nothing(#[case] named: Opti
 
 #[test]
 fn holder_whose_lease_lapsed_completes_with_no_poll_between() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s"}"#)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(31, 0));
@@ -305,7 +310,7 @@ fn holder_whose_lease_lapsed_completes_with_no_poll_between() -> Result<(), Box<
 
 #[test]
 fn lapsed_handler_with_no_second_reader_still_completes() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s"}"#)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Cancel { id: id.clone(), reason: Reason::Timeout }), "setup: its handler is cancelled");
@@ -318,7 +323,7 @@ fn lapsed_handler_with_no_second_reader_still_completes() -> Result<(), Box<dyn 
 
 #[test]
 fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_the_next_due() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry { attempts: SECOND, ..Retry::default() }, Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s","retry":{"attempts":2}}"#)?);
     let spent = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>"}"#)?, at(0, 0));
     let behind = queue.send(decoded(r#"{"payload":{"n":2},"delay":"1m"}"#)?, at(0, 0));
     // A timeout before any renewal ends each lease 30 s after its read: reads at 0 s and 30 s, and a third read at 60 s, as message {behind}'s delay ends
@@ -326,10 +331,10 @@ fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_th
         assert_eq!(seen(queue.poll(at(read, 0)))?, Some(Seen::Work { id: spent.clone(), attempt, payload: json!({ "n": 1 }) }), "setup: read {attempt} at {read} s");
         assert_eq!(seen(queue.poll(at(read + 10, 0)))?, Some(Seen::Cancel { id: spent.clone(), reason: Reason::Timeout }), "setup: read {attempt} times out");
     }
-    // The third read and message {behind}'s first fall at 60 s in either order, and the third reaches no handler
-    let handed = [seen(queue.poll(at(60, 0)))?, seen(queue.poll(at(60, 0)))?];
-    let want = [Some(Seen::Work { id: behind, attempt: 1, payload: json!({ "n": 2 }) }), None];
-    assert!(want.iter().all(|polled| handed.contains(polled)), "the polls at 60 s: {handed:?}");
+    // Decision 390: the third read and message {behind}'s first fall at 60 s, and the third reaches no handler and kills its message in the
+    // same poll, so whichever is read first, the first poll hands out message {behind} and the next finds nothing
+    assert_eq!(seen(queue.poll(at(60, 0)))?, Some(Seen::Work { id: behind, attempt: 1, payload: json!({ "n": 2 }) }), "the first poll at 60 s");
+    assert_eq!(seen(queue.poll(at(60, 0)))?, None, "the second poll at 60 s");
     assert_eq!(dead(&queue), [(spent.as_str(), 3, Some("attempts"), r#"{"n":1}"#)], "dead at the read count of the read that passed its attempts");
     assert_ne!(queue.send(decoded(r#"{"payload":{"n":3},"key":"<id>"}"#)?, at(60, 0)), spent, "its key, once it is dead");
     Ok(())
@@ -339,7 +344,7 @@ fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_th
 
 #[test]
 fn completed_work_is_removed_and_never_cancelled_handed_out_or_dead() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s"}"#)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Completed, at(1, 0));
@@ -352,7 +357,7 @@ fn completed_work_is_removed_and_never_cancelled_handed_out_or_dead() -> Result<
 
 #[test]
 fn work_retried_after_a_delay_returns_once_that_delay_from_its_complete_has_passed() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{"id":"<id>"}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({ "id": "<id>" }) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, at(5, 0));
@@ -363,7 +368,7 @@ fn work_retried_after_a_delay_returns_once_that_delay_from_its_complete_has_pass
 
 #[test]
 fn retried_work_keeps_its_id_and_the_instant_it_was_sent() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, at(2, 0));
@@ -373,10 +378,10 @@ fn retried_work_keeps_its_id_and_the_instant_it_was_sent() -> Result<(), Box<dyn
 }
 
 #[rstest]
-#[case::default_cap(Duration::from_mins(5), 3, 0)]
-#[case::cap_of_a_second_and_a_quarter(Duration::from_millis(1250), 2, 250_000_000)]
-fn thrown_work_waits_one_second_then_two_never_past_its_cap(#[case] cap: Duration, #[case] second: i64, #[case] nanosecond: i32) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry { cap, ..Retry::default() }, None);
+#[case::default_cap("5m", 3, 0)]
+#[case::cap_of_a_second_and_a_quarter("1250ms", 2, 250_000_000)]
+fn thrown_work_waits_one_second_then_two_never_past_its_cap(#[case] cap: &str, #[case] second: i64, #[case] nanosecond: i32) -> Result<(), Box<dyn Error>> {
+    let mut queue = Memory::new(decoded(&format!(r#"{{"source":{{"store":"memory"}},"retry":{{"cap":"{cap}"}}}}"#))?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Retry { delay: None }, at(0, 0));
@@ -384,17 +389,17 @@ fn thrown_work_waits_one_second_then_two_never_past_its_cap(#[case] cap: Duratio
     assert_eq!(seen(queue.poll(at(1, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 2, payload: json!({}) }), "one second after its first failure");
     queue.complete(&id, SECOND, Outcome::Retry { delay: None }, at(1, 0));
     let due = at(second, nanosecond);
-    assert_eq!(seen(queue.poll(due.checked_sub(Duration::from_nanos(1))?))?, None, "a nanosecond before {due} under a cap of {cap:?}");
-    assert_eq!(seen(queue.poll(due))?, Some(Seen::Work { id, attempt: 3, payload: json!({}) }), "at {due} under a cap of {cap:?}");
+    assert_eq!(seen(queue.poll(due.checked_sub(Duration::from_nanos(1))?))?, None, "a nanosecond before {due} under a cap of {cap}");
+    assert_eq!(seen(queue.poll(due))?, Some(Seen::Work { id, attempt: 3, payload: json!({}) }), "at {due} under a cap of {cap}");
     Ok(())
 }
 
 #[rstest]
-#[case::one_attempt(Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() }, &[0], 1)]
-#[case::two_attempts(Retry { attempts: SECOND, ..Retry::default() }, &[0, 1], 2)]
-#[case::default_attempts(Retry::default(), &[0, 1, 3, 7, 15], 5)]
-fn thrown_work_is_handed_out_on_each_attempt_and_dies_on_its_last(#[case] retry: Retry, #[case] polled: &[i64], #[case] last: u32) -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(retry, None);
+#[case::one_attempt(r#"{"source":{"store":"memory"},"retry":{"attempts":1}}"#, &[0], 1)]
+#[case::two_attempts(r#"{"source":{"store":"memory"},"retry":{"attempts":2}}"#, &[0, 1], 2)]
+#[case::default_attempts(BARE, &[0, 1, 3, 7, 15], 5)]
+fn thrown_work_is_handed_out_on_each_attempt_and_dies_on_its_last(#[case] open: &str, #[case] polled: &[i64], #[case] last: u32) -> Result<(), Box<dyn Error>> {
+    let mut queue = Memory::new(decoded(open)?);
     let id = queue.send(decoded(r#"{"payload":{"id":"<id>"}}"#)?, at(0, 0));
     for (attempt, second) in (1_u32..).zip(polled.iter().copied()) {
         assert_eq!(seen(queue.poll(at(second, 0)))?, Some(Seen::Work { id: id.clone(), attempt, payload: json!({ "id": "<id>" }) }), "attempt {attempt} at {second} s");
@@ -407,7 +412,7 @@ fn thrown_work_is_handed_out_on_each_attempt_and_dies_on_its_last(#[case] retry:
 
 #[test]
 fn failed_work_goes_to_the_dead_place_on_its_first_attempt_and_stays_readable() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let id = queue.send(decoded(r#"{"payload":{"id":"<id>"}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({ "id": "<id>" }) }), "setup: the message is held");
     queue.complete(&id, NonZero::<u32>::MIN, Outcome::Failed, at(1, 0));
@@ -418,7 +423,7 @@ fn failed_work_goes_to_the_dead_place_on_its_first_attempt_and_stays_readable() 
 
 #[test]
 fn dead_place_keeps_each_dead_envelope_as_it_was_sent() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let first = queue.send(decoded(r#"{"payload":{"n":1}}"#)?, at(0, 0));
     let second = queue.send(decoded(r#"{"payload":{"n":2}}"#)?, at(4, 0));
     let handed = [seen(queue.poll(at(5, 0)))?, seen(queue.poll(at(5, 0)))?];
@@ -426,8 +431,10 @@ fn dead_place_keeps_each_dead_envelope_as_it_was_sent() -> Result<(), Box<dyn Er
     assert!(want.iter().all(|work| handed.contains(work)), "setup: both are held, in either order: {handed:?}");
     queue.complete(&second, NonZero::<u32>::MIN, Outcome::Failed, at(6, 0));
     queue.complete(&first, NonZero::<u32>::MIN, Outcome::Failed, at(7, 0));
-    let got = queue.dead().iter().map(|kept| (kept.id.as_str(), kept.attempt.get(), kept.enqueued, kept.payload.get())).collect::<BTreeSet<_>>();
-    assert_eq!(got, BTreeSet::from([(first.as_str(), 1, at(0, 0), r#"{"n":1}"#), (second.as_str(), 1, at(4, 0), r#"{"n":2}"#)]));
+    // Sorted, since the dead place promises no order, and kept as a list, since each death adds one envelope
+    let mut got = queue.dead().iter().map(|kept| (kept.id.as_str(), kept.attempt.get(), kept.enqueued, kept.payload.get())).collect::<Vec<_>>();
+    got.sort_unstable();
+    assert_eq!(got, [(first.as_str(), 1, at(0, 0), r#"{"n":1}"#), (second.as_str(), 1, at(4, 0), r#"{"n":2}"#)]);
     Ok(())
 }
 
@@ -435,9 +442,9 @@ fn dead_place_keeps_each_dead_envelope_as_it_was_sent() -> Result<(), Box<dyn Er
 
 #[test]
 fn shutdown_with_nothing_running_ends_poll_at_once_and_for_good() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let waiting = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
-    queue.shutdown(Duration::from_secs(30), at(0, 0));
+    queue.shutdown(decoded(r#"{"grace":"30s"}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Shutdown), "message {waiting} waits");
     assert_eq!(seen(queue.poll(at(0, 0)))?, None, "a poll after the shutdown, message {waiting} waiting");
     assert_eq!(seen(queue.poll(at(60, 0)))?, None, "a poll past its grace, message {waiting} waiting");
@@ -446,10 +453,10 @@ fn shutdown_with_nothing_running_ends_poll_at_once_and_for_good() -> Result<(), 
 
 #[test]
 fn timeout_cancels_running_work_inside_a_shutdown_grace() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), Some(Duration::from_secs(10)));
+    let mut queue = Memory::new(decoded(r#"{"source":{"store":"memory"},"timeout":"10s"}"#)?);
     let running = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: running.clone(), attempt: 1, payload: json!({}) }), "setup: one piece runs");
-    queue.shutdown(Duration::from_secs(30), at(2, 0));
+    queue.shutdown(decoded(r#"{"grace":"30s"}"#)?, at(2, 0));
     assert_eq!(seen(queue.poll(at(9, 999_999_999)))?, None, "a nanosecond before its timeout");
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Cancel { id: running, reason: Reason::Timeout }), "at its timeout, inside the grace");
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Shutdown), "once nothing runs");
@@ -458,11 +465,11 @@ fn timeout_cancels_running_work_inside_a_shutdown_grace() -> Result<(), Box<dyn 
 
 #[test]
 fn shutdown_hands_out_nothing_while_work_runs_in_its_grace_then_cancels_it_and_ends() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let running = queue.send(decoded(r#"{"payload":{"n":1}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: running.clone(), attempt: 1, payload: json!({ "n": 1 }) }), "setup: one piece runs");
     let waiting = queue.send(decoded(r#"{"payload":{"n":2}}"#)?, at(0, 0));
-    queue.shutdown(Duration::from_secs(30), at(5, 0));
+    queue.shutdown(decoded(r#"{"grace":"30s"}"#)?, at(5, 0));
     assert_eq!(seen(queue.poll(at(5, 0)))?, None, "as shutdown starts, message {waiting} waiting");
     assert_eq!(seen(queue.poll(at(34, 999_999_999)))?, None, "a nanosecond before its grace ends, message {waiting} waiting");
     assert_eq!(seen(queue.poll(at(35, 0)))?, Some(Seen::Cancel { id: running, reason: Reason::Shutdown }), "as its grace ends");
@@ -472,10 +479,10 @@ fn shutdown_hands_out_nothing_while_work_runs_in_its_grace_then_cancels_it_and_e
 
 #[test]
 fn work_completed_in_its_grace_ends_poll_before_the_grace_does() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let running = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: running.clone(), attempt: 1, payload: json!({}) }), "setup: one piece runs");
-    queue.shutdown(Duration::from_secs(30), at(5, 0));
+    queue.shutdown(decoded(r#"{"grace":"30s"}"#)?, at(5, 0));
     queue.complete(&running, NonZero::<u32>::MIN, Outcome::Completed, at(10, 0));
     assert_eq!(seen(queue.poll(at(10, 0)))?, Some(Seen::Shutdown));
     Ok(())
@@ -483,12 +490,12 @@ fn work_completed_in_its_grace_ends_poll_before_the_grace_does() -> Result<(), B
 
 #[test]
 fn shutdown_cancels_every_running_piece_before_it_ends() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let first = queue.send(decoded(r#"{"payload":{"n":1}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: first.clone(), attempt: 1, payload: json!({ "n": 1 }) }), "setup: the first piece runs");
     let second = queue.send(decoded(r#"{"payload":{"n":2}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: second.clone(), attempt: 1, payload: json!({ "n": 2 }) }), "setup: the second piece runs");
-    queue.shutdown(Duration::from_secs(30), at(0, 0));
+    queue.shutdown(decoded(r#"{"grace":"30s"}"#)?, at(0, 0));
     let cancelled = [seen(queue.poll(at(30, 0)))?, seen(queue.poll(at(30, 0)))?];
     let cancel = |id: &str| Some(Seen::Cancel { id: id.to_owned(), reason: Reason::Shutdown });
     assert!(cancelled == [cancel(&first), cancel(&second)] || cancelled == [cancel(&second), cancel(&first)], "either order: {cancelled:?}");
@@ -498,15 +505,15 @@ fn shutdown_cancels_every_running_piece_before_it_ends() -> Result<(), Box<dyn E
 
 #[test]
 fn shutdown_asked_again_moves_neither_its_grace_nor_its_end() -> Result<(), Box<dyn Error>> {
-    let mut queue = Memory::new(Retry::default(), None);
+    let mut queue = Memory::new(decoded(BARE)?);
     let running = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0)))?, Some(Seen::Work { id: running.clone(), attempt: 1, payload: json!({}) }), "setup: one piece runs");
-    queue.shutdown(Duration::from_secs(10), at(5, 0));
-    queue.shutdown(Duration::from_mins(1), at(10, 0));
+    queue.shutdown(decoded(r#"{"grace":"10s"}"#)?, at(5, 0));
+    queue.shutdown(decoded(r#"{"grace":"1m"}"#)?, at(10, 0));
     assert_eq!(seen(queue.poll(at(14, 999_999_999)))?, None, "a nanosecond before the first grace ends");
     assert_eq!(seen(queue.poll(at(15, 0)))?, Some(Seen::Cancel { id: running, reason: Reason::Shutdown }), "as the first grace ends");
     assert_eq!(seen(queue.poll(at(15, 0)))?, Some(Seen::Shutdown), "once what ran is cancelled");
-    queue.shutdown(Duration::from_secs(10), at(20, 0));
+    queue.shutdown(decoded(r#"{"grace":"10s"}"#)?, at(20, 0));
     assert_eq!(seen(queue.poll(at(20, 0)))?, None, "a poll after the shutdown, asked once more");
     Ok(())
 }

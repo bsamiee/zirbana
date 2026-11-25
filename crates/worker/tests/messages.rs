@@ -9,14 +9,17 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::error::Category;
+use serde_json::value::RawValue;
 use serde_json::{Deserializer, Value};
-use serde_path_to_error::{Path, Segment};
-use zirbana_worker::{Envelope, Message, Outcome, Poll, Reason, Timestamp};
+use serde_path_to_error::{Path, Segment, Track};
+use zirbana_worker::{Envelope, Message, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, Timestamp};
 
-/// `message` decoded as `T`, a refusal naming the path of the field it refuses.
+/// `message` decoded as `T`, a refusal naming the path of the field it refuses, or the root for input after the message, since a message is
+/// one JSON value (decision 114).
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'message> {
-    serde_path_to_error::deserialize(&mut Deserializer::from_str(message))
+    let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
+    T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }
 
 /// The name of each step of `path`, a field or a form, or none where a step is an index or a key that is no text.
@@ -127,8 +130,48 @@ fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] 
     assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
 }
 
-/// An envelope writes its payload as the text it holds, every header map, an empty one too, and its enqueued instant to the nanosecond
-/// (decisions 114 and 115).
+/// A worker's `timeout` is none where it states none, and each field of `retry` it leaves out takes 5 attempts or a cap of 5 minutes
+/// (decisions 96, 309, and 535).
+#[rstest]
+#[case::bare_golden(include_str!("messages/open-bare.json"), None, 5, Duration::from_mins(5))]
+#[case::full_golden(include_str!("messages/open-full.json"), Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
+fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
+    #[case] message: &str,
+    #[case] timeout: Option<Duration>,
+    #[case] attempts: u32,
+    #[case] cap: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let Open { source: Source::Memory, timeout: stated, retry: Retry { attempts: tried, cap: capped } } = decoded::<Open>(message)?;
+    assert_eq!((stated, tried.get(), capped), (timeout, attempts, cap), "message: {message}");
+    Ok(())
+}
+
+/// A shutdown's grace is the time it states, 8 seconds where it states none (decisions 321 and 535).
+#[rstest]
+#[case::golden(include_str!("messages/shutdown-asked.json"), Duration::from_secs(30))]
+#[case::no_grace("{}", Duration::from_secs(8))]
+fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: Duration) -> Result<(), Box<dyn Error>> {
+    assert_eq!(decoded::<Shutdown>(message)?.grace, grace, "message: {message}");
+    Ok(())
+}
+
+/// A key no form holds is refused at the field holding it (decision 101).
+#[rstest]
+#[case::field_no_opening_holds(r#"{"source":{"store":"memory"},"concurrency":4}"#, &["concurrency"])]
+#[case::field_no_retry_holds(r#"{"source":{"store":"memory"},"retry":{"backoff":"exponential"}}"#, &["retry", "backoff"])]
+fn opening_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
+    let got = decoded::<Open>(message);
+    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
+}
+
+#[test]
+fn shutdown_asked_with_a_field_it_lacks_is_refused_at_that_field() {
+    let got = decoded::<Shutdown>(r#"{"grace":"30s","timeout":"1m"}"#);
+    assert_matches!(&got, Err(error) if keys(error.path()) == Some(vec!["timeout"]) && error.inner().classify() == Category::Data);
+}
+
+/// An envelope writes its payload as the text it holds, every header map, an empty one too, and its enqueued instant to the nanosecond, each
+/// member read by its name in any order (decisions 114 and 115).
 #[test]
 fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanosecond() -> Result<(), Box<dyn Error>> {
     let work = Poll::Work(Envelope {
@@ -138,8 +181,11 @@ fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanose
         headers: BTreeMap::new(),
         payload: decoded("[9007199254740993,1.00]")?,
     });
-    let want = r#"{"work":{"id":"1732406400000-0","attempt":1,"enqueued":"2026-11-24T03:00:00.123456789Z","headers":{},"payload":[9007199254740993,1.00]}}"#;
-    assert_eq!(serde_json::to_string(&work)?, want);
+    let encoded = serde_json::to_string(&work)?;
+    let forms = decoded::<BTreeMap<&str, BTreeMap<&str, &RawValue>>>(&encoded)?;
+    let got = forms.get("work").map(|fields| fields.iter().map(|(name, text)| (*name, text.get())).collect::<BTreeMap<_, _>>());
+    let fields = [("attempt", "1"), ("enqueued", r#""2026-11-24T03:00:00.123456789Z""#), ("headers", "{}"), ("id", r#""1732406400000-0""#), ("payload", "[9007199254740993,1.00]")];
+    assert_eq!(got, Some(BTreeMap::from(fields)), "encoded: {encoded}");
     Ok(())
 }
 

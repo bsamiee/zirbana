@@ -10,7 +10,7 @@ use std::collections::btree_map::Entry;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::value::RawValue;
 
-use crate::decisions::{Envelope, LEASE, Message, Next, Outcome, Poll, Reason, Retry, next, renewals, shutdown};
+use crate::decisions::{Envelope, LEASE, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, next, renewals, shutdown};
 
 /// A queue held in memory, every message of it lost with it.
 #[derive(Debug)]
@@ -56,9 +56,12 @@ enum Stopping {
 }
 
 impl Memory {
-    /// An empty queue whose worker states `retry` and `timeout`.
+    /// An empty queue of the worker `open` opens on the memory store, under the `timeout` and `retry` it states.
     #[must_use]
-    pub const fn new(retry: Retry, timeout: Option<Duration>) -> Self { Self { retry, timeout, issued: 0, queued: BTreeMap::new(), keys: BTreeMap::new(), dead: Vec::new(), stopping: None } }
+    pub const fn new(open: Open) -> Self {
+        let Open { source: Source::Memory, timeout, retry } = open;
+        Self { retry, timeout, issued: 0, queued: BTreeMap::new(), keys: BTreeMap::new(), dead: Vec::new(), stopping: None }
+    }
 
     /// Enqueues `message` at `now` and returns its id, or the id of the waiting or running message that holds its key.
     pub fn send(&mut self, message: Message, now: Timestamp) -> String {
@@ -148,8 +151,9 @@ impl Memory {
         }
     }
 
-    /// Starts a shutdown at `now` whose running work has `grace` to finish, after which no poll hands out work, unless one started before.
-    pub fn shutdown(&mut self, grace: Duration, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace }); }
+    /// Starts at `now` the shutdown `asked` states, whose running work has its grace to finish, after which no poll hands out work, unless
+    /// one started before.
+    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace: asked.grace }); }
 
     /// The work of the dead place, each envelope at the attempt it died on.
     #[must_use]
