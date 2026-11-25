@@ -35,9 +35,8 @@ use zirbana_resolver::{Resources, resolved, spelled};
 use zirbana_types::{Name, Owner, Secret, Subject};
 
 use super::emit::emitted;
-use super::plan::{SYSTEM, processors, runtime};
 use super::up::{Started, started};
-use crate::{EngineError, Host, Operation};
+use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
 /// Runs `command` for `app` with its values set, and returns its status: 128 and the signal's number where a signal ended it, as a shell reports
 /// it, and the engine's own where no command started.

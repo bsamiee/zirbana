@@ -6112,6 +6112,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "nonempty-collections",
+ "tracing",
  "zirbana-planner",
 ]
 
@@ -6278,6 +6279,7 @@ dependencies = [
  "bytesize",
  "derive_more",
  "heck",
+ "http",
  "jiff 1.0.3",
  "nonempty-collections",
  "nutype",

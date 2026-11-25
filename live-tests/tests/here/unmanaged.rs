@@ -44,7 +44,7 @@ async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Resu
         { "id": "daemon:uploaded", "command": ["syncd"], "binary": { "file": "./bin/syncd" } },
         { "id": "daemon:stated", "command": [at("bin/syncd")] },
     ]);
-    let searched = found(&folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?).await.map_err(io::Error::other);
+    let searched = found(On::Here, &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?).await.map_err(io::Error::other);
     fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o755)).await?;
     let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd").display().to_string()), ((Scope::System, "syncd".to_owned()), at("others/syncd").display().to_string())]);
     assert_eq!(searched?, want, "DESIGN [232], [419]: `PATH` {folders}");
@@ -63,7 +63,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let timed = tend(Scope::User, path);
     let writes = [(timed.as_str(), timer(Os::Linux, Scope::User, path, "1.4.2")?), ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path)?)];
     for (name, files) in &writes {
-        changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None }).await.map_err(io::Error::other)?;
+        changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None }).await.map_err(io::Error::other)?;
     }
     // Each entry of the three folders the writes reach, by its path, with its mode, a folder not made failing the reading.
     let folders = [".config/systemd/user", ".zirbana/daemons", ".zirbana/logs"].map(|folder| path.join(folder));
@@ -79,7 +79,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
         assert_eq!(&fs_err::tokio::read(file).await?, bytes, "the written bytes of {}", file.display());
     }
     for (name, files) in &writes {
-        changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None })
+        changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None, ready: None })
             .await
             .map_err(io::Error::other)?;
     }

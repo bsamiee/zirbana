@@ -7,6 +7,7 @@ use core::marker::PhantomData;
 use core::num::NonZero;
 use core::str::FromStr;
 
+use http::uri::PathAndQuery;
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use nutype::nutype;
@@ -197,12 +198,14 @@ impl FromStr for Http {
     }
 }
 
-/// Path of an HTTP request: `/`, then no whitespace and no control character.
+/// Path of an HTTP request: `/`, then no whitespace and no control character, and a request target `http` reads whole, with no fragment.
 #[nutype(validate(with = routed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct HttpPath(String);
 
+/// `http` refuses each byte a request line cannot hold and drops a fragment, so the target it reads is the path whole or none.
 fn routed(path: &str) -> Result<(), Refusal> {
-    (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control())).ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
+    let whole = || PathAndQuery::from_str(path).is_ok_and(|target| target.as_str() == path);
+    (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control()) && whole()).ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
 }
 
 /// How a kept thing is stopped.

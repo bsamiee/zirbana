@@ -8,41 +8,34 @@
 
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::{env, thread};
 
 use bollard_stubs::models::ContainerCreateBody;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use secrecy::SecretString;
-use tokio::runtime::{Builder, Runtime};
 use zirbana_catalog::Machine;
 use zirbana_document::{Bucket, Container, Daemon, DockerStart, Document, Environment, Scope, Secrets};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::secrets::downloaded;
-use zirbana_drivers::supervisor::{self, On, contents, timed};
-use zirbana_drivers::tend::current;
+use zirbana_drivers::supervisor::{self, On, contents, same, timed};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{Steps, Wanted, carried, planned, wanted};
+use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::secrets;
-use zirbana_planner::supervisor::{Change, OWN, Own, Status, kept, located, own, path, prefixed, tend, timer};
+use zirbana_planner::supervisor::{Change, OWN, Status, located, own, path, prefixed, tend, timer};
 use zirbana_providers::cloudflare;
 use zirbana_resolver::{Keep, Resources, placed, resolved};
 use zirbana_types::{Name, Os, Subject};
 
 use super::emit::emitted;
-use crate::{EngineError, Host, Operation};
-
-/// The system this engine was built for, which decides its Docker and its supervisor.
-pub(crate) const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
+use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
 /// Plans an environment and prints the plan.
 ///
@@ -73,7 +66,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
     } else {
         let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
         runtime()?.block_on(async {
-            let found = supervisor::found(path(SYSTEM), &stated).await?;
+            let found = supervisor::found(On::Here, path(SYSTEM), &stated).await?;
             let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
             let guest = needed(&document, host, !containers.is_empty()).await?;
             // Docker answers where the guest runs, or on Linux where its socket is, since a plan installs and starts nothing, and a backend of no
@@ -93,7 +86,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
                 (None, true) => Some(Steps::default()),
                 (None, false) => None,
             };
-            let (install, daemons) = (install(host).await?, changes(host, &document, environment, supervised).await?);
+            let (install, daemons) = (install(host).await?, changes(host, &document, environment, &supervised).await?);
             Ok::<_, EngineError>(Plan::Local { guest, restarted, install, containers: steps, daemons })
         })?
     };
@@ -114,12 +107,6 @@ pub(crate) fn named<'document>(document: &'document Document, environment: &Name
             .ok_or_else(|| EngineError::Absent { environment: environment.clone(), held: document.environments.iter().map(|held| held.id.name.clone()).collect() }),
     }
 }
-
-/// A runtime on this thread alone, since each command awaits one thing after another and fans out within a stream alone.
-pub(crate) fn runtime() -> Result<Runtime, EngineError> { Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start("a runtime"), source }) }
-
-/// This computer's processors, which size the guest and bound an apply's changes and a sweep's calls at once (decisions 207 and 407).
-pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::available_parallelism().map_err(|source| EngineError::Io { operation: Operation::Count, source }) }
 
 /// The engine's folder of user scope (decision 205).
 pub(crate) fn folder(host: &Host) -> PathBuf { kept(Scope::User, &host.home.home, Own::Folder) }
@@ -172,7 +159,7 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
 pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let home = &host.home.home;
-    let differs = !current(&env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
+    let differs = !same(On::Here, &env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
     let files = timer(SYSTEM, Scope::User, home, VERSION).map_err(|source| EngineError::Io { operation: Operation::Render, source })?;
     let held = contents(On::Here, files.keys().map(PathBuf::as_path)).await?;
     let name = tend(Scope::User, home);
@@ -183,10 +170,10 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
 /// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, each program from `/` as [`located`]
 /// gives it, from the files and jobs it holds (decision 235), and on a Mac the change of the guest's agent, wanted where `docker` of `local`
 /// states `start: 'login'` (decision 209).
-pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
+pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daemons: &[Daemon<Keep, Scope>]) -> Result<Vec<Change>, EngineError> {
     let render = |source| EngineError::Io { operation: Operation::Render, source };
-    let (held, loaded) = supervisor::observed(On::Here, SYSTEM, &host.home.home, &document.backend, local, &daemons).await?;
-    let mut changes = zirbana_planner::supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, &daemons, &held, &loaded).map_err(render)?;
+    let (held, loaded) = supervisor::observed(On::Here, SYSTEM, &host.home.home, &document.backend, local, daemons).await?;
+    let mut changes = zirbana_planner::supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, daemons, &held, &loaded).map_err(render)?;
     if matches!(SYSTEM, Os::Macos) {
         let daemon = agent(&host.home.home).map_err(render)?;
         let name = own(daemon.id.name.as_ref());

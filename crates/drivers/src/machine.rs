@@ -12,14 +12,18 @@ use crate::docker::DriverError;
 use crate::fetch::fetched;
 use crate::ssh::{self, Machine, MachineError, succeeded};
 
-/// What a machine holds of its baseline: the release its Docker daemon answers, its user's groups, and Git.
+/// What a machine holds of its baseline: the release its Docker daemon answers, its login user's id and groups, and Git.
 pub async fn held(machine: &Machine) -> Result<Held, MachineError> {
+    const USER: &str = "id -u && id -nG";
     let docker = ssh::ran(machine, "sudo -n docker version --format '{{.Server.Version}}'", &b""[..]).await?;
-    let groups = succeeded(machine, "id -nG", ssh::ran(machine, "id -nG", &b""[..]).await?)?;
+    let user = succeeded(machine, USER, ssh::ran(machine, USER, &b""[..]).await?)?;
     let git = ssh::ran(machine, "command -v git", &b""[..]).await?;
+    // `id -u` prints the id on the first line, and `id -nG` the groups on the second.
+    let mut lines = user.out.split(|byte| *byte == b'\n');
     Ok(Held {
         docker: (docker.status == 0).then(|| String::from_utf8_lossy(&docker.out).trim().to_owned()),
-        grouped: groups.out.split(u8::is_ascii_whitespace).any(|group| group == b"docker"),
+        root: lines.next() == Some(b"0"),
+        grouped: lines.next().is_some_and(|groups| groups.split(u8::is_ascii_whitespace).any(|group| group == b"docker")),
         git: git.status == 0,
     })
 }
@@ -35,7 +39,7 @@ pub async fn held(machine: &Machine) -> Result<Held, MachineError> {
 pub async fn converged(mut machine: Machine, steps: &[Step]) -> Result<Machine, DriverError> {
     for step in steps {
         match step {
-            Step::Docker { held: _ } => {
+            Step::Docker => {
                 let mut script = Vec::new();
                 fetched(SCRIPT, SCRIPT_SHA256, &mut script).await?;
                 let line = format!(r#"staged=$(mktemp) && cat > "$staged" && sudo -n sh "$staged" --version {RELEASE} < /dev/null; ended=$?; rm -f "$staged"; exit $ended"#);

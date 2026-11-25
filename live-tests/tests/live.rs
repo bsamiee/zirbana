@@ -4,7 +4,7 @@
 //! The cases of `here` reach nothing outside their own process, a socket of their own, a stand-in program, or a temporary folder, so the gate
 //! runs them beside every other test (`.config/nextest.toml`), and `cargo nextest run -P live` runs every case.
 
-#![feature(exit_status_error)]
+#![feature(deref_patterns, exit_status_error)]
 
 mod apply_brings_docker_to_local;
 mod baseline_converges;

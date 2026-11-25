@@ -300,6 +300,11 @@ fn host_outside_the_rule_is_refused_as_written(#[case] host: &str) {
 #[case::without_slash("shop")]
 #[case::empty("")]
 #[case::space("/my shop")]
+// A request line holds none of `<`, `>`, and the backtick, and a fragment never leaves a client (`http` 1.5.0 `src/uri/path.rs`), so every try of
+// a probe of such a path fails alike.
+#[case::angle_brackets("/a<b>")]
+#[case::backtick("/a`b")]
+#[case::fragment("/health#ready")]
 fn route_path_outside_the_rule_is_refused_as_written(#[case] path: &str) {
     assert_eq!(HttpPath::try_new(path).map(|_| ()), Err(Refusal::Value { rule: Rule::Path, found: path.to_owned() }), "decision [176]: `/`, then no whitespace and no control character: {path:?}");
 }

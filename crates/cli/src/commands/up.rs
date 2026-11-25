@@ -35,9 +35,9 @@ use zirbana_types::{Generated, Name, Owner};
 
 use super::apply::guested;
 use super::emit::emitted;
-use super::plan::{SYSTEM, docker, folder, processors, runtime, steps};
+use super::plan::{docker, folder, steps};
 use super::session::held;
-use crate::{EngineError, Host, Operation};
+use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
 /// What starting a backend's parts leaves: the connection that holds `<backend>.local`, whose close ends them 10 seconds later (decision 362),
 /// the name of each part's instance, the record the store keeps of them, and each loopback port it replaced (decision 332).

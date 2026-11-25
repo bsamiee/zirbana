@@ -21,6 +21,7 @@ use crate::supervisor;
 
 /// One plan of one environment, as `plan` prints it and `apply` carries it out.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "A command builds one plan and moves it once, so no collection or copy pays for the larger variant")]
 pub enum Plan {
     /// `local` on this computer, each plan carried out once the one before it ends: what its guest needs on a Mac alone, with the name of each
     /// container running on its Docker that a planned restart stops (decision 515), what the engine installs of itself, the steps of its
@@ -56,7 +57,7 @@ pub fn installed(version: &str, differs: bool, scope: Scope, name: String, timer
         (None, true) => supervisor::Act::Write(timer),
         (Some(true) | None, false) => supervisor::Act::Unchanged,
     };
-    Install { version: version.to_owned(), differs, timer: supervisor::Change { name, scope, act, upload: None } }
+    Install { version: version.to_owned(), differs, timer: supervisor::Change { name, scope, act, upload: None, ready: None } }
 }
 
 /// What a row names.
@@ -169,7 +170,7 @@ impl Plan {
                     };
                     iter::chain(prepared, wanted).chain(pooled).chain(cleared).map(changed).map(|(thing, name, act)| Row { thing, name, said: Said::Change(act) }).collect()
                 });
-                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act, upload: _ }| row(Thing::Daemon, name, Said::Change(act.into())));
+                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into())));
                 Rows::Local { guest, restarted, engine, containers, daemons: daemons.collect() }
             }
             Self::Placed(Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }) => {

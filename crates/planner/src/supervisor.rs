@@ -1,8 +1,8 @@
-//! Each daemon of `local` under the supervisor of its host, and the files the engine keeps on a host.
+//! Each daemon under the supervisor of its host, and the `tend` timer.
 //!
 //! The files each supervisor reads of a daemon, by path, with their bytes, the status each supervisor printed of a job, the plan of a host's
-//! daemons against the files and jobs a driver read (decision 235), where the engine keeps each of its own files, and the files of the `tend`
-//! timer. What differs per supervisor is written by its own module: the property list of launchd and the unit of systemd.
+//! daemons against the files and jobs a driver read (decision 235), and the files of the `tend` timer. What differs per supervisor is written
+//! by its own module: the property list of launchd and the unit of systemd.
 
 mod launchd;
 mod systemd;
@@ -18,19 +18,22 @@ use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use zirbana_document::{Binary, CommandLine, Daemon, Program, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Name, Os, Refusal, Size, Start, Subject};
+use zirbana_types::{Name, Os, Ready, Refusal, Size, Start, Subject};
+
+use crate::folder::{Own, kept};
 
 /// One change of a host's daemons: its daemon's name, `zirbana.<backend>.<environment>.<name>`, the scope whose supervisor carries it out, and
 /// what it does (decisions 235, 405, 430, and 431).
 ///
 /// A load, a reload, or a write copies its daemon's uploaded binary first, by its file in the engine's `daemons` folder and its source (decision
-/// 241).
+/// 241), and a load or a reload ends once the probe it carries passes, before the next change starts (decision 225).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub name: String,
     pub scope: Scope,
     pub act: Act,
     pub upload: Option<(PathBuf, PathBuf)>,
+    pub ready: Option<Box<Ready>>,
 }
 
 /// What a change does, with every file its supervisor reads by path and its bytes, or every file it removes.
@@ -73,29 +76,6 @@ pub struct ParseStatusError {
     command: String,
     exit: i32,
     output: String,
-}
-
-/// One of the engine's own files in its folder on a host, each `name` a daemon's, `zirbana.<backend>.<environment>.<name>`.
-#[derive(Debug, Clone, Copy)]
-pub enum Own<'name> {
-    /// The folder itself.
-    Folder,
-    /// A daemon's output.
-    Log { name: &'name str },
-    /// A daemon's variables, as systemd reads them.
-    Environment { name: &'name str },
-    /// The property list of a daemon whose start is `'manual'`, which no domain of launchd loads at login or boot.
-    Job { name: &'name str },
-    /// The folder of a daemon's uploaded binary.
-    Uploads { name: &'name str },
-    /// A daemon's uploaded binary, by its file's name.
-    Upload { name: &'name str, file: &'name str },
-    /// The engine's own copy of this version.
-    Engine { version: &'name str },
-    /// The renewed deadline of an expiring container, by Docker's name for it (decision 226).
-    Deadline { name: &'name str },
-    /// The socket the session process of this engine version listens on (decision 242).
-    Session { version: &'name str },
 }
 
 /// Every file a host's supervisor reads of a daemon named `prefix` and its id, by path, with its bytes (decisions 230, 239, and 405).
@@ -228,7 +208,10 @@ pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, Par
     })
 }
 
-/// The plan of the daemons named under `prefix` on a host: the changes of each daemon's name in byte order of names.
+/// The plan of the daemons named under `prefix` on a host: every removal, then each wanted daemon's change after those its `after` names.
+///
+/// Removals come in byte order of names, so a port a removal frees is free, and wanted daemons in byte order of names where no `after` orders
+/// them, so a unit `Wants=` names is written and started when its dependent loads (section 08.4 row 02, decision 225).
 ///
 /// `held` holds each file the driver read with its bytes, a path under `home` being of user scope and any other of system scope, and `loaded`
 /// the status of each job under the prefix its scope's supervisor lists (decision 431). A name under the prefix that a held file carries, its first
@@ -241,7 +224,7 @@ pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, Par
 /// any but `Unloaded` and no removal of its own scope came before: a loaded job whose bytes differ is reloaded, an unloaded one loaded, and a
 /// manual one written and left unloaded (decisions 233, 235, and 405). Each change but `Unchanged` of a daemon whose binary is uploaded carries
 /// that upload, and a driver leaves a daemon's files out of `held` where its uploaded file differs from its source, so it reads as differing
-/// (decision 241).
+/// (decision 241). A load and a reload carry the daemon's probe (decision 225).
 pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], held: &BTreeMap<PathBuf, Vec<u8>>, loaded: &BTreeMap<(String, Scope), Status>) -> io::Result<Vec<Change>> {
     // A word after the prefix that is no name carries no daemon's name (decision 240), and a name refuses nothing else.
     let under = |word: &str| match Name::try_new(word) {
@@ -253,37 +236,46 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
         Some(((name, if path.starts_with(home) { Scope::User } else { Scope::System }), Some(path)))
     });
     let listed = loaded.keys().filter_map(|(name, scope)| Some(((under(name.strip_prefix(prefix)?)?, *scope), None)));
-    let mut present = carrying.chain(listed).fold(BTreeMap::<String, BTreeMap<Scope, BTreeSet<PathBuf>>>::new(), |mut present, ((name, scope), path)| {
-        present.entry(name).or_default().entry(scope).or_default().extend(path.cloned());
+    let present = carrying.chain(listed).fold(BTreeMap::<(String, Scope), BTreeSet<PathBuf>>::new(), |mut present, (key, path)| {
+        present.entry(key).or_default().extend(path.cloned());
         present
     });
-    let mut wanted = wanted.iter().map(|daemon| (format!("{prefix}{}", daemon.id.name), daemon)).collect::<BTreeMap<_, _>>();
-    let names = present.keys().chain(wanted.keys()).cloned().collect::<BTreeSet<_>>();
-    let mut plan = Vec::new();
-    for name in names {
-        let daemon = wanted.remove(&name);
-        let files = daemon.map(|daemon| files(os, prefix, daemon, home)).transpose()?;
-        let mut cleared = false;
-        for (scope, mut paths) in present.remove(&name).unwrap_or_default() {
-            let own = daemon.zip(files.as_ref()).filter(|(daemon, _)| daemon.scope == scope);
+    let mut waiting = wanted.iter().map(|daemon| Ok((format!("{prefix}{}", daemon.id.name), (daemon, files(os, prefix, daemon, home)?)))).collect::<io::Result<BTreeMap<_, _>>>()?;
+    // A scope no wanted daemon of the name takes loses every file and job there, and the wanted daemon's own scope each file its files lack.
+    let mut plan = present
+        .into_iter()
+        .filter_map(|((name, scope), mut paths)| {
+            let own = waiting.get(&name).filter(|(daemon, _)| daemon.scope == scope);
             paths.retain(|path| own.is_none_or(|(_, rendered)| !rendered.contains_key(path)));
-            if own.is_none() || !paths.is_empty() {
-                cleared |= own.is_some();
+            (own.is_none() || !paths.is_empty()).then(|| {
                 paths.extend(systemd::link(os, scope, home, &name));
-                plan.push(Change { name: name.clone(), scope, act: Act::Remove(paths), upload: None });
-            }
+                Change { name, scope, act: Act::Remove(paths), upload: None, ready: None }
+            })
+        })
+        .collect::<Vec<_>>();
+    let cleared = plan.iter().filter(|change| waiting.get(&change.name).is_some_and(|(daemon, _)| daemon.scope == change.scope)).map(|change| change.name.clone()).collect::<BTreeSet<_>>();
+    // Each round takes every daemon whose `after` names none still waiting, and a round that frees none, as only a cycle the resolver refuses
+    // would, takes every one left.
+    while !waiting.is_empty() {
+        let free = waiting.iter().filter(|(_, (daemon, _))| daemon.after.iter().all(|before| waiting.values().all(|(other, _)| other.id.name != before.name)));
+        let round = free.map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        let round = if round.is_empty() { waiting.keys().cloned().collect() } else { round };
+        for (name, (daemon, files)) in round.into_iter().filter_map(|name| waiting.remove_entry(&name)) {
+            let status = if cleared.contains(&name) { Status::Unloaded } else { loaded.get(&(name.clone(), daemon.scope)).copied().unwrap_or(Status::Unloaded) };
+            let differ = files.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
+            let act = match (status == Status::Unloaded, differ, daemon.keep.start == Start::Manual) {
+                (false, true, _) => Act::Reload(files),
+                (true, _, false) => Act::Load(files),
+                (true, true, true) => Act::Write(files),
+                (false, false, _) | (true, false, true) => Act::Unchanged,
+            };
+            let (upload, ready) = match &act {
+                Act::Load(_) | Act::Reload(_) => (uploaded(prefix, daemon, home), daemon.keep.ready.clone().map(Box::new)),
+                Act::Write(_) => (uploaded(prefix, daemon, home), None),
+                Act::Unchanged | Act::Remove(_) => (None, None),
+            };
+            plan.push(Change { name, scope: daemon.scope, act, upload, ready });
         }
-        let Some((daemon, files)) = daemon.zip(files) else { continue };
-        let status = if cleared { Status::Unloaded } else { loaded.get(&(name.clone(), daemon.scope)).copied().unwrap_or(Status::Unloaded) };
-        let differ = files.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
-        let act = match (status == Status::Unloaded, differ, daemon.keep.start == Start::Manual) {
-            (false, true, _) => Act::Reload(files),
-            (true, _, false) => Act::Load(files),
-            (true, true, true) => Act::Write(files),
-            (false, false, _) | (true, false, true) => Act::Unchanged,
-        };
-        let upload = uploaded(prefix, daemon, home).filter(|_| !matches!(act, Act::Unchanged));
-        plan.push(Change { name, scope: daemon.scope, act, upload });
     }
     Ok(plan)
 }
@@ -297,27 +289,6 @@ pub fn folder(os: Os, scope: Scope, home: &Path) -> PathBuf {
         (Os::Macos, Scope::System) => PathBuf::from("/Library/LaunchDaemons"),
         (Os::Linux, Scope::User) => home.join(".config/systemd/user"),
         (Os::Linux, Scope::System) => PathBuf::from("/etc/systemd/system"),
-    }
-}
-
-/// Where the engine keeps one of its own files: in `~/.zirbana` under user scope and `/var/lib/zirbana` under system scope, on a Mac and on Linux
-/// alike (decision 205).
-#[must_use]
-pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
-    let folder = match scope {
-        Scope::User => home.join(".zirbana"),
-        Scope::System => PathBuf::from("/var/lib/zirbana"),
-    };
-    match own {
-        Own::Folder => folder,
-        Own::Log { name } => folder.join(format!("logs/{name}.log")),
-        Own::Environment { name } => folder.join(format!("daemons/{name}.env")),
-        Own::Job { name } => folder.join(format!("daemons/{name}.plist")),
-        Own::Uploads { name } => folder.join(format!("daemons/{name}")),
-        Own::Upload { name, file } => folder.join(format!("daemons/{name}/{file}")),
-        Own::Engine { version } => folder.join(format!("engine/{version}/zirbana")),
-        Own::Deadline { name } => folder.join(format!("deadlines/{name}")),
-        Own::Session { version } => folder.join(format!("session/{version}.sock")),
     }
 }
 
@@ -349,24 +320,28 @@ pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
 #[must_use]
 pub fn tend(scope: Scope, home: &Path) -> String {
     let digest = Hash::hash(kept(scope, home, Own::Folder).as_os_str().as_encoded_bytes());
-    own(&format!("tend.{}", hex::encode(digest.iter().take(6).copied().collect::<Vec<_>>())))
+    own(&format!("tend.{}", hex::encode(&digest[..6])))
 }
 
 /// Every file of the `tend` timer of a host under a scope, by path, with its bytes (section 08.5, decisions 250 and 251).
 ///
-/// Each runs the engine's own copy of `version` with `tend --home <home>` (decision 241) every 15 minutes, at low priority as Apple's own periodic
-/// sweep `com.apple.newsyslog` runs: on a Mac the job [`tend`] names at those minutes of each hour, loading in each domain of its scope as a
-/// daemon's property list does, and on Linux the timer of that name, which catches up a run missed while the host was off, and the service it
-/// starts, which runs once per start. A home that is no UTF-8 fails.
+/// Each runs the engine's own copy of `version` (decision 241) every 15 minutes with `tend --home <home>` under user scope and `tend --system`
+/// under system scope, which sweeps `/var/lib/zirbana` whatever the home, at low priority as Apple's own periodic sweep `com.apple.newsyslog`
+/// runs: on a Mac the job [`tend`] names at those minutes of each hour, loading in each domain of its scope as a daemon's property list does,
+/// and on Linux the timer of that name, which catches up a run missed while the host was off, and the service it starts, which runs once per
+/// start. A home of user scope that is no UTF-8 fails.
 pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let name = tend(scope, home);
-    let within = home.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the home a timer sweeps is no UTF-8"))?;
+    let unicode = |path: PathBuf, what: &str| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{what} is no UTF-8")));
+    let swept = match scope {
+        Scope::User => vec!["--home".to_owned(), unicode(home.to_owned(), "the home a timer sweeps")?],
+        Scope::System => vec!["--system".to_owned()],
+    };
+    let copy = unicode(kept(scope, home, Own::Engine { version }), "the path of the engine's own copy")?;
     let folder = folder(os, scope, home);
-    let copy =
-        kept(scope, home, Own::Engine { version }).into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the engine's own copy has a path that is no UTF-8"))?;
     Ok(match os {
-        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, &copy, within)?)]),
-        Os::Linux => systemd::timer(&copy, within).map(|(extension, text)| (folder.join(format!("{name}.{extension}")), text.into_bytes())).into(),
+        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, &copy, &swept)?)]),
+        Os::Linux => systemd::timer(&copy, &swept).map(|(extension, text)| (folder.join(format!("{name}.{extension}")), text.into_bytes())).into(),
     })
 }
 

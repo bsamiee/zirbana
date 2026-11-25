@@ -22,7 +22,7 @@ use zirbana_drivers::docker::{DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{HeldError, carried, planned, wanted};
-use zirbana_planner::supervisor::{Own, kept};
+use zirbana_planner::folder::{Own, kept};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
 

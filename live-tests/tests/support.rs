@@ -169,9 +169,10 @@ pub(crate) async fn built(name: &str, arguments: &[&str], variables: impl IntoIt
     executables.next_back().ok_or_else(|| io::Error::other(format!("cargo built no executable of `{name}`")))
 }
 
-/// This binary, built for static musl Linux on this computer's architecture through `rust-lld`, with zig as the C compiler and archiver
-/// `aws-lc-sys` reads (`docs/research/crates.md` section 10.10), for a case that runs its ignored cases on a Linux guest or container.
-pub(crate) fn musl() -> io::Result<Utf8PathBuf> {
+/// The executable `name` of the package and target `arguments` name, built for static musl Linux on this computer's architecture through
+/// `rust-lld`, with zig as the C compiler and archiver `aws-lc-sys` reads (`docs/research/crates.md` section 10.10): this binary, for a case
+/// that runs its ignored cases on a Linux guest or container, or the engine, for a case that installs its own copy on a machine.
+pub(crate) fn musl(name: &str, arguments: &[&str]) -> io::Result<Utf8PathBuf> {
     let folder = tempfile::tempdir()?;
     let arch = std::env::consts::ARCH;
     let target = format!("{arch}-unknown-linux-musl");
@@ -182,15 +183,15 @@ pub(crate) fn musl() -> io::Result<Utf8PathBuf> {
         ),
         ("ar", "#!/bin/sh\nexec zig ar \"$@\"\n".to_owned()),
     ];
-    for (name, text) in &wrappers {
-        fs_err::write(folder.path().join(name), text)?;
-        fs_err::set_permissions(folder.path().join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    for (wrapper, text) in &wrappers {
+        fs_err::write(folder.path().join(wrapper), text)?;
+        fs_err::set_permissions(folder.path().join(wrapper), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     }
     let variables = [
         (format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_")), PathBuf::from("rust-lld")),
         (format!("CC_{}", target.replace('-', "_")), folder.path().join("cc")),
         (format!("AR_{}", target.replace('-', "_")), folder.path().join("ar")),
     ];
-    let arguments = ["--package", "zirbana-live-tests", "--test", "live", "--target", &target];
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(built("live", &arguments, variables))
+    let arguments = [arguments, &["--target", &target]].concat();
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(built(name, &arguments, variables))
 }

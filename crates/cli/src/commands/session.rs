@@ -37,12 +37,11 @@ use zirbana_document::Scope;
 use zirbana_drivers::docker::removal::removed;
 use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::access::endpoint;
+use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::session::{Counts, label};
-use zirbana_planner::supervisor::{Own, kept};
 use zirbana_types::read;
 
-use super::plan::{SYSTEM, runtime};
-use crate::{EngineError, Home, Operation};
+use crate::{EngineError, Home, Operation, SYSTEM, runtime};
 
 /// The one method of the session process: a connection holds a label (decision 423).
 const HOLD: &str = "hold";

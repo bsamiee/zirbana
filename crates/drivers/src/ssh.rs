@@ -199,14 +199,16 @@ pub async fn ran(machine: &Machine, command: &str, input: impl AsyncRead + Unpin
     }
 }
 
-/// Writes what `bytes` streams at `path` on a machine with `mode` and `owner`, beside it first and then renamed over it.
+/// Writes what `bytes` streams at `path` on a machine with `mode`, beside it first and then renamed over it.
 ///
-/// A reader sees the whole file or none, and one command line serves `root` and a user with passwordless sudo alike (drafted decision new-9
-/// of `docs/research/phase-07-plan.md` section 09).
-pub async fn written(machine: &Machine, path: &str, mode: u32, owner: &str, bytes: impl AsyncRead + Unpin) -> Result<(), MachineError> {
-    let staged = format!("{path}.tmp");
-    let install = shlex::try_join(["sudo", "-n", "install", "-D", "-m", &format!("{mode:04o}"), "-o", owner, "/dev/stdin", &staged])?;
-    let command = format!("{install} && {}", shlex::try_join(["sudo", "-n", "mv", "-f", &staged, path])?);
+/// It writes as root through `sudo -n` where `root` holds and as the login user otherwise, so each folder it makes on the way is owned as the
+/// file is. A reader sees the whole file or none, and one command line serves `root` and a user with passwordless sudo alike (drafted decision new-9
+/// of `docs/research/phase-07-plan.md` section 09). A user's own file made by root would leave its folders root's, where the user's manager
+/// then cannot link a unit (`systemctl --user reenable` on Debian 13's systemd 257, 2026-11-25).
+pub async fn written(machine: &Machine, path: &str, mode: u32, root: bool, bytes: impl AsyncRead + Unpin) -> Result<(), MachineError> {
+    let (staged, sudo) = (format!("{path}.tmp"), if root { ["sudo", "-n"].as_slice() } else { &[] });
+    let install = shlex::try_join(sudo.iter().copied().chain(["install", "-D", "-m", &format!("{mode:04o}"), "/dev/stdin", &staged]))?;
+    let command = format!("{install} && {}", shlex::try_join(sudo.iter().copied().chain(["mv", "-f", &staged, path]))?);
     succeeded(machine, &command, ran(machine, &command, bytes).await?).map(drop)
 }
 
@@ -241,5 +243,12 @@ pub async fn forwarded(machine: &Machine, port: u32, local: SocketAddr) -> Resul
 pub(crate) async fn dial_stdio(machine: &Machine) -> Result<ChannelStream<Msg>, russh::Error> {
     let channel = machine.handle.channel_open_session().await?;
     channel.exec(true, "docker system dial-stdio").await?;
+    Ok(channel.into_stream())
+}
+
+/// A stream to `address` on the machine over a channel of its own, which its SSH server connects as a TCP client of the machine, as `ssh -L`
+/// reaches a loopback port, refused as `ChannelOpenFailure` where nothing there accepts.
+pub(crate) async fn direct(machine: &Machine, address: SocketAddr) -> Result<ChannelStream<Msg>, russh::Error> {
+    let channel = machine.handle.channel_open_direct_tcpip(address.ip().to_string(), address.port().into(), "127.0.0.1", 0).await?;
     Ok(channel.into_stream())
 }

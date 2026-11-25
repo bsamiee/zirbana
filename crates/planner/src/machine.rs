@@ -16,6 +16,8 @@ use crate::access::RELEASE;
 pub struct Held {
     /// The release Docker's daemon answers, none where no daemon answers.
     pub docker: Option<String>,
+    /// Whether the login user is root, by its id of 0, which reaches Docker's socket with no group whatever its name.
+    pub root: bool,
     /// Whether `id -nG` lists group `docker` for the login user.
     pub grouped: bool,
     /// Whether `command -v git` finds Git.
@@ -23,27 +25,25 @@ pub struct Held {
 }
 
 /// One step of a machine's baseline, in the order a converge carries them out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// Docker's script at its pin, run at [`RELEASE`] over the release the machine held, none where no daemon answered.
-    Docker {
-        held: Option<String>,
-    },
+    /// Docker's script at its pin, run at [`RELEASE`].
+    Docker,
     /// The login user joins group `docker`, and the engine connects again, since a connection keeps the groups its login gave it.
     Group,
     Git,
 }
 
-/// The steps that bring a machine logged into as `user` from what it holds to its baseline.
+/// The steps that bring a machine from what it holds to its baseline.
 ///
 /// Docker is installed where no daemon answers or one answers a release older than [`RELEASE`], or one of no release `semver` reads, and a
-/// newer one stays, since the script leaves Docker's repository so a system upgrade raises it (decision 203). `root` reaches Docker's socket
-/// with no group, and any other user joins `docker` where `id -nG` lists none.
+/// newer one stays, since the script leaves Docker's repository so a system upgrade raises it (decision 203). Root reaches Docker's socket with
+/// no group, and any other login user joins `docker` where `id -nG` lists none.
 #[must_use]
-pub fn baseline(user: &str, held: &Held) -> Vec<Step> {
+pub fn baseline(held: &Held) -> Vec<Step> {
     #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 203: a release `semver` reads no version of is installed over, as an older one is"))]
     let older = |release: &str| Version::parse(release).ok().zip(Version::parse(RELEASE).ok()).is_none_or(|(found, pinned)| found < pinned);
-    let docker = held.docker.as_deref().is_none_or(older).then(|| Step::Docker { held: held.docker.clone() });
-    let group = (user != "root" && !held.grouped).then_some(Step::Group);
+    let docker = held.docker.as_deref().is_none_or(older).then_some(Step::Docker);
+    let group = (!held.root && !held.grouped).then_some(Step::Group);
     [docker, group, (!held.git).then_some(Step::Git)].into_iter().flatten().collect()
 }

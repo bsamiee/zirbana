@@ -12,6 +12,7 @@ doctest = false # No doc comment holds an example to run
 [dependencies]
 futures = { workspace = true, features = ["alloc"] }
 nonempty-collections.workspace = true
+tracing.workspace = true
 zirbana-planner.workspace = true
 
 [lints]

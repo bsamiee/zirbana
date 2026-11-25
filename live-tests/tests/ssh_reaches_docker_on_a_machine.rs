@@ -169,20 +169,20 @@ async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untr
 }
 
 #[tokio::test]
-async fn a_file_lands_whole_at_its_mode_and_owner_and_a_second_write_replaces_it() -> Result<(), Untried> {
+async fn a_file_lands_whole_at_its_mode_as_root_and_a_second_write_replaces_it() -> Result<(), Untried> {
     const FOLDER: &str = "/tmp/zirbana-trial-06-files";
     let (machine, path) = (machine().await?, format!("{FOLDER}/nested/unit.service"));
     let removed = async || ran(&machine, &format!("rm -rf {FOLDER}"), &b""[..]).await;
     removed().await?;
     let outcome = async {
-        written(&machine, &path, 0o640, "nobody", &b"[Unit]\nDescription=first\n"[..]).await?;
-        written(&machine, &path, 0o640, "nobody", &b"[Unit]\nDescription=second\n"[..]).await?;
-        let read = ran(&machine, &format!("stat -c '%a %U' {path}; cat {path}; ls -A {FOLDER}/nested"), &b""[..]).await?;
+        written(&machine, &path, 0o640, true, &b"[Unit]\nDescription=first\n"[..]).await?;
+        written(&machine, &path, 0o640, true, &b"[Unit]\nDescription=second\n"[..]).await?;
+        let read = ran(&machine, &format!("stat -c '%a %U' {path} {FOLDER}/nested; cat {path}; ls -A {FOLDER}/nested"), &b""[..]).await?;
         Ok::<_, Untried>(String::from_utf8(read.out).map_err(io::Error::other)?)
     }
     .await;
     removed().await?;
-    assert_eq!(outcome?, "640 nobody\n[Unit]\nDescription=second\nunit.service\n", "the second write replaced the first by its rename, leaving no staged file beside it");
+    assert_eq!(outcome?, "640 root\n755 root\n[Unit]\nDescription=second\nunit.service\n", "both root's, and the second write replaced the first, no staged file left");
     Ok(())
 }
 

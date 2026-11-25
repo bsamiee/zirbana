@@ -73,7 +73,7 @@ async fn overridden(label: &str) -> io::Result<Option<String>> {
 }
 
 /// A user's change of a job of this label.
-fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act, upload: None } }
+fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 
 /// A login daemon's list sits in the user's agents and loads with no entry of launchd's database of overrides, since its label was never disabled
 /// (section 08.2 row 01, open row [161]).
@@ -184,7 +184,7 @@ async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_remov
     let rows = json!([{ "id": "daemon:napper", "command": ["napper"], "binary": { "file": source } }]);
     let (_, files) = one(path, BACKEND, &rows)?;
     let (folder, copy) = (path.join(format!(".zirbana/daemons/{LABEL}")), path.join(format!(".zirbana/daemons/{LABEL}/napper")));
-    let uploaded = |act| Change { name: LABEL.to_owned(), scope: Scope::User, act, upload: Some((copy.clone(), source.clone())) };
+    let uploaded = |act| Change { name: LABEL.to_owned(), scope: Scope::User, act, upload: Some((copy.clone(), source.clone())), ready: None };
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(Act::Load(files.clone()))], "a first plan loads the job with its upload");
     let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;

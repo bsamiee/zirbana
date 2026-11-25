@@ -17,7 +17,8 @@ use zirbana_resolver::Keep;
 use zirbana_types::{Id, Name, Os, Restart, Size, Start, read};
 
 use crate::access::RELEASE;
-use crate::supervisor::{Own, kept, path};
+use crate::folder::{Own, kept};
+use crate::supervisor::path;
 
 /// The engine's guest, under Lima's home of the engine's folder (decision 205).
 pub const NAME: &str = "zirbana";

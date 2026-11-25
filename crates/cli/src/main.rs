@@ -9,8 +9,10 @@ use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::process::{self, ExitStatusError};
+use std::thread;
 
 use clap::Parser;
+use clap::builder::{ArgPredicate, PathBufValueParser, TypedValueParser as _, ValueParser};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use hyper::StatusCode;
 use itertools::Itertools as _;
@@ -18,10 +20,12 @@ use jsonrpsee_types::ErrorObjectOwned;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use sysexits::ExitCode;
+use tokio::runtime::{Builder, Runtime};
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::ParseError;
 use zirbana_catalog::Category;
+use zirbana_document::Scope;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::guest::Unmet;
 use zirbana_drivers::procedure::ShareError;
@@ -32,7 +36,7 @@ use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::{HeldError, PartError};
 use zirbana_planner::guest::Unplanned;
 use zirbana_store::StoreError;
-use zirbana_types::{Name, Owner, Refusal};
+use zirbana_types::{Name, Os, Owner, Refusal};
 
 use crate::resources::cargo::Unrooted;
 
@@ -102,15 +106,31 @@ enum Command {
     Session(commands::session::Session),
     /// Sweeps this computer once: rotates daemons' logs and removes the logs and own copies no job names, renews expiring containers by traffic, and removes what
     /// expired, what a dead session left, old probe helpers, and deadline files no container holds
-    Tend(Home),
+    Tend(Swept),
 }
 
-/// The home whose `.zirbana` folder is the engine's folder of user scope (decision 205).
+/// The home whose `.zirbana` folder is the engine's folder of user scope (decision 205), its spelling's `//`, `.`, and trailing `/` dropped, so
+/// one folder takes one name of its timer (decision 488).
 #[derive(Debug, clap::Args)]
 struct Home {
-    #[arg(long, env = "HOME", hide = true)]
+    #[arg(long, env = "HOME", hide = true, value_parser = normal())]
     home: PathBuf,
 }
+
+/// The engine's folder one sweep reads: the user's under its home, or the system's, `/var/lib/zirbana`, which names no home (decisions 205 and
+/// 251).
+#[derive(Debug, clap::Args)]
+struct Swept {
+    /// Sweeps the system's folder in place of the user's, as a machine's timer runs it as root
+    #[arg(long)]
+    system: bool,
+    /// The home of user scope, `/` under `--system`, whose folder names no home
+    #[arg(long, env = "HOME", hide = true, value_parser = normal(), required = false, required_unless_present = "system", default_value_if("system", ArgPredicate::IsPresent, "/"))]
+    home: PathBuf,
+}
+
+/// A path read with its `//`, `.`, and trailing `/` dropped, as `Path::components` reads it.
+fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
 
 /// What a command of `local` reads of this computer: its user's home, and the `PATH` the engine's helpers run under.
 #[derive(Debug, clap::Args)]
@@ -252,6 +272,11 @@ impl From<DriverError> for EngineError {
     fn from(value: DriverError) -> Self { Self::Docker(value.into()) }
 }
 
+/// Every failure of one step of an apply's containers.
+impl From<NEVec<DriverError>> for EngineError {
+    fn from(value: NEVec<DriverError>) -> Self { Self::Docker(value) }
+}
+
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         // The status of a failure of a machine's SSH server or of a command run there.
@@ -330,7 +355,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Docker(errors) => docker(errors.first()),
             EngineError::Job(error) => match error {
                 JobError::Run { command: _, source } | JobError::File(source) => source.into(),
-                JobError::Failed { command: _, output: _ } | JobError::Unready { name: _, port: _, within: _, answer: _, source: _ } => Self::Unavailable,
+                JobError::Failed { command: _, output: _ } | JobError::Unready { name: _, within: _, source: _ } => Self::Unavailable,
                 JobError::Status(_) => Self::Protocol,
                 JobError::Machine(error) => machine(&error),
             },
@@ -401,6 +426,18 @@ impl From<EngineError> for ExitCode {
     }
 }
 
+/// The system this engine was built for, which decides its Docker and its supervisor.
+pub(crate) const SYSTEM: Os = cfg_select! {
+    target_os = "macos" => Os::Macos,
+    _ => Os::Linux,
+};
+
+/// A runtime on this thread alone, since each command awaits one thing after another and fans out within a stream alone.
+pub(crate) fn runtime() -> Result<Runtime, EngineError> { Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start("a runtime"), source }) }
+
+/// This computer's processors, which size the guest and bound an apply's changes and a sweep's calls at once (decisions 207 and 407).
+pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::available_parallelism().map_err(|source| EngineError::Io { operation: Operation::Count, source }) }
+
 /// A write to stdout whose reader closed its end before the write, as a write no one needed.
 fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
@@ -429,7 +466,7 @@ fn main() -> process::ExitCode {
             Command::Exec { app, command, host } => commands::exec::run(&app, &command, &host),
             Command::Session(commands::session::Session::Serve(Home { home })) => done(commands::session::serve(&home)),
             Command::Session(commands::session::Session::Attach(Home { home })) => done(commands::session::attach(&home)),
-            Command::Tend(Home { home }) => done(commands::tend::tend(&home)),
+            Command::Tend(Swept { system, home }) => done(commands::tend::run(if system { Scope::System } else { Scope::User }, &home)),
         }
     });
     let status = match ran {

@@ -73,7 +73,7 @@ fn docker_installs_on_a_fresh_linux_guest() -> io::Result<()> {
     // The case run inside the guest, and a word of its invocation holding a quote, a space, and a line break, which names no case.
     const INSIDE: &str = "docker_installs_on_linux::docker_answers_inside_a_guest";
     const WORDS: &str = "it's two\nwords";
-    let executable = musl()?;
+    let executable = musl("live", &["--package", "zirbana-live-tests", "--test", "live"])?;
     let guest = Guest { home: TempDir::new_in("/tmp")? };
     succeeded(guest.limactl(["start", "--name", GUEST, "--tty=false", "--plain", "template:ubuntu-26.10"])?)?;
     succeeded(guest.limactl([OsStr::new("copy"), executable.as_os_str(), OsStr::new(&format!("{GUEST}:/tmp/zirbana-trial"))])?)?;

@@ -41,6 +41,22 @@ fn a_sweep_whose_docker_does_not_answer_exits_unavailable_and_changes_nothing() 
     Ok(())
 }
 
+/// Decision 251: a machine's system timer runs `tend --system`, which reads no home and sweeps `/var/lib/zirbana`, here a folder this computer
+/// lacks beside a system Docker that does not answer, and a sweep of neither a home nor `--system` is refused as usage before any sweep.
+#[test]
+fn a_system_sweep_needs_no_home_where_a_user_sweep_needs_one() -> io::Result<()> {
+    let swept = |arguments: &[&str]| Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).env_remove("HOME").env_remove("ZIRBANA_LOG").output();
+    let (system, user) = (swept(&["tend", "--system"])?, swept(&["tend"])?);
+    assert_eq!(
+        (ExitCode::try_from(system.status), ExitCode::try_from(user.status)),
+        (Ok(ExitCode::Unavailable), Ok(ExitCode::Usage)),
+        "`--system`: {}, no home: {}",
+        String::from_utf8_lossy(&system.stderr),
+        String::from_utf8_lossy(&user.stderr)
+    );
+    Ok(())
+}
+
 /// A property list of a label with these keys after it.
 fn plist(label: &str, keys: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{label}</string>\n{keys}</dict>\n</plist>\n")

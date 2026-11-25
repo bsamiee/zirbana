@@ -25,10 +25,11 @@ use std::{env, thread};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::{Daemon, Scope};
-use zirbana_drivers::supervisor::{On, changed, contents, observed, observed_status, timed};
-use zirbana_drivers::tend::{self, copied, current, tidied};
+use zirbana_drivers::supervisor::{On, changed, contents, observed, observed_status, placed, same, timed};
+use zirbana_drivers::tend::{self, tidied};
+use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, Own, Status, files, kept, planned, prefixed, tend, timer};
+use zirbana_planner::supervisor::{Act, Change, Status, files, planned, prefixed, tend, timer};
 use zirbana_planner::tend::{Trim, trimmed};
 use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os};
@@ -82,7 +83,7 @@ fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap
 }
 
 /// A change of a daemon's name under a scope.
-fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act, upload: None } }
+fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act, upload: None, ready: None } }
 
 /// A removal of a unit with these files and the link `enable` made of it.
 fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -> Change {
@@ -290,7 +291,7 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
             let held = contents(On::Here, files.keys().map(PathBuf::as_path)).await.map_err(io::Error::other)?;
             io::Result::Ok(installed(
                 VERSION,
-                !current(&engine, &copy).await?,
+                !same(On::Here, &engine, &copy).await.map_err(io::Error::other)?,
                 Scope::User,
                 tend(Scope::User, home),
                 files.clone(),
@@ -300,11 +301,15 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
         };
         let first = install().await?;
         assert_eq!((first.differs, &first.timer), (true, &change(&tend(Scope::User, home), Scope::User, Act::Load(files.clone()))), "decision 488: a first plan writes the copy and loads the timer");
-        copied(&engine, &copy).await?;
+        placed(On::Here, false, Some(&(copy.clone(), engine.clone()))).await.map_err(io::Error::other)?;
         changed(On::Here, Os::Linux, home, &first.timer).await.map_err(io::Error::other)?;
         let mode = fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777;
         let states = [state(Scope::User, "is-enabled", &format!("{}.timer", tend(Scope::User, home))).await?, state(Scope::User, "is-active", &format!("{}.timer", tend(Scope::User, home))).await?];
-        assert_eq!((current(&engine, &copy).await?, mode, states), (true, 0o755, ["enabled", "active"].map(str::to_owned)), "decision 488: the copy holds the engine, and its timer runs");
+        assert_eq!(
+            (same(On::Here, &engine, &copy).await.map_err(io::Error::other)?, mode, states),
+            (true, 0o755, ["enabled", "active"].map(str::to_owned)),
+            "decision 488: the copy holds the engine, and its timer runs"
+        );
         let second = install().await?;
         assert_eq!((second.differs, &second.timer), (false, &change(&tend(Scope::User, home), Scope::User, Act::Unchanged)), "decision 488: a second plan changes nothing");
         changed(On::Here, Os::Linux, home, &change(&tend(Scope::User, home), Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
@@ -335,9 +340,9 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Resu
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let trim = trimmed(Os::Linux, &tend::held(Os::Linux, Path::new(HOME)).await?);
+        let trim = trimmed(Os::Linux, &tend::held(Os::Linux, Scope::User, Path::new(HOME)).await?);
         assert_eq!(trim, Trim { rotated: BTreeSet::from([NAME.to_owned()]), ..Trim::default() }, "decision 485: the unit's limit rotates its log past 1 KiB");
-        tidied(Path::new(HOME), trim, core::num::NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
+        tidied(Scope::User, Path::new(HOME), trim, core::num::NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         applied(BACKEND, &json!([])).await?;
         let written = [fs_err::tokio::read_to_string(log.with_added_extension("1")).await?, fs_err::tokio::read_to_string(&log).await?];
@@ -466,7 +471,7 @@ fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] contai
         "systemd_keeps_a_unit::inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing",
         "systemd_keeps_a_unit::inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service",
     ];
-    let executable = musl()?;
+    let executable = musl("live", &["--package", "zirbana-live-tests", "--test", "live"])?;
     let (host, uid) = started(container, base, dockerfile)?;
     succeeded(docker(&["cp", executable.as_str(), &format!("{}:{PROGRAM}", host.name)])?)?;
     let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");

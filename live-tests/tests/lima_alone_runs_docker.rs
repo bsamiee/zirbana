@@ -41,8 +41,9 @@ use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, fetched, installed};
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
+use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::guest::{file, pinned};
-use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
+use zirbana_planner::supervisor::{Status, files, prefixed, status};
 use zirbana_types::{Name, Os, Size};
 
 use crate::support::{awaited, daemon};

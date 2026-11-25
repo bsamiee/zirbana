@@ -10,15 +10,26 @@
 //! starts before it ends, marks its end, and fails with each failure a case pairs with its name, as a probe and the removal of its helper both
 //! fail. No line orders the changes of one step, so a case reads their marks and failures as sets.
 //!
+//! Every change of a plan of `local` is carried out by the executor through `Drivers` of the test's own, which mark each change they carry out
+//! and fail the one a case names, from decisions [225], [428], [440], and [488] and `ARCHITECTURE.md` section 02.1:
+//! - `guested(drivers, agent, guest)`: the agent of `start: 'login'` booted out before the guest's step
+//! - `carried(drivers, bound, install, containers, daemons)`: the engine's own copy where it differs, the timer that runs it, the containers'
+//!   steps, and each daemon in its plan's order, the first failure ending the apply
+//!
 //! What a real daemon settles, a pull, a create, or a removal carried out, is a live case of `live-tests/tests/apply_brings_docker_to_local.rs`.
 
 use core::cell::{Cell, RefCell};
 use core::num::NonZero;
+use std::collections::BTreeSet;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_executor::applied;
+use zirbana_document::Scope;
+use zirbana_executor::{Drivers, applied, carried, guested};
 use zirbana_planner::docker::{Change, Steps};
+use zirbana_planner::guest::Guest;
+use zirbana_planner::plan::Install;
+use zirbana_planner::supervisor::{self, Act};
 
 /// What an apply did: the failures it returned and the name of each change that ran to its end, each sorted, the most changes that ran at once,
 /// and the name of each change at its start and at its end, in the order each was marked.
@@ -136,4 +147,83 @@ async fn failed_step_ends_the_apply_with_each_of_its_failures_and_no_later_step_
         (failed.iter().map(|name| (*name).to_owned()).collect(), ran.iter().map(|name| (*name).to_owned()).collect()),
         "each failure of the failed step and each change ended, under a bound of {bound}"
     );
+}
+
+// --- [ORDER]
+
+/// Drivers that mark each change they carry out, by its name, and fail the one of the name `failing`.
+struct Marked {
+    marks: RefCell<Vec<String>>,
+    failing: &'static str,
+}
+
+/// The names a failed apply ended with.
+#[derive(Debug, PartialEq, Eq)]
+struct Failed(Vec<String>);
+
+/// The failures of one step of the containers, as the names they failed with.
+impl From<NEVec<Self>> for Failed {
+    fn from(value: NEVec<Self>) -> Self { Self(value.into_iter().flat_map(|Self(names)| names).collect()) }
+}
+
+impl Marked {
+    /// Marks `name` once the runtime ran every other ready task, as a driver's call yields.
+    async fn marked(&self, name: &str) -> Result<(), Failed> {
+        tokio::task::yield_now().await;
+        self.marks.borrow_mut().push(name.to_owned());
+        if name == self.failing { Err(Failed(vec![name.to_owned()])) } else { Ok(()) }
+    }
+}
+
+impl Drivers for Marked {
+    type Error = Failed;
+    type Fault = Failed;
+
+    async fn guest(&self, _: &Guest) -> Result<(), Failed> { self.marked("guest").await }
+
+    async fn copied(&self, version: &str) -> Result<(), Failed> { self.marked(&format!("copy {version}")).await }
+
+    async fn supervised(&self, change: &supervisor::Change) -> Result<(), Failed> { self.marked(&change.name).await }
+
+    async fn contained(&self, change: Change) -> Result<(), NEVec<Failed>> {
+        let Change::Remove { name } = change else { return Err(NEVec::new(Failed(vec![format!("{change:?} is no removal")]))) };
+        self.marked(&name).await.map_err(NEVec::new)
+    }
+}
+
+/// A change of the supervisor's of user scope that removes nothing, by its name.
+fn job(name: &str) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None, ready: None } }
+
+#[rstest]
+// DESIGN [440]: the agent of `start: 'login'` would start the guest again under its step, so it goes first.
+#[case::agent_of_a_login_start(Some(job("zirbana.lima")), &["zirbana.lima", "guest"])]
+#[case::no_agent(None, &["guest"])]
+#[tokio::test]
+async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Option<supervisor::Change>, #[case] want: &[&str]) {
+    let drivers = Marked { marks: RefCell::new(Vec::new()), failing: "" };
+    let outcome = guested(&drivers, agent.as_ref(), &Guest::Make).await;
+    assert_eq!((outcome, drivers.marks.into_inner()), (Ok(()), want.iter().map(|name| (*name).to_owned()).collect()), "agent {agent:?}");
+}
+
+#[rstest]
+// DESIGN [488]: the copy before the timer that runs it, then the containers, then the daemons in their plan's order.
+#[case::copy_differing(true, "", &["copy 1.4.2", "zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db", "zirbana.tools.local.api"], None)]
+#[case::copy_held(false, "", &["zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db", "zirbana.tools.local.api"], None)]
+// The first failure ends the apply: a timer, a step of the containers, and a daemon whose probe never passed.
+#[case::timer_failing(true, "zirbana.tend.43e915c1557a", &["copy 1.4.2", "zirbana.tend.43e915c1557a"], Some("zirbana.tend.43e915c1557a"))]
+#[case::container_failing(false, "pull", &["zirbana.tend.43e915c1557a", "pull"], Some("pull"))]
+#[case::daemon_failing(false, "zirbana.tools.local.db", &["zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db"], Some("zirbana.tools.local.db"))]
+#[tokio::test]
+async fn plan_of_local_carries_out_its_copy_its_timer_its_containers_and_its_daemons_in_turn(
+    #[case] differs: bool,
+    #[case] failing: &'static str,
+    #[case] want: &[&str],
+    #[case] failed: Option<&str>,
+) {
+    let drivers = Marked { marks: RefCell::new(Vec::new()), failing };
+    let install = Install { version: "1.4.2".to_owned(), differs, timer: job("zirbana.tend.43e915c1557a") };
+    let steps = Steps { prepared: removals(&["pull"]), wanted: removals(&["search"]), pooled: vec![], cleared: vec![] };
+    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, steps, &[job("zirbana.tools.local.db"), job("zirbana.tools.local.api")]).await;
+    let want = (failed.map_or(Ok(()), |name| Err(Failed(vec![name.to_owned()]))), want.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>());
+    assert_eq!((outcome, drivers.marks.into_inner()), want, "copy differing: {differs}, failing: {failing:?}");
 }

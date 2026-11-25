@@ -36,13 +36,13 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_document::{Scope, decoded};
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::supervisor::{On, changed, contents, timed};
-use zirbana_drivers::tend::{copied, current};
+use zirbana_drivers::supervisor::{On, changed, contents, placed, same, timed};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{DEADLINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
+use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, kept, status, tend, timer};
+use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, status, tend, timer};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Lifetime, Name, Os};
@@ -187,13 +187,13 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         // the owner's own label, so the timer is loaded at each plan (decision 488).
         let files = timer(Os::Macos, Scope::User, path, VERSION)?;
         let install = async || {
-            let differs = !current(engine.as_std_path(), &copy).await?;
+            let differs = !same(On::Here, engine.as_std_path(), &copy).await?;
             let name = tend(Scope::User, path);
             let loaded = timed(On::Here, Os::Macos, Scope::User, &name).await?;
             Ok::<_, Untried>(installed(VERSION, differs, Scope::User, name, files.clone(), &contents(On::Here, files.keys().map(PathBuf::as_path)).await?, loaded))
         };
         let first = install().await?;
-        copied(engine.as_std_path(), &copy).await?;
+        placed(On::Here, false, Some(&(copy.clone(), engine.as_std_path().to_owned()))).await?;
         for (file, bytes) in &files {
             fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a timer with no folder"))?).await?;
             fs_err::tokio::write(file, bytes).await?;
@@ -213,7 +213,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             daemon,
             path,
         )?;
-        changed(On::Here, Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None }).await?;
+        changed(On::Here, Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
         let log = kept(Scope::User, path, Own::Log { name: WRITER });
         let started = Instant::now();
         // The log is absent until the daemon's first line.
@@ -229,7 +229,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let bytes = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
         let trial = String::from_utf8(bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(Scope::User, path)), &format!("<string>{LABEL}</string>"));
         let job = BTreeMap::from([(kept(Scope::User, path, Own::Job { name: LABEL }), trial.into_bytes())]);
-        changed(On::Here, Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None }).await?;
+        changed(On::Here, Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
         // The run has ended once its job holds no process and either the expired container is gone or the run failed, read each half second for a
@@ -256,7 +256,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let deadlines = entries(&renewed.with_file_name("")).await?;
         let written = [fs_err::tokio::read(log.with_added_extension("1")).await?, fs_err::tokio::read(&log).await?];
         let other = other.parent().ok_or_else(|| io::Error::other("a copy with no folder"))?;
-        Ok::<_, Untried>((first, second, ended, left, deadlines, written, entries(&logs).await?, current(engine.as_std_path(), &copy).await?, fs_err::tokio::try_exists(other).await?))
+        Ok::<_, Untried>((first, second, ended, left, deadlines, written, entries(&logs).await?, same(On::Here, engine.as_std_path(), &copy).await?, fs_err::tokio::try_exists(other).await?))
     })
     .await;
     let removed = cleared().await;

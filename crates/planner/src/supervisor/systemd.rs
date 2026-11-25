@@ -118,11 +118,13 @@ pub(super) fn link(os: Os, scope: Scope, home: &Path, name: &str) -> Option<Path
 }
 
 /// The two files of the `tend` timer by extension: the timer, every 15 minutes and catching up a run missed while the host was off (decision
-/// 250), and the service it starts, running `program` with `tend` once per start at `Nice=1` in the idle I/O class.
-pub(super) fn timer(program: &str, home: &str) -> [(&'static str, String); 2] {
+/// 250), and the service it starts, running `program` with `tend` and the arguments naming what it sweeps once per start at `Nice=1` in the
+/// idle I/O class.
+pub(super) fn timer(program: &str, swept: &[String]) -> [(&'static str, String); 2] {
+    let line = iter::once(word(program, false)).chain(["tend".to_owned()]).chain(swept.iter().map(|argument| word(argument, true))).format(" ");
     [
         ("timer", format!("[Timer]\nOnCalendar=*:0/{MINUTES}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")),
-        ("service", format!("[Service]\nType=oneshot\nExecStart={} tend --home {}\nNice=1\nIOSchedulingClass=idle\n", word(program, false), word(home, true))),
+        ("service", format!("[Service]\nType=oneshot\nExecStart={line}\nNice=1\nIOSchedulingClass=idle\n")),
     ]
 }
 
