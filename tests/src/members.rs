@@ -167,19 +167,13 @@ fn category_and_member_with_no_instance_form_have_no_containers_and_read_no_secr
 // --- [COMMANDS]
 
 /// Decisions 268, 444, and 453: PostgreSQL runs its image's `postgres` with each setting as `-c`, the form of the image's documentation, since
-/// decision 452 uploads it no file: four preloads in this order, slow plans logged past `1s`, `pg_partman`'s worker on database `queue` as role
-/// `postgres` every 3600 seconds (`pg_partman` 5.5.1 `README.md`, `pg_partman_bgw.dbname`, `.role`, `.interval`), and no memory setting.
+/// decision 452 uploads it no file: three preloads in this order, slow plans logged past `1s`, and no memory setting; the work schema is SQL of
+/// its own, so no worker of `pg_partman` is preloaded (decision 560).
 #[test]
 fn postgres_runs_its_images_server_with_the_settings_of_decision_268_alone() -> Outcome {
     let server = machine_of(Category::RelationalDatabase, Member::Postgres, PASSWORD)?.server;
     let words = argv(&server);
-    let want = BTreeSet::from([
-        ("-c", "shared_preload_libraries=pg_stat_statements,auto_explain,pg_partman_bgw,pg_textsearch"),
-        ("-c", "auto_explain.log_min_duration=1s"),
-        ("-c", "pg_partman_bgw.dbname=queue"),
-        ("-c", "pg_partman_bgw.role=postgres"),
-        ("-c", "pg_partman_bgw.interval=3600"),
-    ]);
+    let want = BTreeSet::from([("-c", "shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch"), ("-c", "auto_explain.log_min_duration=1s")]);
     assert_eq!((words.first().copied(), pairs(&words, 1)), (Some("postgres"), Some(want)), "{words:?}");
     Ok(())
 }

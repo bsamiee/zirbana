@@ -33,7 +33,6 @@ pg_trgm
 pg_visibility
 pg_walinspect
 pgcrypto
-pgmq
 pgrowlocks
 pgstattuple
 plpgsql

@@ -303,6 +303,8 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case
 /// `pg_available_extensions` gives that no database creates (`research/behind/decisions-to-write.md` section 12).
 #[rstest]
 #[case::beside_one_the_image_holds(r#"["vector","timescaledb"]"#, &["timescaledb"])]
+// Decision 560: a queue is the work schema's SQL, and the image holds no pgmq.
+#[case::the_queue_extension_the_image_left(r#"["pgmq","pg_partman"]"#, &["pgmq"])]
 #[case::each_of_three(r#"["pg_search","timescaledb","pg_cron"]"#, &["pg_cron", "pg_search", "timescaledb"])]
 #[case::a_preload_alone(r#"["pg_stat_statements","auto_explain"]"#, &["auto_explain"])]
 #[case::a_versioned_name(r#"["postgis","postgis-3"]"#, &["postgis-3"])]
@@ -314,10 +316,10 @@ fn extension_the_members_image_does_not_hold_is_refused_by_name(#[case] extensio
     Ok(())
 }
 
-/// Decisions 318, 323, and 444: the extensions this repository's image adds to the stock one are kept, each a name its build lists.
+/// Decisions 318 and 444: the extensions this repository's image adds to the stock one are kept, each a name its build lists, `pg_partman` a
+/// request's alone now that no queue reads it (decision 560).
 #[rstest]
 #[case::bm25_search("pg_textsearch")]
-#[case::queues("pgmq")]
 #[case::partitions("pg_partman")]
 fn extension_this_repositorys_image_adds_is_kept(#[case] extension: &str) -> Result<(), Box<dyn Error>> {
     let needs = format!(r#"{{"db":{{"postgres":{{"extensions":["{extension}"]}}}}}}"#);

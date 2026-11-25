@@ -1,20 +1,14 @@
-# The PostgreSQL member's image (decisions 201, 443, 482, and 524): `postgres:19` from ECR Public at the digest `postgres.pin` names as `base`,
-# PGDG's packages at the versions below, and pgmq's files, built through Docker's quiet `/build` to one digest under the pin's
-# `SOURCE_DATE_EPOCH`, `rewrite-timestamp`, and OCI media types.
+# The PostgreSQL member's image (decisions 201, 443, 482, and 524): `postgres:19` from ECR Public at the digest `postgres.pin` names as `base`
+# and PGDG's packages at the versions below, built through Docker's quiet `/build` to one digest under the pin's `SOURCE_DATE_EPOCH`,
+# `rewrite-timestamp`, and OCI media types. A queue is the work schema's SQL and no extension, so the image holds no pgmq.
 ARG BASE
-
-# pgmq is SQL alone and PGDG builds no package of it for 19 (decision 323): its tag's tree, fetched by Git and refused where the tag's commit
-# is another.
-FROM scratch AS pgmq
-ADD https://github.com/pgmq/pgmq.git?ref=v1.13.2&checksum=51468f6ba2afeb4a4a9a67e9a532f37b590a0929 /
-
 FROM ${BASE}
 
 # Debian comes from the dated snapshot the base names in a comment of its own sources, so a newer base moves it, and PGDG from its archive,
-# which keeps every version it published, each package and each PGDG dependency named at its version: pg_partman 5.5.1 (decision 318),
-# pgvector, PostGIS, pg_textsearch (decision 444), PgBouncer (decision 269), and pgBackRest 2.60.1 (decision 356). The archive answers HTTPS
-# alone, so the snapshot's `ca-certificates` comes first. The five files a run writes with its own times and the package lists leave in the
-# same step.
+# which keeps every version it published, each package and each PGDG dependency named at its version: pg_partman 5.5.1, an extension a
+# request creates with no worker preloaded (decision 318), pgvector, PostGIS, pg_textsearch (decision 444), PgBouncer (decision 269), and
+# pgBackRest 2.60.1 (decision 356). The archive answers HTTPS alone, so the snapshot's `ca-certificates` comes first. The five files a run
+# writes with its own times and the package lists leave in the same step.
 RUN set -eux; \
     sed -i -e '/^URIs: http:\/\/deb\.debian\.org/d' -e 's|^# \(http://snapshot\.debian\.org/.*\)$|URIs: \1\nCheck-Valid-Until: no|' /etc/apt/sources.list.d/debian.sources; \
     apt-get update; \
@@ -40,6 +34,3 @@ RUN set -eux; \
         libsfcgal2=2.3.0-1.pgdg13+1; \
     rm -rf /var/lib/apt/lists/* /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache
 
-COPY --from=pgmq /pgmq-extension/pgmq.control /usr/share/postgresql/19/extension/
-COPY --from=pgmq /pgmq-extension/sql/pgmq.sql /usr/share/postgresql/19/extension/pgmq--1.13.2.sql
-COPY --from=pgmq /pgmq-extension/sql/pgmq--*--*.sql /usr/share/postgresql/19/extension/

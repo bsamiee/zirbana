@@ -57,7 +57,7 @@ const KEY_ENCRYPTION_KEY: &str = "3f9a0c47e1b25d86a4c0f17e93b2d58c6e0a1f4b7c29d8
 
 /// PostgreSQL's image on an amd64 Docker of the containerd store: its manifest digest of `linux/amd64` in `postgres.pin`, which a build from
 /// nothing reached twice (trial 38, decision 482); and Valkey's pin on the GitHub Container Registry (decision 524).
-const POSTGRES: &str = "sha256:477d306013f6107dbea66ea3f203172e5154822d3e8b7c9964e6b299a9339bfb";
+const POSTGRES: &str = "sha256:c7182c9ecedafc144ab005e4706b00363e4159977f72769ce03e4ebb97304d56";
 const VALKEY: &str = "ghcr.io/valkey-io/valkey:9.2.0@sha256:1c2b25b09f354c66fe994733acdf12fcfd4bdf6f3bd92b88a93a70378d884056";
 
 /// What the store keeps for one instance: a secret of every word, each of its own text.
@@ -182,36 +182,20 @@ fn holding(wanted: &Wanted) -> ContainerInspectResponse {
 
 #[test]
 fn postgresql_server_reaches_docker_with_its_password_its_volume_and_its_kept_port() -> Result<(), Failure> {
-    // printf '%s' '{"Cmd":["postgres","-c","shared_preload_libraries=pg_stat_statements,auto_explain,pg_partman_bgw,pg_textsearch","-c",' \
-    //   '"auto_explain.log_min_duration=1s","-c","pg_partman_bgw.dbname=queue","-c","pg_partman_bgw.role=postgres","-c","pg_partman_bgw.interval=3600"],' \
+    // printf '%s' '{"Cmd":["postgres","-c","shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch","-c",' \
+    //   '"auto_explain.log_min_duration=1s"],' \
     //   '"Env":["POSTGRES_PASSWORD=k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0"],"ExposedPorts":{"5432/tcp":{}},"Healthcheck":{"Interval":30000000000,"Retries":3,' \
     //   '"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","pg_isready","--host=127.0.0.1","--port=5432"],"Timeout":5000000000},' \
     //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.postgres","Target":"/var/lib/postgresql","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
-    //   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}},"Image":"sha256:477d3060…9bfb",' \
+    //   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}},"Image":"sha256:c7182c9e…4d56",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["postgres"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "fde694563111ff04fd86fcd6cff3936c9d7fc137216c3ce96240d78e4fc2c694";
+    let hash = "539c49aa5875af3208f4f639591aeed5ae2b6c741a85d98ccfcbe1145e30963e";
     let want = Wanted {
         name: "zirbana.tools.local.postgres".to_owned(),
         body: ContainerCreateBody {
             image: Some(POSTGRES.to_owned()),
-            cmd: Some(
-                [
-                    "postgres",
-                    "-c",
-                    "shared_preload_libraries=pg_stat_statements,auto_explain,pg_partman_bgw,pg_textsearch",
-                    "-c",
-                    "auto_explain.log_min_duration=1s",
-                    "-c",
-                    "pg_partman_bgw.dbname=queue",
-                    "-c",
-                    "pg_partman_bgw.role=postgres",
-                    "-c",
-                    "pg_partman_bgw.interval=3600",
-                ]
-                .map(str::to_owned)
-                .into(),
-            ),
+            cmd: Some(["postgres", "-c", "shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch", "-c", "auto_explain.log_min_duration=1s"].map(str::to_owned).into()),
             env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),
             exposed_ports: Some(vec!["5432/tcp".to_owned()]),
             healthcheck: Some(check(&["pg_isready", "--host=127.0.0.1", "--port=5432"])),
@@ -239,12 +223,12 @@ fn postgresql_server_reaches_docker_with_its_password_its_volume_and_its_kept_po
 /// manifest's on the containerd store and the config's on the graph driver's, and pulled by the manifest's from GHCR, then Docker Hub, then
 /// built, each digest as `postgres.pin` holds it from trial 38's builds.
 #[rstest]
-#[case::arm64_containerd("linux/arm64", Store::Containerd, "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973")]
-#[case::arm64_graph("linux/arm64", Store::Graph, "sha256:fd8075535a23464fca471e89970793048736a2d3305836c4e7d51ca1534cbea9")]
-#[case::amd64_graph("linux/amd64", Store::Graph, "sha256:6fc7c8baf200032a8a6f3b47902ca2516bdca1a396e9dd6018c82ad9c23fe727")]
+#[case::arm64_containerd("linux/arm64", Store::Containerd, "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e")]
+#[case::arm64_graph("linux/arm64", Store::Graph, "sha256:5e5d54b9ac26392d794171bbdb925fe095e926adf9a174b754381bacc3283e7d")]
+#[case::amd64_graph("linux/amd64", Store::Graph, "sha256:7121fc0b7ec8fee44bfc28cfaba002f03de69761b927648dda27549fe2f9cb1f")]
 fn postgresql_image_is_the_digest_its_dockers_store_names_its_platforms_image_by(#[case] platform: &str, #[case] store: Store, #[case] id: &str) -> Result<(), Failure> {
     let manifest = match platform {
-        "linux/arm64" => "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973",
+        "linux/arm64" => "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e",
         _ => POSTGRES,
     };
     let want = Image { name: id.to_owned(), digest: id.to_owned(), routes: built_routes(platform, manifest) };
@@ -266,10 +250,10 @@ fn part_on_a_platform_the_pin_builds_no_image_of_is_refused_naming_it() -> Resul
 fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result<(), Failure> {
     // printf '%s' '{"Cmd":["pgbouncer","/etc/pgbouncer/pgbouncer.ini"],"ExposedPorts":{"6432/tcp":{}},"HostConfig":{"AutoRemove":true,' \
     //   '"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local",' \
-    //   '"PortBindings":{"6432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49154"}]}},"Image":"sha256:477d3060…9bfb",' \
+    //   '"PortBindings":{"6432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49154"}]}},"Image":"sha256:c7182c9e…4d56",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["postgres-pgbouncer"]}}},"StopTimeout":10,"User":"postgres"}' \
     //   | shasum -a 256
-    let hash = "36168fdb98d6a2d7d33ee1e3b9386c013205316aa7e81cb788d01ba9285711eb";
+    let hash = "a03cfb87c980fe29a7f8b9a22c7bc56a6de836e37cf96bb002f5c6f948bfa939";
     let body = ContainerCreateBody {
         image: Some(POSTGRES.to_owned()),
         cmd: Some(vec!["pgbouncer".to_owned(), "/etc/pgbouncer/pgbouncer.ini".to_owned()]),

@@ -1,9 +1,9 @@
 //! Trial [12] of `docs/ARCHITECTURE.md` section 09: the PostgreSQL member's image, as the engine's pull of a part brings it where no registry
 //! answers, built from `crates/catalog/src/postgres.Dockerfile` through the driver's quiet `/build` to the pin's digest, starts under the command and
 //! the variable the catalog's `machine` form gives (decisions 268 and 453), lists in `pg_available_extension_versions` the names
-//! `crates/catalog/src/postgres.extensions` holds (decision 443), creates each of them in one database, runs the worker of `pg_partman` on the
-//! `queue` database (decision 318), sends and reads through pgmq (decision 323), and runs `PgBouncer` by the catalog's command and the two files the
-//! driver's create puts into its container, which takes a client to the server (decisions 269, 452, and 494).
+//! `crates/catalog/src/postgres.extensions` holds (decision 443), `pg_partman` among them and pgmq not, creates each of them in one database, and
+//! runs `PgBouncer` by the catalog's command and the two files the driver's create puts into its container, which takes a client to the server
+//! (decisions 269, 452, and 494).
 //!
 //! Each case reaches the daemon of the `docker` program's current context through the engine's transport, brings the part's image by the
 //! planner's routes, and starts the instance `zirbana-trial-image-<case>` on the network of that name from `sha256:<digest>`. It removes what a
@@ -51,29 +51,6 @@ async fn ran(docker: &Docker, container: &str, command: &[impl AsRef<str>]) -> R
         StartExecResults::Detached => String::new(),
     };
     Ok((docker.inspect_exec(&exec.id).await?.exit_code, said))
-}
-
-/// Runs `command` in `container` until it exits 0, every 200 ms within `within`, and returns what it wrote, or fails naming what it last wrote,
-/// or the container's last lines where it ended.
-async fn until(docker: &Docker, container: &str, command: &[impl AsRef<str>], within: Duration) -> Result<String, Error> {
-    let deadline = Instant::now() + within;
-    loop {
-        match ran(docker, container, command).await {
-            Ok((Some(0), said)) => return Ok(said),
-            Ok((code, said)) if Instant::now() > deadline =>
-                return Err(io::Error::other(format!("`{}` in {container} still ended {code:?} after {within:?}: {said}", command.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" "))).into()),
-            Ok((_, _)) => time::sleep(Duration::from_millis(200)).await,
-            Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => {
-                let said = docker
-                    .logs(container, Some(LogsOptions { stdout: true, stderr: true, tail: "12".to_owned(), ..LogsOptions::default() }))
-                    .map_ok(|line| line.to_string())
-                    .try_collect::<String>()
-                    .await?;
-                return Err(io::Error::other(format!("{container} ended, its last lines: {said}")).into());
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 /// `psql` as `postgres` on database `database` of `container`, each statement in its own `-c`, stopping at the first error, rows unaligned.
@@ -124,6 +101,29 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         Box::pin(changed(&docker, Change::Create(made))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.start_container(name, None).await
     };
+    // Runs a probe in the server's container until it exits 0, every 200 ms within its `within`, failing on what it last wrote or on the
+    // container's last lines where it ended: the server's own probe, and the pooler's port tried with the server's `pg_isready`.
+    let settled = async |ready: &Ready| -> Result<(), Error> {
+        let (command, within) = match ready {
+            Ready::Exec(probe) => (probe.exec.iter().cloned().collect::<Vec<_>>(), probe.within.as_ref().unsigned_abs()),
+            Ready::Tcp(probe) => (vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={}", probe.tcp)], probe.within.as_ref().unsigned_abs()),
+            Ready::Notify | Ready::Http(_) => return Err(io::Error::other("the catalog states a probe the image holds no program for").into()),
+        };
+        let deadline = Instant::now() + within;
+        loop {
+            let tried = ran(&docker, &server, &command).await;
+            if matches!(tried, Err(Error::DockerResponseServerError { status_code: 409, message: _ })) {
+                let options = LogsOptions { stdout: true, stderr: true, tail: "12".to_owned(), ..LogsOptions::default() };
+                let said = docker.logs(&server, Some(options)).map_ok(|line| line.to_string()).try_collect::<String>().await?;
+                return Err(io::Error::other(format!("{server} ended, its last lines: {said}")).into());
+            }
+            match tried? {
+                (Some(0), _) => return Ok(()),
+                (code, said) if Instant::now() > deadline => return Err(io::Error::other(format!("`{}` in {server} still ended {code:?} after {within:?}: {said}", command.join(" "))).into()),
+                (_, _) => time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    };
     swept().await?;
     let outcome = async {
         Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
@@ -132,18 +132,10 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         let Machine { server: database, pooler: pool } =
             machine(Category::RelationalDatabase, Member::Postgres, &instance, &secrets).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         started(&server, &database).await?;
-        // The server's probe runs in its own container, and the pooler's port is tried from the server's, which holds `pg_isready`.
-        let ready = |ready: &Ready| match ready {
-            Ready::Exec(probe) => Ok((probe.exec.iter().cloned().collect::<Vec<_>>(), probe.within.as_ref().unsigned_abs())),
-            Ready::Tcp(probe) => Ok((vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={}", probe.tcp)], probe.within.as_ref().unsigned_abs())),
-            Ready::Notify | Ready::Http(_) => Err(io::Error::other("the catalog states a probe the image holds no program for")),
-        };
-        let (probe, within) = ready(&database.ready)?;
-        until(&docker, &server, &probe, within).await?;
+        settled(&database.ready).await?;
         if let Some(pool) = pool.filter(|_| fronted) {
             started(&pooler, &pool).await?;
-            let (tried, limit) = ready(&pool.ready)?;
-            until(&docker, &server, &tried, limit).await?;
+            settled(&pool.ready).await?;
         }
         run(&docker, &server, &pooler).await
     }
@@ -178,51 +170,6 @@ async fn every_listed_extension_is_created_in_one_database() -> Result<(), Error
     })
     .await?;
     assert_eq!(created.lines().collect::<BTreeSet<_>>(), EXTENSIONS.lines().collect::<BTreeSet<_>>(), "decision 323: one database holds every extension `postgres.extensions` lists");
-    Ok(())
-}
-
-#[tokio::test]
-async fn pg_partman_s_worker_keeps_the_queue_database_s_partitions() -> Result<(), Error> {
-    // A set of daily partitions made two days ahead and holding one row, so the worker's maintenance makes the newest one again once it is dropped.
-    const NEWEST: &str = "select max(child.relname) from pg_inherits join pg_class child on child.oid = inhrelid where inhparent = 'public.events'::regclass and child.relname <> 'events_default'";
-    let (dropped, kept) = served("partman", false, async |docker, server, _| {
-        psql(docker, server, "postgres", &["create database queue"]).await?;
-        psql(
-            docker,
-            server,
-            "queue",
-            &[
-                "create schema partman",
-                "create extension pg_partman schema partman",
-                "create table public.events (at timestamptz not null) partition by range (at)",
-                "select partman.create_parent('public.events', 'at', '1 day', p_premake => 2)",
-                "insert into public.events values (now())",
-            ],
-        )
-        .await?;
-        let dropped = psql(docker, server, "queue", &[NEWEST]).await?;
-        psql(docker, server, "queue", &[&format!("drop table public.{}", dropped.trim_end())]).await?;
-        // A reload sets the worker's latch, so it runs its maintenance at once in place of 3600 seconds later (pg_partman 5.5.1 `src/pg_partman_bgw.c:85-96`).
-        psql(docker, server, "queue", &["select pg_reload_conf()"]).await?;
-        // A name of no relation fails its cast to `regclass`, so `psql` exits 1 until the partition is back.
-        let named = format!("select 'public.{}'::regclass", dropped.trim_end());
-        let kept =
-            until(docker, server, &["psql", "--username=postgres", "--dbname=queue", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1", "--command", &named], Duration::from_secs(30)).await?;
-        Ok((dropped, kept))
-    })
-    .await?;
-    assert_eq!(kept, dropped, "decisions 268 and 318: the worker of `pg_partman`, preloaded as `postgres` on `queue`, makes the dropped partition {dropped} again");
-    Ok(())
-}
-
-#[tokio::test]
-async fn pgmq_reads_the_message_it_was_sent() -> Result<(), Error> {
-    let read = served("pgmq", false, async |docker, server, _| {
-        psql(docker, server, "postgres", &["create extension pgmq", "select pgmq.create('zirbana_trial')", r#"select pgmq.send('zirbana_trial', '{"sent": "zirbana-trial"}')"#]).await?;
-        psql(docker, server, "postgres", &["select msg_id, message ->> 'sent' from pgmq.read('zirbana_trial', 30, 1)"]).await
-    })
-    .await?;
-    assert_eq!(read, "1|zirbana-trial\n", "decision 323: pgmq 1.13.2's files make a queue that reads its first message, id 1, as it was sent");
     Ok(())
 }
 

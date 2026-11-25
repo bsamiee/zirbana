@@ -3,7 +3,7 @@
   "base": "public.ecr.aws/docker/library/postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
   "epoch": 1795573162,
   "platforms": {
-    "linux/amd64": { "manifest": "sha256:477d306013f6107dbea66ea3f203172e5154822d3e8b7c9964e6b299a9339bfb", "config": "sha256:6fc7c8baf200032a8a6f3b47902ca2516bdca1a396e9dd6018c82ad9c23fe727" },
-    "linux/arm64": { "manifest": "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973", "config": "sha256:fd8075535a23464fca471e89970793048736a2d3305836c4e7d51ca1534cbea9" }
+    "linux/amd64": { "manifest": "sha256:c7182c9ecedafc144ab005e4706b00363e4159977f72769ce03e4ebb97304d56", "config": "sha256:7121fc0b7ec8fee44bfc28cfaba002f03de69761b927648dda27549fe2f9cb1f" },
+    "linux/arm64": { "manifest": "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e", "config": "sha256:5e5d54b9ac26392d794171bbdb925fe095e926adf9a174b754381bacc3283e7d" }
   }
 }

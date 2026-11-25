@@ -88,13 +88,7 @@ pool_mode = transaction
 ignore_startup_parameters = extra_float_digits
 "
     );
-    let settings = [
-        "shared_preload_libraries=pg_stat_statements,auto_explain,pg_partman_bgw,pg_textsearch",
-        "auto_explain.log_min_duration=1s",
-        "pg_partman_bgw.dbname=queue",
-        "pg_partman_bgw.role=postgres",
-        "pg_partman_bgw.interval=3600",
-    ];
+    let settings = ["shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch", "auto_explain.log_min_duration=1s"];
     Some(Machine {
         server: Server {
             command: NEVec::from(("postgres".to_owned(), settings.into_iter().flat_map(|setting| ["-c", setting]).map(str::to_owned).collect())),

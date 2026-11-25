@@ -73,7 +73,7 @@ fn guest_line_names_what_the_guest_needs_before_the_engine_s_lines(#[case] guest
 fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_takes() -> serde_json::Result<()> {
     // A part's image of this repository, by its repositories in order and then a build (decision 482), whose Dockerfile no line prints.
     const GHCR: &str = "ghcr.io/bsamiee/zirbana-postgres:19";
-    const MEMBER: &str = "sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973";
+    const MEMBER: &str = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
     // A wanted container of this name, whose body no line prints.
     let wanted =
         |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, helper: None, uploads: Vec::new(), routes: nev![docker::Route::Registry(String::new())] };
@@ -110,8 +110,8 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         "engine 1.4.2: unchanged\n",
         "timer zirbana.tend: unchanged\n",
         "image busybox:1.37.0: pull\n",
-        "image ghcr.io/bsamiee/zirbana-postgres:19@sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973, ",
-        "docker.io/bsamiee/zirbana-postgres:19@sha256:1696a35cb6fb47c87d29b1af9a4f087204d7e6ac915a2fa6b860d975ff9f9973, ",
+        "image ghcr.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e, ",
+        "docker.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e, ",
         "a build of ghcr.io/bsamiee/zirbana-postgres:19 for linux/arm64: pull\n",
         "network zirbana.tools.local: create\n",
         "volume zirbana.tools.local.postgres: create\n",

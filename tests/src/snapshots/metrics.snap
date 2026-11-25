@@ -36,7 +36,7 @@ expression: members
   "zirbana-catalog": {
     "dependencies": 16,
     "files": 13,
-    "lines": 1063,
+    "lines": 1057,
     "wide_lines": 22,
     "structs": 21,
     "enums": 9,
@@ -156,14 +156,14 @@ expression: members
   "zirbana-live-tests": {
     "dependencies": 33,
     "files": 34,
-    "lines": 7866,
-    "wide_lines": 516,
+    "lines": 7813,
+    "wide_lines": 511,
     "structs": 33,
     "enums": 22,
     "variants": 135,
     "traits": 0,
     "aliases": 4,
-    "functions": 319,
+    "functions": 316,
     "long_functions": 16,
     "long_files": 4,
     "public": 1
@@ -231,8 +231,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 27,
-    "lines": 13287,
-    "wide_lines": 944,
+    "lines": 13267,
+    "wide_lines": 945,
     "structs": 6,
     "enums": 14,
     "variants": 69,
