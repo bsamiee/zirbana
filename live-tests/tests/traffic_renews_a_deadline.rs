@@ -7,8 +7,6 @@
 //! container `zirbana-trial-renew-ping`, which pings `search` on that network. The case removes each of them before it asserts, and its deadline file
 //! sits under a temporary home. Each sweep is given an instant past the creation, since a renewal moves a deadline only by more than 5% of its time.
 
-#![feature(exit_status_error)]
-
 use core::error::Error;
 use core::num::NonZero;
 use std::io;
@@ -27,6 +25,8 @@ use zirbana_planner::docker::{HeldError, carried, planned, wanted};
 use zirbana_planner::supervisor::{Own, kept};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
+
+use crate::support::socket;
 
 /// What the case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
@@ -68,9 +68,7 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         output.status.exit_ok().map_err(io::Error::other)?;
         String::from_utf8(output.stdout).map_err(io::Error::other)
     };
-    let host = cli(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
-    let socket = host.trim_end().strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?;
-    let (docker, home) = (reached(socket.as_ref())?, tempfile::tempdir()?);
+    let (docker, home) = (reached(&socket().await?)?, tempfile::tempdir()?);
     let file = kept(Scope::User, home.path(), Own::Deadline { name: NAME });
     let created = Timestamp::from_second(Timestamp::now().as_second())?;
     // The container `search` of backend `zirbana-trial-renew`, expiring an hour after it is made and renewed by traffic, with these variables.

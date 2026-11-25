@@ -1,9 +1,7 @@
-//! The supervisor driver on this computer with no command of a supervisor run: the search of a `PATH` for each unqualified program
-//! (decisions 232 and 419), and the files a change of Linux's writes and removes where no manager of its scope runs, as on a Mac, a container,
-//! or a shell with no user session (open row [195]).
-//!
-//! A Mac runs no systemd, so `/run/user/<uid>/systemd/private` is absent and a user's manager reads as not running; every path sits under a
-//! folder of the case's own in the temporary folder, removed on every path out.
+//! The supervisor driver on a Mac, which runs no systemd, so `/run/user/<uid>/systemd/private` is absent and a user's manager reads as not
+//! running: the search of a `PATH` for each unqualified program (decisions 232 and 419), and the files a change of Linux's writes and removes
+//! where no manager of its scope runs, as on a Mac, a container, or a shell with no user session (decision 239, open row [195]). The search
+//! runs as a user that is not root, since root's `access(2)` passes a file of any execute bit.
 
 #![cfg(target_os = "macos")]
 
@@ -15,19 +13,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use serde_json::json;
-use zirbana_document::{Daemon, Scope, decoded};
+use zirbana_document::Scope;
 use zirbana_drivers::supervisor::{changed, found};
 use zirbana_planner::supervisor::{Act, Change, files, prefixed, timer};
-use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Name, Os};
 
-/// The daemons of these rows of the backend `zirbana-trial-path` in `local`, as `resolved` gives them on a system.
-fn daemons(system: Os, rows: &serde_json::Value) -> io::Result<Vec<Daemon<Keep, Scope>>> {
-    let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "zirbana-trial-path", "local": { "daemons": rows } });
-    let Resources { containers: _, daemons, instances: _ } =
-        resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, system).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-    Ok(daemons)
-}
+use crate::support::{daemon, daemons};
 
 /// Each unqualified program is the first file of its name along the `PATH` that its daemon's scope runs: this user's by `access(2)`, root's by
 /// any execute bit, past a folder this user may not search, a folder of the program's name, and a file of no execute bit.
@@ -53,7 +44,7 @@ async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Resu
         { "id": "daemon:uploaded", "command": ["syncd"], "binary": { "file": "./bin/syncd" } },
         { "id": "daemon:stated", "command": [at("bin/syncd")] },
     ]);
-    let searched = found(&folders, &daemons(Os::Macos, &rows)?).await.map_err(io::Error::other);
+    let searched = found(&folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?).await.map_err(io::Error::other);
     fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o755)).await?;
     let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd").display().to_string()), ((Scope::System, "syncd".to_owned()), at("others/syncd").display().to_string())]);
     assert_eq!(searched?, want, "DESIGN [232], [419]: `PATH` {folders}");
@@ -67,8 +58,7 @@ async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Resu
 async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::Result<()> {
     let home = tempfile::Builder::new().prefix("zirbana-trial-unmanaged-").tempdir()?;
     let path = home.path();
-    let [manual] = <[_; 1]>::try_from(daemons(Os::Linux, &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?)
-        .map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
+    let manual = daemon(Os::Linux, "zirbana-trial-path", &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?;
     let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
     let writes = [("zirbana.tend", timer(Os::Linux, Scope::User, path, "1.4.2")?), ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path)?)];
     for (name, files) in &writes {

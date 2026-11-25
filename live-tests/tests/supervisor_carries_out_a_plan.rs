@@ -10,7 +10,6 @@
 #![cfg(target_os = "macos")]
 
 use core::assert_matches;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -19,11 +18,12 @@ use std::{io, thread};
 
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_document::{Daemon, Scope, decoded};
+use zirbana_document::Scope;
 use zirbana_drivers::supervisor::{changed, observed, observed_status};
 use zirbana_planner::supervisor::{Act, Change, Status, files, planned, prefixed};
-use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Name, Os};
+
+use crate::support::{daemon, daemons, settled};
 
 /// A case's home and the label of its job, booted out of each user domain when it drops, before the folder goes.
 struct Home {
@@ -43,43 +43,21 @@ impl Drop for Home {
 /// A home of a case's own, for the job of this label.
 fn home(label: &'static str) -> io::Result<Home> { Ok(Home { folder: tempfile::Builder::new().prefix("zirbana-trial-supervisor-").tempdir()?, label }) }
 
-/// The daemons of a document of a backend in `local`, as `resolved` gives them on a Mac.
-fn daemons(backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Daemon<Keep, Scope>>> {
-    let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "local": { "daemons": rows } });
-    let Resources { containers: _, daemons, instances: _ } =
-        resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-    Ok(daemons)
-}
-
 /// The one daemon these rows of a backend resolve to, and the property list `files` renders of it under a home, by its path.
 fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
-    let [daemon] = <[_; 1]>::try_from(daemons(backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
-    let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, home)?;
+    let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon(Os::Macos, backend, rows)?, home)?;
     Ok((rendered.keys().next().cloned().ok_or(io::ErrorKind::NotFound)?, rendered))
 }
 
 /// Observes the host, plans the daemons of these rows of a backend against it, and carries out each change, returning the plan.
 async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Change>> {
-    let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(backend, rows)?);
+    let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Macos, backend, rows)?);
     let (held, loaded) = observed(Os::Macos, home, &named, &environment, &wanted).await.map_err(io::Error::other)?;
     let plan = planned(Os::Macos, &prefixed(&named, &environment), home, &wanted, &held, &loaded)?;
     for change in &plan {
         changed(Os::Macos, home, change).await.map_err(io::Error::other)?;
     }
     Ok(plan)
-}
-
-/// The first status of the job that `holds` accepts, read once a second for at most ten seconds, or a failure naming the last one read.
-async fn awaited(label: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    for _ in 0..10 {
-        let status = observed_status(Os::Macos, Scope::User, label).await.map_err(io::Error::other)?;
-        if holds(&status) {
-            return Ok(status);
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    let last = observed_status(Os::Macos, Scope::User, label).await.map_err(io::Error::other)?;
-    if holds(&last) { Ok(last) } else { Err(io::Error::new(io::ErrorKind::TimedOut, format!("{label} reached no awaited status in ten seconds, last {last:?}"))) }
 }
 
 /// The user's domain as the driver takes it: `gui/<uid>` where the user owns `/dev/console`, and `user/<uid>` otherwise (decision 231).
@@ -112,13 +90,13 @@ async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its
     assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files.clone()))], "a first plan loads the job");
-    let running = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
+    let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
     assert_eq!(fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777, 0o600, "decision 239: the property list is written at mode 0600");
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a second plan of the same document changes nothing");
 
     fs_err::tokio::write(&file, b"<edited by hand>").await?;
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "decision 235: a hand edit is seen by its bytes and reloaded");
-    let reloaded = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
+    let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
     assert_ne!(reloaded, running, "the reloaded job runs as a process of its own");
     assert_eq!(fs_err::tokio::read(&file).await?, files.get(&file).cloned().unwrap_or_default(), "the reload wrote the wanted bytes back");
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "the reloaded job is as wanted");
@@ -126,7 +104,7 @@ async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its
 
     let removal = change(LABEL, Act::Remove(files.keys().cloned().collect()));
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![removal], "decision 240: a job no row wants is removed with its file");
-    assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
     assert!(!fs_err::tokio::try_exists(&file).await?, "the removed job's file is gone");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
@@ -159,15 +137,15 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
 
     let started = tokio::process::Command::new("launchctl").arg("bootstrap").arg(&domain).arg(&file).status().await?;
     assert!(started.success(), "a person starts the manual job from its list: {started}");
-    let running = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
+    let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
     fs_err::tokio::write(&file, b"<edited by hand>").await?;
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "decision 405: a started manual job is reloaded");
-    let reloaded = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
+    let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
     assert_ne!(reloaded, running, "the reloaded manual job runs as a process of its own");
     assert_eq!(overridden(LABEL).await?, None, "decision 405: neither the write nor the reload enables or disables the manual job");
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove(files.keys().cloned().collect()))], "its row's removal removes its file");
-    assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");
     assert!(!fs_err::tokio::try_exists(&file).await?, "the removed manual job's file is gone");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
@@ -183,10 +161,10 @@ async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_
     let rows = json!([{ "id": "daemon:stray", "command": ["/bin/sleep", "600"] }]);
     let (file, files) = one(path, BACKEND, &rows)?;
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files))], "a first plan loads the job");
-    assert_matches!(awaited(LABEL, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded job runs");
+    assert_matches!(settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded job runs");
     fs_err::tokio::remove_file(&file).await?;
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "decision 431: a listed job no file holds is removed");
-    assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal boots out its job");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal boots out its job");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
 }
@@ -209,7 +187,7 @@ async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_remov
     let uploaded = |act| Change { name: LABEL.to_owned(), scope: Scope::User, act, upload: Some((copy.clone(), source.clone())) };
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(Act::Load(files.clone()))], "a first plan loads the job with its upload");
-    let running = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
+    let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
     assert_eq!(
         (fs_err::tokio::read(&copy).await?, fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777),
         (b"#!/bin/sh\nexec /bin/sleep 600\n".to_vec(), 0o755),
@@ -219,12 +197,12 @@ async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_remov
 
     fs_err::tokio::write(&source, b"#!/bin/sh\n# the next release\nexec /bin/sleep 600\n").await?;
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(Act::Reload(files.clone()))], "a changed source reloads the job with its upload");
-    let reloaded = awaited(LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
+    let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
     assert_ne!(reloaded, running, "the reloaded job runs the new copy as a process of its own");
     assert_eq!(fs_err::tokio::read(&copy).await?, b"#!/bin/sh\n# the next release\nexec /bin/sleep 600\n".to_vec(), "the copy holds the new source's bytes");
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove(files.keys().cloned().collect()))], "its row's removal removes its job");
-    assert_eq!(awaited(LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
     assert!(!fs_err::tokio::try_exists(&folder).await?, "decision 241: the removal takes its folder of uploads with it");
     Ok(())
 }

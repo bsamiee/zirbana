@@ -11,14 +11,11 @@
 //! and each case removes every container and network of its project before it asserts. The case that pulls by tag removes `TAG` before and
 //! after it, and the case of an image with no tag removes every image of its repository before and after it.
 
-#![feature(exit_status_error)]
-
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
 use std::process::Stdio;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, RestartPolicyNameEnum};
@@ -32,6 +29,8 @@ use zirbana_executor::applied;
 use zirbana_planner::docker::{Change, HeldError, Image, Route, Steps, planned, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
+
+use crate::support::socket;
 
 /// An image pinned by digest, which `plan` reads with no registry.
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
@@ -67,13 +66,6 @@ async fn cli(arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
     output.status.exit_ok().map_err(io::Error::other)?;
     String::from_utf8(output.stdout).map_err(io::Error::other)
-}
-
-/// The socket of the daemon the `docker` program reaches.
-async fn socket() -> io::Result<PathBuf> {
-    let host = cli(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
-    let host = host.trim_end();
-    Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
 /// A document of backend `zirbana-trial-<case>` whose `local` holds these containers.

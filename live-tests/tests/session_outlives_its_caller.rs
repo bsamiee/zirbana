@@ -27,7 +27,6 @@ use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, NetworkCreateRequest, VolumeCreateRequest};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RemoveVolumeOptions};
-use cargo_metadata::Message;
 use cargo_metadata::camino::Utf8PathBuf;
 use futures::TryStreamExt as _;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
@@ -41,6 +40,8 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{ENGINE, SESSION};
 use zirbana_planner::tend::listed;
 use zirbana_types::Os;
+
+use crate::support::{built, socket};
 
 /// The answer `attach` prints to its hold, whose result is the label it holds.
 #[derive(Debug, Deserialize)]
@@ -63,25 +64,6 @@ enum Untried {
 
 /// A failure naming what ran and what it wrote to its error stream.
 fn failed(what: &str, output: &Output) -> io::Error { io::Error::other(format!("{what} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))) }
-
-/// The engine as Cargo builds it for this workspace's tests, beside the socket of the daemon the `docker` program reaches.
-async fn engine() -> io::Result<(Utf8PathBuf, PathBuf)> {
-    let context = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
-    context.status.success().ok_or_else(|| failed("docker context inspect", &context))?;
-    let host = str::from_utf8(&context.stdout).map_err(io::Error::other)?.trim_end();
-    let socket = PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?);
-    let cargo =
-        Command::new(env!("CARGO")).args(["build", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
-    cargo.status.success().ok_or_else(|| failed("cargo build of the engine", &cargo))?;
-    let built = Message::parse_stream(cargo.stdout.as_slice()).map(|message| {
-        message.map(|message| match message {
-            Message::CompilerArtifact(artifact) if artifact.target.name == "zirbana" => artifact.executable,
-            _ => None,
-        })
-    });
-    let engine = built.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().next_back().ok_or_else(|| io::Error::other("cargo named no engine it built"))?;
-    Ok((engine, socket))
-}
 
 /// A home of its own whose engine folder's endpoint links to `socket`, and that folder.
 async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
@@ -174,7 +156,7 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
             }
         }
     }
-    let (engine, socket) = engine().await?;
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;
@@ -234,7 +216,7 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
 #[tokio::test]
 async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried> {
     const NAME: &str = "zirbana-trial-session-tend";
-    let (engine, socket) = engine().await?;
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;

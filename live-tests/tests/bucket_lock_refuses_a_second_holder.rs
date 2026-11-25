@@ -12,7 +12,7 @@
 //! 2. Sets `BACKBLAZE_ACCESS_KEY_ID`, `BACKBLAZE_SECRET_ACCESS_KEY`, `BACKBLAZE_S3_ENDPOINT` (the account's `s3ApiUrl`, such as
 //!    `https://s3.us-east-005.backblazeb2.com`), and `BACKBLAZE_BUCKET`, and `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`
 //!    (`https://<account>.r2.cloudflarestorage.com`), and `R2_BUCKET`
-//! 3. Runs `cargo nextest run -P live -E 'binary_id(zirbana-live-tests::bucket_lock_refuses_a_second_holder)'`
+//! 3. Runs `cargo nextest run -P live -p zirbana-live-tests -E 'test(/^bucket_lock_refuses_a_second_holder::/)'`
 //! 4. Removes each bucket
 //!
 //! DigitalOcean Spaces is untried: it takes a Spaces key and its endpoint `https://<region>.digitaloceanspaces.com`, and its `PutObject`

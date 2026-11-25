@@ -10,8 +10,7 @@
 //! `shares`, a share `secrets` alone, its database's comment holding its folder's hash (decision 462), and no version; and the structure hash
 //! joins its pieces each behind its length as eight big-endian bytes.
 //!
-//! Tested in `live-tests/tests/store_keeps_a_record.rs`: a second command in a process of its own waiting on the lock, and a record lost while
-//! Docker holds a volume. Owed elsewhere: a fixture's credentials, which are never kept
+//! Owed elsewhere: a fixture's credentials, which are never kept
 //! (decision 286); the passwords of a database share's roles, held by `tests/src/shares.rs`; and the record on the disk after a crash, which a
 //! read-back cannot show (row 188 of `STANDARD.md` section 08).
 
@@ -216,6 +215,17 @@ fn a_record_the_engine_cannot_read_is_refused_naming_its_file_and_is_left_as_it_
     let refused = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())));
     assert_matches!(&refused, Err(StoreError::Unread { file: named, source: _ }) if *named == file, "decision 455: a record the engine would drop on its next write");
     assert_eq!(fs_err::read(&file)?, CUT, "a refused record left as it was");
+    Ok(())
+}
+
+#[test]
+fn a_change_its_command_refuses_writes_no_record() -> Result<(), Failure> {
+    let (runtime, folder, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
+    let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: volume("postgres") }];
+    let refused = runtime.block_on(updated(folder.path(), &backend, move |_| Err(StoreError::Lost(lost))));
+    let [file, _] = files(folder.path(), &backend);
+    assert_matches!(refused, Err(StoreError::Lost(_)), "decision 456: the change's refusal is the command's");
+    assert!(!fs_err::exists(&file)?, "decision 455: a refused change writes no record");
     Ok(())
 }
 

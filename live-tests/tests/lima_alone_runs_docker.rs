@@ -1,62 +1,57 @@
-//! The claim of DEC2 of the audit of Docker access: Lima alone, with no Colima and no `docker` client on the Mac, runs the engine's Docker on a
-//! Mac, at the release the engine pins through Docker's install script (decision 203), at a size stated in bytes, and loses nothing the engine
-//! reads of Colima (decisions 205 to 210, 413 to 416, 426, 427, 429, and 440).
+//! The claim of DEC2 of the audit of Docker access, past what the engine's own guest case of `guest_starts_under_its_home.rs` holds: a guest
+//! raised to another release and resized by its file keeps what it held, Lima refuses a memory of no whole MiB and keeps no lock a second start
+//! waits on, the guest outlives its launchd agent under each way that agent starts it (trial [18]), and a home passes Lima's socket check by
+//! its length (decisions 205 to 210, 413 to 416, 426, 427, 429, and 440).
 //!
 //! Each case fetches `limactl` at its pin through the engine's own fetch into the engine's folder of a home of its own, `zirbana-trial-lima-...`
 //! under `/tmp`, since Lima refuses a socket path past 104 bytes, with `LIMA_HOME` at `lima/` of that folder, and Docker's install script at its
 //! pin with its SHA-256 checked. Its guest is `zirbana-trial-lima` at 2 processors and 2 GiB, on Debian 13 as the engine's file names it, kept
-//! in Lima's cache under `~/Library/Caches/lima` once fetched, save Lima's own template's case on Ubuntu 26.10's server image and the cases of
-//! smaller images, whose `HOME` for Lima is the case's home, so their images arrive cold into a cache of their own. Every command names that home, the guest is deleted on every path out,
+//! in Lima's cache under `~/Library/Caches/lima` once fetched. Every command names that home, the guest is deleted on every path out,
 //! and each launchd case's agent, `zirbana.zirbana-trial-lima.local.lima`, is booted out first, its property list in that home and never in
 //! `~/Library/LaunchAgents`, so the Mac's own Colima, Lima, Docker settings, and launchd jobs stay as they were. The cases run one at a time,
 //! each printing the time of each step.
 //!
-//! The guest's file is the engine's own, `file` of the planner, with another release or other images where a case names them: Lima's `data`
+//! The guest's file is the engine's own, `file` of the planner, with another release where a case names one: Lima's `data`
 //! provision places the script the engine fetched, a `system` provision runs it at the release `param.release` names on each boot where Docker's
 //! package is at another, `docker.socket` is owned by the guest's user as Lima's `docker-rootful` template owns it, and Docker's socket is
 //! forwarded to `sock/docker.sock` of the guest's folder.
 
 #![cfg(target_os = "macos")]
 
-use core::net::{IpAddr, Ipv4Addr};
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
-use core::{assert_matches, iter};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::{env, thread};
 
 use bollard::Docker;
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding, SystemVersion, VolumeCreateRequest};
-use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions};
+use bollard::models::{SystemVersion, VolumeCreateRequest};
+use bollard::query_parameters::CreateImageOptions;
 use futures::TryStreamExt as _;
-use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
-use zirbana_document::{Daemon, Scope, decoded};
+use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, fetched, installed};
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::guest::{file, pinned};
 use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
-use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Name, Os, Size};
+
+use crate::support::{awaited, daemon};
 
 /// The guest, and the backend of the launchd cases' agent.
 const GUEST: &str = "zirbana-trial-lima";
 
 /// The `PATH` a caller passes, holding no Lima and no Docker, and launchd's own search path (decision 232).
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-
-/// An image pinned by digest, whose `busybox` serves a folder over HTTP.
-const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 /// What `limactl list --json` prints of the guest, its sizes in bytes as its file states them (`pkg/store/instance.go:130-138` at v2.3.0).
 #[derive(Debug, Deserialize)]
@@ -67,27 +62,10 @@ struct Listed {
     /// Absent where no host agent runs, since Lima writes it under `omitempty`.
     #[serde(rename = "hostAgentPID", default)]
     host_agent: Option<u32>,
-    config: Config,
-}
-
-/// The guest's file as Lima merged it.
-#[derive(Debug, Deserialize)]
-struct Config {
-    #[serde(default)]
-    mounts: Vec<Value>,
-}
-
-/// Where Lima keeps the images it fetched.
-#[derive(Debug, Clone, Copy)]
-enum Cache {
-    /// `~/Library/Caches/lima` of the Mac's user, which holds Ubuntu 26.10's server image already.
-    Shared,
-    /// `Library/Caches/lima` of the case's home, Lima reading `HOME` for it (`pkg/downloader/downloader.go:84-100`), so each image arrives cold.
-    Own,
 }
 
 /// A home of the case's own, whose guest is deleted when dropped.
-struct Home(TempDir, Cache);
+struct Home(TempDir);
 
 impl Home {
     fn folder(&self) -> PathBuf { self.0.path().join(".zirbana") }
@@ -100,9 +78,6 @@ impl Home {
     where I: IntoIterator<Item: AsRef<OsStr>> {
         let mut command = Command::new(self.folder().join("bin/limactl"));
         command.args(arguments).env("LIMA_HOME", self.folder().join("lima")).env("PATH", PATH).stdin(Stdio::null());
-        if matches!(self.1, Cache::Own) {
-            command.env("HOME", self.0.path());
-        }
         command
     }
 
@@ -131,30 +106,11 @@ impl Home {
         fs_err::read_to_string(script.path())
     }
 
-    /// Writes `instance` as the guest's file and runs `limactl <verb>` of it, `start` returning once Lima reads the guest ready.
-    fn made(&self, verb: &str, instance: &Value) -> io::Result<()> {
+    /// Writes the engine's own file holding `script` as the guest's and creates the guest of it, stopped.
+    fn made(&self, script: &str) -> io::Result<()> {
         let file = self.0.path().join(format!("{GUEST}.yaml"));
-        fs_err::write(&file, instance.to_string())?;
-        self.ran([OsStr::new(verb), OsStr::new("--name"), OsStr::new(GUEST), OsStr::new("--tty=false"), file.as_os_str()]).map(drop)
-    }
-
-    /// Makes and starts the guest from the engine's own file of 2 processors and 2 GiB holding `script`, read from standard input as the driver
-    /// hands it to `limactl`, and returns its Docker once it answers.
-    fn engine_made(&self, runtime: &Runtime, script: &str) -> io::Result<(Docker, SystemVersion)> {
-        let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
-        let mut child = self.limactl(["start", "--name", GUEST, "--tty=false", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
-        if let Some(mut input) = child.stdin.take() {
-            input.write_all(file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script).as_bytes())?;
-        }
-        let made = child.wait_with_output()?;
-        made.status.success().ok_or_else(|| io::Error::other(format!("`limactl start -` exited {}: {}", made.status, String::from_utf8_lossy(&made.stderr))))?;
-        self.answered(runtime, 120)
-    }
-
-    /// What a command of the guest's Docker printed to both its streams, beside its exit code, as the guest's user runs it.
-    fn docker(&self, arguments: &[&str]) -> io::Result<(Option<i32>, String)> {
-        let ran = self.limactl(iter::chain(["shell", "--workdir", "/", GUEST, "docker"], arguments.iter().copied())).output()?;
-        Ok((ran.status.code(), format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr))))
+        fs_err::write(&file, engine_file(script))?;
+        self.ran([OsStr::new("create"), OsStr::new("--name"), OsStr::new(GUEST), OsStr::new("--tty=false"), file.as_os_str()]).map(drop)
     }
 
     /// The guest's Docker at the forwarded socket through the engine's own client, once it answers a version, within `seconds`.
@@ -202,14 +158,7 @@ impl Agent {
     fn bootstrapped(&self, home: &Home, arguments: &[&str], keep: &Value) -> io::Result<()> {
         let command = iter::once(home.folder().join("bin/limactl").display().to_string()).chain(arguments.iter().map(|word| (*word).to_owned())).collect::<Vec<_>>();
         let variables = BTreeMap::from([("LIMA_HOME", home.folder().join("lima").display().to_string()), ("PATH", PATH.to_owned())]);
-        let document = json!({
-            "schema": env!("CARGO_PKG_VERSION"),
-            "backend": GUEST,
-            "local": { "daemons": [{ "id": "daemon:lima", "command": command, "env": variables, "scope": "user", "keep": keep }] },
-        });
-        let Resources { containers: _, daemons, instances: _ } =
-            resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-        let [daemon]: [Daemon<Keep, Scope>; 1] = daemons.try_into().map_err(|daemons: Vec<_>| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
+        let daemon = daemon(Os::Macos, GUEST, &json!([{ "id": "daemon:lima", "command": command, "env": variables, "scope": "user", "keep": keep }]))?;
         let prefix = prefixed(&Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
         let rendered = files(Os::Macos, &prefix, &daemon, home.0.path())?;
         fs_err::write(&self.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?)?;
@@ -244,189 +193,19 @@ fn printed(command: &mut Command) -> io::Result<String> {
     }
 }
 
-/// The first reading that `holds` accepts, read once a second for at most `seconds`, or the last reading where none does.
-fn awaited<T>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
-    let mut last = read()?;
-    for _ in 0..seconds {
-        if holds(&last) {
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-        last = read()?;
-    }
-    Ok(last)
-}
-
-/// The case's runtime, its home with Lima's cache where `cache` puts it, and the instant it began.
-fn begun(cache: Cache) -> io::Result<(Runtime, Home, Instant)> {
+/// The case's runtime, its home, and the instant it began.
+fn begun() -> io::Result<(Runtime, Home, Instant)> {
     let home = tempfile::Builder::new().prefix("zirbana-trial-lima-").tempdir_in("/tmp")?;
-    Ok((Builder::new_current_thread().enable_all().build()?, Home(home, cache), Instant::now()))
+    Ok((Builder::new_current_thread().enable_all().build()?, Home(home), Instant::now()))
 }
 
 /// Writes one step of the case and the seconds since it began.
 fn logged(began: Instant, step: &str) -> io::Result<()> { writeln!(io::stdout(), "{step} by {:.1} s", began.elapsed().as_secs_f64()) }
 
-/// The engine's own file of the guest at 2 processors and 2 GiB holding `script`, as JSON, which Lima reads as YAML, with `release` in place of
-/// the release the engine pins and `images` in place of Debian 13's where a case names them, of which Lima boots the first of this
-/// architecture (`pkg/limatmpl/embed.go:201-249` at v2.3.0).
-fn engine_written(script: &str, release: &str, images: Option<Value>) -> io::Result<Value> {
+/// The engine's own file of the guest at 2 processors and 2 GiB holding `script`, which Lima reads as YAML.
+fn engine_file(script: &str) -> String {
     let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
-    let text = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script);
-    let mut written: Value = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text)).map_err(io::Error::other)?;
-    for (pointer, value) in [("/param/release", Some(Value::from(release))), ("/images", images)] {
-        if let (Some(held), Some(value)) = (written.pointer_mut(pointer), value) {
-            *held = value;
-        }
-    }
-    Ok(written)
-}
-
-/// Starts a container serving `marker` on port 80, published on a port the Mac holds free, and returns that port.
-fn published(runtime: &Runtime, docker: &Docker, marker: &str) -> io::Result<u16> {
-    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-    let body = ContainerCreateBody {
-        image: Some(IMAGE.to_owned()),
-        cmd: Some(["sh", "-c", &format!("mkdir /www && echo '{marker}' > /www/index.html && exec httpd -f -p 80 -h /www")].map(str::to_owned).into()),
-        exposed_ports: Some(vec!["80/tcp".to_owned()]),
-        host_config: Some(HostConfig {
-            port_bindings: Some(HashMap::from([("80/tcp".to_owned(), Some(vec![PortBinding { host_ip: None, host_port: Some(port.to_string()) }]))])),
-            ..HostConfig::default()
-        }),
-        ..ContainerCreateBody::default()
-    };
-    runtime
-        .block_on(async {
-            docker.create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-            docker.create_container(Some(CreateContainerOptions { name: Some("zirbana-trial-lima-web".to_owned()), ..CreateContainerOptions::default() }), body).await?;
-            docker.start_container("zirbana-trial-lima-web", None).await
-        })
-        .map_err(io::Error::other)?;
-    Ok(port)
-}
-
-/// What the Mac reads at `address` and `port`, empty where Lima's forward is not yet in place or closes the connection.
-fn page(address: IpAddr, port: u16) -> io::Result<String> {
-    let read = TcpStream::connect((address, port)).and_then(|mut stream| {
-        stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
-        let mut page = String::new();
-        stream.read_to_string(&mut page).map(|_| page)
-    });
-    read.or_else(|error| if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) { Ok(String::new()) } else { Err(error) })
-}
-
-#[test]
-fn the_engine_s_file_installs_the_pinned_release_through_the_pinned_script_on_debian_13() -> io::Result<()> {
-    let (runtime, home, began) = begun(Cache::Shared)?;
-    let script = home.prepared(&runtime)?;
-    logged(began, "fetched")?;
-    let (_, version) = home.engine_made(&runtime, &script)?;
-    let system = home.ran(["shell", "--workdir", "/", GUEST, "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?;
-    logged(began, &format!("{} answered at Docker {} and API {}", system.trim_end(), version.version.as_deref().unwrap_or("unnamed"), version.api_version.as_deref().unwrap_or("unnamed")))?;
-    let listed = home.listed()?;
-    assert_eq!(
-        (version.version.as_deref(), system.trim_end(), (listed.cpus, listed.memory), listed.config.mounts.len()),
-        (Some(RELEASE), "Debian GNU/Linux 13 (trixie)", (2, 2 << 30), 0),
-        "decisions 203 and 207: Docker {RELEASE} by the script at its pinned commit, on Debian 13 at the size the file states, with no mount"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_container_reaches_a_listener_on_the_mac_at_host_docker_internal() -> io::Result<()> {
-    const MARKER: &str = "zirbana-trial-lima listens on the Mac";
-    let (runtime, home, began) = begun(Cache::Shared)?;
-    let script = home.prepared(&runtime)?;
-    home.engine_made(&runtime, &script)?;
-    logged(began, "made from the engine's file")?;
-    // A listener on the Mac at each address, answering one request with its marker while a container asks `host.docker.internal` for it.
-    let reached = |address: Ipv4Addr| -> io::Result<(Option<i32>, String, bool)> {
-        let listener = TcpListener::bind((address, 0))?;
-        listener.set_nonblocking(true)?;
-        let url = format!("http://host.docker.internal:{}/", listener.local_addr()?.port());
-        let mut asking =
-            home.limactl(["shell", "--workdir", "/", GUEST, "docker", "run", "--rm", IMAGE, "wget", "-q", "-O", "-", "-T", "20", &url]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let mut answered = false;
-        while asking.try_wait()?.is_none() {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    stream.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len()).as_bytes())?;
-                    answered = true;
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
-                Err(error) => return Err(error),
-            }
-        }
-        let asked = asking.wait_with_output()?;
-        Ok((asked.status.code(), format!("{}{}", String::from_utf8_lossy(&asked.stdout), String::from_utf8_lossy(&asked.stderr)), answered))
-    };
-    let (everywhere, loopback) = (reached(Ipv4Addr::UNSPECIFIED)?, reached(Ipv4Addr::LOCALHOST)?);
-    logged(began, &format!("a listener on 0.0.0.0 gave {everywhere:?}, and one on 127.0.0.1 gave {loopback:?}"))?;
-    assert_eq!(
-        (everywhere.0, everywhere.1.contains(MARKER), everywhere.2),
-        (Some(0), true, true),
-        "decision 256: `hostResolver.hosts` maps `host.docker.internal` to `host.lima.internal`, which reaches an app on the Mac bound to 0.0.0.0"
-    );
-    Ok(())
-}
-
-#[test]
-fn an_amd64_image_says_what_it_prints_in_a_guest_with_rosetta_off() -> io::Result<()> {
-    let (runtime, home, began) = begun(Cache::Shared)?;
-    let script = home.prepared(&runtime)?;
-    home.engine_made(&runtime, &script)?;
-    let (native, _) = home.docker(&["run", "--rm", IMAGE, "uname", "-m"])?;
-    let (exit, said) = home.docker(&["run", "--rm", "--platform", "linux/amd64", IMAGE, "uname", "-m"])?;
-    let handlers = home.ran(["shell", "--workdir", "/", GUEST, "sh", "-c", "ls /proc/sys/fs/binfmt_misc"])?;
-    logged(
-        began,
-        &format!("the native image exited {native:?}, the amd64 one exited {exit:?} and printed:\n{said}\nhandlers registered: {}", handlers.split_whitespace().collect::<Vec<_>>().join(" ")),
-    )?;
-    assert_eq!(
-        (native, exit != Some(0), said.contains("exec format error"), handlers.contains("rosetta") || handlers.contains("qemu")),
-        (Some(0), true, true, false),
-        "decision 516: with Rosetta off and no emulator an amd64 program fails as the kernel refuses its format, where the guest's own runs"
-    );
-    Ok(())
-}
-
-#[test]
-fn lima_s_own_docker_template_answers_the_engine_with_the_release_docker_serves_that_day() -> io::Result<()> {
-    let (runtime, home, began) = begun(Cache::Shared)?;
-    home.prepared(&runtime)?;
-    logged(began, "fetched")?;
-    // Lima's own template on Ubuntu 26.10's server cloud image, 976734208 bytes, which Lima's cache on this Mac already holds: its provision runs
-    // `curl -fsSL https://get.docker.com | sh` with no release.
-    let template = json!({ "base": ["template:_images/ubuntu-26.10", "template:docker-rootful"], "cpus": 2, "memory": (2_u64 << 30).to_string() });
-    home.made("start", &template)?;
-    logged(began, "started by Lima's docker-rootful template")?;
-    let (_, version) = home.answered(&runtime, 60)?;
-    logged(began, &format!("Docker {} at API {} answered", version.version.as_deref().unwrap_or("unnamed"), version.api_version.as_deref().unwrap_or("unnamed")))?;
-    let listed = home.listed()?;
-    assert_eq!((listed.status.as_str(), listed.cpus, listed.memory), ("Running", 2, 2 << 30), "the template's guest at the size its file states");
-    assert_matches!(version.version, Some(_), "Docker names its release at the forwarded socket");
-    Ok(())
-}
-
-#[test]
-fn the_pinned_release_answers_the_engine_and_a_published_port_answers_on_the_mac() -> io::Result<()> {
-    const MARKER: &str = "zirbana-trial-lima serves";
-    let (runtime, home, began) = begun(Cache::Shared)?;
-    let script = home.prepared(&runtime)?;
-    logged(began, "fetched")?;
-    home.made("start", &engine_written(&script, RELEASE, None)?)?;
-    logged(began, "started by the engine's file")?;
-    let (docker, version) = home.answered(&runtime, 60)?;
-    logged(began, &format!("Docker {} at API {} answered", version.version.as_deref().unwrap_or("unnamed"), version.api_version.as_deref().unwrap_or("unnamed")))?;
-    assert_eq!(version.version.as_deref(), Some(RELEASE), "decision 203: the release the engine pins, through the engine's client at API 1.53");
-    let listed = home.listed()?;
-    assert_eq!((listed.status.as_str(), listed.config.mounts.len()), ("Running", 0), "no folder of the Mac mounted, as `--mount none` gives under Colima");
-    // A published port, reached from the Mac at `127.0.0.1` as Colima's forward reaches one (`docs/research/reachability.md` section 02).
-    let port = published(&runtime, &docker, MARKER)?;
-    let served = awaited(30, || page(IpAddr::V4(Ipv4Addr::LOCALHOST), port), |page| page.contains(MARKER))?;
-    logged(began, &format!("port {port} answered on the Mac"))?;
-    assert!(served.contains(MARKER), "the published port answers at 127.0.0.1:{port} on the Mac: {served:?}");
-    Ok(())
+    file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script)
 }
 
 #[test]
@@ -436,9 +215,13 @@ fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Re
     const OLDER: &str = "29.9.3";
     /// The volume made before a change of the guest, read after it.
     const KEPT: &str = "zirbana-trial-lima-kept";
-    let (runtime, home, began) = begun(Cache::Shared)?;
+    /// An image pinned by digest, pulled before a change of the guest and read after it.
+    const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+    let (runtime, home, began) = begun()?;
     let script = home.prepared(&runtime)?;
-    home.made("start", &engine_written(&script, OLDER, None)?)?;
+    home.made(&script)?;
+    home.ran(["edit", "--tty=false", "--set", &format!(".param.release = \"{OLDER}\""), GUEST])?;
+    home.ran(["start", "--tty=false", GUEST])?;
     let (docker, version) = home.answered(&runtime, 60)?;
     logged(began, &format!("started at Docker {}", version.version.as_deref().unwrap_or("unnamed")))?;
     assert_eq!(version.version.as_deref(), Some(OLDER), "a guest whose file names an older release runs it, and answers the engine's API 1.53");
@@ -482,9 +265,9 @@ fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Re
 
 #[test]
 fn two_starts_at_once_leave_one_host_agent_and_one_start_that_does_not_end_well() -> io::Result<()> {
-    let (runtime, home, began) = begun(Cache::Shared)?;
+    let (runtime, home, began) = begun()?;
     let script = home.prepared(&runtime)?;
-    home.made("create", &engine_written(&script, RELEASE, None)?)?;
+    home.made(&script)?;
     let starting = || home.limactl(["start", "--tty=false", GUEST]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
     let mut starts: [Child; 2] = [starting()?, starting()?];
     let running = awaited(600, || home.listed(), |listed| listed.status == "Running")?;
@@ -519,9 +302,9 @@ fn two_starts_at_once_leave_one_host_agent_and_one_start_that_does_not_end_well(
 
 #[test]
 fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
-    let (runtime, home, began) = begun(Cache::Shared)?;
+    let (runtime, home, began) = begun()?;
     let script = home.prepared(&runtime)?;
-    home.made("create", &engine_written(&script, RELEASE, None)?)?;
+    home.made(&script)?;
     let agent = Agent::new(&home)?;
     logged(began, "fetched and created")?;
     // `limactl start --foreground` runs Lima's host agent in the agent's own process (`pkg/instance/start_unix.go:20-50` at v2.3.0).
@@ -571,9 +354,9 @@ fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
 
 #[test]
 fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned_stop_shuts_it_down_in_order() -> io::Result<()> {
-    let (runtime, home, began) = begun(Cache::Shared)?;
+    let (runtime, home, began) = begun()?;
     let script = home.prepared(&runtime)?;
-    home.made("create", &engine_written(&script, RELEASE, None)?)?;
+    home.made(&script)?;
     let agent = Agent::new(&home)?;
     // `limactl start` with no `--foreground` starts the host agent under `Setpgid` and no new session, and returns once the guest is ready
     // (`pkg/instance/start.go:298-317`, `pkg/executil/opts_others.go:12-15`), so the host agent holds a process group of its own, which launchd's
@@ -656,55 +439,6 @@ fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned
     Ok(())
 }
 
-#[rstest]
-// Ubuntu 26.10's minimal cloud image as Lima 2.3.0's `_images/ubuntu-26.10` pins it, a template of images alone.
-#[case::ubuntu_26_10_minimal(
-    Some(json!([{
-        "location": "https://cloud-images.ubuntu.com/minimal/releases/stonking/release-20261019/ubuntu-26.10-minimal-cloudimg-arm64.img",
-        "arch": "aarch64",
-        "digest": "sha256:f3590bd748db86b9e4fa298fef266105d06eea7e78d63f1a653cd458681f9bfc",
-    }]))
-)]
-// Ubuntu 26.04's minimal cloud image, as `_images/ubuntu-26.04` pins it, the release `docker-rootful`'s `ubuntu-lts` names.
-#[case::ubuntu_26_04_minimal(
-    Some(json!([{
-        "location": "https://cloud-images.ubuntu.com/minimal/releases/resolute/release-20261105/ubuntu-26.04-minimal-cloudimg-arm64.img",
-        "arch": "aarch64",
-        "digest": "sha256:750d9f0c077e64734b664d357859d1de97c29d07fa126ac602ce9a939c94eac7",
-    }]))
-)]
-// Debian 13's `genericcloud` image, the engine's own (decision 207).
-#[case::debian_13_genericcloud(None)]
-#[test]
-fn a_smaller_image_gives_the_pinned_release_with_its_ports_on_loopback_alone(#[case] images: Option<Value>) -> io::Result<()> {
-    const MARKER: &str = "zirbana-trial-lima serves";
-    let (runtime, home, began) = begun(Cache::Own)?;
-    let script = home.prepared(&runtime)?;
-    home.made("start", &engine_written(&script, RELEASE, images)?)?;
-    let (docker, version) = home.answered(&runtime, 120)?;
-    let system = home.ran(["shell", "--workdir", "/", GUEST, "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?;
-    // The bytes Lima fetched into the home's own cache, each image's file `data` (`pkg/downloader/downloader.go`).
-    let fetched = fs_err::read_dir(home.0.path().join("Library/Caches/lima/download/by-url-sha256"))?
-        .map(|entry| entry.and_then(|entry| fs_err::metadata(entry.path().join("data"))).map(|metadata| metadata.len()))
-        .sum::<io::Result<u64>>()?;
-    logged(began, &format!("{} from {fetched} bytes fetched answered at Docker {}", system.trim_end(), version.version.as_deref().unwrap_or("unnamed")))?;
-    let listed = home.listed()?;
-    let port = published(&runtime, &docker, MARKER)?;
-    let served = awaited(30, || page(IpAddr::V4(Ipv4Addr::LOCALHOST), port), |page| page.contains(MARKER))?;
-    // The Mac's own address on its network, the one its route to an outside address leaves from, where Lima forwards no port: its rules name
-    // `127.0.0.1` unless a file states a `hostIP` (`templates/default.yaml:540-590`).
-    let outward = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| socket.connect(("192.0.2.1", 9)).and_then(|()| socket.local_addr()))?.ip();
-    let elsewhere = page(outward, port)?;
-    logged(began, &format!("port {port} answered on 127.0.0.1, and on {outward} read {:?}", elsewhere.len()))?;
-    assert_eq!(
-        (version.version.as_deref(), listed.config.mounts.len(), served.contains(MARKER), elsewhere.is_empty()),
-        (Some(RELEASE), 0, true, true),
-        "{}: the pinned release, no mount, and a published port on the Mac's loopback alone",
-        system.trim_end()
-    );
-    Ok(())
-}
-
 #[test]
 fn a_home_passes_lima_s_socket_check_by_the_length_of_its_guest_s_folder() -> io::Result<()> {
     /// Where `LIMA_HOME` sits.
@@ -717,10 +451,10 @@ fn a_home_passes_lima_s_socket_check_by_the_length_of_its_guest_s_folder() -> io
         /// A short link to `<home>/.zirbana/lima`.
         Linked,
     }
-    let (runtime, tools, _) = begun(Cache::Shared)?;
+    let (runtime, tools, _) = begun()?;
     let script = tools.prepared(&runtime)?;
     let file = tools.0.path().join("guest.yaml");
-    fs_err::write(&file, engine_written(&script, RELEASE, None)?.to_string())?;
+    fs_err::write(&file, engine_file(&script))?;
     let room = tempfile::Builder::new().prefix("zl").tempdir_in("/private/tmp")?;
     // A home of exactly `length` bytes: a folder under `room` padded with `x`.
     let home = |length: usize| {

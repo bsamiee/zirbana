@@ -2,30 +2,29 @@
 //! Docker's install script at their pins with each SHA-256 checked into its own folder, and again once a pin changes or the program is removed, a
 //! second command waits on the first one's lock of `lima/start.lock`, a guest is seen as never made or as Lima lists it with nothing made or
 //! fetched, and the engine makes its guest from its own file at the size the planner states, restarts it at another, and starts it once stopped.
-//! What `file`, `guest`, and `steps` give is tested with no program in `tests/src/guest.rs`.
+//! The guest it makes runs Debian 13 with no folder of the Mac mounted, refuses an amd64 program with no emulator, reaches the Mac at
+//! `host.docker.internal`, and publishes a port on the Mac's loopback alone (decisions 207, 256, and 516, and the claim of DEC2 of the audit of
+//! Docker access). What `file`, `guest`, and `steps` give is tested with no program in `tests/src/guest.rs`.
 //!
-//! The observation and step cases run a stand-in `limactl`, a shell script that records what it was run with. The guest case runs the real
+//! Its cases of a stand-in `limactl`, a shell script that records what it was run with, and of the lock alone sit in `here.rs`. The guest case runs the real
 //! `limactl` under a home of its own, a temporary folder under `/tmp`, since Lima refuses a socket path past 104 bytes, so the guest `zirbana`
 //! sits under `<home>/.zirbana/lima` and nowhere else, and it runs at 2 processors and 2 GiB, then 1 processor and 1.5 GiB. Lima keeps the image
 //! it fetches in the Mac's own `~/Library/Caches/lima`, as the engine's guest does. The case deletes that guest on every path out, and it leaves
 //! the Mac's own Colima, Lima, and Docker settings as it found them, since every command it runs names that home.
 
-#![feature(exit_status_error)]
-
-use core::assert_matches;
+use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use core::time::Duration;
+use core::{assert_matches, iter};
 use std::ffi::OsStr;
-use std::fs::Permissions;
-use std::io::{self, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::process::{Command, ExitStatusError, Output, Stdio};
 use std::{env, thread};
 
 use bollard::models::VolumeCreateRequest;
 use nonempty_collections::nev;
-use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
 use zirbana_document::Docker;
@@ -33,8 +32,10 @@ use zirbana_drivers::docker::guest::{Unmet, carried, locked, observed, prepared}
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, Unfetched, installed};
 use zirbana_planner::access::{RELEASE, endpoint};
-use zirbana_planner::guest::{Guest, LISTED, Unplanned, file, guest, pinned, steps};
+use zirbana_planner::guest::{Guest, Unplanned, file, guest, pinned};
 use zirbana_types::{Os, Size};
+
+use crate::support::awaited;
 
 /// The `PATH` a caller passes, holding no Lima, so the engine's `bin/` alone gives `limactl`.
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -56,134 +57,6 @@ enum Unseen {
     Elapsed(#[from] time::error::Elapsed),
     #[error(transparent)]
     Io(#[from] io::Error),
-}
-
-/// `docker` of `local` stating these processors and bytes.
-fn sized(cpus: u16, memory: u64) -> Docker { Docker { cpus: NonZero::new(cpus), memory: NonZero::new(memory).map(Size), start: None } }
-
-/// The engine's folder under `home`, Lima's home and the guest's folder made in it, and a stand-in `limactl` that runs `script`.
-fn stood_in(home: &Path, script: &str) -> io::Result<PathBuf> {
-    let folder = home.join(".zirbana");
-    fs_err::create_dir_all(folder.join("lima/zirbana"))?;
-    fs_err::create_dir_all(folder.join("bin"))?;
-    fs_err::write(folder.join("bin/limactl"), format!("#!/bin/sh\n{script}\n"))?;
-    fs_err::set_permissions(folder.join("bin/limactl"), Permissions::from_mode(0o755))?;
-    Ok(folder)
-}
-
-#[tokio::test]
-async fn a_second_command_waits_on_the_first_ones_lock() -> Result<(), Unseen> {
-    let folder = TempDir::new_in("/tmp")?;
-    let first = locked(folder.path()).await?;
-    let second = tokio::select! {
-        biased;
-        held = locked(folder.path()) => Some(held?),
-        () = time::sleep(Duration::from_secs(3)) => None,
-    };
-    assert_matches!(second, None, "decision 415: a second command waits while the first holds `lima/start.lock`");
-    let waiting = tokio::spawn({
-        let folder = folder.path().to_owned();
-        async move { locked(&folder).await }
-    });
-    time::sleep(Duration::from_millis(200)).await;
-    drop(first);
-    // Decision 415: the waiting command wakes at the release, where one that tried again each second would wake up to a second later.
-    time::timeout(Duration::from_millis(300), waiting).await?.map_err(io::Error::from)??;
-    Ok(())
-}
-
-#[rstest]
-#[case::nothing(&[], &[])]
-#[case::lima_s_home_alone(&["lima"], &["lima"])]
-#[case::a_guest_s_folder_with_no_limactl(&["lima/zirbana"], &["lima"])]
-#[tokio::test]
-async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case] made: &[&str], #[case] top: &[&str]) -> Result<(), Unseen> {
-    let home = TempDir::new_in("/tmp")?;
-    let folder = home.path().join(".zirbana");
-    fs_err::tokio::create_dir_all(&folder).await?;
-    for name in made {
-        fs_err::tokio::create_dir_all(folder.join(name)).await?;
-    }
-    let observation = observed(&folder, OsStr::new(PATH)).await?;
-    let (mut entries, mut left) = (fs_err::tokio::read_dir(&folder).await?, Vec::new());
-    while let Some(entry) = entries.next_entry().await? {
-        left.push(entry.file_name());
-    }
-    let guest_s = fs_err::tokio::read_dir(folder.join("lima/zirbana")).await.ok();
-    assert_eq!(observation, None, "no guest was made without the engine's `limactl` and the guest's folder");
-    assert_eq!(
-        (left, guest_s.is_some()),
-        (top.iter().map(Into::into).collect::<Vec<_>>(), made.contains(&"lima/zirbana")),
-        "`docs/SHAPE.md` section 04: `plan` changes nothing, so an observation makes no folder and fetches no program"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_folder() -> Result<(), Unseen> {
-    /// Lima's listing of a running guest of 2 processors and 2 GiB at the release the engine pins, as `limactl list --json` prints one.
-    const PRINTED: &str = r#"{"name":"zirbana","status":"Running","cpus":2,"memory":2147483648,"disk":107374182400,"param":{"release":"29.10.1"}}"#;
-    let home = TempDir::new_in("/tmp")?;
-    let seen = home.path().join("seen");
-    // `limactl` records its arguments, `LIMA_HOME`, and `PATH`, and prints a listing.
-    let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" \"${{LIMA_HOME-none}}\" \"$PATH\" > '{}'\nprintf '%s\\n' '{PRINTED}'", seen.display()))?;
-    let observation = observed(&folder, OsStr::new(PATH)).await?;
-    let ran = fs_err::tokio::read_to_string(&seen).await?;
-    assert_eq!(
-        ran.lines().collect::<Vec<_>>(),
-        [LISTED.join(" "), folder.join("lima").display().to_string(), format!("{}:{PATH}", folder.join("bin").display())],
-        "decision 206: the listing under `LIMA_HOME` of the engine's folder, with the engine's `bin/` first on `PATH`"
-    );
-    assert_eq!(observation, Some(format!("{PRINTED}\n").into_bytes()), "the bytes Lima printed, for the planner to read");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Unseen> {
-    let home = TempDir::new_in("/tmp")?;
-    let folder = stood_in(home.path(), "exit 1")?;
-    let observation = observed(&folder, OsStr::new(PATH)).await;
-    assert_matches!(
-        observation,
-        Err(Unmet::Ended { command, status }) if command == LISTED.join(" ") && status.code() == Some(1),
-        "Lima lists a made guest running or stopped, so another exit is Lima's own failure"
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::made(Guest::Make)]
-#[case::started(Guest::Made { running: false, edits: None })]
-#[case::restarted(Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) })]
-#[tokio::test]
-async fn each_step_runs_in_turn_and_a_guest_made_reads_the_engine_s_file(#[case] needed: Guest) -> Result<(), Unseen> {
-    let home = TempDir::new_in("/tmp")?;
-    let (seen, read) = (home.path().join("seen"), home.path().join("read"));
-    // `limactl` records each command and what it read on its standard input.
-    let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\ncat >> '{}'", seen.display(), read.display()))?;
-    let written = file(&sized(2, 2 << 30), NonZero::<usize>::MIN, NonZero::<u64>::MIN, "#!/bin/sh\n");
-    let planned = steps(&needed).into_iter().map(|step| step.join(" ")).collect::<Vec<_>>();
-    carried(&needed, &written, &folder, OsStr::new(PATH)).await?;
-    let read = fs_err::tokio::read_to_string(&read).await?;
-    assert_eq!(fs_err::tokio::read_to_string(&seen).await?.lines().collect::<Vec<_>>(), planned, "{needed:?}: each step of `steps` in its order");
-    let want = match needed {
-        Guest::Make => written,
-        Guest::Made { running: _, edits: _ } => String::new(),
-    };
-    assert_eq!(read, want, "{needed:?}: the engine's file on the made guest's standard input alone");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refused_step_ends_the_rest() -> Result<(), Unseen> {
-    let home = TempDir::new_in("/tmp")?;
-    let seen = home.path().join("seen");
-    let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
-    let outcome = carried(&Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, "", &folder, OsStr::new(PATH)).await;
-    // Decision 427: Lima's refusal, Apple's among them, fails the command with Lima's exit; decision 440: a restart stops the guest first.
-    assert_matches!(outcome, Err(Unmet::Ended { command, status }) if command == "stop zirbana" && status.code() == Some(3), "the stop's own exit");
-    assert_eq!(fs_err::tokio::read_to_string(&seen).await?, "stop zirbana\n", "no step after the refused one");
-    Ok(())
 }
 
 #[tokio::test]
@@ -224,12 +97,19 @@ struct Home(TempDir);
 impl Home {
     fn folder(&self) -> PathBuf { self.0.path().join(".zirbana") }
 
-    /// Runs the engine's `limactl` under Lima's home of the engine's folder, its errors written where the case's are, and fails where it exits
-    /// other than 0.
-    fn ran<I>(&self, arguments: I) -> Result<Output, Unseen>
+    /// The engine's `limactl` under Lima's home of the engine's folder, with no input.
+    fn limactl<I>(&self, arguments: I) -> Command
     where I: IntoIterator<Item: AsRef<OsStr>> {
         let folder = self.folder();
-        let output = Command::new(folder.join("bin/limactl")).args(arguments).env("LIMA_HOME", folder.join("lima")).env("PATH", PATH).stdin(Stdio::null()).stderr(Stdio::inherit()).output()?;
+        let mut command = Command::new(folder.join("bin/limactl"));
+        command.args(arguments).env("LIMA_HOME", folder.join("lima")).env("PATH", PATH).stdin(Stdio::null());
+        command
+    }
+
+    /// Runs `limactl`, its errors written where the case's are, and fails where it exits other than 0.
+    fn ran<I>(&self, arguments: I) -> Result<Output, Unseen>
+    where I: IntoIterator<Item: AsRef<OsStr>> {
+        let output = self.limactl(arguments).stderr(Stdio::inherit()).output()?;
         output.status.exit_ok()?;
         Ok(output)
     }
@@ -245,16 +125,34 @@ impl Drop for Home {
 
 #[test]
 fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen> {
+    /// An image pinned by digest, whose `busybox` asks for a page and serves a folder over HTTP.
+    const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+    /// What a server of the case answers.
+    const MARKER: &str = "zirbana-trial-guest serves";
     let home = Home(TempDir::new_in("/tmp")?);
     let (folder, path, began, mut log) = (home.folder(), OsStr::new(PATH), Instant::now(), io::stdout());
     // Decision 205: the home read through its links, `/private/tmp` for `/tmp`, as Lima reads it.
     let resolved = fs_err::canonicalize(home.0.path())?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    // `docker` of `local` stating these processors and bytes.
+    let sized = |cpus: u16, memory: u64| Docker { cpus: NonZero::new(cpus), memory: NonZero::new(memory).map(Size), start: None };
+    // What the Mac reads at `address` and `port`, empty where Lima's forward is not yet in place or closes the connection.
+    let page = |address: IpAddr, port: u16| {
+        let read = TcpStream::connect((address, port)).and_then(|mut stream| {
+            stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            let mut page = String::new();
+            stream.read_to_string(&mut page).map(|_| page)
+        });
+        read.or_else(|error| if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) { Ok(String::new()) } else { Err(error) })
+    };
     let (small, smaller) = (sized(2, 2 << 30), sized(1, 3 << 29));
     // What the planner makes of what the driver sees of the guest for `docker`, and that carried out with the engine's file of `docker`.
     let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observed(&folder, path))?.as_deref(), true)?);
     let carry = |needed: &Guest, docker: &Docker, script: &str| runtime.block_on(carried(needed, &file(docker, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), &folder, path));
-    let listed = || home.ran(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
+    let printed = |arguments: &[&str]| home.ran(arguments).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
+    let listed = || printed(&["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]);
+    // A container of `IMAGE` run by the guest's own `docker` as its user, with these words.
+    let run = |words: &[&str]| home.limactl(iter::chain(["shell", "--workdir", "/", "zirbana", "docker", "run", "--rm"], words.iter().copied()));
     let _lock = runtime.block_on(locked(&folder))?;
 
     assert_eq!(planned(&small)?, Some(Guest::Make), "decision 208: no guest was made under a new home");
@@ -277,6 +175,43 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
         (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_owned())),
         "decision 210: a guest at its stated size runs on, and decision 416: its Docker at the pinned release"
     );
+    let (system, mounts) =
+        (printed(&["shell", "--workdir", "/", "zirbana", "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?, printed(&["list", "--format", "{{len .Config.Mounts}}", "zirbana"])?);
+    assert_eq!((system.as_str(), mounts.as_str()), ("Debian GNU/Linux 13 (trixie)", "0"), "decision 207: Debian 13, with no folder of the Mac mounted, as `--mount none` gives under Colima");
+
+    // Decision 516: with Rosetta off and no emulator registered, an amd64 program fails as the kernel refuses its format, where the guest's own runs.
+    let (native, foreign) = (run(&[IMAGE, "uname", "-m"]).output()?, run(&["--platform", "linux/amd64", IMAGE, "uname", "-m"]).output()?);
+    let handlers = printed(&["shell", "--workdir", "/", "zirbana", "ls", "/proc/sys/fs/binfmt_misc"])?;
+    let said = format!("{}{}", String::from_utf8_lossy(&foreign.stdout), String::from_utf8_lossy(&foreign.stderr));
+    writeln!(log, "the amd64 image exited {} and printed {}, handlers registered: {handlers}", foreign.status, said.escape_debug())?;
+    assert_eq!(
+        (native.status.success(), foreign.status.success(), said.contains("exec format error"), handlers.contains("rosetta") || handlers.contains("qemu")),
+        (true, false, true, false),
+        "decision 516: an amd64 image's program refused by the kernel on a guest with no emulator"
+    );
+
+    // Decision 256: `hostResolver.hosts` maps `host.docker.internal` to `host.lima.internal`, which reaches an app on the Mac bound to 0.0.0.0.
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    listener.set_nonblocking(true)?;
+    let mut asking = run(&[IMAGE, "wget", "-q", "-O", "-", "-T", "20", &format!("http://host.docker.internal:{}/", listener.local_addr()?.port())]).stdout(Stdio::piped()).spawn()?;
+    while asking.try_wait()?.is_none() {
+        match listener.accept() {
+            Ok((mut stream, _)) => stream.set_nonblocking(false).and_then(|()| stream.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len()).as_bytes()))?,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let asked = asking.wait_with_output()?;
+    assert_eq!((asked.status.code(), String::from_utf8_lossy(&asked.stdout).as_ref()), (Some(0), MARKER), "decision 256: a container reaches the Mac's listener at `host.docker.internal`");
+
+    // A published port answers the Mac at `127.0.0.1`, as Colima's forward does (`docs/research/reachability.md` section 02), and at no other
+    // address of the Mac, since Lima's rules name `127.0.0.1` where a file states no `hostIP` (`templates/default.yaml:540-590`).
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+    let served = format!("mkdir /www && echo '{MARKER}' > /www/index.html && exec httpd -f -p 80 -h /www");
+    run(&["--detach", "--publish", &format!("{port}:80"), IMAGE, "sh", "-c", &served]).stdout(Stdio::null()).status()?.exit_ok()?;
+    let read = awaited(30, || page(Ipv4Addr::LOCALHOST.into(), port), |read| read.contains(MARKER))?;
+    let outward = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| socket.connect(("192.0.2.1", 9)).and_then(|()| socket.local_addr()))?.ip();
+    assert_eq!((read.contains(MARKER), page(outward, port)?), (true, String::new()), "port {port} answers on the Mac's loopback alone, where {outward} reads nothing");
     runtime.block_on(docker.create_volume(VolumeCreateRequest { name: Some("zirbana-trial-guest-kept".to_owned()), ..VolumeCreateRequest::default() }))?;
 
     // Decision 440: another stated size is a planned restart, a stop, an edit of the guest's file, and a start, after which Lima lists that size.

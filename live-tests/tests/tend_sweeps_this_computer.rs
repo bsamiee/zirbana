@@ -29,7 +29,6 @@ use std::process::Output;
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions};
-use cargo_metadata::Message;
 use futures::TryStreamExt as _;
 use jiff::{Timestamp, ToSpan as _};
 use serde_json::json;
@@ -47,6 +46,8 @@ use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, TE
 use zirbana_planner::tend::listed;
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Lifetime, Name, Os};
+
+use crate::support::{built, socket};
 
 /// The label of the timer's job the case loads, and of the daemon whose log it rotates.
 const LABEL: &str = "zirbana-trial-tend";
@@ -107,8 +108,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         output.status.success().ok_or_else(|| failed(program, &output))?;
         String::from_utf8(output.stdout).map_err(io::Error::other)
     };
-    let host = ran("docker", &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
-    let socket = PathBuf::from(host.trim_end().strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?);
+    let socket = socket().await?;
     let docker = reached(&socket)?;
     // Whether Docker holds a container of this name.
     let held = async |name: &str| match docker.inspect_container(name, None).await {
@@ -144,16 +144,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         return Err(Untried::Foreign(foreign));
     }
     // The engine as Cargo builds it, installed as its own copy under a home of the case's own.
-    let cargo =
-        Command::new(env!("CARGO")).args(["build", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
-    cargo.status.success().ok_or_else(|| failed("cargo build of the engine", &cargo))?;
-    let built = Message::parse_stream(cargo.stdout.as_slice()).map(|message| {
-        message.map(|message| match message {
-            Message::CompilerArtifact(artifact) if artifact.target.name == "zirbana" => artifact.executable,
-            _ => None,
-        })
-    });
-    let engine = built.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().next_back().ok_or_else(|| io::Error::other("cargo named no engine it built"))?;
+    let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
     // A home in the system's temporary folder with a short name, since the engine's endpoint under it is a socket path of at most 104 bytes.
     let home = tempfile::tempdir()?;
     let path = home.path();

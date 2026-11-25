@@ -6,34 +6,34 @@
 //! 421, 430, 431, 485, 488, and 489).
 //!
 //! The driver runs `systemctl`, `sh`, `cat`, `mkdir`, and `rm` on the computer that runs it, through `sudo -n` for a path outside the home, and
-//! this computer is a Mac. So the outer case builds this file for static musl Linux on this Mac's architecture, with zig as the C compiler
+//! this computer is a Mac. So the outer case builds this binary for static musl Linux on this Mac's architecture, with zig as the C compiler
 //! `aws-lc-sys` needs (`docs/research/crates.md` section 10.10), copies it into a privileged container of systemd per distribution, and runs the
 //! ignored cases `inside_...` of that build there as the user `zirbana-trial`, who lingers and runs any command as root with no password. Each
 //! distribution is one of trial [20], its container and image `zirbana-trial-systemd-unit-<distribution>` built from the folder beside this
-//! file, and each is removed with its image, and a base the build pulled, on every path out of the case.
+//! file, and each is removed with its image, and a base the build pulled, on every path out of the case. Inside each, beside the journey, a user's
+//! unit holds its memory and processor limits (trial [20]) and a command's arguments reach its program as written.
 
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::Permissions;
-use std::io::{self, BufRead as _, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::{env, thread};
 
 use rstest::rstest;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use tempfile::TempDir;
-use zirbana_document::{Daemon, Scope, decoded};
+use zirbana_document::{Daemon, Scope};
 use zirbana_drivers::supervisor::{changed, observed, observed_status, timed};
 use zirbana_drivers::tend::{self, contents, copied, current, tidied};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, Own, Status, TEND, files, kept, own, planned, prefixed, timer};
 use zirbana_planner::tend::{Trim, trimmed};
-use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os};
+
+use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};
 
 /// Home of the user `zirbana-trial` in every image, under which the planner reads a path as the user's.
 const HOME: &str = "/home/zirbana-trial";
@@ -41,48 +41,18 @@ const HOME: &str = "/home/zirbana-trial";
 /// Where the build of this file sits in each container.
 const PROGRAM: &str = "/opt/zirbana-trial";
 
-/// The output of a program that exited 0, or its exit and output as an error.
-fn succeeded(output: Output) -> io::Result<Output> {
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(io::Error::other(format!("exited {}: {}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))))
-    }
-}
-
 /// Text a program wrote, its last line break removed.
 fn text(bytes: Vec<u8>) -> io::Result<String> { String::from_utf8(bytes).map(|text| text.trim_end_matches('\n').to_owned()).map_err(io::Error::other) }
 
-/// The daemons of a document of a backend in `local`, as `resolved` gives them on Linux.
-fn daemons(backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep, Scope>>> {
-    let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "local": { "daemons": rows } });
-    let Resources { containers: _, daemons, instances: _ } =
-        resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-    Ok(daemons)
-}
-
 /// Observes this host, plans the daemons of these rows of a backend against it, and carries out each change, returning the plan.
 async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
-    let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(backend, rows)?);
+    let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Linux, backend, rows)?);
     let (held, loaded) = observed(Os::Linux, Path::new(HOME), &named, &environment, &wanted).await.map_err(io::Error::other)?;
     let plan = planned(Os::Linux, &prefixed(&named, &environment), Path::new(HOME), &wanted, &held, &loaded)?;
     for change in &plan {
         changed(Os::Linux, Path::new(HOME), change).await.map_err(io::Error::other)?;
     }
     Ok(plan)
-}
-
-/// The first status of a unit that `holds` accepts, read once a second for at most ten seconds, or a failure naming the last one read.
-async fn awaited(scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut last = observed_status(Os::Linux, scope, name).await.map_err(io::Error::other)?;
-    for _ in 0..10 {
-        if holds(&last) {
-            return Ok(last);
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        last = observed_status(Os::Linux, scope, name).await.map_err(io::Error::other)?;
-    }
-    if holds(&last) { Ok(last) } else { Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }
 
 /// What a program printed and how it ended, run as root through `sudo -n` where `root` holds, with no input.
@@ -106,7 +76,7 @@ async fn by_hand(scope: Scope, script: &str, path: &Path) -> io::Result<()> { su
 /// The one daemon these rows of a backend resolve to, and the files `files` renders of it under the case's home: its unit, then its environment
 /// file, as section 08.3 rows 03 and 04 place them.
 fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap<PathBuf, Vec<u8>>)> {
-    let [daemon] = <[_; 1]>::try_from(daemons(backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
+    let daemon = daemon(Os::Linux, backend, rows)?;
     let rendered = files(Os::Linux, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME))?;
     Ok((daemon, rendered))
 }
@@ -158,7 +128,7 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
     let [file, environment] = <[PathBuf; 2]>::try_from(files.keys().cloned().collect::<Vec<_>>()).map_err(|paths| io::Error::other(format!("{paths:?}")))?;
 
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Load(files.clone()))], "a first plan loads the unit");
-    let Status::Running { pid } = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await? else { return Err(io::Error::other("no process")) };
+    let Status::Running { pid } = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ })).await? else { return Err(io::Error::other("no process")) };
     assert!(environ(pid.get()).await?.contains(b"TEXT=x\ny\rz \"q\" \\ $HOME 100%".as_slice()), "decision 384: a variable reaches the program as written");
     let states = [state(scope, "is-enabled", &service).await?, state(scope, "is-active", &service).await?];
     assert_eq!(states, ["enabled", "active"], "section 08.2 row 01: a unit that starts at login or boot is enabled under `WantedBy=` and started");
@@ -173,14 +143,14 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
         let before = observed_status(Os::Linux, scope, &name).await.map_err(io::Error::other)?;
         by_hand(scope, script, if of_unit { &file } else { &environment }).await?;
         assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Reload(files.clone()))], "decision 235: {edit} is seen and reloaded");
-        let after = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != before).await?;
+        let after = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != before).await?;
         assert_ne!(after, before, "after {edit} the reloaded unit runs as a process of its own, its count of starts reset");
         assert!(!fs_err::tokio::try_exists(file.with_extension("service.d")).await?, "after {edit} no drop-in of a person's stays");
         assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "after {edit} the reloaded unit is as wanted");
     }
 
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, files.keys().cloned())], "decision 240: a unit no row wants is removed with its files");
-    assert_eq!(awaited(scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
+    assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
     assert_eq!(state(scope, "is-active", &service).await?, "inactive", "the removed unit runs nothing");
     assert_eq!((fs_err::tokio::try_exists(&file).await?, fs_err::tokio::try_exists(&environment).await?), (false, false), "the removed unit's files are gone");
     assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove");
@@ -209,16 +179,16 @@ async fn inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a second plan changes nothing");
 
     succeeded(ran(scope == Scope::System, &systemctl(scope, &["start", &service])).await?)?;
-    let started = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?;
+    let started = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?;
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a started manual unit on its wanted bytes is unchanged");
     by_hand(scope, r#"printf 'ADDED=by-hand\n' >> "$1""#, &environment).await?;
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Reload(files.clone()))], "decision 405: a started manual unit is reloaded");
-    let reloaded = awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != started).await?;
+    let reloaded = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != started).await?;
     assert_ne!(reloaded, started, "the reloaded manual unit runs as a process of its own");
     assert_eq!(state(scope, "is-enabled", &service).await?, "static", "decision 405: the reload links nothing");
 
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, files.keys().cloned())], "its row's removal removes its files");
-    assert_eq!(awaited(scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual unit is unloaded");
+    assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual unit is unloaded");
     let exist = [fs_err::tokio::try_exists(files.keys().next().ok_or(io::ErrorKind::NotFound)?).await?, fs_err::tokio::try_exists(&environment).await?];
     assert_eq!(exist, [false, false], "the removed manual unit's files are gone");
     assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove");
@@ -240,14 +210,14 @@ async fn inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan
     let (daemon, files) = one(&backend, &rows)?;
     let scope = daemon.scope;
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Load(files.clone()))], "a first plan loads the unit");
-    assert_matches!(awaited(scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded unit runs");
+    assert_matches!(settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded unit runs");
 
     let paths = files.keys().map(|path| path.display().to_string()).collect::<Vec<_>>();
     succeeded(ran(scope == Scope::System, &[["rm", "-f"].as_slice(), &paths.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await?)?;
     succeeded(ran(scope == Scope::System, &systemctl(scope, &["daemon-reload"])).await?)?;
     assert_matches!(observed_status(Os::Linux, scope, &name).await.map_err(io::Error::other)?, Status::Running { pid: _ }, "a unit whose files are gone runs on");
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, [])], "decision 431: a listed unit no file holds is removed in its scope");
-    assert_eq!(awaited(scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal unloads its job");
+    assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal unloads its job");
     assert_eq!(state(scope, "is-active", &format!("{name}.service")).await?, "inactive", "the removed unit runs nothing");
     assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove, its dangling link gone");
     Ok(())
@@ -264,11 +234,11 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
     let (user, system) = (one(BACKEND, &rows("user"))?.1, one(BACKEND, &rows("system"))?.1);
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         assert_eq!(applied(BACKEND, &rows("user")).await?, vec![change(NAME, Scope::User, Act::Load(user.clone()))], "a first plan loads the user's unit");
-        assert_matches!(awaited(Scope::User, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the user's unit runs");
+        assert_matches!(settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the user's unit runs");
         let moved = vec![removal(NAME, Scope::User, user.keys().cloned()), change(NAME, Scope::System, Act::Load(system.clone()))];
         assert_eq!(applied(BACKEND, &rows("system")).await?, moved, "decision 430: the user's files are removed before the system's unit loads");
-        assert_eq!(awaited(Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the user's manager no longer runs the unit");
-        assert_matches!(awaited(Scope::System, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the system's manager runs it");
+        assert_eq!(settled(Os::Linux, Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the user's manager no longer runs the unit");
+        assert_matches!(settled(Os::Linux, Scope::System, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the system's manager runs it");
         assert_eq!(applied(BACKEND, &rows("system")).await?, vec![change(NAME, Scope::System, Act::Unchanged)], "the moved unit is as wanted");
 
         // A person deletes the system's files and reloads its manager, which runs the unit on, and the row moves back to the user.
@@ -277,9 +247,9 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
         succeeded(ran(true, &["systemctl", "daemon-reload"]).await?)?;
         let back = vec![removal(NAME, Scope::System, []), change(NAME, Scope::User, Act::Load(user.clone()))];
         assert_eq!(applied(BACKEND, &rows("user")).await?, back, "decision 431: the system's job, whose files are gone, is stopped before the user's loads");
-        assert_eq!(awaited(Scope::System, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the system's manager no longer runs the unit");
+        assert_eq!(settled(Os::Linux, Scope::System, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the system's manager no longer runs the unit");
         assert_eq!(applied(BACKEND, &json!([])).await?, vec![removal(NAME, Scope::User, user.keys().cloned())], "its row's removal removes the user's unit");
-        assert_eq!(awaited(Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
+        assert_eq!(settled(Os::Linux, Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
         assert_eq!(applied(BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
         Ok(())
     })
@@ -373,6 +343,53 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Resu
     })
 }
 
+/// Trial [20]: `MemoryMax=` and `CPUQuota=` of the unit the driver writes hold under a lingering user's manager, read back from the unit's own
+/// `memory.max` and `cpu.max` (decision 237, section 08.3).
+#[tokio::test]
+#[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
+async fn inside_memory_and_processors_of_a_user_unit_hold_under_its_lingering_manager() -> io::Result<()> {
+    const BACKEND: &str = "zirbana-trial-limits";
+    const NAME: &str = "zirbana.zirbana-trial-limits.local.limits";
+    // 300 MiB is 300 × 1024 × 1024 = 314572800 bytes, and two processors are a quota of 200000 µs in each period of systemd's 100000 µs.
+    let rows = json!([{ "id": "daemon:limits", "command": ["/usr/bin/sleep", "infinity"], "limits": { "memory": "300MiB", "cpus": 2 } }]);
+    applied(BACKEND, &rows).await?;
+    settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Running { pid: _ })).await?;
+    let group = text(succeeded(ran(false, &systemctl(Scope::User, &["show", "--property", "ControlGroup", "--value", &format!("{NAME}.service")])).await?)?.stdout)?;
+    let limits = [fs_err::tokio::read_to_string(format!("/sys/fs/cgroup{group}/memory.max")).await?, fs_err::tokio::read_to_string(format!("/sys/fs/cgroup{group}/cpu.max")).await?];
+    applied(BACKEND, &json!([])).await?;
+    assert_eq!(limits, ["314572800\n", "200000 100000\n"], "`MemoryMax=314572800` and `CPUQuota=200%` of {NAME} in {group}");
+    Ok(())
+}
+
+/// Each argument of a command reaches its program as written, and a program at a path holding a space, `$`, and `%` runs, from
+/// the `ExecStart=` the driver writes. An argument is written in double quotes where it holds a character outside `A-Z a-z 0-9 _ . / : @ + , = -`,
+/// with `\` and `"` escaped, a line break and a carriage return written as `\n` and `\r`, since systemd ends a line at either
+/// (`src/basic/fileio.c` of systemd 262.2), `$` and `%` doubled, and no other character escaped, since a quoted word keeps every other character
+/// (`systemd.syntax(7)`, `src/basic/extract-word.c`).
+#[tokio::test]
+#[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
+async fn inside_each_argument_reaches_its_program_as_written_from_a_path_holding_a_space_a_dollar_and_a_percent() -> io::Result<()> {
+    const BACKEND: &str = "zirbana-trial-escapes";
+    const NAME: &str = "zirbana.zirbana-trial-escapes.local.escapes";
+    // One argument per character the quoting decides: each that is escaped, each that is doubled, each a quoted word keeps as it is, an argument
+    // that is a lone `;`, which unquoted would end the command, and an empty one.
+    const ARGUMENTS: [&str; 16] = ["first\nsecond", "a\rb", r"back\slash", r"trailing\", r"a\nb", r#"say "hi""#, "it's", "$HOME", "${HOME}", "100%", "%n", ";", "", "tab\there", "two words", "café"];
+    // A script that runs `printf` with each argument it was given, at a path whose space, `$`, and `%` the unit quotes and doubles, since a copy of
+    // `printf` itself runs as nothing on Ubuntu 26.04, whose `coreutils` picks its program by the name it was run as.
+    const PROGRAM: &str = "/opt/zirbana trial/print $x %n";
+    by_hand(Scope::System, r#"mkdir -p "${1%/*}" && printf '#!/bin/sh\nexec printf "$@"\n' > "$1" && chmod 0755 "$1""#, Path::new(PROGRAM)).await?;
+    let command = [[PROGRAM, "[%s]"].as_slice(), &ARGUMENTS].concat();
+    applied(BACKEND, &json!([{ "id": "daemon:escapes", "command": command, "keep": { "restart": "never" } }])).await?;
+    let ended = settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Exited { code: _ })).await?;
+    let log = kept(Scope::User, Path::new(HOME), Own::Log { name: NAME });
+    let printed = fs_err::tokio::read_to_string(&log).await?;
+    applied(BACKEND, &json!([])).await?;
+    fs_err::tokio::remove_file(&log).await?;
+    by_hand(Scope::System, r#"rm -rf "${1%/*}""#, Path::new(PROGRAM)).await?;
+    assert_eq!((ended, printed), (Status::Exited { code: 0 }, ARGUMENTS.map(|argument| ["[", argument, "]"].concat()).concat()), "what `printf [%s]` at {PROGRAM:?} printed of each argument");
+    Ok(())
+}
+
 /// A container of systemd this case started from an image it built: removed with that image, and with the base the build pulled, when it drops.
 struct Host {
     name: String,
@@ -403,14 +420,9 @@ fn held(reference: &str) -> io::Result<bool> { Ok(Command::new("docker").args(["
 /// Returns the container's guard and the user's id once the user's manager runs.
 fn started(name: &str, base: &'static str, dockerfile: &str) -> io::Result<(Host, String)> {
     const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/systemd_keeps_a_unit");
-    let within = |subject: &str, program: &[&str], awaited: &dyn Fn(&Output) -> bool| {
-        for _ in 0..30 {
-            if awaited(&docker(&[["exec", name].as_slice(), program].concat())?) {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_secs(1));
-        }
-        Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name} reached no {subject} in 30 seconds")))
+    let within = |subject: &str, program: &[&str], holds: &dyn Fn(&Output) -> bool| {
+        let last = awaited(30, || docker(&[["exec", name].as_slice(), program].concat()), holds)?;
+        holds(&last).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("{name} reached no {subject} in 30 seconds")))
     };
     let host = Host { name: name.to_owned(), pulled: (!held(base)?).then_some(base) };
     succeeded(docker(&["build", "--quiet", "--build-arg", &format!("BASE={base}"), "--tag", name, "--file", &format!("{FOLDER}/{dockerfile}"), FOLDER])?)?;
@@ -424,42 +436,6 @@ fn started(name: &str, base: &'static str, dockerfile: &str) -> io::Result<(Host
     Ok((host, uid))
 }
 
-/// One line Cargo prints under `--message-format json`, read for the executable it names.
-#[derive(Debug, Deserialize)]
-struct Message {
-    executable: Option<PathBuf>,
-}
-
-/// This file's tests, built for static musl Linux on this computer's architecture through `rust-lld` and zig wrappers that `aws-lc-sys` reads as
-/// its C compiler and archiver, by the path of their executable.
-fn built() -> io::Result<PathBuf> {
-    let folder = TempDir::new()?;
-    let arch = env::consts::ARCH;
-    let target = format!("{arch}-unknown-linux-musl");
-    let wrappers = [
-        (
-            "cc",
-            format!("#!/bin/sh\nfor word; do shift; case \"$word\" in --target=*) ;; *) set -- \"$@\" \"$word\" ;; esac; done\nexec zig cc -target {arch}-linux-musl -fno-sanitize=undefined \"$@\"\n"),
-        ),
-        ("ar", "#!/bin/sh\nexec zig ar \"$@\"\n".to_owned()),
-    ];
-    wrappers.iter().try_for_each(|(name, text)| fs_err::write(folder.path().join(name), text).and_then(|()| fs_err::set_permissions(folder.path().join(name), Permissions::from_mode(0o755))))?;
-    let output = Command::new(env!("CARGO"))
-        .args(["build", "--package", "zirbana-live-tests", "--test", "systemd_keeps_a_unit", "--target", &target, "--message-format", "json-render-diagnostics"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env(format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_")), "rust-lld")
-        .env(format!("CC_{}", target.replace('-', "_")), folder.path().join("cc"))
-        .env(format!("AR_{}", target.replace('-', "_")), folder.path().join("ar"))
-        .stderr(Stdio::inherit())
-        .output()?;
-    let messages = succeeded(output)?
-        .stdout
-        .lines()
-        .map(|line| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&line?)).map_err(io::Error::other))
-        .collect::<io::Result<Vec<Message>>>()?;
-    messages.into_iter().find_map(|Message { executable }| executable).ok_or_else(|| io::Error::other(format!("cargo named no test executable it built for {target}")))
-}
-
 #[rstest]
 #[case::debian_13("zirbana-trial-systemd-unit-debian-13", "debian:13", "apt.Dockerfile")]
 #[case::ubuntu_26_04("zirbana-trial-systemd-unit-ubuntu-26-04", "ubuntu:26.04", "apt.Dockerfile")]
@@ -468,23 +444,25 @@ fn built() -> io::Result<PathBuf> {
 #[case::almalinux_10("zirbana-trial-systemd-unit-almalinux-10", "almalinux:10", "dnf.Dockerfile")]
 #[case::rocky_linux_10("zirbana-trial-systemd-unit-rocky-linux-10", "rockylinux/rockylinux:10", "dnf.Dockerfile")]
 fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] container: &str, #[case] base: &'static str, #[case] dockerfile: &str) -> io::Result<()> {
-    const INSIDE: [&str; 10] = [
-        "inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_1_user",
-        "inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_2_system",
-        "inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_1_user",
-        "inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_2_system",
-        "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_1_user",
-        "inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_2_system",
-        "inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line",
-        "inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one",
-        "inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing",
-        "inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service",
+    const INSIDE: [&str; 12] = [
+        "systemd_keeps_a_unit::inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line",
+        "systemd_keeps_a_unit::inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_1_user",
+        "systemd_keeps_a_unit::inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_2_system",
+        "systemd_keeps_a_unit::inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_1_user",
+        "systemd_keeps_a_unit::inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_2_system",
+        "systemd_keeps_a_unit::inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_1_user",
+        "systemd_keeps_a_unit::inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row::case_2_system",
+        "systemd_keeps_a_unit::inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one",
+        "systemd_keeps_a_unit::inside_each_argument_reaches_its_program_as_written_from_a_path_holding_a_space_a_dollar_and_a_percent",
+        "systemd_keeps_a_unit::inside_memory_and_processors_of_a_user_unit_hold_under_its_lingering_manager",
+        "systemd_keeps_a_unit::inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing",
+        "systemd_keeps_a_unit::inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service",
     ];
-    let executable = built()?;
+    let executable = musl()?;
     let (host, uid) = started(container, base, dockerfile)?;
-    succeeded(docker(&["cp", &executable.display().to_string(), &format!("{}:{PROGRAM}", host.name)])?)?;
+    succeeded(docker(&["cp", executable.as_str(), &format!("{}:{PROGRAM}", host.name)])?)?;
     let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
-    let ran = docker(&["exec", "--user", "zirbana-trial", "--env", &runtime, "--workdir", HOME, &host.name, PROGRAM, "--include-ignored", "--test-threads", "1", "inside_"])?;
+    let ran = docker(&["exec", "--user", "zirbana-trial", "--env", &runtime, "--workdir", HOME, &host.name, PROGRAM, "--include-ignored", "--test-threads", "1", "systemd_keeps_a_unit::inside_"])?;
     let (stdout, stderr) = (String::from_utf8_lossy(&ran.stdout).into_owned(), String::from_utf8_lossy(&ran.stderr).into_owned());
     let version = text(succeeded(docker(&["exec", &host.name, "systemctl", "--version"])?)?.stdout)?;
     writeln!(io::stdout(), "[{container}] {version}\n{stdout}")?;

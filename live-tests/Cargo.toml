@@ -4,6 +4,39 @@ version.workspace = true
 edition.workspace = true
 description = "One Cargo package against real Docker and real machines"
 publish = false
+autotests = false # One binary holds the cases that build alike, `live`, and each case beside it is a target of its own below
+
+[[test]]
+name = "live"
+path = "tests/live.rs"
+
+[[test]]
+name = "database_share_holds_its_grants"
+path = "tests/database_share_holds_its_grants.rs"
+
+[[test]]
+name = "engine_binary_arrives"
+path = "tests/engine_binary_arrives.rs"
+
+[[test]]
+name = "image_builds_without_session"
+path = "tests/image_builds_without_session.rs"
+
+[[test]]
+name = "local_runs_unchanged"
+path = "tests/local_runs_unchanged.rs"
+
+[[test]]
+name = "member_image_reaches_one_digest"
+path = "tests/member_image_reaches_one_digest.rs"
+
+[[test]]
+name = "parts_start_under_up"
+path = "tests/parts_start_under_up.rs"
+
+[[test]]
+name = "postgres_image_holds_its_extensions"
+path = "tests/postgres_image_holds_its_extensions.rs"
 
 [lints]
 workspace = true
@@ -39,4 +72,4 @@ serde_path_to_error.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }

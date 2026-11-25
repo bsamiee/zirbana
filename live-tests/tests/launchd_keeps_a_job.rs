@@ -19,7 +19,6 @@
 #![cfg(target_os = "macos")]
 
 use core::num::NonZero;
-use core::time::Duration;
 use core::{assert_matches, iter};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -29,10 +28,12 @@ use std::{io, thread};
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_document::{Daemon, Scope, decoded};
+use zirbana_document::{Daemon, Scope};
 use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
-use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os};
+
+use crate::support::{awaited, daemon, succeeded};
 
 const BACKEND: &str = "zirbana-trial-launchd";
 
@@ -81,33 +82,11 @@ where A: AsRef<OsStr> {
     if root { Command::new("sudo").arg("-n").arg(program).args(arguments).output() } else { Command::new(program).args(arguments).output() }
 }
 
-/// The output of a program that exited 0, or its exit and output as an error.
-fn succeeded(output: Output) -> io::Result<Output> {
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(io::Error::other(format!("exited {}: {}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))))
-    }
-}
-
 fn here() -> io::Result<Here> {
     #[expect(clippy::disallowed_methods, reason = "launchd reads an agent from the user's own `~/Library/LaunchAgents`, which no argument of a test carries")]
     let home = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
     let uid = String::from_utf8(succeeded(Command::new("id").arg("-u").output()?)?.stdout).map_err(io::Error::other)?.trim_end().to_owned();
     Ok(Here { uid, home, own: tempfile::Builder::new().prefix("zirbana-trial-launchd-").tempdir()? })
-}
-
-/// The daemon `name` of the backend `zirbana-trial-launchd` in `local` with this command and scope, as `resolved` gives it on a Mac.
-fn daemon(name: &str, scope: &str, command: &[&str]) -> io::Result<Daemon<Keep, Scope>> {
-    let document = json!({
-        "schema": env!("CARGO_PKG_VERSION"),
-        "backend": BACKEND,
-        "local": { "daemons": [{ "id": format!("daemon:{name}"), "command": command, "scope": scope }] },
-    });
-    let resources = resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-    let Resources { containers: _, daemons, instances: _ } = resources;
-    let [daemon] = <[_; 1]>::try_from(daemons).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
-    Ok(daemon)
 }
 
 /// Writes the property list of a daemon at mode 0600 into its domain's folder, with the folders its job runs and logs in, and bootstraps it.
@@ -145,26 +124,13 @@ fn listed(root: bool, label: &str) -> io::Result<Status> {
     status(Os::Macos, label, exit, str::from_utf8(&output.stdout).map_err(io::Error::other)?).map_err(io::Error::other)
 }
 
-/// The first reading that `holds` accepts, read once a second for at most `seconds`, or the last reading where none does.
-fn awaited<T>(seconds: u8, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
-    let mut last = read()?;
-    for _ in 0..seconds {
-        if holds(&last) {
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-        last = read()?;
-    }
-    Ok(last)
-}
-
 #[rstest]
 #[case::the_console_user_s_login_session(Domain::Gui, "gui", "user")]
 #[case::a_user_with_no_login_session_at_the_console(Domain::User, "user", "user")]
 #[case::the_system_as_root(Domain::System, "system", "system")]
 fn a_property_list_of_mode_0600_loads_and_runs_in_each_domain(#[case] domain: Domain, #[case] name: &str, #[case] scope: &str) -> io::Result<()> {
     let here = here()?;
-    let (_guard, label, bootstrapped) = loaded(&here, domain, &daemon(name, scope, &["/bin/sleep", "600"])?)?;
+    let (_guard, label, bootstrapped) = loaded(&here, domain, &daemon(Os::Macos, BACKEND, &json!([{ "id": format!("daemon:{name}"), "command": ["/bin/sleep", "600"], "scope": scope }]))?)?;
     assert!(bootstrapped.status.success(), "`launchctl bootstrap` of {label} into {domain:?} exited {}: {}", bootstrapped.status, String::from_utf8_lossy(&bootstrapped.stderr));
     let reading = awaited(10, || listed(matches!(domain, Domain::System), &label), |status| matches!(status, Status::Running { pid: _ }))?;
     assert_matches!(reading, Status::Running { pid: _ }, "{label} in {domain:?} runs its program, as `launchctl list` prints it");
@@ -179,7 +145,7 @@ fn a_property_list_of_mode_0600_loads_and_runs_in_each_domain(#[case] domain: Do
 fn a_job_kept_on_failure_restarts_after_a_signal_or_a_code_and_never_after_success(#[case] name: &str, #[case] script: &str, #[case] runs: usize, #[case] last: Status) -> io::Result<()> {
     // launchd spawns a job at most once in 10 seconds (`launchd.plist(5)` on `ThrottleInterval`), so 20 seconds after the first run hold a second.
     let here = here()?;
-    let (_guard, label, bootstrapped) = loaded(&here, Domain::Gui, &daemon(name, "user", &["/bin/sh", "-c", script])?)?;
+    let (_guard, label, bootstrapped) = loaded(&here, Domain::Gui, &daemon(Os::Macos, BACKEND, &json!([{ "id": format!("daemon:{name}"), "command": ["/bin/sh", "-c", script], "scope": "user" }]))?)?;
     assert!(bootstrapped.status.success(), "`launchctl bootstrap` of {label} exited {}: {}", bootstrapped.status, String::from_utf8_lossy(&bootstrapped.stderr));
     let log = kept(Scope::User, here.own.path(), Own::Log { name: &label });
     let counted = || Ok(fs_err::read_to_string(&log).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) })?.lines().count());

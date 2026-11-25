@@ -3,7 +3,7 @@ nextest-version = { required = "0.9.152" } # The release the gate runs, refusing
 [profile.default]
 fail-fast      = false
 failure-output = "immediate-final" # Each failure prints again after the last test, where a reader of the run's tail finds it
-default-filter = "not package(zirbana-live-tests)" # Live trials run apart, as `cargo nextest run -P live`
+default-filter = "not package(zirbana-live-tests) | package(zirbana-live-tests) & test(/^here::/)" # Live trials run apart, as `cargo nextest run -P live`, past their cases of `here`, which reach nothing outside their process
 leak-timeout   = { period = "200ms", result = "fail" }
 slow-timeout   = { period = "60s", terminate-after = 3 }
 
@@ -16,7 +16,7 @@ filter       = "binary_id(zirbana-cli::session)"
 slow-timeout = { period = "15s", terminate-after = 2 } # The longest case waits on a removal that falls due 10 s after a close and ends in about 12 s, so an `attach` that holds on past an answer it refuses fails in 30 s, where it held the run 180
 
 [profile.live] # Each setting of the default profile but its filter, and the overrides below
-default-filter = "package(zirbana-live-tests)" # Every live trial, or the one `-E 'binary_id(zirbana-live-tests::<case>)'` names
+default-filter = "package(zirbana-live-tests)" # Every live trial, or the one `-E 'test(/^<module>::/)'` names of the binary `live`, or `-E 'binary_id(zirbana-live-tests::<case>)'` of a case of its own
 
 [[profile.live.overrides]]
 filter         = "binary_id(zirbana-live-tests::engine_binary_arrives)"
@@ -24,19 +24,19 @@ slow-timeout   = { period = "120s", terminate-after = 10 } # Trial [01] took 415
 success-output = "immediate" # The trial writes each manager's install and start times and each packed file's size beside its registry's limit, the measurements it reports
 
 [[profile.live.overrides]]
-filter       = "binary_id(zirbana-live-tests::docker_installs_on_linux)"
+filter       = "test(/^docker_installs_on_linux::/)"
 slow-timeout = { period = "120s", terminate-after = 10 } # The guest case took 59 to 91 s with its Ubuntu image already fetched, and twenty minutes leave room to fetch it
 test-group   = "lima"
 
 [[profile.live.overrides]]
-filter         = "binary_id(zirbana-live-tests::guest_starts_under_its_home)"
+filter         = "test(/^guest_starts_under_its_home::/)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # The guest case makes a Debian guest that installs Docker on its first boot and restarts it, and twenty minutes leave room for a cold image
 success-output = "immediate"                               # The case writes the time each step of the guest took
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter         = "binary_id(zirbana-live-tests::systemd_keeps_a_unit) | binary_id(zirbana-live-tests::systemd_limits_hold)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution builds the case's file for musl Linux, then its image, and runs the cases inside, and twenty minutes leave room for a build from nothing
+filter         = "test(/^systemd_keeps_a_unit::/)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution builds the binary `live` for musl Linux, then its image, and runs the cases inside, and twenty minutes leave room for a build from nothing
 success-output = "immediate"                               # The case writes each distribution's systemd release and what the cases inside it printed
 
 [[profile.live.overrides]]
@@ -46,11 +46,11 @@ success-output = "immediate"                               # The case writes eac
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter     = "binary_id(zirbana-live-tests::tend_sweeps_this_computer) | binary_id(zirbana-live-tests::session_outlives_its_caller) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants)"
+filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants)"
 test-group = "sweep"
 
 [[profile.live.overrides]]
-filter           = "binary_id(zirbana-live-tests::tend_sweeps_this_computer)"
+filter           = "test(/^tend_sweeps_this_computer::/)"
 threads-required = "num-test-threads" # Its sweep reads and removes the objects every other case makes on this Docker, as the expiring container of `traffic_renews_a_deadline`
 
 [[profile.live.overrides]]
@@ -59,7 +59,7 @@ slow-timeout     = { period = "120s", terminate-after = 5 } # PostgreSQL's case 
 threads-required = "num-test-threads"                       # PostgreSQL's case pulls or builds the member image that the cases of group `image` remove, and one of them removed it between this case's build and its check on 2026-11-25
 
 [[profile.live.overrides]]
-filter         = "binary_id(zirbana-live-tests::lima_alone_runs_docker)"
+filter         = "test(/^lima_alone_runs_docker::/)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # Each case starts a Lima guest that installs Docker on its first boot, which took 40 to 189 s with its image cached, and twenty minutes leave room for a cold image and the launchd cases' boots
 success-output = "immediate"                               # The case writes the time each step of the guest took
 test-group     = "lima"
@@ -71,7 +71,7 @@ success-output = "immediate"                               # The cases write eac
 test-group     = "image"
 
 [[profile.live.overrides]]
-filter         = "binary_id(zirbana-live-tests::bucket_lock_refuses_a_second_holder)"
+filter         = "test(/^bucket_lock_refuses_a_second_holder::/)"
 success-output = "immediate" # The case writes each vendor's answers to the race, the compare, and the delete, and its time
 
 [test-groups]

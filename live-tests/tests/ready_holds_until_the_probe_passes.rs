@@ -14,7 +14,6 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
 
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
@@ -22,7 +21,6 @@ use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, List
 use futures::TryStreamExt as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
-use tokio::process::Command;
 use tokio::time;
 use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::probe::{Unready, ready};
@@ -30,6 +28,8 @@ use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_planner::docker::{network, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::Os;
+
+use crate::support::socket;
 
 /// `traefik/whoami` by the digest Docker Hub served on 2026-11-24.
 const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";
@@ -70,14 +70,6 @@ enum Ungated {
     Io(#[from] io::Error),
     #[error("the gate failed more than once: {0:?}")]
     Several(NEVec<DriverError>),
-}
-
-/// The socket of the daemon the `docker` program reaches.
-async fn socket() -> io::Result<PathBuf> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
-    output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
-    let host = str::from_utf8(&output.stdout).map_err(io::Error::other)?.trim_end();
-    Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
 /// Makes the container `search` of backend `zirbana-trial-<case>` whose `keep.ready` is `ready`, with the server of the other ports in its
