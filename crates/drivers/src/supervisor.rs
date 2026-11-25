@@ -6,7 +6,10 @@
 //! (decision 418). launchd and systemd are driven as their own programs, `launchctl` and `systemctl`, since no crate drives either, and
 //! `systemctl --user` reaches the user's manager at `/run/user/<uid>` whatever the caller's environment holds.
 
-use core::num::ParseIntError;
+use core::fmt;
+use core::net::Ipv4Addr;
+use core::num::{NonZero, ParseIntError};
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -16,15 +19,24 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
+use futures::future::{self, Either};
+use http_body_util::Empty;
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::HOST;
+use hyper::{Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use rustix::fs::Access;
 use rustix::io::Errno;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::time::Instant;
+use tokio::time::error::Elapsed;
+use tokio::time::{self, Instant};
 use zirbana_document::{Binary, Daemon, Program, Scope};
 use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, disabled, folder, kept, prefixed, status, uploaded};
-use zirbana_types::{Name, Os};
+use zirbana_types::{Http, HttpProbe, Name, Os, Ready, TcpProbe};
 
 use crate::tend::current;
 
@@ -39,6 +51,58 @@ pub enum JobError {
     Failed { command: String, output: Output },
     #[error(transparent)]
     Status(#[from] ParseStatusError),
+    /// A daemon the engine loaded whose probe did not pass in time, with the answer or the failure its last try met.
+    #[error("daemon `{name}` did not answer its probe at 127.0.0.1:{port} within {within} s{}", fmt::from_fn(|out| answer.iter().try_for_each(|status| write!(out, ", answering {status}"))))]
+    Unready { name: String, port: NonZero<u16>, within: i64, answer: Option<StatusCode>, source: Option<io::Error> },
+}
+
+/// Waits for a daemon of `local` the engine just loaded to answer its probe at `127.0.0.1` (decision 225).
+///
+/// It tries each second with a limit of one second until the probe passes or `within` ends, as decision 223 rules a container's probe: `{ tcp }`
+/// passes on a connection accepted, and `{ http }` on an answer below 400, no redirect followed. A daemon of no probe waits for nothing, as does
+/// one of `notify`, which systemd awaits itself, of `{ exec }`, and of an `{ http }` that names no port, a daemon holding none of its own.
+///
+/// # Errors
+/// The probe not passing once `within` ends, with the answer or the failure its last try met.
+pub async fn answered(name: &str, ready: Option<&Ready>) -> Result<(), JobError> {
+    /// How long one try may take, and how long the engine waits before the next.
+    const TRY: Duration = Duration::from_secs(1);
+    let (port, path, within) = match ready {
+        Some(Ready::Tcp(TcpProbe { tcp, within })) => (*tcp, None, within.seconds()),
+        Some(Ready::Http(HttpProbe { http: Http { port: Some(port), path }, within })) => (*port, Some(path), within.seconds()),
+        Some(Ready::Http(HttpProbe { http: Http { port: None, path: _ }, within: _ }) | Ready::Exec(_) | Ready::Notify) | None => return Ok(()),
+    };
+    // One try: an answer at or past 400, or the failure of the connection or of the exchange.
+    let tried = async || -> Result<(), Result<StatusCode, io::Error>> {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await.map_err(Err)?;
+        let Some(path) = path else { return Ok(()) };
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|source| Err(io::Error::other(source)))?;
+        let request = Request::get(path.as_ref()).header(HOST, format!("127.0.0.1:{port}")).body(Empty::<Bytes>::new()).map_err(|source| Err(io::Error::other(source)))?;
+        // A daemon that closes once it answered ends the connection before the answer is read, which then holds it, and a connection that
+        // failed names why no answer came.
+        let answer = match future::select(pin!(sender.send_request(request)), pin!(connection)).await {
+            Either::Left((answer, _)) => answer,
+            Either::Right((closed, answer)) => answer.await.map_err(|unanswered| closed.err().unwrap_or(unanswered)),
+        };
+        let status = answer.map_err(|source| Err(io::Error::other(source)))?.status();
+        if status.as_u16() < 400 { Ok(()) } else { Err(Ok(status)) }
+    };
+    let ends = Instant::now() + Duration::from_secs(within.unsigned_abs());
+    loop {
+        let met = match time::timeout(TRY, tried()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(met)) => met,
+            Err(Elapsed { .. }) => Err(io::ErrorKind::TimedOut.into()),
+        };
+        if Instant::now() >= ends {
+            let (answer, source) = match met {
+                Ok(status) => (Some(status), None),
+                Err(source) => (None, Some(source)),
+            };
+            return Err(JobError::Unready { name: name.to_owned(), port, within, answer, source });
+        }
+        time::sleep(TRY).await;
+    }
 }
 
 /// Every file of an environment's daemons its host's supervisor reads, with its bytes, and the status of each job its supervisor lists.
@@ -235,7 +299,7 @@ pub async fn changed(os: Os, home: &Path, change: &Change) -> Result<(), JobErro
                 let (command, output) = ran(command(root, "launchctl").args(["bootout", &target]), None).await?;
                 match output.status.code() {
                     Some(3 | 113) => break,
-                    Some(0 | 36) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Some(0 | 36) if Instant::now() < until => time::sleep(Duration::from_millis(100)).await,
                     _ => return Err(JobError::Failed { command, output }),
                 }
             }

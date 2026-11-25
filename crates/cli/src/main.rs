@@ -267,7 +267,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Docker(errors) => docker(errors.first()),
             EngineError::Job(error) => match error {
                 JobError::Run { command: _, source } | JobError::File(source) => source.into(),
-                JobError::Failed { command: _, output: _ } => Self::Unavailable,
+                JobError::Failed { command: _, output: _ } | JobError::Unready { name: _, port: _, within: _, answer: _, source: _ } => Self::Unavailable,
                 JobError::Status(_) => Self::Protocol,
             },
             EngineError::Held(_) => Self::CantCreat,

@@ -10,7 +10,7 @@
 //! (decisions 399 and 407), and the daemons in their plan's order.
 
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_document::{DockerStart, Scope};
@@ -22,7 +22,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::Steps;
 use zirbana_planner::guest::{Guest, agent, file};
 use zirbana_planner::plan::{Install, Plan};
-use zirbana_planner::supervisor::{Act, Change, Own, kept, located, own, path};
+use zirbana_planner::supervisor::{Act, Change, Own, kept, located, own, path, prefixed};
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Name, Os};
 
@@ -81,6 +81,8 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
             Some(docker) => steps(docker, &document.backend, &resolved, bound).await?,
             None => Steps::default(),
         };
+        let prefix = prefixed(&document.backend, environment);
+        let probes = supervised.iter().filter_map(|daemon| daemon.keep.ready.clone().map(|ready| (format!("{prefix}{}", daemon.id.name), ready))).collect::<BTreeMap<_, _>>();
         let (install, changes) = (install(host).await?, changes(host, &document, environment, supervised).await?);
         let plan = Plan::Local { guest, restarted, install, containers: Some(planned), daemons: changes };
         crate::printed("the plan", plan.to_string().as_bytes())?;
@@ -97,6 +99,11 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         }
         for change in &daemons {
             supervisor::changed(SYSTEM, &host.home.home, change).await?;
+            // A daemon the engine loaded is ready once its probe passes (decision 225).
+            match &change.act {
+                Act::Load(_) | Act::Reload(_) => supervisor::answered(&change.name, probes.get(&change.name)).await?,
+                Act::Write(_) | Act::Unchanged | Act::Remove(_) => {}
+            }
             tracing::info!(daemon = change.name, "changed");
         }
         Ok(())

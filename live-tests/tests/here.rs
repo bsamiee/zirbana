@@ -30,6 +30,7 @@ use zirbana_drivers::docker::{DriverError, digest, reached};
 use zirbana_planner::guest::{Guest, LISTED, file, steps};
 use zirbana_types::Size;
 
+mod answered;
 mod unmanaged;
 
 /// The `PATH` a caller passes, holding no Lima, so the engine's `bin/` alone gives `limactl`.
