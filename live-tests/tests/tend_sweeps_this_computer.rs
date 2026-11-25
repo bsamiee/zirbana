@@ -214,8 +214,12 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let Resources { containers: _, daemons, instances: _ } =
             resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
         let daemon = daemons.first().ok_or_else(|| io::Error::other("no daemon resolved"))?;
-        let rendered =
-            zirbana_planner::supervisor::files(Os::Macos, &Name::try_new("zirbana-trial-tend").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, daemon, path)?;
+        let rendered = zirbana_planner::supervisor::files(
+            Os::Macos,
+            &zirbana_planner::supervisor::prefixed(&Name::try_new("zirbana-trial-tend").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?),
+            daemon,
+            path,
+        )?;
         changed(Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered) }).await?;
         let log = kept(Scope::User, path, Own::Log { name: WRITER });
         let started = Instant::now();

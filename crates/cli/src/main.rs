@@ -20,10 +20,11 @@ use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::ParseError;
 use zirbana_drivers::docker::DriverError;
-use zirbana_drivers::docker::colima::GuestError;
+use zirbana_drivers::docker::guest::Unmet;
 use zirbana_drivers::supervisor::JobError;
 use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::HeldError;
+use zirbana_planner::guest::Unplanned;
 use zirbana_types::Name;
 
 mod commands;
@@ -108,8 +109,6 @@ enum Operation {
     Memory,
     #[display("read the process table for process {_0}, its parent, and its start")]
     Process(u32),
-    #[display("read the status Colima printed of the engine's guest")]
-    Status,
     #[display("write a daemon's property list")]
     Render,
     #[display("lock `{_0}` of the engine's folder")]
@@ -166,7 +165,9 @@ enum EngineError {
     #[error("could not {operation}")]
     Decode { operation: Operation, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]
-    Guest(#[from] GuestError),
+    Unplanned(#[from] Unplanned),
+    #[error(transparent)]
+    Guest(#[from] Unmet),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Docker(NEVec<DriverError>),
     #[error(transparent)]
@@ -230,22 +231,26 @@ impl From<EngineError> for ExitCode {
             }
             | EngineError::File(source) => source.into(),
             EngineError::Io { operation: Operation::Start(_), source: _ } | EngineError::Unplaced { environment: _ } => Self::Unavailable,
-            EngineError::Io { operation: Operation::Render | Operation::Memory | Operation::Process(_) | Operation::Status | Operation::Answer | Operation::Hold, source: _ }
+            EngineError::Io { operation: Operation::Render | Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ }
             | EngineError::Deadline(_)
             | EngineError::Encode(_) => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } => Self::Usage,
             EngineError::Definitions([(_, false), (_, false)]) => Self::NoInput,
-            EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) => Self::Config,
+            EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) | EngineError::Unplanned(Unplanned::Home { home: _, bytes: _, longest: _ }) =>
+                Self::Config,
             EngineError::Refused { source: _, written: _ } => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
-            EngineError::Decode { operation: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { operation: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>
-                Self::Protocol,
+            EngineError::Decode { operation: _, source: _ }
+            | EngineError::Unplanned(Unplanned::Listed(_))
+            | EngineError::Line(_)
+            | EngineError::Unserved { operation: _, answer: _ }
+            | EngineError::Unheld { label: _ }
+            | EngineError::Closed => Self::Protocol,
             EngineError::Guest(error) => match error {
-                GuestError::Unpinned { program: _ } => Self::Software,
-                GuestError::Path(_) => Self::Config,
-                GuestError::Fetch(_) | GuestError::Ended { command: _, status: _ } => Self::Unavailable,
-                GuestError::Docker(error) => docker(&error),
-                GuestError::Io(source) => source.into(),
+                Unmet::Unpinned => Self::Software,
+                Unmet::Path(_) => Self::Config,
+                Unmet::Fetch(_) | Unmet::Ended { command: _, status: _ } => Self::Unavailable,
+                Unmet::Io(source) => source.into(),
             },
             EngineError::Docker(errors) => docker(errors.first()),
             EngineError::Job(error) => match error {

@@ -21,7 +21,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::supervisor::{changed, observed, observed_status};
-use zirbana_planner::supervisor::{Act, Change, Status, files, planned};
+use zirbana_planner::supervisor::{Act, Change, Status, files, planned, prefixed};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -54,7 +54,7 @@ fn daemons(backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Daemon<Kee
 /// The one daemon these rows of a backend resolve to, and the property list `files` renders of it under a home, by its path.
 fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
     let [daemon] = <[_; 1]>::try_from(daemons(backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
-    let rendered = files(Os::Macos, &Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, home)?;
+    let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, home)?;
     Ok((rendered.keys().next().cloned().ok_or(io::ErrorKind::NotFound)?, rendered))
 }
 
@@ -62,7 +62,7 @@ fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(Path
 async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(backend, rows)?);
     let (held, loaded) = observed(Os::Macos, home, &named, &environment, &wanted).await.map_err(io::Error::other)?;
-    let plan = planned(Os::Macos, &named, &environment, home, &wanted, &held, &loaded)?;
+    let plan = planned(Os::Macos, &prefixed(&named, &environment), home, &wanted, &held, &loaded)?;
     for change in &plan {
         changed(Os::Macos, home, change).await.map_err(io::Error::other)?;
     }

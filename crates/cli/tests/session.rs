@@ -293,7 +293,7 @@ fn attach_tries_again_once_a_connection_closes_unanswered() -> io::Result<()> {
 #[test]
 fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<()> {
     let home = TempDir::new()?;
-    let docker = home.path().join(".zirbana/colima/zirbana/docker.sock");
+    let docker = home.path().join(".zirbana/lima/zirbana/sock/docker.sock");
     fs_err::create_dir_all(docker.parent().ok_or(io::ErrorKind::NotFound)?)?;
     let docker = UnixListener::bind(docker)?;
     let (mut serve, first) = served(home.path())?;

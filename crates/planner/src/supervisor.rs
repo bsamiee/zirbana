@@ -88,14 +88,14 @@ pub enum Own<'name> {
     Session { version: &'name str },
 }
 
-/// Every file a host's supervisor reads of a daemon, by path, with its bytes (decisions 230, 239, and 405).
+/// Every file a host's supervisor reads of a daemon named `prefix` and its id, by path, with its bytes (decisions 230, 239, and 405).
 ///
-/// On a Mac it is its property list, in the folder of its scope or, for a `'manual'` daemon, in the engine's `daemons` folder, and on Linux its
-/// unit beside its environment file.
-/// Where the daemon states none they hold the `PATH` of decision 232, the engine's folder as its folder, and no user (decision 391), and
-/// `command` is written as given. A home that is no UTF-8 fails, since both files are text.
-pub fn files(os: Os, backend: &Name, environment: &Name, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    let name = format!("{}{}", prefixed(backend, environment), daemon.id.name);
+/// A daemon of `local` takes the prefix of its backend and environment, and a job of the engine's own [`OWN`] alone (decision 240). On a Mac it is
+/// its property list, in the folder of its scope or, for a `'manual'` daemon, in the engine's `daemons` folder, and on Linux its unit beside its
+/// environment file. Where the daemon states none they hold the `PATH` of decision 232, the engine's folder as its folder, and no user (decision
+/// 391), and `command` is written as given. A home that is no UTF-8 fails, since both files are text.
+pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let name = format!("{prefix}{}", daemon.id.name);
     let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path of the engine's folder is no UTF-8"));
     let log = text(kept(daemon.scope, home, Own::Log { name: &name }))?;
     let cwd = daemon.cwd.clone().map_or_else(|| text(kept(daemon.scope, home, Own::Folder)), Ok)?;
@@ -109,7 +109,7 @@ pub fn files(os: Os, backend: &Name, environment: &Name, daemon: &Daemon<Keep, S
         }
         Os::Linux => {
             let variables = kept(daemon.scope, home, Own::Environment { name: &name });
-            let after = daemon.after.iter().map(|before| format!("{}{}", prefixed(backend, environment), before.name));
+            let after = daemon.after.iter().map(|before| format!("{prefix}{}", before.name));
             let unit = systemd::unit(daemon, after, &text(variables.clone())?, &log, &cwd)?;
             BTreeMap::from([(folder(os, daemon.scope, home).join(format!("{name}.service")), unit.into_bytes()), (variables, systemd::environment(daemon).into_bytes())])
         }
@@ -165,38 +165,29 @@ pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, Par
     })
 }
 
-/// The plan of the daemons of `environment` of `backend` on a host: the changes of each daemon's name in byte order of names.
+/// The plan of the daemons named under `prefix` on a host: the changes of each daemon's name in byte order of names.
 ///
 /// `held` holds each file the driver read with its bytes, a path under `home` being of user scope and any other of system scope, and `loaded`
-/// the status of each job under the prefix `zirbana.<backend>.<environment>.` its scope's supervisor lists (decision 431). A name under the prefix
-/// that a held file carries, its first dot-free word after the prefix where that word is a `Name` (decision 240), or that `loaded` lists, is
-/// removed in each scope no wanted daemon of that name takes, with its held files there and on systemd the link its `[Install]` section makes.
+/// the status of each job under the prefix its scope's supervisor lists (decision 431). A name under the prefix that a held file carries, its first
+/// dot-free word after the prefix where that word is a `Name` (decision 240), or that `loaded` lists, is removed in each scope no wanted daemon of
+/// that name takes, with its held files there and on systemd the link its `[Install]` section makes.
 /// A held file of a wanted daemon's own scope at a path its files lack, as after a change of its start on a Mac, is removed with its job before
 /// its change (decision 430).
 ///
 /// A wanted daemon's bytes differ where a file of `files` is absent from `held` or holds other bytes, and its job is loaded where its status is
 /// any but `Unloaded` and no removal of its own scope came before: a loaded job whose bytes differ is reloaded, an unloaded one loaded, and a
 /// manual one written and left unloaded (decisions 233, 235, and 405).
-pub fn planned(
-    os: Os,
-    backend: &Name,
-    environment: &Name,
-    home: &Path,
-    wanted: &[Daemon<Keep, Scope>],
-    held: &BTreeMap<PathBuf, Vec<u8>>,
-    loaded: &BTreeMap<(String, Scope), Status>,
-) -> io::Result<Vec<Change>> {
-    let prefix = prefixed(backend, environment);
+pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], held: &BTreeMap<PathBuf, Vec<u8>>, loaded: &BTreeMap<(String, Scope), Status>) -> io::Result<Vec<Change>> {
     // A word after the prefix that is no name carries no daemon's name (decision 240), and a name refuses nothing else.
     let under = |word: &str| match Name::try_new(word) {
         Ok(name) => Some(format!("{prefix}{name}")),
         Err(Refusal::Value { rule: _, found: _ } | Refusal::Duplicate { .. } | Refusal::Unresolved { .. } | Refusal::Unhonored { .. } | Refusal::Cycle { .. }) => None,
     };
     let carrying = held.keys().filter_map(|path| {
-        let name = under(path.file_name()?.to_str()?.strip_prefix(&prefix)?.split_once('.')?.0)?;
+        let name = under(path.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('.')?.0)?;
         Some(((name, if path.starts_with(home) { Scope::User } else { Scope::System }), Some(path)))
     });
-    let listed = loaded.keys().filter_map(|(name, scope)| Some(((under(name.strip_prefix(&prefix)?)?, *scope), None)));
+    let listed = loaded.keys().filter_map(|(name, scope)| Some(((under(name.strip_prefix(prefix)?)?, *scope), None)));
     let mut present = carrying.chain(listed).fold(BTreeMap::<String, BTreeMap<Scope, BTreeSet<PathBuf>>>::new(), |mut present, ((name, scope), path)| {
         present.entry(name).or_default().entry(scope).or_default().extend(path.cloned());
         present
@@ -206,7 +197,7 @@ pub fn planned(
     let mut plan = Vec::new();
     for name in names {
         let daemon = wanted.remove(&name);
-        let files = daemon.map(|daemon| files(os, backend, environment, daemon, home)).transpose()?;
+        let files = daemon.map(|daemon| files(os, prefix, daemon, home)).transpose()?;
         let mut cleared = false;
         for (scope, mut paths) in present.remove(&name).unwrap_or_default() {
             let own = daemon.zip(files.as_ref()).filter(|(daemon, _)| daemon.scope == scope);
@@ -274,8 +265,8 @@ pub(crate) fn limit(os: Os, bytes: &[u8]) -> Option<Size> {
     }
 }
 
-/// The name of the `tend` timer on every host, its label on a Mac and its units' name on Linux.
-pub const TEND: &str = "zirbana.tend";
+/// The word of the `tend` timer, whose name [`own`] gives on every host, its label on a Mac and its units' name on Linux.
+pub const TEND: &str = "tend";
 
 /// Every file of the `tend` timer of a host under a scope, by path, with its bytes (section 08.5, decisions 250 and 251).
 ///
@@ -284,15 +275,24 @@ pub const TEND: &str = "zirbana.tend";
 /// property list does, and on Linux the timer `zirbana.tend.timer`, which catches up a run missed while the host was off, and the service
 /// `zirbana.tend.service` it starts, which runs once per start. A home that is no UTF-8 fails.
 pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let name = own(TEND);
     let folder = folder(os, scope, home);
     let copy =
         kept(scope, home, Own::Engine { version }).into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the engine's own copy has a path that is no UTF-8"))?;
     Ok(match os {
-        Os::Macos => BTreeMap::from([(folder.join(format!("{TEND}.plist")), launchd::timer(TEND, scope, &copy)?)]),
-        Os::Linux => systemd::timer(&copy).map(|(extension, text)| (folder.join(format!("{TEND}.{extension}")), text.into_bytes())).into(),
+        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, &copy)?)]),
+        Os::Linux => systemd::timer(&copy).map(|(extension, text)| (folder.join(format!("{name}.{extension}")), text.into_bytes())).into(),
     })
 }
 
+/// The prefix of each job the engine writes, a job of its own taking it alone, with no backend and no environment (decisions 209, 240, and 250).
+pub const OWN: &str = "zirbana.";
+
+/// The name of a job of the engine's own, `zirbana.<word>`: the `tend` timer's `zirbana.tend` and the guest's agent's `zirbana.lima`, which
+/// [`files`] gives a daemon named under [`OWN`].
+#[must_use]
+pub fn own(word: &str) -> String { format!("{OWN}{word}") }
+
 /// The prefix of each daemon's name of an environment of a backend, `zirbana.<backend>.<environment>.` (section 08.4).
 #[must_use]
-pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("zirbana.{backend}.{environment}.") }
+pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }

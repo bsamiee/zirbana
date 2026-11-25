@@ -30,7 +30,7 @@ use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::supervisor::{changed, observed, observed_status, timed};
 use zirbana_drivers::tend::{self, contents, copied, current, tidied};
 use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, Own, Status, TEND, files, kept, planned, timer};
+use zirbana_planner::supervisor::{Act, Change, Own, Status, TEND, files, kept, own, planned, prefixed, timer};
 use zirbana_planner::tend::{Trim, trimmed};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
@@ -65,7 +65,7 @@ fn daemons(backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep, Scope>>> 
 async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(backend, rows)?);
     let (held, loaded) = observed(Os::Linux, Path::new(HOME), &named, &environment, &wanted).await.map_err(io::Error::other)?;
-    let plan = planned(Os::Linux, &named, &environment, Path::new(HOME), &wanted, &held, &loaded)?;
+    let plan = planned(Os::Linux, &prefixed(&named, &environment), Path::new(HOME), &wanted, &held, &loaded)?;
     for change in &plan {
         changed(Os::Linux, Path::new(HOME), change).await.map_err(io::Error::other)?;
     }
@@ -107,7 +107,7 @@ async fn by_hand(scope: Scope, script: &str, path: &Path) -> io::Result<()> { su
 /// file, as section 08.3 rows 03 and 04 place them.
 fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap<PathBuf, Vec<u8>>)> {
     let [daemon] = <[_; 1]>::try_from(daemons(backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
-    let rendered = files(Os::Linux, &Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, Path::new(HOME))?;
+    let rendered = files(Os::Linux, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME))?;
     Ok((daemon, rendered))
 }
 
@@ -290,17 +290,16 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service() -> io::Result<()> {
-    const NAME: &str = "zirbana.tend";
-    let files = timer(Os::Linux, Scope::User, Path::new(HOME), env!("CARGO_PKG_VERSION"))?;
-    let (unit, service) = (format!("{NAME}.timer"), format!("{NAME}.service"));
+    let (name, files) = (own(TEND), timer(Os::Linux, Scope::User, Path::new(HOME), env!("CARGO_PKG_VERSION"))?);
+    let (unit, service) = (format!("{name}.timer"), format!("{name}.service"));
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let states = async || io::Result::Ok([state(Scope::User, "is-enabled", &unit).await?, state(Scope::User, "is-active", &unit).await?, state(Scope::User, "is-active", &service).await?]);
         let listed = async || io::Result::Ok(text(succeeded(ran(false, &systemctl(Scope::User, &["list-timers", "--all", "--plain", "--no-legend", &unit])).await?)?.stdout)?.contains(&unit));
-        changed(Os::Linux, Path::new(HOME), &change(NAME, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
+        changed(Os::Linux, Path::new(HOME), &change(&name, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
         assert_eq!((states().await?, listed().await?), (["enabled", "active", "inactive"].map(str::to_owned), true), "decision 489: a load enables and starts the timer alone");
-        changed(Os::Linux, Path::new(HOME), &change(NAME, Scope::User, Act::Reload(files.clone()))).await.map_err(io::Error::other)?;
+        changed(Os::Linux, Path::new(HOME), &change(&name, Scope::User, Act::Reload(files.clone()))).await.map_err(io::Error::other)?;
         assert_eq!((states().await?, listed().await?), (["enabled", "active", "inactive"].map(str::to_owned), true), "decision 489: a reload restarts the timer alone");
-        changed(Os::Linux, Path::new(HOME), &change(NAME, Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
+        changed(Os::Linux, Path::new(HOME), &change(&name, Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
         let exist = files.keys().map(fs_err::exists).collect::<io::Result<Vec<_>>>()?;
         assert_eq!((state(Scope::User, "is-active", &unit).await?, listed().await?, exist), ("inactive".to_owned(), false, vec![false, false]), "decision 489: a removal disables and stops it");
         Ok(())
@@ -319,18 +318,18 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let install = async || {
             let held = contents(files.keys().map(PathBuf::as_path)).await?;
-            io::Result::Ok(installed(VERSION, !current(&engine, &copy).await?, files.clone(), &held, timed(Os::Linux, Scope::User, TEND).await.map_err(io::Error::other)?))
+            io::Result::Ok(installed(VERSION, !current(&engine, &copy).await?, files.clone(), &held, timed(Os::Linux, Scope::User, &own(TEND)).await.map_err(io::Error::other)?))
         };
         let first = install().await?;
-        assert_eq!((first.differs, &first.timer), (true, &change(TEND, Scope::User, Act::Load(files.clone()))), "decision 488: a first plan writes the copy and loads the timer");
+        assert_eq!((first.differs, &first.timer), (true, &change(&own(TEND), Scope::User, Act::Load(files.clone()))), "decision 488: a first plan writes the copy and loads the timer");
         copied(&engine, &copy).await?;
         changed(Os::Linux, home, &first.timer).await.map_err(io::Error::other)?;
         let mode = fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777;
-        let states = [state(Scope::User, "is-enabled", &format!("{TEND}.timer")).await?, state(Scope::User, "is-active", &format!("{TEND}.timer")).await?];
+        let states = [state(Scope::User, "is-enabled", &format!("{}.timer", own(TEND))).await?, state(Scope::User, "is-active", &format!("{}.timer", own(TEND))).await?];
         assert_eq!((current(&engine, &copy).await?, mode, states), (true, 0o755, ["enabled", "active"].map(str::to_owned)), "decision 488: the copy holds the engine, and its timer runs");
         let second = install().await?;
-        assert_eq!((second.differs, &second.timer), (false, &change(TEND, Scope::User, Act::Unchanged)), "decision 488: a second plan changes nothing");
-        changed(Os::Linux, home, &change(TEND, Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
+        assert_eq!((second.differs, &second.timer), (false, &change(&own(TEND), Scope::User, Act::Unchanged)), "decision 488: a second plan changes nothing");
+        changed(Os::Linux, home, &change(&own(TEND), Scope::User, Act::Remove(files.keys().cloned().collect()))).await.map_err(io::Error::other)?;
         fs_err::tokio::remove_dir_all(copy.parent().ok_or(io::ErrorKind::NotFound)?).await
     })
 }

@@ -4,7 +4,8 @@
 //!
 //! Written from `DESIGN.md` section 07.1, decisions [200], [203], [204], [396], [417], and [418] of its section 16, `research/docker-access.md`
 //! section 03, and the picks of `research/phase-05-plan.md` sections 04.1 and 04.5. The interface these tests call, in `zirbana_planner::access`:
-//! - `endpoint(os: Os, folder: &Path) -> PathBuf`: the socket of this computer's Docker, `folder` being the engine's own
+//! - `endpoint(os: Os, folder: &Path) -> PathBuf`: the socket of this computer's Docker, `folder` being the engine's own, on a Mac the one the
+//!   guest's file forwards to `sock/docker.sock` of the guest's folder under Lima's home (decision [396])
 //! - `outdated(status: u16, message: &str) -> bool`: whether Docker's refusal is the one of a daemon older than the API version the engine names
 //! - `user(passwd: &str, uid: u32) -> Option<&str>`: the name `/etc/passwd`, given as its text, holds for a user id
 //! - `installing(script: &Path, user: &str, terminal: bool) -> [Vec<&OsStr>; 2]`: the arguments of `sudo` for each step of the install
@@ -32,12 +33,11 @@ use zirbana_resolver::Os;
 /// name `docker` begins.
 const GROUPS: &str = "root:x:0:\nsudo:x:27:zirbana-trial\ndocker-users:x:990:zirbana\ndocker:x:989:ann,zirbana-trial,bob\nzirbana-trial:x:1000:\n";
 
-// The guest under Lima alone of open row [186] of `STANDARD.md` moves the socket to `lima/zirbana/sock/docker.sock` (decision [396]), and the
-// release to 29.10.1 (decision [203]): until it lands, these two tests hold the code's Colima socket and its 29.10.0.
+// Decision [396]: the socket the guest's file forwards to `sock/docker.sock` of the guest's folder under Lima's home.
 #[rstest]
-#[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/colima/zirbana/docker.sock")]
+#[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/lima/zirbana/sock/docker.sock")]
 #[case::linux(Os::Linux, "/var/run/docker.sock")]
-fn the_endpoint_is_the_engine_s_colima_guest_on_a_mac_and_the_system_daemon_on_linux(#[case] os: Os, #[case] socket: PathBuf) {
+fn the_endpoint_is_the_engine_s_guest_s_forward_on_a_mac_and_the_system_daemon_on_linux(#[case] os: Os, #[case] socket: PathBuf) {
     assert_eq!(endpoint(os, Path::new("/Users/zirbana-trial/.zirbana")), socket, "the socket of {os:?} for the engine's folder /Users/zirbana-trial/.zirbana");
 }
 
@@ -67,7 +67,7 @@ fn a_user_id_names_the_user_whose_third_field_it_is(#[case] uid: u32, #[case] na
 #[case::with_a_terminal(true, &[])]
 #[case::without_one(false, &["-n"])]
 fn the_script_runs_at_the_pinned_release_and_the_user_joins_docker_each_under_sudo(#[case] terminal: bool, #[case] prompt: &[&str]) {
-    let want = [[prompt, &["sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.0"]].concat(), [prompt, &["usermod", "-aG", "docker", "zirbana-trial"]].concat()];
+    let want = [[prompt, &["sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.1"]].concat(), [prompt, &["usermod", "-aG", "docker", "zirbana-trial"]].concat()];
     assert_eq!(
         installing(Path::new("/tmp/zirbana-trial/install.sh"), "zirbana-trial", terminal),
         want.map(|step| step.into_iter().map(OsStr::new).collect::<Vec<_>>()),

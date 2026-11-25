@@ -27,7 +27,7 @@ use tokio::runtime::Builder;
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_drivers::fetch::{self, fetched};
-use zirbana_planner::access::{SCRIPT, SCRIPT_SHA256, endpoint};
+use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, endpoint};
 use zirbana_resolver::Os;
 
 /// The guest.
@@ -159,11 +159,11 @@ fn docker_installs_on_a_fresh_linux_guest() -> io::Result<()> {
     let ran = guest.limactl(["shell", "--workdir", "/", GUEST, "/tmp/zirbana-trial", "--exact", INSIDE, WORDS, "--include-ignored", "--nocapture"])?;
     let (stdout, stderr) = (String::from_utf8_lossy(&ran.stdout).into_owned(), String::from_utf8_lossy(&ran.stderr).into_owned());
     let invocation = format!("ran with {}", escaped(["--exact", INSIDE, WORDS, "--include-ignored", "--nocapture"]));
-    let lines = stdout.lines().filter(|line| line.starts_with("ran with ") || line.starts_with("reached Docker ")).collect::<Vec<_>>();
+    let (lines, reached) = (stdout.lines().filter(|line| line.starts_with("ran with ") || line.starts_with("reached Docker ")).collect::<Vec<_>>(), format!("reached Docker {RELEASE}"));
     assert_eq!(
         (ran.status.code(), lines),
-        (Some(0), vec![invocation.as_str(), invocation.as_str(), "reached Docker 29.10.0"]),
-        "one run that installs Docker 29.10.0 and joins the group, and one under `sg docker -c` with the same words that reaches it\n{stdout}\n{stderr}"
+        (Some(0), vec![invocation.as_str(), invocation.as_str(), reached.as_str()]),
+        "one run that installs Docker {RELEASE} and joins the group, and one under `sg docker -c` with the same words that reaches it\n{stdout}\n{stderr}"
     );
     let kept = guest.limactl(["shell", "--workdir", "/", GUEST, "test", "-s", "/etc/apt/sources.list.d/docker.list"])?.status;
     assert!(kept.success(), "decision 203: Docker's repository stays, where `test -s` of its list exited {kept}");

@@ -5,11 +5,12 @@
 //! Written from `DESIGN.md` sections 08.2 to 08.5, decisions 205, 230 to 241, 250, 251, 382 to 386, 391, 405, 421, 430, and 431 of its section
 //! 16, rule 11 of `STANDARD.md` section 02, and `SHAPE.md` section 03.4. The interface these tests call, in `zirbana_planner::supervisor`, with no
 //! file read or written, no job loaded, no command run, and no clock read:
-//! - `files(os, backend, environment, daemon, home)`: every file a supervisor reads of a resolved daemon, by path, with its bytes: a property
+//! - `files(os, prefix, daemon, home)`: every file a supervisor reads of a resolved daemon named `prefix` and its id, by path, with its bytes, the
+//!   prefix being `prefixed(backend, environment)` for a daemon of `local` and `OWN` for a job of the engine's own: a property
 //!   list on a Mac, in the engine's `daemons` folder for a `'manual'` daemon, and a unit beside its environment file on Linux
 //! - `status(os, name, exit, output)`: the `Status` that `launchctl list <label>` or `systemctl show <unit>` printed with that exit code, or an
 //!   error naming the command, exit, and output
-//! - `planned(os, backend, environment, home, wanted, held, loaded)`: each `Change` of each daemon's name, its scope and its `Act`, from the
+//! - `planned(os, prefix, home, wanted, held, loaded)`: each `Change` of each daemon's name, its scope and its `Act`, from the
 //!   wanted daemons against each file the driver read with its bytes and the status of each job a supervisor lists, by name and scope
 //! - `kept(scope, home, own)`: where the engine keeps one of its own files
 //! - `timer(os, scope, home, version)`: every file of the `tend` timer by path, with its bytes
@@ -29,7 +30,7 @@
 //! - Changes of names in byte order of names
 //!
 //! Owed elsewhere, and tested nowhere here: a program that differs from its uploaded file's name or that its host lacks (decisions 383, 419),
-//! `zirbana.colima` (decision 209), and an uploaded binary and the own copy as changes of the plan (decision 241).
+//! the agent `zirbana.lima` (decision 209), in `tests/src/guest.rs`, and an uploaded binary and the own copy as changes of the plan (decision 241).
 
 use core::num::NonZero;
 use core::{assert_matches, iter};
@@ -41,7 +42,7 @@ use std::string::FromUtf8Error;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope};
-use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, files, kept, planned, status, timer};
+use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, files, kept, planned, prefixed, status, timer};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::{Name, Refusal};
 
@@ -106,7 +107,7 @@ fn daemon_of(document: &Document, system: Os, name: &str) -> Result<Daemon<Keep,
 /// Every file of the daemon `name` of a document in an environment on a system, rendered under a home, as text in byte order of paths.
 fn texts(document: &Document, system: Os, name: &str, environment: &str, home: &str) -> Result<Vec<(PathBuf, String)>, Failure> {
     let daemon = daemon_of(document, system, name)?;
-    files(system, &document.backend, &Name::try_new(environment)?, &daemon, Path::new(home))?.into_iter().map(|(path, bytes)| Ok((path, String::from_utf8(bytes)?))).collect()
+    files(system, &prefixed(&document.backend, &Name::try_new(environment)?), &daemon, Path::new(home))?.into_iter().map(|(path, bytes)| Ok((path, String::from_utf8(bytes)?))).collect()
 }
 
 /// The property list of the daemon `sync` of a document in `local`, on a Mac whose user's home is `MAC_HOME`, as text.
@@ -639,7 +640,7 @@ const fn home_of(system: Os) -> &'static str {
 
 /// Every file `files` renders of a daemon of backend `tools` in `local` on a system, under its home.
 fn rendered(system: Os, daemon: &Daemon<Keep, Scope>) -> Result<BTreeMap<PathBuf, Vec<u8>>, Failure> {
-    Ok(files(system, &Name::try_new("tools")?, &Name::try_new("local")?, daemon, Path::new(home_of(system)))?)
+    Ok(files(system, &prefixed(&Name::try_new("tools")?, &Name::try_new("local")?), daemon, Path::new(home_of(system)))?)
 }
 
 /// The plan of backend `tools` in `local` on a system, each wanted daemon listed in its own scope with its status where that is not
@@ -648,7 +649,7 @@ fn plan(system: Os, wanted: &[(Daemon<Keep, Scope>, Status)], files: &BTreeMap<P
     let statuses = wanted.iter().filter(|(_, status)| *status != Status::Unloaded).map(|(daemon, status)| ((format!("zirbana.tools.local.{}", daemon.id.name), daemon.scope), *status));
     let loaded = statuses.chain(listed.iter().map(|(name, scope)| (((*name).to_owned(), *scope), RUNNING_JOB))).collect();
     let daemons = wanted.iter().map(|(daemon, _)| daemon.clone()).collect::<Vec<_>>();
-    Ok(planned(system, &Name::try_new("tools")?, &Name::try_new("local")?, Path::new(home_of(system)), &daemons, files, &loaded)?)
+    Ok(planned(system, &prefixed(&Name::try_new("tools")?, &Name::try_new("local")?), Path::new(home_of(system)), &daemons, files, &loaded)?)
 }
 
 /// The changes of the daemon `sync` of these fields on a system, each file of `files` in byte order of paths held as `held` states it and
@@ -788,7 +789,7 @@ fn daemon_under_system_scope_is_planned_in_the_system_folders(#[case] system: Os
     ])]
 )]
 // The engine's own jobs share the shorter prefix and are never removed by it (DESIGN [240]).
-#[case::own_colima_job(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.colima.plist"], vec![])]
+#[case::own_guest_agent(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.lima.plist"], vec![])]
 #[case::own_tend_job(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.tend.plist"], vec![])]
 #[case::own_tend_timer(Os::Linux, &["/home/dev/.config/systemd/user/zirbana.tend.timer", "/home/dev/.config/systemd/user/zirbana.tend.service"], vec![])]
 #[case::another_backend(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.shop.local.old.plist"], vec![])]
@@ -830,7 +831,7 @@ fn loaded_job_whose_file_is_gone_is_removed_in_its_scope(#[case] system: Os, #[c
 
 #[rstest]
 // The engine's own jobs and other environments stay, whatever the supervisor lists (DESIGN [240]).
-#[case::own_job(&[("zirbana.colima", Scope::User), ("zirbana.tend", Scope::User)])]
+#[case::own_job(&[("zirbana.lima", Scope::User), ("zirbana.tend", Scope::User)])]
 #[case::another_environment(&[("zirbana.tools.staging.web", Scope::User)])]
 #[case::name_past_a_daemon_s(&[("zirbana.tools.local.web.service", Scope::User)])]
 fn loaded_name_outside_the_prefix_is_no_removal(#[case] listed: &[(&str, Scope)]) -> Result<(), Failure> {
@@ -933,10 +934,10 @@ fn every_daemon_and_every_file_of_its_prefix_takes_its_changes_in_byte_order_of_
     let statuses = BTreeMap::from([("sync", RUNNING_JOB), ("net", RUNNING_JOB), ("watch", Status::Unloaded), ("cache", Status::Unloaded)]);
     let wanted = daemons.iter().map(|daemon| (daemon.clone(), statuses.get(daemon.id.name.as_ref()).copied().unwrap_or(Status::Unloaded))).collect::<Vec<_>>();
     let agents = |name: &str| format!("/Users/dev/Library/LaunchAgents/zirbana.{name}.plist");
-    let (old, colima, shop) = (agents("tools.local.old"), agents("colima"), agents("shop.local.sync"));
+    let (old, lima, shop) = (agents("tools.local.old"), agents("lima"), agents("shop.local.sync"));
     let mut files = net;
     files.extend(
-        [(agents("tools.local.sync"), b"<sync, edited>".to_vec()), (old.clone(), b"<old>".to_vec()), (colima, b"<colima>".to_vec()), (shop, b"<shop>".to_vec())]
+        [(agents("tools.local.sync"), b"<sync, edited>".to_vec()), (old.clone(), b"<old>".to_vec()), (lima, b"<lima>".to_vec()), (shop, b"<shop>".to_vec())]
             .map(|(path, bytes)| (PathBuf::from(path), bytes)),
     );
     let change = |name: &str, act| Change { name: format!("zirbana.tools.local.{name}"), scope: Scope::User, act };

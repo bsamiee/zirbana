@@ -43,10 +43,10 @@ use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, fetched, installed};
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
-use zirbana_planner::colima::pinned;
-use zirbana_planner::supervisor::{Own, Status, files, kept, status};
+use zirbana_planner::guest::{file, pinned};
+use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::Name;
+use zirbana_types::{Name, Size};
 
 /// The guest, and the backend of the launchd cases' agent.
 const GUEST: &str = "zirbana-trial-lima";
@@ -140,6 +140,25 @@ impl Home {
         self.ran([OsStr::new(verb), OsStr::new("--name"), OsStr::new(GUEST), OsStr::new("--tty=false"), file.as_os_str()]).map(drop)
     }
 
+    /// Makes and starts the guest from the engine's own file of 2 processors and 2 GiB holding `script`, read from standard input as the driver
+    /// hands it to `limactl`, and returns its Docker once it answers.
+    fn engine_made(&self, runtime: &Runtime, script: &str) -> io::Result<(Docker, SystemVersion)> {
+        let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
+        let mut child = self.limactl(["start", "--name", GUEST, "--tty=false", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script).as_bytes())?;
+        }
+        let made = child.wait_with_output()?;
+        made.status.success().ok_or_else(|| io::Error::other(format!("`limactl start -` exited {}: {}", made.status, String::from_utf8_lossy(&made.stderr))))?;
+        self.answered(runtime, 120)
+    }
+
+    /// What a command of the guest's Docker printed to both its streams, beside its exit code, as the guest's user runs it.
+    fn docker(&self, arguments: &[&str]) -> io::Result<(Option<i32>, String)> {
+        let ran = self.limactl(iter::chain(["shell", "--workdir", "/", GUEST, "docker"], arguments.iter().copied())).output()?;
+        Ok((ran.status.code(), format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr))))
+    }
+
     /// The guest's Docker at the forwarded socket through the engine's own client, once it answers a version, within `seconds`.
     fn answered(&self, runtime: &Runtime, seconds: u16) -> io::Result<(Docker, SystemVersion)> {
         let docker = reached(&self.socket()).map_err(io::Error::other)?;
@@ -193,7 +212,8 @@ impl Agent {
         let Resources { containers: _, daemons, instances: _ } =
             resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
         let [daemon]: [Daemon<Keep, Scope>; 1] = daemons.try_into().map_err(|daemons: Vec<_>| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
-        let rendered = files(Os::Macos, &Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, home.0.path())?;
+        let prefix = prefixed(&Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
+        let rendered = files(Os::Macos, &prefix, &daemon, home.0.path())?;
         fs_err::write(&self.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?)?;
         printed(Command::new("launchctl").args([OsStr::new("bootstrap"), OsStr::new(&self.domain), self.file.as_os_str()])).map(drop)
     }
@@ -306,6 +326,82 @@ fn page(address: IpAddr, port: u16) -> io::Result<String> {
         stream.read_to_string(&mut page).map(|_| page)
     });
     read.or_else(|error| if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) { Ok(String::new()) } else { Err(error) })
+}
+
+#[test]
+fn the_engine_s_file_installs_the_pinned_release_through_the_pinned_script_on_debian_13() -> io::Result<()> {
+    let (runtime, home, began) = begun(Cache::Shared)?;
+    let script = home.prepared(&runtime)?;
+    logged(began, "fetched")?;
+    let (_, version) = home.engine_made(&runtime, &script)?;
+    let system = home.ran(["shell", "--workdir", "/", GUEST, "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?;
+    logged(began, &format!("{} answered at Docker {} and API {}", system.trim_end(), version.version.as_deref().unwrap_or("unnamed"), version.api_version.as_deref().unwrap_or("unnamed")))?;
+    let listed = home.listed()?;
+    assert_eq!(
+        (version.version.as_deref(), system.trim_end(), (listed.cpus, listed.memory), listed.config.mounts.len()),
+        (Some(RELEASE), "Debian GNU/Linux 13 (trixie)", (2, 2 << 30), 0),
+        "decisions 203 and 207: Docker {RELEASE} by the script at its pinned commit, on Debian 13 at the size the file states, with no mount"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_container_reaches_a_listener_on_the_mac_at_host_docker_internal() -> io::Result<()> {
+    const MARKER: &str = "zirbana-trial-lima listens on the Mac";
+    let (runtime, home, began) = begun(Cache::Shared)?;
+    let script = home.prepared(&runtime)?;
+    home.engine_made(&runtime, &script)?;
+    logged(began, "made from the engine's file")?;
+    // A listener on the Mac at each address, answering one request with its marker while a container asks `host.docker.internal` for it.
+    let reached = |address: Ipv4Addr| -> io::Result<(Option<i32>, String, bool)> {
+        let listener = TcpListener::bind((address, 0))?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://host.docker.internal:{}/", listener.local_addr()?.port());
+        let mut asking =
+            home.limactl(["shell", "--workdir", "/", GUEST, "docker", "run", "--rm", IMAGE, "wget", "-q", "-O", "-", "-T", "20", &url]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut answered = false;
+        while asking.try_wait()?.is_none() {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    stream.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len()).as_bytes())?;
+                    answered = true;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
+                Err(error) => return Err(error),
+            }
+        }
+        let asked = asking.wait_with_output()?;
+        Ok((asked.status.code(), format!("{}{}", String::from_utf8_lossy(&asked.stdout), String::from_utf8_lossy(&asked.stderr)), answered))
+    };
+    let (everywhere, loopback) = (reached(Ipv4Addr::UNSPECIFIED)?, reached(Ipv4Addr::LOCALHOST)?);
+    logged(began, &format!("a listener on 0.0.0.0 gave {everywhere:?}, and one on 127.0.0.1 gave {loopback:?}"))?;
+    assert_eq!(
+        (everywhere.0, everywhere.1.contains(MARKER), everywhere.2),
+        (Some(0), true, true),
+        "decision 256: `hostResolver.hosts` maps `host.docker.internal` to `host.lima.internal`, which reaches an app on the Mac bound to 0.0.0.0"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_amd64_image_says_what_it_prints_in_a_guest_with_rosetta_off() -> io::Result<()> {
+    let (runtime, home, began) = begun(Cache::Shared)?;
+    let script = home.prepared(&runtime)?;
+    home.engine_made(&runtime, &script)?;
+    let (native, _) = home.docker(&["run", "--rm", IMAGE, "uname", "-m"])?;
+    let (exit, said) = home.docker(&["run", "--rm", "--platform", "linux/amd64", IMAGE, "uname", "-m"])?;
+    let handlers = home.ran(["shell", "--workdir", "/", GUEST, "sh", "-c", "ls /proc/sys/fs/binfmt_misc"])?;
+    logged(
+        began,
+        &format!("the native image exited {native:?}, the amd64 one exited {exit:?} and printed:\n{said}\nhandlers registered: {}", handlers.split_whitespace().collect::<Vec<_>>().join(" ")),
+    )?;
+    assert_eq!(
+        (native, exit != Some(0), said.contains("exec format error"), handlers.contains("rosetta") || handlers.contains("qemu")),
+        (Some(0), true, true, false),
+        "decision 516: with Rosetta off and no emulator an amd64 program fails as the kernel refuses its format, where the guest's own runs"
+    );
+    Ok(())
 }
 
 #[test]

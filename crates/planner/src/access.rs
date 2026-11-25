@@ -1,7 +1,7 @@
 //! How the engine reaches Docker on this computer (`docs/DESIGN.md` section 07.1).
 //!
-//! Its socket by system, an older daemon's refusal told apart, Docker's install script on Linux at its pinned commit and release, and the engine
-//! run again under group `docker` (decisions 200, 203, 204, and 396).
+//! Its socket by system, an older daemon's refusal told apart, Docker's install script at its pinned commit and release, on Linux and in a Mac's
+//! guest, and the engine run again under group `docker` (decisions 200, 203, 204, and 396).
 
 use core::iter;
 use core::num::ParseIntError;
@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use shlex::QuoteError;
 use zirbana_resolver::Os;
 
+use crate::guest::NAME;
+
 /// Docker's install script at commit `8ad27bd` of `docker/docker-install`, of 2026-11-06.
 pub const SCRIPT: &str = "https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh";
 
@@ -19,7 +21,7 @@ pub const SCRIPT: &str = "https://raw.githubusercontent.com/docker/docker-instal
 pub const SCRIPT_SHA256: &str = "77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d";
 
 /// The Docker Engine release the script installs.
-pub const RELEASE: &str = "29.10.0";
+pub const RELEASE: &str = "29.10.1";
 
 /// The group that holds Docker's socket, as `docker.socket` names it.
 const GROUP: &str = "docker";
@@ -39,12 +41,12 @@ pub enum Unregrouped {
     Nul(#[from] QuoteError),
 }
 
-/// The socket of this computer's Docker: the engine's own Colima guest at `colima/zirbana/docker.sock` of the engine's `folder` on a Mac
+/// The socket of this computer's Docker: the one the engine's guest forwards to `lima/zirbana/sock/docker.sock` of the engine's `folder` on a Mac
 /// (decision 396), and the system's rootful daemon on Linux.
 #[must_use]
 pub fn endpoint(os: Os, folder: &Path) -> PathBuf {
     match os {
-        Os::Macos => folder.join("colima/zirbana/docker.sock"),
+        Os::Macos => folder.join("lima").join(NAME).join("sock/docker.sock"),
         Os::Linux => PathBuf::from("/var/run/docker.sock"),
     }
 }

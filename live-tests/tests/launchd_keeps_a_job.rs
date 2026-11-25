@@ -30,7 +30,7 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
-use zirbana_planner::supervisor::{Own, Status, files, kept, status};
+use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -115,7 +115,7 @@ fn daemon(name: &str, scope: &str, command: &[&str]) -> io::Result<Daemon<Keep, 
 /// Returns the job's guard, its label, and what `launchctl bootstrap` ended with.
 fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Result<(Loaded, String, Output)> {
     let label = format!("zirbana.{BACKEND}.local.{}", daemon.id.name);
-    let rendered = files(Os::Macos, &Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, daemon, here.own.path())?;
+    let rendered = files(Os::Macos, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), daemon, here.own.path())?;
     let bytes = rendered.into_values().next().ok_or(io::ErrorKind::NotFound)?;
     let folder = kept(daemon.scope, here.own.path(), Own::Folder);
     let (root, target, file) = match domain {

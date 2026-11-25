@@ -17,14 +17,10 @@ filter       = "binary_id(zirbana-live-tests::docker_installs_on_linux)"
 slow-timeout = { period = "120s", terminate-after = 10 } # The guest case took 59 to 91 s with its Ubuntu image already fetched, and twenty minutes leave room to fetch it
 
 [[profile.default.overrides]]
-filter         = "binary_id(zirbana-live-tests::colima_starts_under_its_home)"
-slow-timeout   = { period = "120s", terminate-after = 5 } # The guest case took 70 to 73 s with Colima's image already cached, and ten minutes leave room to fetch it
+filter         = "binary_id(zirbana-live-tests::guest_starts_under_its_home)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # The guest case makes a Debian guest that installs Docker on its first boot and restarts it, and twenty minutes leave room for a cold image
 success-output = "immediate"                               # The case writes the time each step of the guest took
-
-[[profile.default.overrides]]
-filter         = "binary_id(zirbana-live-tests::colima_under_launchd)"
-slow-timeout   = { period = "120s", terminate-after = 5 } # The case took 56 to 60 s with Colima's image already cached, and ten minutes leave room to fetch it
-success-output = "immediate"                               # The case writes the time each step of the agent took
+test-group     = "lima"
 
 [[profile.default.overrides]]
 filter         = "binary_id(zirbana-live-tests::systemd_keeps_a_unit)"

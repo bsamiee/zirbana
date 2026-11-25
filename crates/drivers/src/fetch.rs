@@ -4,7 +4,7 @@
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use flate2::read::GzDecoder;
 use http_body_util::BodyExt as _;
@@ -48,8 +48,6 @@ pub enum Unfetched {
 pub enum Packed {
     /// The file is the program.
     Bare,
-    /// A gzip tar archive whose member at this path is the program, and nothing else of it is kept.
-    Member(&'static str),
     /// A gzip tar archive unpacked whole into the folder, its member at this path the program.
     Whole(&'static str),
 }
@@ -101,28 +99,25 @@ pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, i
     fs_err::tokio::create_dir_all(place).await?;
     let file = NamedTempFile::new_in(place)?;
     fetched(url, sha256, &mut File::from_std(file.reopen()?)).await?;
-    // The program `member` of the archive, copied into a temporary file beside its place, with every other member unpacked inside `rest`.
-    let unpacked = async |archived: NamedTempFile, member: &'static str, rest: Option<PathBuf>| -> Result<NamedTempFile, Unfetched> {
-        let place = place.to_owned();
-        task::spawn_blocking(move || {
-            let (mut archive, mut held) = (Archive::new(GzDecoder::new(archived.reopen()?)), NamedTempFile::new_in(place)?);
-            let found = archive.entries()?.try_fold(false, |found, entry| {
-                let mut entry = entry?;
-                match &rest {
-                    _ if *entry.path_bytes() == *member.as_bytes() => io::copy(&mut entry, &mut held).map(|_| true),
-                    Some(rest) => entry.unpack_in(rest).map(|_| found),
-                    None => Ok(found),
-                }
-            })?;
-            found.then_some(held).ok_or(Unfetched::Unpacked { url, member })
-        })
-        .await
-        .map_err(io::Error::from)?
-    };
     let held = match packed {
         Packed::Bare => file,
-        Packed::Member(member) => unpacked(file, member, None).await?,
-        Packed::Whole(member) => unpacked(file, member, Some(folder.to_owned())).await?,
+        // The program `member` of the archive, copied into a temporary file beside its place, with every other member unpacked inside `folder`.
+        Packed::Whole(member) => {
+            let (place, folder) = (place.to_owned(), folder.to_owned());
+            task::spawn_blocking(move || {
+                let (mut archive, mut held) = (Archive::new(GzDecoder::new(file.reopen()?)), NamedTempFile::new_in(place)?);
+                let found = archive.entries()?.try_fold(false, |found, entry| {
+                    let mut entry = entry?;
+                    match &folder {
+                        _ if *entry.path_bytes() == *member.as_bytes() => io::copy(&mut entry, &mut held).map(|_| true),
+                        folder => entry.unpack_in(folder).map(|_| found),
+                    }
+                })?;
+                found.then_some(held).ok_or(Unfetched::Unpacked { url, member })
+            })
+            .await
+            .map_err(io::Error::from)??
+        }
     };
     held.as_file().set_permissions(Permissions::from_mode(0o755))?;
     held.persist(&program).map_err(|error| error.error)?;

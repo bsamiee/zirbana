@@ -39,3 +39,15 @@ From the slice of what `tend` owes, with its tests in `tests/src/tend.rs` and it
 - Amend decision [485]: the key is read in the property list's root dictionary alone, and a value that reads as no count above zero states no limit
 - Amend decision [487]: the file of a container this sweep removes goes at the next sweep, once no listing holds it
 - Amend decision [488]: `plan` names them after the guest as `engine <version>: write|unchanged` and `timer zirbana.tend: load|reload|unchanged`, the copy written by rename at mode 0755 where its bytes differ from the running engine's, and the timer loaded where unloaded and reloaded where loaded with a file of other bytes
+
+## [10]-[GUEST]
+
+From the slice of the guest under Lima alone, with its tests in `tests/src/guest.rs` and its live cases `guest_starts_under_its_home` and `lima_alone_runs_docker`:
+
+- Amend decision [208]: runs `limactl start --name zirbana --tty=false -` with the engine's file on standard input where no guest was made, and `limactl start --tty=false zirbana` where one is stopped, on the first command of each boot that needs Docker
+- Amend decision [209]: its output in `logs/zirbana.lima.log`, the rule of every job, which decisions [485] and [486] read, and `PATH` of `<folder>/bin:/usr/bin:/bin:/usr/sbin:/sbin`
+- Amend decision [256], its reason: under Lima a container reached a Mac listener on `127.0.0.1` as on `0.0.0.0` through `hostResolver.hosts` (trial, 2026-11-24)
+- Amend decision [440]: under the agent of `start: 'login'` the agent is booted out before any step of the guest, and the daemons' plan loads it again
+- Amend decision [516], its reason: an amd64 program exits 255 with `exec format error`, and the guest registers Debian's `python3.13` handler alone
+- An engine-own job is named `zirbana.<word>`: the timer `zirbana.tend` and the guest's agent `zirbana.lima`, through one function, where a consumer's daemon is named by its backend, environment, and id
+- A planned restart of the guest prints `container <name>: restart` for every running container of any project before the engine's rows (decision [515])

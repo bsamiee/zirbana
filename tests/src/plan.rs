@@ -2,18 +2,20 @@
 //!
 //! Written from decisions [210], [399], [400], [405], [424], [425], [429], [488], and [490] of `DESIGN.md` section 16 and the commands of
 //! `SHAPE.md` section 04. The interface these tests call, in `zirbana_planner::plan`:
-//! - `Plan::Local { guest: Option<Guest>, install: Install, containers: Option<Steps>, daemons: Vec<supervisor::Change> }`: what one `plan` or
-//!   `apply` of `local` does, in the order `apply` carries it out, its guest on a Mac alone and its containers none while Docker does not answer,
-//!   implementing `Display` and `serde::Serialize`
+//! - `Plan::Local { guest: Option<Guest>, restarted: Vec<String>, install: Install, containers: Option<Steps>, daemons: Vec<supervisor::Change>
+//!   }`: what one `plan` or `apply` of `local` does, in the order `apply` carries it out, its guest on a Mac alone with each container its
+//!   planned restart stops (decision [515]), and its containers none while Docker does not answer, implementing `Display` and
+//!   `serde::Serialize`
 //! - `Install { version, differs, timer }` and `installed(version, differs, timer, held, loaded)`: the engine's own copy of `version`, written
 //!   where the copy on disk holds other bytes than the running engine, then the change of the `tend` timer, from the files `timer` renders, the
 //!   bytes the driver read at those paths, and whether the timer is loaded (decision [488])
 //! - `Plan::Placed(Placement)`: a named environment as `zirbana_resolver::placed` places it, each thing on its machines or at its vendor's form
 //!
-//! The form of each line is the slice's own, since no decision states one: the guest's line `guest: <change>` first, then the engine's own copy as
+//! The form of each line is the slice's own, since no decision states one: the guest's line `guest: <change>` first, with `container <name>:
+//! restart` for each container its restart stops, then the engine's own copy as
 //! `engine <version>: <change>` and its timer as `timer zirbana.tend: <change>`, then one line per change of the containers in the order of their
 //! steps, or the line `containers: planned once Docker answers`, then one line per change of the daemons, each `<thing> <name>: <change>`, and a
-//! change left as it is prints `unchanged`. JSON holds the same rows under `guest`, `engine`, `containers`, and `daemons`, each row an object of
+//! change left as it is prints `unchanged`. JSON holds the same rows under `guest`, `restarted`, `engine`, `containers`, and `daemons`, each row an object of
 //! `thing`, `name`, and `change`, and `null` for a guest of no Mac and for containers no plan reached. A placed environment
 //! prints one line per thing, `<thing> <name>: on <machine>, ...` or `<thing> <name>: at <form>`, a writer's instance by its name and a derived
 //! one by its category, a process as `<app>.<process>`, in the order of things, then of names, and JSON holds the rows under `placed`, each with
@@ -26,8 +28,8 @@ use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCre
 use rstest::rstest;
 use serde_json::json;
 use zirbana_document::{Scope, decoded};
-use zirbana_planner::colima::Guest;
 use zirbana_planner::docker::{self, Steps, Wanted};
+use zirbana_planner::guest::Guest;
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::supervisor;
 use zirbana_resolver::placed;
@@ -50,7 +52,8 @@ fn unchanged_rows() -> serde_json::Value { json!([{ "thing": "engine", "name": "
 #[test]
 fn a_first_plan_on_a_mac_starts_the_guest_and_plans_its_containers_once_it_runs() -> serde_json::Result<()> {
     let install = Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, supervisor::Act::Load(files())) };
-    let plan = Plan::Local { guest: Some(Guest::Start), install, containers: None, daemons: vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))] };
+    let plan =
+        Plan::Local { guest: Some(Guest::Make), restarted: Vec::new(), install, containers: None, daemons: vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))] };
     assert_eq!(
         plan.to_string(),
         "guest: start\nengine 1.4.2: write\ntimer zirbana.tend: load\ncontainers: planned once Docker answers\ndaemon zirbana.tools.local.sync: load\n",
@@ -59,7 +62,7 @@ fn a_first_plan_on_a_mac_starts_the_guest_and_plans_its_containers_once_it_runs(
     let engine = json!([{ "thing": "engine", "name": "1.4.2", "change": "write" }, { "thing": "timer", "name": "zirbana.tend", "change": "load" }]);
     assert_eq!(
         serde_json::to_value(&plan)?,
-        json!({ "engine": engine, "guest": "start", "containers": null, "daemons": [{ "thing": "daemon", "name": "zirbana.tools.local.sync", "change": "load" }] }),
+        json!({ "engine": engine, "restarted": [], "guest": "start", "containers": null, "daemons": [{ "thing": "daemon", "name": "zirbana.tools.local.sync", "change": "load" }] }),
         "decision 424: the same rows as JSON"
     );
     Ok(())
@@ -91,7 +94,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         change("zirbana.tools.local.backfill", Scope::User, supervisor::Act::Write(files())),
         change("zirbana.tools.local.exporter", Scope::User, supervisor::Act::Unchanged),
     ];
-    let plan = Plan::Local { guest: None, install: installed_as_written(), containers: Some(containers), daemons };
+    let plan = Plan::Local { guest: None, restarted: Vec::new(), install: installed_as_written(), containers: Some(containers), daemons };
     let text = concat!(
         "engine 1.4.2: unchanged\n",
         "timer zirbana.tend: unchanged\n",
@@ -114,6 +117,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
     let rows = json!({
         "engine": unchanged_rows(),
         "guest": null,
+        "restarted": [],
         "containers": [
             row("image", "busybox:1.37.0", "pull"),
             row("network", "zirbana.tools.local", "create"),
@@ -138,24 +142,22 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
 
 #[rstest]
 #[case::unchanged(Guest::Unchanged, "unchanged")]
-// Decision 210: a stated size the guest lacks restarts it.
-#[case::restart(Guest::Restart, "restart")]
-// Decision 429: a guest whose Docker refuses the engine's API version is replaced.
-#[case::replace(Guest::Replace, "replace")]
+// Decisions 210 and 429: a stated size the guest lacks, or another release, restarts it.
+#[case::restart(Guest::Restart { running: true, edits: vec![".cpus = 4".to_owned()] }, "restart")]
 fn a_running_guest_prints_what_it_needs_beside_containers_planned_against_it(#[case] guest: Guest, #[case] change: &str) -> serde_json::Result<()> {
-    let plan = Plan::Local { guest: Some(guest), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
+    let plan = Plan::Local { guest: Some(guest.clone()), restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
     assert_eq!(plan.to_string(), format!("guest: {change}\n{UNCHANGED}"), "{guest:?}: the guest's line before the engine's, with no container or daemon to change");
-    assert_eq!(serde_json::to_value(&plan)?, json!({ "engine": unchanged_rows(), "guest": change, "containers": [], "daemons": [] }), "{guest:?}");
+    assert_eq!(serde_json::to_value(&plan)?, json!({ "engine": unchanged_rows(), "restarted": [], "guest": change, "containers": [], "daemons": [] }), "{guest:?}");
     Ok(())
 }
 
 /// Decision 208 and `SHAPE.md` section 04: a plan installs and starts nothing, so on Linux a Docker whose socket is absent plans no container.
 #[test]
 fn a_plan_on_linux_whose_docker_does_not_answer_plans_its_containers_once_it_does() -> serde_json::Result<()> {
-    let plan = Plan::Local { guest: None, install: installed_as_written(), containers: None, daemons: Vec::new() };
+    let plan = Plan::Local { guest: None, restarted: Vec::new(), install: installed_as_written(), containers: None, daemons: Vec::new() };
     assert_eq!(
         (plan.to_string(), serde_json::to_value(&plan)?),
-        (format!("{UNCHANGED}containers: planned once Docker answers\n"), json!({ "engine": unchanged_rows(), "guest": null, "containers": null, "daemons": [] })),
+        (format!("{UNCHANGED}containers: planned once Docker answers\n"), json!({ "engine": unchanged_rows(), "restarted": [], "guest": null, "containers": null, "daemons": [] })),
         "no guest's line"
     );
     Ok(())
@@ -163,10 +165,10 @@ fn a_plan_on_linux_whose_docker_does_not_answer_plans_its_containers_once_it_doe
 
 #[test]
 fn a_plan_of_nothing_on_a_computer_with_no_guest_prints_the_engine_alone() -> serde_json::Result<()> {
-    let plan = Plan::Local { guest: None, install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
+    let plan = Plan::Local { guest: None, restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
     assert_eq!(
         (plan.to_string(), serde_json::to_value(&plan)?),
-        (UNCHANGED.to_owned(), json!({ "engine": unchanged_rows(), "guest": null, "containers": [], "daemons": [] })),
+        (UNCHANGED.to_owned(), json!({ "engine": unchanged_rows(), "restarted": [], "guest": null, "containers": [], "daemons": [] })),
         "the engine's two lines, and empty rows of everything else"
     );
     Ok(())
@@ -216,9 +218,9 @@ fn engine_installs_its_copy_where_it_differs_and_its_timer_where_its_files_diffe
 #[case::copy_unchanged_and_timer_written(false, supervisor::Act::Write(files()), "engine 1.4.2: unchanged\ntimer zirbana.tend: write\n", "unchanged", "write")]
 fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] act: supervisor::Act, #[case] text: &str, #[case] copy: &str, #[case] timer: &str) -> serde_json::Result<()> {
     let install = Install { version: "1.4.2".to_owned(), differs, timer: change("zirbana.tend", Scope::User, act) };
-    let plan = Plan::Local { guest: None, install, containers: Some(Steps::default()), daemons: Vec::new() };
+    let plan = Plan::Local { guest: None, restarted: Vec::new(), install, containers: Some(Steps::default()), daemons: Vec::new() };
     let engine = json!([{ "thing": "engine", "name": "1.4.2", "change": copy }, { "thing": "timer", "name": "zirbana.tend", "change": timer }]);
-    assert_eq!((plan.to_string(), serde_json::to_value(&plan)?), (text.to_owned(), json!({ "engine": engine, "guest": null, "containers": [], "daemons": [] })), "decision 488");
+    assert_eq!((plan.to_string(), serde_json::to_value(&plan)?), (text.to_owned(), json!({ "engine": engine, "restarted": [], "guest": null, "containers": [], "daemons": [] })), "decision 488");
     Ok(())
 }
 
@@ -259,5 +261,20 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         { "thing": "process", "name": "portfolio.work", "on": ["web"] },
     ] });
     assert_eq!(serde_json::to_value(&plan)?, rows, "decision 424: the same rows as JSON");
+    Ok(())
+}
+
+#[test]
+fn a_planned_restart_of_a_running_guest_names_each_container_it_stops_before_the_engine_s_rows() -> serde_json::Result<()> {
+    let restart = Guest::Restart { running: true, edits: vec![".param.release = \"29.10.1\"".to_owned()] };
+    let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
+    let plan = Plan::Local { guest: Some(restart), restarted, install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
+    assert_eq!(
+        plan.to_string(),
+        format!("guest: restart\ncontainer zirbana.tools.local.cache: restart\ncontainer builder: restart\n{UNCHANGED}"),
+        "decision 515: each running container the restart stops, of any project, named under the guest's line"
+    );
+    let rows = json!([{ "thing": "container", "name": "zirbana.tools.local.cache", "change": "restart" }, { "thing": "container", "name": "builder", "change": "restart" }]);
+    assert_eq!(serde_json::to_value(&plan)?, json!({ "engine": unchanged_rows(), "restarted": rows, "guest": "restart", "containers": [], "daemons": [] }), "decision 515");
     Ok(())
 }

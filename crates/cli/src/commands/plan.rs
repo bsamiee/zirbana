@@ -1,11 +1,12 @@
 //! `zirbana plan [environment]`: what an apply of an environment would change, printed as text or as JSON, with nothing changed (decisions 424,
 //! 425, and 490).
 //!
-//! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its Colima guest needs on a Mac, and
+//! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its guest needs on a Mac, and
 //! plans its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment and prints what runs on which
 //! machine, since no driver reaches a machine before the machine step. The steps `apply` shares sit here, since an apply is this plan carried out.
 
 use core::num::NonZero;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -14,18 +15,17 @@ use std::thread;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::runtime::{Builder, Runtime};
-use zirbana_document::{Container, Daemon, Document, DocumentError, Environment, Scope};
+use zirbana_document::{Container, Daemon, DockerStart, Document, DocumentError, Environment, Scope};
 use zirbana_drivers::docker::install::accessed;
-use zirbana_drivers::docker::{Docker, DriverError, colima, digest, observed, reached};
+use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::supervisor::{self, timed};
 use zirbana_drivers::tend::{contents, current};
 use zirbana_planner::access::endpoint;
-use zirbana_planner::colima::{Guest, Invocation, guest, start};
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
+use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
-use zirbana_planner::supervisor::{Change, Own, TEND, kept, timer};
+use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, own, prefixed, timer};
 use zirbana_resolver::{Keep, Os, Resources, placed, resolved};
 use zirbana_types::{Name, Refusal};
 
@@ -49,23 +49,36 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
         let Resources { containers, daemons, instances: _ } = resolved(&document, SYSTEM).map_err(refused)?;
         runtime()?.block_on(async {
             let guest = match SYSTEM {
-                Os::Macos => Some(needed(&document, host).await?.1),
+                Os::Macos => Some(needed(&document, host).await?),
                 Os::Linux => None,
             };
             // Docker answers where the guest runs, or on Linux where its socket is, since a plan installs and starts nothing, and a backend of no
             // container plans nothing on a Docker that does not answer, which `apply` then leaves as it is (decision 208).
-            let answers = match guest {
-                Some(Guest::Start | Guest::Replace) => false,
-                Some(Guest::Unchanged | Guest::Restart) => true,
+            let answers = match &guest {
+                Some(Guest::Make | Guest::Start | Guest::Restart { running: false, edits: _ }) => false,
+                Some(Guest::Unchanged | Guest::Restart { running: true, edits: _ }) => true,
                 None => fs_err::tokio::try_exists(endpoint(SYSTEM, &folder(host))).await?,
             };
-            let steps = match (answers, containers.is_empty()) {
-                (true, _) => Some(steps(&docker(host, again).await?, &document.backend, &containers, bound).await?),
-                (false, true) => Some(Steps::default()),
-                (false, false) => None,
+            let docker = if answers { Some(docker(host, again).await?) } else { None };
+            // Each container a planned restart of a running guest stops, named before `apply` stops it (decision 515).
+            let restarted = match (&guest, &docker) {
+                (Some(Guest::Restart { running: true, edits: _ }), Some(docker)) => guest::running(docker).await?,
+                (Some(Guest::Make | Guest::Start | Guest::Unchanged | Guest::Restart { running: _, edits: _ }) | None, _) => Vec::new(),
             };
-            let guest = guest.filter(|guest| !(containers.is_empty() && *guest == Guest::Start));
-            Ok::<_, EngineError>(Plan::Local { guest, install: install(host).await?, containers: steps, daemons: changes(host, &document.backend, environment, daemons).await? })
+            let steps = match (&docker, containers.is_empty()) {
+                (Some(docker), _) => Some(steps(docker, &document.backend, &containers, bound).await?),
+                (None, true) => Some(Steps::default()),
+                (None, false) => None,
+            };
+            let guest = guest.filter(|guest| {
+                !containers.is_empty()
+                    || match guest {
+                        Guest::Make | Guest::Start => false,
+                        Guest::Unchanged | Guest::Restart { running: _, edits: _ } => true,
+                    }
+            });
+            let (install, daemons) = (install(host).await?, changes(host, &document, environment, daemons).await?);
+            Ok::<_, EngineError>(Plan::Local { guest, restarted, install, containers: steps, daemons })
         })?
     };
     let text = if json { format!("{}\n", serde_json::to_string(&plan)?) } else { plan.to_string() };
@@ -98,16 +111,12 @@ pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::avai
 /// The engine's folder of user scope (decision 205).
 pub(crate) fn folder(host: &Host) -> PathBuf { kept(Scope::User, &host.home.home, Own::Folder) }
 
-/// What the engine's guest needs for the size `docker` of `local` states, beside the `colima start` that carries it out, on this Mac's
-/// processors and memory (decisions 207, 208, 210, and 429).
-pub(crate) async fn needed(document: &Document, host: &Host) -> Result<(Invocation, Guest), EngineError> {
-    let sizes = document.local.as_ref().map_or_default(|local| local.docker);
-    let unread = |source| EngineError::System { operation: Operation::Memory, source };
-    let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
-    let invocation = start(&sizes, processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?, &host.home.home);
-    let observed = colima::observed(&invocation, &folder(host), &host.path).await?;
-    let needed = guest(&sizes, &observed).map_err(|source| EngineError::Decode { operation: Operation::Status, source })?;
-    Ok((invocation, needed))
+/// What the engine's guest needs for the size `docker` of `local` states and the release the engine pins, for the user's home read through its
+/// links (decisions 205, 208, 210, and 429).
+pub(crate) async fn needed(document: &Document, host: &Host) -> Result<Guest, EngineError> {
+    let home = fs_err::tokio::canonicalize(&host.home.home).await?;
+    let observed = guest::observed(&folder(host), &host.path).await?;
+    Ok(zirbana_planner::guest::guest(&document.local.as_ref().map_or_default(|local| local.docker), &home, &observed)?)
 }
 
 /// Docker of this computer: the guest's on a Mac, and the system's daemon on Linux, installed where absent, which runs this command again in its
@@ -148,12 +157,25 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     let differs = !current(&std::env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
     let files = timer(SYSTEM, Scope::User, home, VERSION).map_err(|source| EngineError::Io { operation: Operation::Render, source })?;
     let held = contents(files.keys().map(PathBuf::as_path)).await?;
-    Ok(installed(VERSION, differs, files, &held, timed(SYSTEM, Scope::User, TEND).await?))
+    Ok(installed(VERSION, differs, files, &held, timed(SYSTEM, Scope::User, &own(TEND)).await?))
 }
 
 /// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, from the files and jobs it holds
-/// (decision 235).
-pub(crate) async fn changes(host: &Host, backend: &Name, local: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
-    let (held, loaded) = supervisor::observed(SYSTEM, &host.home.home, backend, local, &daemons).await?;
-    zirbana_planner::supervisor::planned(SYSTEM, backend, local, &host.home.home, &daemons, &held, &loaded).map_err(|source| EngineError::Io { operation: Operation::Render, source })
+/// (decision 235), and on a Mac the change of the guest's agent, wanted where `docker` of `local` states `start: 'login'` (decision 209).
+pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
+    let render = |source| EngineError::Io { operation: Operation::Render, source };
+    let (held, loaded) = supervisor::observed(SYSTEM, &host.home.home, &document.backend, local, &daemons).await?;
+    let mut changes = zirbana_planner::supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, &daemons, &held, &loaded).map_err(render)?;
+    if matches!(SYSTEM, Os::Macos) {
+        let daemon = agent(&host.home.home).map_err(render)?;
+        let name = own(daemon.id.name.as_ref());
+        let written = contents([zirbana_planner::supervisor::folder(SYSTEM, Scope::User, &host.home.home).join(format!("{name}.plist")).as_path()]).await?;
+        let running = match supervisor::observed_status(SYSTEM, Scope::User, &name).await? {
+            Status::Unloaded => BTreeMap::new(),
+            status @ (Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ }) => BTreeMap::from([((name, Scope::User), status)]),
+        };
+        let wanted = document.local.as_ref().is_some_and(|stated| stated.docker.start == Some(DockerStart::Login)).then_some(daemon);
+        changes.extend(zirbana_planner::supervisor::planned(SYSTEM, OWN, &host.home.home, wanted.as_slice(), &written, &running).map_err(render)?);
+    }
+    Ok(changes)
 }

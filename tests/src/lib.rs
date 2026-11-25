@@ -5,12 +5,12 @@
 mod access;
 mod apps;
 mod catalog;
-mod colima;
 mod deadline;
 mod docker;
 mod document;
 mod environments;
 mod executor;
+mod guest;
 mod local;
 mod members;
 mod metrics;

@@ -29,8 +29,8 @@ use zirbana_types::Name;
 use self::probe::{Unready, ready};
 use crate::fetch::Unfetched;
 
-pub mod colima;
 pub mod deadline;
+pub mod guest;
 pub mod install;
 pub mod probe;
 pub mod removal;

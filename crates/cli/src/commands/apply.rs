@@ -1,24 +1,27 @@
 //! `zirbana apply [environment]`: makes `local` on this computer match the definition in this directory, printing its plan before carrying it out,
 //! and refuses a named environment, whose machines no driver reaches before the machine step (decisions 490 and 491).
 //!
-//! On a Mac the engine's guest is carried out first under the lock of `colima/start.lock` (decision 415), its homes made and its programs put at
-//! their pins before any step (decision 206), since its Docker answers only once it runs. The containers and daemons are then planned against
+//! On a Mac the engine's guest is carried out first under the lock of `lima/start.lock` (decision 415), Lima's home made and `limactl` and
+//! Docker's install script put at their pins before any step (decision 206), since its Docker answers only once it runs. Under the agent of
+//! `start: 'login'` the agent is booted out before a step of the guest and loaded again by the daemons' plan (decision 440). The containers and daemons are then planned against
 //! what Docker and the supervisor hold, the engine's own copy is written where it differs from this engine and the `tend` timer that runs it
 //! loaded where its files differ (decision 488), the containers carried out by the executor under the bound `--parallel` states or this
 //! computer's processors (decisions 399 and 407), and the daemons in their plan's order.
 
 use core::num::NonZero;
+use std::collections::BTreeSet;
 
-use zirbana_document::Scope;
-use zirbana_drivers::docker::{changed, colima};
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use zirbana_document::{DockerStart, Scope};
+use zirbana_drivers::docker::{changed, guest};
 use zirbana_drivers::supervisor;
 use zirbana_drivers::tend::copied;
 use zirbana_executor::applied;
 use zirbana_planner::access::endpoint;
-use zirbana_planner::colima::Guest;
 use zirbana_planner::docker::Steps;
+use zirbana_planner::guest::{Guest, agent, file};
 use zirbana_planner::plan::{Install, Plan};
-use zirbana_planner::supervisor::{Own, kept};
+use zirbana_planner::supervisor::{Act, Change, Own, kept, own};
 use zirbana_resolver::{Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -37,18 +40,37 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
     runtime()?.block_on(async {
         let folder = folder(host);
         // A guest that runs for no container stays as it is, since Docker starts only for a command that needs it (decision 208).
-        let (guest, _held) = match SYSTEM {
+        let sizes = document.local.as_ref().map_or_default(|local| local.docker);
+        let (guest, restarted, _held) = match SYSTEM {
             Os::Macos => {
-                let held = colima::locked(&folder).await.map_err(|source| EngineError::Io { operation: Operation::Lock("colima/start.lock"), source })?;
-                let (invocation, guest) = needed(&document, host).await?;
-                let guest = Some(guest).filter(|guest| !(resolved.is_empty() && *guest == Guest::Start));
-                if let Some(guest) = guest {
-                    colima::prepared(&invocation, &folder).await?;
-                    colima::carried(guest, invocation, &folder, &host.path).await?;
+                let held = guest::locked(&folder).await.map_err(|source| EngineError::Io { operation: Operation::Lock("lima/start.lock"), source })?;
+                let needed = Some(needed(&document, host).await?).filter(|guest| {
+                    !resolved.is_empty()
+                        || match guest {
+                            Guest::Make | Guest::Start => false,
+                            Guest::Unchanged | Guest::Restart { running: _, edits: _ } => true,
+                        }
+                });
+                // Each container a restart of the running guest stops, named before the guest stops (decision 515).
+                let restarted = match &needed {
+                    Some(Guest::Restart { running: true, edits: _ }) => guest::running(&docker(host, &["apply", "local"]).await?).await?,
+                    Some(Guest::Make | Guest::Start | Guest::Unchanged | Guest::Restart { running: false, edits: _ }) | None => Vec::new(),
+                };
+                let changing = needed.as_ref().filter(|needed| **needed != Guest::Unchanged);
+                if changing.is_some() && sizes.start == Some(DockerStart::Login) {
+                    let name = own(agent(&host.home.home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?.id.name.as_ref());
+                    supervisor::changed(SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()) }).await?;
                 }
-                (guest, Some(held))
+                if let Some(changing) = changing {
+                    let unread = |source| EngineError::System { operation: Operation::Memory, source };
+                    let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
+                    let (processors, memory) = (processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?);
+                    guest::prepared(&folder).await?;
+                    guest::carried(changing, |script| file(&sizes, processors, memory, script), &folder, &host.path).await?;
+                }
+                (needed, restarted, Some(held))
             }
-            Os::Linux => (None, None),
+            Os::Linux => (None, Vec::new(), None),
         };
         // Docker is reached where a container wants it or where it runs, to remove what the backend holds there, and is installed for a container
         // alone; run again under group `docker`, the command keeps its bound.
@@ -62,10 +84,11 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
             Some(docker) => steps(docker, &document.backend, &resolved, bound).await?,
             None => Steps::default(),
         };
-        let plan = Plan::Local { guest, install: install(host).await?, containers: Some(planned), daemons: changes(host, &document.backend, environment, supervised).await? };
+        let (install, changes) = (install(host).await?, changes(host, &document, environment, supervised).await?);
+        let plan = Plan::Local { guest, restarted, install, containers: Some(planned), daemons: changes };
         crate::printed("the plan", plan.to_string().as_bytes())?;
         // A plan of `local` carries out the engine's install, its containers, then its daemons, each daemon's change logged as it ends.
-        let Plan::Local { guest: _, install: Install { version, differs, timer }, containers, daemons } = plan else { return Ok(()) };
+        let Plan::Local { guest: _, restarted: _, install: Install { version, differs, timer }, containers, daemons } = plan else { return Ok(()) };
         if differs {
             copied(&std::env::current_exe()?, &kept(Scope::User, &host.home.home, Own::Engine { version: &version })).await?;
         }

@@ -49,7 +49,7 @@ use rstest::rstest;
 use zirbana_document::DocumentError;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
-use zirbana_planner::supervisor::files;
+use zirbana_planner::supervisor::{files, prefixed};
 use zirbana_planner::tend::{Held, Observed, Sweep, Trim, renewing, swept, trimmed};
 use zirbana_resolver::{Os, Resources, resolved};
 use zirbana_types::{Lifetime, Name, Refusal};
@@ -383,7 +383,7 @@ fn rendered(os: Os) -> Result<BTreeMap<PathBuf, Vec<u8>>, Unrendered> {
         Os::Macos => "/Users/dev",
         Os::Linux => "/home/dev",
     };
-    Ok(files(os, &document.backend, &Name::try_new("local")?, &daemon, home.as_ref())?)
+    Ok(files(os, &prefixed(&document.backend, &Name::try_new("local")?), &daemon, home.as_ref())?)
 }
 
 /// The limit a daemon states is the one its rendered file gives a sweep, under each supervisor (DESIGN [485]).

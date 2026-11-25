@@ -1,13 +1,13 @@
-//! `zirbana plan` and `zirbana apply` of `local` on this Mac, run as the built binary: a plan changes nothing, an apply starts the engine's
-//! Colima guest, pulls an image, creates the project's network and one container, and loads one daemon under launchd, and a second apply of the
+//! `zirbana plan` and `zirbana apply` of `local` on this Mac, run as the built binary: a plan changes nothing, an apply makes and starts the
+//! engine's guest under Lima, pulls an image, creates the project's network and one container, and loads one daemon under launchd, and a second apply of the
 //! same definition is a plan with nothing to do, which leaves that container and that job as they ran (`docs/SHAPE.md` section 04, `ARCHITECTURE.md`
 //! section 02.1, decisions 205 to 210, 229, 235, 399, 400, 405, 407, 424, and 425).
 //!
 //! The engine runs under a home of its own, a temporary folder under `/tmp`, since Lima refuses a socket path past 104 bytes, so its folder, its
-//! guest under profile `zirbana`, its Docker context folder, its Lima folder, and its daemon's property list sit under that home and nowhere else.
+//! guest `zirbana` under Lima's home of that folder, and its daemon's property list sit under that home and nowhere else.
 //! The case builds the engine through Cargo and reads the executable from Cargo's messages, since `CARGO_BIN_EXE_zirbana` is set only for the
-//! tests of the package that holds the binary. On every path out it boots out its job from each user domain, deletes its guest with its Docker data,
-//! which holds every container, network, and image it made, and removes its home. A Linux computer's half, systemd and Docker's install, has no
+//! tests of the package that holds the binary. On every path out it boots out its job from each user domain, deletes its guest, whose disk holds
+//! every container, network, and image it made, and removes its home. A Linux computer's half, systemd and Docker's install, has no
 //! case here: open row [160] of `docs/STANDARD.md` section 08.
 
 #![cfg(target_os = "macos")]
@@ -45,17 +45,15 @@ impl Drop for Home {
         // `bootout` of a job that is not loaded exits 3 or 113, so any exit stands, and a run that fails to start is a fault of the case.
         let uid = rustix::process::getuid().as_raw();
         let booted = ["gui", "user"].map(|domain| process::Command::new("launchctl").args(["bootout", &format!("{domain}/{uid}/{DAEMON}")]).stdout(Stdio::null()).stderr(Stdio::null()).status());
-        let colima = self.folder().join("bin/colima");
-        let deleted = fs_err::exists(&colima).and_then(|fetched| {
-            if !fetched {
+        let limactl = self.folder().join("bin/limactl");
+        let deleted = fs_err::exists(self.folder().join("lima/zirbana")).and_then(|made| {
+            if !made {
                 return Ok(None);
             }
-            process::Command::new(&colima)
-                .args(["delete", "--profile", "zirbana", "--force", "--data"])
-                .env("COLIMA_HOME", self.folder().join("colima"))
-                .env("DOCKER_CONFIG", self.folder().join("docker"))
-                .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.folder().join("bin").display()))
-                .env_remove("LIMA_HOME")
+            process::Command::new(&limactl)
+                .args(["delete", "--force", "zirbana"])
+                .env("LIMA_HOME", self.folder().join("lima"))
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .stdin(Stdio::null())
                 .output()
                 .map(|output| Some(output.status))
@@ -125,7 +123,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     );
     assert_eq!(planned_nothing, (false, false), "a plan starts no guest and writes no daemon's file");
     let applied = format!("guest: start\nimage {BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
-    // Colima's progress is the engine's stderr, so stdout holds the plan alone.
+    // Lima's progress is the engine's stderr, so stdout holds the plan alone.
     assert_eq!((first_apply.0, first_apply.1), (Some(0), applied), "decisions 399 and 400: the guest, then the pull, the network, the container, and the daemon");
     assert_eq!(running, Some(true), "decision 405: a container whose `start` is `'boot'` runs once applied");
     assert!(matches!(loaded, Status::Running { pid: _ }), "the loaded daemon runs its program, where its status is {loaded:?}");
@@ -139,6 +137,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
             Some(0),
             json!({
                 "guest": "unchanged",
+                "restarted": [],
                 "containers": [{ "thing": "container", "name": CONTAINER, "change": "unchanged" }],
                 "daemons": [{ "thing": "daemon", "name": DAEMON, "change": "unchanged" }],
             }),

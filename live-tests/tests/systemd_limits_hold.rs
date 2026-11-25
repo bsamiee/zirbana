@@ -21,7 +21,7 @@ use std::thread;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::{Daemon, Scope, decoded};
-use zirbana_planner::supervisor::{Own, files, kept};
+use zirbana_planner::supervisor::{Own, files, kept, prefixed};
 use zirbana_resolver::{Keep, Os, Resources, resolved};
 use zirbana_types::Name;
 
@@ -110,7 +110,7 @@ fn written(name: &str, command: &[&str], limits: &Value) -> io::Result<(Daemon<K
     let Resources { containers: _, daemons, instances: _ } = resources;
     let [daemon] = <[_; 1]>::try_from(daemons).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
     // Its unit, then its environment file, in byte order of their paths.
-    let rendered = files(Os::Linux, &Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?, &daemon, Path::new(HOME))?;
+    let rendered = files(Os::Linux, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME))?;
     let texts = rendered.into_values().map(String::from_utf8).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
     let unit = <[_; 2]>::try_from(texts).map_err(|texts| io::Error::other(format!("two files rendered, where {} were", texts.len())))?;
     Ok((daemon, unit))
