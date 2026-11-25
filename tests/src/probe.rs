@@ -30,7 +30,7 @@ use proptest::prelude::{prop_assert_eq, proptest};
 use proptest::sample::select;
 use rstest::rstest;
 use zirbana_planner::docker::wanted;
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 use crate::docker::{Failure, PIN, document, logs, nanoseconds, resolved_of};
 

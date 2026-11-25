@@ -28,7 +28,7 @@ use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_drivers::fetch::{self, fetched};
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, endpoint};
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 /// The guest.
 const GUEST: &str = "zirbana-trial-docker-linux";

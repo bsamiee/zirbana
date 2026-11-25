@@ -45,8 +45,8 @@ use zirbana_drivers::fetch::{Packed, fetched, installed};
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::guest::{file, pinned};
 use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::{Name, Size};
+use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_types::{Name, Os, Size};
 
 /// The guest, and the backend of the launchd cases' agent.
 const GUEST: &str = "zirbana-trial-lima";

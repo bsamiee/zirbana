@@ -6,8 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use zirbana_document::{Daemon, Limits, Logs, Scope};
-use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Attempts, Ready, Restart, Size, Start, Stop};
+use zirbana_resolver::Keep;
+use zirbana_types::{Attempts, Os, Ready, Restart, Size, Start, Stop};
 
 use super::folder;
 use crate::tend::MINUTES;

@@ -10,7 +10,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use shlex::QuoteError;
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 use crate::guest::NAME;
 

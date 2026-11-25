@@ -20,8 +20,7 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_document::{Daemon, Scope};
 use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, folder, kept, prefixed, status};
-use zirbana_resolver::{Keep, Os};
-use zirbana_types::Name;
+use zirbana_types::{Name, Os};
 
 /// What a host's supervisor or a file of it fails at, naming the command that ran.
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +43,7 @@ pub enum JobError {
 /// system's where a held file or one of `wanted` is of system scope, since only root lists it. A unit whose `NeedDaemonReload` is set, or that a
 /// drop-in under its scope's folder changes, as `systemctl edit` writes, is left out of the files, so the plan reads its bytes as differing
 /// (decision 235).
-pub async fn observed(os: Os, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<Keep, Scope>]) -> Result<(BTreeMap<PathBuf, Vec<u8>>, BTreeMap<(String, Scope), Status>), JobError> {
+pub async fn observed<K>(os: Os, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<K, Scope>]) -> Result<(BTreeMap<PathBuf, Vec<u8>>, BTreeMap<(String, Scope), Status>), JobError> {
     let prefix = prefixed(backend, environment);
     let mut held = BTreeMap::new();
     for place in [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os, scope, home), kept(scope, home, Own::Folder).join("daemons")]) {

@@ -11,7 +11,7 @@ use jiff::{SignedDuration, Span, Timestamp};
 use proptest::prelude::{Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_planner::deadline::{Record, RenewalError, renewal};
-use zirbana_types::{Refusal, Rule};
+use zirbana_types::{Refusal, Rule, read};
 
 /// What fails a case before its assertions run.
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +95,7 @@ fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(
 // `u64::MAX` bytes, the counter Docker's `rx_bytes` holds.
 #[case::most_bytes(r#"{"deadline":"2027-01-01T00:00:00Z","received":18446744073709551615}"#, Record { deadline: Timestamp::constant(1_798_761_600, 0), received: u64::MAX })]
 fn deadline_file_holds_the_deadline_and_the_bytes_received(#[case] file: &str, #[case] want: Record) -> Result<(), Failure> {
-    assert_eq!(zirbana_document::read::<Record>(file.as_bytes())?, want, "DESIGN [226], the plan's 04.7[02]: {file}");
+    assert_eq!(read::<Record>(file.as_bytes())?, want, "DESIGN [226], the plan's 04.7[02]: {file}");
     assert_eq!(serde_json::to_string(&want)?, file, "DESIGN [226]: the file a sweep writes of {want:?}");
     Ok(())
 }

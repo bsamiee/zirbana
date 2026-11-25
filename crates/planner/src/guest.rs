@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use zirbana_document::{CommandLine, Daemon, Docker, Program, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Id, Name, Restart, Size, Start};
+use zirbana_types::{Id, Name, Restart, Size, Start, read};
 
 use crate::access::RELEASE;
 use crate::supervisor::{Own, kept};
@@ -135,7 +135,7 @@ pub fn guest(docker: &Docker, home: &Path, observed: &Observed) -> Result<Guest,
     let (length, longest) = (home.as_os_str().len(), 104 - 1 - 17 - (socket.as_os_str().len() - home.as_os_str().len()));
     (length <= longest).ok_or_else(|| Unplanned::Home { home: home.to_owned(), bytes: length, longest })?;
     let Observed::Listed(listing) = observed else { return Ok(Guest::Make) };
-    let Listed { status, cpus: listed, memory: held, param: Param { release } } = zirbana_document::read(listing)?;
+    let Listed { status, cpus: listed, memory: held, param: Param { release } } = read(listing)?;
     let Docker { cpus, memory, start: _ } = docker;
     let edits = [
         cpus.filter(|cpus| cpus.get() != listed).map(|cpus| format!(".cpus = {cpus}")),

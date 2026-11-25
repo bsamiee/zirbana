@@ -35,8 +35,8 @@ use tokio::time;
 use zirbana_document::{Container, DocumentError, decoded};
 use zirbana_drivers::docker::{DriverError, observed, reached};
 use zirbana_planner::docker::{Change, HeldError, Steps, Wanted, network, planned, wanted};
-use zirbana_resolver::{Keep, Os, resolved};
-use zirbana_types::{Name, Refusal};
+use zirbana_resolver::{Keep, resolved};
+use zirbana_types::{Name, Os, Refusal};
 
 /// The image every case runs, pinned by digest, so `plan` needs no registry (decision 217).
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";

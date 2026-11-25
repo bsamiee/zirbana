@@ -2473,6 +2473,7 @@ dependencies = [
  "thiserror",
  "zirbana-codegen",
  "zirbana-document",
+ "zirbana-types",
 ]
 
 [[package]]
@@ -2668,7 +2669,6 @@ dependencies = [
  "tracing",
  "zirbana-document",
  "zirbana-planner",
- "zirbana-resolver",
  "zirbana-types",
 ]
 
@@ -2824,6 +2824,8 @@ dependencies = [
  "nutype",
  "schemars",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "serde_with",
  "thiserror",
 ]

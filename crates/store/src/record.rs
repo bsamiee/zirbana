@@ -8,11 +8,9 @@ use rand::distr::{Alphanumeric, SampleString as _};
 use rand::{CryptoRng, RngExt as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Deserializer;
-use serde_path_to_error::{Error, Track};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
 use sha2::{Digest as _, Sha256};
-use zirbana_types::{Generated, Name};
+use zirbana_types::{Generated, Name, Object};
 
 /// What the store keeps for one backend: each instance of a part by its name (decision 455).
 ///
@@ -22,7 +20,7 @@ use zirbana_types::{Generated, Name};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde_as(serialize_as = "MapPreventDuplicates<DisplayFromStr, _>", deserialize_as = "MapPreventDuplicates<DisplayFromStr, Object<Instance>>")]
     pub instances: BTreeMap<Name, Instance>,
 }
 
@@ -36,7 +34,7 @@ pub struct Instance {
     pub secrets: BTreeMap<Generated, SecretString>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub ports: BTreeMap<u16, u16>,
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde_as(serialize_as = "MapPreventDuplicates<_, _>", deserialize_as = "MapPreventDuplicates<_, Object<Share>>")]
     pub shares: BTreeMap<String, Share>,
 }
 
@@ -81,17 +79,6 @@ pub struct Replaced {
     pub instance: Name,
     pub port: u16,
     pub was: u16,
-}
-
-/// Reads a record from its bytes, or names the field that refused: an unknown field, a repeated key, or text after the record.
-pub fn decoded(bytes: &[u8]) -> Result<Record, Error<serde_json::Error>> {
-    let (mut json, mut track) = (Deserializer::from_slice(bytes), Track::new());
-    let read = try {
-        let record = Record::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))?;
-        json.end()?;
-        record
-    };
-    read.map_err(|source| Error::new(track.path(), source))
 }
 
 /// The record a command writes, from its wanted parts and the names of the volumes Docker holds.

@@ -22,8 +22,8 @@ use zirbana_planner::docker::Steps;
 use zirbana_planner::guest::{Guest, agent, file};
 use zirbana_planner::plan::{Install, Plan};
 use zirbana_planner::supervisor::{Act, Change, Own, kept, own};
-use zirbana_resolver::{Os, Resources, resolved};
-use zirbana_types::Name;
+use zirbana_resolver::{Resources, resolved};
+use zirbana_types::{Name, Os};
 
 use super::emit::emitted;
 use super::plan::{SYSTEM, changes, docker, folder, install, named, needed, processors, refused, runtime, steps};

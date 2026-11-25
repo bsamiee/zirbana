@@ -53,8 +53,8 @@ use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_document::{Container, Document, DocumentError};
 use zirbana_planner::docker::{Change, HeldError, PartError, Steps, Wanted, carried, config_hash, network, planned, wanted};
-use zirbana_resolver::{Keep, Os, resolved};
-use zirbana_types::{Name, Refusal};
+use zirbana_resolver::{Keep, resolved};
+use zirbana_types::{Name, Os, Refusal};
 
 use crate::document::golden;
 

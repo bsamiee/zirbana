@@ -18,8 +18,8 @@ use secrecy::ExposeSecret as _;
 use sha2::{Digest as _, Sha256};
 use zirbana_catalog::{Machine, Member, Server, image};
 use zirbana_document::Container;
-use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Refusal, Restart, Start, Stop, Subject};
+use zirbana_resolver::Keep;
+use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Os, Refusal, Restart, Start, Stop, Subject};
 
 use crate::probe::gated;
 

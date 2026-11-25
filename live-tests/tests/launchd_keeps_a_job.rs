@@ -31,8 +31,8 @@ use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_planner::supervisor::{Own, Status, files, kept, prefixed, status};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::Name;
+use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_types::{Name, Os};
 
 const BACKEND: &str = "zirbana-trial-launchd";
 

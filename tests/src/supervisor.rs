@@ -43,8 +43,8 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Daemon, Document, DocumentError, Scope};
 use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, files, kept, planned, prefixed, status, timer};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::{Name, Refusal};
+use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_types::{Name, Os, Refusal};
 
 use crate::document::golden;
 

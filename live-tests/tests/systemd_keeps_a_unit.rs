@@ -32,8 +32,8 @@ use zirbana_drivers::tend::{self, contents, copied, current, tidied};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, Own, Status, TEND, files, kept, own, planned, prefixed, timer};
 use zirbana_planner::tend::{Trim, trimmed};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::Name;
+use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_types::{Name, Os};
 
 /// Home of the user `zirbana-trial` in every image, under which the planner reads a path as the user's.
 const HOME: &str = "/home/zirbana-trial";

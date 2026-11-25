@@ -28,7 +28,8 @@ use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::probe::{Unready, ready};
 use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_planner::docker::{network, wanted};
-use zirbana_resolver::{Os, resolved};
+use zirbana_resolver::resolved;
+use zirbana_types::Os;
 
 /// `traefik/whoami` by the digest Docker Hub served on 2026-11-24.
 const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";

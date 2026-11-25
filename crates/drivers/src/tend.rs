@@ -22,7 +22,7 @@ use zirbana_document::Scope;
 use zirbana_planner::docker::SESSION;
 use zirbana_planner::supervisor::{Own, folder, kept};
 use zirbana_planner::tend::{Held, Observed, Sweep, Trim, listed};
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 use crate::docker::{Docker, DriverError, deadline, gone};
 

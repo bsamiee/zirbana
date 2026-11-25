@@ -22,8 +22,8 @@ use tempfile::TempDir;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::supervisor::{changed, observed, observed_status};
 use zirbana_planner::supervisor::{Act, Change, Status, files, planned, prefixed};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::Name;
+use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_types::{Name, Os};
 
 /// A case's home and the label of its job, booted out of each user domain when it drops, before the folder goes.
 struct Home {

@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 zirbana-document.workspace = true
 zirbana-codegen.workspace = true
+zirbana-types.workspace = true
 clap.workspace = true
 fs-err.workspace = true
 ignore.workspace = true

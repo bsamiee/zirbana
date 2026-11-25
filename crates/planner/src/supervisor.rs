@@ -13,8 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use zirbana_document::{Daemon, Scope};
-use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Name, Refusal, Size, Start};
+use zirbana_resolver::Keep;
+use zirbana_types::{Name, Os, Refusal, Size, Start};
 
 /// One change of a host's daemons: its daemon's name, `zirbana.<backend>.<environment>.<name>`, the scope whose supervisor carries it out, and
 /// what it does (decisions 235, 405, 430, and 431).

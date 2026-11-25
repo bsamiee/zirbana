@@ -177,8 +177,13 @@ fn hold_of_a_label_whose_removal_runs_waits_for_its_end(#[case] counts: Counts, 
 #[case::closed_never_held(Counts::new(after(0)).closed(RUNNER, after(1_000)), Some(after(60_000)))]
 #[case::held(Counts::new(after(0)).held(RUNNER), None)]
 #[case::closed(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), Some(after(11_000)))]
+// The earlier close of two, whichever label it is: the second label here, and the first in the case after.
 #[case::the_earlier_of_two_closes(
     Counts::new(after(0)).held(RUNNER).held(TOOLS).closed(TOOLS, after(1_000)).closed(RUNNER, after(2_000)),
+    Some(after(11_000))
+)]
+#[case::the_earlier_of_two_closes_the_first_label(
+    Counts::new(after(0)).held(RUNNER).held(TOOLS).closed(RUNNER, after(1_000)).closed(TOOLS, after(2_000)),
     Some(after(11_000))
 )]
 #[case::one_held_one_closed(Counts::new(after(0)).held(RUNNER).held(TOOLS).closed(TOOLS, after(3_000)), Some(after(13_000)))]

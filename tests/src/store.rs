@@ -36,8 +36,8 @@ use serde_json::Value;
 use serde_json::error::Category::{Data, Syntax};
 use tokio::runtime::{Builder, Handle};
 use zirbana_catalog::{Category, Member, machine, secrets};
-use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, decoded, drawn, files, replaced, structure_hash, updated};
-use zirbana_types::{Generated, Name, Refusal};
+use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, drawn, files, replaced, structure_hash, updated};
+use zirbana_types::{Generated, Name, Refusal, read};
 
 /// The full golden record: one PostgreSQL instance holding every field of the record, each at a value that is not empty.
 const FULL: &str = include_str!("../fixtures/store-full.json");
@@ -202,7 +202,7 @@ fn a_record_is_written_whole_by_rename_at_mode_0600_and_the_next_command_reads_i
     let listed = fs_err::read_dir(folder.path().join("store"))?.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()?;
     let want = plains(&full()?);
     assert_eq!(
-        [plains(&missing), plains(&written), plains(&decoded(&bytes)?), plains(&again)],
+        [plains(&missing), plains(&written), plains(&read(&bytes)?), plains(&again)],
         [BTreeMap::new(), want.clone(), want.clone(), want],
         "decision 455: a missing file read as the empty record, then the record written returned, on the disk, and read by the next command"
     );
@@ -248,7 +248,7 @@ fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result
 #[case::full(FULL, full)]
 #[case::unstarted(UNSTARTED, unstarted)]
 fn a_golden_record_reads_as_its_value(#[case] golden: &str, #[case] value: fn() -> Result<Record, Refusal>) -> Result<(), Failure> {
-    assert_eq!(plains(&decoded(golden.as_bytes())?), plains(&value()?), "decision 455: each instance's passwords, keys, and ports, and each share's credential");
+    assert_eq!(plains(&read(golden.as_bytes())?), plains(&value()?), "decision 455: each instance's passwords, keys, and ports, and each share's credential");
     Ok(())
 }
 
@@ -282,11 +282,14 @@ fn the_full_record_is_written_as_the_full_golden_record() -> Result<(), Failure>
 )]
 #[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?", Data)]
 #[case::text_after_the_record(r#"{"instances":{}} {"instances":{}}"#, ".", Syntax)]
+#[case::a_list_for_the_record("[{}]", ".", Data)]
+#[case::a_list_for_an_instance(r#"{"instances":{"postgres":[{},{},{}]}}"#, "instances.postgres", Data)]
+#[case::a_list_for_a_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":[{},null]}}}}"#, "instances.postgres.shares.portfolio", Data)]
 fn a_field_the_engine_would_drop_on_its_next_write_is_refused_at_its_path(#[case] text: &str, #[case] path: &str, #[case] kind: serde_json::error::Category) {
     // Decision 455's reason: a writer that kept one of two passwords, or none of a field it does not know, drops a password a part was made with.
     // A field refused is data serde_json's `Category::Data` names, and text after a whole record is its `Syntax` (`serde_json` 1.0.154
     // `src/error.rs:54-80`), so a row whose own text breaks refuses under the wrong kind.
-    let decoded = &decoded(text.as_bytes());
+    let decoded = &read::<Record>(text.as_bytes());
     assert!(matches!(decoded, Err(error) if error.path().to_string() == path && error.inner().classify() == kind), "{text}\n  got:  {decoded:?}\n  want: refused at {path} as {kind:?}");
 }
 
@@ -506,7 +509,7 @@ proptest! {
     #[test]
     fn every_record_reads_back_as_written(instances in btree_map("[a-z]([a-z0-9-]{0,5}[a-z0-9])?", instances(), 0..4)) {
         let record = Record { instances: named(instances)? };
-        prop_assert_eq!(plains(&decoded(&serde_json::to_vec_pretty(&record)?)?), plains(&record));
+        prop_assert_eq!(plains(&read(&serde_json::to_vec_pretty(&record)?)?), plains(&record));
     }
 
     /// Under any record, wanted parts, and observed volumes, `drawn` refuses exactly each wanted instance that lacks a secret its part reads

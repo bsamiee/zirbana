@@ -12,9 +12,9 @@ use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, pr
 use proptest::sample::select;
 use rstest::rstest;
 use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, DocumentError, Limits, Logs, Program, Scope};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
+use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{
-    Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor,
+    Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Os, Owner, ProcessReference, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor,
     TcpProbe,
 };
 

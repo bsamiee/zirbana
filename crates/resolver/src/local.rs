@@ -6,18 +6,11 @@ use std::collections::BTreeSet;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use zirbana_document::{Document, Scope};
 use zirbana_types::Supervisor::{Launchd, Systemd};
-use zirbana_types::{ProcessReference, Refusal, Subject, grouped};
+use zirbana_types::{Os, ProcessReference, Refusal, Subject, grouped};
 
 use crate::Resources;
 use crate::parts::{Instance, landed, requested};
 use crate::rules::kept;
-
-/// Operating system of this computer, which decides the supervisor of its daemons.
-#[derive(Debug, Clone, Copy)]
-pub enum Os {
-    Macos,
-    Linux,
-}
 
 /// Resolves `local` on this computer, each field left out at its default and each request of an app a share of a derived instance.
 ///

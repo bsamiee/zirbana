@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::NEVec;
 use tempfile::NamedTempFile;
 use tokio::task;
-use zirbana_types::Name;
+use zirbana_types::{Name, read};
 
-use crate::{Lost, Record, decoded};
+use crate::{Lost, Record};
 
 /// The folder of the engine's folder that holds every record and its lock.
 const STORE: &str = "store";
@@ -45,7 +45,7 @@ where F: FnOnce(&Record) -> Result<Record, StoreError> + Send + 'static {
         let held = fs_err::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;
         held.lock()?;
         let record = match fs_err::read(&file) {
-            Ok(bytes) => decoded(&bytes).map_err(|source| StoreError::Unread { file: file.clone(), source })?,
+            Ok(bytes) => read(&bytes).map_err(|source| StoreError::Unread { file: file.clone(), source })?,
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => Record::default(),
             Err(source) => return Err(source.into()),
         };

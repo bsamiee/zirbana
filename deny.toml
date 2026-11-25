@@ -5,10 +5,11 @@ unsound = "all"
 yanked  = "deny"
 
 # --- [BANS] -----------------------------------------------------------------------------
-# Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate
-# that may name the row's crate in its manifest, a row naming only its own crate refuses every
-# dependent, and a row with none refuses the crate outright. What the pure crates link through
-# every edge, direct or not, is a test in `tests/src/metrics.rs`, since `wrappers` reads direct edges alone.
+# Rows of `deny` state `docs/ARCHITECTURE.md` section 06.3 as a check: `wrappers` lists every crate of the
+# workspace that may name the row's crate in its manifest, whether or not one does yet, so the gate allows
+# `unused-wrapper`; a row naming only its own crate refuses every dependent, and a row with none refuses the
+# crate outright. What the pure crates link through every edge, direct or not, is a test in
+# `tests/src/metrics.rs`, since `wrappers` reads direct edges alone.
 
 [bans]
 multiple-versions             = "deny"
@@ -25,16 +26,16 @@ std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver", "zirbana-tests", "xtask"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver", "zirbana-tests"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-store", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
-    { crate = "zirbana-worker", wrappers = ["zirbana-worker-c", "zirbana-worker-napi", "zirbana-worker-py", "zirbana-tests"] },
+    { crate = "zirbana-worker", wrappers = ["zirbana-tests", "zirbana-live-tests"] },
     { crate = "xtask", wrappers = ["xtask"], reason = "Its library reaches engine crates, which no worker crate may" },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     # --- [REFUSED]

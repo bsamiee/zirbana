@@ -13,8 +13,8 @@ use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member, image, major};
 use zirbana_document::Reference;
-use zirbana_resolver::{Instance, Os, Resources, Share, ShareKind, resolved};
-use zirbana_types::{By, Field, Id, Key, Name, Owner, Refusal, Subject};
+use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved};
+use zirbana_types::{By, Field, Id, Key, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 

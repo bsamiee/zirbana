@@ -249,3 +249,10 @@ pub enum Supervisor {
     #[display("systemd")]
     Systemd,
 }
+
+/// Operating system of this computer, which decides the supervisor of its daemons.
+#[derive(Debug, Clone, Copy)]
+pub enum Os {
+    Macos,
+    Linux,
+}

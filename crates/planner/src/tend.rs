@@ -9,8 +9,7 @@ use std::path::PathBuf;
 
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
-use zirbana_resolver::Os;
-use zirbana_types::{Lifetime, Size};
+use zirbana_types::{Lifetime, Os, Size};
 
 use crate::deadline::Record;
 use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};

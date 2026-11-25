@@ -23,7 +23,6 @@ use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Res
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
-use serde_path_to_error::Track;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -39,6 +38,7 @@ use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::session::{Counts, label};
 use zirbana_planner::supervisor::{Own, kept};
+use zirbana_types::read;
 
 use super::plan::{SYSTEM, runtime};
 use crate::{EngineError, Home, Operation};
@@ -140,18 +140,14 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
     let (tell, mut told) = mpsc::unbounded_channel();
     // What a line asks beside the id its answer carries: the label of a `hold`, a label of no character refused, or the error of its answer, the
     // id `null` where the line is no request, text after the request among them (section 5).
-    let asked = |line: &str| {
-        let mut json = serde_json::Deserializer::from_str(line);
-        let request = serde_path_to_error::deserialize::<_, Request<'_>>(&mut json).map_err(serde_path_to_error::Error::into_inner).and_then(|request| json.end().map(|()| request));
-        match request {
-            Ok(request) if request.method_name() == HOLD =>
-                (request.id().into_owned(), request.params().parse::<Hold>().and_then(|Hold { label }| (!label.is_empty()).then_some(label).ok_or_else(|| ErrorCode::InvalidParams.into()))),
-            Ok(request) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
-            Err(error) => match error.classify() {
-                Category::Data => (Id::Null, Err(ErrorObjectOwned::from(ErrorCode::InvalidRequest))),
-                Category::Io | Category::Syntax | Category::Eof => (Id::Null, Err(ErrorCode::ParseError.into())),
-            },
-        }
+    let asked = |line: &str| match read::<Request<'_>>(line.as_bytes()).map_err(serde_path_to_error::Error::into_inner) {
+        Ok(request) if request.method_name() == HOLD =>
+            (request.id().into_owned(), request.params().parse::<Hold>().and_then(|Hold { label }| (!label.is_empty()).then_some(label).ok_or_else(|| ErrorCode::InvalidParams.into()))),
+        Ok(request) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
+        Err(error) => match error.classify() {
+            Category::Data => (Id::Null, Err(ErrorObjectOwned::from(ErrorCode::InvalidRequest))),
+            Category::Io | Category::Syntax | Category::Eof => (Id::Null, Err(ErrorCode::ParseError.into())),
+        },
     };
     let connected = async |connection: UnixStream| {
         let (mut lines, mut labels) = (Framed::new(connection, codec()), Vec::new());
@@ -254,12 +250,8 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let reaching = |source| EngineError::Io { operation: Operation::Connect(socket.clone()), source };
     let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
     // One JSON-RPC 2.0 response the session process wrote, text after it refused, its failure naming what was read.
-    let decoded = for<'line> |line: &'line str, operation: Operation| -> Result<Response<'line, String>, EngineError> {
-        let (mut json, mut track) = (serde_json::Deserializer::from_str(line), Track::new());
-        Response::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))
-            .and_then(|response| json.end().map(|()| response))
-            .map_err(|source| EngineError::Decode { operation, source: serde_path_to_error::Error::new(track.path(), source) })
-    };
+    let decoded =
+        for<'line> |line: &'line str, operation: Operation| -> Result<Response<'line, String>, EngineError> { read(line.as_bytes()).map_err(|source| EngineError::Decode { operation, source }) };
     // The session process at its socket, or one started here once its one line says it listens, all within the 5 seconds of decision 245: a
     // start that writes no line lost the lock to another, which listens soon or frees it as it ends idle, so the socket is tried again.
     let reached = async || {

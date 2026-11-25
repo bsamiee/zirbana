@@ -28,7 +28,7 @@ use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::observed_status;
 use zirbana_planner::access::endpoint;
 use zirbana_planner::supervisor::Status;
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 /// The label of the daemon's job, `zirbana.<backend>.local.<name>`.
 const DAEMON: &str = "zirbana.zirbana-trial-local.local.sleeper";

@@ -22,8 +22,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_planner::supervisor::{Own, files, kept, prefixed};
-use zirbana_resolver::{Keep, Os, Resources, resolved};
-use zirbana_types::Name;
+use zirbana_resolver::{Keep, Resources, resolved};
+use zirbana_types::{Name, Os};
 
 const BACKEND: &str = "zirbana-trial-systemd";
 

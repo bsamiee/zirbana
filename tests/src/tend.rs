@@ -51,8 +51,8 @@ use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
 use zirbana_planner::supervisor::{files, prefixed};
 use zirbana_planner::tend::{Held, Observed, Sweep, Trim, renewing, swept, trimmed};
-use zirbana_resolver::{Os, Resources, resolved};
-use zirbana_types::{Lifetime, Name, Refusal};
+use zirbana_resolver::{Resources, resolved};
+use zirbana_types::{Lifetime, Name, Os, Refusal};
 
 use crate::document::golden;
 

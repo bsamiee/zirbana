@@ -6,18 +6,15 @@
 //! each value; on an identity shape, `kind` with the word that opens it.
 
 use core::fmt;
-use core::marker::PhantomData;
 use core::str::FromStr;
 use std::collections::BTreeSet;
 
 use nonempty_collections::{NEBTreeSet, NEVec};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde::de::DeserializeSeed as _;
-use serde_json::Deserializer;
-use serde_path_to_error::{Error, Track};
+use serde_path_to_error::Error;
 use serde_with::{DeserializeFromStr, serde_as};
-use zirbana_types::{Name, Object, Refusal, Rule, Subject};
+use zirbana_types::{Name, Object, Refusal, Rule, Subject, read};
 
 use crate::{Account, App, Environment, Local, account, app, environment};
 
@@ -74,21 +71,6 @@ pub enum DocumentError {
         rest.iter().try_for_each(|refusal| write!(formatter, "\n{refusal}"))
     }))]
     Rules(NEVec<Refusal>),
-}
-
-/// Decodes one JSON object of `T`, a list in its place and input after it refused, each failure at its field.
-///
-/// # Errors
-/// The path of the first field refused, or the root for a missing key and for input after the object.
-pub fn read<T>(bytes: &[u8]) -> Result<T, Error<serde_json::Error>>
-where T: for<'de> Deserialize<'de> {
-    let (mut json, mut track) = (Deserializer::from_slice(bytes), Track::new());
-    let read = try {
-        let value = Object::<T>(PhantomData).deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track))?;
-        json.end()?;
-        value
-    };
-    read.map_err(|source| Error::new(track.path(), source))
 }
 
 /// Decodes one document, or names the field that refused.

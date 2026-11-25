@@ -27,7 +27,6 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "net", "proce
 tracing.workspace = true
 zirbana-document.workspace = true
 zirbana-planner.workspace = true
-zirbana-resolver.workspace = true
 zirbana-types.workspace = true
 
 [lints]

@@ -40,7 +40,7 @@ use zirbana_drivers::docker::reached;
 use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{ENGINE, SESSION};
 use zirbana_planner::tend::listed;
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 /// The answer `attach` prints to its hold, whose result is the label it holds.
 #[derive(Debug, Deserialize)]

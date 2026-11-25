@@ -36,8 +36,7 @@ use serde_json::{Value, json};
 use zirbana_document::{Docker, DockerStart};
 use zirbana_planner::guest::{Guest, Observed, Unplanned, agent, file, guest, pinned, steps};
 use zirbana_planner::supervisor::{OWN, files};
-use zirbana_resolver::Os;
-use zirbana_types::Size;
+use zirbana_types::{Os, Size};
 
 /// One MiB in bytes.
 const MIB: u64 = 1 << 20;

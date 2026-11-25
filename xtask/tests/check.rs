@@ -56,7 +56,14 @@ fn written(edits: &[(&str, Edit)]) -> Result<(TempDir, PathBuf), XtaskError> {
 #[test]
 fn write_writes_the_description_schemars_derives_from_the_document_and_the_root_builder_of_each_package() -> Result<(), Box<dyn core::error::Error>> {
     let (_folder, root) = written(&[])?;
-    let description = serde_path_to_error::deserialize::<_, serde_json::Value>(&mut serde_json::Deserializer::from_slice(&fs_err::read(root.join(DESCRIPTION))?))?;
+    let schema = fs_err::read_to_string(root.join(DESCRIPTION))?;
+    // A change to the description is a visible change in review (ARCHITECTURE.md section 04.1): one key to a line, ending in a line break.
+    assert_eq!(
+        (schema.lines().take(2).collect::<Vec<_>>(), schema.ends_with("}\n")),
+        (vec!["{", "  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\","], true),
+        "`{DESCRIPTION}` opens one key to a line and ends in a line break"
+    );
+    let description = serde_path_to_error::deserialize::<_, serde_json::Value>(&mut serde_json::Deserializer::from_str(&schema))?;
     assert_eq!(description, serde_json::to_value(schemars::schema_for!(zirbana_document::Document))?, "`{DESCRIPTION}` decodes to the schema of `Document`");
     let builders = [(BUILDERS, "export function backend("), (PYTHON, "def backend(")].map(|(file, builder)| fs_err::read_to_string(root.join(file)).map(|text| text.contains(builder)));
     assert_eq!(builders.into_iter().collect::<io::Result<Vec<_>>>()?, [true, true], "`{BUILDERS}` and `{PYTHON}` each define the builder `backend`");
@@ -149,11 +156,11 @@ fn generated_folder_removed_fails_check_naming_each_file_write_put_there_until_w
 
 #[rstest]
 #[case::package("9.9.9")]
-#[case::prerelease("VERSION-rc.1")]
-#[case::surrounding_space(" VERSION ")]
+#[case::prerelease(format!("{VERSION}-rc.1"))]
+#[case::surrounding_space(format!(" {VERSION} "))]
 #[case::empty("")]
-fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[case] version: &str) -> Result<(), XtaskError> {
-    let ((_folder, root), version) = (written(&[])?, version.replace("VERSION", VERSION));
+fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[case] version: String) -> Result<(), XtaskError> {
+    let (_folder, root) = written(&[])?;
     fs_err::write(root.join(MANIFEST), format!("{{ \"version\": \"{version}\" }}\n"))?;
     let checked = xtask::run(Command::Check, &root);
     assert_matches!(&checked, Err(XtaskError::Version { path, found }) if path == Path::new(MANIFEST) && *found == version, "`{MANIFEST}` stating `{version}`, named in the refusal");
@@ -163,12 +170,14 @@ fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[ca
 
 #[rstest]
 #[case::empty("", &[])]
-#[case::trailing("{ \"version\": \"VERSION\" } {}\n", &[])]
+#[case::trailing(format!("{{ \"version\": \"{VERSION}\" }} {{}}\n"), &[])]
 #[case::no_version("{ \"name\": \"zirbana\" }\n", &[])]
 #[case::version_no_text("{ \"version\": 1 }\n", &["version"])]
-fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] text: &str, #[case] field: &[&str]) -> Result<(), XtaskError> {
+// Serde's derive reads a record from a list too, which every record of the engine refuses (`docs/STANDARD.md` section 03, row [02]).
+#[case::list_of_the_version(format!("[\"{VERSION}\"]\n"), &[])]
+fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] text: String, #[case] field: &[&str]) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[])?;
-    fs_err::write(root.join(MANIFEST), text.replace("VERSION", VERSION))?;
+    fs_err::write(root.join(MANIFEST), &text)?;
     let checked = xtask::run(Command::Check, &root);
     assert_matches!(
         &checked,
@@ -263,7 +272,7 @@ fn reader_that_closed_stdout_ends_help_as_success() -> io::Result<()> {
     let (reader, writer) = io::pipe()?;
     drop(reader);
     let output = process::Command::new(env!("CARGO_BIN_EXE_xtask")).arg("--help").stdout(writer).output()?;
-    assert_eq!((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr)), (Ok(ExitCode::Ok), "".into()), "status, and an empty stderr");
+    assert_eq!((ExitCode::try_from(output.status), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"".as_slice()), "status, and an empty stderr");
     Ok(())
 }
 

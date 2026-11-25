@@ -20,7 +20,7 @@ pub(crate) async fn held(file: &Path) -> Result<Option<Record>, DriverError> {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(None),
         bytes => bytes.map_err(failed)?,
     };
-    zirbana_document::read(&bytes).map(Some).map_err(|source| failed(io::Error::new(io::ErrorKind::InvalidData, source)))
+    zirbana_types::read(&bytes).map(Some).map_err(|source| failed(io::Error::new(io::ErrorKind::InvalidData, source)))
 }
 
 /// Renews an expiring container's deadline by the bytes it received since the last sweep, returning the record it wrote, or none.

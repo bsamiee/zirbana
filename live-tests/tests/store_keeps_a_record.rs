@@ -22,7 +22,7 @@ use rand::rngs::SysRng;
 use tempfile::TempDir;
 use tokio::task;
 use zirbana_drivers::docker::reached;
-use zirbana_store::{Lost, Part, Record, StoreError, decoded, drawn, files, updated};
+use zirbana_store::{Lost, Part, Record, StoreError, drawn, files, updated};
 use zirbana_types::{Generated, Name, Refusal};
 
 /// The variable that hands `second_command` the engine's folder it keeps its record in.
@@ -90,7 +90,7 @@ async fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> 
     let Output { status, stdout, stderr } = task::spawn_blocking(move || child.wait_with_output()).await.map_err(io::Error::from)??;
     assert!(status.success(), "the second command ended with {status}: {}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     let [file, _] = files(folder.path(), &backend);
-    let record = decoded(&fs_err::tokio::read(&file).await?)?;
+    let record = zirbana_types::read::<Record>(&fs_err::tokio::read(&file).await?)?;
     let postgres = Name::try_new("postgres")?;
     assert!(waiting, "decision 455: the second command still waited {HELD:?} into the first's hold of the lock");
     let instance = |kept: &Record| kept.instances.get(&postgres).map(serde_json::to_value).transpose();

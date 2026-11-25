@@ -27,7 +27,7 @@ use proptest::collection::vec;
 use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_planner::access::{Unregrouped, endpoint, installing, outdated, regrouped, user};
-use zirbana_resolver::Os;
+use zirbana_types::Os;
 
 /// An `/etc/group` where `docker` lists `zirbana-trial` between two others, and `zirbana`, a prefix of that name, sits in another group whose
 /// name `docker` begins.

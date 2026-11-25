@@ -45,8 +45,8 @@ use zirbana_planner::docker::{DEADLINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, TEND, kept, status, timer};
 use zirbana_planner::tend::listed;
-use zirbana_resolver::{Os, Resources, resolved};
-use zirbana_types::{Lifetime, Name};
+use zirbana_resolver::{Resources, resolved};
+use zirbana_types::{Lifetime, Name, Os};
 
 /// The label of the timer's job the case loads, and of the daemon whose log it rotates.
 const LABEL: &str = "zirbana-trial-tend";

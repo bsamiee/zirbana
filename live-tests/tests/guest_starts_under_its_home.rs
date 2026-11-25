@@ -33,8 +33,7 @@ use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, Unfetched, installed};
 use zirbana_planner::access::{RELEASE, endpoint};
 use zirbana_planner::guest::{Guest, LISTED, Observed, Unplanned, file, guest, pinned, steps};
-use zirbana_resolver::Os;
-use zirbana_types::Size;
+use zirbana_types::{Os, Size};
 
 /// The `PATH` a caller passes, holding no Lima, so the engine's `bin/` alone gives `limactl`.
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";

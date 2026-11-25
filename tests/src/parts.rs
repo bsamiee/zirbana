@@ -30,8 +30,8 @@ use secrecy::SecretString;
 use zirbana_catalog::{Category, Machine, Member, machine};
 use zirbana_document::Container;
 use zirbana_planner::docker::{Change, PartError, Steps, Wanted, network, part, planned};
-use zirbana_resolver::{Keep, Os};
-use zirbana_types::{Generated, Kind, Name, Refusal, Rule, Subject};
+use zirbana_resolver::Keep;
+use zirbana_types::{Generated, Kind, Name, Os, Refusal, Rule, Subject};
 
 use crate::docker::{Failure, PIN, document, logs, resolved_of};
 use crate::probe::{curl, split};

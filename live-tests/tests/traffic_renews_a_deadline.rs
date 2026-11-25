@@ -26,8 +26,8 @@ use zirbana_executor::applied;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{HeldError, carried, planned, wanted};
 use zirbana_planner::supervisor::{Own, kept};
-use zirbana_resolver::{Os, resolved};
-use zirbana_types::Refusal;
+use zirbana_resolver::resolved;
+use zirbana_types::{Os, Refusal};
 
 /// What the case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]

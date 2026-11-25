@@ -27,8 +27,8 @@ use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, own, prefixed, timer};
-use zirbana_resolver::{Keep, Os, Resources, placed, resolved};
-use zirbana_types::{Name, Refusal};
+use zirbana_resolver::{Keep, Resources, placed, resolved};
+use zirbana_types::{Name, Os, Refusal};
 
 use super::emit::emitted;
 use crate::{EngineError, Host, Operation};

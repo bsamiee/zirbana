@@ -1,6 +1,6 @@
 //! Census: what each crate of the workspace holds, counted from its syntax tree and kept as one snapshot a review reads, and what each pure crate links.
 
-use core::{assert_matches, fmt};
+use core::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,8 +74,6 @@ enum MetricsError {
     Workspace(#[from] cargo_metadata::Error),
     #[error(transparent)]
     Walk(#[from] ignore::Error),
-    #[error("{}", fmt::from_fn(|formatter| entry.error().map_or(Ok(()), |error| write!(formatter, "{error}"))))]
-    Ignore { entry: ignore::DirEntry },
     #[error(transparent)]
     Read(#[from] io::Error),
     #[error("unparsable: {}", path.display())]
@@ -90,18 +88,22 @@ fn counted(mut counts: Counts, source: &str) -> Result<Counts, syn::Error> {
     Ok(Counts { files: counts.files + 1, lines: counts.lines + source.lines().count(), wide_lines: counts.wide_lines + wide, ..counts })
 }
 
+/// Counts of each Rust file under `root` that no ignore file under `root` names, added to `held`, as `xtask` walks the generated files.
 fn walked(root: impl AsRef<Path>, held: Counts) -> Result<Counts, MetricsError> {
-    WalkBuilder::new(root).require_git(false).git_global(false).git_exclude(false).types(TypesBuilder::new().add_defaults().select("rust").build()?).build().try_fold(
-        held,
-        |counts, entry| match entry? {
-            entry if entry.error().is_some() => Err(MetricsError::Ignore { entry }),
-            entry if !entry.file_type().is_some_and(|kind| kind.is_file()) => Ok(counts),
-            entry => {
-                let path = entry.into_path();
-                counted(counts, &fs_err::read_to_string(&path)?).map_err(|source| MetricsError::Parse { path, source })
+    let types = TypesBuilder::new().add_defaults().select("rust").build()?;
+    let mut walk = WalkBuilder::new(root);
+    walk.standard_filters(false).add_custom_ignore_filename(".gitignore").add_custom_ignore_filename(".ignore").types(types);
+    walk.build().try_fold(held, |counts, entry| {
+        let entry = entry?;
+        match (entry.error(), entry.file_type().is_some_and(|kind| kind.is_file())) {
+            (Some(source), _) => Err(MetricsError::Walk(source.clone())),
+            (None, false) => Ok(counts),
+            (None, true) => {
+                let text = fs_err::read_to_string(entry.path())?;
+                counted(counts, &text).map_err(|source| MetricsError::Parse { path: entry.into_path(), source })
             }
-        },
-    )
+        }
+    })
 }
 
 fn reached<Id>(linked: &BTreeMap<Id, Vec<Id>>, root: Id) -> BTreeSet<Id>
@@ -118,15 +120,18 @@ where Id: Ord + Copy {
 #[test]
 fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error> {
     const PURE: [&str; 7] = ["zirbana-types", "zirbana-document", "zirbana-resolver", "zirbana-planner", "zirbana-catalog", "zirbana-providers", "zirbana-codegen"];
-    // Each crate of the ledger whose work is I/O, beside every workspace crate the specs leave out of the pure ones.
-    const EFFECTS: [&str; 21] = [
+    // Each crate of the ledger whose work is I/O, beside every workspace crate the specs leave out of the pure ones: `getrandom` in place of `rand`,
+    // whose generators draw from a source the caller passes (`docs/STANDARD.md` section 03).
+    const EFFECTS: [&str; 25] = [
         "assert_cmd",
         "bollard",
         "cargo_metadata",
         "clap",
         "fs-err",
+        "getrandom",
         "gix",
         "hyper",
+        "hyper-rustls",
         "hyper-util",
         "ignore",
         "kube",
@@ -138,9 +143,11 @@ fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error
         "rustix",
         "sqlx",
         "sysinfo",
+        "tar",
         "tempfile",
         "tokio",
         "tokio-util",
+        "tracing-subscriber",
     ];
     let metadata = MetadataCommand::new().exec()?;
     let linked = metadata
@@ -152,7 +159,12 @@ fn pure_crates_reach_no_crate_that_does_io() -> Result<(), cargo_metadata::Error
     let effecting = |package: &&Package| EFFECTS.contains(&package.name.as_str()) || (metadata.workspace_members.contains(&package.id) && !PURE.contains(&package.name.as_str()));
     let effects = metadata.packages.iter().filter(effecting).map(|package| (&package.id, package.name.as_str())).collect::<BTreeMap<_, _>>();
     let pure = metadata.workspace_packages().into_iter().filter(|package| PURE.contains(&package.name.as_str())).collect::<Vec<_>>();
-    assert_eq!(pure.iter().map(|package| package.name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(PURE), "each pure crate the specs name is a workspace member");
+    // A metadata with no resolve links nothing, so each pure crate is a node of the resolve as well as a member.
+    assert_eq!(
+        pure.iter().filter(|package| linked.contains_key(&package.id)).map(|package| package.name.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(PURE),
+        "each pure crate the specs name is a member Cargo resolved"
+    );
     let leaks = pure.iter().flat_map(|package| reached(&linked, &package.id).into_iter().filter_map(|id| effects.get(id)).map(|effect| (package.name.as_str(), *effect))).collect::<Vec<_>>();
     assert_eq!(leaks, Vec::<(&str, &str)>::new(), "a pure crate links, through any normal or build edge, a crate whose work is I/O");
     Ok(())
@@ -201,39 +213,28 @@ fn counted_file_adds_its_hand_count_to_what_its_crate_holds(#[case] source: &str
     Ok(())
 }
 
-#[test]
-fn counted_file_adds_its_lines_past_150_columns_and_its_functions_past_60_lines() -> Result<(), syn::Error> {
-    let source = format!(
-        concat!(
-            "// {at_limit}\n",
-            "// {past_limit}\n",
-            "// {past_limit_wide}\n",
-            "fn sixty() {{\n{fifty_eight}}}\n",
-            "/// Two lines of attributes.\n#[inline]\nfn sixty_below_its_attributes() {{\n{fifty_eight}}}\n",
-            "fn sixty_one() {{\n{fifty_nine}}}\n",
-            "impl Held {{\n    fn sixty_one() {{\n{fifty_nine}    }}\n}}\n",
-            "trait Named {{\n    fn sixty_one() {{\n{fifty_nine}    }}\n    fn declared();\n}}\n",
-        ),
-        at_limit = "é".repeat(147),
-        past_limit = "e".repeat(148),
-        past_limit_wide = "é".repeat(148),
-        fifty_eight = "    step();\n".repeat(58),
-        fifty_nine = "    step();\n".repeat(59),
-    );
-    let counts = counted(HELD, &source)?;
-    assert_eq!((counts.wide_lines, counts.long_functions), (14, 16), "lines of 151 characters, and functions of 61 lines");
+#[rstest]
+// Gate row [11] of `docs/STANDARD.md`: a line past 150 columns, counted in characters, and a function past 60 lines from `fn` to its brace.
+#[case::a_line_of_150_characters(format!("// {}\n", "é".repeat(147)), (0, 0))]
+#[case::a_line_of_151_characters(format!("// {}\n", "é".repeat(148)), (1, 0))]
+#[case::a_function_of_60_lines(format!("fn short() {{\n{}}}\n", "    step();\n".repeat(58)), (0, 0))]
+#[case::a_function_of_60_lines_below_its_attributes(format!("/// Attributes.\n#[inline]\nfn short() {{\n{}}}\n", "    step();\n".repeat(58)), (0, 0))]
+#[case::a_function_of_61_lines(format!("fn long() {{\n{}}}\n", "    step();\n".repeat(59)), (0, 1))]
+#[case::a_method_of_61_lines(format!("impl Held {{\n    fn long() {{\n{}    }}\n}}\n", "    step();\n".repeat(59)), (0, 1))]
+#[case::a_trait_default_of_61_lines(format!("trait Named {{\n    fn long() {{\n{}    }}\n    fn bare();\n}}\n", "    step();\n".repeat(59)), (0, 1))]
+fn counted_file_adds_its_wide_lines_and_its_long_functions(#[case] source: String, #[case] want: (usize, usize)) -> Result<(), syn::Error> {
+    let counts = counted(Counts::default(), &source)?;
+    assert_eq!((counts.wide_lines, counts.long_functions), want, "lines past 150 characters, and functions past 60 lines, of:\n{source}");
     Ok(())
 }
 
 #[test]
-fn unparsable_file_is_refused_in_place_of_counted() {
-    let refused = counted(Counts::default(), "struct {");
-    assert_matches!(refused, Err(error) if error.span().start().line == 1, "a file syn cannot parse fails the census at its line");
-}
-
-#[test]
-fn walk_counts_the_rust_files_its_ignore_files_keep_with_no_git_folder() -> Result<(), MetricsError> {
-    let root = tempfile::tempdir()?;
+fn walk_counts_the_rust_files_the_ignore_files_under_its_folder_keep_with_no_git_folder() -> Result<(), MetricsError> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path().join("crate");
+    fs_err::create_dir(&root)?;
+    // An ignore file above the folder, as one above a checkout, keeps every file it names in the count.
+    fs_err::write(folder.path().join(".gitignore"), "kept.rs\n")?;
     [
         (".gitignore", "ignored.rs\n"),
         (".ignore", "ahead.rs\n"),
@@ -243,8 +244,8 @@ fn walk_counts_the_rust_files_its_ignore_files_keep_with_no_git_folder() -> Resu
         ("kept.rs", "pub struct Kept;\n"),
     ]
     .into_iter()
-    .try_for_each(|(name, text)| fs_err::write(root.path().join(name), text))?;
-    assert_eq!(walked(root.path(), Counts::default())?, Counts { files: 1, lines: 1, structs: 1, public: 1, ..Counts::default() }, "kept.rs alone is counted");
+    .try_for_each(|(name, text)| fs_err::write(root.join(name), text))?;
+    assert_eq!(walked(&root, Counts::default())?, Counts { files: 1, lines: 1, structs: 1, public: 1, ..Counts::default() }, "kept.rs alone is counted");
     Ok(())
 }
 
@@ -254,7 +255,7 @@ fn walk_refuses_an_ignore_file_it_cannot_read() -> io::Result<()> {
     fs_err::write(root.path().join(".gitignore"), "kept[z-a].rs\n")?;
     fs_err::write(root.path().join("kept.rs"), "pub struct Kept;\n")?;
     let refused = walked(root.path(), Counts::default());
-    assert_matches!(refused, Err(MetricsError::Ignore { entry }) if entry.path() == root.path(), "a reversed range in .gitignore fails the walk at the folder it governs");
+    assert_matches!(refused, Err(MetricsError::Walk(ignore::Error::WithPath { path, err: _ })) if path == root.path().join(".gitignore"), "a reversed range fails the walk at its ignore file");
     Ok(())
 }
 

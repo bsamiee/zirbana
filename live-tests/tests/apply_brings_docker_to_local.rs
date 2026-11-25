@@ -28,8 +28,8 @@ use zirbana_document::{Document, DocumentError, decoded};
 use zirbana_drivers::docker::{Docker, DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::docker::{Change, HeldError, Steps, planned, wanted};
-use zirbana_resolver::{Os, resolved};
-use zirbana_types::Refusal;
+use zirbana_resolver::resolved;
+use zirbana_types::{Os, Refusal};
 
 /// An image pinned by digest, which `plan` reads with no registry.
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";

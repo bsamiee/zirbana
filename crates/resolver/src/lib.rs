@@ -13,7 +13,7 @@ mod processes;
 mod rules;
 
 pub use environment::{Placement, placed};
-pub use local::{Os, resolved};
+pub use local::resolved;
 pub use parts::{Form, Instance, Placed, Share, ShareKind};
 pub use processes::Run;
 use zirbana_catalog::{Category, Member};

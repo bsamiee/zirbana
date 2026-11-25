@@ -1,5 +1,5 @@
 //! A value with forms, tagged by its builder's name: a bare word where the form takes no field, else one key holding its fields; a record of
-//! named fields, read from an object alone; and a word, read from a bare word alone.
+//! named fields, read from an object alone, and one JSON object read whole; and a word, read from a bare word alone.
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -7,6 +7,7 @@ use core::marker::PhantomData;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer as _, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_path_to_error::{Error, Track};
 use serde_with::DeserializeAs;
 
 /// A value written as a bare word or as one key holding its fields, read with the path of each field kept.
@@ -95,6 +96,16 @@ where T: Deserialize<'de>
     where D: Deserializer<'de> {
         deserializer.deserialize_map(Self(PhantomData))
     }
+}
+
+/// Decodes one JSON object of `T`, a list in its place and input after it refused, each failure at its field.
+///
+/// # Errors
+/// The path of the first field refused, or the root for a missing key and for input after the object.
+pub fn read<'de, T>(bytes: &'de [u8]) -> Result<T, Error<serde_json::Error>>
+where T: Deserialize<'de> {
+    let (mut json, mut track) = (serde_json::Deserializer::from_slice(bytes), Track::new());
+    Object::<T>(PhantomData).deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| Error::new(track.path(), source))
 }
 
 /// Reads an enum of words from its bare word alone, or from a whole number where a variant holds one, where a derived enum takes a word as one key
