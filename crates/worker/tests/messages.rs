@@ -40,6 +40,7 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 #[case::retry_after_a_delay(include_str!("messages/retry-after-a-delay.json"), Outcome::Retry { delay: Some(Duration::from_secs(10)) })]
 #[case::retry_with_no_delay(include_str!("messages/retry-with-no-delay.json"), Outcome::Retry { delay: None })]
 #[case::failed(include_str!("messages/failed.json"), Outcome::Failed)]
+#[case::diverged(include_str!("messages/diverged.json"), Outcome::Diverged)]
 fn handler_answer_decodes_from_its_golden_message(#[case] message: &str, #[case] want: Outcome) -> Result<(), Box<dyn Error>> {
     assert_eq!(decoded::<Outcome>(message)?, want, "message: {message}");
     Ok(())
@@ -170,6 +171,34 @@ fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: D
 fn opening_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
     let got = decoded::<Open>(message);
     assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
+}
+
+/// Each field of `retry` left out takes its own default, 5 attempts or a cap of 5 minutes (decisions 96 and 535).
+#[rstest]
+#[case::both_left_out(r#"{"source":{"store":"memory"},"retry":{}}"#, 5, Duration::from_mins(5))]
+#[case::attempts_left_out(r#"{"source":{"store":"memory"},"retry":{"cap":"2m"}}"#, 5, Duration::from_mins(2))]
+#[case::cap_left_out(r#"{"source":{"store":"memory"},"retry":{"attempts":2}}"#, 2, Duration::from_mins(5))]
+fn each_field_retry_leaves_out_takes_its_own_default(#[case] message: &str, #[case] attempts: u32, #[case] cap: Duration) -> Result<(), Box<dyn Error>> {
+    let Retry { attempts: tried, cap: capped } = decoded::<Open>(message)?.retry;
+    assert_eq!((tried.get(), capped), (attempts, cap), "message: {message}");
+    Ok(())
+}
+
+/// An opening names its store, and a time of a worker is above zero, each refused at its field (decisions 101, 102, 119, and 535).
+#[rstest]
+#[case::no_source("{}", &[])]
+#[case::store_of_no_word_a_worker_reads(r#"{"source":{"store":"other"}}"#, &["source", "store"])]
+#[case::timeout_of_nothing(r#"{"source":{"store":"memory"},"timeout":"0s"}"#, &["timeout"])]
+#[case::cap_of_nothing(r#"{"source":{"store":"memory"},"retry":{"cap":"0s"}}"#, &["retry", "cap"])]
+fn opening_with_no_store_or_a_time_of_nothing_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
+    let got = decoded::<Open>(message);
+    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
+}
+
+#[test]
+fn shutdown_asked_with_a_grace_of_nothing_is_refused_at_its_field() {
+    let got = decoded::<Shutdown>(r#"{"grace":"0s"}"#);
+    assert_matches!(&got, Err(error) if keys(error.path()) == Some(vec!["grace"]) && error.inner().classify() == Category::Data);
 }
 
 #[test]

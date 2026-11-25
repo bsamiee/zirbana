@@ -158,7 +158,10 @@ begin
     end loop;
 end $$;
 
-create function zirbana.send(name text, message json, key text default null, delay interval default null, headers jsonb default '{}') returns uuid language plpgsql as $$
+-- `send` and `emit` run as the schema's owner, so a sender role granted the schema's usage alone sends and emits and reads no table (decision
+-- 283), each name they reach written whole under a search path of the catalog alone.
+create function zirbana.send(name text, message json, key text default null, delay interval default null, headers jsonb default '{}') returns uuid
+    language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     named zirbana.queue := zirbana.known(send.name);
     made uuid := zirbana.opid();
@@ -288,15 +291,16 @@ create function zirbana.suspend(job uuid, due timestamptz) returns void language
     update zirbana.job j set visible_at = due, delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = suspend.job
 $$;
 
--- A sleep keeps the deadline its first call recorded: true once it passed, else the job suspends until it.
-create function zirbana.sleep(id uuid, delivery uuid, name text, duration interval) returns boolean language plpgsql as $$
+-- A sleep keeps the deadline its first call recorded: true once it passed, else the job suspends until it; it takes a duration alone, as
+-- `ctx.sleep(d)` does, so its replay meets it by its kind under the name `sleep`.
+create function zirbana.sleep(id uuid, delivery uuid, duration interval) returns boolean language plpgsql as $$
 declare
-    got zirbana.job := zirbana.hold(sleep.id, sleep.delivery, sleep.name);
-    met zirbana.op := zirbana.recorded(got, 'sleep', sleep.name);
+    got zirbana.job := zirbana.hold(sleep.id, sleep.delivery, 'sleep');
+    met zirbana.op := zirbana.recorded(got, 'sleep', 'sleep');
     due timestamptz := coalesce((met.outcome->>'until')::timestamptz, clock_timestamp() + sleep.duration);
 begin
     if met.job is null then
-        insert into zirbana.op (job, ordinal, kind, name, outcome) values (sleep.id, got.replayed + 1, 'sleep', sleep.name, jsonb_build_object('until', due));
+        insert into zirbana.op (job, ordinal, kind, name, outcome) values (sleep.id, got.replayed + 1, 'sleep', 'sleep', jsonb_build_object('until', due));
     end if;
     if due <= clock_timestamp() then
         update zirbana.job j set replayed = got.replayed + 1 where j.id = sleep.id;
@@ -307,7 +311,8 @@ begin
 end $$;
 
 -- A wait on an event of its own queue: the event emitted at or before its deadline, else a timeout once the deadline passed, recorded once;
--- none while neither holds, the job suspended until the deadline. A wait and an emission of one queue and name take one lock.
+-- none while neither holds, the job suspended until the deadline. A wait and an emission of one queue and name take one lock. A wait states its
+-- timeout, refused as null where it states none, since a wait with no deadline never ends.
 create function zirbana.wait(id uuid, delivery uuid, name text, timeout interval) returns jsonb language plpgsql as $$
 declare
     got zirbana.job := zirbana.hold(wait.id, wait.delivery, wait.name);
@@ -316,6 +321,9 @@ declare
     emitted zirbana.event;
     outcome jsonb;
 begin
+    if wait.timeout is null then
+        raise exception 'wait % of job % states no timeout', wait.name, wait.id using errcode = 'null_value_not_allowed';
+    end if;
     if met.job is not null then
         update zirbana.job j set replayed = got.replayed + 1 where j.id = wait.id;
         return met.outcome;
@@ -350,7 +358,7 @@ begin
 end $$;
 
 -- An emission takes the send's path to its queue's home: an event there, else an outbox row the mover admits as one.
-create function zirbana.emit(queue text, name text, payload json) returns int language plpgsql as $$
+create function zirbana.emit(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     named zirbana.queue := zirbana.known(emit.queue);
 begin

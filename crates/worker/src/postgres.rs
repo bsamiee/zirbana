@@ -1,22 +1,23 @@
 //! The PostgreSQL store: the work schema of the worker's own, one SQL file in every database that names a queue or a stream, a queue's send,
-//! poll, complete, and schedule over it, and the mover's steps between a source's outbox and a home: transfer, retirement, reopening after a
+//! poll, complete, and schedule over it, a database's sends gathered into one statement, and the mover's steps between a source's outbox and a home: transfer, retirement, reopening after a
 //! home's restore, retention, and a stream's log.
 //!
 //! The server's `clock_timestamp()` holds every lease, delay, and window, and the process clock a caller passes holds a handler's `timeout`, its
 //! renewals, and a shutdown's grace, as the memory store's does.
 
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
-use jiff::{SignedDuration, Timestamp};
-use serde::Deserialize;
+use jiff::Timestamp;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::PgPool;
+use tokio::sync::{Mutex, oneshot};
 
-use crate::decisions::{Cron, Envelope, LEASE, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, next, renewals, shutdown, slot};
-use crate::memory::Stopping;
+use crate::decisions::{Cron, Envelope, LEASE, Leases, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, Step, next, slot};
 
 /// The version of the work schema this worker writes and reads, the row `zirbana.self` holds.
 const VERSION: i32 = 1;
@@ -60,6 +61,8 @@ pub enum PostgresError {
     Headers(#[from] serde_json::Error),
     #[error("a number past what the server holds, or an attempt below one")]
     Range(#[from] core::num::TryFromIntError),
+    #[error("the send that carried this message was dropped before the server answered it")]
+    Unanswered(#[from] oneshot::error::RecvError),
 }
 
 /// Installs the work schema where the database `pool` reaches holds none, and makes each of `homes` homed there.
@@ -91,59 +94,30 @@ where T: DeserializeOwned {
     serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
 }
 
-/// Whether `failure` is the server's answer to a delivery that no longer holds its lease, `ZW001`, which a call of the core takes as a late
-/// holder's and changes nothing for.
-fn lapsed(failure: &sqlx::Error) -> bool { matches!(failure, sqlx::Error::Database(answer) if answer.code().as_deref() == Some("ZW001")) }
-
-/// Nothing where `call` failed as a late holder's, and its other failures as they are.
-fn held<T>(call: Result<T, sqlx::Error>) -> Result<(), sqlx::Error> {
+/// Whether the delivery `call` named still held its lease, false where the server answered `ZW001`, which a call of the core takes as a
+/// late holder's and changes nothing for, and its other failures as they are.
+fn held<T>(call: Result<T, sqlx::Error>) -> Result<bool, sqlx::Error> {
     match call {
-        Ok(_) => Ok(()),
-        Err(failure) if lapsed(&failure) => Ok(()),
+        Ok(_) => Ok(true),
+        Err(sqlx::Error::Database(answer)) if answer.code().as_deref() == Some("ZW001") => Ok(false),
         Err(other) => Err(other),
     }
 }
 
-/// A lease the core holds for a running handler.
-#[derive(Debug)]
-struct Held {
-    delivery: String,
-    attempt: NonZero<u32>,
-    since: Timestamp,
-    /// Renewals made since `since`, none once its `timeout` cancelled it.
-    renewed: Option<usize>,
-}
-
-/// One queue of a database, read and written by one worker.
+/// One queue of a database, read by one worker.
 #[derive(Debug)]
 pub struct Postgres {
     pool: PgPool,
     name: String,
     retry: Retry,
-    timeout: Option<Duration>,
-    running: BTreeMap<String, Held>,
-    stopping: Option<Stopping>,
+    leases: Leases,
 }
 
 impl Postgres {
     /// The queue of the worker `open` opens on the PostgreSQL store, in the database `pool` reaches, under the `timeout` and `retry` it states.
     pub fn new(pool: PgPool, open: Open) -> Result<Self, PostgresError> {
         let Open { source: Source::Postgres { url: _, name }, timeout, retry } = open else { return Err(PostgresError::Memory) };
-        Ok(Self { pool, name, retry, timeout, running: BTreeMap::new(), stopping: None })
-    }
-
-    /// Sends `message` into this queue by `zirbana.send` and returns its id, or the id of the waiting job that holds its key.
-    pub async fn send(&self, message: Message) -> Result<String, PostgresError> {
-        let Message { payload, key, delay, headers } = message;
-        let sent = sqlx::query_scalar::<_, String>("SELECT zirbana.send($1, $2::json, $3, $4 * interval '1 microsecond', $5::jsonb)::text")
-            .bind(&self.name)
-            .bind(payload.get())
-            .bind(key)
-            .bind(delay.map(micros).transpose()?)
-            .bind(serde_json::to_string(&headers)?)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(sent)
+        Ok(Self { pool, name, retry, leases: Leases::new(timeout) })
     }
 
     /// The job of the newest slot of `cron` at or before `now`, where no copy of its schedule enqueued that slot before, and none otherwise.
@@ -154,36 +128,27 @@ impl Postgres {
     }
 
     /// What a binding receives at `now`, nothing while none is due, in the memory store's order: a cancel of work whose `timeout` ended, then
-    /// under shutdown what its order returns, else a lease of the next visible job, each running lease renewed first where a renewal fell due.
-    pub async fn poll(&mut self, now: Timestamp) -> Result<Option<Poll>, PostgresError> {
-        let passed = |from: Timestamp, wait: Duration| from.checked_add(wait).is_ok_and(|due| due <= now);
-        if let Some(timeout) = self.timeout
-            && let Some((id, held)) = self.running.iter_mut().find(|(_, held)| held.renewed.is_some() && passed(held.since, timeout))
-        {
-            held.renewed = None;
-            return Ok(Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout }));
+    /// under shutdown what its order returns, else where it may `lease` a lease of the next visible job, each running lease renewed first
+    /// where a renewal fell due, so a binding whose handlers are all busy polls on to renew them and to hear their cancels (decision 305).
+    pub async fn poll(&mut self, now: Timestamp, lease: bool) -> Result<Option<Poll>, PostgresError> {
+        if let Some(cancel) = self.leases.timed_out(now) {
+            return Ok(Some(cancel));
         }
-        self.renew(now).await?;
-        match self.stopping {
-            None => {}
-            Some(Stopping::Ended) => return Ok(None),
-            Some(Stopping::Grace { began, grace }) => {
-                let elapsed = now.duration_since(began).max(SignedDuration::ZERO).unsigned_abs();
-                let running = self.running.iter().find(|(_, held)| held.renewed.is_some()).map(|(id, _)| id.clone());
-                let result = shutdown(grace, elapsed, running).next();
-                let released = match &result {
-                    Some(Poll::Cancel { id, reason: _ }) => self.running.remove_entry(id),
-                    Some(Poll::Shutdown) => {
-                        self.stopping = Some(Stopping::Ended);
-                        None
-                    }
-                    Some(Poll::Work(_)) | None => None,
-                };
-                if let Some((id, Held { delivery, attempt: _, since: _, renewed: _ })) = released {
-                    held(sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, interval '0', NULL)").bind(id).bind(delivery).execute(&self.pool).await)?;
-                }
-                return Ok(result);
+        for (id, delivery) in self.leases.renewing(now) {
+            let renewed = sqlx::query("SELECT zirbana.renew($1::uuid, $2::uuid, $3 * interval '1 microsecond')").bind(&id).bind(delivery).bind(micros(LEASE)?).execute(&self.pool).await;
+            if !held(renewed)? {
+                self.leases.forget(&id);
             }
+        }
+        self.leases.lapsed(now).for_each(drop);
+        match self.leases.stop(now) {
+            Step::Answer(answer) => return Ok(answer),
+            Step::Release(id, released) => {
+                self.end(&id, &released.delivery, Next::Delayed(Duration::ZERO)).await?;
+                return Ok(Some(Poll::Cancel { id, reason: Reason::Shutdown }));
+            }
+            Step::Lease if !lease => return Ok(None),
+            Step::Lease => {}
         }
         let leased = sqlx::query_as::<_, (String, String, i32, jiff_sqlx::Timestamp, String, String)>(
             "SELECT id, delivery, attempt, enqueued_at, headers::text, message FROM zirbana.lease($1, $2::int, $3 * interval '1 microsecond')",
@@ -195,48 +160,105 @@ impl Postgres {
         .await?;
         let Some((id, delivery, attempt, enqueued, headers, payload)) = leased else { return Ok(None) };
         let attempt = NonZero::<u32>::try_from(u32::try_from(attempt)?)?;
-        self.running.insert(id.clone(), Held { delivery: delivery.clone(), attempt, since: now, renewed: Some(0) });
+        self.leases.hand(id.clone(), delivery.clone(), attempt, now);
         let envelope = Envelope { id, delivery, attempt, enqueued: enqueued.to_jiff(), headers: decoded(&headers)?, payload: RawValue::from_string(payload)? };
         Ok(Some(Poll::Work(envelope)))
-    }
-
-    /// Renews each running lease whose next renewal fell due by `now`, forgetting each a renewal finds no longer held.
-    async fn renew(&mut self, now: Timestamp) -> Result<(), PostgresError> {
-        let mut lost = Vec::new();
-        for (id, held) in &mut self.running {
-            let elapsed = now.duration_since(held.since).max(SignedDuration::ZERO).unsigned_abs();
-            let due = renewals(self.timeout).take_while(|offset| *offset <= elapsed).count();
-            let Some(made) = held.renewed.filter(|made| *made < due) else { continue };
-            held.renewed = Some(due.max(made));
-            let renewed = sqlx::query("SELECT zirbana.renew($1::uuid, $2::uuid, $3 * interval '1 microsecond')").bind(id).bind(&held.delivery).bind(micros(LEASE)?).execute(&self.pool).await;
-            match renewed {
-                Ok(_) => {}
-                Err(failure) if lapsed(&failure) => lost.push(id.clone()),
-                Err(other) => return Err(other.into()),
-            }
-        }
-        for id in lost {
-            self.running.remove(&id);
-        }
-        Ok(())
     }
 
     /// Ends the work of `id` under `delivery` by `outcome` as `next` decides, changing nothing unless that delivery is the lease this core
     /// handed out and still holds it, and nothing where the handler's own transaction completed it first.
     pub async fn complete(&mut self, id: &str, delivery: &str, outcome: Outcome) -> Result<(), PostgresError> {
-        let Some(attempt) = self.running.get(id).filter(|held| held.delivery == delivery).map(|held| held.attempt) else { return Ok(()) };
-        self.running.remove(id);
-        let ended = match next(&self.retry, attempt, outcome) {
-            Next::Removed => sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).execute(&self.pool).await,
-            Next::Delayed(wait) => sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, $3 * interval '1 microsecond', NULL)").bind(id).bind(delivery).bind(micros(wait)?).execute(&self.pool).await,
-            Next::Dead(cause) => sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, NULL, $3)").bind(id).bind(delivery).bind(cause.to_string()).execute(&self.pool).await,
+        let Some(lease) = self.leases.take(id, delivery) else { return Ok(()) };
+        self.end(id, delivery, next(&self.retry, lease.attempt, outcome)).await
+    }
+
+    /// Ends the job of `id` under `delivery` as `ended` states, nothing where that delivery no longer holds it.
+    async fn end(&self, id: &str, delivery: &str, ended: Next) -> Result<(), PostgresError> {
+        let statement = match ended {
+            Next::Removed => sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(id).bind(delivery),
+            Next::Delayed(wait) => sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, $3 * interval '1 microsecond', NULL)").bind(id).bind(delivery).bind(micros(wait)?),
+            Next::Dead(cause) => sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, NULL, $3)").bind(id).bind(delivery).bind(cause.to_string()),
         };
-        Ok(held(ended)?)
+        held(statement.execute(&self.pool).await)?;
+        Ok(())
     }
 
     /// Starts at `now` the shutdown `asked` states, whose running work has its grace to finish, after which no poll hands out work, unless
     /// one started before.
-    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace: asked.grace }); }
+    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.leases.shutdown(asked, now); }
+}
+
+/// One send waiting for the statement that carries it, and where its id goes.
+type Gathered = ((String, Message), oneshot::Sender<Result<String, PostgresError>>);
+
+/// The sends of one process into the queues and streams of one database, gathered into one statement each (decision 572).
+///
+/// Each send made while another's statement runs joins the next statement, and a statement the server refuses is sent again one message at
+/// a time, so a refused message fails its own send alone.
+#[derive(Debug)]
+pub struct Sender {
+    pool: PgPool,
+    gathered: Mutex<Vec<Gathered>>,
+    /// Held by the one send whose statement runs.
+    turn: Mutex<()>,
+}
+
+/// One message of a gathered statement, as `json_to_recordset` reads it.
+#[derive(Serialize)]
+struct Row<'sent> {
+    name: &'sent str,
+    message: &'sent RawValue,
+    key: Option<&'sent str>,
+    /// Microseconds of its delay.
+    delay: Option<i64>,
+    headers: &'sent BTreeMap<String, String>,
+}
+
+impl Sender {
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self { Self { pool, gathered: Mutex::new(Vec::new()), turn: Mutex::new(()) } }
+
+    /// Sends `message` into the queue or stream `name` of this database by `zirbana.send` and returns its id, or the id of the waiting job
+    /// that holds its key; a send dropped once gathered may still be sent by the statement carrying it.
+    pub async fn send(&self, name: &str, message: Message) -> Result<String, PostgresError> {
+        let (reply, answer) = oneshot::channel();
+        self.gathered.lock().await.push(((name.to_owned(), message), reply));
+        let turn = self.turn.lock().await;
+        let (sends, replies) = core::mem::take(&mut *self.gathered.lock().await).into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        let answers = |sent: Result<Vec<String>, PostgresError>| sent.map_or_else(|refused| vec![Err(refused)], |ids| ids.into_iter().map(Ok).collect::<Vec<_>>());
+        let whole = if sends.is_empty() { Ok(Vec::new()) } else { self.sent(&sends).await };
+        let ids = match whole {
+            // The statement aborts whole, so each message of a refused one is sent again alone and a refusal reaches its own sender
+            Err(_) if sends.len() > 1 => {
+                let mut each = Vec::with_capacity(sends.len());
+                for one in sends.chunks(1) {
+                    each.extend(answers(self.sent(one).await));
+                }
+                each
+            }
+            whole => answers(whole),
+        };
+        drop(turn);
+        iter::zip(replies, ids).for_each(|(waiting, id)| drop(waiting.send(id)));
+        answer.await?
+    }
+
+    /// The ids of `sends`, in their order, made by one statement.
+    async fn sent(&self, sends: &[(String, Message)]) -> Result<Vec<String>, PostgresError> {
+        let rows = sends
+            .iter()
+            .map(|(name, Message { payload, key, delay, headers })| Ok(Row { name, message: payload, key: key.as_deref(), delay: delay.map(micros).transpose()?, headers }))
+            .collect::<Result<Vec<_>, PostgresError>>()?;
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT zirbana.send(s.name, s.message, s.key, s.delay * interval '1 microsecond', s.headers)::text FROM ROWS FROM \
+             (json_to_recordset($1::json) AS (name text, message json, key text, delay bigint, headers jsonb)) WITH ORDINALITY AS s (name, message, key, delay, headers, n) \
+             ORDER BY s.n",
+        )
+        .bind(serde_json::to_string(&rows)?)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
 }
 
 /// One answer of a home's admission, as `zirbana.admit` writes it.

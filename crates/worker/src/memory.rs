@@ -1,29 +1,29 @@
 //! The memory store: a queue with no store behind it, for tests and for a program with no backend, under the promises of every queue but durability.
 //!
-//! Each call takes the clock as the value its caller passes, and nothing here reads a clock or starts a task.
+//! Each call takes the clock as the value its caller passes, and nothing here reads a clock or starts a task; its leases are the ledger
+//! both stores share, and it is the server of their deadlines.
 
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde_json::value::RawValue;
 
-use crate::decisions::{Envelope, LEASE, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, next, renewals, shutdown};
+use crate::decisions::{Envelope, Leases, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Step, next};
 
 /// A queue held in memory, every message of it lost with it.
 #[derive(Debug)]
 pub struct Memory {
     retry: Retry,
-    timeout: Option<Duration>,
-    /// Sends that issued an id, each id the text of this count at its send.
+    /// Ids and delivery tokens issued, each the text of this count at its issue.
     issued: u64,
     /// Each message waiting or running by its id, so text names a message only as the queue issued it.
     queued: BTreeMap<String, Queued>,
     keys: BTreeMap<String, String>,
+    leases: Leases,
     dead: Vec<Envelope>,
-    stopping: Option<Stopping>,
 }
 
 /// A message waiting or running.
@@ -33,26 +33,9 @@ struct Queued {
     enqueued: Timestamp,
     headers: BTreeMap<String, String>,
     payload: Box<RawValue>,
-    read: Option<NonZero<u32>>,
-    state: State,
-}
-
-/// Whether a message waits to be visible or runs under a handler.
-#[derive(Debug, Clone, Copy)]
-enum State {
-    /// Visible once `wait` has passed from `from`.
-    Waiting { from: Timestamp, wait: Duration },
-    /// Handed out at `since`, its lease renewed while its handler runs.
-    Running { since: Timestamp },
-}
-
-/// Where a shutdown stands once it starts.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Stopping {
-    /// Running work has `grace` from `began` to finish.
-    Grace { began: Timestamp, grace: Duration },
-    /// A poll returned the shutdown, and no poll returns anything again.
-    Ended,
+    read: u32,
+    /// Visible once the wait has passed from its instant while no lease holds it, never where that passes the last instant.
+    visible: (Timestamp, Duration),
 }
 
 impl Memory {
@@ -62,7 +45,7 @@ impl Memory {
     #[must_use]
     pub const fn new(open: &Open) -> Self {
         let Open { source: _, timeout, retry } = *open;
-        Self { retry, timeout, issued: 0, queued: BTreeMap::new(), keys: BTreeMap::new(), dead: Vec::new(), stopping: None }
+        Self { retry, issued: 0, queued: BTreeMap::new(), keys: BTreeMap::new(), leases: Leases::new(timeout), dead: Vec::new() }
     }
 
     /// Enqueues `message` at `now` and returns its id, or the id of the waiting or running message that holds its key.
@@ -76,86 +59,84 @@ impl Memory {
         if let Some(key) = &key {
             self.keys.insert(key.clone(), id.clone());
         }
-        let state = State::Waiting { from: now, wait: delay.unwrap_or_default() };
-        self.queued.insert(id.clone(), Queued { key, enqueued: now, headers, payload, read: None, state });
+        self.queued.insert(id.clone(), Queued { key, enqueued: now, headers, payload, read: 0, visible: (now, delay.unwrap_or_default()) });
         id
     }
 
-    /// What a binding receives at `now`, nothing while none is due.
+    /// What a binding receives at `now`, nothing while none is due, work only where it may `lease`, as it may while a handler of it is free.
     ///
     /// A cancel of work whose `timeout` ended comes first, then under shutdown what its order returns, else visible work in no order promised,
-    /// where work a read carries past its attempts goes to the dead place and the next due work is handed out in its stead.
-    pub fn poll(&mut self, now: Timestamp) -> Option<Poll> {
-        // The one comparison of a timeout, a delay, and a lease: `wait` has passed from `from`, and a wait past the last instant never does
-        let passed = |from: Timestamp, wait: Duration| from.checked_add(wait).is_ok_and(|due| due <= now);
-        if let Some(timeout) = self.timeout
-            && let Some((id, queued, since)) = self.queued.iter_mut().find_map(|(id, queued)| match queued.state {
-                State::Running { since } if passed(since, timeout) => Some((id, queued, since)),
-                State::Running { since: _ } | State::Waiting { from: _, wait: _ } => None,
-            })
-        {
-            queued.state = State::Waiting { from: since, wait: renewals(Some(timeout)).next_back().unwrap_or_default().saturating_add(LEASE) };
-            return Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout });
+    /// where work a read carries past its attempts goes to the dead place and the next due work is handed out in its stead (decisions 305
+    /// and 390).
+    pub fn poll(&mut self, now: Timestamp, lease: bool) -> Option<Poll> {
+        if let Some(cancel) = self.leases.timed_out(now) {
+            return Some(cancel);
         }
-        match self.stopping {
-            None => {}
-            Some(Stopping::Ended) => return None,
-            Some(Stopping::Grace { began, grace }) => {
-                let running = self.queued.iter_mut().find(|(_, held)| matches!(held.state, State::Running { since: _ }));
-                let elapsed = now.duration_since(began).max(SignedDuration::ZERO).unsigned_abs();
-                let result = shutdown(grace, elapsed, running.as_ref().map(|(id, _)| (*id).clone())).next();
-                let released = State::Waiting { from: now, wait: Duration::ZERO };
-                match (&result, running) {
-                    (Some(Poll::Cancel { id: _, reason: _ }), Some((_, held))) => held.state = released,
-                    (Some(Poll::Shutdown), _) => self.stopping = Some(Stopping::Ended),
-                    (Some(Poll::Work(_) | Poll::Cancel { id: _, reason: _ }) | None, _) => {}
-                }
-                return result;
+        let released = match self.leases.stop(now) {
+            Step::Answer(answer) => return answer,
+            Step::Release(id, _) => Some(id),
+            Step::Lease => None,
+        };
+        // A lease that lapsed or that a shutdown released leaves its message visible at once
+        for id in self.leases.lapsed(now).chain(released.clone()) {
+            if let Some(visible) = self.queued.get_mut(&id) {
+                visible.visible = (now, Duration::ZERO);
             }
+        }
+        if let Some(id) = released {
+            return Some(Poll::Cancel { id, reason: Reason::Shutdown });
+        }
+        if !lease {
+            return None;
         }
         loop {
-            let (id, due) = self.queued.iter_mut().find(|(_, due)| matches!(due.state, State::Waiting { from, wait } if passed(from, wait)))?;
-            let attempt = due.read.map_or(NonZero::<u32>::MIN, |read| read.saturating_add(1));
-            (due.read, due.state) = (Some(attempt), State::Running { since: now });
-            if attempt > self.retry.attempts {
-                // Decision 390: the read counts, and work it carries past its attempts reaches no handler, ended as a retry with none left
-                let spent = id.clone();
-                self.complete(&spent, attempt, Outcome::Retry { delay: None }, now);
-                continue;
+            let (id, due) = self.queued.iter_mut().find(|(id, due)| !self.leases.holds(id) && due.visible.0.checked_add(due.visible.1).is_ok_and(|at| at <= now))?;
+            let attempt = NonZero::<u32>::MIN.saturating_add(due.read);
+            due.read = attempt.get();
+            self.issued += 1;
+            let delivery = self.issued.to_string();
+            let Queued { key: _, enqueued, headers, payload, read: _, visible: _ } = due;
+            let work = Envelope { id: id.clone(), delivery: delivery.clone(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() };
+            self.leases.hand(work.id.clone(), delivery, attempt, now);
+            if attempt <= self.retry.attempts {
+                break Some(Poll::Work(work));
             }
-            let Queued { key: _, enqueued, headers, payload, read: _, state: _ } = due;
-            break Some(Poll::Work(Envelope { id: id.clone(), delivery: attempt.to_string(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() }));
+            // Decision 390: the read counts, and work it carries past its attempts reaches no handler, ended as a retry with none left
+            self.complete(&work.id, &work.delivery, Outcome::Retry { delay: None }, now);
         }
     }
 
-    /// Ends the work of `id` at `attempt` by `outcome` at `now` as `next` decides.
+    /// Ends the work of `id` under `delivery` by `outcome` at `now` as `next` decides.
     ///
-    /// Changes nothing unless `id` is the text this queue issued for a message whose newest read is `attempt`.
-    pub fn complete(&mut self, id: &str, attempt: NonZero<u32>, outcome: Outcome, now: Timestamp) {
+    /// Changes nothing unless `delivery` is the token of the lease that holds the message of the text `id` this queue issued, and that lease
+    /// has not lapsed by `now`, where the work is visible again from its lapse (decision 563).
+    pub fn complete(&mut self, id: &str, delivery: &str, outcome: Outcome, now: Timestamp) {
+        let Some(lease) = self.leases.take(id, delivery) else { return };
         let Entry::Occupied(mut entry) = self.queued.entry(id.to_owned()) else { return };
-        if entry.get().read != Some(attempt) {
-            return;
-        }
-        let ended = match next(&self.retry, attempt, outcome) {
-            Next::Delayed(wait) => {
-                entry.get_mut().state = State::Waiting { from: now, wait };
+        let ended = match (self.leases.lapsed_by(&lease, now), next(&self.retry, lease.attempt, outcome)) {
+            (true, Next::Removed | Next::Delayed(_) | Next::Dead(_)) => {
+                entry.get_mut().visible = (now, Duration::ZERO);
                 return;
             }
-            ended @ (Next::Removed | Next::Dead(_)) => ended,
+            (false, Next::Delayed(wait)) => {
+                entry.get_mut().visible = (now, wait);
+                return;
+            }
+            (false, ended @ (Next::Removed | Next::Dead(_))) => ended,
         };
-        let (held, Queued { key, enqueued, mut headers, payload, read: _, state: _ }) = entry.remove_entry();
+        let (held, Queued { key, enqueued, mut headers, payload, read: _, visible: _ }) = entry.remove_entry();
         if let Some(key) = key {
             self.keys.remove(&key);
         }
         if let Next::Dead(cause) = ended {
             headers.insert("dead".to_owned(), cause.to_string());
-            self.dead.push(Envelope { id: held, delivery: attempt.to_string(), attempt, enqueued, headers, payload });
+            self.dead.push(Envelope { id: held, delivery: lease.delivery, attempt: lease.attempt, enqueued, headers, payload });
         }
     }
 
     /// Starts at `now` the shutdown `asked` states, whose running work has its grace to finish, after which no poll hands out work, unless
     /// one started before.
-    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace: asked.grace }); }
+    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.leases.shutdown(asked, now); }
 
     /// The work of the dead place, each envelope at the attempt it died on.
     #[must_use]

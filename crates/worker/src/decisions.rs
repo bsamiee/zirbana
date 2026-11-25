@@ -9,6 +9,7 @@ use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use croner::{CronError, Direction};
 use jiff::civil::DateTime;
@@ -96,6 +97,8 @@ pub enum Outcome {
     },
     /// The handler failed its work without retry.
     Failed,
+    /// The handler's replay met a step other than its next recorded one, which the work schema refuses as `ZW004` (decision 565).
+    Diverged,
 }
 
 /// A payload a binding sends into a queue.
@@ -152,6 +155,8 @@ pub enum Cause {
     Failed,
     /// It used every attempt its worker states.
     Attempts,
+    /// Its replay met a step other than its next recorded one.
+    Diverged,
 }
 
 /// What a poll returns to a binding.
@@ -179,6 +184,126 @@ pub enum Reason {
 /// A lease's length, which each renewal extends it by from the instant of that renewal.
 pub(crate) const LEASE: Duration = Duration::from_secs(30);
 
+/// The leases a core handed to its binding's handlers and the shutdown that ends them, which both stores decide alike on the clock their
+/// caller passes.
+#[derive(Debug)]
+pub(crate) struct Leases {
+    timeout: Option<Duration>,
+    held: BTreeMap<String, Lease>,
+    stopping: Option<Stopping>,
+}
+
+/// One lease a handler holds, under the delivery token its completion names.
+#[derive(Debug)]
+pub(crate) struct Lease {
+    pub(crate) delivery: String,
+    pub(crate) attempt: NonZero<u32>,
+    since: Timestamp,
+    /// Renewals made since `since`, none once its `timeout` cancelled it.
+    renewed: Option<usize>,
+}
+
+/// Where a shutdown stands once it starts.
+#[derive(Debug, Clone, Copy)]
+enum Stopping {
+    /// Running work has `grace` from `began` to finish.
+    Grace { began: Timestamp, grace: Duration },
+    /// A poll returned the shutdown, and no poll returns anything again.
+    Ended,
+}
+
+/// What a poll does once no `timeout` cancels.
+#[derive(Debug)]
+pub(crate) enum Step {
+    /// It returns this and changes nothing in its store.
+    Answer(Option<Poll>),
+    /// It releases this lease in its store and returns its cancel by shutdown.
+    Release(String, #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The memory store is its own server and releases by id alone"))] Lease),
+    /// It leases visible work.
+    Lease,
+}
+
+impl Leases {
+    pub(crate) const fn new(timeout: Option<Duration>) -> Self { Self { timeout, held: BTreeMap::new(), stopping: None } }
+
+    /// Holds the lease of `id` under `delivery`, handed out at `now`.
+    pub(crate) fn hand(&mut self, id: String, delivery: String, attempt: NonZero<u32>, now: Timestamp) { self.held.insert(id, Lease { delivery, attempt, since: now, renewed: Some(0) }); }
+
+    /// The cancel of a lease whose `timeout` passed by `now`, at most once each, the lease held on until it lapses (decision 128).
+    pub(crate) fn timed_out(&mut self, now: Timestamp) -> Option<Poll> {
+        let timeout = self.timeout?;
+        let (id, lease) = self.held.iter_mut().find(|(_, lease)| lease.renewed.is_some() && lease.since.checked_add(timeout).is_ok_and(|due| due <= now))?;
+        lease.renewed = None;
+        Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout })
+    }
+
+    /// The id and delivery of each lease whose next renewal fell due by `now`, counted as made, none of a lease its `timeout` cancelled.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn renewing(&mut self, now: Timestamp) -> Vec<(String, String)> {
+        let timeout = self.timeout;
+        self.held
+            .iter_mut()
+            .filter_map(|(id, lease)| {
+                let due = renewals(timeout).take_while(|offset| lease.since.checked_add(*offset).is_ok_and(|at| at <= now)).count();
+                lease.renewed.filter(|made| *made < due)?;
+                lease.renewed = Some(due);
+                Some((id.clone(), lease.delivery.clone()))
+            })
+            .collect()
+    }
+
+    /// Removes each lease its `timeout` cancelled whose last lease ended by `now`, yielding its id.
+    pub(crate) fn lapsed(&mut self, now: Timestamp) -> impl Iterator<Item = String> {
+        let timeout = self.timeout;
+        self.held.extract_if(.., move |_, lease| lease.renewed.is_none() && lapsed(timeout, lease, now)).map(|(id, _)| id)
+    }
+
+    /// Whether `id` is held by a lease.
+    pub(crate) fn holds(&self, id: &str) -> bool { self.held.contains_key(id) }
+
+    /// Whether `lease` ended by `now`, one lease past its last renewal before its `timeout`, and never where it states none, as its renewals
+    /// never stop (decision 309).
+    pub(crate) fn lapsed_by(&self, lease: &Lease, now: Timestamp) -> bool { lapsed(self.timeout, lease, now) }
+
+    /// The lease of `id`, ended, where `delivery` holds it (decision 563).
+    pub(crate) fn take(&mut self, id: &str, delivery: &str) -> Option<Lease> {
+        match self.held.entry(id.to_owned()) {
+            Entry::Occupied(held) if held.get().delivery == delivery => Some(held.remove()),
+            Entry::Occupied(_) | Entry::Vacant(_) => None,
+        }
+    }
+
+    /// Forgets the lease of `id`, which its store found no longer held.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn forget(&mut self, id: &str) { self.held.remove(id); }
+
+    /// Starts at `now` the shutdown `asked` states, whose running work has its grace to finish, unless one started before.
+    pub(crate) fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace: asked.grace }); }
+
+    /// What follows at `now` once no `timeout` cancels: under shutdown what its order returns, the lease it cancels released, else a lease.
+    pub(crate) fn stop(&mut self, now: Timestamp) -> Step {
+        let Some(Stopping::Grace { began, grace }) = self.stopping else {
+            return self.stopping.map_or(Step::Lease, |_| Step::Answer(None));
+        };
+        let elapsed = now.duration_since(began).max(SignedDuration::ZERO).unsigned_abs();
+        let running = self.held.iter().find(|(_, lease)| lease.renewed.is_some()).map(|(id, _)| id.clone());
+        match shutdown(grace, elapsed, running).next() {
+            Some(Poll::Cancel { id, reason: _ }) => self.held.remove_entry(&id).map_or(Step::Answer(None), |(id, lease)| Step::Release(id, lease)),
+            Some(Poll::Shutdown) => {
+                self.stopping = Some(Stopping::Ended);
+                Step::Answer(Some(Poll::Shutdown))
+            }
+            Some(Poll::Work(_)) | None => Step::Answer(None),
+        }
+    }
+}
+
+/// Whether `lease` ended by `now` under `timeout`, one lease past its last renewal before it, never where none is stated or past the last
+/// instant.
+fn lapsed(timeout: Option<Duration>, lease: &Lease, now: Timestamp) -> bool {
+    timeout.is_some_and(|timeout| lease.since.checked_add(renewals(Some(timeout)).next_back().unwrap_or_default().saturating_add(LEASE)).is_ok_and(|end| end <= now))
+}
+
 /// A cron expression of five fields and no seconds field, read in UTC, that names a slot in every 40 years.
 #[derive(Debug, Clone)]
 pub struct Cron(croner::Cron);
@@ -201,6 +326,7 @@ pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
     match outcome {
         Outcome::Completed => Next::Removed,
         Outcome::Failed => Next::Dead(Cause::Failed),
+        Outcome::Diverged => Next::Dead(Cause::Diverged),
         Outcome::Retry { delay: _ } if attempt >= retry.attempts => Next::Dead(Cause::Attempts),
         Outcome::Retry { delay } => Next::Delayed(delay.unwrap_or_else(backoff)),
     }

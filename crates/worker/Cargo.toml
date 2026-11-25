@@ -15,7 +15,7 @@ name = "worker"
 path = "tests/main.rs"
 
 [features]
-postgres = ["dep:jiff-sqlx", "dep:serde_path_to_error", "dep:sqlx"] # The PostgreSQL store: its work schema, a queue's poll and complete, and the mover's steps
+postgres = ["dep:jiff-sqlx", "dep:serde_path_to_error", "dep:sqlx", "dep:tokio"] # The PostgreSQL store: its work schema, a queue's poll and complete, gathered sends, and the mover's steps
 
 [dependencies]
 croner.workspace = true
@@ -28,6 +28,7 @@ serde_path_to_error = { workspace = true, optional = true }
 serde_with.workspace = true
 sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"], optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

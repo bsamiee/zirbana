@@ -5680,6 +5680,7 @@ dependencies = [
  "serde_with",
  "sqlx",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

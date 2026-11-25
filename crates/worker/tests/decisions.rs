@@ -112,6 +112,8 @@ proptest! {
 #[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
 #[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MAX, ..Retry::default() })]
 #[case::failed_on_its_first_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed))]
+#[case::diverged_below_its_attempts(1, Outcome::Diverged, Next::Dead(Cause::Diverged))]
+#[case::diverged_past_its_attempts(6, Outcome::Diverged, Next::Dead(Cause::Diverged))]
 #[case::failed_on_its_last_attempt_under_one_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed), Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
 fn outcome_and_attempt_decide_what_follows(#[case] attempt: u32, #[case] outcome: Outcome, #[case] want: Next, #[case(default)] retry: Retry) -> Result<(), Box<dyn Error>> {
     assert_eq!(next(&retry, NonZero::try_from(attempt)?, outcome), want);

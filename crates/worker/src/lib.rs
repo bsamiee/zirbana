@@ -10,4 +10,4 @@ pub use decisions::{Cause, Cron, Envelope, Message, Next, Open, Outcome, Poll, R
 pub use jiff::Timestamp;
 pub use memory::Memory;
 #[cfg(feature = "postgres")]
-pub use postgres::{Disposition, Home, Postgres, PostgresError, install, log, reopen, retire, sweep, transfer, trim};
+pub use postgres::{Disposition, Home, Postgres, PostgresError, Sender, install, log, reopen, retire, sweep, transfer, trim};
