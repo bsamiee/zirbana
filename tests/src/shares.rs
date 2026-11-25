@@ -8,30 +8,41 @@
 //!   request's folder joined to its app's source folder, or to the definition file's for a source that names none, read here by its components
 //!   with each `.` dropped, and its `allow` as stated
 //! - `zirbana_planner::share::Wanted<'wanted> { owner: &'wanted Owner, spelling: &'wanted str, extensions: &'wanted BTreeSet<String>, folder:
-//!   Option<&'wanted BTreeMap<PathBuf, Vec<u8>>> }`: a database share a request wants, by its spelling inside PostgreSQL (decision 271), and
-//!   where the request states `structure` every file under its folder by its path relative to the folder, as the binary read it
+//!   Option<&'wanted BTreeMap<PathBuf, Vec<u8>>>, replicas: u16 }`: a database share a request wants, by its spelling inside PostgreSQL
+//!   (decision 271), where the request states `structure` every file under its folder by its path relative to the folder, as the binary read
+//!   it, and the replicas of the processes that reach it, each holding one pool of decision 306's four connections
+//! - `zirbana_planner::share::Server { free: u64, shares: BTreeMap<String, Observed> }`: what a driver observed of one server, the bytes free on
+//!   the volume of its data and each share by spelling
 //! - `zirbana_planner::share::Observed { roles: BTreeMap<String, Login>, database: Option<Database> }`, deriving `Debug`, `Clone`, and
 //!   `Default`: each role of a share `pg_roles` holds by its name, and its database where `pg_database` holds one (decision 277)
 //! - `zirbana_planner::share::Login::{Passed, Refused, Retired}`, deriving `Debug`, `Clone`, `PartialEq`, and `Eq`: a role that logs in with its
 //!   record's password, one refused on its password, and one `pg_roles` holds with no `rolcanlogin` (decision 461)
 //! - `zirbana_planner::share::Database { owner: String, comment: Option<String>, related: bool, extensions: BTreeSet<String>, public: bool,
-//!   granted: bool }`, deriving `Debug`, `Clone`, and `Default`: `datdba`'s role, the comment `shobj_description` reads, whether any relation
-//!   no extension made sits in its schemas, `pg_extension` of it, whether `PUBLIC` holds a privilege on it, and whether its runtime role holds
-//!   what decisions 329 and 330 grant it from its migrator (decisions 462 and 550)
+//!   granted: bool, bound: Option<Bound> }`, deriving `Debug`, `Clone`, and `Default`: `datdba`'s role, the comment `shobj_description` reads,
+//!   whether any relation no extension made sits in its schemas, `pg_extension` of it, whether `PUBLIC` holds a privilege on it, whether its
+//!   runtime role holds what decisions 329 and 330 grant it from its migrator (decisions 462 and 550), and its runtime role's bound where the
+//!   role holds a `CONNECTION LIMIT` and the database sets it a `temp_file_limit` beside an `idle_in_transaction_session_timeout` of `'1min'`
+//! - `zirbana_planner::share::Bound { connections: i32, temp: i32 }`, deriving `Debug`, `Clone`, `Copy`, `PartialEq`, and `Eq`: a runtime
+//!   role's `CONNECTION LIMIT` and its `temp_file_limit` in kB (decision 566)
 //! - `zirbana_planner::share::Step`, deriving `Debug`, `Clone`, `PartialEq`, and `Eq`, with `CreateRole { role }`, `ResetPassword { role }`,
 //!   `EnableLogin { role }`, carried out as `ALTER ROLE … LOGIN PASSWORD` (461), `Retire { role }`, `CreateDatabase { name, owner }`, `Own {
-//!   database, owner }` (551), `Grant { database, owner }` (550), `CreateExtension { database, name }`, each field a `String`, and `Apply {
+//!   database, owner }` (551), `Grant { database, owner }` (550), `CreateExtension { database, name }`, each field a `String`, `Bound {
+//!   database: String, bound: Bound }`, the bounds of the runtime role of its name in it (566), and `Apply {
 //!   database: String, files: Vec<(PathBuf, Vec<u8>)>, hash: String }`, the folder's transaction ending with its comment
-//! - `zirbana_planner::share::planned(wanted: &[Wanted<'_>], observed: &BTreeMap<String, Observed>) -> Result<Vec<Step>, NEVec<Refusal>>`: the
-//!   steps of one instance's database shares, `observed` holding each share its record holds or a request wants by spelling, a spelling it
-//!   lacks read as nothing observed, every refusal reported together
+//! - `zirbana_planner::share::planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NEVec<Refusal>>`: the steps of one
+//!   instance's database shares, `observed` holding each share its record holds or a request wants by spelling, a spelling it lacks read as
+//!   nothing observed, every refusal reported together
 //! - `zirbana_store::Asked<'asked> { spelling: &'asked str, holds: Holds }`, `zirbana_store::Share { secrets: BTreeMap<String,
 //!   SecretString> }`, which holds no hash (decision 462), and `zirbana_store::shared<R: CryptoRng>(record: &Record, instance: &Name, asked:
 //!   &[Asked<'_>], random: R) -> Record`
 //!
 //! A share's roles are `<spelling>` and, where its request states `structure`, its migrator `<spelling>_owner` (decisions 328 and 329). Steps of
-//! one share run in the order of what each needs: its roles, its database and its owner, its grants, its extensions, its folder, each kind in
-//! byte order of its names (rule 11 of `STANDARD.md` section 02). Constants the code chose: `Field::Structure`, `CHANGED`, `NESTED`, and `CASED`, the
+//! one share run in the order of what each needs: its roles, its database and its owner, its grants, its runtime role's bounds, its extensions,
+//! its folder, each kind in byte order of its names (rule 11 of `STANDARD.md` section 02). A runtime role's `CONNECTION LIMIT` is its replicas
+//! times four and two more, and its `temp_file_limit` one per process that keeps the product with that limit, summed over every asked share's
+//! runtime role, under half the free volume (decision 566); the engine takes the largest power of two in kB below that quotient, so a volume
+//! whose free bytes move between two plans by less than half leaves each bound held, and no `temp_file_limit` past 2^30 kB, under
+//! PostgreSQL's `INT_MAX`. Constants the code chose: `Field::Structure`, `CHANGED`, `NESTED`, and `CASED`, the
 //! words of a refused folder and of a file of it no transaction runs, named by its path (decision 337 and open rows 202 and 203 as settled on
 //! 2026-11-25), and `FRAMED`, the hash under one framing of decision 462's "by name and bytes". Tested live in
 //! `live-tests/tests/database_share_holds_its_grants.rs`, described in this suite's report: each statement of decisions 277, 329, and 330 read
@@ -53,7 +64,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use secrecy::ExposeSecret as _;
 use zirbana_catalog::Structure;
-use zirbana_planner::share::{Database, Login, Observed, Step, Wanted, planned};
+use zirbana_planner::share::{Bound, Database, Login, Observed, Server, Step, Wanted, planned};
 use zirbana_resolver::{ShareKind, resolved};
 use zirbana_store::{Asked, Holds, Instance, Record, Share, shared};
 use zirbana_types::{By, Field, Folder, Generated, Id, Key, Name, Os, Owner, Refusal, Rule, Subject};
@@ -87,6 +98,13 @@ const OTHER: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 /// PostgreSQL's own password in every record, 32 letters and digits written by hand as decision 286 draws it.
 const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
+
+/// The free bytes of every plan's volume but where a case states another: 12 GiB and one byte.
+const FREE: u64 = 12_884_901_889;
+
+/// The bound of one share's runtime role of one replica alone under `FREE`: 1 × 4 + 2 connections, and 12 GiB / 2 / 6 = 1 GiB per process,
+/// 2^20 kB, a power of two, its six processes holding 6 GiB, half a byte under half of `FREE`.
+const ALONE: Bound = Bound { connections: 6, temp: 1_048_576 };
 
 /// A share's runtime role's password, written by hand.
 const TWO: &str = "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf";
@@ -125,12 +143,13 @@ fn transacted(step: Step) -> Option<(Vec<(PathBuf, Vec<u8>)>, String)> {
         | Step::CreateDatabase { name: _, owner: _ }
         | Step::Own { database: _, owner: _ }
         | Step::Grant { database: _, owner: _ }
+        | Step::Bound { database: _, bound: _ }
         | Step::CreateExtension { database: _, name: _ } => None,
     }
 }
 
-/// One request's database share as a row states it: its owner's app and key, its spelling, its extensions, and the files of its folder where
-/// it states `structure`.
+/// One request's database share as a row states it: its owner's app and key, its spelling, its extensions, the files of its folder where it
+/// states `structure`, and the replicas of the processes that reach it.
 #[derive(Debug, Clone, Copy)]
 struct Ask {
     app: &'static str,
@@ -138,13 +157,14 @@ struct Ask {
     spelling: &'static str,
     extensions: &'static [&'static str],
     folder: Option<&'static [(&'static str, &'static str)]>,
+    replicas: u16,
 }
 
 /// `shop.db`, a request stating no `structure`.
-const SHOP: Ask = Ask { app: "shop", key: "db", spelling: "shop_db", extensions: &[], folder: None };
+const SHOP: Ask = Ask { app: "shop", key: "db", spelling: "shop_db", extensions: &[], folder: None, replicas: 1 };
 
 /// `portfolio.db`, a request stating `vector` and the folder `SAMPLE`.
-const PORTFOLIO: Ask = Ask { app: "portfolio", key: "db", spelling: "portfolio_db", extensions: &["vector"], folder: Some(&SAMPLE) };
+const PORTFOLIO: Ask = Ask { app: "portfolio", key: "db", spelling: "portfolio_db", extensions: &["vector"], folder: Some(&SAMPLE), replicas: 1 };
 
 /// A request's owner by its app and key.
 fn owner(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? }) }
@@ -159,9 +179,9 @@ fn names(of: &[&str]) -> BTreeSet<String> { of.iter().map(|name| (*name).to_owne
 fn seen(roles: Vec<(&str, Login)>, database: Option<Database>) -> Observed { Observed { roles: roles.into_iter().map(|(role, login)| (role.to_owned(), login)).collect(), database } }
 
 /// A database `pg_database` holds under this owner, with this comment, a relation or none, and these extensions, its grants as decisions 277,
-/// 329, and 330 give them.
+/// 329, and 330 give them, and its runtime role bounded as one share alone under `FREE`.
 fn held(owner: &str, comment: Option<&str>, related: bool, extensions: &[&str]) -> Database {
-    Database { owner: owner.to_owned(), comment: comment.map(str::to_owned), related, extensions: names(extensions), public: false, granted: true }
+    Database { owner: owner.to_owned(), comment: comment.map(str::to_owned), related, extensions: names(extensions), public: false, granted: true, bound: Some(ALONE) }
 }
 
 /// What a driver observed of a share whose every role logs in, over this database.
@@ -170,11 +190,15 @@ fn passed(ask: Ask, database: Option<Database>) -> Observed {
     Observed { roles: roles.into_iter().flatten().map(|role| (role, Login::Passed)).collect(), database }
 }
 
-/// The steps of these requests over what was observed of each spelling.
-fn plan_of(asks: &[Ask], observed: Vec<(&str, Observed)>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
+/// The steps of these requests over what was observed of each spelling, on a volume of `FREE` bytes free.
+fn plan_of(asks: &[Ask], observed: Vec<(&str, Observed)>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> { plan_free(asks, observed, FREE) }
+
+/// The steps of these requests over what was observed of each spelling, on a volume of `free` bytes free.
+fn plan_free(asks: &[Ask], observed: Vec<(&str, Observed)>, free: u64) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     let owned = asks.iter().map(|ask| Ok((owner(ask.app, ask.key)?, names(ask.extensions), ask.folder.map(folder)))).collect::<Result<Vec<_>, Refusal>>()?;
-    let wanted = iter::zip(asks, &owned).map(|(ask, (owner, extensions, files))| Wanted { owner, spelling: ask.spelling, extensions, folder: files.as_ref() }).collect::<Vec<_>>();
-    Ok(planned(&wanted, &observed.into_iter().map(|(spelling, seen)| (spelling.to_owned(), seen)).collect()))
+    let wanted =
+        iter::zip(asks, &owned).map(|(ask, (owner, extensions, files))| Wanted { owner, spelling: ask.spelling, extensions, folder: files.as_ref(), replicas: ask.replicas }).collect::<Vec<_>>();
+    Ok(planned(&wanted, &Server { free, shares: observed.into_iter().map(|(spelling, seen)| (spelling.to_owned(), seen)).collect() }))
 }
 
 /// A folder's field of this request refused by this word.
@@ -203,6 +227,9 @@ fn owned(database: &str, owner: &str) -> Step { Step::Own { database: database.t
 
 /// The grants and default privileges decisions 277, 329, and 330 state for a database under this owner, taken again.
 fn grant(database: &str, owner: &str) -> Step { Step::Grant { database: database.to_owned(), owner: owner.to_owned() } }
+
+/// `ALTER ROLE "<database>" CONNECTION LIMIT`, and its `idle_in_transaction_session_timeout` and `temp_file_limit` in its database.
+fn bound(database: &str, connections: i32, temp: i32) -> Step { Step::Bound { database: database.to_owned(), bound: Bound { connections, temp } } }
 
 /// `CREATE EXTENSION IF NOT EXISTS` of this name, connected to this database.
 fn create_extension(database: &str, name: &str) -> Step { Step::CreateExtension { database: database.to_owned(), name: name.to_owned() } }
@@ -409,6 +436,7 @@ fn a_sql_file_no_transaction_runs_is_refused_by_its_path(
     vec![
         create_database("portfolio_db", "portfolio_db_owner"),
         grant("portfolio_db", "portfolio_db_owner"),
+        bound("portfolio_db", 6, 1_048_576),
         create_extension("portfolio_db", "vector"),
         apply("portfolio_db", &SAMPLE, FRAMED)
     ]
@@ -423,40 +451,47 @@ fn a_sql_file_no_transaction_runs_is_refused_by_its_path(
 #[case::matching_comment_over_no_relation(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), false, &["vector"])), vec![])]
 #[case::matching_comment_lacking_an_extension_asked_since(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), true, &[])), vec![create_extension("portfolio_db", "vector")])]
 #[case::matching_comment_holding_an_extension_no_longer_asked(PORTFOLIO, Some(held("portfolio_db_owner", Some(FRAMED), true, &["vector", "pg_trgm"])), vec![])]
-#[case::unstructured_database_missing(SHOP, None, vec![create_database("shop_db", "shop_db"), grant("shop_db", "shop_db")])]
+#[case::unstructured_database_missing(SHOP, None, vec![create_database("shop_db", "shop_db"), grant("shop_db", "shop_db"), bound("shop_db", 6, 1_048_576)])]
 #[case::unstructured_database_holding_relations(SHOP, Some(held("shop_db", None, true, &[])), vec![])]
 #[case::unstructured_database_holding_none(SHOP, Some(held("shop_db", None, false, &[])), vec![])]
 #[case::unstructured_database_holding_relations_under_its_former_migrator(SHOP, Some(held("shop_db_owner", None, true, &[])), vec![])]
 #[case::fresh_database_of_its_runtime_role_gaining_structure(
     PORTFOLIO,
-    Some(Database { owner: "portfolio_db".to_owned(), comment: None, related: false, extensions: BTreeSet::new(), public: false, granted: false }),
+    Some(Database { owner: "portfolio_db".to_owned(), comment: None, related: false, extensions: BTreeSet::new(), public: false, granted: false, bound: Some(ALONE) }),
     vec![owned("portfolio_db", "portfolio_db_owner"), grant("portfolio_db", "portfolio_db_owner"), create_extension("portfolio_db", "vector"), apply("portfolio_db", &SAMPLE, FRAMED)]
 )]
 #[case::fresh_database_of_its_migrator_losing_structure(SHOP, Some(held("shop_db_owner", None, false, &[])), vec![owned("shop_db", "shop_db")])]
 #[case::structured_runtime_role_lacking_its_grants(
     PORTFOLIO,
-    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: false, granted: false }),
+    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: false, granted: false, bound: Some(ALONE) }),
     vec![grant("portfolio_db", "portfolio_db_owner")]
 )]
 #[case::public_holding_a_privilege_on_a_structured_database(
     PORTFOLIO,
-    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: true, granted: true }),
+    Some(Database { owner: "portfolio_db_owner".to_owned(), comment: Some(FRAMED.to_owned()), related: true, extensions: names(&["vector"]), public: true, granted: true, bound: Some(ALONE) }),
     vec![grant("portfolio_db", "portfolio_db_owner")]
 )]
 #[case::public_holding_a_privilege_on_an_unstructured_database(
     SHOP,
-    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: true, granted: false }),
+    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: true, granted: false, bound: Some(ALONE) }),
     vec![grant("shop_db", "shop_db")]
 )]
 #[case::unstructured_database_whose_runtime_role_holds_no_migrators_grants(
     SHOP,
-    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: false, granted: false }),
+    Some(Database { owner: "shop_db".to_owned(), comment: None, related: true, extensions: BTreeSet::new(), public: false, granted: false, bound: Some(ALONE) }),
     vec![]
 )]
 #[case::extensions_in_byte_order(
     Ask { extensions: &["vector", "hstore", "pg_trgm"], ..SHOP },
     None,
-    vec![create_database("shop_db", "shop_db"), grant("shop_db", "shop_db"), create_extension("shop_db", "hstore"), create_extension("shop_db", "pg_trgm"), create_extension("shop_db", "vector")]
+    vec![
+        create_database("shop_db", "shop_db"),
+        grant("shop_db", "shop_db"),
+        bound("shop_db", 6, 1_048_576),
+        create_extension("shop_db", "hstore"),
+        create_extension("shop_db", "pg_trgm"),
+        create_extension("shop_db", "vector")
+    ]
 )]
 fn a_share_takes_what_its_database_lacks(#[case] ask: Ask, #[case] database: Option<Database>, #[case] want: Vec<Step>) -> Result<(), Refusal> {
     let context = format!("`{}` over {database:?}", ask.spelling);
@@ -515,10 +550,54 @@ fn a_share_of_which_nothing_is_observed_takes_every_step_in_order(#[case] observ
         create_role("portfolio_db_owner"),
         create_database("portfolio_db", "portfolio_db_owner"),
         grant("portfolio_db", "portfolio_db_owner"),
+        bound("portfolio_db", 6, 1_048_576),
         create_extension("portfolio_db", "vector"),
         apply("portfolio_db", &SAMPLE, FRAMED),
     ];
     assert_eq!(got, Ok(want), "a fresh structured share");
+    Ok(())
+}
+
+// --- [BOUNDS]
+
+/// Decision 566: a runtime role whose database holds no bound or another takes the one its share's replicas and the free volume give, and one
+/// holding it takes nothing, under a free volume moved by less than half as under the same; its migrator takes none and counts for none.
+#[rstest]
+#[case::none_held(None, FREE, vec![bound("shop_db", 6, 1_048_576)])]
+#[case::another_limit_held(Some(Bound { connections: 4, ..ALONE }), FREE, vec![bound("shop_db", 6, 1_048_576)])]
+#[case::a_larger_temporary_limit_held(Some(Bound { temp: 2_097_152, ..ALONE }), FREE, vec![bound("shop_db", 6, 1_048_576)])]
+#[case::its_own_held(Some(ALONE), FREE, vec![])]
+#[case::its_own_held_over_4_kib_more_free(Some(ALONE), FREE + 4096, vec![])]
+#[case::its_own_held_over_a_volume_nearly_twice_as_free(Some(ALONE), 2 * FREE - 2, vec![])]
+// 6 GiB and one byte: 6 GiB / 2 / 6 is 2^19 kB.
+#[case::its_own_held_over_half_the_free_volume(Some(ALONE), 6_442_450_945, vec![bound("shop_db", 6, 524_288)])]
+// 24 GiB and two bytes: 24 GiB and a byte / 2 / 6 is 2^21 kB and a fraction.
+#[case::its_own_held_over_twice_the_free_volume(Some(ALONE), 2 * FREE, vec![bound("shop_db", 6, 2_097_152)])]
+// One byte free leaves no kB a process may write.
+#[case::a_volume_of_one_free_byte(Some(ALONE), 1, vec![bound("shop_db", 6, 0)])]
+// 2^64 − 1 bytes give 1.5 × 10^15 kB per process, which the engine caps at 2^30 kB, the largest power of two under `INT_MAX`.
+#[case::a_volume_past_what_temp_file_limit_holds(Some(ALONE), u64::MAX, vec![bound("shop_db", 6, 1_073_741_824)])]
+fn a_runtime_role_takes_the_bound_its_replicas_and_the_free_volume_give(#[case] held_bound: Option<Bound>, #[case] free: u64, #[case] want: Vec<Step>) -> Result<(), Refusal> {
+    let database = Database { bound: held_bound, ..held("shop_db", None, true, &[]) };
+    let got = plan_free(&[SHOP], vec![("shop_db", passed(SHOP, Some(database)))], free)?;
+    assert_eq!(got, Ok(want), "`shop_db` holding {held_bound:?} over {free} bytes free");
+    Ok(())
+}
+
+/// Decision 566 across shares: each runtime role's `CONNECTION LIMIT` follows its own replicas, and every role takes one `temp_file_limit` per
+/// process whose product with the sum of their limits stays under half the free volume, a share no request asks counting for none.
+#[rstest]
+// 3 × 4 + 2 = 14 and 0 × 4 + 2 = 2, 16 in all: 12 GiB / 2 / 16 is 393,216 kB, whose largest power of two below is 2^18.
+// One share of six connections: 2^20 kB, where the retired share counted would halve it.
+#[case::one_share_beside_a_retired_one(&[SHOP], vec![bound("shop_db", 6, 1_048_576)])]
+#[case::replicas_of_each_share(&[Ask { replicas: 3, ..SHOP }, Ask { app: "blog", spelling: "blog_db", replicas: 0, ..SHOP }], vec![bound("shop_db", 14, 262_144), bound("blog_db", 2, 262_144)])]
+// 65,535 × 4 + 2 = 262,142 connections, under `INT_MAX`: 12 GiB / 2 / 262,142 is 24 kB, whose largest power of two below is 16.
+#[case::the_most_replicas_one_share_holds(&[Ask { replicas: u16::MAX, ..SHOP }], vec![bound("shop_db", 262_142, 16)])]
+fn every_asked_runtime_role_shares_half_the_free_volume(#[case] asks: &[Ask], #[case] want: Vec<Step>) -> Result<(), Refusal> {
+    let observed = asks.iter().map(|ask| (ask.spelling, passed(*ask, Some(Database { bound: None, ..held(ask.spelling, None, true, &[]) }))));
+    let with_retired = iter::chain(observed, [("old_db", seen(vec![("old_db", Login::Retired)], Some(held("old_db", None, true, &[]))))]).collect();
+    let got = plan_of(asks, with_retired)?;
+    assert_steps(&got, &want, &format!("{asks:?} beside a retired `old_db`"));
     Ok(())
 }
 
@@ -553,7 +632,10 @@ fn shares_asked_and_retired_plan_together() -> Result<(), Refusal> {
             ("old_db", seen(vec![("old_db", Login::Passed)], Some(held("old_db", None, true, &[])))),
         ],
     )?;
-    assert_steps(&got, &[enable_login("shop_db"), retire("old_db"), create_role("blog_db"), create_database("blog_db", "blog_db"), grant("blog_db", "blog_db")], "four shares of one instance");
+    // Three asked runtime roles of six connections each, 18 in all: 12 GiB / 2 / 18 is 349,525 kB, whose largest power of two below is 2^18.
+    let bounded = [bound("shop_db", 6, 262_144), bound("portfolio_db", 6, 262_144), bound("blog_db", 6, 262_144)];
+    let want = iter::chain([enable_login("shop_db"), retire("old_db"), create_role("blog_db"), create_database("blog_db", "blog_db"), grant("blog_db", "blog_db")], bounded).collect::<Vec<_>>();
+    assert_steps(&got, &want, "four shares of one instance");
     Ok(())
 }
 
@@ -595,7 +677,8 @@ proptest! {
         let (owner, extensions) = (owner("portfolio", "db")?, BTreeSet::new());
         let hashed = |stated: &BTreeMap<String, Vec<u8>>| -> Result<String, Failure> {
             let folder = stated.iter().map(|(path, bytes)| (PathBuf::from(path), bytes.clone())).collect::<BTreeMap<_, _>>();
-            let steps = planned(&[Wanted { owner: &owner, spelling: "portfolio_db", extensions: &extensions, folder: Some(&folder) }], &BTreeMap::new());
+            let wanted = Wanted { owner: &owner, spelling: "portfolio_db", extensions: &extensions, folder: Some(&folder), replicas: 1 };
+            let steps = planned(&[wanted], &Server { free: FREE, shares: BTreeMap::new() });
             steps.map_err(Failure::Every)?.into_iter().find_map(transacted).map(|(_, hash)| hash).ok_or(Failure::Unapplied)
         };
         let sql = files.iter().map(|(name, bytes)| (format!("{name}.sql"), bytes.clone())).collect::<BTreeMap<_, _>>();
@@ -622,21 +705,21 @@ proptest! {
         prop_assert_ne!(hashed(&moved)?, first, "a byte moved from `{}` to `{}`", one, two);
     }
 
-    /// Decisions 278, 329, 337, 461 to 463, 550, and 551 over any shares of one instance whose databases a plan accepts: the plan refuses none, an
-    /// asked share retires its migrator alone where it states no `structure` and an unasked one takes nothing but `Retire`, each share's steps
-    /// run its roles, its database and owner, its grants, its extensions, then its folder, and a second plan over what the steps left takes
-    /// nothing, since each `ALTER ROLE … PASSWORD` writes a new salt.
+    /// Decisions 278, 329, 337, 461 to 463, 550, 551, and 566 over any shares of one instance whose databases a plan accepts: the plan refuses
+    /// none, an asked share retires its migrator alone where it states no `structure` and an unasked one takes nothing but `Retire`, each share's
+    /// steps run its roles, its database and owner, its grants, its runtime role's bounds, its extensions, then its folder, and a second plan
+    /// over what the steps left takes nothing, since each `ALTER ROLE … PASSWORD` writes a new salt.
     ///
     /// Each share is spelled `<app>_db`: whether a request asks it, the folder it states, `SAMPLE`, one file making a table, or one holding no
     /// `.sql` file, its extensions, the logins of its runtime role and of its migrator, and its database: which comment, none, its folder's hash,
     /// or `OTHER`, whether a relation sits in it, its extensions, whether its migrator owns it, whether `PUBLIC` holds a privilege on it, and
-    /// whether its runtime role holds its grants, an asked share's database one a plan accepts.
+    /// whether its runtime role holds its grants, and whether it holds a bound no plan gives, an asked share's database one a plan accepts.
     #[test]
     fn a_second_plan_over_what_the_first_left_takes_nothing(shares in {
         let logins = || option::of(prop_oneof![Just(Login::Passed), Just(Login::Refused), Just(Login::Retired)]);
         let named = || btree_set(select(vec!["hstore", "pg_trgm", "vector"]), 0..=3);
         let folders: Vec<&'static [(&'static str, &'static str)]> = vec![&SAMPLE, &[("001.sql", "create table item (id int);\n")], &[("README.md", "# none yet\n")]];
-        let kept = (0..3_usize, any::<bool>(), named(), any::<bool>(), any::<bool>(), any::<bool>());
+        let kept = (0..3_usize, any::<bool>(), named(), any::<bool>(), any::<bool>(), (any::<bool>(), any::<bool>()));
         let share = (any::<bool>(), option::of(select(folders)), named(), logins(), logins(), option::of(kept));
         let share = share.prop_map(|(asked, folder, extensions, runtime, migrator, database)| {
             let database = database.map(|(comment, related, held, owned, public, granted)| match (asked, folder) {
@@ -655,7 +738,7 @@ proptest! {
         for (app, (_, folder, _, logins, database)) in &shares {
             let spelling = format!("{app}_db");
             roles.extend(iter::zip(both(&spelling), *logins).filter_map(|(role, login)| Some((role, login?))));
-            if let Some((comment, related, extensions, owned, public, granted)) = database {
+            if let Some((comment, related, extensions, owned, public, (granted, bounded))) = database {
                 let planned_fresh = folder.map(|files| plan_of(&[Ask { folder: Some(files), ..PORTFOLIO }], vec![])).transpose()?.transpose().map_err(Failure::Every)?;
                 let hash = planned_fresh.map(|steps| steps.into_iter().find_map(transacted).map(|(_, written)| written).ok_or(Failure::Unapplied)).transpose()?;
                 let comment = match (*comment, hash) {
@@ -665,7 +748,8 @@ proptest! {
                 };
                 let owner = if *owned { format!("{spelling}_owner") } else { spelling.clone() };
                 let extensions = extensions.iter().map(|name| (*name).to_owned()).collect();
-                databases.insert(spelling, Database { owner, comment, related: *related, extensions, public: *public, granted: *granted });
+                let bound = bounded.then_some(Bound { connections: 1, temp: 1 });
+                databases.insert(spelling, Database { owner, comment, related: *related, extensions, public: *public, granted: *granted, bound });
             }
         }
         let owners = shares.keys().map(|app| owner(app, "db")).collect::<Result<Vec<_>, Refusal>>()?;
@@ -673,14 +757,15 @@ proptest! {
             let extensions = extensions.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
             (owner, format!("{app}_db"), extensions, folder.map(self::folder))
         }).collect::<Vec<_>>();
-        let wanted = asks.iter().map(|(owner, spelling, extensions, files)| Wanted { owner, spelling, extensions, folder: files.as_ref() }).collect::<Vec<_>>();
-        let observe = |logins: &BTreeMap<String, Login>, made: &BTreeMap<String, Database>| -> BTreeMap<String, Observed> {
-            shares.keys().map(|app| {
+        let wanted = asks.iter().map(|(owner, spelling, extensions, files)| Wanted { owner, spelling, extensions, folder: files.as_ref(), replicas: 1 }).collect::<Vec<_>>();
+        let observe = |logins: &BTreeMap<String, Login>, made: &BTreeMap<String, Database>| -> Server {
+            let shares = shares.keys().map(|app| {
                 let spelling = format!("{app}_db");
                 let held = both(&spelling).into_iter().filter_map(|role| logins.get(&role).copied().map(|login| (role, login))).collect();
                 let database = made.get(&spelling).cloned();
                 (spelling, Observed { roles: held, database })
-            }).collect()
+            }).collect();
+            Server { free: FREE, shares }
         };
         let first = planned(&wanted, &observe(&roles, &databases)).map_err(Failure::Every)?;
         for (app, (asked, folder, ..)) in &shares {
@@ -692,11 +777,12 @@ proptest! {
                 Step::Retire { role } => (*role == runtime || *role == migrator, 0, Some(role.clone())),
                 Step::CreateDatabase { name: database, owner: _ } | Step::Own { database, owner: _ } => (*database == spelling, 1, None),
                 Step::Grant { database, owner: _ } => (*database == spelling, 2, None),
-                Step::CreateExtension { database, name: _ } => (*database == spelling, 3, None),
-                Step::Apply { database, files: _, hash: _ } => (*database == spelling, 4, None),
+                Step::Bound { database, bound: _ } => (*database == spelling, 3, None),
+                Step::CreateExtension { database, name: _ } => (*database == spelling, 4, None),
+                Step::Apply { database, files: _, hash: _ } => (*database == spelling, 5, None),
             };
             let mine = first.iter().map(placed).filter(|(touches, _, _)| *touches).collect::<Vec<_>>();
-            prop_assert!(mine.is_sorted_by_key(|(_, rank, _)| *rank), "`{}` runs roles, database, grants, extensions, folder: {:?}", spelling, first);
+            prop_assert!(mine.is_sorted_by_key(|(_, rank, _)| *rank), "`{}` runs roles, database, grants, bounds, extensions, folder: {:?}", spelling, first);
             let retired = mine.iter().filter_map(|(_, _, retired)| retired.clone()).collect::<Vec<_>>();
             let allowed = match (asked, folder) {
                 (true, Some(_)) => Vec::new(),
@@ -725,6 +811,9 @@ proptest! {
                 Step::Grant { database, owner: _ } => {
                     let held = databases.entry(database.clone()).or_default();
                     (held.public, held.granted) = (false, true);
+                }
+                Step::Bound { database, bound } => {
+                    databases.entry(database.clone()).or_default().bound = Some(*bound);
                 }
                 Step::CreateExtension { database, name } => {
                     databases.entry(database.clone()).or_default().extensions.insert(name.clone());

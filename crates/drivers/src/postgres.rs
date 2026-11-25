@@ -1,7 +1,7 @@
 //! The database shares of a PostgreSQL instance through `sqlx` at its loopback ports.
 //!
 //! Each share is observed as the planner reads it, each step of a plan carried out as `postgres` or as a share's migrator, and a share's folder
-//! read from this computer (decisions 275, 277, 329, 330, 337, 461, 462, and 546).
+//! read from this computer (decisions 275, 277, 329, 330, 337, 461, 462, 546, and 566).
 
 use core::iter;
 use core::net::Ipv4Addr;
@@ -10,9 +10,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret as _, SecretString};
-use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
-use zirbana_planner::share::{Database, Login, Observed, Step};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
+use sqlx::query::QueryScalar;
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
+use zirbana_planner::share::{Bound, Database, IDLE, Login, Observed, Server, Step};
 
 use crate::procedure::ShareError;
 
@@ -40,16 +41,26 @@ async fn session(port: u16, role: &str, password: &SecretString, database: &str)
     PgConnection::connect_with(&options.database(database).ssl_mode(PgSslMode::Disable)).await.map_err(refused(role, database))
 }
 
-/// Each share's roles and database by spelling.
+/// The free volume of the server and each share's roles and database by spelling.
 ///
-/// `postgres` reads them at the server's port, and each role that can log in meets `PgBouncer`'s `auth_query` at the pooler's port, with its
-/// record's password, to database `postgres` (decision 461). A relation is one no extension made, a table, view, or sequence of a schema not
-/// the server's own outside a session's temporary schema, so an extension's own tables leave a failed folder's database fresh (decision 462).
-pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item = &str>, passwords: &BTreeMap<String, SecretString>) -> Result<BTreeMap<String, Observed>, ShareError> {
-    /// A database's owner, its comment, whether `PUBLIC` holds `CONNECT` or `TEMPORARY` on it, and whether the role of its name holds both.
-    const DATABASE: &str = "SELECT pg_get_userbyid(d.datdba)::text, shobj_description(d.oid, 'pg_database'), \
+/// `postgres` reads them at the server's port, the free bytes of the volume of `$PGDATA` by `stat` run through `COPY FROM PROGRAM`, which only
+/// the superuser may, and each role that can log in meets `PgBouncer`'s `auth_query` at the pooler's port, with its record's password, to
+/// database `postgres` (decision 461). A relation is one no extension made, a table, view, or sequence of a schema not the server's own outside
+/// a session's temporary schema, so an extension's own tables leave a failed folder's database fresh (decision 462).
+pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item = &str>, passwords: &BTreeMap<String, SecretString>) -> Result<Server, ShareError> {
+    /// The blocks of the volume of the server's data free to it and their size, in a table of the session.
+    const FREE: &str = "CREATE TEMPORARY TABLE free (blocks bigint, size bigint); \
+         COPY free FROM PROGRAM 'stat --file-system --format=\"%a %S\" \"$PGDATA\"' WITH (DELIMITER ' ')";
+    /// A database's owner, its comment, whether `PUBLIC` holds `CONNECT` or `TEMPORARY` on it, whether the role of its name holds both, that
+    /// role's `CONNECTION LIMIT` where it holds one, and the `temp_file_limit` the database sets it, and whether it sets it the setting `$2`.
+    const DATABASE: &str = "WITH runtime AS (SELECT r.oid, nullif(r.rolconnlimit, -1) AS limited FROM pg_roles r WHERE r.rolname = $1), \
+         settings AS (SELECT s.setconfig FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = $1 AND s.setrole = (SELECT oid FROM runtime)) \
+         SELECT pg_get_userbyid(d.datdba)::text, shobj_description(d.oid, 'pg_database'), \
          has_database_privilege('public', d.oid, 'CONNECT') OR has_database_privilege('public', d.oid, 'TEMPORARY'), \
-         coalesce((SELECT has_database_privilege(r.oid, d.oid, 'CONNECT') AND has_database_privilege(r.oid, d.oid, 'TEMPORARY') FROM pg_roles r WHERE r.rolname = d.datname), false) \
+         coalesce((SELECT has_database_privilege(r.oid, d.oid, 'CONNECT') AND has_database_privilege(r.oid, d.oid, 'TEMPORARY') FROM runtime r), false), \
+         (SELECT limited FROM runtime), \
+         (SELECT substring(c FROM '^temp_file_limit=([0-9]+)$')::int FROM settings, unnest(settings.setconfig) c WHERE c ~ '^temp_file_limit=[0-9]+$'), \
+         coalesce((SELECT $2 = ANY(setconfig) FROM settings), false) \
          FROM pg_database d WHERE d.datname = $1";
     /// Inside a database: whether a relation no extension made sits in its schemas, its extensions, and whether the default privileges of the
     /// migrator `$1` grant the runtime role `$2` what decision 330 states and leave `PUBLIC` no `EXECUTE`.
@@ -64,7 +75,10 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
          AND NOT EXISTS (SELECT FROM acl WHERE grantee = 0 AND kind = 'f')";
     let administered = refused(SUPERUSER, SUPERUSER);
     let mut admin = session(address.server, SUPERUSER, address.password, SUPERUSER).await?;
-    let mut observed = BTreeMap::new();
+    sqlx::raw_sql(FREE).execute(&mut admin).await.map_err(&administered)?;
+    let free = sqlx::query_scalar::<_, i64>("SELECT greatest(blocks * size, 0) FROM free").fetch_one(&mut admin).await.map_err(&administered)?.cast_unsigned();
+    let idle = format!("idle_in_transaction_session_timeout={IDLE}");
+    let mut shares = BTreeMap::new();
     for spelling in spellings {
         let roles = [spelling.to_owned(), zirbana_planner::share::migrator(spelling)];
         let held =
@@ -106,20 +120,21 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
             };
             logins.insert(role, login);
         }
-        let row = sqlx::query_as::<_, (String, Option<String>, bool, bool)>(DATABASE).bind(spelling).fetch_optional(&mut admin).await.map_err(&administered)?;
-        let database = match row {
+        let row = sqlx::query_as::<_, (String, Option<String>, bool, bool, Option<i32>, Option<i32>, bool)>(DATABASE).bind(spelling).bind(&idle);
+        let database = match row.fetch_optional(&mut admin).await.map_err(&administered)? {
             None => None,
-            Some((owner, comment, public, connects)) => {
+            Some((owner, comment, public, connects, connections, temp, idled)) => {
                 let (mut inside, within) = (session(address.server, SUPERUSER, address.password, spelling).await?, refused(SUPERUSER, spelling));
                 let (related, extensions, defaulted) = sqlx::query_as::<_, (bool, Vec<String>, bool)>(INSIDE).bind(&roles[1]).bind(spelling).fetch_one(&mut inside).await.map_err(&within)?;
                 inside.close().await.map_err(within)?;
-                Some(Database { owner, comment, related, extensions: extensions.into_iter().collect(), public, granted: connects && defaulted })
+                let bound = connections.zip(temp).filter(|_| idled).map(|(connections, temp)| Bound { connections, temp });
+                Some(Database { owner, comment, related, extensions: extensions.into_iter().collect(), public, granted: connects && defaulted, bound })
             }
         };
-        observed.insert(spelling.to_owned(), Observed { roles: logins, database });
+        shares.insert(spelling.to_owned(), Observed { roles: logins, database });
     }
     admin.close().await.map_err(administered)?;
-    Ok(observed)
+    Ok(Server { free, shares })
 }
 
 /// Carries out each step of a plan in its order.
@@ -127,25 +142,36 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
 /// Each runs in a session of its own as `postgres` at the server's port, connected to the share's database for what acts inside it, and a
 /// folder as its migrator in one transaction ending with its comment, each role's password its record's (decisions 277, 329, 330, 461, 462,
 /// and 551). A database's grants run inside it, `PUBLIC` holding nothing on it, and where its owner is its migrator, which no name but its
-/// runtime role's own, `CONNECT` and `TEMPORARY` for the runtime role of its name and the migrator's default privileges of decision 330.
+/// runtime role's own, `CONNECT` and `TEMPORARY` for the runtime role of its name and the migrator's default privileges of decision 330. A
+/// bound sets the runtime role's `CONNECTION LIMIT`, and in its database its `idle_in_transaction_session_timeout` and its `temp_file_limit`,
+/// which only a superuser sets, so the role cannot lift it (decision 566).
 pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap<String, SecretString>) -> Result<(), ShareError> {
     let kept = |role: &str| passwords.get(role).ok_or_else(|| ShareError::Unkept { name: role.to_owned() });
-    // Runs the statement the server's `format` writes of a template over its values, each identifier through `%I` and each literal through
-    // `%L` (ledger row 43 of `STANDARD.md` section 03).
-    let issued = async |connection: &mut PgConnection, template: &'static str, values: Vec<&str>| {
-        let statement = values.iter().fold(sqlx::query_scalar::<_, String>(template), |query, value| query.bind(*value)).fetch_one(&mut *connection).await?;
+    // The statement the server's `format` writes of a template over its values, each identifier through `%I`, each literal through `%L`, and
+    // each number through `%s` of an `int` (ledger row 43 of `STANDARD.md` section 03).
+    let format = |template: &'static str| sqlx::query_scalar::<Postgres, String>(template);
+    let issued = async |connection: &mut PgConnection, written: QueryScalar<'_, Postgres, String, PgArguments>| {
+        let statement = written.fetch_one(&mut *connection).await?;
         sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(|_| ())
     };
     for step in steps {
-        let (statements, database, files): (Vec<(&'static str, Vec<&str>)>, &str, Option<&[(PathBuf, Vec<u8>)]>) = match step {
-            Step::CreateRole { role } => (vec![("SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)", vec![role, kept(role)?.expose_secret()])], SUPERUSER, None),
-            Step::ResetPassword { role } => (vec![("SELECT format('ALTER ROLE %I PASSWORD %L', $1::text, $2::text)", vec![role, kept(role)?.expose_secret()])], SUPERUSER, None),
-            Step::EnableLogin { role } => (vec![("SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)", vec![role, kept(role)?.expose_secret()])], SUPERUSER, None),
-            Step::Retire { role } => (vec![("SELECT format('ALTER ROLE %I NOLOGIN', $1::text)", vec![role])], SUPERUSER, None),
-            Step::CreateDatabase { name, owner } => (vec![("SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)", vec![name, owner])], SUPERUSER, None),
-            Step::Own { database, owner } => (vec![("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)", vec![database, owner])], SUPERUSER, None),
+        let (statements, database, files): (Vec<_>, &str, Option<&[(PathBuf, Vec<u8>)]>) = match step {
+            Step::CreateRole { role } => (vec![format("SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)").bind(role).bind(kept(role)?.expose_secret())], SUPERUSER, None),
+            Step::ResetPassword { role } => (vec![format("SELECT format('ALTER ROLE %I PASSWORD %L', $1::text, $2::text)").bind(role).bind(kept(role)?.expose_secret())], SUPERUSER, None),
+            Step::EnableLogin { role } => (vec![format("SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)").bind(role).bind(kept(role)?.expose_secret())], SUPERUSER, None),
+            Step::Retire { role } => (vec![format("SELECT format('ALTER ROLE %I NOLOGIN', $1::text)").bind(role)], SUPERUSER, None),
+            Step::CreateDatabase { name, owner } => (vec![format("SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)").bind(name).bind(owner)], SUPERUSER, None),
+            Step::Own { database, owner } => (vec![format("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner)], SUPERUSER, None),
+            Step::Bound { database, bound: Bound { connections, temp } } => {
+                let bounded = [
+                    format("SELECT format('ALTER ROLE %I CONNECTION LIMIT %s', $1::text, $2::int)").bind(database).bind(*connections),
+                    format("SELECT format('ALTER ROLE %1$I IN DATABASE %1$I SET idle_in_transaction_session_timeout = %2$L', $1::text, $2::text)").bind(database).bind(IDLE),
+                    format("SELECT format('ALTER ROLE %1$I IN DATABASE %1$I SET temp_file_limit = %2$s', $1::text, $2::int)").bind(database).bind(*temp),
+                ];
+                (bounded.into(), SUPERUSER, None)
+            }
             Step::Grant { database, owner } => {
-                let revoked = ("SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', $1::text)", vec![database.as_str()]);
+                let revoked = format("SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', $1::text)").bind(database);
                 let runtime = [
                     "SELECT format('GRANT CONNECT, TEMPORARY ON DATABASE %2$I TO %2$I', $1::text, $2::text)",
                     "SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', $1::text, $2::text)",
@@ -153,11 +179,11 @@ pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap
                     "SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC', $1::text, $2::text)",
                     "SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT EXECUTE ON FUNCTIONS TO %I', $1::text, $2::text)",
                 ];
-                let runtime = runtime.into_iter().filter(|_| owner != database).map(|template| (template, vec![owner.as_str(), database.as_str()]));
+                let runtime = runtime.into_iter().filter(|_| owner != database).map(|template| format(template).bind(owner).bind(database));
                 (iter::once(revoked).chain(runtime).collect(), database, None)
             }
-            Step::CreateExtension { database, name } => (vec![("SELECT format('CREATE EXTENSION IF NOT EXISTS %I', $1::text)", vec![name])], database, None),
-            Step::Apply { database, files, hash } => (vec![("SELECT format('COMMENT ON DATABASE %I IS %L', $1::text, $2::text)", vec![database, hash])], database, Some(files)),
+            Step::CreateExtension { database, name } => (vec![format("SELECT format('CREATE EXTENSION IF NOT EXISTS %I', $1::text)").bind(name)], database, None),
+            Step::Apply { database, files, hash } => (vec![format("SELECT format('COMMENT ON DATABASE %I IS %L', $1::text, $2::text)").bind(database).bind(hash)], database, Some(files)),
         };
         // A folder runs as its migrator, and every other step as `postgres`.
         let role = files.map_or_else(|| SUPERUSER.to_owned(), |_| zirbana_planner::share::migrator(database));
@@ -165,8 +191,8 @@ pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap
         let (mut connection, on) = (session(address.server, &role, password, database).await?, refused(&role, database));
         match files {
             None =>
-                for (template, values) in statements {
-                    issued(&mut connection, template, values).await.map_err(&on)?;
+                for written in statements {
+                    issued(&mut connection, written).await.map_err(&on)?;
                 },
             Some(files) => {
                 let mut transaction = connection.begin().await.map_err(&on)?;
@@ -174,8 +200,8 @@ pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap
                     let text = String::from_utf8(bytes.clone()).map_err(|source| ShareError::Text { file: file.clone(), source })?;
                     sqlx::raw_sql(AssertSqlSafe(text)).execute(&mut *transaction).await.map_err(&on)?;
                 }
-                for (template, values) in statements {
-                    issued(&mut transaction, template, values).await.map_err(&on)?;
+                for written in statements {
+                    issued(&mut transaction, written).await.map_err(&on)?;
                 }
                 transaction.commit().await.map_err(&on)?;
             }

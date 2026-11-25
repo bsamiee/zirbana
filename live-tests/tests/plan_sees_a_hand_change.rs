@@ -2,7 +2,8 @@
 //! that change from what the Docker driver observes by label and lists by name (decisions 212, 213, and 218): an update by hand as an update, a
 //! memory limit set by hand as a recreate, a container made again by hand under the project's label alone as a recreate, one made again under
 //! every label as unchanged, since its labels are the record, and a container or network name held by an object with no label refused at
-//! planning. A daemon's default ulimits, which an inspection reports on every container, change no plan (decisions 214 and 434).
+//! planning. A daemon's default ulimits, which an inspection reports on every container, change no plan (decisions 214 and 434), and a line a
+//! container writes reaches Docker's `json-file` driver under its name and labels (decision 581).
 //!
 //! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. Each case creates the network and the
 //! one container of its backend `zirbana-trial-<case>` from the planner's own bodies, as `apply` creates them, makes its change with the
@@ -13,6 +14,7 @@
 
 use core::error::Error;
 use core::{iter, slice};
+use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;
 
@@ -121,8 +123,18 @@ async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2])
         let labels = search.body.labels.iter().flatten().filter(|(key, _)| copied.contains(&key.as_str()));
         let labels = labels.flat_map(|(key, value)| ["--label".to_owned(), format!("{key}={value}")]).collect::<Vec<_>>();
         let network = format!("zirbana.zirbana-trial-{case}.local");
-        let fixed = ["create", "--name", &search.name, "--network", &network, "--network-alias", "search", "--restart", "unless-stopped", "--log-driver", "local", "--stop-timeout", "10"];
-        cli(&iter::chain(fixed, labels.iter().map(String::as_str)).chain(["--env", "EXTRA=1", BASE, "sleep", "3600"]).collect::<Vec<_>>()).await
+        // The log driver and its options as the engine's body states them (decision 581).
+        let logs = search.body.host_config.iter().flat_map(|host| host.log_config.iter());
+        let logs = logs.flat_map(|logs| {
+            iter::chain(
+                logs.typ.iter().map(|driver| ["--log-driver".to_owned(), driver.clone()]),
+                logs.config.iter().flatten().map(|(option, value)| ["--log-opt".to_owned(), format!("{option}={value}")]),
+            )
+        });
+        let logs = logs.flatten().collect::<Vec<_>>();
+        let fixed = ["create", "--name", &search.name, "--network", &network, "--network-alias", "search", "--restart", "unless-stopped", "--stop-timeout", "10"];
+        let arguments = iter::chain(fixed, iter::chain(&labels, &logs).map(String::as_str)).chain(["--env", "EXTRA=1", BASE, "sleep", "3600"]);
+        cli(&arguments.collect::<Vec<_>>()).await
     })
     .await
 }
@@ -213,5 +225,27 @@ async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Erro
     let held = ResourcesUlimits { name: Some("nofile".to_owned()), soft: Some(1024), hard: Some(2048) };
     assert_eq!(ulimits, Some(vec![held]), "Docker 29.10.0 reports its default ulimits on a container created with none (moby `daemon/inspect.go:89-90`)");
     assert_eq!(planned, Ok(kept("ulimits")), "DESIGN [214] and [434]: a resource Docker fixes at create sits in the hash, so what a daemon fills in recreates nothing");
+    Ok(())
+}
+
+#[tokio::test]
+async fn container_log_is_json_file_and_each_line_carries_its_name_and_labels() -> Result<(), Box<dyn Error>> {
+    let (printed, [before, after]) = around("hand-log", async |search| {
+        cli(&["start", &search.name]).await?;
+        // A line written to the output of the container's first process, which Docker's driver takes as the container's own.
+        cli(&["exec", &search.name, "sh", "-c", "echo seq=1 > /proc/1/fd/1"]).await?;
+        let driver =
+            cli(&["inspect", "--format", r#"{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}"#, &search.name])
+                .await?;
+        Ok(format!("{driver}\n{}", cli(&["logs", "--details", &search.name]).await?))
+    })
+    .await?;
+    let (driver, line) = printed.split_once('\n').ok_or_else(|| io::Error::other(format!("no log line in {printed}")))?;
+    let (details, text) = line.split_once(' ').ok_or_else(|| io::Error::other(format!("no details in {line}")))?;
+    // `docker logs --details` writes each attribute as `<key>=<value>` escaped as a URL's query (`daemon/logs.go`), `:` as `%3A`.
+    let details = details.split(',').collect::<BTreeSet<_>>();
+    let want = BTreeSet::from(["tag=zirbana.zirbana-trial-hand-log.local.search", "zirbana.name=container%3Asearch", "zirbana.project=zirbana-trial-hand-log.local"]);
+    assert_eq!((driver, details, text), ("json-file 50000000 5", want, "seq=1"), "decision 581: `json-file` at 50 MB and five files, each line tagged with its name and labelled");
+    assert_eq!([before, after], [Ok(kept("hand-log")), Ok(kept("hand-log"))], "a line written changes no plan");
     Ok(())
 }

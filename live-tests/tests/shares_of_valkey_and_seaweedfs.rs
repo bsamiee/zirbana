@@ -153,7 +153,7 @@ impl Case<'_> {
     /// The plan of the shares `wanted` over what the procedure observes of them and of every other share the record holds.
     async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<Plan, Unstarted> {
         let (owner, none) = (Owner::App { app: "app:portfolio".parse()?, key: "share".parse()? }, BTreeSet::new());
-        let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None }).collect::<Vec<_>>();
+        let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None, replicas: 1 }).collect::<Vec<_>>();
         Ok(planned(self.member, held, &wanted).await?)
     }
 

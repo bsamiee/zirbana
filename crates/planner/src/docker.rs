@@ -18,9 +18,9 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nebts, nev};
 use secrecy::ExposeSecret as _;
 use zirbana_catalog::{Built, Digests, Machine, Member, Pin, Server, Upload, pin};
-use zirbana_document::Container;
+use zirbana_document::{Container, Logs};
 use zirbana_resolver::Keep;
-use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Os, Refusal, Restart, Start, Stop, Subject};
+use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Os, Refusal, Restart, Size, Start, Stop, Subject};
 
 use crate::probe::gated;
 
@@ -460,8 +460,17 @@ pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<u16> {
     ports.filter_map(|port| port.parse().ok()).collect()
 }
 
-/// Docker's `local` log driver, which every container and helper states (decision 211).
-pub(crate) fn logs() -> HostConfigLogConfig { HostConfigLogConfig { typ: Some("local".to_owned()), config: None } }
+/// Docker's `json-file` driver, which every container and helper states (decisions 211 and 581).
+///
+/// Its file rotates at the size a daemon's log rotates at unless stated and keeps five, as `tend` keeps `<name>.log` and four more, so a
+/// container's own lines alone outrun a Collector that lags, uncompressed, since `file_log` reads a rotated file to its end. Each line carries
+/// the container's name as its `tag` and its project and identity labels, by which a Collector keeps its own backend's records (decision 581).
+pub(crate) fn logs() -> HostConfigLogConfig {
+    let Logs { max_size: Size(size) } = Logs::default();
+    let options = [("max-size", size.to_string()), ("max-file", 5.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", [PROJECT, NAME].join(","))];
+    let config = options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect();
+    HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(config) }
+}
 
 /// `<backend>.local`, the project of a backend's `local` (decision 212).
 fn project(backend: &Name) -> String { format!("{backend}.local") }

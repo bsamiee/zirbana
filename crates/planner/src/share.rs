@@ -1,7 +1,7 @@
 //! The shares of one instance, as steps over what a driver observed.
 //!
 //! What each request wants, what a driver observed of it, and the steps that bring the second to the first: a PostgreSQL instance's databases
-//! and their roles, or every refusal of their folders (decisions 277, 278, 328 to 330, 337, 461 to 463, 550, and 551), a Valkey instance's
+//! and their roles, or every refusal of their folders (decisions 277, 278, 328 to 330, 337, 461 to 463, 550, 551, and 566), a Valkey instance's
 //! users (decisions 262, 279, 484, and 493), and a SeaweedFS instance's buckets and their identities (decisions 281 and 545).
 
 use core::iter;
@@ -16,16 +16,28 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use zirbana_types::{By, Field, Owner, Refusal, Subject};
 
+/// The `idle_in_transaction_session_timeout` each runtime role takes in its database, as `pg_db_role_setting` holds it (decision 566).
+pub const IDLE: &str = "1min";
+
 /// A database share a request wants.
 ///
-/// It holds its owner, its spelling inside PostgreSQL (decision 271), its extensions, and where its request states `structure` every file
-/// under its folder by its path inside the folder, as its caller read them.
+/// It holds its owner, its spelling inside PostgreSQL (decision 271), its extensions, where its request states `structure` every file under its
+/// folder by its path inside the folder, as its caller read them, and the replicas of the processes that reach it, each holding one pool of
+/// four connections (decision 306).
 #[derive(Debug, Clone, Copy)]
 pub struct Wanted<'wanted> {
     pub owner: &'wanted Owner,
     pub spelling: &'wanted str,
     pub extensions: &'wanted BTreeSet<String>,
     pub folder: Option<&'wanted BTreeMap<PathBuf, Vec<u8>>>,
+    pub replicas: u16,
+}
+
+/// What a driver observed of one PostgreSQL server: the bytes free on the volume of its data, and each share by spelling.
+#[derive(Debug, Clone, Default)]
+pub struct Server {
+    pub free: u64,
+    pub shares: BTreeMap<String, Observed>,
 }
 
 /// What a driver observed of one share: each of its roles `pg_roles` holds, by name, and its database where `pg_database` holds one.
@@ -48,8 +60,9 @@ pub enum Login {
 /// A share's database as a driver observed it.
 ///
 /// It holds its owner by `datdba`, the comment `shobj_description` reads, whether a relation no extension made sits in its schemas, its
-/// `pg_extension`, whether `PUBLIC` holds a privilege on it, and whether its runtime role holds what decisions 329 and 330 grant it from its
-/// migrator (decisions 277, 462, and 550).
+/// `pg_extension`, whether `PUBLIC` holds a privilege on it, whether its runtime role holds what decisions 329 and 330 grant it from its
+/// migrator (decisions 277, 462, and 550), and that role's bound where it holds a `CONNECTION LIMIT` and the database sets it a
+/// `temp_file_limit` beside the `idle_in_transaction_session_timeout` of `IDLE` (decision 566).
 #[derive(Debug, Clone, Default)]
 pub struct Database {
     pub owner: String,
@@ -58,6 +71,14 @@ pub struct Database {
     pub extensions: BTreeSet<String>,
     pub public: bool,
     pub granted: bool,
+    pub bound: Option<Bound>,
+}
+
+/// A runtime role's `CONNECTION LIMIT` and its `temp_file_limit` in kB, each in PostgreSQL's own `int4` (decision 566).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    pub connections: i32,
+    pub temp: i32,
 }
 
 /// One step of a database share.
@@ -80,6 +101,9 @@ pub enum Step {
     /// `REVOKE ALL ON DATABASE … FROM PUBLIC`, and for a migrator the runtime role's `CONNECT` and `TEMPORARY` and the default privileges of
     /// decision 330.
     Grant { database: String, owner: String },
+    /// `ALTER ROLE … CONNECTION LIMIT` of the runtime role of the database's name, and `ALTER ROLE … IN DATABASE … SET` of its
+    /// `idle_in_transaction_session_timeout` and its `temp_file_limit` there.
+    Bound { database: String, bound: Bound },
     /// `CREATE EXTENSION IF NOT EXISTS`.
     CreateExtension { database: String, name: String },
     /// The folder's `.sql` files in byte order of their names, in one transaction ending with `COMMENT ON DATABASE` of their hash.
@@ -90,23 +114,30 @@ pub enum Step {
 #[must_use]
 pub fn migrator(spelling: &str) -> String { format!("{spelling}_owner") }
 
-/// The steps of one instance's database shares over what was observed of each, or every refusal of their folders together.
+/// The steps of one instance's database shares over what was observed of its server, or every refusal of their folders together.
 ///
 /// `observed` holds each share by spelling, a spelling it lacks read as nothing observed. A share's steps run its roles, its database and its
-/// owner, its grants, its extensions, then its folder, each kind in byte order of its names, and a share `observed` holds and no request wants
-/// retires each role that can still log in. A folder's hash is the lowercase hex SHA-256 of its applied files, each name and each file's bytes
-/// behind its length as eight big-endian bytes, in byte order of names (decisions 363 and 462).
-pub fn planned(wanted: &[Wanted<'_>], observed: &BTreeMap<String, Observed>) -> Result<Vec<Step>, NEVec<Refusal>> {
-    let nothing = Observed::default();
-    let asked = wanted.iter().map(|share| share.spelling).collect::<BTreeSet<_>>();
+/// owner, its grants, its runtime role's bound, its extensions, then its folder, each kind in byte order of its names, and a share `observed`
+/// holds and no request wants retires each role that can still log in. A folder's hash is the lowercase hex SHA-256 of its applied files, each
+/// name and each file's bytes behind its length as eight big-endian bytes, in byte order of names (decisions 363 and 462).
+///
+/// Each asked runtime role takes a `CONNECTION LIMIT` of its replicas times four and two more, and one `temp_file_limit` per process, the
+/// largest power of two in kB whose product with the sum of those limits stays under half the free volume, capped at 2^30 under `INT_MAX`, so
+/// a volume whose free bytes moved by less than half between two plans leaves every bound held (decision 566).
+pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NEVec<Refusal>> {
+    let (Server { free, shares }, nothing) = (observed, Observed::default());
+    let limit = |replicas: u16| i32::from(replicas) * 4 + 2;
+    let connections = wanted.iter().map(|share| u64::from(limit(share.replicas).unsigned_abs())).sum::<u64>();
+    let temp = free.saturating_sub(1).checked_div(2048 * connections).and_then(u64::checked_ilog2).map_or(0, |power| 1 << power.min(30));
     let retired = |(role, login): (&String, &Login)| match login {
         Login::Passed | Login::Refused => Some(Step::Retire { role: role.clone() }),
         Login::Retired => None,
     };
     let (steps, refused) = wanted
         .iter()
-        .map(|&Wanted { owner, spelling, extensions, folder }| {
-            let (seen, migrator) = (observed.get(spelling).unwrap_or(&nothing), migrator(spelling));
+        .map(|&Wanted { owner, spelling, extensions, folder, replicas }| {
+            let (seen, migrator) = (shares.get(spelling).unwrap_or(&nothing), migrator(spelling));
+            let bound = Bound { connections: limit(replicas), temp };
             let refusal = |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by };
             let sql = folder.into_iter().flatten().filter(|(path, _)| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")));
             let (applied, unrun) = sql.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(path, bytes)| match (path.extension() == Some(OsStr::new("sql")), path.parent() == Some(Path::new(""))) {
@@ -148,15 +179,17 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &BTreeMap<String, Observed>) -> 
             });
             // A migrator no `structure` wants keeps no login (decision 551).
             let stray = seen.roles.get_key_value(&migrator).filter(|_| folder.is_none()).and_then(retired);
-            let held = seen.database.as_ref().map(|held| &held.extensions);
-            let created = extensions.iter().filter(|name| held.is_none_or(|held| !held.contains(*name))).map(|name| Step::CreateExtension { database: spelling.to_owned(), name: name.clone() });
+            let held = seen.database.as_ref();
+            let bounded = (held.and_then(|held| held.bound) != Some(bound)).then(|| Step::Bound { database: spelling.to_owned(), bound });
+            let created =
+                extensions.iter().filter(|name| held.is_none_or(|held| !held.extensions.contains(*name))).map(|name| Step::CreateExtension { database: spelling.to_owned(), name: name.clone() });
             let folded = hash.filter(|_| apply).map(|hash| Step::Apply { database: spelling.to_owned(), files: applied.clone(), hash });
             let refused = iter::chain(unrun, changed.then(|| refusal(Field::Structure, By::Changed))).collect::<Vec<_>>();
-            (roles.chain(stray).chain(database).chain(created).chain(folded).collect::<Vec<_>>(), refused)
+            (roles.chain(stray).chain(database).chain(bounded).chain(created).chain(folded).collect::<Vec<_>>(), refused)
         })
         .unzip::<_, _, Vec<_>, Vec<_>>();
-    let unasked = observed.iter().filter(|(spelling, _)| !asked.contains(spelling.as_str())).flat_map(|(_, seen)| seen.roles.iter().filter_map(retired));
-    let steps = steps.into_iter().flatten().chain(unasked).collect();
+    let unasked = shares.iter().filter(|(spelling, _)| wanted.iter().all(|share| share.spelling != spelling.as_str()));
+    let steps = steps.into_iter().flatten().chain(unasked.flat_map(|(_, seen)| seen.roles.iter().filter_map(retired))).collect();
     NEVec::try_from_vec(refused.into_iter().flatten().collect()).map_or(Ok(steps), Err)
 }
 

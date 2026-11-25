@@ -70,17 +70,19 @@ pub(crate) const DIGEST: &str = "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b
 /// A second digest of the same reference, after its tag moved.
 const MOVED: &str = "sha256:0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b";
 
-/// The hash of `small`, by hand:
-/// `printf '%s' '{"Env":["LOG=warn"],"HostConfig":{"LogConfig":{"Type":"local"}},"Image":"redis:8","StopTimeout":10}' | shasum -a 256`.
-const SMALL_HASH: &str = "823630984c60f1669a0d7674bb8047ebc91401ebd60dec1537efdd30322b129d";
+/// The hash of `small`, by hand, `LOG` the log config of `logs` in RFC 8785's order,
+/// `{"Config":{"labels":"zirbana.project,zirbana.name","max-file":"5","max-size":"50000000","tag":"{{.Name}}"},"Type":"json-file"}`:
+/// `printf '%s' '{"Env":["LOG=warn"],"HostConfig":{"LogConfig":LOG},"Image":"redis:8","StopTimeout":10}' | shasum -a 256`.
+const SMALL_HASH: &str = "ea8cec3b275c00b9e53d2f060dfa269033ea57f34ea5b72203e7057908bff249";
 
 /// Docker's name for the container `search` of backend `tools`.
 const SEARCH: &str = "zirbana.tools.local.search";
 
 /// The hash of the bare `search` of backend `tools` on Linux, by hand, over its RFC 8785 bytes with its labels and restart policy cleared:
-/// `printf '%s' '{"HostConfig":{"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local"},' \
-///   '"Image":"<image>","NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopTimeout":10}' | shasum -a 256`.
-const BARE_LINUX_HASH: &str = "feca0cf89b3245e27489745d408b576d80a2c2bba245f3d13790a60e7656a161";
+/// `printf '%s' '{"HostConfig":{"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":LOG,"NetworkMode":"zirbana.tools.local"},' \
+///   '"Image":"<image>","NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopTimeout":10}' | shasum -a 256`, `LOG` as
+/// `SMALL_HASH` writes it.
+const BARE_LINUX_HASH: &str = "c96c1bd3e2dc5930b5217fa03ce20d116cb47a4abfdcf9a90a08636216ae3b19";
 
 /// The container `search` of backend `tools`, expiring two days after it is made.
 const EXPIRING: &str = r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d"}}}"#;
@@ -152,8 +154,13 @@ fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> {
 /// The value of one label a body carries.
 fn label<'body>(body: &'body ContainerCreateBody, key: &str) -> Option<&'body str> { body.labels.as_ref()?.get(key).map(String::as_str) }
 
-/// Docker's `local` log driver, which every create body states (decision 211).
-pub(crate) fn logs() -> HostConfigLogConfig { HostConfigLogConfig { typ: Some("local".to_owned()), config: None } }
+/// Docker's `json-file` driver, which every create body states (decisions 211 and 581): rotated at 50 MB, the size a daemon's log rotates at
+/// unless stated, keeping five files, as `tend` keeps `<name>.log` and four more of a daemon's, each line tagged with the container's name and
+/// carrying its `zirbana.project` and `zirbana.name` labels, by which a Collector keeps its backend's records.
+pub(crate) fn logs() -> HostConfigLogConfig {
+    let options = [("max-size", "50000000"), ("max-file", "5"), ("tag", "{{.Name}}"), ("labels", "zirbana.project,zirbana.name")];
+    HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(labels(options)) }
+}
 
 /// A health check of `CMD` and these words, under decision 221's interval, timeout, retries, and start interval, waiting `start_period` nanoseconds.
 fn check(words: &[&str], start_period: i64) -> HealthConfig {
@@ -305,7 +312,8 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
 #[case::empty(ContainerCreateBody::default(), "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")]
 // Labels, restart policy, and memory cleared, keys in UTF-16 order, `HostConfig` before `Image`.
 #[case::small(small(), SMALL_HASH)]
-// printf '%s' '{"Env":["MOTD=é <b>"],"Healthcheck":{"StartPeriod":60000000000,"Test":["CMD","true"]},"HostConfig":{"LogConfig":{"Type":"local"}},"Image":"search:2"}' | shasum -a 256
+// printf '%s' '{"Env":["MOTD=é <b>"],"Healthcheck":{"StartPeriod":60000000000,"Test":["CMD","true"]},"HostConfig":{"LogConfig":LOG},"Image":"search:2"}' | shasum -a 256,
+// `LOG` as `SMALL_HASH` writes it
 #[case::nested_keys_sorted_integers_whole_and_text_unescaped(
     ContainerCreateBody {
         image: Some("search:2".to_owned()),
@@ -321,7 +329,7 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
         }),
         ..ContainerCreateBody::default()
     },
-    "1e0806621359ec50981ea4d667e9c0d1a0a4a63e9c8989cc6f8464122526a3b7"
+    "947ebaeaa064da6ff5f623232c387b583540fdd30af6ac5303b2b71312d4e234"
 )]
 // U+1F600 is 0xD83D 0xDE00 in UTF-16 and sorts before U+E000, which UTF-8 bytes sort first (5d391da2... in that order):
 // printf '%s' '{"HostConfig":{"LogConfig":{"Config":{"😀":"b","":"a"},"Type":"local"}}}' | shasum -a 256
@@ -398,8 +406,8 @@ fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes(#[c
 #[case::user(ContainerCreateBody { user: Some("1001".to_owned()), ..small() })]
 #[case::working_folder(ContainerCreateBody { working_dir: Some("/srv/app".to_owned()), ..small() })]
 #[case::networking(ContainerCreateBody { networking_config: Some(aliased("zirbana.tools.local", "cache")), ..small() })]
-#[case::log_driver(hosted(|host| HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("json-file".to_owned()), config: None }), ..host }))]
-#[case::log_options(hosted(|host| HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: Some(labels([("max-size", "10m")])) }), ..host }))]
+#[case::log_driver(hosted(|host| HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), ..logs() }), ..host }))]
+#[case::log_options(hosted(|host| HostConfig { log_config: Some(HostConfigLogConfig { config: Some(labels([("max-size", "10m"), ("max-file", "5"), ("tag", "{{.Name}}")])), ..logs() }), ..host }))]
 #[case::extra_host(hosted(|host| HostConfig { extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_owned()]), ..host }))]
 #[case::network_mode(hosted(|host| HostConfig { network_mode: Some("zirbana.tools.local".to_owned()), ..host }))]
 #[case::privileged(hosted(|host| HostConfig { privileged: Some(true), ..host }))]
@@ -509,7 +517,7 @@ fn resource_docker_fixes_at_create_sits_in_the_hash_and_a_held_one_changes_no_pl
 fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     // `BARE_LINUX_HASH` with no `ExtraHosts` on a Mac.
     let (hash, extra_hosts) = match system {
-        Os::Macos => ("479ce70a20b23890c70d4f861bfe1f62a820534c0cd07a339f0ff505f442184c", None),
+        Os::Macos => ("f414c7b3b05883895eda43d525c0c6f206ef9d1866282b8204512a93a0e50374", None),
         Os::Linux => (BARE_LINUX_HASH, Some(vec!["host.docker.internal:host-gateway".to_owned()])),
     };
     let want = Wanted {
@@ -533,7 +541,7 @@ fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[v
         uploads: Vec::new(),
         routes: nev![Route::Registry("<image>".to_owned())],
     };
-    // DESIGN 08.2 rows 02 and 05, [211] to [214], [217], [220], [256], [377] to [381], [392], and [405]: Docker's `local` log driver, `unless-stopped`
+    // DESIGN 08.2 rows 02 and 05, [211] to [214], [217], [220], [256], [377] to [381], [392], [405], and [581]: Docker's `json-file` driver, `unless-stopped`
     // with no count, 10 seconds and the image's signal, the alias Colima gives on a Mac and the engine on Linux, started, no health check and no helper,
     // and no field past these.
     assert_eq!(wanted_of(&golden(include_str!("../fixtures/local-bare/document.json"))?, system, DIGEST, None)?, want, "on {system:?}");
@@ -544,10 +552,10 @@ fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[v
 fn full_container_reaches_docker_as_it_states() -> Result<(), Failure> {
     // printf '%s' '{"Cmd":["search","--serve"],"Env":["CACHE=off","LOG=warn"],"Healthcheck":{"Interval":30000000000,"Retries":3,' \
     //   '"StartInterval":1000000000,"StartPeriod":30000000000,"Test":["CMD","search","--check"],"Timeout":5000000000},' \
-    //   '"HostConfig":{"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local"},' \
+    //   '"HostConfig":{"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":LOG,"NetworkMode":"zirbana.tools.local"},' \
     //   '"Image":"<image>","NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["search"]}}},"StopSignal":"SIGINT","StopTimeout":2}' \
-    //   | shasum -a 256
-    let hash = "709af92076f59a77c6e97916c5eddfb66528e552d9f7a63127d88700d0bd5c1e";
+    //   | shasum -a 256, `LOG` as `SMALL_HASH` writes it
+    let hash = "1837951700c5d9e378adf65daffb5f436da242135a340d761000be054f77cede";
     let want = Wanted {
         name: SEARCH.to_owned(),
         body: ContainerCreateBody {

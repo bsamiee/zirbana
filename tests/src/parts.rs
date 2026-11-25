@@ -143,8 +143,9 @@ fn check(words: &[&str]) -> HealthConfig {
     HealthConfig { test, interval: Some(30_000_000_000), timeout: Some(5_000_000_000), retries: Some(3), start_period: Some(60_000_000_000), start_interval: Some(1_000_000_000) }
 }
 
-/// A part's host config on Linux: removed at its stop and never restarted (section 08.2 row 08 of kept things, decision 112), Docker's `local`
-/// log driver, its backend's network, the host's gateway, its volume, and its one published port.
+/// A part's host config on Linux: removed at its stop and never restarted (section 08.2 row 08 of kept things, decision 112), Docker's
+/// `json-file` driver of `docker::logs`, its log config written `LOG` in each hash below as `SMALL_HASH` writes it (decision 581), its
+/// backend's network, the host's gateway, its volume, and its one published port.
 fn hosted(mounts: Option<Vec<Mount>>, port_bindings: HashMap<String, Option<Vec<PortBinding>>>) -> HostConfig {
     HostConfig {
         restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: Some(0) }),
@@ -186,11 +187,11 @@ fn postgresql_server_reaches_docker_with_its_password_its_volume_and_its_kept_po
     //   '"auto_explain.log_min_duration=1s"],' \
     //   '"Env":["POSTGRES_PASSWORD=k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0"],"ExposedPorts":{"5432/tcp":{}},"Healthcheck":{"Interval":30000000000,"Retries":3,' \
     //   '"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","pg_isready","--host=127.0.0.1","--port=5432"],"Timeout":5000000000},' \
-    //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
+    //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":LOG,' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.postgres","Target":"/var/lib/postgresql","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
     //   '"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}},"Image":"sha256:c7182c9e…4d56",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["postgres"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "539c49aa5875af3208f4f639591aeed5ae2b6c741a85d98ccfcbe1145e30963e";
+    let hash = "2d6fe3d683fb23b223dcabe876004b3cf6a1efc26d6a5cf0b761a9b47b07d46a";
     let want = Wanted {
         name: "zirbana.tools.local.postgres".to_owned(),
         body: ContainerCreateBody {
@@ -249,11 +250,11 @@ fn part_on_a_platform_the_pin_builds_no_image_of_is_refused_naming_it() -> Resul
 #[test]
 fn pgbouncer_runs_beside_its_server_as_postgres_on_its_own_kept_port() -> Result<(), Failure> {
     // printf '%s' '{"Cmd":["pgbouncer","/etc/pgbouncer/pgbouncer.ini"],"ExposedPorts":{"6432/tcp":{}},"HostConfig":{"AutoRemove":true,' \
-    //   '"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},"NetworkMode":"zirbana.tools.local",' \
+    //   '"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":LOG,"NetworkMode":"zirbana.tools.local",' \
     //   '"PortBindings":{"6432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49154"}]}},"Image":"sha256:c7182c9e…4d56",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["postgres-pgbouncer"]}}},"StopTimeout":10,"User":"postgres"}' \
     //   | shasum -a 256
-    let hash = "a03cfb87c980fe29a7f8b9a22c7bc56a6de836e37cf96bb002f5c6f948bfa939";
+    let hash = "0f948af501014652fefa947367c73a1dc23295f5b2581bc5996458fbe5a8a289";
     let body = ContainerCreateBody {
         image: Some(POSTGRES.to_owned()),
         cmd: Some(vec!["pgbouncer".to_owned(), "/etc/pgbouncer/pgbouncer.ini".to_owned()]),
@@ -299,11 +300,11 @@ fn valkey_cache_reaches_docker_with_its_acl_file_and_its_kept_port() -> Result<(
     // printf '%s' '{"Cmd":["valkey-server","--aclfile","/data/users.acl","--dir","/data","--maxmemory","512mb","--maxmemory-policy","allkeys-lru",' \
     //   '"--save","","--appendonly","no"],"Env":["VALKEYCLI_AUTH=k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0"],"ExposedPorts":{"6379/tcp":{}},' \
     //   '"Healthcheck":{"Interval":30000000000,"Retries":3,"StartInterval":1000000000,"StartPeriod":60000000000,"Test":["CMD","valkey-cli","-e","ping"],' \
-    //   '"Timeout":5000000000},"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
+    //   '"Timeout":5000000000},"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":LOG,' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.valkey-cache","Target":"/data","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
     //   '"PortBindings":{"6379/tcp":[{"HostIp":"127.0.0.1","HostPort":"49155"}]}},"Image":"ghcr.io/valkey-io/valkey:9.2.0@sha256:1c2b25b0…4056",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["valkey-cache"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "6e9255ae6da8b55a23e9e7f1599f1fe8765537cbb2280e69a7d1b41d7c3d04e7";
+    let hash = "2a759fac7e68e4fce2db5e28aa80e0bec2ca6966368b395400dbdd5934ac7e86";
     // The default user under `printf '%s' "$PASSWORD" | shasum -a 256`, owned by `valkey` of the image, uid and gid 999 (decisions 262 and 452).
     let acl = "user default on #9f0a4b7e543c9cafd85b719bf7a989310a2902053ea6c7fcdad4600143cabede ~* &* +@all\n";
     let cmd = ["valkey-server", "--aclfile", "/data/users.acl", "--dir", "/data", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"];
@@ -342,11 +343,11 @@ fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_n
     //   '"-s3.autoCreateBucket=false","-s3.iam.readOnly=false","-s3.allowedOrigins=","-s3.port=8333"],' \
     //   '"Env":["AWS_ACCESS_KEY_ID=AK7m2Qx9Zr4Vt1Lp8Wc3Nb6Hd5Fs0Gy",' \
     //   '"AWS_SECRET_ACCESS_KEY=Sk1n6Bm3Vc8Xz0Lk5Jh2Gf7Dd4Sa9Qw","WEED_S3_SSE_KEK=3f9a0c47…2e08"],"ExposedPorts":{"8333/tcp":{}},' \
-    //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":{"Type":"local"},' \
+    //   '"HostConfig":{"AutoRemove":true,"ExtraHosts":["host.docker.internal:host-gateway"],"LogConfig":LOG,' \
     //   '"Mounts":[{"Source":"zirbana.tools.local.seaweedfs","Target":"/data","Type":"volume"}],"NetworkMode":"zirbana.tools.local",' \
     //   '"PortBindings":{"8333/tcp":[{"HostIp":"127.0.0.1","HostPort":"49160"}]}},"Image":"ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aea…42b9",' \
     //   '"NetworkingConfig":{"EndpointsConfig":{"zirbana.tools.local":{"Aliases":["seaweedfs"]}}},"StopTimeout":10}' | shasum -a 256
-    let hash = "285d0d6e2dc4a525327d62164d302001a084802cf1d025394cbd47f8e5b55bdf";
+    let hash = "2975a539c54a7649d96006bfdde0a6086d19c9741ce9999f452765cd97783d57";
     let cmd = [
         "server",
         "-ip=127.0.0.1",
@@ -434,8 +435,8 @@ fn container_port_the_store_kept_no_loopback_port_for_refuses_the_part(
 
 #[rstest]
 // The body of `valkey_cache_reaches_docker_with_its_acl_file_and_its_kept_port` with each `HostPort`, under `shasum -a 256`.
-#[case::first(49155, "6e9255ae6da8b55a23e9e7f1599f1fe8765537cbb2280e69a7d1b41d7c3d04e7")]
-#[case::next(49156, "81c1c107f0e06642c1b492e08fe5b74b0c91b65267c76a774647b24110779726")]
+#[case::first(49155, "2a759fac7e68e4fce2db5e28aa80e0bec2ca6966368b395400dbdd5934ac7e86")]
+#[case::next(49156, "661b8f031e26624aab6e95d7c379cb62cbb05346bb40d89404f6944d592c914d")]
 fn kept_port_reaches_the_config_hash(#[case] port: u16, #[case] hash: &str) -> Result<(), Failure> {
     let part = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, port)], &[])?;
     // Gap 04.5[04] of the plan: the hash covers `HostPort`, since the store keeps the port and a later create sends the same body (decision 360).
@@ -613,22 +614,22 @@ fn declared_containers_and_parts_are_planned_alike_in_one_plan() -> Result<(), F
 }
 
 #[rstest]
-#[case::neither_held(&[], &["valkey-cache", "valkey-stream"])]
-#[case::the_caches_held(&["valkey-cache"], &["valkey-stream"])]
+#[case::neither_held(&[], &["valkey-cache", "valkey-key-value"])]
+#[case::the_caches_held(&["valkey-cache"], &["valkey-key-value"])]
 fn each_part_takes_the_volume_docker_lacks_of_its_own(#[case] held: &[&str], #[case] made: &[&str]) -> Result<(), Failure> {
     let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
-    let stream = planned_part(Category::Stream, Member::Valkey, "valkey-stream", &[(6379, 49156)], &[])?;
+    let kept = planned_part(Category::KeyValue, Member::Valkey, "valkey-key-value", &[(6379, 49156)], &[])?;
     let volumes = held.iter().map(|instance| held_volume(instance)).collect::<Vec<_>>();
     let want = Steps {
         prepared: iter::once(pulled(VALKEY, digest(VALKEY))).chain(made.iter().map(|instance| volume(instance))).collect(),
-        wanted: vec![Change::Create(cache.server.clone()), Change::Create(stream.server.clone())],
+        wanted: vec![Change::Create(cache.server.clone()), Change::Create(kept.server.clone())],
         ..Steps::default()
     };
     // DESIGN [270] and [457]: a volume of each part's own, made where Docker holds none of its name, whichever other it holds; [217]: two parts of
     // one image at one digest take one pull.
     // Two parts outgrow the array clippy allows on the stack, so a vector holds them.
-    let parts = vec![cache, stream];
-    assert_eq!(steps(&[], &parts, &[], &[listed()], &volumes)?, want, "the cache and the stream, volumes held: {held:?}");
+    let parts = vec![cache, kept];
+    assert_eq!(steps(&[], &parts, &[], &[listed()], &volumes)?, want, "the cache and the kept key-value data, volumes held: {held:?}");
     Ok(())
 }
 
