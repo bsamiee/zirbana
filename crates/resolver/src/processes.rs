@@ -5,9 +5,9 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::NEBTreeSet;
+use nonempty_collections::{NEBTreeMap, NEBTreeSet};
 use zirbana_catalog::{Category, interface};
-use zirbana_document::{App, Container, Document, Environment, Route, Target, Zone};
+use zirbana_document::{App, Container, Document, Environment, Process, Route, Target, Zone};
 use zirbana_types::Supervisor::Docker;
 use zirbana_types::{By, Field, Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Start, Subject, grouped};
 
@@ -19,28 +19,15 @@ use crate::{Keep, keep, runs, split};
 #[derive(Debug, PartialEq, Eq)]
 pub struct Run {
     pub process: ProcessReference,
-    pub on: BTreeMap<Id<{ Kind::Machine }>, NonZero<u16>>,
+    pub on: NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>,
     pub keep: Keep,
 }
 
-/// Each process of the apps an environment runs, each route it states or derives, and each refusal of either.
-///
-/// A route is derived for an app with one process that has a port under an account of one zone, where no stated route answers its zone's apex
-/// (decision 176, SHAPE 03.5), and answers one address of its backend, as check holds a stated one to (decision 161): two derived at one address,
-/// or one whose zone and subdomain another environment routes, are refused as that address by each environment that routes it. A process, the
-/// implied `web` of an app of no processes among them (decision 372), runs on the machines its place rows name or on the one `machine` lands it
-/// on, kept as an app process is (DESIGN 08.2 kept thing 06), and a routed one on two machines is refused (decision 40). Its `replicas`, one where
-/// it states none, is a total: each machine takes that total divided by their count, and the first by name one more for the remainder, so
-/// fewer replicas than machines are refused (decision 527).
-///
-/// # Errors
-/// A refusal of the implied process's name.
-pub(crate) fn processes(
-    document: &Document,
-    environment: &Environment,
-    here: &[&App],
-    machine: impl Fn(Option<&Id<{ Kind::Machine }>>) -> Result<Id<{ Kind::Machine }>, Option<(Field, By)>>,
-) -> Result<(Vec<Run>, Vec<Route>, Vec<Refusal>), Refusal> {
+/// Each route of a named environment, those it states and one derived for an app with one process that has a port under an account of one
+/// zone, where no stated route answers its zone's apex (decision 176, SHAPE 03.5), beside each address a derived one shares: a derived route
+/// answers one address of its backend, as check holds a stated one to (decision 161), so two derived at one address, or one whose zone and
+/// subdomain another environment routes, are refused as that address by each environment that routes it.
+pub(crate) fn routes(document: &Document, environment: &Environment) -> (Vec<Route>, impl Iterator<Item = Refusal>) {
     let Document { schema: _, backend: _, account, local: _, apps, environments } = document;
     let within = Subject::from(&environment.id);
     let zones = account.iter().flat_map(|account| account.zones.iter().map(|Zone::Cloudflare(zone)| &zone.id)).collect::<Vec<_>>();
@@ -58,36 +45,52 @@ pub(crate) fn processes(
         let records = iter::chain(other.routes.iter().map(record), derive(other).iter().map(record)).collect::<BTreeSet<_>>();
         records.into_iter().map(|held| (held, [Subject::from(&other.id)]))
     });
-    let addresses = grouped::<_, _, Vec<_>>(derived.iter().map(|route| (record(route), [within.clone()])).chain(others)).into_iter();
-    let clashes = addresses.filter(|(_, by)| by.len() > 1 && by.contains(&within));
+    let addresses = grouped::<_, _, Vec<_>>(derived.iter().map(|route| (record(route), [within.clone()])).chain(others));
+    let clashes = addresses.into_iter().filter(move |(_, by)| by.len() > 1 && by.contains(&within));
     let clashes = clashes.filter_map(|(subject, by)| NEBTreeSet::try_from_set(by.into_iter().collect()).map(|by| Refusal::Duplicate { subject, by }));
-    let routes = environment.routes.iter().cloned().chain(derived).collect::<Vec<_>>();
-    let web = Name::try_new("web")?;
+    (environment.routes.iter().cloned().chain(derived).collect(), clashes)
+}
+
+/// Each process of the apps an environment runs, the implied `web` of an app of no processes among them (decision 372), on the machines its
+/// place rows name or on the one `machine` lands it on, kept as an app process is (DESIGN 08.2 kept thing 06), beside each refusal of it.
+///
+/// A process one of `routes` reaches on two machines is refused (decision 40). Its `replicas` is a total: each machine takes that total
+/// divided by their count, and the first by name one more for the remainder, so fewer replicas than machines are refused, and one that states
+/// none runs one on each, so a place row added needs no edit of its app (decision 527 as drafted row [new-3] amends it).
+///
+/// # Errors
+/// A refusal of the implied process's name.
+pub(crate) fn processes(
+    environment: &Environment,
+    here: &[&App],
+    routes: &[Route],
+    machine: impl Fn(Option<&Id<{ Kind::Machine }>>) -> Result<Id<{ Kind::Machine }>, Option<(Field, By)>>,
+) -> Result<(Vec<Run>, Vec<Refusal>), Refusal> {
+    let (web, implied) = (Name::try_new("web")?, Process { .. });
     let rows = here.iter().flat_map(|app| {
-        let bare = app.processes.is_empty().then(|| (web.clone(), None, NonZero::<u16>::MIN, zirbana_types::Keep::default()));
-        let declared = app.processes.iter().map(|(name, process)| (name.clone(), process.port, process.replicas.unwrap_or(NonZero::<u16>::MIN), process.keep.clone()));
-        iter::chain(bare, declared).map(|(process, port, replicas, stated)| (ProcessReference { app: app.id.clone(), process }, port, replicas, stated))
+        let bare = app.processes.is_empty().then_some((&web, &implied));
+        iter::chain(bare, &app.processes).map(|(process, stated)| (ProcessReference { app: app.id.clone(), process: process.clone() }, stated))
     });
-    let processes = rows.map(|(reference, port, replicas, stated)| {
-        let keep = keep(stated, Start::Boot, Restart::Always);
-        let placed = environment.place.iter().filter(|row| row.process == reference).map(|row| row.machine.clone()).collect::<BTreeSet<_>>();
-        let on = if placed.is_empty() { machine(None).map(|on| BTreeSet::from([on])) } else { Ok(placed) };
+    let processes = rows.map(|(reference, Process { entry: _, port, replicas, keep: stated })| {
+        let keep = keep(stated.clone(), Start::Boot, Restart::Always);
+        let placed = environment.place.iter().filter(|row| row.process == reference).map(|row| row.machine.clone()).collect();
+        let on = NEBTreeSet::try_from_set(placed).map_or_else(|| machine(None).map(NEBTreeSet::new), Ok);
         let (on, unplaced) = on.map_or_else(|fault| (None, fault), |on| (Some(on), None));
-        let reached = on.as_ref().is_some_and(|on| on.len() > 1) && routes.iter().any(|route| matches!(&route.target, Target::Process(target) if *target == reference));
-        // A machine past the remainder takes none where the replicas are fewer than the machines, as each does past a `u16` of machines.
+        let scattered = on.as_ref().is_some_and(|on| on.len().get() > 1) && routes.iter().any(|route| matches!(&route.target, Target::Process(target) if *target == reference));
+        // A machine past the remainder takes none, refused as fewer, where the replicas stated are fewer than the machines.
         let spread = on.map(|on| {
-            let count = u16::try_from(on.len()).ok()?;
-            let (each, more) = (replicas.get() / count, replicas.get() % count);
-            iter::zip(on, 0..).map(|(at, index)| NonZero::new(each + u16::from(index < more)).map(|taken| (at, taken))).collect::<Option<BTreeMap<_, _>>>()
+            let total = replicas.map_or(on.len(), NonZero::from);
+            let (each, more) = (total.get() / on.len(), total.get() % on.len());
+            let counts = iter::zip(on, 0..).map(|(at, index)| Some((at, NonZero::new(each + usize::from(index < more))?)));
+            counts.collect::<Option<BTreeMap<_, _>>>().and_then(NEBTreeMap::try_from_map)
         });
         let fewer = matches!(spread, Some(None)).then_some((Field::Replicas, By::Fewer));
-        let faults = unhonored_by(Docker, &keep, port).chain(reached.then_some((Field::Place, By::Routed))).chain(unplaced).chain(fewer);
+        let faults = unhonored_by(Docker, &keep, *port).chain(scattered.then_some((Field::Place, By::Routed))).chain(unplaced).chain(fewer);
         let subject = Subject::Process(reference.clone());
         let refused = faults.map(|(field, by)| Refusal::Unhonored { subject: subject.clone(), field, by }).collect();
         (spread.flatten().map(|counts| Run { process: reference, on: counts, keep }), refused)
     });
-    let (processes, running) = split(processes);
-    Ok((processes, routes, clashes.chain(running).collect()))
+    Ok(split(processes))
 }
 
 /// The reverse proxy instance of its category's member on each machine a route lands on, its target's, and on no other (decision 529), kept as

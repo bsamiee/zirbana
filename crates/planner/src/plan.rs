@@ -4,6 +4,7 @@
 //! timer that runs it, the containers on its Docker, and the daemons under its supervisor (decisions 399, 424, 425, and 488). A plan of a named
 //! environment holds what the resolver placed and where each thing runs, since no driver reaches a machine before the machine step.
 
+use core::num::NonZero;
 use core::{fmt, iter};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -104,14 +105,18 @@ impl From<&supervisor::Act> for Act {
     }
 }
 
-/// What a row says of its thing: the change a plan of `local` makes, or where a placed thing runs, on machines or at a vendor.
+/// What a row says of its thing: the change a plan of `local` makes, or where a placed thing runs, on its machine, as a process's replicas on
+/// each of its machines (decision 527), or at a vendor.
 #[derive(Debug, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 enum Said<'plan> {
     #[display("{_0}")]
     Change(Act),
-    #[display("on {}", _0.iter().format(", "))]
-    On(Vec<&'plan str>),
+    #[display("on {_0}")]
+    On(&'plan str),
+    #[serde(rename = "on")]
+    #[display("on {}", _0.iter().format_with(", ", |(machine, replicas), line| line(&format_args!("{machine} ({replicas})"))))]
+    Spread(BTreeMap<&'plan str, NonZero<usize>>),
     #[display("at {_0}")]
     At(String),
 }
@@ -165,14 +170,14 @@ impl Plan {
                 Rows::Local { guest, restarted, engine, containers, daemons: daemons.collect() }
             }
             Self::Placed(Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }) => {
-                let containers = containers.iter().map(|container| row(Thing::Container, container.id.name.as_ref(), Said::On(vec![container.on.name.as_ref()])));
-                let daemons = daemons.iter().map(|daemon| row(Thing::Daemon, daemon.id.name.as_ref(), Said::On(vec![daemon.on.name.as_ref()])));
+                let containers = containers.iter().map(|container| row(Thing::Container, container.id.name.as_ref(), Said::On(container.on.name.as_ref())));
+                let daemons = daemons.iter().map(|daemon| row(Thing::Daemon, daemon.id.name.as_ref(), Said::On(daemon.on.name.as_ref())));
                 // A writer's instance is named by its identity, and a derived one by its category.
                 let instances = instances.iter().map(|instance| {
                     let Placed { id, form } = &instance.placed;
                     let name = id.as_ref().map_or_else(|| Cow::Owned(instance.category.to_string()), |id| Cow::Borrowed(id.name.as_ref()));
                     let said = match form {
-                        Form::Machine { member: _, on, keep: _ } => Said::On(vec![on.name.as_ref()]),
+                        Form::Machine { member: _, on, keep: _ } => Said::On(on.name.as_ref()),
                         Form::Vendor(vendor) => Said::At(vendor.to_string()),
                     };
                     Row { thing: Thing::Instance, name, said }
@@ -180,7 +185,7 @@ impl Plan {
                 let processes = processes.iter().map(|Run { process, on, keep: _ }| Row {
                     thing: Thing::Process,
                     name: Cow::Owned(format!("{}.{}", process.app.name, process.process)),
-                    said: Said::On(on.keys().map(|machine| machine.name.as_ref()).collect()),
+                    said: Said::Spread(on.iter().map(|(machine, replicas)| (machine.name.as_ref(), *replicas)).collect()),
                 });
                 // No order of the resolver's is stated, so the rows take the order of their things, then of their names.
                 let mut placed = containers.chain(daemons).chain(instances).chain(processes).collect::<Vec<_>>();

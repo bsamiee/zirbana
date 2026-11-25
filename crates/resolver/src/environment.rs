@@ -4,13 +4,12 @@ use core::iter;
 use std::collections::BTreeSet;
 
 use nonempty_collections::{NEVec, nev};
-use zirbana_catalog::Category;
 use zirbana_document::{Document, Environment, Route, Scheduling, Scope};
 use zirbana_types::Supervisor::Systemd;
 use zirbana_types::{By, Field, Id, Kind, Refusal, Subject};
 
 use crate::parts::{Form, Placed, collided, instances, requested};
-use crate::processes::{Run, processes, proxies};
+use crate::processes::{Run, processes, proxies, routes};
 use crate::rules::kept;
 use crate::{Resources, membered, offered, runs};
 
@@ -32,16 +31,12 @@ pub struct Placement {
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
     let within = Subject::from(&environment.id);
     let (several, cluster) = (environment.machines.len() > 1, environment.scheduling == Some(Scheduling::Cluster));
-    // Two forms or two members of one category, one refusal per field, however many repeat (decision 164).
-    let twice = |mut categories: &mut dyn Iterator<Item = Category>| {
-        let mut seen = BTreeSet::new();
-        !Iterator::all(&mut categories, |category| seen.insert(category))
-    };
+    // Two forms or two members of one category, where their categories are fewer than they are, one refusal per field (decision 164).
     let rules = [
         (cluster && several && environment.servers.is_none(), Field::Servers, By::Several),
         (!cluster && several && environment.on.is_none(), Field::On, By::Several),
-        (twice(&mut environment.forms.iter().copied().map(offered)), Field::Forms, By::Twice),
-        (twice(&mut environment.members.iter().map(|stated| membered(*stated).0)), Field::Members, By::Twice),
+        (environment.forms.iter().map(|form| offered(*form)).collect::<BTreeSet<_>>().len() < environment.forms.len(), Field::Forms, By::Twice),
+        (environment.members.iter().map(|stated| membered(*stated).0).collect::<BTreeSet<_>>().len() < environment.members.len(), Field::Members, By::Twice),
     ];
     let broken = rules.into_iter().filter(|(broken, _, _)| *broken).map(|(_, field, by)| Refusal::Unhonored { subject: within.clone(), field, by });
     let here = runs(&document.apps, environment);
@@ -61,7 +56,8 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let machine = |stated: Option<&Id<{ Kind::Machine }>>| stated.or(implied).cloned().ok_or_else(|| (!several).then_some((Field::Machines, By::NoMachine)));
     let (containers, daemons, kept) = kept(&environment.containers, &environment.daemons, Systemd, Scope::System, machine);
     let (instances, placing) = instances(document, environment, &here, shares, machine);
-    let (processes, routes, running) = processes(document, environment, &here, machine).map_err(|refusal| nev![refusal])?;
+    let (routes, clashes) = routes(document, environment);
+    let (processes, running) = processes(environment, &here, &routes, machine).map_err(|refusal| nev![refusal])?;
     // Parts and processes on two machines reach each other over the account's private network, refused with none (decision 44).
     let parts = instances.iter().filter_map(|instance| match &instance.placed.form {
         Form::Machine { member: _, on, keep: _ } => Some(on),
@@ -71,7 +67,7 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let unjoined = machines.len() > 1 && document.account.as_ref().is_none_or(|account| account.network.is_none());
     let unjoined = unjoined.then(|| Refusal::Unhonored { subject: within.clone(), field: Field::Machines, by: By::NoNetwork });
     let collided = collided(&instances, &processes, &here);
-    let refused = broken.chain(kept).chain(requested).chain(placing).chain(running).chain(unjoined).chain(collided).collect();
+    let refused = broken.chain(kept).chain(requested).chain(placing).chain(clashes).chain(running).chain(unjoined).chain(collided).collect();
     let instances = iter::chain(instances, proxies(&routes, &processes, &containers)).collect();
     NEVec::try_from_vec(refused).map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes }), Err)
 }

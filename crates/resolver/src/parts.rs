@@ -4,7 +4,7 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::NEBTreeSet;
+use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
 use zirbana_catalog::{Category, MAX_IDENTIFIER_LENGTH, Member, UNINSTALLABLE, interface, major, ports};
 use zirbana_document::{App, Bucket, Document, Environment, Hosting, Part, Queue, Request, Serve, Zone};
 use zirbana_types::Supervisor::Docker;

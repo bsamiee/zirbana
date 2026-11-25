@@ -17,9 +17,10 @@
 //! steps, or the line `containers: planned once Docker answers`, then one line per change of the daemons, each `<thing> <name>: <change>`, and a
 //! change left as it is prints `unchanged`. JSON holds the same rows under `guest`, `restarted`, `engine`, `containers`, and `daemons`, each row an object of
 //! `thing`, `name`, and `change`, and `null` for a guest of no Mac and for containers no plan reached. A placed environment
-//! prints one line per thing, `<thing> <name>: on <machine>, ...` or `<thing> <name>: at <form>`, a writer's instance by its name and a derived
-//! one by its category, a process as `<app>.<process>`, in the order of things, then of names, and JSON holds the rows under `placed`, each with
-//! `on` or `at` in place of `change`.
+//! prints one line per thing, `<thing> <name>: on <machine>`, a process's `on <machine> (<replicas>), ...` over each machine it runs on, or
+//! `<thing> <name>: at <form>`, a writer's instance by its name and a derived one by its category, a process as `<app>.<process>`, in the order
+//! of things, then of names, and JSON holds the rows under `placed`, each with `on` or `at` in place of `change`, a process's `on` an object of
+//! each machine's replicas.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -229,20 +230,22 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
     Ok(())
 }
 
-/// Each thing a named environment runs, on the machine its field, its environment's `on`, or its instance row names, and a bucket at the vendor
-/// form `forms` names, as one line each (decision 490).
+/// Each thing a named environment runs, on the machine its field, its environment's `on`, or its instance row names, a bucket at the vendor form
+/// `forms` names, the reverse proxy where the derived route lands (decision 529), and each process on each machine with its replicas there, the
+/// total of `work` over its two place rows (decision 527), as one line each (decision 490).
 #[test]
 fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(
         r#"{{"schema":"{}","backend":"studio","account":{{"secrets":{{"doppler.project":{{"name":"studio"}}}},"store":{{"backblaze.b2":{{"bucket":"studio-state"}}}},"network":"tailscale.tailnet",
         "zones":[{{"cloudflare.zone":{{"id":"zone:example.com"}}}}]}},
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"files":{{"bucket":{{}}}}}},
-        "processes":{{"web":{{"port":3000}},"work":{{}}}}}}],
+        "processes":{{"web":{{"port":3000}},"work":{{"replicas":3}}}}}}],
         "environments":[{{"id":"environment:production","on":"machine:web","forms":["cloudflare.r2"],
         "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
         "instances":[{{"part":"postgres","id":"instance:main","on":"machine:box"}}],
         "containers":[{{"id":"container:search","image":"busybox@sha256:{}","on":"machine:box"}}],
-        "daemons":[{{"id":"daemon:sync","command":["sync"]}}]}}]}}"#,
+        "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
+        "place":[{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:web"}},{{"process":{{"app":"app:portfolio","process":"work"}},"machine":"machine:box"}}]}}]}}"#,
         env!("CARGO_PKG_VERSION"),
         "8".repeat(64),
     );
@@ -255,18 +258,18 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         "instance main: on box\n",
         "instance object-storage: at cloudflare.r2\n",
         "instance reverse-proxy: on web\n",
-        "process portfolio.web: on web\n",
-        "process portfolio.work: on web\n",
+        "process portfolio.web: on web (1)\n",
+        "process portfolio.work: on box (2), web (1)\n",
     );
-    assert_eq!(plan.to_string(), text, "decision 490: each thing on its machine, the bucket at its vendor's form");
+    assert_eq!(plan.to_string(), text, "decision 490: each thing on its machine, the bucket at its vendor's form, the proxy where the route lands, each process's replicas");
     let rows = json!({ "placed": [
-        { "thing": "container", "name": "search", "on": ["box"] },
-        { "thing": "daemon", "name": "sync", "on": ["web"] },
-        { "thing": "instance", "name": "main", "on": ["box"] },
+        { "thing": "container", "name": "search", "on": "box" },
+        { "thing": "daemon", "name": "sync", "on": "web" },
+        { "thing": "instance", "name": "main", "on": "box" },
         { "thing": "instance", "name": "object-storage", "at": "cloudflare.r2" },
-        { "thing": "instance", "name": "reverse-proxy", "on": ["web"] },
-        { "thing": "process", "name": "portfolio.web", "on": ["web"] },
-        { "thing": "process", "name": "portfolio.work", "on": ["web"] },
+        { "thing": "instance", "name": "reverse-proxy", "on": "web" },
+        { "thing": "process", "name": "portfolio.web", "on": { "web": 1 } },
+        { "thing": "process", "name": "portfolio.work", "on": { "box": 2, "web": 1 } },
     ] });
     assert_eq!(serde_json::to_value(&plan)?, rows, "decision 424: the same rows as JSON");
     Ok(())

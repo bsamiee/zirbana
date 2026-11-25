@@ -71,7 +71,7 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
     &["plan", "production", "--json"],
     Ok(ExitCode::Ok),
     "",
-    "{\"placed\":[{\"thing\":\"container\",\"name\":\"search\",\"on\":[\"web\"]}]}\n"
+    "{\"placed\":[{\"thing\":\"container\",\"name\":\"search\",\"on\":\"web\"}]}\n"
 )]
 // The machine driver is phase 07's, so an apply of a named environment is refused by name as an unavailable service.
 #[case::apply_of_a_named_environment(

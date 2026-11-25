@@ -5,7 +5,7 @@ use core::num::{NonZero, TryFromIntError};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::ToSpan as _;
-use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
+use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nebts, nev};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member};
 use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, Limits, Logs, Program, Route, Scope, Target};
@@ -29,6 +29,8 @@ enum Failure {
     Refused(#[from] Refusal),
     #[error(transparent)]
     Count(#[from] TryFromIntError),
+    #[error("a case runs a process on no machine")]
+    Unplaced,
 }
 
 /// What a test returns: nothing, or the first fault of its own arrangement.
@@ -91,8 +93,9 @@ fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
 fn always() -> Result<Keep, Refusal> { kept(Start::Boot, Restart::Always) }
 
 /// Replicas of a process on each machine named, as a run holds them.
-fn spread(counts: &[(&str, u16)]) -> Result<BTreeMap<Id<{ Kind::Machine }>, NonZero<u16>>, Failure> {
-    counts.iter().map(|(machine, count)| Ok((Id { name: Name::try_new(*machine)? }, NonZero::try_from(*count)?))).collect()
+fn spread(counts: &[(&str, usize)]) -> Result<NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>, Failure> {
+    let counts = counts.iter().map(|(machine, count)| Ok((Id { name: Name::try_new(*machine)? }, NonZero::try_from(*count)?))).collect::<Result<_, Failure>>()?;
+    NEBTreeMap::try_from_map(counts).ok_or(Failure::Unplaced)
 }
 
 /// The reverse proxy instance on a machine: Traefik, the category's default, derived and kept as a part is (DESIGN 06.3, decision 529).
@@ -408,25 +411,29 @@ fn worked(fields: &str, machines: &[&str]) -> String {
     document(NETWORK, &portfolio(&format!(r#","processes":{{"work":{{{fields}}}}}"#)), &format!(r#"{THREE},"on":"machine:web","place":[{rows}]"#))
 }
 
-/// Decision 527: under `'machine'` `replicas` is a process's total, each machine its place rows name taking that total divided by their count
-/// and the first machines by name one more for the remainder, in whichever order its rows are written, and with no row its environment's `on`
-/// takes them all, one where it states none (SHAPE 03.3).
+/// Decision 527 as drafted row [new-3] amends it: under `'machine'` a stated `replicas` is a process's total, each machine its place rows name
+/// taking that total divided by their count and the first machines by name one more for the remainder, in whichever order its rows are
+/// written, an unstated one is one on each of those machines, so a place row added needs no edit of the app, and with no row its
+/// environment's `on` takes them all.
 #[rstest]
 #[case::left_out_on_its_environments_machine("", &[], &[("web", 1)])]
+#[case::left_out_over_two_machines("", &["web", "box"], &[("box", 1), ("web", 1)])]
+#[case::left_out_over_three_machines("", &["edge", "web", "box"], &[("box", 1), ("edge", 1), ("web", 1)])]
 #[case::four_on_its_environments_machine(r#""replicas":4"#, &[], &[("web", 4)])]
+#[case::one_on_one_machine(r#""replicas":1"#, &["box"], &[("box", 1)])]
 #[case::as_many_as_its_machines(r#""replicas":2"#, &["web", "box"], &[("box", 1), ("web", 1)])]
 #[case::one_left_over_two_machines(r#""replicas":3"#, &["web", "box"], &[("box", 2), ("web", 1)])]
 #[case::two_left_over_three_machines(r#""replicas":5"#, &["web", "edge", "box"], &[("box", 2), ("edge", 2), ("web", 1)])]
 #[case::one_left_over_three_machines(r#""replicas":7"#, &["edge", "web", "box"], &[("box", 3), ("edge", 2), ("web", 2)])]
-fn replicas_spread_as_a_total_over_the_machines_place_rows_name(#[case] fields: &str, #[case] machines: &[&str], #[case] want: &[(&str, u16)]) -> Outcome {
+fn replicas_spread_as_a_total_over_the_machines_place_rows_name(#[case] fields: &str, #[case] machines: &[&str], #[case] want: &[(&str, usize)]) -> Outcome {
     let runs = planned(&worked(fields, machines))?.map(|placed| placed.into_values().flat_map(|placement| placement.processes).map(|run| run.on).collect::<Vec<_>>());
     assert_eq!(runs, Ok(vec![spread(want)?]), "replicas {fields} over {machines:?}");
     Ok(())
 }
 
-/// Decision 527: `replicas` fewer than the machines a process's place rows name is refused by that process, its default of one among them.
+/// Decision 527 and drafted row [new-3]: a stated `replicas` fewer than the machines a process's place rows name is refused by that process.
 #[rstest]
-#[case::left_out_over_two_machines("", &["web", "box"])]
+#[case::one_over_two_machines(r#""replicas":1"#, &["web", "box"])]
 #[case::two_over_three_machines(r#""replicas":2"#, &["web", "edge", "box"])]
 fn replicas_fewer_than_the_machines_place_rows_name_are_refused(#[case] fields: &str, #[case] machines: &[&str]) -> Outcome {
     assert_planned_refuses(&worked(fields, machines), &[unhonored(Subject::Process(process("portfolio", "work")?), Field::Replicas, By::Fewer)], fields);
@@ -474,6 +481,17 @@ fn reverse_proxy_runs_on_each_machine_a_route_lands_on(#[case] zones: &str, #[ca
     ),
     &[5432, 6432],
     || Ok(vec![thing(Kind::Instance, "main")?, thing(Kind::Instance, "own")?])
+)]
+#[case::a_queue_its_one_passing_app_reads_on_its_own_machine(
+    r#","needs":{"inbox":{"queue":{"name":"uploads"}}},"processes":{"web":{}}"#,
+    r#","needs":{"db":{"postgres":{}}},"processes":{"web":{}}"#,
+    concat!(
+        r#","on":"machine:web","instances":[{"part":"postgres","id":"instance:main","on":"machine:box","serves":[{"queue":{"name":"uploads"}}]},"#,
+        r#"{"part":"postgres","id":"instance:own","on":"machine:box","serves":["app:resize"]}],"#,
+        r#""place":[{"process":{"app":"app:portfolio","process":"web"},"machine":"machine:box"}]"#
+    ),
+    &[],
+    || Ok(vec![])
 )]
 #[case::a_derived_database_beside_a_writers_read_from_another(
     r#","needs":{"db":{"postgres":{}}},"processes":{"web":{}}"#,

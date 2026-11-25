@@ -4,7 +4,7 @@
 //! their host, on the machine each lands on, `requested` gives the share of each request of their apps, and `landed` the instance each share sits
 //! on. `local` lands everything on this computer, and a named environment on its machines or at a vendor, by the form each category takes there.
 
-#![feature(deref_patterns, type_changing_struct_update)]
+#![feature(default_field_values, deref_patterns, type_changing_struct_update)]
 
 mod environment;
 mod local;
