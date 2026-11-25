@@ -89,7 +89,7 @@ export default backend('<name>', {
         zones: [zone],
         network: tailscale.tailnet(),
         secrets: doppler.project('<name>'),
-        store: backblaze.b2('<bucket>'),
+        store: cloudflare.r2('<bucket>'),
     },
     apps: [portfolio],
     environments: [environment('production', { machines: [web] })],
@@ -253,13 +253,13 @@ On a machine a project owns:
 
 ```typescript
 import { backend, container, daemon, environment, file, machine, ssh } from 'zirbana';
-import { backblaze } from 'zirbana/backblaze';
+import { cloudflare } from 'zirbana/cloudflare';
 import { doppler } from 'zirbana/doppler';
 
 const box = machine('box', ssh({ host: '<address>', user: '<user>' }));
 
 export default backend('tools', {
-    account: { secrets: doppler.project('tools'), store: backblaze.b2('<bucket>') },
+    account: { secrets: doppler.project('tools'), store: cloudflare.r2('<bucket>') },
     environments: [environment('home', {
         machines: [box],
         daemons: [daemon('exporter', { command: ['exporter'], binary: file('./bin/exporter'),
