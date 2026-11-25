@@ -32,18 +32,18 @@ expression: members
     "public": 0
   },
   "zirbana-catalog": {
-    "dependencies": 4,
+    "dependencies": 7,
     "files": 4,
-    "lines": 256,
-    "wide_lines": 1,
-    "structs": 7,
+    "lines": 444,
+    "wide_lines": 5,
+    "structs": 11,
     "enums": 3,
     "variants": 14,
     "traits": 0,
     "aliases": 0,
-    "functions": 6,
-    "long_functions": 0,
-    "public": 40
+    "functions": 7,
+    "long_functions": 1,
+    "public": 62
   },
   "zirbana-codegen": {
     "dependencies": 10,
@@ -159,15 +159,15 @@ expression: members
   },
   "zirbana-tests": {
     "dependencies": 24,
-    "files": 20,
-    "lines": 9354,
-    "wide_lines": 635,
+    "files": 21,
+    "lines": 9673,
+    "wide_lines": 644,
     "structs": 1,
-    "enums": 9,
-    "variants": 41,
+    "enums": 10,
+    "variants": 46,
     "traits": 0,
-    "aliases": 6,
-    "functions": 555,
+    "aliases": 7,
+    "functions": 578,
     "long_functions": 1,
     "public": 0
   },

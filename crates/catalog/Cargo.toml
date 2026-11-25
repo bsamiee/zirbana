@@ -6,9 +6,12 @@ description = "One folder per category, one file per member until its second for
 publish = false
 
 [dependencies]
+hex.workspace = true
+nonempty-collections.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_with.workspace = true
+sha2.workspace = true
 zirbana-types.workspace = true
 
 [lints]

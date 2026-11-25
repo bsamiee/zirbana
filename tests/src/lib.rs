@@ -12,6 +12,7 @@ mod document;
 mod environments;
 mod executor;
 mod local;
+mod members;
 mod metrics;
 mod placement;
 mod plan;

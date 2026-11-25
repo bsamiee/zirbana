@@ -2501,9 +2501,12 @@ dependencies = [
 name = "zirbana-catalog"
 version = "0.0.0"
 dependencies = [
+ "hex",
+ "nonempty-collections",
  "schemars",
  "serde",
  "serde_with",
+ "sha2",
  "zirbana-types",
 ]
 
