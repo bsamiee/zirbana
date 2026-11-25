@@ -1,39 +1,18 @@
 #!/bin/bash
-# usage: land.sh <verify-out> <message-file> <generated files from the verify copy, comma-separated or -> <path>...
-# Commits only when the verify output holds `gate exit=0`, and only the named paths and generated files:
-# whatever another agent staged is unstaged first and left in the working tree. Every step stops the script on failure.
+# usage: land.sh <verify-out> <message-file>
+# Commits exactly the tree the gate checked: the difference between the gate's copy and the commit it was exported from goes into the
+# index, so HEAD is always a gated tree whatever anyone wrote in the checkout meanwhile, and nothing is refused for a file that changed
+# since. Files the gate itself wrote (a snapshot, generated files) are then checked out, and every other working file stays as it is.
 set -euo pipefail
-cd /Users/bardiasamiee/Developer/zirbana
-S=${ZIRBANA_SCRATCH:?set ZIRBANA_SCRATCH to the scratchpad folder of the session}
-out=$1; msg=$2; gen=$3; shift 3
-grep -q '^gate exit=0$' "$out" || { echo "REFUSED: $out holds no green gate"; tail -4 "$out"; exit 1; }
-files=(); if [ "$gen" != "-" ]; then IFS=, read -ra files <<< "$gen"; fi
-# A named path whose bytes are no longer the ones the gate read is refused: an agent wrote it after the gate began.
-for p in "$@"; do
-  if [ -e "$p" ] && ! diff -rq "$p" "$S/verify/$p" > /dev/null 2>&1; then echo "REFUSED: $p CHANGED SINCE GATE"; exit 1; fi
-done
-# A named path that left both the working tree and the index is a deletion already staged, which `git add` would refuse.
-for p in "$@"; do
-  if [ -e "$p" ] || [ -n "$(git ls-files -- "$p" | head -1)" ]; then git add -A -- "$p"; fi
-done
-# A generated file is staged from the verify copy and checked out. One written `=path` is staged from it and the working file is left,
-# for a file another agent is editing whose gated form is the last commit plus a patch.
-kept=()
-for i in "${!files[@]}"; do
-  f=${files[$i]}; hold=0
-  if [ "${f#=}" != "$f" ]; then f=${f#=}; hold=1; files[$i]=$f; fi
-  h=$(git hash-object -w "$S/verify/$f"); git update-index --add --cacheinfo 100644,"$h","$f"
-  if [ $hold -eq 0 ]; then git checkout -q -- "$f"; fi
-done
-# Unstage every staged path that is neither named nor under a named path nor a generated file.
-git diff --cached --name-only -z | while IFS= read -r -d '' staged; do
-  keep=0
-  for p in "$@" ${files[@]+"${files[@]}"}; do
-    p=${p%/}
-    if [ "$staged" = "$p" ] || [ "${staged#"$p"/}" != "$staged" ]; then keep=1; break; fi
-  done
-  if [ $keep -eq 0 ]; then echo "UNSTAGED (not named): $staged"; git reset -q -- "$staged"; fi
-done
+R=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); cd "$R"
+S=${ZIRBANA_SCRATCH:?set ZIRBANA_SCRATCH to the scratchpad folder of the session}; V=$S/verify
+grep -q '^gate exit=0$' "$1" || { echo "REFUSED: $1 holds no green gate"; tail -4 "$1"; exit 1; }
+[ "$(cat "$S/verify.base")" = "$(git rev-parse HEAD)" ] || { echo "REFUSED: HEAD moved since the gate was exported, run it again"; exit 1; }
+rm -f "$V/gate.log" "$V/write.log"
+written=$(cd "$V" && git status --porcelain -uall | cut -c4-)
+git reset -q
+(cd "$V" && git add -A && git diff --cached --binary base) | git apply --cached --allow-empty -
 git diff --cached --stat | tail -1
-git commit -q -F "$msg"
+git commit -q -F "$2"
+for f in $written; do git checkout -q -- "$f" 2> /dev/null || rm -f "$f"; done
 git log --oneline -1

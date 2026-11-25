@@ -94,7 +94,7 @@ Dispatch:
 - A slot whose returns are thin gets a stronger brief or a better target, found by one or two agents sent to map what the repository still owes, before it is ever left to rest
 - A decision is sent to work the moment `specs.md` writes it: the next dispatch that touches its subject names its number in `READS`, and no agent reopens a decision without a new fact
 - Each dispatch that lets an agent call a model states a dollar cap, and `df -h` is read whenever many agents build
-- The directing session's tools are `.claude/tools`, each reading its scratch folder from `ZIRBANA_SCRATCH`: `verify.sh <path>...` runs the gate on an export of `HEAD` with the named paths laid over it, `land.sh` commits only on `gate exit=0` and refuses a path whose bytes changed after the gate read it, and `align.py` aligns a document's tables
+- The directing session's tools are `.claude/tools`, each reading its scratch folder from `ZIRBANA_SCRATCH`: `verify.sh <path>...` runs the gate on an export of `HEAD` with the named paths laid over it, `land.sh <verify-out> <message-file>` commits exactly the tree that gate checked, whatever was written in the checkout meanwhile, and `align.py` aligns a document's tables
 - The directing session alone runs workspace-wide checks, bans, and the gate, once per commit, and sends each finding to its file's agent
 - Agents never `git add` or `git commit`
 
