@@ -7,16 +7,10 @@ from functools import reduce
 from importlib import metadata
 from typing import cast
 
-__all__ = ["Row", "backends", "declared", "keyed", "placed", "stated", "version", "written"]
+__all__ = ["Declared", "Row", "keyed", "placed", "stated", "version", "written"]
 
 version = metadata.version("zirbana")
 """Release of this package, which every document it writes states as its schema."""
-
-backends: dict[int, object] = {}
-"""Each backend `backend(...)` returned, by its `id`, held so no other value takes that `id`, which the runner finds a definition's own among its module-level values by."""
-
-_written: dict[int, tuple[object, str, int]] = {}
-"""Each record a builder returned, by its `id`, held so no other value takes that `id`, with the file and line of the writer's call that built it."""
 
 _own = os.path.join(os.path.dirname(__file__), "")
 """Folder of this package's modules, whose frames stand between a writer's call and the builder it calls."""
@@ -34,17 +28,27 @@ class Row[R](dict[str, object]):
         self.reference = reference
 
 
-def written[V](value: V, /) -> V:
-    """`value`, recorded where it is a record with the file and line of the first frame on the stack outside this package: the writer's call to the builder that returns it."""
-    if isinstance(value, dict):
-        _written[id(value)] = (value, *next((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None) if not frame.f_code.co_filename.startswith(_own)))
-    return value
+class _Written(dict[str, object]):
+    """A record a builder returned, holding the file and line of the writer's call that built it, which the document the runner writes leaves out."""
+
+    __slots__ = ("site",)
+    site: tuple[str, int]
+
+    def __init__(self, record: Mapping[str, object], /) -> None:
+        """Copies `record` with the file and line of the first frame on the stack outside this package: the writer's call to the builder that returns it."""
+        super().__init__(record)
+        self.site = next((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None) if not frame.f_code.co_filename.startswith(_own))
 
 
-def declared[V](value: V, /) -> V:
-    """`value`, recorded as a record a builder returned and as a backend a definition declares by holding it at module level."""
-    backends[id(value)] = value
-    return written(value)
+class Declared(_Written):
+    """A backend `backend(...)` returned, which the runner finds the one a definition holds among its module-level values by."""
+
+    __slots__ = ()
+
+
+def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
+    """`value` as a `kind` holding the file and line of the writer's call to the builder that returns it, where it is a record: a `Declared` from `backend(...)`."""
+    return cast(V, kind(value)) if isinstance(value, dict) else value
 
 
 def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str]], /) -> V:
@@ -73,8 +77,8 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
 
 def placed(value: object, path: tuple[str | int, ...] = (), /) -> Iterator[tuple[tuple[str | int, ...], str, int]]:
     """Each record of `value` a builder returned, by its path of keys and indexes, with the file, relative to the working folder, and the line of the writer's call that built it."""
-    if (site := _written.get(id(value))) is not None and site[0] is value:
-        yield (path, os.path.relpath(site[1]), site[2])
+    if isinstance(value, _Written):
+        yield (path, os.path.relpath(value.site[0]), value.site[1])
     match value:
         case Mapping():
             for key, item in value.items():

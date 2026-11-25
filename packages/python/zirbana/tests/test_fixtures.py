@@ -1,4 +1,4 @@
-"""Each fixture folder's definition, run as Python by the package's runner, writes its golden document alone whatever it prints, with where each record of it was built beside it, and ty passes the package and every definition and refuses a wrong declaration."""
+"""The package's runner writes where each record of a definition was built beside its document, takes the one backend it holds under any name, writes any sequence and mapping, and reports a throw as Python running the file reports it, and ty passes the package and every fixture's definition and refuses a wrong declaration."""
 
 import json
 import os
@@ -26,18 +26,6 @@ def _checked(*paths: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run((sys.executable, "-m", "ty", "check", "--error-on-warning", "--output-format", "concise", *map(str, paths)), cwd=PACKAGE, capture_output=True, text=True, check=False)
 
 
-@pytest.mark.parametrize("folder", FOLDERS, ids=lambda folder: folder.name)
-def test_fixture_definition_writes_its_golden_document_alone(folder: Path, tmp_path: Path) -> None:
-    status, stdout, stderr, document, _ = _defined(folder, tmp_path)
-    assert (status, stdout, stderr) == (0, "", ""), f"exit status, stdout, and stderr of `{folder.name}/backend.py`"
-    assert document == json.loads((folder / "document.json").read_text().replace("<version>", RELEASE)), f"`document.json` of `{folder.name}/backend.py` as its golden document"
-
-
-def test_definition_that_prints_around_its_backend_keeps_its_prints_on_stdout_and_its_document_whole(tmp_path: Path) -> None:
-    (tmp_path / "backend.py").write_text('from zirbana import backend\nprint("logging parts")\nprint("{")\ntools = backend("tools")\nprint("done")\n')
-    assert _defined(tmp_path, tmp_path)[:4] == (0, "logging parts\n{\ndone\n", "", {"schema": RELEASE, "backend": "tools"}), "status, the prints alone on stdout, and the document alone in its file"
-
-
 def test_runner_writes_where_each_record_a_builder_returned_was_built_by_its_path_beside_the_document(tmp_path: Path) -> None:
     definition = [
         "from zirbana import backend, container, daemon, ephemeral",
@@ -54,6 +42,28 @@ def test_runner_writes_where_each_record_a_builder_returned_was_built_by_its_pat
         [["local", "daemons", 0], "backend.py", 2],
         [["local", "daemons", 1], "backend.py", 4],
     ], "each record a builder returned, by its path, at the line of the call that built it, a word and a record no builder returned holding none"
+
+
+def test_runner_writes_the_one_backend_two_module_level_names_hold(tmp_path: Path) -> None:
+    (tmp_path / "backend.py").write_text('from zirbana import backend\ntools = backend("tools")\nshops = tools\n')
+    assert _defined(tmp_path, tmp_path)[:4] == (0, "", "", {"schema": RELEASE, "backend": "tools"}), "status, no output, and the one document"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({"backend.py": 'def broke():\n    raise RuntimeError("broke")\n\n\nbroke()\n'}, id="throw_in_a_function_of_the_definition"),
+        pytest.param({"backend.py": "from part import broke\n\nbroke()\n", "part.py": 'def broke():\n    raise RuntimeError("broke")\n'}, id="throw_in_another_module"),
+        pytest.param({"backend.py": "from zirbana import machines\n"}, id="import_of_a_name_the_package_lacks"),
+        pytest.param({"backend.py": 'from zirbana import backend\n\ntools = backend("tools"\n'}, id="syntax_error"),
+    ],
+)
+def test_definition_that_throws_reports_as_python_running_the_file_reports_it(files: dict[str, str], tmp_path: Path) -> None:
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    commands = (("-m", "zirbana.definition", "backend.py"), ("backend.py",))
+    ran, alone = [subprocess.run((sys.executable, *command), cwd=tmp_path, capture_output=True, text=True, check=False) for command in commands]
+    assert (alone.returncode, ran.returncode, ran.stdout, ran.stderr) == (1, 1, alone.stdout, alone.stderr), "status of `python backend.py`, then the runner's run as it"
 
 
 def test_package_and_every_definition_pass_ty() -> None:

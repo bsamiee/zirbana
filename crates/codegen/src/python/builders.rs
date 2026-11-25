@@ -413,8 +413,8 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
                 (Some(Tag { key: tag, word: _ }), _) => quote!({$(quoted(*tag)): $record}),
                 (None, _) => record,
             };
-            // The root's builder returns through the kernel's record of declared backends, which the runner finds the one a definition holds by.
-            quote!($(kernel(if built.shape == read.root { "declared" } else { "written" }))($tagged))
+            // The root's builder returns its record as the kernel's `Declared`, the type the runner finds the one backend a definition holds by.
+            quote!($(kernel("written"))($tagged$(if built.shape == read.root { , $(kernel("Declared")) })))
         }
     };
     let returns = returned(built);

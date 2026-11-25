@@ -469,7 +469,7 @@ fn placed<'shape, 'description>(
 /// The description as each generator reads it.
 #[derive(Debug)]
 pub(crate) struct Description<'description> {
-    /// Title of the root shape, the document a definition declares, which the Python runner finds by the record its builder returns.
+    /// Title of the root shape, the document a definition declares, whose Python builder returns the kernel's `Declared`, the type the runner finds it by.
     pub(crate) root: &'description str,
     /// Each named shape but an identity, the root under its title, with the module that exports it: the module of its builder, else the first module.
     pub(crate) shapes: BTreeMap<&'description str, (&'description str, Node<'description>)>,

@@ -18,25 +18,26 @@ use crate::{EngineError, Operation};
 /// The directory holds one definition, in TypeScript or in Python, and one holding none or both is refused naming both files (decision 521). Its runtime
 /// starts with no stdin and its stdout as the engine's stderr, so whatever the definition and its own processes print reaches stderr, and the runner writes
 /// its backend alone as `document.json`, with `written.json` beside it, into a fresh folder named in `ZIRBANA_OUTDIR`, which the engine reads once the
-/// definition exited with status 0 (decision 517). `written.json` holds the path of each record a builder of the declaring package returned, with the file
-/// and line of the writer's call that built it: a refused document names the nearest of those its refused path is under, and a map that is absent or unread
-/// names none.
+/// definition exited with status 0 (decision 517), and which goes with whatever the definition wrote into it once the run ends, whatever its outcome.
+/// `written.json` holds the path of each record a builder of the declaring package returned, with the file and line of the writer's call that built it: a
+/// refused document names the nearest of those its refused path is under, and a map that is absent or unread names none.
 pub(crate) fn emitted() -> Result<(Vec<u8>, Document), EngineError> {
-    // Each language a definition is written in: the file in the directory a command runs in that holds it, and the program, with the arguments before that
-    // file, that runs it through the runner its declaring package holds (decision 518).
-    const LANGUAGES: [(&str, &str, &[&str]); 2] = [
-        ("backend.ts", "node", &["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--input-type=module", "--eval", r#"await import("zirbana/definition")"#]),
-        ("backend.py", "python3", &["-m", "zirbana.definition"]),
+    // Each language a definition is written in: the file in the directory a command runs in that holds it, the program, with the arguments before that file,
+    // that runs it through the runner its declaring package holds, and the caller's setting of that program the run leaves out, since it can keep the
+    // runner from reading the definition as a writer runs it: type stripping turned off, or the definition's folder off the module path (decision 518).
+    const LANGUAGES: [(&str, &str, &[&str], &str); 2] = [
+        ("backend.ts", "node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#], "NODE_OPTIONS"),
+        ("backend.py", "python3", &["-m", "zirbana.definition"], "PYTHONSAFEPATH"),
     ];
     let [typescript, python] = LANGUAGES.map(|language| fs_err::exists(language.0).map(|held| (language, held)));
-    let (file, program, arguments) = match [typescript?, python?] {
+    let (file, program, arguments, setting) = match [typescript?, python?] {
         [(language, true), (_, false)] | [(_, false), (language, true)] => language,
-        held @ ([(_, false), (_, false)] | [(_, true), (_, true)]) => return Err(EngineError::Definitions(held.map(|((file, _, _), held)| (file, held)))),
+        held @ ([(_, false), (_, false)] | [(_, true), (_, true)]) => return Err(EngineError::Definitions(held.map(|((file, _, _, _), held)| (file, held)))),
     };
     fs_err::File::open(file).and_then(|mut opened| opened.read(&mut [0])).map_err(|source| EngineError::Io { operation: Operation::Read, source })?;
     let folder = TempDir::with_prefix("zirbana-")?;
     Command::new(program)
-        .env_remove("NODE_OPTIONS")
+        .env_remove(setting)
         .env("ZIRBANA_OUTDIR", folder.path())
         .args(arguments)
         .arg(file)

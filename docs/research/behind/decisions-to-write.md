@@ -51,3 +51,13 @@ From the slice of the guest under Lima alone, with its tests in `tests/src/guest
 - Amend decision [516], its reason: an amd64 program exits 255 with `exec format error`, and the guest registers Debian's `python3.13` handler alone
 - An engine-own job is named `zirbana.<word>`: the timer `zirbana.tend` and the guest's agent `zirbana.lima`, through one function, where a consumer's daemon is named by its backend, environment, and id
 - A planned restart of the guest prints `container <name>: restart` for every running container of any project before the engine's rows (decision [515])
+
+## [11]-[DEFINITION]
+
+From the rebuild of the definition's run, with its tests in `crates/cli/tests/emit.rs` and `packages/python/zirbana/tests`:
+
+- Amend decision [517], appended: the folder goes, with whatever the definition wrote into it, once the run ends
+- Amend decision [518]: the runtime found on `PATH`, with `NODE_OPTIONS` removed for Node and `PYTHONSAFEPATH` for Python, the one setting of each runtime that keeps its runner from reading the definition as its writer runs it, and Node's warnings, the one a `package.json` with no `type` draws included, reaching stderr as `node backend.ts` prints them
+- Amend decision [520]: each runner imports the definition as a module, so `import.meta.main` is false and `__name__` is the file's stem, writing no bytecode beside it, and a throw while it evaluates is reported after stdout and stderr drain, ending with status 1: in Python as `python backend.py` reports it, through `sys.excepthook` from the writer's first frame, and in Node as `console.error` prints the error, since Node's own report of an uncaught throw stops at 64 KiB on a macOS pipe
+- Amend decision [522]: the TypeScript kernel's position of a record is the first frame outside the declaring package whose file is a path, read off a stack the kernel holds behind a function, so a writer's log of the record formats none
+- `research/definition-run.md` near line 170: `util.getCallSites` measured 5.7 to 40 microseconds at frame counts 3 to 10, where the file says 416.57

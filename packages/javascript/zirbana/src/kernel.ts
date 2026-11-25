@@ -8,12 +8,20 @@ export const { version } = manifest;
 /** Key a builder attaches a reference to each row it returns under, which `JSON.stringify` leaves out of the printed document. */
 export const reference: unique symbol = Symbol('reference');
 
-/** Key the stack a builder was called from sits under on each record it returns, which `JSON.stringify` leaves out and a copy by spread keeps. */
+/**
+ * Key the stack a builder was called from sits under on each record it returns, behind a function, which `JSON.stringify` leaves out and a copy by
+ * spread keeps.
+ */
 export const called: unique symbol = Symbol('called');
 
-/** `value`, holding the stack of the call to the builder that returns it, which the runner reads the writer's frame off. */
+/**
+ * `value`, holding the stack of the call to the builder that returns it, which the runner reads the writer's frame off. A writer's log of the record
+ * shows the function it sits behind, where a stack held bare would print whole and stay formatted as text, leaving the runner no frame to read.
+ */
 export function written<Value>(value: Value): Value {
-    return typeof value === 'object' && value !== null ? Object.assign(value, { [called]: new Error() }) : value;
+    if (typeof value !== 'object' || value === null) return value;
+    const stack = new Error();
+    return Object.assign(value, { [called]: () => stack });
 }
 
 /**
