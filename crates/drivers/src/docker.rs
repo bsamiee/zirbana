@@ -1,4 +1,7 @@
-//! The Docker driver, row 01 of `docs/ARCHITECTURE.md` section 02.2: Docker, through `bollard`'s custom transport with no feature of its own.
+//! The Docker driver, row 01 of `docs/ARCHITECTURE.md` section 02.2.
+//!
+//! Docker's API goes through `bollard`'s custom transport with no feature of its own, and `BuildKit`'s controller over gRPC, each request on a
+//! stream of its own to the one daemon.
 
 use core::net::Ipv4Addr;
 use core::time::Duration;
@@ -9,15 +12,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-pub use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{
-    BuildInfo, ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageId, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, SystemInfo, SystemVersion, Volume,
-    VolumeCreateRequest, VolumeListResponse,
+    ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, SystemInfo, SystemVersion, Volume, VolumeCreateRequest,
+    VolumeListResponse,
 };
 use bollard::query_parameters::{
-    BuildImageOptions, BuilderVersion, CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RenameContainerOptions,
-    UploadToContainerOptions, WaitContainerOptions,
+    CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RenameContainerOptions, UploadToContainerOptions,
+    WaitContainerOptions,
 };
 use bollard::{API_DEFAULT_VERSION, BollardRequest, body_full};
 use futures::{TryStreamExt as _, future, stream};
@@ -30,26 +32,25 @@ use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
+use tokio_util::either::Either;
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
 use zirbana_planner::deadline::RenewalError;
 use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, Untunnelled, Wanted, network};
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
+use self::solve::solved;
 use crate::fetch::Unfetched;
 use crate::ssh::{self, Machine, MachineError};
 
+pub mod access;
 pub mod context;
 pub mod deadline;
 pub mod guest;
-pub mod install;
 pub mod probe;
 pub mod registry;
 pub mod removal;
 pub mod solve;
-
-/// The `moby` exporter's options of every build: `rewrite-timestamp`, OCI media types, and no unpack (decision 482).
-const EXPORTED: [(&str, &str); 3] = [("rewrite-timestamp", "true"), ("oci-mediatypes", "true"), ("unpack", "false")];
 
 /// What Docker refuses the engine or fails at, and what keeps the engine from Docker on Linux.
 #[derive(Debug, thiserror::Error)]
@@ -137,54 +138,65 @@ impl From<DriverError> for NEVec<DriverError> {
     fn from(value: DriverError) -> Self { Self::new(value) }
 }
 
-/// Docker at a Unix socket, each request on a connection of its own (decision 395), within `bollard`'s 120 seconds (decision 397).
-pub fn reached(socket: &Path) -> Result<Docker, Error> {
-    let socket = Arc::<Path>::from(socket);
-    transported(move || UnixStream::connect(Arc::clone(&socket)))
+/// A Docker the engine reaches: its API, which a call of `bollard` reads through `Deref`, and the daemon each of its requests dials, which a
+/// build's gRPC call dials too.
+#[derive(Debug, Clone, derive_more::Deref)]
+pub struct Docker {
+    #[deref]
+    api: bollard::Docker,
+    reach: Reach,
 }
+
+impl Docker {
+    /// This Docker with each request of its API bounded by `timeout`, its daemon the same.
+    #[must_use]
+    pub fn with_timeout(self, timeout: Duration) -> Self { Self { api: self.api.with_timeout(timeout), ..self } }
+}
+
+/// Where a Docker answers: this computer's at its socket, or a machine's over its one connection.
+#[derive(Debug, Clone)]
+enum Reach {
+    Socket(Arc<Path>),
+    Machine(Machine),
+}
+
+/// Docker at a Unix socket, each request on a connection of its own (decision 395), within `bollard`'s 120 seconds (decision 397).
+pub fn reached(socket: &Path) -> Result<Docker, Error> { transported(Reach::Socket(socket.into())) }
 
 /// Docker on a machine, each request on a stream of its own over the machine's one connection (decisions 202 and 395).
-pub fn dialed(machine: &Machine) -> Result<Docker, Error> {
-    let machine = machine.clone();
-    transported(move || {
-        let machine = machine.clone();
-        async move { ssh::dial_stdio(&machine).await.map_err(io::Error::other) }
-    })
+pub fn dialed(machine: &Machine) -> Result<Docker, Error> { transported(Reach::Machine(machine.clone())) }
+
+/// A stream of one request to the Docker `reach` names: a connection to its socket, or `docker system dial-stdio` on the machine.
+async fn opened(reach: &Reach) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DriverError> {
+    match reach {
+        Reach::Socket(socket) => UnixStream::connect(socket).await.map(Either::Left).map_err(|source| DriverError::Unreached { socket: socket.to_path_buf(), source }),
+        Reach::Machine(machine) => Ok(Either::Right(ssh::dial_stdio(machine).await.map_err(MachineError::from)?)),
+    }
 }
 
-/// Docker through `bollard`'s custom transport, each request on the stream `dial` opens.
+/// Docker through `bollard`'s custom transport, each request on the stream `reach` opens.
 ///
 /// `bollard` 0.21.1 hands a custom transport the URI it built with its version dropped, so the transport writes each request in origin form
 /// as `/v1.53<path>` from `bollard`'s own version and adds the `Host` Moby's client sends to a local socket, which Docker requires (decision
 /// 202). A request modifier returns no error, and that URI is built fallibly, so both sit in the transport. Its connection serves an upgrade,
 /// as an attached exec asks.
-///
-/// Each `/build` takes the `moby` exporter's options of decision 482, `rewrite-timestamp`, OCI media types, and no unpack, which `bollard-stubs`
-/// types under no field outside its `buildkit` feature, so the transport writes them as the raw `outputs` value of the query (open row 173).
-fn transported<D, F, S>(dial: D) -> Result<Docker, Error>
-where
-    D: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<S>> + Send + 'static,
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+fn transported(reach: Reach) -> Result<Docker, Error> {
     const HOST_NAME: &str = "api.moby.localhost";
-    let outputs = serde_json::json!([{ "Type": "moby", "Attrs": HashMap::from(EXPORTED) }]).to_string();
-    let outputs = Arc::<str>::from(serde_urlencoded::to_string([("outputs", outputs)])?);
+    let dialing = reach.clone();
     let transport = move |request: BollardRequest| {
-        let (stream, outputs) = (dial(), Arc::clone(&outputs));
+        let dialed = dialing.clone();
         async move {
             let (mut head, body) = request.into_parts();
-            let asked = head.uri.path_and_query().map_or("/", PathAndQuery::as_str);
-            let query = if head.uri.path() == "/build" { format!("{asked}&{outputs}") } else { asked.to_owned() };
-            head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{query}"))?;
+            head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{}", head.uri.path_and_query().map_or("/", PathAndQuery::as_str)))?;
             head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
-            let (mut sender, connection) = http1::handshake(TokioIo::new(stream.await?)).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(opened(&dialed).await.map_err(io::Error::other)?)).await?;
             #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop"))]
             tokio::spawn(connection.with_upgrades());
             Ok(sender.send_request(Request::from_parts(head, body)).await?)
         }
     };
-    Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 120, API_DEFAULT_VERSION)
+    let api = bollard::Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 120, API_DEFAULT_VERSION)?;
+    Ok(Docker { api, reach })
 }
 
 /// Each container of a backend's `local`, every network Docker holds, every container Docker holds under a name of its project, and every
@@ -253,6 +265,23 @@ pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
     Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback })
 }
 
+/// Pulls `reference` for `platform`, or for every platform where none is named, its failure the registry's and an older daemon's refusal its own.
+///
+/// A reference that names neither a tag nor a digest is pulled at `latest`, since Docker pulls every tag of one otherwise (moby
+/// `api/swagger.yaml`, `fromImage`).
+pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&str>) -> Result<(), DriverError> {
+    let tag = (!reference.rsplit_once('/').map_or(reference, |(_, last)| last).contains([':', '@'])).then(|| "latest".to_owned());
+    let options = CreateImageOptions { from_image: Some(reference.to_owned()), tag, ..CreateImageOptions::default() };
+    let options = match platform {
+        Some(platform) => CreateImageOptions { platform: platform.to_owned(), ..options },
+        None => options,
+    };
+    docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| match source {
+        Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => DriverError::Outdated { message },
+        source => DriverError::Registry { image: reference.to_owned(), source },
+    })
+}
+
 /// A call on an object Docker answers 404, which finds the object gone already, as a container with `AutoRemove` is once it stops.
 pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, Error> {
     match call {
@@ -274,9 +303,8 @@ fn warned(name: &str, warnings: impl IntoIterator<Item = String>) {
 /// of its failures.
 ///
 /// A pull runs where Docker holds the image under its name at no id or repository digest of the plan's, by each route in turn until one brings
-/// it, every route that fails logged and each failure returned where none does (decision 482): a reference that names neither a tag nor a
-/// digest is pulled at `latest`, since Docker pulls every tag of one otherwise (moby `api/swagger.yaml`, `fromImage`), and the digest it then
-/// holds is checked (decision 401).
+/// it, every route that fails logged and each failure returned where none does, and the digest it then holds is checked (decisions 401 and
+/// 482). A build is one solve of the catalog's Dockerfile on the pin's base under its epoch, as an app's is (open row 120).
 /// A recreate follows Compose's order: the new container is created as `<id12>_<name>` beside the old, which is stopped, removed, and replaced
 /// under its name (decision 213), and a stop sends no time, so Docker waits the old container's own stop timeout (decision 403), which the wait
 /// for its answer adds to the client's own (decision 397). A removal ends
@@ -336,24 +364,12 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
             let at =
                 |inspected: ImageInspect| inspected.id.as_ref() == Some(&digest) || inspected.repo_digests.iter().flatten().any(|held| held.rsplit_once('@').is_some_and(|(_, held)| *held == *digest));
             let held = async || Ok::<_, DriverError>(gone(docker.inspect_image(&name).await)?.is_some_and(at));
-            // A pull of a reference for a platform, or every platform where none is named, its failure the registry's.
-            let pulled = async |reference: &str, platform: &str| {
-                let tag = (!reference.rsplit_once('/').map_or(reference, |(_, last)| last).contains([':', '@'])).then(|| "latest".to_owned());
-                let options = CreateImageOptions { from_image: Some(reference.to_owned()), tag, platform: platform.to_owned(), ..CreateImageOptions::default() };
-                docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| match source {
-                    Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => DriverError::Outdated { message },
-                    source => DriverError::Registry { image: reference.to_owned(), source },
-                })
-            };
-            // A build pulls its base for its platform first, since a build with no session pulls none, and fails naming both digests where it
-            // reaches another than the pin's.
+            // A build fails naming both digests where it reaches another than the pin's.
             let brought = async |route: &Route| match route {
-                Route::Registry(reference) => pulled(reference, "").await,
+                Route::Registry(reference) => pulled(docker, reference, None).await,
                 Route::Build { dockerfile, base, platform, epoch, tag } => {
-                    pulled(base, platform).await?;
-                    let buildargs = HashMap::from([("BASE".to_owned(), (*base).to_owned()), ("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string())]);
-                    let options = BuildImageOptions { t: Some((*tag).to_owned()), platform: platform.clone(), buildargs: Some(buildargs), ..BuildImageOptions::default() };
-                    let made = built(docker, options, (*dockerfile).to_owned()).await?;
+                    let attributes = [("build-arg:BASE", (*base).to_owned()), ("build-arg:SOURCE_DATE_EPOCH", epoch.to_string()), ("platform", platform.clone())];
+                    let made = solved(docker, dockerfile, [*base], attributes.map(|(key, value)| (key.to_owned(), value)), tag).await?;
                     (made == digest).ok_or(DriverError::Unreproduced { built: made, pinned: digest.clone() })
                 }
             };
@@ -412,23 +428,4 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
         Change::Unchanged { name: _ } => Ok(()),
         Change::Remove { name } => Ok(removed(&name).await?),
     }
-}
-
-/// Builds an image under `BuildKit` from the Dockerfile the engine holds in memory, sent as the whole body of `/build` with no session, and
-/// answers the id of the image it made.
-///
-/// `BuildKit` takes a body that is no archive as the Dockerfile itself, so no archive is written. The build is quiet: without `bollard`'s
-/// `buildkit_providerless` feature its stream decodes no `BuildKit` progress record and ends at the first one, while a quiet build answers the
-/// image id alone, in `aux` or in a line of `stream`. Docker sends no answer until the build ends, so the client's timeout bounds the whole build,
-/// and a refused build answers its buffered progress first, which ends the stream before Docker's own words. That bound is 30 minutes of its own
-/// in place of decision 397's 120 seconds, since the member's image built from nothing in 100 seconds on arm64 and in 484 under emulation for
-/// amd64 on this Mac's Colima.
-pub async fn built(docker: &Docker, options: BuildImageOptions, dockerfile: String) -> Result<String, DriverError> {
-    const BUILD: Duration = Duration::from_mins(30);
-    let subject = options.t.clone().unwrap_or_else(|| "the build".to_owned());
-    let docker = docker.clone().with_timeout(BUILD);
-    let answered = docker.build_image(BuildImageOptions { version: BuilderVersion::BuilderBuildKit, q: true, ..options }, None, Some(body_full(dockerfile.into())));
-    let line = |stream: Option<String>| stream.map(|line| line.trim().to_owned()).filter(|line| !line.is_empty());
-    let id = answered.try_fold(None, async |id, BuildInfo { stream, aux, .. }| Ok(aux.and_then(|ImageId { id: made }| made).or_else(|| line(stream)).or(id))).await?;
-    id.ok_or(DriverError::Unanswered { subject })
 }

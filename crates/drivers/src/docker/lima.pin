@@ -1,2 +1,0 @@
-aarch64 https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc
-x86_64 https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6

@@ -19,7 +19,7 @@ use std::{env, thread};
 
 use tempfile::TempDir;
 use tokio::runtime::Builder;
-use zirbana_drivers::docker::install::accessed;
+use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::reached;
 use zirbana_planner::access::{RELEASE, endpoint};
 use zirbana_types::Os;

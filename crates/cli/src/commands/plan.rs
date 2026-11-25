@@ -19,7 +19,7 @@ use jiff::Timestamp;
 use secrecy::SecretString;
 use zirbana_catalog::Machine;
 use zirbana_document::{Bucket, Container, Daemon, DockerStart, Document, Environment, Scope, Secrets};
-use zirbana_drivers::docker::install::accessed;
+use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::secrets::downloaded;
 use zirbana_drivers::supervisor::{self, On, contents, same, timed};

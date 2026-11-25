@@ -53,6 +53,7 @@ deny                          = [
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
+    { crate = "russh", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only the SSH driver reaches a machine, and a trial reads an SSH server beside the driver it tries" },
     # --- [REFUSED]
     { crate = "anyhow", wrappers = ["prost-derive"], reason = "Each crate returns its own error enum, the binary included, and prost-derive's macros, which every prost message derives through, name it" },
     { crate = "eyre", reason = "Each crate returns its own error enum, the binary included" },

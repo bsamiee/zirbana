@@ -1,8 +1,7 @@
 //! The guest a Mac runs Docker in, row 02 of `docs/ARCHITECTURE.md` section 03.
 //!
-//! `limactl` alone, fetched into the engine's folder on first need and driven by arguments and exit codes under Lima's home of that folder.
-//! `lima.pin` beside this file names Lima's archive for each Mac architecture with the SHA-256 `SHA256SUMS` of Lima's release v2.3.0 states, read
-//! on 2026-11-24 (decision 413).
+//! `limactl` alone, fetched into the engine's folder on first need at its pin and driven by arguments and exit codes under Lima's home of that
+//! folder.
 
 use core::iter;
 use std::env::{self, JoinPathsError};
@@ -16,17 +15,22 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::task;
 use zirbana_planner::access::{SCRIPT, SCRIPT_SHA256};
-use zirbana_planner::guest::{Guest, LISTED, NAME, pinned, steps};
+use zirbana_planner::guest::{Guest, LISTED, NAME, steps};
 
 use super::{Docker, DriverError};
 use crate::fetch::{Packed, Unfetched, installed};
 
+/// Lima's archive for this computer's architecture and its SHA-256 (decision 413).
+///
+/// Each is Lima's release v2.3.0 as its `SHA256SUMS` states it, read on 2026-11-24, and each architecture the engine is built for names one.
+pub const LIMA: (&str, &str) = cfg_select! {
+    target_arch = "aarch64" => ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz", "b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc"),
+    target_arch = "x86_64" => ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz", "d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6"),
+};
+
 /// What keeps the engine's guest from its stated state.
 #[derive(Debug, thiserror::Error)]
 pub enum Unmet {
-    /// The engine was built for an architecture no pin names, which no Mac runs.
-    #[error("no pin of `limactl` names this computer's architecture")]
-    Unpinned,
     #[error("could not fetch a program the guest needs")]
     Fetch(#[from] Unfetched),
     /// A command of `limactl` that ended otherwise than 0, whose own error it printed, Apple's refusal of a size among them (decision 427).
@@ -76,7 +80,7 @@ pub async fn running(docker: &Docker) -> Result<Vec<String>, DriverError> {
 pub async fn prepared(folder: &Path) -> Result<String, Unmet> {
     /// Where Docker's install script sits in the engine's folder once fetched at its pin.
     const SCRIPT_AT: &str = "lib/install.sh";
-    let (url, sha256) = pinned(include_str!("lima.pin"), env::consts::ARCH).ok_or(Unmet::Unpinned)?;
+    let (url, sha256) = LIMA;
     fs_err::tokio::create_dir_all(folder.join("lima")).await?;
     installed(url, sha256, folder, "bin/limactl", Packed::Whole("./bin/limactl")).await?;
     installed(SCRIPT, SCRIPT_SHA256, folder, SCRIPT_AT, Packed::Bare).await?;

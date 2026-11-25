@@ -26,9 +26,8 @@ use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::{env, thread};
+use std::thread;
 
-use bollard::Docker;
 use bollard::models::{SystemVersion, VolumeCreateRequest};
 use bollard::query_parameters::CreateImageOptions;
 use futures::TryStreamExt as _;
@@ -38,11 +37,12 @@ use tempfile::{NamedTempFile, TempDir};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
 use zirbana_document::Scope;
-use zirbana_drivers::docker::reached;
+use zirbana_drivers::docker::guest::LIMA;
+use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::fetch::{Packed, fetched, installed};
 use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::guest::{file, pinned};
+use zirbana_planner::guest::file;
 use zirbana_planner::supervisor::{Status, files, prefixed, status};
 use zirbana_types::{Name, Os, Size};
 
@@ -96,7 +96,7 @@ impl Home {
     /// Fetches `limactl` at its pin, Lima's archive unpacked whole beside `bin` (decisions 413 and 414), and Docker's install script at its pin,
     /// whose text it returns.
     fn prepared(&self, runtime: &Runtime) -> io::Result<String> {
-        let (url, sha256) = pinned(include_str!("../../crates/drivers/src/docker/lima.pin"), env::consts::ARCH).ok_or_else(|| io::Error::other("no pin of Lima names this architecture"))?;
+        let (url, sha256) = LIMA;
         let script = NamedTempFile::new_in(self.0.path())?;
         runtime
             .block_on(async {

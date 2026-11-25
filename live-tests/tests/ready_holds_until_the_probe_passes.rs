@@ -15,7 +15,6 @@ use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
 
-use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
@@ -24,7 +23,7 @@ use rstest::rstest;
 use tokio::time;
 use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::probe::{Unready, ready};
-use zirbana_drivers::docker::{DriverError, reached};
+use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::docker::{network, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::Os;

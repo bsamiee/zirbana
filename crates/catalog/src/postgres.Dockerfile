@@ -1,5 +1,5 @@
 # The PostgreSQL member's image (decisions 201, 443, 482, and 524): `postgres:19` from ECR Public at the digest `postgres.pin` names as `base`
-# and PGDG's packages at the versions below, built through Docker's quiet `/build` to one digest under the pin's `SOURCE_DATE_EPOCH`,
+# and PGDG's packages at the versions below, built by one `Control.Solve` of BuildKit to one digest under the pin's `SOURCE_DATE_EPOCH`,
 # `rewrite-timestamp`, and OCI media types. A queue is the work schema's SQL and no extension, so the image holds no pgmq.
 ARG BASE
 FROM ${BASE}

@@ -7,11 +7,11 @@ use bollard::body_full;
 use bollard::container::LogOutput;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse};
-use bollard::query_parameters::{CreateImageOptions, LogsOptions, RemoveContainerOptions, UploadToContainerOptions};
+use bollard::query_parameters::{LogsOptions, RemoveContainerOptions, UploadToContainerOptions};
 use futures::TryStreamExt as _;
 use zirbana_catalog::Evaluation;
 
-use super::{Docker, DriverError, gone, warned};
+use super::{Docker, DriverError, gone, pulled, warned};
 
 /// What `evaluation`'s command printed to its standard output in a container of its image on `docker`, with each of its files at
 /// `/repo/<path>`.
@@ -25,8 +25,7 @@ use super::{Docker, DriverError, gone, warned};
 pub async fn evaluated(docker: &Docker, evaluation: Evaluation<'_>) -> Result<Vec<u8>, DriverError> {
     let Evaluation { image, files, workdir, command } = evaluation;
     if gone(docker.inspect_image(image).await)?.is_none() {
-        let options = CreateImageOptions { from_image: Some(image.to_owned()), ..CreateImageOptions::default() };
-        docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| DriverError::Registry { image: image.to_owned(), source })?;
+        pulled(docker, image, None).await?;
     }
     let body = ContainerCreateBody { image: Some(image.to_owned()), cmd: Some(command.clone()), working_dir: Some(workdir), ..ContainerCreateBody::default() };
     let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await?;

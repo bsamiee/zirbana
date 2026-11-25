@@ -187,15 +187,5 @@ pub fn agent(home: &Path) -> io::Result<Daemon<Keep, Scope>> {
     })
 }
 
-/// The URL and the SHA-256 of the file `pin` names for `arch`, as Rust names an architecture, a pin holding one row of the three per
-/// architecture (decision 413).
-#[must_use]
-pub fn pinned<'pin>(pin: &'pin str, arch: &str) -> Option<(&'pin str, &'pin str)> {
-    pin.lines().map(str::split_ascii_whitespace).find_map(|mut words| match (words.next_chunk().ok()?, words.next()) {
-        ([named, url, sha256], None) if named == arch => Some((url, sha256)),
-        ([_, _, _], _) => None,
-    })
-}
-
 /// Bytes rounded down to a whole MiB and never below one, since Apple's Virtualization framework refuses a memory of no whole MiB (decision 426).
 fn whole(bytes: u64) -> u64 { (bytes >> 20).max(1) << 20 }

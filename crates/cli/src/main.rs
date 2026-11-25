@@ -348,7 +348,6 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unheld { label: _ }
             | EngineError::Closed => Self::Protocol,
             EngineError::Guest(error) => match error {
-                Unmet::Unpinned => Self::Software,
                 Unmet::Path(_) => Self::Config,
                 Unmet::Fetch(_) | Unmet::Ended { command: _, status: _ } => Self::Unavailable,
                 Unmet::Io(source) => source.into(),

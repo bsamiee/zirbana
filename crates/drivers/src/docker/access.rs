@@ -1,4 +1,4 @@
-//! Docker on a Linux computer (decisions 203 and 204).
+//! Access to Docker on a Linux computer, the driver of `zirbana_planner::access` (decisions 203 and 204).
 //!
 //! Docker's own install script runs where the socket is absent, the user joins group `docker`, and the engine runs again under `sg docker`
 //! where the socket refuses a process whose login predates that group.

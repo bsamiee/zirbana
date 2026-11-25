@@ -37,6 +37,7 @@ test-group     = "lima"
 [[profile.live.overrides]]
 filter         = "test(/^bases_build_an_app::/) | test(/^image_builds_over_grpc::/)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # Each case's solve resolves its base's images and builds an app from nothing, the .NET SDK's restore and self-contained publish the longest
+success-output = "immediate"                               # The case of trial [23] writes the bytes each fetch took through the forward
 test-group     = "image"                                   # One build at a time, and the case of a base its daemon lacks overlaps no build that reads one
 
 [[profile.live.overrides]]
@@ -96,6 +97,12 @@ success-output = "immediate" # The plan's case writes each plan's status, stdout
 [[profile.live.overrides]]
 filter         = "test(/^snapshot_equals_git::a_snapshot_limited_by_pathspecs/)"
 success-output = "immediate" # Trial 31 writes the time of a snapshot limited by pathspecs and of a whole one over 20,000 files
+
+[[profile.live.overrides]]
+filter         = "test(/^ssh_holds_a_bare_machine::/)"
+slow-timeout   = { period = "60s", terminate-after = 5 } # The stand-in's guest boots from a cold image, and each step after it takes seconds
+success-output = "immediate"                               # The case writes how long the second connection's forward waited
+test-group     = "lima"
 
 [[profile.live.overrides]]
 filter         = "test(/^registry_reaches_a_machine::/)"

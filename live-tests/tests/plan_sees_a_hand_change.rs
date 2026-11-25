@@ -18,14 +18,13 @@ use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;
 
-use bollard::Docker;
 use bollard::models::{ContainerCreateBody, ContainerUpdateBody, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
 use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, decoded};
-use zirbana_drivers::docker::{DriverError, observed, reached};
+use zirbana_drivers::docker::{Docker, DriverError, observed, reached};
 use zirbana_planner::docker::{Change, HeldError, Holder, Image, Route, Steps, Wanted, network, planned, wanted};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};

@@ -9,12 +9,11 @@ use std::io;
 use http_body_util::BodyExt as _;
 use hyper::header::{AUTHORIZATION, HeaderValue};
 use hyper::{Request, StatusCode};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use zirbana_types::Name;
+
+use crate::fetch::client;
 
 /// What a read of the secret store refuses, or fails at.
 #[derive(Debug, thiserror::Error)]
@@ -49,16 +48,14 @@ struct Reasons {
 ///
 /// The variables Doppler adds to each config, `DOPPLER_CONFIG`, `DOPPLER_ENVIRONMENT`, and `DOPPLER_PROJECT`, sit among them. The project is
 /// sent as written for Doppler to refuse (decision 191), and a config takes its environment's name (gap 04.2 04). The client trusts this
-/// computer's own roots and speaks TLS 1.3 alone, as each fetch does, and the token's header is marked sensitive.
+/// computer's own roots and speaks TLS 1.3 alone, the client of each fetch, and the token's header is marked sensitive.
 pub async fn downloaded(project: &str, config: &Name, token: Option<&SecretString>) -> Result<BTreeMap<String, SecretString>, Unread> {
     const DOWNLOAD: &str = "https://api.doppler.com/v3/configs/config/secrets/download";
     let token = token.ok_or_else(|| Unread::Token { project: project.to_owned(), config: config.clone() })?;
     let query = serde_urlencoded::to_string([("project", project), ("config", config.as_ref()), ("format", "json")])?;
     let mut bearer = HeaderValue::try_from(format!("Bearer {}", token.expose_secret())).map_err(hyper::http::Error::from)?;
     bearer.set_sensitive(true);
-    let https = HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build();
-    let client = Client::builder(TokioExecutor::new()).build::<_, String>(https);
-    let answer = client.request(Request::get(format!("{DOWNLOAD}?{query}")).header(AUTHORIZATION, bearer).body(String::new())?).await?;
+    let answer = client()?.request(Request::get(format!("{DOWNLOAD}?{query}")).header(AUTHORIZATION, bearer).body(String::new())?).await?;
     let status = answer.status();
     let body = answer.into_body().collect().await?.to_bytes();
     if status != StatusCode::OK {

@@ -21,18 +21,18 @@ use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatusError, Output, Stdio};
-use std::{env, thread};
+use std::thread;
 
 use bollard::models::VolumeCreateRequest;
 use nonempty_collections::nev;
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
 use zirbana_document::Docker;
-use zirbana_drivers::docker::guest::{Unmet, carried, locked, observed, prepared};
+use zirbana_drivers::docker::guest::{LIMA, Unmet, carried, locked, observed, prepared};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, Unfetched, installed};
 use zirbana_planner::access::{RELEASE, endpoint};
-use zirbana_planner::guest::{Guest, Unplanned, file, guest, pinned};
+use zirbana_planner::guest::{Guest, Unplanned, file, guest};
 use zirbana_types::{Os, Size};
 
 use crate::support::awaited;
@@ -62,7 +62,7 @@ enum Unseen {
 #[tokio::test]
 async fn an_archive_of_another_hash_leaves_nothing_in_the_folder() -> Result<(), Unseen> {
     const PINNED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-    let (url, sha256) = pinned(include_str!("../../crates/drivers/src/docker/lima.pin"), env::consts::ARCH).ok_or(Unmet::Unpinned)?;
+    let (url, sha256) = LIMA;
     let folder = TempDir::new_in("/tmp")?;
     let fetch = installed(url, PINNED, folder.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await;
     assert_matches!(fetch, Err(Unfetched::Mismatch { url: _, pinned: PINNED, found }) if found == sha256, "the SHA-256 of Lima's `SHA256SUMS`, against a pin it differs from");
@@ -76,7 +76,7 @@ async fn a_program_at_its_pin_is_fetched_again_once_its_pin_changes() -> Result<
     /// A URL no fetch reaches, since `.invalid` names no host (RFC 6761).
     const NOWHERE: &str = "https://zirbana.invalid/lima.tar.gz";
     const CHANGED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-    let (url, pin) = pinned(include_str!("../../crates/drivers/src/docker/lima.pin"), env::consts::ARCH).ok_or(Unmet::Unpinned)?;
+    let (url, pin) = LIMA;
     let folder = TempDir::new_in("/tmp")?;
     let install = async |from, sha256| installed(from, sha256, folder.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await;
     install(url, pin).await?;

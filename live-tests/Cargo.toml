@@ -19,10 +19,6 @@ name = "engine_binary_arrives"
 path = "tests/engine_binary_arrives.rs"
 
 [[test]]
-name = "image_builds_without_session"
-path = "tests/image_builds_without_session.rs"
-
-[[test]]
 name = "local_runs_unchanged"
 path = "tests/local_runs_unchanged.rs"
 
@@ -60,7 +56,7 @@ zirbana-store.workspace = true
 zirbana-types.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 age.workspace = true
-bollard = { workspace = true, features = ["http", "pipe"] }
+bollard.workspace = true
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true

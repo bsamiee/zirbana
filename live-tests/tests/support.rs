@@ -9,7 +9,6 @@ use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
-use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions};
@@ -22,7 +21,7 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_document::{Daemon, Scope, decoded};
-use zirbana_drivers::docker::reached;
+use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::supervisor::{On, observed_status};
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};

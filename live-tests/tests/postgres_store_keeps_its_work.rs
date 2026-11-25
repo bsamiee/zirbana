@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
-use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions};
 use futures::{StreamExt as _, stream};
@@ -30,7 +29,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Category, Member, machine};
-use zirbana_drivers::docker::{DriverError, changed, daemon, reached};
+use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, reached};
 use zirbana_planner::docker::{Change, PartError, image};
 use zirbana_types::{Generated, Name, Refusal};
 use zirbana_worker::{

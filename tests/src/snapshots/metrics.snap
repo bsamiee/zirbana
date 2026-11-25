@@ -51,7 +51,7 @@ expression: members
   "zirbana-cli": {
     "dependencies": 37,
     "files": 11,
-    "lines": 1907,
+    "lines": 1906,
     "wide_lines": 86,
     "structs": 11,
     "enums": 8,
@@ -124,19 +124,19 @@ expression: members
     "public": 154
   },
   "zirbana-drivers": {
-    "dependencies": 46,
+    "dependencies": 47,
     "files": 21,
-    "lines": 3567,
-    "wide_lines": 131,
-    "structs": 23,
+    "lines": 3629,
+    "wide_lines": 135,
+    "structs": 24,
     "enums": 19,
-    "variants": 105,
+    "variants": 104,
     "traits": 0,
     "aliases": 0,
-    "functions": 109,
-    "long_functions": 8,
+    "functions": 112,
+    "long_functions": 7,
     "long_files": 2,
-    "public": 132
+    "public": 133
   },
   "zirbana-executor": {
     "dependencies": 4,
@@ -156,14 +156,14 @@ expression: members
   "zirbana-live-tests": {
     "dependencies": 36,
     "files": 40,
-    "lines": 9825,
-    "wide_lines": 634,
-    "structs": 37,
+    "lines": 9872,
+    "wide_lines": 639,
+    "structs": 39,
     "enums": 25,
-    "variants": 175,
+    "variants": 174,
     "traits": 0,
-    "aliases": 7,
-    "functions": 400,
+    "aliases": 8,
+    "functions": 396,
     "long_functions": 22,
     "long_files": 5,
     "public": 1
@@ -171,17 +171,17 @@ expression: members
   "zirbana-planner": {
     "dependencies": 20,
     "files": 17,
-    "lines": 2725,
+    "lines": 2715,
     "wide_lines": 83,
     "structs": 27,
     "enums": 26,
     "variants": 115,
     "traits": 0,
     "aliases": 0,
-    "functions": 94,
+    "functions": 93,
     "long_functions": 3,
     "long_files": 1,
-    "public": 201
+    "public": 200
   },
   "zirbana-providers": {
     "dependencies": 4,
@@ -231,14 +231,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 30,
     "files": 34,
-    "lines": 15332,
-    "wide_lines": 1076,
+    "lines": 15303,
+    "wide_lines": 1074,
     "structs": 8,
     "enums": 17,
     "variants": 82,
     "traits": 0,
     "aliases": 12,
-    "functions": 908,
+    "functions": 906,
     "long_functions": 2,
     "long_files": 15,
     "public": 0

@@ -1,30 +1,28 @@
 //! Trial [38] of `docs/ARCHITECTURE.md` section 09 and slice S1 of `docs/research/phase-06-plan.md`: the catalog's PostgreSQL Dockerfile,
-//! built through the driver's quiet `/build` on the pin's base under the pin's `SOURCE_DATE_EPOCH`, reaches the pin's manifest and config
+//! built through the driver's one solve on the pin's base under the pin's `SOURCE_DATE_EPOCH`, reaches the pin's manifest and config
 //! digests of its platform from nothing, twice; the engine's pull of a part's image brings it by its routes in order, from the second registry
 //! where the first is stopped, and by a build where no registry answers, and refuses a build that reaches another digest, naming both; a
 //! container created by `sha256:<digest>` names it (decisions 482 and 508); and Docker's older image store, where an image's id is its config
 //! digest, names a pulled image by the pin's config digest and finds none by its manifest's.
 //!
 //! The registries are `registry:3` containers named `zirbana-trial-image-<case>-<letter>`, published on `127.0.0.1`, and the older store is
-//! Docker 29.10.0, the release `crates/drivers/src/docker/docker.pin` names, run with `--storage-driver=overlay2` as
+//! Docker 29.10.0's `dind` image by digest, run with `--storage-driver=overlay2` as
 //! `zirbana-trial-image-older-docker`. The index is made by `docker buildx imagetools create`, the release's merge (`research/phase-06-plan.md`
 //! gap [04.1][13]). Each case removes what a killed run left under its names before it starts, and its containers with their volumes, its
 //! network, and the image it built or pulled with every name it holds before it asserts. A build the case makes writes its time, and the index
 //! case the sizes it read.
 #![feature(deref_patterns)]
 
-use core::future;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::HashMap;
+use core::{future, iter};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use bollard::Docker;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest, PortBinding};
-use bollard::query_parameters::{BuildImageOptions, CreateContainerOptions, CreateImageOptions, LogsOptions, PushImageOptions, RemoveContainerOptions, RemoveImageOptions, TagImageOptions};
+use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, LogsOptions, PushImageOptions, RemoveContainerOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _, nev};
 use rstest::rstest;
@@ -33,7 +31,8 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Built, Digests, Member, Pin, pin};
-use zirbana_drivers::docker::{DriverError, built, changed, daemon, digest, reached};
+use zirbana_drivers::docker::solve::solved;
+use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, digest, reached};
 use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, image};
 
 /// The repository each local registry holds the image under.
@@ -75,22 +74,14 @@ async fn part_image(docker: &Docker) -> Result<(Daemon, Image), Error> {
     Ok((daemon, image))
 }
 
-/// Builds the catalog's Dockerfile for `platform`, or the daemon's own where empty, on the pin's base under `epoch` as `tag`, from nothing, and
-/// returns the id the build answered, as the driver reads it, with the time the build took written out. The base is pulled for that platform
-/// first, since a build with no session resolves none.
+/// Builds the catalog's Dockerfile for `platform`, or the daemon's own where empty, on the pin's base under `epoch` as `tag`, from nothing, by
+/// the driver's one solve with no cache, and returns the id the build answered, with the time the build took written out.
 async fn build(docker: &Docker, tag: &str, platform: &str, epoch: u64) -> Result<String, Error> {
     let Built { repositories: _, base, epoch: _, platforms: _, dockerfile } = built_pin()?;
-    let pull = CreateImageOptions { from_image: Some(base.to_owned()), platform: platform.to_owned(), ..CreateImageOptions::default() };
-    docker.create_image(Some(pull), None, None).try_collect::<Vec<_>>().await?;
+    let stated = [("build-arg:BASE", base), ("build-arg:SOURCE_DATE_EPOCH", &epoch.to_string()), ("no-cache", "")].map(|(key, value)| (key.to_owned(), value.to_owned()));
+    let attributes = iter::chain(stated, (!platform.is_empty()).then(|| ("platform".to_owned(), platform.to_owned())));
     let began = Instant::now();
-    let options = BuildImageOptions {
-        t: Some(tag.to_owned()),
-        platform: platform.to_owned(),
-        nocache: true,
-        buildargs: Some(HashMap::from([("BASE".to_owned(), base.to_owned()), ("SOURCE_DATE_EPOCH".to_owned(), epoch.to_string())])),
-        ..BuildImageOptions::default()
-    };
-    let id = built(docker, options, dockerfile.to_owned()).await.map_err(io::Error::other)?;
+    let id = solved(docker, dockerfile, [base], attributes, tag).await.map_err(io::Error::other)?;
     let named = if platform.is_empty() { "the daemon's platform" } else { platform };
     tokio::io::stdout().write_all(format!("{tag} for {named} under {epoch}: {id} in {:.1} s\n", began.elapsed().as_secs_f64()).as_bytes()).await?;
     Ok(id)

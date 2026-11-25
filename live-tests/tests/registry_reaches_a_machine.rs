@@ -15,7 +15,6 @@ use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptions, ListImagesOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions};
@@ -28,8 +27,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
 use zirbana_catalog::Digests;
 use zirbana_drivers::docker::registry::{pushed, served};
-use zirbana_drivers::docker::solve::{App, Reach, solved};
-use zirbana_drivers::docker::{changed, daemon, dialed, reached};
+use zirbana_drivers::docker::solve::{self, App};
+use zirbana_drivers::docker::{Docker, changed, daemon, dialed, reached};
 use zirbana_drivers::git::{self, snapshot};
 use zirbana_drivers::ssh::forwarded;
 use zirbana_planner::docker::{Change, Untunnelled, tunnelled};
@@ -91,7 +90,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
         let machined = daemon(&docker).await?;
         let built =
             App { dockerfile: &dockerfile, bases: &BTreeSet::from([BASE]), platform: &machined.platform, snapshot: &taken, served: &repository, env: &BTreeMap::new(), rebuild: "0", name: BUILT };
-        let id = solved(Reach::Socket(&socket().await?), &built).await?;
+        let id = solve::built(&reached(&socket().await?)?, &built).await?;
         let every = |failed| io::Error::other(format!("{failed:?}"));
         let registry = served(&local).await.map_err(every)?;
         let again = served(&local).await.map_err(every)?;

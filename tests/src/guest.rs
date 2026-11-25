@@ -14,7 +14,6 @@
 //! - `Guest::{Make, Made { running: bool, edits: Option<NEVec<String>> }}`, and `steps(guest: &Guest) -> Vec<Vec<&str>>`: the commands of
 //!   `limactl` that carry it out, each the arguments after the program
 //! - `agent(home: &Path) -> io::Result<Daemon<Keep, Scope>>`: the daemon of the launchd agent, rendered by `supervisor::files` under `OWN`
-//! - `pinned(pin: &str, arch: &str) -> Option<(&str, &str)>`: the URL and the SHA-256 of the file a pin names for an architecture
 //!
 //! A listing is written as Lima 2.3.0 prints an instance (`pkg/limatype/lima_instance.go:26-51`): sizes in bytes as the guest's file states them,
 //! running or stopped (`research/lima-alone.md` section 03), and `param` holding the file's variables.
@@ -35,7 +34,7 @@ use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zirbana_document::{Docker, DockerStart};
-use zirbana_planner::guest::{Guest, Unplanned, agent, file, guest, pinned, steps};
+use zirbana_planner::guest::{Guest, Unplanned, agent, file, guest, steps};
 use zirbana_planner::supervisor::{OWN, files};
 use zirbana_types::{Os, Size};
 
@@ -324,34 +323,6 @@ fn agent_runs_plain_starts_of_the_guest_kept_alive_under_lima_s_home() -> io::Re
         "DESIGN [209]:\n{text}"
     );
     Ok(())
-}
-
-// --- [PINS]
-
-/// A pin of two rows, the second architecture's file named first, each hash distinct, and a third row of four words.
-const PIN: &str = concat!(
-    "x86_64 https://example.com/v1.2.3/tool-x86_64 1111111111111111111111111111111111111111111111111111111111111111\n",
-    "aarch64 https://example.com/v1.2.3/tool-arm64 2222222222222222222222222222222222222222222222222222222222222222\n",
-    "arm64 https://example.com/v1.2.3/tool-arm64 3333333333333333333333333333333333333333333333333333333333333333 signed\n",
-);
-
-#[rstest]
-#[case::first_row("x86_64", Some(("https://example.com/v1.2.3/tool-x86_64", "1111111111111111111111111111111111111111111111111111111111111111")))]
-#[case::second_row("aarch64", Some(("https://example.com/v1.2.3/tool-arm64", "2222222222222222222222222222222222222222222222222222222222222222")))]
-#[case::unlisted("riscv64", None)]
-#[case::prefix_of_a_listed_one("x86", None)]
-// A row of the architecture holding a word past its hash is no row of a pin.
-#[case::row_of_four_words("arm64", None)]
-fn pin_names_the_file_of_each_architecture_it_lists(#[case] arch: &str, #[case] want: Option<(&str, &str)>) {
-    assert_eq!(pinned(PIN, arch), want, "{arch}");
-}
-
-#[rstest]
-// DESIGN [413]: `lima` 2.3.0 from its GitHub release, with the SHA-256 its `SHA256SUMS` states.
-#[case::on_apple_silicon("aarch64", "https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz", "b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc")]
-#[case::on_intel("x86_64", "https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz", "d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6")]
-fn limactl_is_pinned_at_its_release_for_each_mac(#[case] arch: &str, #[case] url: &str, #[case] sha256: &str) {
-    assert_eq!(pinned(include_str!("../../crates/drivers/src/docker/lima.pin"), arch), Some((url, sha256)), "{arch}");
 }
 
 // --- [PROPERTIES]

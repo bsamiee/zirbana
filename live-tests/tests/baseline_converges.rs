@@ -34,6 +34,7 @@ use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_document::{Scope, Ssh};
+use zirbana_drivers::docker::guest::LIMA;
 use zirbana_drivers::docker::{DriverError, dialed};
 use zirbana_drivers::fetch::{Packed, Unfetched, installed as fetched};
 use zirbana_drivers::machine::{converged, held};
@@ -41,7 +42,7 @@ use zirbana_drivers::ssh::{Machine, MachineError, Ran, connected, ran};
 use zirbana_drivers::supervisor::{JobError, On, changed, contents, found, observed, observed_status, placed, same, timed};
 use zirbana_planner::access::RELEASE;
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::guest::{file, pinned};
+use zirbana_planner::guest::file;
 use zirbana_planner::machine::{Step, baseline};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, path, planned, prefixed, tend, timer};
@@ -67,8 +68,6 @@ enum Untried {
     Exited { command: String, status: u32, err: String },
     #[error("`limactl` exited {status}: {err}")]
     Lima { status: ExitStatus, err: String },
-    #[error("no pin of Lima names this architecture")]
-    Unpinned,
     #[error("the guest holds no address on `lima0`")]
     Unaddressed,
     #[error(transparent)]
@@ -192,7 +191,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let engine = tokio::task::spawn_blocking(|| musl("zirbana", &["--package", "zirbana-cli"])).await.unwrap_or_else(|failed| panic::resume_unwind(failed.into_panic()))?;
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
-    let (url, sha256) = pinned(include_str!("../../crates/drivers/src/docker/lima.pin"), env::consts::ARCH).ok_or(Untried::Unpinned)?;
+    let (url, sha256) = LIMA;
     fetched(url, sha256, stand.0.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
     // The images of the engine's own guest file, 2 processors, 2 GiB, no mount, no containerd, and a `vzNAT` network.
     let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };

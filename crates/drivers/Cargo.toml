@@ -13,7 +13,7 @@ doctest = false # No doc comment holds an example to run
 base64.workspace = true
 bollard.workspace = true
 bollard-buildkit-proto.workspace = true
-derive_more.workspace = true
+derive_more = { workspace = true, features = ["deref"] }
 flate2.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -46,6 +46,7 @@ tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
 tonic.workspace = true
 tonic-prost.workspace = true
 tower-service.workspace = true

@@ -1,6 +1,6 @@
 //! Trials 14 and 28 of `docs/ARCHITECTURE.md` section 09 for slice S8 of `docs/research/phase-07-plan.md`: the Dockerfile the catalog
 //! generates for each base builds one app of a small workspace from its closure's paths alone, fetched by Git from the Git driver's `git
-//! daemon` with no session, through one `Control.Solve` of `zirbana_drivers::docker::solve::solved` (slice S9), and the image runs that app,
+//! daemon` with no session, through one `Control.Solve` of `zirbana_drivers::docker::solve::built` (slice S9), and the image runs that app,
 //! its workspace package and the app's own file of decision 344 among what it reads, where `pnpm deploy` of pnpm 12.23.0 yields a runnable
 //! app (trial 14). Each image holds the id the solve answered, its revision, its snapshot's tree, and its rebuild hash as labels, and HEAD's
 //! committer time as its creation (gap 04.9 row 06, `docs/DESIGN.md` sections 09.1 and 09.2), each read back from Docker.
@@ -15,15 +15,14 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use bollard::Docker;
 use bollard::query_parameters::RemoveImageOptions;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
 use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Package, bases, closure, dockerfile, rebuild};
 use zirbana_drivers::docker::context::evaluated;
-use zirbana_drivers::docker::solve::{App, Reach, solved};
-use zirbana_drivers::docker::{DriverError, daemon, dialed, reached};
+use zirbana_drivers::docker::solve::{App, built};
+use zirbana_drivers::docker::{Docker, DriverError, daemon, reached};
 use zirbana_drivers::git::{self, Unsnapped};
 
 use crate::support::socket;
@@ -108,21 +107,15 @@ pub(crate) async fn ran(program: &str, folder: &std::path::Path, arguments: &[&s
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned()).ok_or_else(|| io::Error::other(said()).into())
 }
 
-/// The daemon the `docker` program reaches.
-async fn docker() -> Result<Docker, Trial> {
-    let host = ran("docker", std::path::Path::new("."), &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
-    Ok(Docker::connect_with_host(&host)?)
-}
-
 /// What an image states of its build: its id, its labels of the engine's (`docs/DESIGN.md` section 09.2), and its creation time in seconds.
 pub(crate) type Stated = (String, BTreeMap<String, String>, i64);
 
 /// Commits each of `files`, read from this case's folder beside this file, into a repository, writes its snapshot and serves it through the
-/// Git driver, and builds the Dockerfile `generated` makes of the snapshot on the bases it names over gRPC on the daemon `reach` names, naming
+/// Git driver, and builds the Dockerfile `generated` makes of the snapshot on the bases it names over gRPC on `docker`, naming
 /// the image `zirbana-trial-bases:<case>`; returns that tag and what the image must state, each value read by the Git program, the rebuild
 /// hash over the tree id of each path the build reads.
 pub(crate) async fn served(
-    reach: Reach<'_>,
+    docker: &Docker,
     case: &str,
     files: &[&str],
     generated: impl AsyncFnOnce(&BTreeMap<String, Vec<u8>>) -> Result<(String, BTreeSet<&'static str>, Vec<String>), Trial>,
@@ -150,13 +143,9 @@ pub(crate) async fn served(
     let (env, tag) = (BTreeMap::new(), format!("zirbana-trial-bases:{case}"));
     let rebuild = rebuild(&dockerfile, &env, &trees)?;
     let serving = git::served(&taken.repository).await?;
-    let builder = match reach {
-        Reach::Socket(socket) => reached(socket)?,
-        Reach::Machine(machine) => dialed(machine)?,
-    };
-    let platform = daemon(&builder).await?.platform;
+    let platform = daemon(docker).await?.platform;
     let app = App { dockerfile: &dockerfile, bases: &bases, platform: &platform, snapshot: &taken, served: &serving, env: &env, rebuild: &rebuild, name: &tag };
-    let id = solved(reach, &app).await?;
+    let id = built(docker, &app).await?;
     let labels = BTreeMap::from([("org.opencontainers.image.revision", head), ("zirbana.build", rebuild), ("zirbana.tree", tree)]).into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
     Ok((tag, (id, labels, epoch.parse().map_err(io::Error::other)?)))
 }
@@ -174,7 +163,7 @@ pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<Stated, Trial> 
 /// What the image `tag` prints for `arguments`, with `tag` removed after it ran.
 async fn printed(tag: &str, arguments: &[&str]) -> Result<String, Trial> {
     let printed = ran("docker", std::path::Path::new("."), &[&["run", "--rm", tag], arguments].concat()).await;
-    docker().await?.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
+    reached(&socket().await?)?.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
     printed
 }
 
@@ -214,7 +203,7 @@ async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_the
     #[case] root: &str,
     #[case] stated: [BTreeSet<String>; 3],
 ) -> Result<(), Failure> {
-    let read = read(&docker().await?, &base, &snapshot(case, files).await?).await?;
+    let read = read(&reached(&socket().await?)?, &base, &snapshot(case, files).await?).await?;
     assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), (root, stated), "the {case} tool lists the app's own closure and every member");
     Ok(())
 }
@@ -227,7 +216,7 @@ struct Project {
 
 #[tokio::test]
 async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Failure> {
-    let (docker, snapshot) = (docker().await?, snapshot("node", NODE).await?);
+    let (docker, snapshot) = (reached(&socket().await?)?, snapshot("node", NODE).await?);
     let read = read(&docker, &Base::Node(package("./apps/portfolio")), &snapshot).await?;
     let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
     let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
@@ -260,8 +249,8 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
     #[case] arguments: &[&str],
     #[case] expected: &str,
 ) -> Result<(), Failure> {
-    let docker = docker().await?;
-    let (tag, wanted) = served(Reach::Socket(&socket().await?), case, files, async |snapshot| {
+    let docker = reached(&socket().await?)?;
+    let (tag, wanted) = served(&docker, case, files, async |snapshot| {
         let read = read(&docker, &base, snapshot).await?;
         Ok(generated(&Build::Base { base: &base, closure: &read, file, served: None }, paths(&read)))
     })
@@ -273,11 +262,11 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
 
 #[tokio::test]
 async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure> {
-    let (tag, expected) = served(Reach::Socket(&socket().await?), "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
+    let (tag, expected) = served(&reached(&socket().await?)?, "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
         Ok(generated(&Build::Files { folder: "./apps/docs/public" }, vec!["apps/docs/public".to_owned()]))
     })
     .await?;
-    assert_eq!(stated(&docker().await?, &tag).await?, expected, "the file server's image holds the engine's labels over its base's own, and HEAD's committer time");
+    assert_eq!(stated(&reached(&socket().await?)?, &tag).await?, expected, "the file server's image holds the engine's labels over its base's own, and HEAD's committer time");
     let name = "zirbana-trial-bases-files";
     let started = ran("docker", std::path::Path::new("."), &["run", "--detach", "--rm", "--name", name, "--publish", "127.0.0.1::80", &tag]).await;
     let answered = async {
@@ -287,7 +276,7 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure>
     }
     .await;
     ran("docker", std::path::Path::new("."), &["rm", "--force", name]).await?;
-    docker().await?.remove_image(&tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
+    reached(&socket().await?)?.remove_image(&tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
     assert_eq!(answered?, "<p>docs</p>", "the file server answers the folder's index at its root");
     Ok(())
 }

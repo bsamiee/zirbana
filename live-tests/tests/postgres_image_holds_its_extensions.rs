@@ -1,5 +1,5 @@
 //! Trial [12] of `docs/ARCHITECTURE.md` section 09: the PostgreSQL member's image, as the engine's pull of a part brings it where no registry
-//! answers, built from `crates/catalog/src/postgres.Dockerfile` through the driver's quiet `/build` to the pin's digest, starts under the command and
+//! answers, built from `crates/catalog/src/postgres.Dockerfile` through the driver's one solve to the pin's digest, starts under the command and
 //! the variable the catalog's `machine` form gives (decisions 268 and 453), lists in `pg_available_extension_versions` the names
 //! `crates/catalog/src/postgres.extensions` holds (decision 443), `pg_partman` among them and pgmq not, creates each of them in one database, and
 //! runs `PgBouncer` by the catalog's command and the two files the driver's create puts into its container, which takes a client to the server

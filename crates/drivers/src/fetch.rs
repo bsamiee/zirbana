@@ -12,8 +12,9 @@ use http_body_util::BodyExt as _;
 use hyper::header::LOCATION;
 use hyper::http::uri::InvalidUri;
 use hyper::{StatusCode, Uri};
-use hyper_rustls::HttpsConnectorBuilder;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tar::Archive;
 use tempfile::NamedTempFile;
@@ -51,13 +52,18 @@ pub enum Packed {
     Whole(&'static str),
 }
 
+/// The HTTPS client of each fetch and each read of the secret store, which trusts this computer's own roots and speaks TLS 1.3 alone, as
+/// `rustls` does without its `tls12` feature.
+pub(crate) fn client() -> io::Result<Client<HttpsConnector<HttpConnector>, String>> {
+    Ok(Client::builder(TokioExecutor::new()).build(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build()))
+}
+
 /// Writes what `url` answers into `file`, a file or any other writer, as each frame arrives, hashing every byte on its way, and returns once their SHA-256 is `sha256`.
 ///
 /// Only an `Ok` lets a caller run or unpack what `file` holds. Redirects are followed to the tenth, as a release on GitHub redirects to its
-/// storage. The client trusts this computer's own roots and speaks TLS 1.3 alone, as `rustls` does without its `tls12` feature.
+/// storage.
 pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut (impl AsyncWrite + Unpin)) -> Result<(), Unfetched> {
-    let https = HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build();
-    let client = Client::builder(TokioExecutor::new()).build::<_, String>(https);
+    let client = client()?;
     let mut answer = client.get(Uri::from_static(url)).await?;
     for _ in 0..10 {
         let Some(location) = answer.headers().get(LOCATION).filter(|_| answer.status().is_redirection()) else { break };
