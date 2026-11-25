@@ -1,11 +1,11 @@
-//! The session process's pure half: the label of a caller from its process id and start time, and the counts `serve` keeps per label, which say
+//! The session process's pure half: the label of a caller from its process id, start time, and process group, and the counts `serve` keeps per label, which say
 //! which labels fall due for removal, whether a hold waits on a removal, when `serve` next wakes, and when the process is idle, with no socket and
 //! no process table read.
 //!
 //! Written from `DESIGN.md` section 11 and decisions [242] to [249], [361], [362], [433], and [436] to [439] of its section 16, and
 //! `research/phase-05-plan.md` section 03 and section 04.8. The interface these tests call, in `zirbana_planner::session`:
-//! - `label(pid: u32, start: u64) -> String`: the SHA-256 in lowercase hex of `<pid>:<start>`, each in decimal, `start` the process's start in
-//!   whole seconds since the epoch as `sysinfo` reads it (decision [246], the plan's 04.8 row [02])
+//! - `label(pid: u32, start: u64, group: u32) -> String`: the SHA-256 in lowercase hex of `<pid>:<start>:<pgid>`, each in decimal, `start` the
+//!   process's start in whole seconds since the epoch as `sysinfo` reads it, and `group` the process group of `attach` (decisions [246] and [534])
 //! - `Counts::new(started: Instant) -> Counts`: the counts of a process that started at an instant and holds no label, deriving `Debug`
 //! - `Counts::held(self, label: &str) -> Counts`: a connection holds a label, raising its count at once and ending any wait for its removal
 //! - `Counts::closed(self, label: &str, now: Instant) -> Counts`: a connection of a label closes at an instant, lowering its count, and a label
@@ -41,7 +41,7 @@ use zirbana_planner::session::{Counts, label};
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// The label of a test runner hashed by decision [246].
-const RUNNER: &str = "8368f8b86037745d32d78f86ec1cc98e008cbf6f03f2e6dcac3e8ce20df3b01c";
+const RUNNER: &str = "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c";
 
 /// The label of `up` and `exec` (decisions [361] and [362]), which sorts after `RUNNER`.
 const TOOLS: &str = "tools.local";
@@ -54,19 +54,20 @@ fn removing() -> Counts { Counts::new(after(0)).held(RUNNER).closed(RUNNER, afte
 
 // --- [LABEL]
 
-/// Each digest worked by hand: `printf '%s' '<pid>:<start>' | shasum -a 256`, checked by `openssl dgst -sha256`.
+/// Each digest worked by hand: `printf '%s' '<pid>:<start>:<pgid>' | shasum -a 256`, checked by `openssl dgst -sha256`.
 #[rstest]
-#[case::zero_process_id_at_the_epoch(0, 0, "ac72368a586a18c19088393573ce03074b8e8a4d8c21add8729af1890a407e52")]
-#[case::first_process_at_the_epoch(1, 0, "a6685f3b62d57bfc4935263140bae87fcd48088975c238c1c8455fa2c716659d")]
-#[case::a_test_runner(4242, 1_764_000_000, "8368f8b86037745d32d78f86ec1cc98e008cbf6f03f2e6dcac3e8ce20df3b01c")]
+#[case::zero_of_each(0, 0, 0, "e8ca2bd51293d64a258fa06d61809d2630efb827bfde97f6fa9209b51bb32ba7")]
+#[case::a_test_runner_in_its_own_group(4242, 1_764_000_000, 4242, "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c")]
 // One start, another process id: a second runner started in the same second.
-#[case::another_process_started_in_the_same_second(71_692, 1_764_000_000, "0e25fbdefd3ff7eb2a88618976c2a29849ddc619b8067367a1f59ce699812d70")]
+#[case::another_process_started_in_the_same_second(71_692, 1_764_000_000, 4242, "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206")]
+// One runner, another group: a run a shell under job control starts joins no other run of that shell (decision [534]).
+#[case::another_group_of_one_runner(4242, 1_764_000_000, 4243, "bd9936710ce194fdb0d6d4cc6a99cca7cf97bbbe1674b7995494ff76cff4f644")]
 // One process id, another start: a reused id joins no old session (decision [246]).
-#[case::a_reused_process_id(4242, 1_764_000_001, "4b08e095af3e42c1e4d8ca75d7cfe5bd101264a04ca4cb69387b57751e0df297")]
+#[case::a_reused_process_id(4242, 1_764_000_001, 4242, "c2a8d0d03b0eaf4078ea4f93e0e9c5238c47bea7cbf67ea8807f982ede439af5")]
 // The largest of each, past `i32::MAX` and `i64::MAX`.
-#[case::largest_process_id_and_start(u32::MAX, u64::MAX, "385f36b04d3564428227646541f3416e18ca278414128cfb602432f274a86cea")]
-fn caller_label_is_the_sha256_of_its_process_id_and_start_in_decimal(#[case] pid: u32, #[case] start: u64, #[case] want: &str) {
-    assert_eq!(label(pid, start), want, "DESIGN [246], the plan's 04.8[02]: `{pid}:{start}`");
+#[case::largest_of_each(u32::MAX, u64::MAX, u32::MAX, "ce705dd18fd286a68e9400ba1eb1c9bcc001021cc8decbf8438c186d15101b54")]
+fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[case] pid: u32, #[case] start: u64, #[case] group: u32, #[case] want: &str) {
+    assert_eq!(label(pid, start, group), want, "DESIGN [246] and [534]: `{pid}:{start}:{group}`");
 }
 
 // --- [DUE]

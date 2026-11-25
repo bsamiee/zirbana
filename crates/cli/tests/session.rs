@@ -25,8 +25,8 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, Updat
 use tempfile::TempDir;
 use zirbana_planner::session::label;
 
-/// A label as decision 246 hashes one, for `4242:1764000000`.
-const LABEL: &str = "8368f8b86037745d32d78f86ec1cc98e008cbf6f03f2e6dcac3e8ce20df3b01c";
+/// A label as decisions 246 and 534 hash one, for `4242:1764000000:4242`.
+const LABEL: &str = "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c";
 
 /// What one answer of the session process says: its id, and its result or the code of its error (JSON-RPC 2.0 section 5).
 #[derive(Debug, PartialEq, Deserialize)]
@@ -144,13 +144,14 @@ fn serve_binds_where_a_killed_process_left_its_socket() -> io::Result<()> {
 
 #[test]
 fn attach_holds_its_runners_label_until_its_input_closes() -> io::Result<()> {
-    // The label of the process that started this one, the test runner of a process this one starts (decision 246).
+    // The label of the process that started this one, the test runner of a process this one starts, and of this one's group, which a process it
+    // starts joins (decisions 246 and 534).
     let runner = || {
         let parent = Pid::from_u32(parent_id());
         let mut system = System::new().map_err(io::Error::other)?;
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[parent]), false, ProcessRefreshKind::nothing());
         let start = system.process(parent).map(Process::start_time).ok_or_else(|| io::Error::other(format!("no process {parent}")))?;
-        Ok::<_, io::Error>(label(parent_id(), start))
+        Ok::<_, io::Error>(label(parent_id(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned()))
     };
     let home = TempDir::new()?;
     let (mut serve, _connection) = served(home.path())?;

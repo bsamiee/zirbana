@@ -232,9 +232,10 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
 }
 
 /// Holds the label of the caller's test runner on the session process, started where none answers, prints the answer to its hold, and keeps
-/// its connection until its own input closes (decisions 243 to 246).
+/// its connection until its own input closes (decisions 243 to 246 and 534).
 ///
-/// The caller is the process that started `attach`, and its test runner is that caller's parent. A connection the session process closes before
+/// The caller is the process that started `attach`, its test runner is that caller's parent, and the label joins `attach`'s own process group,
+/// which separates each run a shell under job control starts. A connection the session process closes before
 /// its answer, as one ending idle does, takes one more try, which finds its socket file gone and starts a process of its own.
 pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let (folder, socket) = located(home);
@@ -246,7 +247,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
     // `sysinfo` reads a start of 0 for a process macOS keeps from it, which names no start.
     let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
-    let mine = label(runner.as_u32(), start);
+    let mine = label(runner.as_u32(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned());
     let reaching = |source| EngineError::Io { operation: Operation::Connect(socket.clone()), source };
     let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
     // One JSON-RPC 2.0 response the session process wrote, text after it refused, its failure naming what was read.

@@ -36,7 +36,7 @@ expression: members
   "zirbana-cli": {
     "dependencies": 29,
     "files": 11,
-    "lines": 2350,
+    "lines": 2352,
     "wide_lines": 133,
     "structs": 9,
     "enums": 6,
@@ -126,7 +126,7 @@ expression: members
   "zirbana-planner": {
     "dependencies": 19,
     "files": 12,
-    "lines": 2055,
+    "lines": 2056,
     "wide_lines": 69,
     "structs": 17,
     "enums": 20,
@@ -186,8 +186,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 24,
-    "lines": 12022,
-    "wide_lines": 861,
+    "lines": 12023,
+    "wide_lines": 863,
     "structs": 4,
     "enums": 14,
     "variants": 65,
