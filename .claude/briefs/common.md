@@ -34,7 +34,7 @@ Runs:
 - Run no cargo, pnpm, or uv build in the project, which holds work in progress, and format your Rust files with `rustfmt <file>`
 - Run a test you must see red, a break, or a live case in your `check` folder, laid out by `.claude/tools/check.sh NAME --prepare -- <path>...`
 - That call lays `HEAD` and your named paths at `SCRATCH/agents/NAME/check` with a build folder of its own, and each later call lays them again
-- Run one heavy build, image, or guest at a time, and wait on another's lock
+- Run one heavy build, image, or guest at a time
 - Leave the metrics snapshot as `HEAD` holds it, since the gate writes it, and copy each other snapshot your change alters into the project from your `check` folder, where `INSTA_UPDATE=always` writes it
 
 Checks, once, at the end, with `ZIRBANA_SCRATCH=SCRATCH .claude/tools/check.sh NAME -p <package>... -- <path>...`:
@@ -57,7 +57,7 @@ Each finding of a report:
 - Change as code, a setting, or text complete enough to paste
 - Marks: `fault`, `reduction`, `depth`, `structure`, `tooling`, `cost`, `decision` with its new text, `owner` with each option's cost, `refused` with its fact
 
-Your final message is the report, complete without the run's history, written to `SCRATCH/agents/NAME/report.md` as you go where you can write files. Its first line names `BASE`, and it ends with:
+Your final message is the report, complete without the run's history. Its first line names `BASE`, and it ends with:
 - What changed and why, each shape changed with its readers, and where nothing changed, each alternative tried and why it failed, with no counts
 - Breaks before and after, with each that changed
 - Each decision your work amends and each open row of `docs/STANDARD.md` section 08 it closes or changes, with the new text
