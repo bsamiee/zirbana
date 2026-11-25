@@ -12,7 +12,7 @@
 //!
 //! What a real daemon settles, a pull, a create, or a removal carried out, is a live case of `live-tests/tests/apply_brings_docker_to_local.rs`.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::num::NonZero;
 
 use nonempty_collections::NEVec;
@@ -20,31 +20,38 @@ use rstest::rstest;
 use zirbana_executor::applied;
 use zirbana_planner::docker::{Change, Steps};
 
-/// Whether a change started or ended.
-#[derive(PartialEq, Eq)]
-enum Edge {
-    Began,
-    Ended,
+/// What an apply did: the failures it returned and the name of each change that ran to its end, each sorted, the most changes that ran at once,
+/// and the name of each change at its start and at its end, in the order each was marked.
+struct Applied {
+    failures: Vec<String>,
+    ended: Vec<String>,
+    peak: usize,
+    marks: Vec<String>,
 }
 
 /// A removal of each name, in its order.
 fn removals(names: &[&str]) -> Vec<Change> { names.iter().map(|name| Change::Remove { name: (*name).to_owned() }).collect() }
 
-/// Carries out `steps` under `bound`, each removal failing with each failure `faults` pairs with its name, returning the failures the apply
-/// returned, sorted, and each change's mark of its start and of its end in the order the marks were made.
-async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) -> (Vec<String>, Vec<(Edge, String)>) {
-    let marks = RefCell::new(Vec::new());
+/// Carries out `steps` under `bound`, each removal failing with each failure `faults` pairs with its name.
+async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) -> Applied {
+    let (open, peak, marks, ended) = (Cell::new(0_usize), Cell::new(0_usize), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
     let changed = async |change: Change| {
         let Change::Remove { name } = change else { return Err(NEVec::new(format!("{change:?} is no removal"))) };
-        marks.borrow_mut().push((Edge::Began, name.clone()));
+        open.set(open.get() + 1);
+        peak.set(peak.get().max(open.get()));
+        marks.borrow_mut().push(name.clone());
         tokio::task::yield_now().await;
+        open.set(open.get() - 1);
+        marks.borrow_mut().push(name.clone());
         let failures = faults.iter().filter(|(failing, _)| *failing == name).map(|(_, failure)| (*failure).to_owned()).collect();
-        marks.borrow_mut().push((Edge::Ended, name));
+        ended.borrow_mut().push(name);
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)
     };
     let mut failures = applied(changed, bound, steps).await.err().into_iter().flatten().collect::<Vec<_>>();
-    failures.sort();
-    (failures, marks.into_inner())
+    let mut ended = ended.into_inner();
+    failures.sort_unstable();
+    ended.sort_unstable();
+    Applied { failures, ended, peak: peak.get(), marks: marks.into_inner() }
 }
 
 #[rstest]
@@ -56,33 +63,24 @@ async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) 
 #[case::empty_step(const { NonZero::new(2).unwrap() }, &[], 0)]
 #[tokio::test]
 async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[case] bound: NonZero<usize>, #[case] names: &[&str], #[case] peak: usize) {
-    let (failures, marks) = applying(bound, Steps { prepared: removals(names), wanted: removals(names), pooled: removals(names), cleared: removals(names) }, &[]).await;
-    let open = marks.iter().scan(0_usize, |open, (edge, _)| {
-        *open = match edge {
-            Edge::Began => *open + 1,
-            Edge::Ended => *open - 1,
-        };
-        Some(*open)
-    });
-    // STANDARD 02[10]: every concurrent call takes its bound from its caller, and each step runs as many changes at once as its bound lets.
-    assert_eq!(open.max().unwrap_or_default(), peak, "most changes running at once, {} changes in each step under a bound of {bound}", names.len());
-    let mut ended = marks.iter().filter(|(edge, _)| *edge == Edge::Ended).map(|(_, name)| name.as_str()).collect::<Vec<_>>();
-    ended.sort_unstable();
-    let mut each = [names; 4].concat();
+    let steps = Steps { prepared: removals(names), wanted: removals(names), pooled: removals(names), cleared: removals(names) };
+    let Applied { failures, ended, peak: most, marks: _ } = applying(bound, steps, &[]).await;
+    let mut each = [names; 4].concat().into_iter().map(str::to_owned).collect::<Vec<_>>();
     each.sort_unstable();
-    assert_eq!((failures, ended), (vec![], each), "each change of each step runs to its end, under a bound of {bound}");
+    // STANDARD 02[10]: every concurrent call takes its bound from its caller, and each step runs as many changes at once as its bound lets, each
+    // to its end.
+    assert_eq!((most, failures, ended), (peak, Vec::<String>::new(), each), "the most changes at once, failures, and changes ended, {} changes in each step under a bound of {bound}", names.len());
 }
 
 #[tokio::test]
 async fn each_step_starts_once_the_one_before_it_ends() {
     let order @ [prepared, wanted, pooled, cleared] = [["pull", "orphan"].as_slice(), &["search", "cache"], &["pooler"], &["bridge"]];
     let steps = Steps { prepared: removals(prepared), wanted: removals(wanted), pooled: removals(pooled), cleared: removals(cleared) };
-    let (failures, marks) = applying(const { NonZero::new(4).unwrap() }, steps, &[]).await;
-    assert_eq!(failures, Vec::<String>::new(), "no change of the plan fails");
-    let step = marks.iter().map(|(_, name)| order.iter().position(|names| names.contains(&name.as_str()))).collect::<Vec<_>>();
+    let Applied { failures, ended: _, peak: _, marks } = applying(const { NonZero::new(4).unwrap() }, steps, &[]).await;
+    let step = marks.iter().map(|name| order.iter().position(|names| names.contains(&name.as_str()))).collect::<Vec<_>>();
     // DESIGN [399] and [460]: one apply frees names and creates the network, then creates, recreates, and updates, then does the same of each
     // pooler once its server is ready, then removes the network, with room for every change at once.
-    assert_eq!(step, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3].map(Some), "the step of each mark");
+    assert_eq!((failures, step), (Vec::<String>::new(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3].map(Some).to_vec()), "no failure, and the step of each mark");
 }
 
 #[rstest]
@@ -130,10 +128,12 @@ async fn failed_step_ends_the_apply_with_each_of_its_failures_and_no_later_step_
     #[case] failed: &[&str],
     #[case] ran: &[&str],
 ) {
-    let (failures, marks) = applying(bound, steps, faults).await;
-    let mut ended = marks.iter().filter(|(edge, _)| *edge == Edge::Ended).map(|(_, name)| name.as_str()).collect::<Vec<_>>();
-    ended.sort_unstable();
-    // DESIGN [428]: the executor orders the changes, and a step left undone leaves no later step to run over it.
-    assert_eq!(failures, failed, "each failure of the failed step, under a bound of {bound}");
-    assert_eq!(ended, ran, "every change of the failed step runs to its end and none after it, under a bound of {bound}");
+    let Applied { failures, ended, peak: _, marks: _ } = applying(bound, steps, faults).await;
+    // DESIGN [428]: the executor orders the changes, and a step left undone leaves no later step to run over it, every change of the failed step
+    // run to its end.
+    assert_eq!(
+        (failures, ended),
+        (failed.iter().map(|name| (*name).to_owned()).collect(), ran.iter().map(|name| (*name).to_owned()).collect()),
+        "each failure of the failed step and each change ended, under a bound of {bound}"
+    );
 }

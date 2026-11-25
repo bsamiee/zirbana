@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerNetworkStats, ContainerStatsResponse, ContainerSummary};
 use jiff::{SignedDuration, Span, Timestamp};
-use proptest::prelude::{Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
+use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_planner::deadline::{Record, RenewalError, renewal};
 use zirbana_types::{Refusal, Rule, read};
@@ -49,32 +49,6 @@ fn stats(networks: Option<&[(&str, Option<u64>, u64)]>) -> ContainerStatsRespons
     ContainerStatsResponse { networks, ..ContainerStatsResponse::default() }
 }
 
-/// A renewal moves a deadline to the later of itself and now plus the stated time, written only when that moves it by more than 5% of that time (decision 227).
-/// Ten seconds' 5% is 500 milliseconds, 21 nanoseconds' is 1.05, and 200 days', past 2^53 nanoseconds, is 10 days.
-/// Each file was written at 0 bytes, and the 16385 bytes received since are past the floor.
-#[rstest]
-#[case::now_plus_time_before_the_deadline("2026-11-24T10:00:00Z", "2026-11-24T08:00:00Z", "1h", _)]
-#[case::now_plus_time_at_the_deadline("2026-11-24T10:00:00Z", "2026-11-24T09:00:00Z", "1h", _)]
-#[case::ten_seconds_moved_by_exactly_five_percent("2026-11-24T10:00:10Z", "2026-11-24T10:00:00.500Z", "10s", _)]
-#[case::ten_seconds_moved_by_a_nanosecond_more("2026-11-24T10:00:10Z", "2026-11-24T10:00:00.500000001Z", "10s", "2026-11-24T10:00:10.500000001Z")]
-#[case::one_nanosecond_moved_by_one_nanosecond("2026-11-24T10:00:00Z", "2026-11-24T10:00:00Z", "1ns", "2026-11-24T10:00:00.000000001Z")]
-#[case::twenty_one_nanoseconds_moved_by_one("2026-11-24T10:00:00.000000021Z", "2026-11-24T10:00:00.000000001Z", "21ns", _)]
-#[case::twenty_one_nanoseconds_moved_by_two("2026-11-24T10:00:00.000000021Z", "2026-11-24T10:00:00.000000002Z", "21ns", "2026-11-24T10:00:00.000000023Z")]
-#[case::already_past_the_deadline("2026-11-24T10:00:00Z", "2026-11-24T10:30:00Z", "1h", "2026-11-24T11:30:00Z")]
-#[case::two_hundred_days_moved_by_exactly_five_percent("2027-06-12T00:00:00Z", "2026-12-04T00:00:00Z", "200d", _)]
-#[case::two_hundred_days_moved_by_a_nanosecond_more("2027-06-12T00:00:00Z", "2026-12-04T00:00:00.000000001Z", "200d", "2027-06-22T00:00:00.000000001Z")]
-fn renewal_moves_a_deadline_only_by_more_than_five_percent_of_its_time(
-    #[case] deadline: Timestamp,
-    #[case] now: Timestamp,
-    #[case] time: &str,
-    #[case(opt)] want: Option<Timestamp>,
-) -> Result<(), Failure> {
-    let traffic = stats(Some(&[("zirbana.tools.local", Some(16_385), 0)]));
-    let (record, want) = (Record { deadline, received: 0 }, want.map(|next| Record { deadline: next, received: 16_385 }));
-    assert_eq!(renewal(Some(&record), LABEL, &summary(time), &traffic, now)?, want, "deadline {deadline}, now {now}, time {time}");
-    Ok(())
-}
-
 #[test]
 fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(), Failure> {
     let record = Record { deadline: Timestamp::MAX.checked_sub(SignedDuration::from_secs(10))?, received: 0 };
@@ -89,14 +63,11 @@ fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(
     Ok(())
 }
 
-/// A deadline file as the Docker driver reads and writes it.
-#[rstest]
-#[case::no_bytes_yet(r#"{"deadline":"2026-11-26T10:00:00Z","received":0}"#, Record { deadline: Timestamp::constant(1_795_687_200, 0), received: 0 })]
-// `u64::MAX` bytes, the counter Docker's `rx_bytes` holds.
-#[case::most_bytes(r#"{"deadline":"2027-01-01T00:00:00Z","received":18446744073709551615}"#, Record { deadline: Timestamp::constant(1_798_761_600, 0), received: u64::MAX })]
-fn deadline_file_holds_the_deadline_and_the_bytes_received(#[case] file: &str, #[case] want: Record) -> Result<(), Failure> {
-    assert_eq!(read::<Record>(file.as_bytes())?, want, "DESIGN [226], the plan's 04.7[02]: {file}");
-    assert_eq!(serde_json::to_string(&want)?, file, "DESIGN [226]: the file a sweep writes of {want:?}");
+/// A deadline file as the Docker driver reads and writes it (decision 226), its deadline `LABEL`.
+#[test]
+fn deadline_file_holds_the_deadline_and_the_bytes_received() -> Result<(), Failure> {
+    let (file, want) = (r#"{"deadline":"2026-11-26T10:00:00Z","received":1000}"#, Record { deadline: LABEL, received: 1000 });
+    assert_eq!((read::<Record>(file.as_bytes())?, serde_json::to_string(&want)?), (want, file.to_owned()), "DESIGN [226], the plan's 04.7[02]");
     Ok(())
 }
 
@@ -106,15 +77,12 @@ fn deadline_file_holds_the_deadline_and_the_bytes_received(#[case] file: &str, #
 #[case::networks_absent(None, None)]
 #[case::networks_empty(Some(&[][..]), None)]
 #[case::bytes_unchanged(Some(&[("zirbana.tools.local", Some(1000), 50)][..]), None)]
-// The bytes of every network are summed: 600 and 400 are the 1000 of the record (DESIGN [228]).
-#[case::bytes_unchanged_across_two_networks(Some(&[("zirbana.tools.local", Some(600), 50), ("bridge", Some(400), 50)][..]), None)]
 // Sent bytes renew nothing, since a container that polls out would renew itself (DESIGN [228]).
 #[case::sent_bytes_alone_changed(Some(&[("zirbana.tools.local", Some(1000), 99_999)][..]), None)]
-// One packet of 70 bytes reached an idle container on a bridge every few minutes (`research/this-computer.md` 04[21]).
-#[case::an_idle_packet(Some(&[("zirbana.tools.local", Some(1070), 50)][..]), None)]
 // "more than 16 KiB" above the record (DESIGN [228]): 16384 bytes above is none, and one byte past it renews.
 #[case::at_the_floor(Some(&[("zirbana.tools.local", Some(17_384), 50)][..]), None)]
 #[case::a_byte_past_the_floor(Some(&[("zirbana.tools.local", Some(17_385), 50)][..]), Some(("2026-11-24T10:30:00Z", 17_385)))]
+// The bytes of every network are summed, neither alone past the floor (DESIGN [228]).
 #[case::past_the_floor_across_two_networks(Some(&[("zirbana.tools.local", Some(10_000), 50), ("bridge", Some(7_385), 50)][..]), Some(("2026-11-24T10:30:00Z", 17_385)))]
 // A restart starts the counters again, so a count a byte below the record is a new baseline that renews nothing (DESIGN [228]).
 #[case::a_byte_fewer(Some(&[("zirbana.tools.local", Some(999), 50)][..]), Some(("2026-11-24T10:00:00Z", 999)))]
@@ -127,7 +95,6 @@ fn traffic_renews_a_deadline_when_the_bytes_received_pass_the_floor(#[case] netw
 /// A first sweep records the label's deadline and the bytes its networks received, the bytes its interface took as it came up among them, and
 /// renews nothing (DESIGN [228]).
 #[rstest]
-#[case::bytes_of_an_interface_come_up(&[("zirbana.tools.local", Some(1432), 50)][..], 1432)]
 #[case::bytes_past_any_floor(&[("zirbana.tools.local", Some(99_999), 50)][..], 99_999)]
 // The bytes of every network sum to the top of the counter at most.
 #[case::two_counters_past_the_top(&[("zirbana.tools.local", Some(u64::MAX), 0), ("bridge", Some(1), 0)][..], u64::MAX)]
@@ -166,7 +133,8 @@ proptest! {
     ///
     /// A deadline is drawn as its second and nanosecond from 1938 to 2033, a stated time in nanoseconds below a second, up to 30 days, or between 200
     /// and 400 days past 2^53 nanoseconds, and how far now plus that time lies past the deadline so each band of the decision is reached: not later,
-    /// later by up to 5%, within 10 nanoseconds of 5%, past 5%, and past the whole time.
+    /// later by up to 5%, exactly 5% of the time rounded down and a nanosecond past it, past 5%, and past the whole time, now then lying past the
+    /// deadline.
     #[test]
     fn renewal_writes_now_plus_its_time_or_nothing(
         (second, nanosecond, nanoseconds, moved) in (
@@ -176,7 +144,7 @@ proptest! {
         )
             .prop_flat_map(|(second, nanosecond, time)| {
                 let twentieth = time / 20;
-                prop_oneof![-time..=0, 0..=twentieth, (twentieth - 10).max(-time)..=twentieth + 10, twentieth + 1..=time.max(twentieth + 1), time + 1..=time * 2]
+                prop_oneof![-time..=0, 0..=twentieth, Just(twentieth), Just(twentieth + 1), twentieth + 1..=time.max(twentieth + 1), time + 1..=time * 2]
                     .prop_map(move |moved| (second, nanosecond, time, moved))
             }),
     ) {

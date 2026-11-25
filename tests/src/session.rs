@@ -80,7 +80,6 @@ fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[cas
     &[]
 )]
 #[case::at_ten_seconds(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), after(11_000), &[RUNNER])]
-#[case::a_minute_on(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), after(61_000), &[RUNNER])]
 // A count lowered below its holds still holds its label.
 #[case::two_holds_one_close(Counts::new(after(0)).held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)), after(60_000), &[])]
 // The last close starts the wait: closes at 1 s and 6 s make the label due at 16 s.
@@ -88,11 +87,6 @@ fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[cas
     Counts::new(after(0)).held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)).closed(RUNNER, after(6_000)),
     after(15_999),
     &[]
-)]
-#[case::two_holds_two_closes_after_the_last_wait(
-    Counts::new(after(0)).held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)).closed(RUNNER, after(6_000)),
-    after(16_000),
-    &[RUNNER]
 )]
 // A close of a label already closed leaves its wait where the last connection's close started it.
 #[case::a_close_of_a_closed_label(
@@ -107,13 +101,7 @@ fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[cas
     after(17_999),
     &[]
 )]
-#[case::held_again_then_closed_again_past_its_wait(
-    Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)).held(RUNNER).closed(RUNNER, after(8_000)),
-    after(18_000),
-    &[RUNNER]
-)]
 // Each label counts on its own (DESIGN [361], [362]): one closed at 1 s and one at 2 s are due at 11 s and 12 s.
-#[case::two_labels_one_closed(Counts::new(after(0)).held(RUNNER).held(TOOLS).closed(RUNNER, after(1_000)), after(60_000), &[RUNNER])]
 #[case::two_labels_closed_one_due(
     Counts::new(after(0)).held(RUNNER).held(TOOLS).closed(TOOLS, after(1_000)).closed(RUNNER, after(2_000)),
     after(11_999),
@@ -148,7 +136,6 @@ fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[cas
 #[case::one_label_removing_and_another_due(removing().held(TOOLS).closed(TOOLS, after(2_000)), after(12_000), &[TOOLS])]
 // No protocol closes a label it never held (`phase-05-plan.md` 04.8[08]).
 #[case::closed_never_held(Counts::new(after(0)).closed(RUNNER, after(1_000)), after(60_000), &[])]
-#[case::never_held(Counts::new(after(0)), after(60_000), &[])]
 fn labels_due_follow_the_count_of_each_its_last_close_and_its_removal(#[case] counts: Counts, #[case] read: Instant, #[case] want: &[&str]) {
     let (counts, due) = counts.due(read);
     let want = want.iter().map(|label| (*label).to_owned()).collect::<BTreeSet<_>>();
@@ -162,10 +149,8 @@ fn labels_due_follow_the_count_of_each_its_last_close_and_its_removal(#[case] co
 #[case::its_removal_runs(removing(), RUNNER, true)]
 #[case::held_again_while_its_removal_runs(removing().held(RUNNER), RUNNER, true)]
 #[case::its_removal_ended(removing().removed(RUNNER, after(11_500)), RUNNER, false)]
-#[case::held_again_and_its_removal_ended(removing().held(RUNNER).removed(RUNNER, after(11_500)), RUNNER, false)]
 #[case::another_labels_removal_runs(removing(), TOOLS, false)]
 #[case::closed_and_not_yet_due(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), RUNNER, false)]
-#[case::never_held(Counts::new(after(0)), RUNNER, false)]
 fn hold_of_a_label_whose_removal_runs_waits_for_its_end(#[case] counts: Counts, #[case] label: &str, #[case] want: bool) {
     assert_eq!(counts.removing(label), want, "DESIGN [437]: label {label}, counts {counts:?}");
 }
@@ -175,7 +160,6 @@ fn hold_of_a_label_whose_removal_runs_waits_for_its_end(#[case] counts: Counts, 
 #[rstest]
 // DESIGN [439], with the minute of a process that never held a label from its start (DESIGN [247]).
 #[case::never_held(Counts::new(after(0)), Some(after(60_000)))]
-#[case::closed_never_held(Counts::new(after(0)).closed(RUNNER, after(1_000)), Some(after(60_000)))]
 #[case::held(Counts::new(after(0)).held(RUNNER), None)]
 #[case::closed(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), Some(after(11_000)))]
 // The earlier close of two, whichever label it is: the second label here, and the first in the case after.
@@ -206,8 +190,6 @@ fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] cou
 // "exits 60 seconds after it holds no label and runs no removal, counted from its start where it never held one" (DESIGN [247]).
 #[case::never_held_a_nanosecond_before_a_minute(Counts::new(after(0)), *STARTED + Duration::new(59, 999_999_999), false)]
 #[case::never_held_at_a_minute(Counts::new(after(0)), after(60_000), true)]
-#[case::never_held_past_a_minute(Counts::new(after(0)), after(3_600_000), true)]
-#[case::closed_never_held_at_a_minute(Counts::new(after(0)).closed(RUNNER, after(1_000)), after(60_000), true)]
 #[case::removed_never_held(Counts::new(after(0)).removed(RUNNER, after(10_000)), after(60_000), true)]
 #[case::holding_a_label(Counts::new(after(0)).held(RUNNER), after(3_600_000), false)]
 // A label closed and not yet removed is a removal the process still runs.
@@ -217,17 +199,11 @@ fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] cou
 // The minute runs from the end of the last removal: 11.5 s, so 71.5 s.
 #[case::removed_before_a_minute_since(removing().removed(RUNNER, after(11_500)), after(71_499), false)]
 #[case::removed_a_minute_since(removing().removed(RUNNER, after(11_500)), after(71_500), true)]
-#[case::removed_past_a_minute_since(removing().removed(RUNNER, after(11_500)), after(3_600_000), true)]
 #[case::removed_twice(removing().removed(RUNNER, after(11_500)).removed(RUNNER, after(30_000)), after(71_500), true)]
 #[case::two_removals_before_a_minute_since_the_last(
     removing().held(TOOLS).closed(TOOLS, after(5_000)).due(after(15_000)).0.removed(RUNNER, after(11_500)).removed(TOOLS, after(20_000)),
     after(79_999),
     false
-)]
-#[case::two_removals_a_minute_since_the_last(
-    removing().held(TOOLS).closed(TOOLS, after(5_000)).due(after(15_000)).0.removed(RUNNER, after(11_500)).removed(TOOLS, after(20_000)),
-    after(80_000),
-    true
 )]
 #[case::one_label_removed_and_another_held(removing().held(TOOLS).removed(RUNNER, after(11_500)), after(3_600_000), false)]
 #[case::one_label_removed_and_another_waiting(

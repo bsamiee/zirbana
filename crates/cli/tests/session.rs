@@ -19,6 +19,7 @@ use std::thread;
 use jsonrpsee_types::TwoPointZero;
 use rstest::rstest;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -73,45 +74,86 @@ fn served(home: &Path) -> io::Result<(Child, UnixStream)> {
     Ok((serve, UnixStream::connect(session(home, "sock"))?))
 }
 
+/// One line of JSON decoded, failing at its path.
+fn decoded<T>(line: &str) -> io::Result<T>
+where T: DeserializeOwned {
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(line)).map_err(io::Error::other)
+}
+
 /// The answer to one line written to a connection.
 fn answered(connection: &UnixStream, line: &[u8]) -> io::Result<Answer> {
     let mut writer = connection;
-    writer.write_all(&[line, b"\n"].concat())?;
+    writer.write_all(line)?;
     let mut answer = String::new();
     BufReader::new(connection).read_line(&mut answer)?;
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&answer)).map_err(io::Error::other)
+    decoded(&answer)
 }
 
-/// The line of a `hold` of this label with this id.
-fn hold(id: u32, label: &str) -> Vec<u8> { format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold","params":{{"label":"{label}"}}}}"#).into_bytes() }
+/// Text as one line `serve` reads, its line break after it.
+fn line(text: impl AsRef<[u8]>) -> Vec<u8> { [text.as_ref(), b"\n"].concat() }
 
-#[rstest]
-// JSON-RPC 2.0 section 4: one `hold` with its label (`phase-05-plan.md` 04.8[01]), answered with the label it holds.
-#[case::hold(&format!(r#"{{"jsonrpc":"2.0","id":7,"method":"hold","params":{{"label":"{LABEL}"}}}}"#), json!(7), Some(LABEL), None)]
-#[case::hold_by_text_id(&format!(r#"{{"jsonrpc":"2.0","id":"a","method":"hold","params":{{"label":"{LABEL}"}}}}"#), json!("a"), Some(LABEL), None)]
-// Section 5.1: each error code, with the id of a request, and `null` for a line that is no request.
-#[case::unknown_method(r#"{"jsonrpc":"2.0","id":8,"method":"release","params":{"label":"a"}}"#, json!(8), None, Some(-32601))]
-#[case::hold_without_a_label(r#"{"jsonrpc":"2.0","id":10,"method":"hold","params":{}}"#, json!(10), None, Some(-32602))]
-#[case::hold_without_params(r#"{"jsonrpc":"2.0","id":11,"method":"hold"}"#, json!(11), None, Some(-32602))]
-#[case::hold_of_an_empty_label(r#"{"jsonrpc":"2.0","id":12,"method":"hold","params":{"label":""}}"#, json!(12), None, Some(-32602))]
-#[case::hold_with_a_field_past_its_label(r#"{"jsonrpc":"2.0","id":13,"method":"hold","params":{"label":"a","by":"b"}}"#, json!(13), None, Some(-32602))]
-// Decision 423: `hold` takes `{ "label": <text> }`, so its label as a list in place of the object is refused.
-#[case::hold_of_a_label_in_a_list(r#"{"jsonrpc":"2.0","id":16,"method":"hold","params":["a"]}"#, json!(16), None, Some(-32602))]
-#[case::object_with_no_method(r#"{"jsonrpc":"2.0","id":9}"#, Value::Null, None, Some(-32600))]
-// Section 4: a request is an object, so its fields as a list in their order are no request.
-#[case::request_as_a_list(&format!(r#"["2.0",15,"hold",{{"label":"{LABEL}"}}]"#), Value::Null, None, Some(-32600))]
-#[case::text_after_a_request(&format!(r#"{{"jsonrpc":"2.0","id":14,"method":"hold","params":{{"label":"{LABEL}"}}}} and more"#), Value::Null, None, Some(-32700))]
-#[case::no_json("hold me", Value::Null, None, Some(-32700))]
-// Decision 242: a line of 1 MiB is read whole, and a longer one is refused by its size.
-#[case::line_of_a_mebibyte(&"a".repeat(1 << 20), Value::Null, None, Some(-32700))]
-#[case::line_past_a_mebibyte(&"a".repeat((1 << 20) + 1), Value::Null, None, Some(-32007))]
-fn serve_answers_each_line_as_json_rpc_two(#[case] line: &str, #[case] id: Value, #[case] result: Option<&str>, #[case] code: Option<i64>) -> io::Result<()> {
+/// The line of a `hold` of `LABEL` with this id.
+fn hold(id: impl Into<Value>) -> Vec<u8> { line(json!({ "jsonrpc": "2.0", "id": id.into(), "method": "hold", "params": { "label": LABEL } }).to_string()) }
+
+/// The answer holding `LABEL` to a request of this id.
+fn held(id: impl Into<Value>) -> Answer { Answer { jsonrpc: TwoPointZero, id: id.into(), result: Some(LABEL.to_owned()), error: None } }
+
+/// The answer refusing a line with this code, `null` its id where the line is no request.
+fn refused(id: impl Into<Value>, code: i64) -> Answer { Answer { jsonrpc: TwoPointZero, id: id.into(), result: None, error: Some(Fault { code }) } }
+
+/// JSON-RPC 2.0 sections 4 and 5.1, one `hold` with its label (`phase-05-plan.md` 04.8[01]): `serve` binds where a killed process left its socket
+/// (decision 245) and answers each line of one connection in turn, a hold with the label it holds and every other line with its error, of the
+/// request's id or `null` for a line that is no request, and a refused line leaves the connection answering, a hold written beside one among
+/// them (decision 242, row 2.01 of `behind/dangling.md`).
+#[test]
+fn serve_answers_each_line_of_one_connection_as_json_rpc_two() -> io::Result<()> {
     let home = TempDir::new()?;
+    let socket = session(home.path(), "sock");
+    fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
+    drop(UnixListener::bind(&socket)?);
+    assert!(fs_err::exists(&socket)?, "dropping a listener leaves its socket file (decision 245)");
     let (mut serve, connection) = served(home.path())?;
-    let answer = answered(&connection, line.as_bytes());
+    connection.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // Each write, with each answer it takes in order.
+    let (written, want): (Vec<_>, Vec<_>) = [
+        (hold(7), vec![held(7)]),
+        (hold("a"), vec![held("a")]),
+        (line(r#"{"jsonrpc":"2.0","id":8,"method":"release","params":{"label":"a"}}"#), vec![refused(8, -32601)]),
+        (line(r#"{"jsonrpc":"2.0","id":10,"method":"hold","params":{}}"#), vec![refused(10, -32602)]),
+        (line(r#"{"jsonrpc":"2.0","id":11,"method":"hold"}"#), vec![refused(11, -32602)]),
+        (line(r#"{"jsonrpc":"2.0","id":12,"method":"hold","params":{"label":""}}"#), vec![refused(12, -32602)]),
+        (line(r#"{"jsonrpc":"2.0","id":13,"method":"hold","params":{"label":"a","by":"b"}}"#), vec![refused(13, -32602)]),
+        // Decision 423: `hold` takes `{ "label": <text> }`, so its label as a list in place of the object is refused.
+        (line(r#"{"jsonrpc":"2.0","id":16,"method":"hold","params":["a"]}"#), vec![refused(16, -32602)]),
+        (line(r#"{"jsonrpc":"2.0","id":9}"#), vec![refused(Value::Null, -32600)]),
+        // Section 4: a request is an object, so its fields as a list in their order are no request.
+        (line(format!(r#"["2.0",15,"hold",{{"label":"{LABEL}"}}]"#)), vec![refused(Value::Null, -32600)]),
+        (line(format!(r#"{{"jsonrpc":"2.0","id":14,"method":"hold","params":{{"label":"{LABEL}"}}}} and more"#)), vec![refused(Value::Null, -32700)]),
+        (line("hold me"), vec![refused(Value::Null, -32700)]),
+        // Decision 242: a line of 1 MiB is read whole, a longer one is refused by its size, and one of no UTF-8 as no JSON, each leaving the
+        // connection answering the hold after it, so a label it held stays held.
+        (line("a".repeat(1 << 20)), vec![refused(Value::Null, -32700)]),
+        (line("a".repeat((1 << 20) + 1)), vec![refused(Value::Null, -32007)]),
+        (hold(1), vec![held(1)]),
+        (line([b'{', 0xFF, 0xFE, b'}']), vec![refused(Value::Null, -32700)]),
+        (hold(2), vec![held(2)]),
+        // A hold sent in one write after a refused line is answered with no more input, from the lines the connection already read.
+        ([line("hold me"), hold(3)].concat(), vec![refused(Value::Null, -32700), held(3)]),
+    ]
+    .into_iter()
+    .unzip();
+    let mut reader = BufReader::new(&connection);
+    let got = iter::zip(&written, &want)
+        .map(|(bytes, answers)| {
+            (&connection).write_all(bytes)?;
+            let mut answer = String::new();
+            answers.iter().map(|_| reader.read_line(&mut answer).and_then(|_| decoded(&answer.split_off(0)))).collect::<io::Result<Vec<Answer>>>()
+        })
+        .collect::<io::Result<Vec<_>>>();
     serve.kill()?;
     serve.wait()?;
-    assert_eq!(answer?, Answer { jsonrpc: TwoPointZero, id, result: result.map(str::to_owned), error: code.map(|code| Fault { code }) }, "JSON-RPC 2.0 answer to {line:.80}");
+    let lines = written.iter().map(|bytes| String::from_utf8_lossy(bytes.get(..80).unwrap_or(bytes)).into_owned()).collect::<Vec<_>>();
+    assert_eq!(got?, want, "JSON-RPC 2.0 answers to each write in turn: {lines:#?}");
     Ok(())
 }
 
@@ -126,21 +168,6 @@ fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "decision 245: a second `serve` exits: {stderr}");
     assert!(stderr.contains(&session(home.path(), "lock").display().to_string()), "stderr names the lock the first holds: {stderr}");
-    Ok(())
-}
-
-#[test]
-fn serve_binds_where_a_killed_process_left_its_socket() -> io::Result<()> {
-    let home = TempDir::new()?;
-    let socket = session(home.path(), "sock");
-    fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
-    drop(UnixListener::bind(&socket)?);
-    assert!(fs_err::exists(&socket)?, "dropping a listener leaves its socket file (decision 245)");
-    let (mut serve, connection) = served(home.path())?;
-    let answer = answered(&connection, &hold(1, LABEL));
-    serve.kill()?;
-    serve.wait()?;
-    assert_eq!(answer?, Answer { jsonrpc: TwoPointZero, id: json!(1), result: Some(LABEL.to_owned()), error: None }, "decision 245: `serve` removes a stale socket and binds");
     Ok(())
 }
 
@@ -167,63 +194,12 @@ fn attach_holds_its_runners_label_until_its_input_closes() -> io::Result<()> {
     let ended = attach.wait_with_output();
     serve.kill()?;
     serve.wait()?;
-    let (ended, answer) = (ended?, read.map(|_| serde_path_to_error::deserialize::<_, Answer>(&mut serde_json::Deserializer::from_str(&line))));
+    let (ended, answer) = (ended?, read.and_then(|_| decoded::<Answer>(&line)));
     assert_eq!(
-        (answer?.map_err(io::Error::other)?, holding?, ExitCode::try_from(ended.status)),
-        (Answer { jsonrpc: TwoPointZero, id: json!(0), result: Some(runner()?), error: None }, true, Ok(ExitCode::Ok)),
+        (answer?, holding?, ExitCode::try_from(ended.status)),
+        (Answer { result: Some(runner()?), ..held(0) }, true, Ok(ExitCode::Ok)),
         "decision 246: the answer `attach` prints holds the label of this test's runner, and `attach` ends once its input closes: {}",
         String::from_utf8_lossy(&ended.stderr)
-    );
-    Ok(())
-}
-
-/// Decision 242 and row 2.01 of `behind/dangling.md`: a line past the limit or no UTF-8 is answered with its error, and the connection reads on,
-/// answering the `hold` after it, so a label it held stays held.
-#[rstest]
-#[case::past_the_limit("a".repeat((1 << 20) + 1).into_bytes(), -32007)]
-#[case::no_utf8(vec![b'{', 0xFF, 0xFE, b'}'], -32700)]
-fn refused_line_leaves_its_connection_answering(#[case] line: Vec<u8>, #[case] code: i64) -> io::Result<()> {
-    let home = TempDir::new()?;
-    let (mut serve, connection) = served(home.path())?;
-    let answers = [answered(&connection, &hold(1, LABEL)), answered(&connection, &line), answered(&connection, &hold(2, LABEL))];
-    serve.kill()?;
-    serve.wait()?;
-    let [first, refused, after] = answers;
-    assert_eq!(
-        [first?, refused?, after?],
-        [
-            Answer { jsonrpc: TwoPointZero, id: json!(1), result: Some(LABEL.to_owned()), error: None },
-            Answer { jsonrpc: TwoPointZero, id: Value::Null, result: None, error: Some(Fault { code }) },
-            Answer { jsonrpc: TwoPointZero, id: json!(2), result: Some(LABEL.to_owned()), error: None },
-        ],
-        "the hold before, the refusal, and the hold after, on one connection"
-    );
-    Ok(())
-}
-
-/// Row 2.01 of `behind/dangling.md`: a `hold` sent in one write after a refused line is answered with no more input, from the lines the
-/// connection already read.
-#[test]
-fn hold_written_beside_a_refused_line_is_answered() -> io::Result<()> {
-    let home = TempDir::new()?;
-    let (mut serve, connection) = served(home.path())?;
-    connection.set_read_timeout(Some(Duration::from_secs(5)))?;
-    (&connection).write_all(&[b"hold me\n".as_slice(), &hold(3, LABEL), b"\n"].concat())?;
-    let mut reader = BufReader::new(&connection);
-    let answers = [(); 2].map(|()| {
-        let mut answer = String::new();
-        reader.read_line(&mut answer).and_then(|_| serde_path_to_error::deserialize::<_, Answer>(&mut serde_json::Deserializer::from_str(&answer)).map_err(io::Error::other))
-    });
-    serve.kill()?;
-    serve.wait()?;
-    let [refused, held] = answers;
-    assert_eq!(
-        [refused?, held?],
-        [
-            Answer { jsonrpc: TwoPointZero, id: Value::Null, result: None, error: Some(Fault { code: -32700 }) },
-            Answer { jsonrpc: TwoPointZero, id: json!(3), result: Some(LABEL.to_owned()), error: None },
-        ],
-        "the refusal and the hold of one write"
     );
     Ok(())
 }
@@ -276,7 +252,7 @@ fn attach_tries_again_once_a_connection_closes_unanswered() -> io::Result<()> {
         let (second, _) = listener.accept()?;
         let mut request = String::new();
         BufReader::new(&second).read_line(&mut request)?;
-        let Asked { params: Held { label } } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&request)).map_err(io::Error::other)?;
+        let Asked { params: Held { label } } = decoded(&request)?;
         (&second).write_all(format!("{}\n", json!({ "jsonrpc": "2.0", "id": 0, "result": label })).as_bytes())?;
         io::Result::Ok((second, label))
     });
@@ -286,7 +262,7 @@ fn attach_tries_again_once_a_connection_closes_unanswered() -> io::Result<()> {
     let ended = attach.wait_with_output()?;
     read?;
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    let answer = serde_path_to_error::deserialize::<_, Answer>(&mut serde_json::Deserializer::from_str(&line)).map(|answer| answer.result).map_err(|error| error.into_inner().classify());
+    let answer = decoded::<Answer>(&line).map(|answer| answer.result).map_err(|error| error.kind());
     let (_, label) = answering.join().map_err(|_| io::Error::other("the answering thread panicked"))??;
     assert_eq!((ExitCode::try_from(ended.status), answer), (Ok(ExitCode::Ok), Ok(Some(label))), "the second try holds the label: {stderr}");
     Ok(())
@@ -302,12 +278,12 @@ fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<(
     fs_err::create_dir_all(docker.parent().ok_or(io::ErrorKind::NotFound)?)?;
     let docker = UnixListener::bind(docker)?;
     let (mut serve, first) = served(home.path())?;
-    let held = answered(&first, &hold(1, LABEL))?;
+    let holding = answered(&first, &hold(1))?;
     drop(first);
     // The removal falls due 10 seconds after the close, and its first listing waits here unanswered.
     let (listing, _) = docker.accept()?;
     let second = UnixStream::connect(session(home.path(), "sock"))?;
-    (&second).write_all(&[hold(2, LABEL).as_slice(), b"\n"].concat())?;
+    (&second).write_all(&hold(2))?;
     second.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut early = String::new();
     let waited = BufReader::new(&second).read_line(&mut early).map_err(|error| error.kind());
@@ -324,24 +300,23 @@ fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<(
     });
     second.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut late = String::new();
-    let answer = BufReader::new(&second).read_line(&mut late).and_then(|_| serde_path_to_error::deserialize::<_, Answer>(&mut serde_json::Deserializer::from_str(&late)).map_err(io::Error::other));
+    let answer = BufReader::new(&second).read_line(&mut late).and_then(|_| decoded::<Answer>(&late));
     serve.kill()?;
     serve.wait()?;
     answering.join().map_err(|_| io::Error::other("the answering thread panicked"))??;
     assert_eq!(
-        (held, waited, answer.map(|answer| answer.result).map_err(|error| error.kind())),
-        (Answer { jsonrpc: TwoPointZero, id: json!(1), result: Some(LABEL.to_owned()), error: None }, Err(io::ErrorKind::WouldBlock), Ok(Some(LABEL.to_owned()))),
+        (holding, waited, answer.map_err(|error| error.kind())),
+        (held(1), Err(io::ErrorKind::WouldBlock), Ok(held(2))),
         "a hold, none answered while the removal runs, and its answer once the removal ends"
     );
     Ok(())
 }
 
-/// Decision 491: each command writes its events to stderr, warnings alone by default, information under `-v`, nothing under `-q`, and the
-/// directives of `ZIRBANA_LOG` in place of either, here the event at information of each label `serve` holds.
+/// Decision 491: each command writes its events to stderr, warnings alone by default, information under `-v`, and the directives of
+/// `ZIRBANA_LOG` in place of either, here the event at information of each label `serve` holds, which no case of `-q` tells from the default.
 #[rstest]
 #[case::warnings_alone(&[], &[], false)]
 #[case::information_under_v(&["-v"], &[], true)]
-#[case::nothing_under_q(&["-q"], &[], false)]
 #[case::zirbana_log_in_place_of_the_default(&[], &[("ZIRBANA_LOG", "info")], true)]
 #[case::zirbana_log_in_place_of_v(&["-v"], &[("ZIRBANA_LOG", "warn")], false)]
 fn serve_logs_each_label_it_holds_at_information(#[case] flags: &[&str], #[case] variables: &[(&str, &str)], #[case] logged: bool) -> io::Result<()> {
@@ -358,11 +333,11 @@ fn serve_logs_each_label_it_holds_at_information(#[case] flags: &[&str], #[case]
         .spawn()?;
     let mut line = String::new();
     serve.stdout.take().map(|stdout| BufReader::new(stdout).read_line(&mut line)).transpose()?;
-    let answer = UnixStream::connect(session(home.path(), "sock")).and_then(|connection| answered(&connection, &hold(1, LABEL)));
+    let answer = UnixStream::connect(session(home.path(), "sock")).and_then(|connection| answered(&connection, &hold(1)));
     serve.kill()?;
     let ended = serve.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    assert_eq!((answer?.result, stderr.contains(LABEL)), (Some(LABEL.to_owned()), logged), "{flags:?} {variables:?}: {stderr}");
+    assert_eq!((answer?, stderr.contains(LABEL)), (held(1), logged), "{flags:?} {variables:?}: {stderr}");
     Ok(())
 }
 
@@ -383,26 +358,14 @@ fn attach_refuses_an_answer_that_holds_nothing_and_a_close_while_it_holds(#[case
     let (connection, _) = listener.accept()?;
     let mut request = String::new();
     BufReader::new(&connection).read_line(&mut request)?;
-    let Asked { params: Held { label } } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&request)).map_err(io::Error::other)?;
-    (&connection).write_all(format!("{}\n", answer.replace("<label>", &label)).as_bytes())?;
+    let Asked { params: Held { label } } = decoded(&request)?;
+    (&connection).write_all(&line(answer.replace("<label>", &label)))?;
     let kept = kept.then_some(connection);
-    // Its input stays open until it ends, which it does within 10 seconds, read each 50 ms, or it is ended here as one that took the answer.
+    // Its input, taken out of the handle that `wait` would close, stays open until it ends, and one that takes the answer and holds on outlasts
+    // the slow timeout `.config/nextest.toml` gives these cases.
     let input = attach.stdin.take();
-    let mut ended = None;
-    for _ in 0..200 {
-        ended = attach.try_wait()?;
-        if ended.is_some() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    if ended.is_none() {
-        attach.kill()?;
-        attach.wait()?;
-    }
+    let ended = attach.wait_with_output()?;
     drop((input, kept));
-    let mut stderr = String::new();
-    attach.stderr.take().map(|mut output| io::Read::read_to_string(&mut output, &mut stderr)).transpose()?;
-    assert_eq!(ended.map(ExitCode::try_from), Some(Ok(ExitCode::Protocol)), "{answer}: {stderr}");
+    assert_eq!(ExitCode::try_from(ended.status), Ok(ExitCode::Protocol), "{answer}: {}", String::from_utf8_lossy(&ended.stderr));
     Ok(())
 }

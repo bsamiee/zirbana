@@ -51,26 +51,21 @@ const UNCHANGED: &str = "engine 1.4.2: unchanged\ntimer zirbana.tend: unchanged\
 /// The same two rows as JSON.
 fn unchanged_rows() -> serde_json::Value { json!([{ "thing": "engine", "name": "1.4.2", "change": "unchanged" }, { "thing": "timer", "name": "zirbana.tend", "change": "unchanged" }]) }
 
+/// The guest's line, `guest: <change>`, first where a Mac holds a guest (decisions 208, 210, 429, and 440), then the engine's two lines, with no
+/// container or daemon to change: a guest never made or stopped at its file is started, one its file differs from is restarted, running or not,
+/// and one running at its file is left.
 #[rstest]
-#[case::never_made(Guest::Make, "start")]
-// Decision 208: a stopped guest at its file is started.
-#[case::stopped(Guest::Made { running: false, edits: None }, "start")]
-// Decisions 210 and 440: a stopped guest its file differs from is edited and started, which the plan names a restart.
-#[case::stopped_at_another_size(Guest::Made { running: false, edits: Some(nev![".memory = \"2147483648\"".to_owned()]) }, "restart")]
-fn a_plan_on_a_mac_whose_guest_does_not_run_starts_it_and_plans_its_containers_once_it_runs(#[case] guest: Guest, #[case] act: &str) -> serde_json::Result<()> {
-    let install = Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, supervisor::Act::Load(files())) };
-    let plan = Plan::Local { guest: Some(guest), restarted: Vec::new(), install, containers: None, daemons: vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))] };
-    assert_eq!(
-        plan.to_string(),
-        format!("guest: {act}\nengine 1.4.2: write\ntimer zirbana.tend: load\ncontainers: planned once Docker answers\ndaemon zirbana.tools.local.sync: load\n"),
-        "decisions 424 and 488: the guest's {act}, the engine's copy written and its timer loaded, no container planned while Docker does not answer, and the daemon's load"
-    );
-    let engine = json!([{ "thing": "engine", "name": "1.4.2", "change": "write" }, { "thing": "timer", "name": "zirbana.tend", "change": "load" }]);
-    assert_eq!(
-        serde_json::to_value(&plan)?,
-        json!({ "engine": engine, "restarted": [], "guest": act, "containers": null, "daemons": [{ "thing": "daemon", "name": "zirbana.tools.local.sync", "change": "load" }] }),
-        "decision 424: the same rows as JSON"
-    );
+#[case::no_guest_of_a_computer_with_none(None, None)]
+#[case::never_made(Some(Guest::Make), Some("start"))]
+#[case::stopped(Some(Guest::Made { running: false, edits: None }), Some("start"))]
+#[case::stopped_at_another_size(Some(Guest::Made { running: false, edits: Some(nev![".memory = \"2147483648\"".to_owned()]) }), Some("restart"))]
+#[case::running(Some(Guest::Made { running: true, edits: None }), Some("unchanged"))]
+#[case::running_at_another_size(Some(Guest::Made { running: true, edits: Some(nev![".cpus = 4".to_owned()]) }), Some("restart"))]
+fn guest_line_names_what_the_guest_needs_before_the_engine_s_lines(#[case] guest: Option<Guest>, #[case] act: Option<&str>) -> serde_json::Result<()> {
+    let plan = Plan::Local { guest: guest.clone(), restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
+    let text = act.map_or_else(|| UNCHANGED.to_owned(), |act| format!("guest: {act}\n{UNCHANGED}"));
+    let rows = json!({ "engine": unchanged_rows(), "restarted": [], "guest": act, "containers": [], "daemons": [] });
+    assert_eq!((plan.to_string(), serde_json::to_value(&plan)?), (text, rows), "decision 424: {guest:?} as text and as JSON");
     Ok(())
 }
 
@@ -164,36 +159,19 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
     Ok(())
 }
 
-#[rstest]
-#[case::unchanged(Guest::Made { running: true, edits: None }, "unchanged")]
-// Decisions 210 and 429: a stated size the guest lacks, or another release, restarts it.
-#[case::restart(Guest::Made { running: true, edits: Some(nev![".cpus = 4".to_owned()]) }, "restart")]
-fn a_running_guest_prints_what_it_needs_beside_containers_planned_against_it(#[case] guest: Guest, #[case] change: &str) -> serde_json::Result<()> {
-    let plan = Plan::Local { guest: Some(guest.clone()), restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
-    assert_eq!(plan.to_string(), format!("guest: {change}\n{UNCHANGED}"), "{guest:?}: the guest's line before the engine's, with no container or daemon to change");
-    assert_eq!(serde_json::to_value(&plan)?, json!({ "engine": unchanged_rows(), "restarted": [], "guest": change, "containers": [], "daemons": [] }), "{guest:?}");
-    Ok(())
-}
-
 /// Decision 208 and `SHAPE.md` section 04: a plan installs and starts nothing, so on Linux a Docker whose socket is absent plans no container.
 #[test]
 fn a_plan_on_linux_whose_docker_does_not_answer_plans_its_containers_once_it_does() -> serde_json::Result<()> {
-    let plan = Plan::Local { guest: None, restarted: Vec::new(), install: installed_as_written(), containers: None, daemons: Vec::new() };
+    let daemons = vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))];
+    let plan = Plan::Local { guest: None, restarted: Vec::new(), install: installed_as_written(), containers: None, daemons };
+    let daemon = json!([{ "thing": "daemon", "name": "zirbana.tools.local.sync", "change": "load" }]);
     assert_eq!(
         (plan.to_string(), serde_json::to_value(&plan)?),
-        (format!("{UNCHANGED}containers: planned once Docker answers\n"), json!({ "engine": unchanged_rows(), "restarted": [], "guest": null, "containers": null, "daemons": [] })),
-        "no guest's line"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_plan_of_nothing_on_a_computer_with_no_guest_prints_the_engine_alone() -> serde_json::Result<()> {
-    let plan = Plan::Local { guest: None, restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
-    assert_eq!(
-        (plan.to_string(), serde_json::to_value(&plan)?),
-        (UNCHANGED.to_owned(), json!({ "engine": unchanged_rows(), "restarted": [], "guest": null, "containers": [], "daemons": [] })),
-        "the engine's two lines, and empty rows of everything else"
+        (
+            format!("{UNCHANGED}containers: planned once Docker answers\ndaemon zirbana.tools.local.sync: load\n"),
+            json!({ "engine": unchanged_rows(), "restarted": [], "guest": null, "containers": null, "daemons": daemon })
+        ),
+        "no guest's line, and the containers' line where their rows would sit, before the daemons'"
     );
     Ok(())
 }

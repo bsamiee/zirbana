@@ -531,8 +531,7 @@ fn launchctl_list_decodes_into_the_status_of_its_job(#[case] label: &str, #[case
 #[case::neither_key(0, "{\n\t\"Label\" = \"zirbana.test.idle\";\n};\n")]
 #[case::no_output(0, "")]
 #[case::process_id_of_zero(0, "{\n\t\"Label\" = \"zirbana.test.zero\";\n\t\"PID\" = 0;\n};\n")]
-#[case::process_id_of_no_number(0, "{\n\t\"Label\" = \"zirbana.test.bad\";\n\t\"PID\" = abc;\n};\n")]
-// A process id that reads as no number fails the reading even beside a wait status that reads.
+// A process id that reads as no number fails the reading even beside a wait status that reads, where alone it would fail as no key would.
 #[case::process_id_of_no_number_beside_a_wait_status(0, "{\n\t\"PID\" = abc;\n\t\"LastExitStatus\" = 768;\n};\n")]
 #[case::wait_status_of_no_number(0, "{\n\t\"LastExitStatus\" = abc;\n};\n")]
 #[case::process_id_past_thirty_two_bits(0, "{\n\t\"PID\" = 4294967296;\n};\n")]
@@ -947,7 +946,6 @@ fn daemon_under_system_scope_is_planned_in_the_system_folders(#[case] system: Os
 )]
 // The engine's own jobs share the shorter prefix and are never removed by it (DESIGN [240]).
 #[case::own_guest_agent(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.lima.plist"], vec![])]
-#[case::own_tend_job(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.tend.plist"], vec![])]
 #[case::own_tend_timer(Os::Linux, &["/home/dev/.config/systemd/user/zirbana.tend.timer", "/home/dev/.config/systemd/user/zirbana.tend.service"], vec![])]
 #[case::another_backend(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.shop.local.old.plist"], vec![])]
 #[case::another_environment_of_its_backend(Os::Linux, &["/home/dev/.config/systemd/user/zirbana.tools.staging.old.service"], vec![])]

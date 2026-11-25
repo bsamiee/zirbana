@@ -38,10 +38,8 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
 }
 
 #[rstest]
+// `plan` of `local` by default and `apply` of `local` by name with a bound, since `--json` and `--parallel` act only past the resolver.
 #[case::plan(&["plan"])]
-#[case::plan_as_json(&["plan", "--json"])]
-#[case::plan_of_local_by_name(&["plan", "local"])]
-#[case::apply(&["apply"])]
 #[case::apply_of_local_by_name_and_bound(&["apply", "local", "--parallel", "2"])]
 // Decision 204: a run again under `sg docker` sends every argument it was given, then its home and `PATH` again, the last of each standing.
 #[case::apply_run_again_with_its_home_named_twice(&["apply", "-q", "--home", "/var/empty", "--path", "/usr/bin", "--home", "/var/empty", "--path", "/usr/bin"])]
