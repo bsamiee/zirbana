@@ -8,13 +8,13 @@ namespace Billing;
 public sealed record Resources(
     string StripeKey)
 {
-    public static Resources Load() => Load(System.Environment.GetEnvironmentVariable);
+    public static Resources Load() => Load(global::System.Environment.GetEnvironmentVariable);
 
-    public static Resources Load(Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
+    public static Resources Load(global::Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
 
-    private static Resources Load(System.Func<string, string?> read)
+    private static Resources Load(global::System.Func<string, string?> read)
     {
-        System.Collections.Generic.List<string> refused = [];
+        global::System.Collections.Generic.List<string> refused = [];
         string? Read(string name)
         {
             string? value = read(name);
@@ -24,11 +24,11 @@ public sealed record Resources(
         string Text(string name) => Read(name) ?? "";
         Resources found = new(
             Text("ZIRBANA_STRIPE_KEY"));
-        if (refused.Count > 0) throw new System.InvalidOperationException($"app billing cannot read its resources: {string.Join(", ", refused)}: start it with `zirbana exec billing -- <command>`");
+        if (refused.Count > 0) throw new global::System.InvalidOperationException($"app billing cannot read its resources: {string.Join(", ", refused)}: start it with `zirbana exec billing -- <command>`");
         return found;
     }
 
-    private bool PrintMembers(System.Text.StringBuilder builder) => false;
+    private bool PrintMembers(global::System.Text.StringBuilder builder) => false;
 }
 
 public static class Fixtures;

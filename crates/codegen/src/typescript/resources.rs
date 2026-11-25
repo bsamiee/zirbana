@@ -1,14 +1,14 @@
 //! The file an app on the `node` base reads its resources through, `zirbana/resources.ts` (decision 344), and the folder it sits in.
 //!
-//! It exports one `interface` per category its app requests, `Resources` over them, `resources()`, which reads every variable at its call and fails
-//! once naming each one missing or malformed (decision 297), and `fixtures`, each share's request in its document form (decision 352). It imports
+//! It exports one `interface` per category its app requests, a store typed as its member's word, `Resources` over them, `resources()`, which reads
+//! every variable at its call and fails once naming each one missing or malformed (decision 297), and `fixtures`, each share's request in its
+//! document form (decision 352). It imports
 //! nothing (decision 496), reads variables through `globalThis` at each call (decision 293), and builds each record holding a password, a URL, a
 //! key, or a secret with that field an enumerable getter over a prototype whose `toJSON`, which no key may shadow, writes `<hidden>` (decision 500).
 
 use core::cmp::Reverse;
 use core::fmt;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{io, slice};
 
@@ -20,107 +20,17 @@ use jsonc_parser::ParseOptions;
 use serde::Deserialize;
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_catalog::{Category, Member, Property, secret};
-use zirbana_types::{Key, Object};
+use zirbana_catalog::Category;
+use zirbana_types::Object;
 
-use crate::{App, CodegenError, Need, Needed};
+use crate::{App, CodegenError, Need, Read, Valued, header, records, valued};
 
-/// What a field of a record holds: a variable read as text, as a port, or as the word of its member (decision 376), or a literal of the file.
-enum Held<'app> {
-    Text(&'app str),
-    Port(&'app str),
-    Word(&'app str, Member),
-    Literal(&'static str),
-}
-
-/// A field of a record: its name, what it holds, and whether a printed record hides it.
-struct Field<'app> {
-    name: Cow<'app, str>,
-    held: Held<'app>,
+/// A field of a record: its name, its type, the expression `resources()` builds it by, and whether a printed record hides it.
+struct Field {
+    name: String,
+    typed: js::Tokens,
+    read: js::Tokens,
     hidden: bool,
-}
-
-impl Field<'_> {
-    /// The field's type in its interface, a word of its member being the interface's parameter `Store`.
-    fn typed(&self) -> js::Tokens {
-        match self.held {
-            Held::Text(_) => quote!(string),
-            Held::Port(_) => quote!(number),
-            Held::Word(_, _) => quote!(Store),
-            Held::Literal(literal) => quote!($literal),
-        }
-    }
-
-    /// The expression `resources()` builds the field by.
-    fn read(&self) -> js::Tokens {
-        match self.held {
-            Held::Text(variable) => quote!(text($(quoted(variable)))),
-            Held::Port(variable) => quote!(port($(quoted(variable)))),
-            Held::Word(variable, member) => quote!(word($(quoted(variable)), $(quoted(member.to_string())))),
-            Held::Literal(literal) => quote!($literal),
-        }
-    }
-}
-
-/// A key's record: the interface it takes, its category's or a process's (decision 496), and each field.
-struct Record<'app> {
-    key: &'app str,
-    interface: String,
-    fields: Vec<Field<'app>>,
-}
-
-impl Record<'_> {
-    /// The member whose word a field holds, which the interface takes as its parameter `Store` and `Resources` passes.
-    fn word(&self) -> Option<Member> {
-        self.fields.iter().find_map(|field| match field.held {
-            Held::Word(_, member) => Some(member),
-            Held::Text(_) | Held::Port(_) | Held::Literal(_) => None,
-        })
-    }
-}
-
-/// Each field by its property in the case a client's option names it (`accessKeyId`), then a bucket's path-style addressing and the checksum
-/// setting of a presigned upload as literals (decision 502).
-impl<'app> From<(&'app Key, &'app Need)> for Record<'app> {
-    fn from((key, value): (&'app Key, &'app Need)) -> Self {
-        const ADDRESSED: [(&str, &str); 2] = [("forcePathStyle", "true"), ("requestChecksumCalculation", r#""WHEN_REQUIRED""#)];
-        let shared = match &value.needed {
-            Needed::Share { category, member, request: _ } => Some((*category, *member)),
-            Needed::Process => None,
-        };
-        let literals: &[_] = match shared {
-            Some((Category::ObjectStorage, _)) => &ADDRESSED,
-            Some((Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy, _)) | None => &[],
-        };
-        let read = value.variables.iter().map(|(property, variable)| {
-            let held = match (property, shared) {
-                (Property::Port, _) => Held::Port(variable),
-                (Property::Store, Some((_, member))) => Held::Word(variable, member),
-                (
-                    Property::Store
-                    | Property::Host
-                    | Property::User
-                    | Property::Password
-                    | Property::Database
-                    | Property::Url
-                    | Property::PoolUrl
-                    | Property::Endpoint
-                    | Property::Region
-                    | Property::Bucket
-                    | Property::AccessKeyId
-                    | Property::SecretAccessKey
-                    | Property::Prefix
-                    | Property::Name
-                    | Property::Retention,
-                    _,
-                ) => Held::Text(variable),
-            };
-            Field { name: AsLowerCamelCase(property.to_string()).to_string().into(), held, hidden: secret(*property) }
-        });
-        let fields = read.chain(literals.iter().map(|(name, literal)| Field { name: Cow::Borrowed(name), held: Held::Literal(literal), hidden: false })).collect();
-        let interface = shared.map_or_else(|| "Process".to_owned(), |(category, _)| AsUpperCamelCase(category.to_string()).to_string());
-        Self { key: key.as_ref(), interface, fields }
-    }
 }
 
 /// The file of `app`, byte for byte: its header, each helper a field reads, each interface, `Resources`, `resources()`, and `fixtures`.
@@ -185,21 +95,42 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
             hidden => quote!(sealed($open, $(object(hidden, false)))),
         }
     }
-    let records = app.needs.iter().map(Record::from).collect::<Vec<_>>();
-    let settings = app.settings.iter().map(|(key, setting)| Field { name: key.as_ref().into(), held: Held::Text(&setting.variable), hidden: setting.secret }).collect::<Vec<_>>();
-    let every = records.iter().flat_map(|record| &record.fields).chain(&settings).collect::<Vec<_>>();
-    let reads = |form: fn(&Held<'_>) -> bool| every.iter().any(|field| form(&field.held));
-    let helpers = [(TEXT, reads(|held| matches!(held, Held::Text(_)))), (PORT, reads(|held| matches!(held, Held::Port(_)))), (WORD, reads(|held| matches!(held, Held::Word(_, _))))];
-    let helpers = helpers.into_iter().filter_map(|(helper, read)| read.then_some(helper));
-    // One interface per category the keys request, by name, a field holding a member's word typed by its parameter `Store`.
-    let interfaces = records.iter().map(|record| (record.interface.as_str(), record)).collect::<BTreeMap<_, _>>();
-    let typed = records.iter().map(|record| quote!(readonly $(record.key): $(&record.interface)$(if let Some(member) = record.word() => <$(quoted(member.to_string()))>);));
-    let typed = typed.chain(settings.iter().map(|field| quote!(readonly $(field.name.as_ref()): string;)));
-    let found = records.iter().map(|record| (record.key, literal(record.fields.iter().map(|field| (field.name.as_ref(), field.read(), field.hidden)), false), false));
-    let found = literal(found.chain(settings.iter().map(|field| (field.name.as_ref(), field.read(), field.hidden))), true);
+    // Each field of the record of `need`, by its property in the case a client's option names it (`accessKeyId`), a port a number and a store the
+    // word of its member, then a bucket's path-style addressing and the checksum setting of a presigned upload as literals (decision 502).
+    let fields = |need: &Need| -> Vec<Field> {
+        let literal = |name: &str, literal: &'static str| Field { name: name.to_owned(), typed: quote!($literal), read: quote!($literal), hidden: false };
+        let addressed = match need.category {
+            Category::ObjectStorage => vec![literal("forcePathStyle", "true"), literal("requestChecksumCalculation", r#""WHEN_REQUIRED""#)],
+            Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::ReverseProxy => Vec::new(),
+        };
+        let read = valued(need).map(|Valued { property, variable, read, hidden }| {
+            let (typed, read) = match read {
+                Read::Text => (quote!(string), quote!(text($(quoted(variable))))),
+                Read::Port => (quote!(number), quote!(port($(quoted(variable))))),
+                Read::Word(member) => (quote!($(quoted(member.to_string()))), quote!(word($(quoted(variable)), $(quoted(member.to_string()))))),
+            };
+            Field { name: AsLowerCamelCase(property.to_string()).to_string(), typed, read, hidden }
+        });
+        read.chain(addressed).collect()
+    };
+    let needs = app.needs.iter().map(|(key, need)| (key.as_ref(), AsUpperCamelCase(need.category.to_string()).to_string(), fields(need))).collect::<Vec<_>>();
+    let settings = app.settings.iter().map(|(key, setting)| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(&setting.variable)))), hidden: setting.secret });
+    let settings = settings.collect::<Vec<_>>();
+    let reads = app.needs.values().flat_map(valued).map(|valued| valued.read).chain(settings.first().map(|_| Read::Text));
+    let reads = reads.map(|read| match read {
+        Read::Text => TEXT,
+        Read::Port => PORT,
+        Read::Word(_) => WORD,
+    });
+    let helpers = reads.collect::<BTreeSet<_>>();
+    let helpers = [TEXT, PORT, WORD].into_iter().filter(|helper| helpers.contains(helper));
+    let hidden = needs.iter().flat_map(|(_, _, held)| held).chain(&settings).any(|field| field.hidden);
+    let typed = needs.iter().map(|(key, interface, _)| quote!(readonly $(*key): $interface;)).chain(settings.iter().map(|field| quote!(readonly $(&field.name): $(&field.typed);)));
+    let found = needs.iter().map(|(key, _, held)| (*key, literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), false), false));
+    let found = literal(found.chain(settings.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden))), true);
     let name = &app.name;
     let refused = format!("throw new Error(`app {name} cannot read its resources: ${{refused.join(\", \")}}: start it with \\`zirbana exec {name} -- <command>\\``);");
-    let body = if every.is_empty() {
+    let body = if needs.is_empty() && settings.is_empty() {
         quote!(({});)
     } else {
         quote! {
@@ -212,16 +143,13 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
             };
         }
     };
-    let fixtures = app.needs.iter().filter_map(|(key, need)| match &need.needed {
-        Needed::Share { category: _, member: _, request } => Some(quote!($(key.as_ref()): $(request.to_string()),)),
-        Needed::Process => None,
-    });
+    let fixtures = app.needs.iter().map(|(key, need)| quote!($(key.as_ref()): $(need.request.to_string()),));
     let tokens: js::Tokens = quote! {
-        $(format!("// Generated by zirbana from the declaration of app `{name}` at each command that starts from the definition: change the declaration, never this file."))
-        $(if every.iter().any(|field| field.hidden) => $['\n']$SEALED)
-        $(for (interface, record) in interfaces =>
+        $(format!("// {}", header(app)))
+        $(if hidden => $['\n']$SEALED)
+        $(for (interface, need) in records(app) =>
             $['\n']
-            export interface $interface$(if record.word().is_some() => <Store extends string>) $(block(record.fields.iter().map(|field| quote!(readonly $(field.name.as_ref()): $(field.typed());)))))
+            export interface $interface $(block(fields(need).into_iter().map(|field| quote!(readonly $(field.name): $(field.typed);)))))
         $['\n']
         export interface Resources $(block(typed))
         $['\n']

@@ -1,161 +1,87 @@
 //! The module an app on the `rust` base reads its resources through, `backend/mod.rs` (decisions 344, 472, and 499).
 //!
-//! It holds, from `std` alone, one record per category its app requests, a queue's and a stream's generic over the word of its member (decision
+//! It holds, from `std` alone, one record per category its app requests, a queue's and a stream's store typed by the word of its member (decision
 //! 376), `Resources` over them, `resources()`, which reads every variable at its call and fails once naming each one missing or malformed (decision
 //! 297), each record's `read` over any lookup of a property's name, which a fixture answers (decision 503), and `fixtures`, each share's request in
-//! its document form (decision 296). Each record holding a password, a URL, a key, or a secret writes its `Debug` by hand, leaving that field out
-//! (decision 500).
+//! its document form (decision 296). A variable that is no UTF-8 is refused by name, as an unset one is. Each record holding a password, a URL, a
+//! key, or a secret writes its `Debug` by hand, leaving that field out (decision 500).
 
-use std::collections::{BTreeMap, BTreeSet};
+use core::fmt;
+use std::collections::BTreeSet;
 
-use genco::lang::{Rust, rust};
-use genco::tokens::{FormatInto, quoted};
-use genco::{quote, quote_in};
+use genco::lang::rust;
+use genco::quote;
+use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
-use zirbana_catalog::{Category, Member, Property, secret};
-use zirbana_types::Key;
+use zirbana_catalog::Category;
 
-use crate::{App, CodegenError, Need, Needed};
+use crate::{App, Need, Read, Valued, header, records, valued};
 
-/// What a field of a record holds: a property's variable read as text, as a port, or as the word of its record's member, or `true`, a literal of
-/// the file.
-#[derive(Clone, Copy)]
-enum Held {
-    Text(Property),
-    Port(Property),
-    Word(Property),
-    Literal,
-}
-
-/// A field of a record: its name, what it holds, and whether a printed record hides it.
+/// A field of a record: its doc comment, its name, its type, how `of` builds it, and whether a printed record hides it.
 struct Field {
-    name: String,
-    held: Held,
-    hidden: bool,
-}
-
-/// A record of the file: its type's name and what it holds, its fields, and the member whose word it is generic over, where it holds one.
-struct Record {
-    name: String,
-    gives: String,
-    fields: Vec<Field>,
-    word: Option<Member>,
-}
-
-/// A key of `needs` or a setting as `Resources` holds it: its doc comment, its field's name, the type it holds, how `resources()` builds it, and
-/// whether `Debug` hides it.
-struct Entry {
     doc: String,
     name: String,
     typed: rust::Tokens,
-    read: rust::Tokens,
+    built: rust::Tokens,
     hidden: bool,
 }
 
-/// The record a need's values fill: its category's, or a process's (decision 533), each field by its property in snake case, then a bucket's
-/// path-style addressing as a literal (decision 502).
-impl From<&Need> for Record {
-    fn from(value: &Need) -> Self {
-        let shared = match &value.needed {
-            Needed::Share { category, member, request: _ } => Some((*category, *member)),
-            Needed::Process => None,
+/// The record of a category, by its name in upper camel case, from `need`, one of its needs: each field by its property in snake case, a port a
+/// `NonZero<u16>` and a store the word of its member, then a bucket's path-style addressing as a literal (decision 502), its `read` over any lookup,
+/// `of`, which `resources()` and `read` build it by, and its `Debug`, written by hand where it hides a field.
+fn record(name: &str, need: &Need) -> rust::Tokens {
+    let read = valued(need).map(|Valued { property, variable: _, read, hidden }| {
+        let named = quoted(property.to_string());
+        let (typed, built) = match read {
+            Read::Text => (quote!(String), quote!(read.text(prefix, $named))),
+            Read::Port => (quote!(NonZero<u16>), quote!(read.port(prefix, $named))),
+            Read::Word(member) => (quote!($(AsUpperCamelCase(member.to_string()).to_string())), quote!(read.word(prefix, $named))),
         };
-        let read = value.variables.iter().map(|(property, _)| {
-            let held = match property {
-                Property::Port => Held::Port(*property),
-                Property::Store => Held::Word(*property),
-                Property::Host
-                | Property::User
-                | Property::Password
-                | Property::Database
-                | Property::Url
-                | Property::PoolUrl
-                | Property::Endpoint
-                | Property::Region
-                | Property::Bucket
-                | Property::AccessKeyId
-                | Property::SecretAccessKey
-                | Property::Prefix
-                | Property::Name
-                | Property::Retention => Held::Text(*property),
-            };
-            Field { name: AsSnakeCase(property.to_string()).to_string(), held, hidden: secret(*property) }
-        });
-        let addressed = matches!(shared, Some((Category::ObjectStorage, _))).then(|| Field { name: "force_path_style".to_owned(), held: Held::Literal, hidden: false });
-        let fields = read.chain(addressed).collect::<Vec<_>>();
-        let word = shared.filter(|_| fields.iter().any(|field| matches!(field.held, Held::Word(_)))).map(|(_, member)| member);
-        let (name, gives) = match (shared, word) {
-            (Some((category, _)), Some(_)) => (category.to_string(), format!("requesting a share of `{category}` gives, `Store` being the word of the member its request resolved to")),
-            (Some((category, _)), None) => (category.to_string(), format!("requesting a share of `{category}` gives")),
-            (None, _) => ("process".to_owned(), "naming another app's process gives".to_owned()),
-        };
-        Self { name: AsUpperCamelCase(name).to_string(), gives, fields, word }
-    }
-}
-
-/// The text of a record: its type, `read` and the builder `resources()` calls, and its `Debug`, written by hand where it hides a field.
-impl FormatInto<Rust> for &Record {
-    fn format_into(self, tokens: &mut rust::Tokens) {
-        let Record { name, gives, fields, word } = self;
-        let parameter = if word.is_some() { quote!(<Store>) } else { quote!() };
-        let bounded = if word.is_some() { quote!(<Store: Default + fmt::Display>) } else { quote!() };
-        let hidden = fields.iter().any(|field| field.hidden);
-        let read = |held: Held| match held {
-            Held::Text(property) | Held::Port(property) | Held::Word(property) => Some(property),
-            Held::Literal => None,
-        };
-        let built = match fields.iter().find_map(|field| read(field.held)) {
-            Some(property) => format!("/// Builds the record from `lookup`, which answers each value by its property's name (`{property}`), as a fixture does."),
-            None => "/// Builds the record from `lookup`, which answers each value by its property's name, as a fixture does.".to_owned(),
-        };
-        let typed = |held: Held| match held {
-            Held::Text(_) => quote!(String),
-            Held::Port(_) => quote!(NonZero<u16>),
-            Held::Word(_) => quote!(Store),
-            Held::Literal => quote!(bool),
-        };
-        let of = |held: Held| match held {
-            Held::Text(property) => quote!(read.text(prefix, $(quoted(property.to_string())))),
-            Held::Port(property) => quote!(read.port(prefix, $(quoted(property.to_string())))),
-            Held::Word(property) => quote!(read.word(prefix, $(quoted(property.to_string())))),
-            Held::Literal => quote!(true),
-        };
-        let documented = |held: Held| read(held).map_or_else(|| "/// Path-style addressing, which an S3 client takes at any host name.".to_owned(), |property| format!("/// Property `{property}`."));
-        let shown = fields.iter().filter(|field| !field.hidden);
-        quote_in! { *tokens =>
-            $(format!("/// What a key of `needs` {gives}."))
-            #[derive($(if !hidden => Debug,$[' '])Clone, PartialEq, Eq)]
-            pub struct $name$(parameter.clone()) {
-                $(for field in fields => $(documented(field.held))$['\r']pub $(&field.name): $(typed(field.held)),$['\r'])
-            }
-
-            impl$(bounded) $name$(parameter.clone()) {
-                $built
-                $("///")
-                $("/// # Errors")
-                $("///")
-                $("/// [`Unset`] names every property `lookup` lacks or holds malformed.")
-                pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-                    let mut read = Read { lookup, faults: Vec::new() };
-                    let found = Self::of(&mut read, "");
-                    read.done(found)
-                }
-
-                fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
-                    Self {
-                        $(for field in fields => $(&field.name): $(of(field.held)),$['\r'])
-                    }
-                }
-            }
-            $(if hidden =>
-                $['\n']
-                impl$(if word.is_some() => <Store: fmt::Debug>) fmt::Debug for $name$(parameter) {
-                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.debug_struct($(quoted(name)))$(for field in shown => .field($(quoted(&field.name)), &self.$(&field.name))).finish_non_exhaustive()
-                    }
-                }
-            )
+        Field { doc: format!("/// Property `{property}`."), name: AsSnakeCase(property.to_string()).to_string(), typed, built, hidden }
+    });
+    let addressed = matches!(need.category, Category::ObjectStorage).then(|| Field {
+        doc: "/// Path-style addressing, which an S3 client takes at any host name.".to_owned(),
+        name: "force_path_style".to_owned(),
+        typed: quote!(bool),
+        built: quote!(true),
+        hidden: false,
+    });
+    let fields = read.chain(addressed).collect::<Vec<_>>();
+    let hidden = fields.iter().any(|field| field.hidden);
+    let shown = fields.iter().filter(|field| !field.hidden);
+    quote! {
+        $(format!("/// What a key of `needs` requesting a share of `{}` gives.", need.category))
+        #[derive($(if !hidden => Debug,$[' '])Clone, PartialEq, Eq)]
+        pub struct $name {
+            $(for field in &fields => $(&field.doc)$['\r']pub $(&field.name): $(&field.typed),$['\r'])
         }
+
+        impl $name {
+            $("/// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.")
+            $("///")
+            $("/// # Errors")
+            $("///")
+            $("/// [`Unset`] names every property `lookup` lacks or holds malformed.")
+            pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+                let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+                let found = Self::of(&mut read, "");
+                read.done(found)
+            }
+
+            fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+                Self {
+                    $(for field in &fields => $(&field.name): $(&field.built),$['\r'])
+                }
+            }
+        }
+        $(if hidden =>
+            $['\n']
+            impl fmt::Debug for $name {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.debug_struct($(quoted(name)))$(for field in shown => .field($(quoted(&field.name)), &self.$(&field.name))).finish_non_exhaustive()
+                }
+            }
+        )
     }
 }
 
@@ -163,8 +89,8 @@ impl FormatInto<Rust> for &Record {
 /// that keeps each fault, and `fixtures`.
 ///
 /// # Errors
-/// A key of `needs` or a setting no Rust field spells, and `genco`'s, where it refuses the tokens as a stream it cannot format.
-pub fn written(app: &App) -> Result<String, CodegenError> {
+/// `genco`'s, where it refuses the tokens as a stream it cannot format.
+pub fn written(app: &App) -> Result<String, fmt::Error> {
     const UNSET: &str = "impl fmt::Debug for Unset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
@@ -180,11 +106,17 @@ struct Read<L> {
 }";
     // The lookup's helpers, each written where a field reads it, so the file holds no code it never runs.
     const HELD: &str = r#"fn held(&mut self, name: &str) -> Option<String> {
-        let held = (self.lookup)(name);
-        if held.is_none() {
-            self.faults.push(format!("{name} is not set"));
+        match (self.lookup)(name) {
+            Ok(held) => Some(held),
+            Err(env::VarError::NotPresent) => {
+                self.faults.push(format!("{name} is not set"));
+                None
+            }
+            Err(env::VarError::NotUnicode(held)) => {
+                self.faults.push(format!("{name} holds \"{}\", not UTF-8 text", held.display()));
+                None
+            }
         }
-        held
     }"#;
     const TEXT: &str = r#"fn text(&mut self, prefix: &str, name: &str) -> String {
         self.held(&format!("{prefix}{name}")).unwrap_or_default()
@@ -210,66 +142,54 @@ struct Read<L> {
         if self.faults.is_empty() { Ok(found) } else { Err(Unset(self.faults)) }
     }";
     let name = &app.name;
-    // A key's name as a field: its words in snake case, a raw identifier where Rust takes no plain one, and refused where it takes neither, as `syn`
-    // parses an identifier.
-    let spelled = |key: &Key| {
-        let field = AsSnakeCase(key.as_ref()).to_string();
-        let parsed = syn::parse_str::<syn::Ident>(&field).or_else(|_keyword| syn::parse_str::<syn::Ident>(&format!("r#{field}")));
-        parsed.map(|ident| ident.to_string()).map_err(|source| CodegenError::Unspelled { key: key.clone(), source })
-    };
-    let records = app.needs.values().map(|need| (Record::from(need), need)).collect::<Vec<_>>();
-    let words = records.iter().filter_map(|(record, _)| record.word).collect::<BTreeSet<_>>();
-    let needs = app.needs.keys().zip(&records).map(|(key, (record, need))| {
+    let needs = app.needs.iter().map(|(key, need)| {
+        let typed = AsUpperCamelCase(need.category.to_string()).to_string();
         // Every variable of a need is its key's own followed by its property (decision 331), so the key's own reads off any of them.
         let prefix = need.variables.first().and_then(|(property, variable)| variable.strip_suffix(&property.to_string()));
-        let typed = quote!($(&record.name)$(if let Some(word) = record.word => <$(AsUpperCamelCase(word.to_string()).to_string())>));
-        let read = prefix.map_or_else(|| quote!($(&record.name)::of(&mut read, "")), |prefix| quote!($(&record.name)::of(&mut read, $(quoted(prefix)))));
-        Ok(Entry { doc: format!("/// Key `{key}` of `needs`."), name: spelled(key)?, typed, read, hidden: false })
+        let built = prefix.map_or_else(|| quote!($(&typed)::of(&mut read, "")), |prefix| quote!($(&typed)::of(&mut read, $(quoted(prefix)))));
+        Field { doc: format!("/// Key `{key}` of `needs`."), name: AsSnakeCase(key.as_ref()).to_string(), typed: quote!($typed), built, hidden: false }
     });
-    let settings = app.settings.iter().map(|(key, setting)| {
-        let read = quote!(read.text("", $(quoted(&setting.variable))));
-        let doc = format!("/// Setting `{key}`, read from `{}`.", setting.variable);
-        Ok(Entry { doc, name: spelled(key)?, typed: quote!(String), read, hidden: setting.secret })
+    let settings = app.settings.iter().map(|(key, setting)| Field {
+        doc: format!("/// Setting `{key}`, read from `{}`.", setting.variable),
+        name: AsSnakeCase(key.as_ref()).to_string(),
+        typed: quote!(String),
+        built: quote!(read.text("", $(quoted(&setting.variable)))),
+        hidden: setting.secret,
     });
-    let entries = needs.chain(settings).collect::<Result<Vec<_>, CodegenError>>()?;
-    let fields = records.iter().flat_map(|(record, _)| &record.fields).collect::<Vec<_>>();
-    let reads = |form: fn(Held) -> bool| fields.iter().any(|field| form(field.held));
-    let ported = reads(|held| matches!(held, Held::Port(_)));
-    let helpers = [
-        (HELD, !entries.is_empty()),
-        (TEXT, reads(|held| matches!(held, Held::Text(_))) || !app.settings.is_empty()),
-        (PORT, ported),
-        (WORD, reads(|held| matches!(held, Held::Word(_)))),
-        (DONE, true),
-    ];
+    let entries = needs.chain(settings).collect::<Vec<_>>();
+    let reads = app.needs.values().flat_map(valued).map(|valued| valued.read).chain(app.settings.keys().map(|_| Read::Text)).collect::<Vec<_>>();
+    let reading = |form: fn(&Read) -> bool| reads.iter().any(form);
+    let ported = reading(|read| matches!(read, Read::Port));
+    let helpers = [(HELD, !entries.is_empty()), (TEXT, reading(|read| matches!(read, Read::Text))), (PORT, ported), (WORD, reading(|read| matches!(read, Read::Word(_)))), (DONE, true)];
     let helpers = helpers.into_iter().filter_map(|(helper, read)| read.then_some(helper));
-    let types = records.iter().map(|(record, _)| (record.name.as_str(), record)).collect::<BTreeMap<_, _>>();
+    let words = reads.iter().filter_map(|read| match read {
+        Read::Word(member) => Some(*member),
+        Read::Text | Read::Port => None,
+    });
+    let words = words.collect::<BTreeSet<_>>();
     let hidden = entries.iter().any(|entry| entry.hidden);
     let shown = entries.iter().filter(|entry| !entry.hidden);
     let imports = if ported { "use std::{env, error, fmt, num::NonZero};" } else { "use std::{env, error, fmt};" };
-    let fixtures = app.needs.iter().filter_map(|(key, need)| match &need.needed {
-        Needed::Share { category: _, member: _, request } => {
-            let text = request.to_string();
-            // The fewest hashes of a raw string that holds the text, one past the longest run after a quote, as `clippy::needless_raw_string_hashes`
-            // asks of an app.
-            let hashes = "#".repeat(text.split('"').skip(1).map(|after| after.len() - after.trim_start_matches('#').len()).max().unwrap_or_default() + 1);
-            Some(quote! {
-                $(format!("/// Key `{key}` of `needs`."))
-                pub const $(AsShoutySnakeCase(key.as_ref()).to_string()): &str = $(format!("r{hashes}\"{text}\"{hashes}"));
-            })
+    let fixtures = app.needs.iter().map(|(key, need)| {
+        let text = need.request.to_string();
+        // The fewest hashes of a raw string that holds the text, one past the longest run after a quote, as `clippy::needless_raw_string_hashes`
+        // asks of an app.
+        let hashes = "#".repeat(text.split('"').skip(1).map(|after| after.len() - after.trim_start_matches('#').len()).max().unwrap_or_default() + 1);
+        quote! {
+            $(format!("/// Key `{key}` of `needs`."))
+            pub const $(AsShoutySnakeCase(key.as_ref()).to_string()): &str = $(format!("r{hashes}\"{text}\"{hashes}"));
         }
-        Needed::Process => None,
     });
     let fixtures = fixtures.collect::<Vec<_>>();
     let tokens: rust::Tokens = quote! {
-        $(format!("// Generated by zirbana from the declaration of app `{name}` at each command that starts from the definition: change the declaration, never this file."))
+        $(format!("// {}", header(app)))
         $(format!("//! What app `{name}` requested in its declaration, read from the variables the engine sets."))
         #![allow(dead_code, reason = "an app reads the part of its requests it uses")]
 
         $imports
         $(for word in &words =>
             $['\n']
-            $(format!("/// The word `{word}`, of the member a queue or a stream resolved to."))
+            $(format!("/// The word `{word}`, of the member a queue or a stream sits on."))
             #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
             pub struct $(AsUpperCamelCase(word.to_string()).to_string());
 
@@ -279,7 +199,7 @@ struct Read<L> {
                 }
             }
         )
-        $(for record in types.values() => $['\n']$(*record))
+        $(for (typed, need) in records(app) => $['\n']$(record(&typed, need)))
 
         $(format!("/// What app `{name}` requested, one field per key of its `needs` and per setting."))
         #[derive($(if !hidden => Debug,$[' '])Clone, PartialEq, Eq)]
@@ -292,7 +212,7 @@ struct Read<L> {
             $['\n']
             impl fmt::Debug for Resources {
                 fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.debug_struct("Resources")$(for entry in shown => .field($(quoted(entry.name.trim_start_matches("r#"))), &self.$(&entry.name))).finish_non_exhaustive()
+                    f.debug_struct("Resources")$(for entry in shown => .field($(quoted(&entry.name)), &self.$(&entry.name))).finish_non_exhaustive()
                 }
             }
         )
@@ -303,10 +223,10 @@ struct Read<L> {
         $("///")
         $("/// [`Unset`] names every variable missing or malformed.")
         pub fn resources() -> Result<Resources, Unset> {
-            let $(if !entries.is_empty() => mut$[' '])read = Read { lookup: |name: &str| env::var(name).ok(), faults: Vec::new() };
+            let $(if !entries.is_empty() => mut$[' '])read = Read { lookup: |name: &str| env::var(name), faults: Vec::new() };
             let found = Resources $(if entries.is_empty() => {};) $(if !entries.is_empty() =>
                 {
-                    $(for entry in &entries => $(&entry.name): $(&entry.read),$['\r'])
+                    $(for entry in &entries => $(&entry.name): $(&entry.built),$['\r'])
                 };
             )
             read.done(found)
@@ -324,7 +244,7 @@ struct Read<L> {
         $("/// Its sentence, which `main` returning it prints.")
         $UNSET
 
-        impl<L: Fn(&str) -> Option<String>> Read<L> {
+        impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
             $(for helper in helpers join ($['\n']) => $helper)
         }
 
@@ -335,5 +255,5 @@ struct Read<L> {
             }
         )
     };
-    Ok(tokens.to_file_string()?)
+    tokens.to_file_string()
 }

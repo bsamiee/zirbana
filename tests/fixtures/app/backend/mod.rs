@@ -14,7 +14,7 @@ pub struct Resources {}
 ///
 /// [`Unset`] names every variable missing or malformed.
 pub fn resources() -> Result<Resources, Unset> {
-    let read = Read { lookup: |name: &str| env::var(name).ok(), faults: Vec::new() };
+    let read = Read { lookup: |name: &str| env::var(name), faults: Vec::new() };
     let found = Resources {};
     read.done(found)
 }
@@ -43,7 +43,7 @@ struct Read<L> {
     faults: Vec<String>,
 }
 
-impl<L: Fn(&str) -> Option<String>> Read<L> {
+impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
     fn done<T>(self, found: T) -> Result<T, Unset> {
         if self.faults.is_empty() { Ok(found) } else { Err(Unset(self.faults)) }
     }

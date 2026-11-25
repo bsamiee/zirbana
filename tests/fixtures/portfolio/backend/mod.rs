@@ -4,7 +4,7 @@
 
 use std::{env, error, fmt, num::NonZero};
 
-/// The word `postgres`, of the member a queue or a stream resolved to.
+/// The word `postgres`, of the member a queue or a stream sits on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Postgres;
 
@@ -14,7 +14,7 @@ impl fmt::Display for Postgres {
     }
 }
 
-/// The word `valkey`, of the member a queue or a stream resolved to.
+/// The word `valkey`, of the member a queue or a stream sits on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Valkey;
 
@@ -42,18 +42,18 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Builds the record from `lookup`, which answers each value by its property's name (`HOST`), as a fixture does.
+    /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
     pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup, faults: Vec::new() };
+        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
         Self {
             host: read.text(prefix, "HOST"),
             port: read.port(prefix, "PORT"),
@@ -89,18 +89,18 @@ pub struct KeyValue {
 }
 
 impl KeyValue {
-    /// Builds the record from `lookup`, which answers each value by its property's name (`HOST`), as a fixture does.
+    /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
     pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup, faults: Vec::new() };
+        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
         Self {
             host: read.text(prefix, "HOST"),
             port: read.port(prefix, "PORT"),
@@ -136,18 +136,18 @@ pub struct ObjectStorage {
 }
 
 impl ObjectStorage {
-    /// Builds the record from `lookup`, which answers each value by its property's name (`ENDPOINT`), as a fixture does.
+    /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
     pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup, faults: Vec::new() };
+        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
         Self {
             endpoint: read.text(prefix, "ENDPOINT"),
             region: read.text(prefix, "REGION"),
@@ -165,30 +165,30 @@ impl fmt::Debug for ObjectStorage {
     }
 }
 
-/// What a key of `needs` requesting a share of `queue` gives, `Store` being the word of the member its request resolved to.
+/// What a key of `needs` requesting a share of `queue` gives.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Queue<Store> {
+pub struct Queue {
     /// Property `STORE`.
-    pub store: Store,
+    pub store: Postgres,
     /// Property `URL`.
     pub url: String,
     /// Property `NAME`.
     pub name: String,
 }
 
-impl<Store: Default + fmt::Display> Queue<Store> {
-    /// Builds the record from `lookup`, which answers each value by its property's name (`STORE`), as a fixture does.
+impl Queue {
+    /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
     pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup, faults: Vec::new() };
+        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
         Self {
             store: read.word(prefix, "STORE"),
             url: read.text(prefix, "URL"),
@@ -197,7 +197,7 @@ impl<Store: Default + fmt::Display> Queue<Store> {
     }
 }
 
-impl<Store: fmt::Debug> fmt::Debug for Queue<Store> {
+impl fmt::Debug for Queue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Queue").field("store", &self.store).field("name", &self.name).finish_non_exhaustive()
     }
@@ -223,18 +223,18 @@ pub struct RelationalDatabase {
 }
 
 impl RelationalDatabase {
-    /// Builds the record from `lookup`, which answers each value by its property's name (`HOST`), as a fixture does.
+    /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
     pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup, faults: Vec::new() };
+        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
         Self {
             host: read.text(prefix, "HOST"),
             port: read.port(prefix, "PORT"),
@@ -253,11 +253,11 @@ impl fmt::Debug for RelationalDatabase {
     }
 }
 
-/// What a key of `needs` requesting a share of `stream` gives, `Store` being the word of the member its request resolved to.
+/// What a key of `needs` requesting a share of `stream` gives.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Stream<Store> {
+pub struct Stream {
     /// Property `STORE`.
-    pub store: Store,
+    pub store: Valkey,
     /// Property `URL`.
     pub url: String,
     /// Property `NAME`.
@@ -266,19 +266,19 @@ pub struct Stream<Store> {
     pub retention: String,
 }
 
-impl<Store: Default + fmt::Display> Stream<Store> {
-    /// Builds the record from `lookup`, which answers each value by its property's name (`STORE`), as a fixture does.
+impl Stream {
+    /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
     pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup, faults: Vec::new() };
+        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Option<String>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
         Self {
             store: read.word(prefix, "STORE"),
             url: read.text(prefix, "URL"),
@@ -288,7 +288,7 @@ impl<Store: Default + fmt::Display> Stream<Store> {
     }
 }
 
-impl<Store: fmt::Debug> fmt::Debug for Stream<Store> {
+impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("retention", &self.retention).finish_non_exhaustive()
     }
@@ -302,17 +302,17 @@ pub struct Resources {
     /// Key `db` of `needs`.
     pub db: RelationalDatabase,
     /// Key `events` of `needs`.
-    pub events: Stream<Valkey>,
+    pub events: Stream,
     /// Key `files` of `needs`.
     pub files: ObjectStorage,
     /// Key `jobs` of `needs`.
-    pub jobs: Queue<Postgres>,
+    pub jobs: Queue,
     /// Key `media` of `needs`.
     pub media: ObjectStorage,
     /// Key `sessions` of `needs`.
     pub sessions: KeyValue,
     /// Key `uploads` of `needs`.
-    pub uploads: Queue<Postgres>,
+    pub uploads: Queue,
     /// Setting `apiUrl`, read from `ZIRBANA_API_URL`.
     pub api_url: String,
     /// Setting `logLevel`, read from `ZIRBANA_LOG_LEVEL`.
@@ -333,7 +333,7 @@ impl fmt::Debug for Resources {
 ///
 /// [`Unset`] names every variable missing or malformed.
 pub fn resources() -> Result<Resources, Unset> {
-    let mut read = Read { lookup: |name: &str| env::var(name).ok(), faults: Vec::new() };
+    let mut read = Read { lookup: |name: &str| env::var(name), faults: Vec::new() };
     let found = Resources {
         cache: Cache::of(&mut read, "ZIRBANA_CACHE_"),
         db: RelationalDatabase::of(&mut read, "ZIRBANA_DB_"),
@@ -374,13 +374,19 @@ struct Read<L> {
     faults: Vec<String>,
 }
 
-impl<L: Fn(&str) -> Option<String>> Read<L> {
+impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
     fn held(&mut self, name: &str) -> Option<String> {
-        let held = (self.lookup)(name);
-        if held.is_none() {
-            self.faults.push(format!("{name} is not set"));
+        match (self.lookup)(name) {
+            Ok(held) => Some(held),
+            Err(env::VarError::NotPresent) => {
+                self.faults.push(format!("{name} is not set"));
+                None
+            }
+            Err(env::VarError::NotUnicode(held)) => {
+                self.faults.push(format!("{name} holds \"{}\", not UTF-8 text", held.display()));
+                None
+            }
         }
-        held
     }
 
     fn text(&mut self, prefix: &str, name: &str) -> String {

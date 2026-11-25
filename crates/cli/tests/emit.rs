@@ -5,8 +5,9 @@
 
 use core::iter;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::Permissions;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -625,7 +626,8 @@ const SHOP: &str = r#"export default { schema: "<version>", backend: "tools", ap
     needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
 
 /// `SHAPE.md` sections 04 and 05.1, decision 471: a command that starts from the definition writes each app's file where the app's configs place
-/// it, in a folder that ignores itself, naming one variable per property of each need and one per setting, and a second run writes nothing.
+/// it, in a folder that ignores itself, readable as a file `fs::write` makes is, naming one variable per property of each need and one per setting;
+/// a second run writes nothing, and a run after the file changed writes it again (`SHAPE.md` section 05.1: stale until the next command).
 #[test]
 fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_place_it() -> io::Result<()> {
     let root = folder(&[("backend.ts", SHOP)])?;
@@ -642,10 +644,18 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
     assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
     assert!(file.contains(r#"{"postgres":{"extensions":["vector"]}}"#), "decision 471: the request of `db` in its document form, which a fixture takes, in {file}");
+    // A file the process writes as any program does, whose mode the umask alone narrows.
+    fs_err::write(root.path().join("probe"), "")?;
+    let mode = |path: &Path| fs_err::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777);
+    assert_eq!(mode(&within.join("resources.ts"))?, mode(&root.path().join("probe"))?, "the file reads for every user a file `fs::write` makes reads for");
     let written = fs_err::metadata(within.join("resources.ts"))?.modified()?;
     let again = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(again.status), Ok(ExitCode::Ok), "a second emit: {}", String::from_utf8_lossy(&again.stderr));
     assert_eq!(fs_err::metadata(within.join("resources.ts"))?.modified()?, written, "a file whose bytes hold is not written again");
+    fs_err::write(within.join("resources.ts"), "// edited\n")?;
+    let stale = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(stale.status), Ok(ExitCode::Ok), "an emit over an edited file: {}", String::from_utf8_lossy(&stale.stderr));
+    assert_eq!(fs_err::read_to_string(within.join("resources.ts"))?, file, "a file whose bytes differ is written again");
     Ok(())
 }
 
@@ -698,16 +708,17 @@ fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_fil
     Ok(())
 }
 
-/// A key the C# file declares a member by already ends the command as a refused input, naming the app, the key, and that member, and an app whose
-/// project file this directory lacks takes no file and stops no command.
+/// A key one language's file of an app cannot spell, a member C#'s `Resources` declares already, ends the command as a refused document, naming it,
+/// whatever the app's language, and an app whose project file this directory lacks, or whose project is F#'s, takes no file and stops no command.
 #[rstest]
-#[case::key_its_file_declares_already("load", true, ExitCode::DataErr, &["app `api`", "`load`", "`Load`"])]
-#[case::no_project_file("logLevel", false, ExitCode::Ok, &[])]
-fn dotnet_app_file_is_refused_by_a_key_and_left_out_with_no_project_file(#[case] key: &str, #[case] project: bool, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
-    let root = folder(&[("backend.ts", &API.replace("logLevel", key))])?;
+#[case::key_one_language_spells_no_field_by("load", Some("apps/api/Api.csproj"), ExitCode::DataErr, &["`load` is not a key"])]
+#[case::no_project_file("logLevel", None, ExitCode::Ok, &[])]
+#[case::project_of_fsharp("logLevel", Some("apps/api/Api.fsproj"), ExitCode::Ok, &[])]
+fn dotnet_app_file_is_refused_by_a_key_and_left_out_with_no_csharp_project(#[case] key: &str, #[case] project: Option<&str>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
+    let root = folder(&[("backend.ts", &API.replace("logLevel", key).replace("Api.csproj", project.and_then(|project| Path::new(project).file_name()?.to_str()).unwrap_or("Api.csproj")))])?;
     fs_err::create_dir_all(root.path().join("apps/api"))?;
-    if project {
-        fs_err::write(root.path().join("apps/api/Api.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk.Web" />"#)?;
+    if let Some(project) = project {
+        fs_err::write(root.path().join(project), r#"<Project Sdk="Microsoft.NET.Sdk.Web" />"#)?;
     }
     let output = engine(root.path(), &["emit"])?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -725,13 +736,13 @@ const INGEST: &str = r#"export default { schema: "<version>", backend: "tools", 
 /// the app's `pyproject.toml` names, under `src` where `uv init --package` puts it and at the app's root where `uv init --app` leaves none, in a
 /// folder that ignores itself, and app code imports it as `<package>.zirbana` and reads each value with no secret in its printed form.
 #[rstest]
-#[case::package_under_src(&["apps/ingest/src/ingest"], "apps/ingest/src")]
+#[case::package_under_src(&["apps/ingest/src/ingest/__init__.py"], "apps/ingest/src")]
 #[case::app_with_no_package(&[], "apps/ingest")]
 fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[case] folders: &[&str], #[case] imported: &str) -> io::Result<()> {
     let root = folder(&[("backend.ts", INGEST)])?;
     fs_err::create_dir_all(root.path().join("apps/ingest"))?;
     fs_err::write(root.path().join("apps/ingest/pyproject.toml"), "[project]\nname = \"ingest\"\nversion = \"0.1.0\"\n")?;
-    folders.iter().try_for_each(|package| fs_err::create_dir_all(root.path().join(package)))?;
+    laid(root.path(), folders.iter().map(|marker| (*marker, "")))?;
     let output = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
     let within = root.path().join(imported).join("ingest/zirbana");
@@ -753,7 +764,7 @@ fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[ca
     let read = "from ingest.zirbana import fixtures, resources\nr = resources()\nprint(r, r.db.pool_url, r.stripe_key, fixtures.db.request)";
     let ran = Command::new("python3").args(["-c", read]).current_dir(root.path().join(imported)).env("PATH", path()?).envs(variables).output()?;
     let want = concat!(
-        "Resources(db=Db(host='127.0.0.1', port=5432, user='ingest_db', database='ingest_db'), jobs=Jobs(store='postgres', name='ingest_jobs'), log_level='info') ",
+        "Resources(db=RelationalDatabase(host='127.0.0.1', port=5432, user='ingest_db', database='ingest_db'), jobs=Queue(store='postgres', name='ingest_jobs'), log_level='info') ",
         "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db sk_test_hush {\"postgres\":{\"extensions\":[\"vector\"]}}\n",
     );
     assert_eq!((String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)), (want.into(), "".into()), "decisions 497 and 500: `from <package>.zirbana import resources`");
@@ -823,7 +834,7 @@ fn tiler(bin: Option<&str>, more: &str, files: &[(&str, &str)]) -> io::Result<Te
 /// `SHAPE.md` section 05.1, decisions 344, 347, and 499: a command that starts from the definition writes `backend/mod.rs` beside the root of the app's
 /// library, in a folder that ignores itself, which the app's binary and its integration tests reach, and which passes `cargo fmt --check` under
 /// `#[rustfmt::skip]` and `clippy` under `-D warnings`, `missing_docs`, `pedantic`, and `nursery` on Rust's newest stable release, its binary failing at
-/// its first line, naming every variable unset, as `main` prints `Unset`.
+/// its first line, naming every variable unset and one that is no UTF-8, as `main` prints `Unset`.
 #[test]
 fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root() -> io::Result<()> {
     let files = [
@@ -844,19 +855,20 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
         for variable in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
             command.env_remove(variable);
         }
-        command.output()
+        command
     };
     // The app copied outside this repository, whose `.cargo/config.toml` names this toolchain's unstable settings.
     let app = TempDir::new()?;
     let manifest = MANIFEST.replace("<more>", "");
     laid(app.path(), iter::once(("Cargo.toml", manifest.as_str())).chain(files).chain([("src/backend/mod.rs", module.as_str())]))?;
     for checked in [&["fmt", "--check"][..], &["clippy", "--all-targets", "--offline", "--quiet"], &["test", "--offline", "--quiet"]] {
-        let built = cargo(app.path(), checked)?;
+        let built = cargo(app.path(), checked).output()?;
         assert!(built.status.success(), "decision 499: `cargo {}` of the app: {}{}", checked.join(" "), String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
     }
-    let ran = cargo(app.path(), &["run", "--offline", "--quiet"])?;
+    let ran = cargo(app.path(), &["run", "--offline", "--quiet"]).env("ZIRBANA_LOG_LEVEL", OsStr::from_bytes(b"in\xFFfo")).output()?;
     let unset = ["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"].map(|property| format!("ZIRBANA_DB_{property} is not set")).join(", ");
-    let want = format!("Error: app tiler cannot read its resources: {unset}, ZIRBANA_LOG_LEVEL is not set, ZIRBANA_STRIPE_KEY is not set: start it with `zirbana exec tiler -- <command>`\n");
+    let malformed = "ZIRBANA_LOG_LEVEL holds \"in\u{FFFD}fo\", not UTF-8 text";
+    let want = format!("Error: app tiler cannot read its resources: {unset}, {malformed}, ZIRBANA_STRIPE_KEY is not set: start it with `zirbana exec tiler -- <command>`\n");
     assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(1), want), "decisions 297 and 499: `main` prints `Unset` as its sentence");
     Ok(())
 }

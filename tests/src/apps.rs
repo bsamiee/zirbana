@@ -343,8 +343,35 @@ fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn
 #[rstest]
 #[case::empty("")]
 #[case::the_member_a_printed_record_is_written_by("toJSON")]
+#[case::keyword_of_python("class")]
+#[case::keyword_of_python_in_another_case("Lambda")]
+#[case::name_a_field_of_pythons_resources_shadows("str")]
+#[case::function_a_field_of_pythons_resources_shadows("field")]
+#[case::strict_keyword_of_rust("type")]
+#[case::keyword_no_raw_identifier_spells("self")]
+#[case::keyword_reserved_in_rusts_2024_edition("gen")]
+#[case::reserved_keyword_of_rust("yield")]
+#[case::method_of_csharps_resources("load")]
+#[case::member_of_every_object("toString")]
+#[case::member_of_every_record("equalityContract")]
+#[case::type_holding_it("resources")]
+#[case::type_holding_each_fixture("fixtures")]
+#[case::record_of_a_category("relationalDatabaseValues")]
+#[case::helper_of_its_connection_strings("keywords")]
 fn text_no_key_holds_is_refused_as_a_key(#[case] key: &str) {
-    assert_eq!(Key::try_new(key).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }), "decision [104]: a key opens with a letter, and decision [500]: none shadows `toJSON`");
+    let refused = Refusal::Value { rule: Rule::Key, found: key.to_owned() };
+    assert_eq!(Key::try_new(key).map(|_| ()), Err(refused), "decision [104]: a key opens with a letter, and decision [500]: one every language's file of an app spells");
+}
+
+/// Keys near a reserved word that every language spells: a name C# writes from `global::`, and words holding a keyword or a soft keyword of Python.
+#[rstest]
+#[case::name_of_a_namespace("system")]
+#[case::keyword_inside_a_word("fromAddress")]
+#[case::plural_of_a_keyword("types")]
+#[case::soft_keyword_of_python("case")]
+fn key_every_language_spells_is_kept(#[case] key: &str) -> Result<(), Refusal> {
+    assert_eq!(Key::try_new(key)?.as_ref(), key, "decision [104]");
+    Ok(())
 }
 
 #[rstest]

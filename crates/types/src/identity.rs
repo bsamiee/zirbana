@@ -6,6 +6,7 @@ use core::num::NonZero;
 use core::str::FromStr;
 use std::path::{Component, Path, PathBuf};
 
+use heck::{AsSnakeCase, AsUpperCamelCase};
 use nutype::nutype;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -74,14 +75,51 @@ fn originated(origin: &str) -> Result<(), Refusal> {
     (origin == "*" || origin.split_once("://").is_some_and(|(named, rest)| scheme(named) && located(rest))).ok_or_else(|| Refusal::Value { rule: Rule::Origin, found: origin.to_owned() })
 }
 
-/// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of the accessor,
-/// other than `toJSON`, which a field of TypeScript's record would shadow its prototype's `toJSON` by, printing every secret (decision 500).
+/// A key an app chose for a need or a setting: a letter, then letters and digits, of any length, since it becomes a variable name and a field of each
+/// language's file of its app, which every one of them spells, so a key stays valid when its app changes language.
+///
+/// It is refused where one file cannot spell it: `toJSON`, which a field of TypeScript's record would shadow its prototype's `toJSON` by, printing
+/// every secret (decision 500); a snake case that is a keyword of Python 3.15 (`keyword.kwlist`) or of Rust's 2024 edition, strict or reserved
+/// (The Rust Reference, Keywords), `gen` among them, or `str` or `field`, which a field of Python's `Resources` would shadow for each field after it;
+/// and an upper camel case that C#'s `Resources` declares a member or a record by already, which SDK 11.0.100 refused with CS0102, CS0108, CS0542,
+/// CS8859, or CS8866.
 #[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Key(String);
 
 fn keyed(key: &str) -> Result<(), Refusal> {
+    /// Each snake case Python or Rust names no field by, in order.
+    const SNAKE: &[&str] = &[
+        "abstract", "and", "as", "assert", "async", "await", "become", "box", "break", "class", "const", "continue", "crate", "def", "del", "do", "dyn", "elif", "else", "enum", "except", "extern",
+        "false", "field", "final", "finally", "fn", "for", "from", "gen", "global", "if", "impl", "import", "in", "is", "lambda", "let", "loop", "macro", "match", "mod", "move", "mut", "nonlocal",
+        "not", "or", "override", "pass", "priv", "pub", "raise", "ref", "return", "self", "static", "str", "struct", "super", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+        "virtual", "where", "while", "with", "yield",
+    ];
+    /// Each member and record C#'s `Resources` declares, and every record and object declares, in order.
+    const CAMEL: &[&str] = &[
+        "CacheValues",
+        "Clone",
+        "Deconstruct",
+        "EqualityContract",
+        "Equals",
+        "Fixtures",
+        "GetHashCode",
+        "GetType",
+        "KeyValueValues",
+        "Keywords",
+        "Load",
+        "MemberwiseClone",
+        "ObjectStorageValues",
+        "PrintMembers",
+        "QueueValues",
+        "ReferenceEquals",
+        "RelationalDatabaseValues",
+        "Resources",
+        "StreamValues",
+        "ToString",
+    ];
+    let spelled = || key != "toJSON" && SNAKE.binary_search(&AsSnakeCase(key).to_string().as_str()).is_err() && CAMEL.binary_search(&AsUpperCamelCase(key).to_string().as_str()).is_err();
     match key.as_bytes() {
-        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && key != "toJSON" => Ok(()),
+        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && spelled() => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }),
     }
 }

@@ -15,7 +15,30 @@ class Cache:
     url: str = field(repr=False)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Db:
+class KeyValue:
+    host: str
+    port: int
+    user: str
+    password: str = field(repr=False)
+    prefix: str
+    url: str = field(repr=False)
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ObjectStorage:
+    endpoint: str
+    region: str
+    bucket: str
+    access_key_id: str
+    secret_access_key: str = field(repr=False)
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Queue:
+    store: typing.Literal["postgres"]
+    url: str = field(repr=False)
+    name: str
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RelationalDatabase:
     host: str
     port: int
     user: str
@@ -25,59 +48,22 @@ class Db:
     pool_url: str = field(repr=False)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Events:
+class Stream:
     store: typing.Literal["valkey"]
     url: str = field(repr=False)
     name: str
     retention: str
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Files:
-    endpoint: str
-    region: str
-    bucket: str
-    access_key_id: str
-    secret_access_key: str = field(repr=False)
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Jobs:
-    store: typing.Literal["postgres"]
-    url: str = field(repr=False)
-    name: str
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Media:
-    endpoint: str
-    region: str
-    bucket: str
-    access_key_id: str
-    secret_access_key: str = field(repr=False)
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Sessions:
-    host: str
-    port: int
-    user: str
-    password: str = field(repr=False)
-    prefix: str
-    url: str = field(repr=False)
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Uploads:
-    store: typing.Literal["postgres"]
-    url: str = field(repr=False)
-    name: str
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class Resources:
     cache: Cache
-    db: Db
-    events: Events
-    files: Files
-    jobs: Jobs
-    media: Media
-    sessions: Sessions
-    uploads: Uploads
+    db: RelationalDatabase
+    events: Stream
+    files: ObjectStorage
+    jobs: Queue
+    media: ObjectStorage
+    sessions: KeyValue
+    uploads: Queue
     api_url: str
     log_level: str
     stripe_key: str = field(repr=False)
@@ -110,13 +96,13 @@ def resources() -> Resources:
 
     found = Resources(
         cache=Cache(host=text("ZIRBANA_CACHE_HOST"), port=port("ZIRBANA_CACHE_PORT"), user=text("ZIRBANA_CACHE_USER"), password=text("ZIRBANA_CACHE_PASSWORD"), prefix=text("ZIRBANA_CACHE_PREFIX"), url=text("ZIRBANA_CACHE_URL")),
-        db=Db(host=text("ZIRBANA_DB_HOST"), port=port("ZIRBANA_DB_PORT"), user=text("ZIRBANA_DB_USER"), password=text("ZIRBANA_DB_PASSWORD"), database=text("ZIRBANA_DB_DATABASE"), url=text("ZIRBANA_DB_URL"), pool_url=text("ZIRBANA_DB_POOL_URL")),
-        events=Events(store=word("ZIRBANA_EVENTS_STORE", "valkey"), url=text("ZIRBANA_EVENTS_URL"), name=text("ZIRBANA_EVENTS_NAME"), retention=text("ZIRBANA_EVENTS_RETENTION")),
-        files=Files(endpoint=text("ZIRBANA_FILES_ENDPOINT"), region=text("ZIRBANA_FILES_REGION"), bucket=text("ZIRBANA_FILES_BUCKET"), access_key_id=text("ZIRBANA_FILES_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_FILES_SECRET_ACCESS_KEY")),
-        jobs=Jobs(store=word("ZIRBANA_JOBS_STORE", "postgres"), url=text("ZIRBANA_JOBS_URL"), name=text("ZIRBANA_JOBS_NAME")),
-        media=Media(endpoint=text("ZIRBANA_MEDIA_ENDPOINT"), region=text("ZIRBANA_MEDIA_REGION"), bucket=text("ZIRBANA_MEDIA_BUCKET"), access_key_id=text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY")),
-        sessions=Sessions(host=text("ZIRBANA_SESSIONS_HOST"), port=port("ZIRBANA_SESSIONS_PORT"), user=text("ZIRBANA_SESSIONS_USER"), password=text("ZIRBANA_SESSIONS_PASSWORD"), prefix=text("ZIRBANA_SESSIONS_PREFIX"), url=text("ZIRBANA_SESSIONS_URL")),
-        uploads=Uploads(store=word("ZIRBANA_UPLOADS_STORE", "postgres"), url=text("ZIRBANA_UPLOADS_URL"), name=text("ZIRBANA_UPLOADS_NAME")),
+        db=RelationalDatabase(host=text("ZIRBANA_DB_HOST"), port=port("ZIRBANA_DB_PORT"), user=text("ZIRBANA_DB_USER"), password=text("ZIRBANA_DB_PASSWORD"), database=text("ZIRBANA_DB_DATABASE"), url=text("ZIRBANA_DB_URL"), pool_url=text("ZIRBANA_DB_POOL_URL")),
+        events=Stream(store=word("ZIRBANA_EVENTS_STORE", "valkey"), url=text("ZIRBANA_EVENTS_URL"), name=text("ZIRBANA_EVENTS_NAME"), retention=text("ZIRBANA_EVENTS_RETENTION")),
+        files=ObjectStorage(endpoint=text("ZIRBANA_FILES_ENDPOINT"), region=text("ZIRBANA_FILES_REGION"), bucket=text("ZIRBANA_FILES_BUCKET"), access_key_id=text("ZIRBANA_FILES_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_FILES_SECRET_ACCESS_KEY")),
+        jobs=Queue(store=word("ZIRBANA_JOBS_STORE", "postgres"), url=text("ZIRBANA_JOBS_URL"), name=text("ZIRBANA_JOBS_NAME")),
+        media=ObjectStorage(endpoint=text("ZIRBANA_MEDIA_ENDPOINT"), region=text("ZIRBANA_MEDIA_REGION"), bucket=text("ZIRBANA_MEDIA_BUCKET"), access_key_id=text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY")),
+        sessions=KeyValue(host=text("ZIRBANA_SESSIONS_HOST"), port=port("ZIRBANA_SESSIONS_PORT"), user=text("ZIRBANA_SESSIONS_USER"), password=text("ZIRBANA_SESSIONS_PASSWORD"), prefix=text("ZIRBANA_SESSIONS_PREFIX"), url=text("ZIRBANA_SESSIONS_URL")),
+        uploads=Queue(store=word("ZIRBANA_UPLOADS_STORE", "postgres"), url=text("ZIRBANA_UPLOADS_URL"), name=text("ZIRBANA_UPLOADS_NAME")),
         api_url=text("ZIRBANA_API_URL"),
         log_level=text("ZIRBANA_LOG_LEVEL"),
         stripe_key=text("ZIRBANA_STRIPE_KEY"),
@@ -133,21 +119,21 @@ class Fixture[R]:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Fixtures:
     cache: Fixture[Cache]
-    db: Fixture[Db]
-    events: Fixture[Events]
-    files: Fixture[Files]
-    jobs: Fixture[Jobs]
-    media: Fixture[Media]
-    sessions: Fixture[Sessions]
-    uploads: Fixture[Uploads]
+    db: Fixture[RelationalDatabase]
+    events: Fixture[Stream]
+    files: Fixture[ObjectStorage]
+    jobs: Fixture[Queue]
+    media: Fixture[ObjectStorage]
+    sessions: Fixture[KeyValue]
+    uploads: Fixture[Queue]
 
 fixtures: typing.Final = Fixtures(
     cache=Fixture(request="\"cache\"", record=Cache),
-    db=Fixture(request="{\"postgres\":{\"extensions\":[\"vector\"],\"structure\":{\"allow\":[\"<hazard>\"],\"folder\":\"./sql\"}}}", record=Db),
-    events=Fixture(request="{\"stream\":{\"retention\":\"3d\"}}", record=Events),
-    files=Fixture(request="{\"bucket\":{}}", record=Files),
-    jobs=Fixture(request="\"queue\"", record=Jobs),
-    media=Fixture(request="{\"bucket\":{\"cors\":[\"https://example.com\",\"http://localhost:3000\"],\"expire\":\"30d\",\"public\":true,\"versions\":true}}", record=Media),
-    sessions=Fixture(request="\"kv\"", record=Sessions),
-    uploads=Fixture(request="{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}", record=Uploads),
+    db=Fixture(request="{\"postgres\":{\"extensions\":[\"vector\"],\"structure\":{\"allow\":[\"<hazard>\"],\"folder\":\"./sql\"}}}", record=RelationalDatabase),
+    events=Fixture(request="{\"stream\":{\"retention\":\"3d\"}}", record=Stream),
+    files=Fixture(request="{\"bucket\":{}}", record=ObjectStorage),
+    jobs=Fixture(request="\"queue\"", record=Queue),
+    media=Fixture(request="{\"bucket\":{\"cors\":[\"https://example.com\",\"http://localhost:3000\"],\"expire\":\"30d\",\"public\":true,\"versions\":true}}", record=ObjectStorage),
+    sessions=Fixture(request="\"kv\"", record=KeyValue),
+    uploads=Fixture(request="{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}", record=Queue),
 )

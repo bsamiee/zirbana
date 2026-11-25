@@ -1,10 +1,9 @@
 //! The file an app on the `python` base reads its resources through, `zirbana/__init__.py` inside its package (decision 344), and the folder it sits in.
 //!
-//! It holds, over the standard library alone, one frozen dataclass per key its app requests and `Resources` over them, `resources()`, which reads
+//! It holds, over the standard library alone, one frozen dataclass per category its app requests and `Resources` over them, `resources()`, which reads
 //! every variable at its call and fails once naming each one missing or malformed (decision 297), and `fixtures`, one `Fixture[R]` per share holding
 //! its request in its document form and its record's class (decisions 497 and 503). Each password, URL, key, and secret is a field `repr` leaves out
-//! (decision 500), and a key that would name what Python reserves, or what the file defines or reads where that name stands, takes an underscore
-//! after it, as PEP 8 spells a name that would clash.
+//! (decision 500).
 
 use core::fmt;
 use std::io;
@@ -15,41 +14,11 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use serde::Deserialize;
-use zirbana_catalog::{Member, Property, secret};
-use zirbana_types::Key;
 
-use super::types::spelled;
-use crate::{App, CodegenError, Need, Needed};
+use crate::{App, CodegenError, Need, Read, Valued, header, records, valued};
 
-/// What a field reads its variable as: text, a port, or the word of its member (decision 376).
-#[derive(Clone, Copy)]
-enum Held {
-    Text,
-    Port,
-    Word(Member),
-}
-
-/// A field of a record: its name, the variable it reads, how it reads it, and whether `repr` leaves it out.
-struct Field<'app> {
-    name: String,
-    variable: &'app str,
-    held: Held,
-    hidden: bool,
-}
-
-/// A key as Python spells its class and its field: each with an underscore after a name the file defines where its class stands, or that a field of
-/// `Resources` would shadow for the fields after it, beside the keywords `spelled` marks.
-fn named(key: &Key) -> (String, String) {
-    let marked = |mut name: String, taken: &[&str]| {
-        if taken.contains(&name.as_str()) {
-            name.push('_');
-        }
-        name
-    };
-    (marked(AsUpperCamelCase(key.as_ref()).to_string(), &["Resources", "Fixture", "Fixtures"]), marked(spelled(key.as_ref()), &["str", "field"]))
-}
-
-/// The file of `app`, byte for byte: its header, each key's record, `Resources`, `resources()` with each helper a field reads, and `fixtures`.
+/// The file of `app`, byte for byte: its header, one record per category its needs request, `Resources`, `resources()` with each helper a field
+/// reads, and `fixtures`.
 ///
 /// # Errors
 /// `genco`'s, where it refuses the tokens as a stream it cannot format.
@@ -63,70 +32,41 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let field = &python::import("dataclasses", "field");
     let literal = &python::import("typing", "Literal").qualified();
     let fixed = &python::import("typing", "Final").qualified();
-    let declared = |name: &str, fields: &[Field<'_>]| {
-        let lines = fields.iter().map(|entry| match (entry.held, entry.hidden) {
-            (Held::Text, false) => quote!($(&entry.name): str),
-            (Held::Text, true) => quote!($(&entry.name): str = $field(repr=False)),
-            (Held::Port, _) => quote!($(&entry.name): int),
-            (Held::Word(member), _) => quote!($(&entry.name): $literal[$(quoted(member.to_string()))]),
+    // A field of text, written to be left out of `repr` where it is hidden (decision 500).
+    let text = |name: &str, hidden: bool| if hidden { quote!($name: str = $field(repr=False)) } else { quote!($name: str) };
+    let declared = |class: &str, need: &Need| {
+        let lines = valued(need).map(|Valued { property, variable: _, read, hidden }| {
+            let name = AsSnakeCase(property.to_string()).to_string();
+            match read {
+                Read::Text => text(&name, hidden),
+                Read::Port => quote!($name: int),
+                Read::Word(member) => quote!($name: $literal[$(quoted(member.to_string()))]),
+            }
         });
         quote! {
             $dataclass
-            class $name:
+            class $class:
                 $(for line in lines => $line$['\r'])
         }
     };
-    let read = |entry: &Field<'_>| match entry.held {
-        Held::Text => quote!(text($(quoted(entry.variable)))),
-        Held::Port => quote!(port($(quoted(entry.variable)))),
-        Held::Word(member) => quote!(word($(quoted(entry.variable)), $(quoted(member.to_string())))),
+    let read = |variable: &str, read: Read| match read {
+        Read::Text => quote!(text($(quoted(variable)))),
+        Read::Port => quote!(port($(quoted(variable)))),
+        Read::Word(member) => quote!(word($(quoted(variable)), $(quoted(member.to_string())))),
     };
-    let records = app.needs.iter().map(|(key, Need { needed, variables })| {
-        let member = match needed {
-            Needed::Share { category: _, member, request: _ } => Some(*member),
-            Needed::Process => None,
-        };
-        let fields = variables.iter().map(|(property, variable)| {
-            let held = match (property, member) {
-                (Property::Port, _) => Held::Port,
-                (Property::Store, Some(member)) => Held::Word(member),
-                (
-                    Property::Store
-                    | Property::Host
-                    | Property::User
-                    | Property::Password
-                    | Property::Database
-                    | Property::Url
-                    | Property::PoolUrl
-                    | Property::Endpoint
-                    | Property::Region
-                    | Property::Bucket
-                    | Property::AccessKeyId
-                    | Property::SecretAccessKey
-                    | Property::Prefix
-                    | Property::Name
-                    | Property::Retention,
-                    _,
-                ) => Held::Text,
-            };
-            Field { name: AsSnakeCase(property.to_string()).to_string(), variable, held, hidden: secret(*property) }
-        });
-        (named(key), needed, fields.collect::<Vec<_>>())
+    let needs = app.needs.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), AsUpperCamelCase(need.category.to_string()).to_string(), need)).collect::<Vec<_>>();
+    let settings = app.settings.iter().map(|(key, setting)| (AsSnakeCase(key.as_ref()).to_string(), setting)).collect::<Vec<_>>();
+    let reads = needs.iter().flat_map(|(_, _, need)| valued(need)).map(|valued| valued.read).chain(settings.first().map(|_| Read::Text)).collect::<Vec<_>>();
+    let reading = |form: fn(&Read) -> bool| reads.iter().any(form);
+    let typed = needs.iter().map(|(name, class, _)| quote!($name: $class)).chain(settings.iter().map(|(name, setting)| text(name, setting.secret))).collect::<Vec<_>>();
+    let found = needs.iter().map(|(name, class, need)| {
+        let values = valued(need).map(|valued| (AsSnakeCase(valued.property.to_string()).to_string(), read(valued.variable, valued.read))).collect::<Vec<_>>();
+        quote!($name=$class($(for (property, value) in values join (, ) => $property=$value)),)
     });
-    let records = records.collect::<Vec<_>>();
-    let settings = app.settings.iter().map(|(key, setting)| Field { name: named(key).1, variable: &setting.variable, held: Held::Text, hidden: setting.secret }).collect::<Vec<_>>();
-    let every = records.iter().flat_map(|(_, _, fields)| fields).chain(&settings).collect::<Vec<_>>();
-    let reads = |form: fn(Held) -> bool| every.iter().any(|entry| form(entry.held));
-    let typed = records
-        .iter()
-        .map(|((class, name), _, _)| quote!($name: $class))
-        .chain(settings.iter().map(|setting| if setting.hidden { quote!($(&setting.name): str = $field(repr=False)) } else { quote!($(&setting.name): str) }));
-    let typed = typed.collect::<Vec<_>>();
-    let found = records.iter().map(|((class, name), _, fields)| quote!($name=$class($(for entry in fields join (, ) => $(&entry.name)=$(read(entry)))),));
-    let found = found.chain(settings.iter().map(|setting| quote!($(&setting.name)=$(read(setting)),)));
+    let found = found.chain(settings.iter().map(|(name, setting)| quote!($name=$(read(&setting.variable, Read::Text)),)));
     let called = &app.name;
     let refused = format!(r#"raise LookupError(f"app {called} cannot read its resources: {{', '.join(refused)}}: start it with `zirbana exec {called} -- <command>`")"#);
-    let body = if every.is_empty() {
+    let body = if reads.is_empty() {
         quote!(return Resources())
     } else {
         quote! {
@@ -136,12 +76,12 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 if (value := $(python::import("os", "environ")).get(name)) is None:
                     refused.append($NOT_SET)
                 return value
-            $(if reads(|held| matches!(held, Held::Text)) {
+            $(if reading(|held| matches!(held, Read::Text)) {
                 $['\n']
                 def text(name: str, /) -> str:
                     return read(name) or ""
             })
-            $(if reads(|held| matches!(held, Held::Port)) {
+            $(if reading(|held| matches!(held, Read::Port)) {
                 $['\n']
                 def port(name: str, /) -> int:
                     match read(name):
@@ -153,7 +93,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                             refused.append($NOT_PORT)
                             return 0
             })
-            $(if reads(|held| matches!(held, Held::Word(_))) {
+            $(if reading(|held| matches!(held, Read::Word(_))) {
                 $['\n']
                 def word[Word: str](name: str, member: Word, /) -> Word:
                     if (value := read(name)) is not None and value != member:
@@ -169,13 +109,9 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             return found
         }
     };
-    let shared = records.iter().filter_map(|((class, name), needed, _)| match needed {
-        Needed::Share { category: _, member: _, request } => Some((class, name, request.to_string())),
-        Needed::Process => None,
-    });
-    let shared = shared.collect::<Vec<_>>();
+    let shared = needs.iter().map(|(name, class, need)| (name, class, need.request.to_string())).collect::<Vec<_>>();
     let tokens: python::Tokens = quote! {
-        $(for ((record, _), _, fields) in &records => $(declared(record, fields))$['\n'])
+        $(for (class, need) in records(app) => $(declared(&class, need))$['\n'])
         $dataclass
         class Resources:
             $(for line in &typed => $line$['\r'])
@@ -191,27 +127,29 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $['\n']
         $dataclass
         class Fixtures:
-            $(for (class, name, _) in &shared => $(*name): Fixture[$(*class)]$['\r'])
+            $(for (name, class, _) in &shared => $(*name): Fixture[$(*class)]$['\r'])
             $(if shared.is_empty() { pass })
         $['\n']
         $(if shared.is_empty() {
             fixtures: $fixed = Fixtures()
         } else {
             fixtures: $fixed = Fixtures(
-                $(for (class, name, request) in &shared => $(*name)=Fixture(request=$(quoted(request)), record=$(*class)),$['\r'])
+                $(for (name, class, request) in &shared => $(*name)=Fixture(request=$(quoted(request)), record=$(*class)),$['\r'])
             )
         })
     };
-    let header = format!("# Generated by zirbana from the declaration of app `{called}` at each command that starts from the definition: change the declaration, never this file.\n\n");
-    tokens.to_file_string().map(|source| [header.as_str(), &source].concat())
+    tokens.to_file_string().map(|source| format!("# {}\n\n{source}", header(app)))
 }
 
-/// What `pyproject.toml` states of the package an app's code imports: `[project].name`, and the module `uv_build` builds in its place where
-/// `[tool.uv.build-backend]` names one, as `uv init` writes for a name that spells no module.
+/// What `pyproject.toml` states of where the package an app's code imports sits: `[project].name`, the backend `[build-system]` builds it by, and
+/// what `uv_build`, `hatchling`, and `maturin` each read of its place.
 #[derive(Deserialize)]
 struct Pyproject {
     project: Project,
-    tool: Option<Tool>,
+    #[serde(rename = "build-system")]
+    system: Option<System>,
+    #[serde(default)]
+    tool: Tool,
 }
 
 #[derive(Deserialize)]
@@ -220,38 +158,113 @@ struct Project {
 }
 
 #[derive(Deserialize)]
-struct Tool {
-    uv: Option<Uv>,
+struct System {
+    #[serde(rename = "build-backend")]
+    backend: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Tool {
+    uv: Uv,
+    hatch: Hatch,
+    maturin: Maturin,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Uv {
     #[serde(rename = "build-backend")]
-    backend: Option<Backend>,
+    backend: Modules,
 }
 
-#[derive(Deserialize)]
-struct Backend {
+/// `module-name` and `module-root` of `uv_build`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Modules {
     #[serde(rename = "module-name")]
-    module: Option<String>,
+    name: Option<String>,
+    #[serde(rename = "module-root")]
+    root: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct Maturin {
+    module_name: Option<String>,
+    python_source: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Hatch {
+    build: HatchBuild,
+}
+
+/// The packages `hatchling` ships, its wheel target's over the build's (`hatchling/builders/wheel.py`, `default_file_selection_options`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HatchBuild {
+    packages: Vec<String>,
+    targets: Targets,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Targets {
+    wheel: Wheel,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Wheel {
+    packages: Option<Vec<String>>,
 }
 
 /// Where the file of an app in `folder` sits: `zirbana/__init__.py` inside the package its `pyproject.toml` names (decision 344).
 ///
-/// The package sits under `src/` where `held` finds its folder there, and at the app's root otherwise, where an app with no package of its own reads
-/// it as a namespace package (open row 94). It is the module `[tool.uv.build-backend]` names, a dotted one a folder per part, or else `[project].name`
-/// as `uv_build` spells a module of it: in lower case, each run of `-`, `_`, and `.` one underscore.
+/// The package is the first folder of those its build backend tries that holds an `__init__.py`, as `held` finds one, else the last:
+/// - `hatchling.build`: the first package `[tool.hatch.build.targets.wheel]` or `[tool.hatch.build]` lists, else `<name>` and then `src/<name>` for
+///   `[project].name` with each run of characters other than letters, digits, `_`, and `.` an underscore, and then for its PEP 503 form so spelled,
+///   as hatchling 1.33.0 finds a package (`hatchling/builders/wheel.py`), the first tried left where none holds one
+/// - `maturin`: the first part of `[tool.maturin]`'s `module-name`, else `[project].name` with each `-` an underscore, inside its `python-source`
+/// - `uv_build`, another backend, or none: the module `[tool.uv.build-backend]` names, a dotted one a folder per part, or else `[project].name` as
+///   `uv_build` spells a module of it, in lower case with each run of `-`, `_`, and `.` one underscore, under its `module-root`, `src` unless
+///   stated, and else at the app's root, where an app with no package of its own reads it as a namespace package (open row 94)
 ///
 /// # Errors
-/// A `pyproject.toml` `read` fails on, or one that states no project name, or a module that is not one name, and a folder `held` fails to read.
-pub fn path(folder: &Path, read: impl FnOnce(&Path) -> io::Result<String>, held: impl FnOnce(&Path) -> io::Result<bool>) -> Result<PathBuf, CodegenError> {
+/// A `pyproject.toml` `read` fails on, or one that states no project name, or a module that is not one name, and a file `held` fails to read.
+pub fn path(folder: &Path, read: impl FnOnce(&Path) -> io::Result<String>, mut held: impl FnMut(&Path) -> io::Result<bool>) -> Result<PathBuf, CodegenError> {
     let config = folder.join("pyproject.toml");
     let text = read(&config).map_err(|source| CodegenError::Unread { config: config.clone(), source })?;
-    let Pyproject { project, tool } = toml::from_str(&text).map_err(|source| CodegenError::Project { config: config.clone(), source: Box::new(source) })?;
-    let stated = tool.and_then(|tool| tool.uv).and_then(|uv| uv.backend).and_then(|backend| backend.module);
-    let module = stated
-        .map_or_else(|| PathBuf::from(project.name.to_ascii_lowercase().split(['-', '_', '.']).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("_")), |module| module.split('.').collect());
-    let packaged = folder.join("src").join(&module);
-    let package = if held(&packaged).map_err(|source| CodegenError::Unread { config: packaged.clone(), source })? { packaged } else { folder.join(module) };
+    let Pyproject { project: Project { name }, system, tool } = toml::from_str(&text).map_err(|source| CodegenError::Project { config: config.clone(), source: Box::new(source) })?;
+    // A name with each run of the characters `split` names joined by one underscore, as a backend spells a module of it.
+    let joined = |words: &str, split: fn(char) -> bool| words.split(split).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("_");
+    // Each folder the backend tries for its package, in order, and the one it builds where none holds an `__init__.py`.
+    let (tried, otherwise) = match system.and_then(|system| system.backend) {
+        Some("hatchling.build") => {
+            let listed = tool.hatch.build.targets.wheel.packages.unwrap_or(tool.hatch.build.packages).into_iter().next();
+            let found = || {
+                let spelled = |words: &str| joined(words, |character| !(character.is_alphanumeric() || matches!(character, '_' | '.')));
+                let stems = [spelled(&name), spelled(&joined(&name.to_lowercase(), |character| matches!(character, '-' | '_' | '.')))];
+                (stems.iter().flat_map(|stem| [folder.join(stem), folder.join("src").join(stem)]).collect(), folder.join(&stems[0]))
+            };
+            listed.map_or_else(found, |package| (Vec::new(), folder.join(package)))
+        }
+        Some("maturin") => {
+            let module = tool.maturin.module_name.and_then(|module| module.split('.').next().map(str::to_owned)).unwrap_or_else(|| name.replace('-', "_"));
+            (Vec::new(), tool.maturin.python_source.map_or_else(|| folder.to_owned(), |source| folder.join(source)).join(module))
+        }
+        Some(_) | None => {
+            let Modules { name: stated, root } = tool.uv.backend;
+            let module = stated.map_or_else(|| PathBuf::from(joined(&name.to_ascii_lowercase(), |character| matches!(character, '-' | '_' | '.'))), |module| module.split('.').collect());
+            (vec![folder.join(root.as_deref().unwrap_or("src")).join(&module)], folder.join(module))
+        }
+    };
+    let mut marked = tried.into_iter().map(|package| {
+        let marker = package.join("__init__.py");
+        held(&marker).map(|held| held.then_some(package)).map_err(|source| CodegenError::Unread { config: marker, source })
+    });
+    let package = marked.find_map(Result::transpose).transpose()?.unwrap_or(otherwise);
     Ok(package.join("zirbana/__init__.py"))
 }

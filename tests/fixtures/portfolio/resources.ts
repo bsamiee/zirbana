@@ -37,8 +37,8 @@ export interface ObjectStorage {
     readonly requestChecksumCalculation: "WHEN_REQUIRED";
 }
 
-export interface Queue<Store extends string> {
-    readonly store: Store;
+export interface Queue {
+    readonly store: "postgres";
     readonly url: string;
     readonly name: string;
 }
@@ -53,8 +53,8 @@ export interface RelationalDatabase {
     readonly poolUrl: string;
 }
 
-export interface Stream<Store extends string> {
-    readonly store: Store;
+export interface Stream {
+    readonly store: "valkey";
     readonly url: string;
     readonly name: string;
     readonly retention: string;
@@ -63,12 +63,12 @@ export interface Stream<Store extends string> {
 export interface Resources {
     readonly cache: Cache;
     readonly db: RelationalDatabase;
-    readonly events: Stream<"valkey">;
+    readonly events: Stream;
     readonly files: ObjectStorage;
-    readonly jobs: Queue<"postgres">;
+    readonly jobs: Queue;
     readonly media: ObjectStorage;
     readonly sessions: KeyValue;
-    readonly uploads: Queue<"postgres">;
+    readonly uploads: Queue;
     readonly apiUrl: string;
     readonly logLevel: string;
     readonly stripeKey: string;

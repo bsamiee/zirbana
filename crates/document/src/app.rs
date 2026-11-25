@@ -376,7 +376,7 @@ pub const fn shared(request: &Request) -> Option<&Name> {
     }
 }
 
-/// The variable a key of an app's `needs` or `settings` gives its code (decision 45, `SHAPE.md` section 05.1).
+/// The variable a key of an app's `needs` or `settings` gives its code (decision 351, `SHAPE.md` section 05.1).
 ///
 /// It is `ZIRBANA_` and the key in upper case with an underscore at each word boundary, which each property of a need follows.
 #[must_use]

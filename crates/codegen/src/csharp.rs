@@ -6,8 +6,8 @@
 //! `Fixtures`, each share's request in its document form (decision 352). It names no package (decision 495), gives the connection strings `Npgsql`
 //! and both Valkey clients read (decision 498), prints no secret (decision 500), and holds a bucket's path-style addressing (decision 502).
 
-use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use core::{fmt, iter};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -15,20 +15,29 @@ use genco::lang::csharp;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
-use zirbana_catalog::{Category, Member, Property, secret};
+use zirbana_catalog::Category;
 
-use crate::{App, CodegenError, Needed};
+use crate::{App, Read, header, records, valued};
 
-/// Where the file of an app sits: `zirbana/Zirbana.g.cs` in the folder of its project file, which the SDK's default glob compiles (decision 346).
+/// Where the file of an app of the project file `project` sits, and the namespace it declares: none for a project of F# or Visual Basic.
+///
+/// The file is `zirbana/Zirbana.g.cs` in the project's folder, which the SDK's default glob compiles (decision 346), and its namespace the file's
+/// name less `.csproj` as `dotnet new` spells a namespace (`my-api` is `my_api`, `3d.Api` is `_3d.Api`), so a test project made by `dotnet new`
+/// beside it nests in it (decision 295). An F# or Visual Basic project, whose compiler reads no C#, and a path naming no `.csproj` file take none.
 #[must_use]
-pub fn path(project: &Path) -> PathBuf { project.with_file_name("zirbana/Zirbana.g.cs") }
-
-/// How `Load` reads a variable, in the order its helpers are written: as text, as a port, or as the word of its member (decision 376).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Read {
-    Text,
-    Port,
-    Word(Member),
+pub fn placed(project: &Path) -> Option<(PathBuf, String)> {
+    let stem = project.file_stem().and_then(OsStr::to_str).filter(|_| project.extension().is_some_and(|extension| extension == "csproj"))?.trim();
+    let last = stem.chars().count();
+    let previous = iter::once(None).chain(stem.chars().map(Some));
+    let spelled = stem.chars().zip(previous).enumerate().map(|(index, (character, previous))| match (character, previous) {
+        ('.', None) => (None, '_'),
+        ('.', Some(_)) if index + 1 == last => (None, '_'),
+        ('.', Some(_)) => (None, '.'),
+        (digit, None | Some('.')) if digit.is_numeric() => (Some('_'), digit),
+        (kept, _) if kept.is_alphanumeric() || kept == '_' => (None, kept),
+        (_, _) => (None, '_'),
+    });
+    Some((project.with_file_name("zirbana/Zirbana.g.cs"), spelled.flat_map(|(prefix, character)| iter::chain(prefix, [character])).collect()))
 }
 
 impl Read {
@@ -40,7 +49,7 @@ impl Read {
                 r#"int Port(string name)
         {
             string? value = Read(name);
-            if (value is [>= '1' and <= '9', ..] && int.TryParse(value, System.Globalization.NumberStyles.None, null, out int port) && port <= 65535) return port;
+            if (value is [>= '1' and <= '9', ..] && int.TryParse(value, global::System.Globalization.NumberStyles.None, null, out int port) && port <= 65535) return port;
             if (value is not null) refused.Add($"{name} holds \"{value}\", not a port from 1 to 65535");
             return 0;
         }"#,
@@ -78,35 +87,13 @@ struct Computed {
     shown: Option<&'static str>,
 }
 
-/// The namespace of `project`, its file name less its extension as `dotnet new` spells one (`my-api` is `my_api`, `3d.Api` is `_3d.Api`), so a
-/// test project made by `dotnet new` beside it nests in it (decision 295), or none where it names no file.
-fn namespace(project: &Path) -> Option<String> {
-    let stem = project.file_stem().and_then(OsStr::to_str)?.trim();
-    let last = stem.chars().count();
-    let previous = iter::once(None).chain(stem.chars().map(Some));
-    let spelled = stem.chars().zip(previous).enumerate().map(|(index, (character, previous))| match (character, previous) {
-        ('.', None) => (None, '_'),
-        ('.', Some(_)) if index + 1 == last => (None, '_'),
-        ('.', Some(_)) => (None, '.'),
-        (digit, None | Some('.')) if digit.is_numeric() => (Some('_'), digit),
-        (kept, _) if kept.is_alphanumeric() || kept == '_' => (None, kept),
-        (_, _) => (None, '_'),
-    });
-    Some(spelled.flat_map(|(prefix, character)| iter::chain(prefix, [character])).collect())
-}
-
-/// The file of `app`, byte for byte, in the namespace of `project`.
+/// The file of `app`, byte for byte, in `namespace`, each name of the platform written from `global::`, so no key names a member that hides one.
 ///
 /// # Errors
-/// A project that names no file, a key whose name in C# the file, every record, or every object declares already (CS0102, CS0108, CS0542,
-/// CS8859, CS8866), and `genco`'s, where it refuses the tokens as a stream it cannot format.
-pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
-    /// Every name a member of `Resources` or `Fixtures` takes that every record or object declares, or the file itself, which SDK 11.0.100 refused
-    /// with CS0102, CS0108, CS0542, CS8859, or CS8866.
-    const DECLARED: [&str; 13] =
-        ["Clone", "Deconstruct", "EqualityContract", "Equals", "Fixtures", "GetHashCode", "GetType", "Load", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "Resources", "ToString"];
+/// `genco`'s, where it refuses the tokens as a stream it cannot format.
+pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
     /// The opening of `Load`'s body, indented as it sits: the refusals it gathers, and `Read` beneath every helper.
-    const READ: &str = r#"System.Collections.Generic.List<string> refused = [];
+    const READ: &str = r#"global::System.Collections.Generic.List<string> refused = [];
         string? Read(string name)
         {
             string? value = read(name);
@@ -115,21 +102,21 @@ pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
         }"#;
     const KEYWORDS: &str = r#"private static string Keywords(string url)
     {
-        System.Uri uri = new(url);
+        global::System.Uri uri = new(url);
         string[] user = uri.UserInfo.Split(':', 2);
-        return new System.Data.Common.DbConnectionStringBuilder
+        return new global::System.Data.Common.DbConnectionStringBuilder
         {
             ["Host"] = uri.Host,
             ["Port"] = uri.Port,
-            ["Username"] = System.Uri.UnescapeDataString(user[0]),
-            ["Password"] = System.Uri.UnescapeDataString(user[1]),
-            ["Database"] = System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
+            ["Username"] = global::System.Uri.UnescapeDataString(user[0]),
+            ["Password"] = global::System.Uri.UnescapeDataString(user[1]),
+            ["Database"] = global::System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
         }.ConnectionString;
     }"#;
-    /// Each member the record of `category` computes, a process's being `None`, and whether one reads `Keywords`: the keyword strings `Npgsql`
+    /// Each member the record of `category` computes, and whether one reads `Keywords`: the keyword strings `Npgsql`
     /// reads of a database's and a queue's URLs, with a pool's reset left to `PgBouncer`, a cache's configuration both Valkey clients parse, a
     /// bucket's path-style addressing, and a queue's tuple the worker binding takes (decisions 498 and 502, `research/accessors-csharp.md` section 09).
-    const fn computed(category: Option<Category>) -> (&'static [Computed], bool) {
+    const fn computed(category: Category) -> (&'static [Computed], bool) {
         const DATABASE: &[Computed] = &[
             Computed { text: "public string ConnectionString => Keywords(Url);", shown: None },
             Computed { text: r#"public string PoolConnectionString => $"{Keywords(PoolUrl)};No Reset On Close=true";"#, shown: None },
@@ -141,21 +128,21 @@ pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
             Computed { text: "public static implicit operator (string Store, string Url, string Name)(QueueValues queue) => (queue.Store, queue.Url, queue.Name);", shown: None },
         ];
         match category {
-            Some(Category::RelationalDatabase) => (DATABASE, true),
-            Some(Category::Queue) => (QUEUE, true),
-            Some(Category::Cache | Category::KeyValue) => (CACHE, false),
-            Some(Category::ObjectStorage) => (BUCKET, false),
-            Some(Category::Stream | Category::ReverseProxy) | None => (&[], false),
+            Category::RelationalDatabase => (DATABASE, true),
+            Category::Queue => (QUEUE, true),
+            Category::Cache | Category::KeyValue => (CACHE, false),
+            Category::ObjectStorage => (BUCKET, false),
+            Category::Stream | Category::ReverseProxy => (&[], false),
         }
     }
     /// `PrintMembers` of a record that writes each of `shown` alone, as its generated one writes every member (decision 500).
     fn printed(shown: &[String]) -> csharp::Tokens {
         match shown {
-            [] => quote!(private bool PrintMembers(System.Text.StringBuilder builder) => false;),
+            [] => quote!(private bool PrintMembers(global::System.Text.StringBuilder builder) => false;),
             shown => {
                 let line = format!("builder.Append($\"{}\");", shown.iter().map(|name| format!("{name} = {{{name}}}")).collect::<Vec<_>>().join(", "));
                 quote! {
-                    private bool PrintMembers(System.Text.StringBuilder builder)
+                    private bool PrintMembers(global::System.Text.StringBuilder builder)
                     {
                         $line
                         return true;
@@ -164,76 +151,36 @@ pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
             }
         }
     }
-    let namespace = namespace(project).ok_or_else(|| CodegenError::Unnamed { project: project.to_owned() })?;
-    // Each need by its key and its member's name, with the category and member its share sits on, a process's none, its record type, and how
-    // `Load` reads each property.
-    let records = app.needs.iter().map(|(key, need)| {
-        let shared = match &need.needed {
-            Needed::Share { category, member, request: _ } => Some((*category, *member)),
-            Needed::Process => None,
-        };
-        let values = format!("{}Values", shared.map_or_else(|| "Process".to_owned(), |(category, _)| AsUpperCamelCase(category.to_string()).to_string()));
-        let fields = need.variables.iter().map(|(property, variable)| {
-            let read = match (property, shared) {
-                (Property::Port, _) => Read::Port,
-                (Property::Store, Some((_, member))) => Read::Word(member),
-                (
-                    Property::Store
-                    | Property::Host
-                    | Property::User
-                    | Property::Password
-                    | Property::Database
-                    | Property::Url
-                    | Property::PoolUrl
-                    | Property::Endpoint
-                    | Property::Region
-                    | Property::Bucket
-                    | Property::AccessKeyId
-                    | Property::SecretAccessKey
-                    | Property::Prefix
-                    | Property::Name
-                    | Property::Retention,
-                    _,
-                ) => Read::Text,
-            };
-            (AsUpperCamelCase(property.to_string()).to_string(), *property, variable.as_str(), read)
-        });
-        (key, AsUpperCamelCase(key.as_ref()).to_string(), shared, values, fields.collect::<Vec<_>>(), need)
-    });
-    let records = records.collect::<Vec<_>>();
-    let settings = app.settings.iter().map(|(key, setting)| (key, AsUpperCamelCase(key.as_ref()).to_string(), setting)).collect::<Vec<_>>();
+    // Each need by its member's name, with its record type, and how `Load` reads each property.
+    let needs = app.needs.iter().map(|(key, need)| (AsUpperCamelCase(key.as_ref()).to_string(), format!("{}Values", AsUpperCamelCase(need.category.to_string())), need)).collect::<Vec<_>>();
+    let settings = app.settings.iter().map(|(key, setting)| (AsUpperCamelCase(key.as_ref()).to_string(), setting)).collect::<Vec<_>>();
     // One record type per category the needs request, by name, with what it computes.
-    let types = records.iter().map(|(_, _, shared, values, fields, _)| (values.as_str(), (computed(shared.map(|(category, _)| category)), fields))).collect::<BTreeMap<_, _>>();
-    let keyed = types.values().any(|((_, keyed), _)| *keyed);
-    let declared = iter::chain(DECLARED, keyed.then_some("Keywords")).chain(types.keys().copied()).collect::<BTreeSet<_>>();
-    let keys = records.iter().map(|(key, name, _, _, _, _)| (*key, name)).chain(settings.iter().map(|(key, name, _)| (*key, name)));
-    if let Some((key, name)) = keys.into_iter().find(|(_, name)| declared.contains(name.as_str())) {
-        return Err(CodegenError::Reserved { key: key.clone(), name: name.clone() });
-    }
+    let types = records(app).into_iter().map(|(category, need)| (format!("{category}Values"), computed(need.category), need)).collect::<Vec<_>>();
+    let keyed = types.iter().any(|(_, (_, keyed), _)| *keyed);
     // One to a line beneath the record's name, as `dotnet format` leaves a list too long for one.
-    let parameters = records.iter().map(|(_, name, _, values, _, _)| format!("Resources.{values} {name}")).chain(settings.iter().map(|(_, name, _)| format!("string {name}")));
+    let parameters = needs.iter().map(|(name, values, _)| format!("Resources.{values} {name}")).chain(settings.iter().map(|(name, _)| format!("string {name}")));
     let listed = parameters.map(|parameter| format!("\n    {parameter}")).collect::<Vec<_>>().join(",");
-    let found = records.iter().map(|(_, _, _, _, fields, _)| {
-        let calls = fields.iter().map(|(_, _, variable, read)| read.called(variable)).collect::<Vec<_>>();
+    let found = needs.iter().map(|(_, _, need)| {
+        let calls = valued(need).map(|valued| valued.read.called(valued.variable)).collect::<Vec<_>>();
         quote!(new($(for call in calls join (, ) => $call)))
     });
-    let found = found.chain(settings.iter().map(|(_, _, setting)| Read::Text.called(&setting.variable))).collect::<Vec<_>>();
+    let found = found.chain(settings.iter().map(|(_, setting)| Read::Text.called(&setting.variable))).collect::<Vec<_>>();
     // Each helper a field reads, once, since an unread local function is CS8321.
-    let reads = records.iter().flat_map(|(_, _, _, _, fields, _)| fields.iter().map(|(_, _, _, read)| *read)).chain(settings.first().map(|_| Read::Text));
+    let reads = needs.iter().flat_map(|(_, _, need)| valued(need)).map(|valued| valued.read).chain(settings.first().map(|_| Read::Text));
     let mut helpers = reads.collect::<BTreeSet<_>>().into_iter().map(Read::helper).collect::<Vec<_>>();
     helpers.dedup();
     let refused = format!(
         concat!(
-            "if (refused.Count > 0) throw new System.InvalidOperationException(",
+            "if (refused.Count > 0) throw new global::System.InvalidOperationException(",
             "$\"app {name} cannot read its resources: {{string.Join(\", \", refused)}}: start it with `zirbana exec {name} -- <command>`\");"
         ),
         name = app.name
     );
     let body = if found.is_empty() {
-        quote!(private static Resources Load(System.Func<string, string?> read) => new();)
+        quote!(private static Resources Load(global::System.Func<string, string?> read) => new();)
     } else {
         quote! {
-            private static Resources Load(System.Func<string, string?> read)
+            private static Resources Load(global::System.Func<string, string?> read)
             {
                 $READ
                 $(for helper in helpers => $helper$['\r'])
@@ -244,13 +191,14 @@ pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
             }
         }
     };
-    let open = records.iter().map(|(_, name, _, _, _, _)| name.clone()).chain(settings.iter().filter(|(_, _, setting)| !setting.secret).map(|(_, name, _)| name.clone()));
+    let open = needs.iter().map(|(name, _, _)| name.clone()).chain(settings.iter().filter(|(_, setting)| !setting.secret).map(|(name, _)| name.clone()));
     let open = open.collect::<Vec<_>>();
-    let nested = types.iter().map(|(values, ((members, _), fields))| {
-        let positional = fields.iter().map(|(name, _, _, read)| format!("{} {name}", read.typed())).collect::<Vec<_>>().join(", ");
-        let shown = fields.iter().filter(|(_, property, _, _)| !secret(*property)).map(|(name, _, _, _)| name.clone());
+    let nested = types.iter().map(|(values, (members, _), need)| {
+        let fields = valued(need).map(|valued| (AsUpperCamelCase(valued.property.to_string()).to_string(), valued)).collect::<Vec<_>>();
+        let positional = fields.iter().map(|(name, valued)| format!("{} {name}", valued.read.typed())).collect::<Vec<_>>().join(", ");
+        let shown = fields.iter().filter(|(_, valued)| !valued.hidden).map(|(name, _)| name.clone());
         let shown = shown.chain(members.iter().filter_map(|member| member.shown).map(str::to_owned)).collect::<Vec<_>>();
-        let hidden = fields.iter().any(|(_, property, _, _)| secret(*property));
+        let hidden = fields.iter().any(|(_, valued)| valued.hidden);
         let head = format!("public sealed record {values}({positional})");
         match (members, hidden) {
             ([], false) => quote!($head;),
@@ -263,28 +211,24 @@ pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
             },
         }
     });
-    let fixtures = records.iter().filter_map(|(_, name, _, _, _, need)| match &need.needed {
-        Needed::Share { category: _, member: _, request } => Some(quote!(public const string $name = $(quoted(request.to_string()));)),
-        Needed::Process => None,
-    });
-    let fixtures = fixtures.collect::<Vec<_>>();
+    let fixtures = needs.iter().map(|(name, _, need)| quote!(public const string $name = $(quoted(need.request.to_string()));)).collect::<Vec<_>>();
     let tokens: csharp::Tokens = quote! {
         $("// <auto-generated/>")
-        $(format!("// Generated by zirbana from the declaration of app `{}` at each command that starts from the definition: change the declaration, never this file.", app.name))
+        $(format!("// {}", header(app)))
         $("#nullable enable")
-        global using global::$(namespace.as_str());
+        global using global::$namespace;
 
-        namespace $(namespace.as_str());
+        namespace $namespace;
 
         public sealed record Resources($listed)
         {
-            public static Resources Load() => Load(System.Environment.GetEnvironmentVariable);
+            public static Resources Load() => Load(global::System.Environment.GetEnvironmentVariable);
 
-            public static Resources Load(Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
+            public static Resources Load(global::Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
 
             $body
             $(if keyed => $['\n']$KEYWORDS)
-            $(if settings.iter().any(|(_, _, setting)| setting.secret) => $['\n']$(printed(&open)))
+            $(if settings.iter().any(|(_, setting)| setting.secret) => $['\n']$(printed(&open)))
             $(for record in nested => $['\n']$record)
         }
 
@@ -298,5 +242,5 @@ pub fn written(app: &App, project: &Path) -> Result<String, CodegenError> {
             },
         })
     };
-    tokens.to_file_string().map_err(|core::fmt::Error| CodegenError::Format { module: namespace })
+    tokens.to_file_string()
 }

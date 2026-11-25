@@ -18,13 +18,13 @@ public sealed record Resources(
     string LogLevel,
     string StripeKey)
 {
-    public static Resources Load() => Load(System.Environment.GetEnvironmentVariable);
+    public static Resources Load() => Load(global::System.Environment.GetEnvironmentVariable);
 
-    public static Resources Load(Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
+    public static Resources Load(global::Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
 
-    private static Resources Load(System.Func<string, string?> read)
+    private static Resources Load(global::System.Func<string, string?> read)
     {
-        System.Collections.Generic.List<string> refused = [];
+        global::System.Collections.Generic.List<string> refused = [];
         string? Read(string name)
         {
             string? value = read(name);
@@ -35,7 +35,7 @@ public sealed record Resources(
         int Port(string name)
         {
             string? value = Read(name);
-            if (value is [>= '1' and <= '9', ..] && int.TryParse(value, System.Globalization.NumberStyles.None, null, out int port) && port <= 65535) return port;
+            if (value is [>= '1' and <= '9', ..] && int.TryParse(value, global::System.Globalization.NumberStyles.None, null, out int port) && port <= 65535) return port;
             if (value is not null) refused.Add($"{name} holds \"{value}\", not a port from 1 to 65535");
             return 0;
         }
@@ -57,25 +57,25 @@ public sealed record Resources(
             Text("ZIRBANA_API_URL"),
             Text("ZIRBANA_LOG_LEVEL"),
             Text("ZIRBANA_STRIPE_KEY"));
-        if (refused.Count > 0) throw new System.InvalidOperationException($"app portfolio cannot read its resources: {string.Join(", ", refused)}: start it with `zirbana exec portfolio -- <command>`");
+        if (refused.Count > 0) throw new global::System.InvalidOperationException($"app portfolio cannot read its resources: {string.Join(", ", refused)}: start it with `zirbana exec portfolio -- <command>`");
         return found;
     }
 
     private static string Keywords(string url)
     {
-        System.Uri uri = new(url);
+        global::System.Uri uri = new(url);
         string[] user = uri.UserInfo.Split(':', 2);
-        return new System.Data.Common.DbConnectionStringBuilder
+        return new global::System.Data.Common.DbConnectionStringBuilder
         {
             ["Host"] = uri.Host,
             ["Port"] = uri.Port,
-            ["Username"] = System.Uri.UnescapeDataString(user[0]),
-            ["Password"] = System.Uri.UnescapeDataString(user[1]),
-            ["Database"] = System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
+            ["Username"] = global::System.Uri.UnescapeDataString(user[0]),
+            ["Password"] = global::System.Uri.UnescapeDataString(user[1]),
+            ["Database"] = global::System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
         }.ConnectionString;
     }
 
-    private bool PrintMembers(System.Text.StringBuilder builder)
+    private bool PrintMembers(global::System.Text.StringBuilder builder)
     {
         builder.Append($"Cache = {Cache}, Db = {Db}, Events = {Events}, Files = {Files}, Jobs = {Jobs}, Media = {Media}, Sessions = {Sessions}, Uploads = {Uploads}, ApiUrl = {ApiUrl}, LogLevel = {LogLevel}");
         return true;
@@ -85,7 +85,7 @@ public sealed record Resources(
     {
         public string Configuration => $"{Host}:{Port},user={User},password={Password}";
 
-        private bool PrintMembers(System.Text.StringBuilder builder)
+        private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
             builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Prefix = {Prefix}");
             return true;
@@ -96,7 +96,7 @@ public sealed record Resources(
     {
         public string Configuration => $"{Host}:{Port},user={User},password={Password}";
 
-        private bool PrintMembers(System.Text.StringBuilder builder)
+        private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
             builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Prefix = {Prefix}");
             return true;
@@ -107,7 +107,7 @@ public sealed record Resources(
     {
         public bool ForcePathStyle => true;
 
-        private bool PrintMembers(System.Text.StringBuilder builder)
+        private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
             builder.Append($"Endpoint = {Endpoint}, Region = {Region}, Bucket = {Bucket}, AccessKeyId = {AccessKeyId}, ForcePathStyle = {ForcePathStyle}");
             return true;
@@ -120,7 +120,7 @@ public sealed record Resources(
 
         public static implicit operator (string Store, string Url, string Name)(QueueValues queue) => (queue.Store, queue.Url, queue.Name);
 
-        private bool PrintMembers(System.Text.StringBuilder builder)
+        private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
             builder.Append($"Store = {Store}, Name = {Name}");
             return true;
@@ -133,7 +133,7 @@ public sealed record Resources(
 
         public string PoolConnectionString => $"{Keywords(PoolUrl)};No Reset On Close=true";
 
-        private bool PrintMembers(System.Text.StringBuilder builder)
+        private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
             builder.Append($"Host = {Host}, Port = {Port}, User = {User}, Database = {Database}");
             return true;
@@ -142,7 +142,7 @@ public sealed record Resources(
 
     public sealed record StreamValues(string Store, string Url, string Name, string Retention)
     {
-        private bool PrintMembers(System.Text.StringBuilder builder)
+        private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
             builder.Append($"Store = {Store}, Name = {Name}, Retention = {Retention}");
             return true;

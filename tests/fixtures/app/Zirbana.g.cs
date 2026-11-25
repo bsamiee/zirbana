@@ -7,11 +7,11 @@ namespace Portfolio;
 
 public sealed record Resources()
 {
-    public static Resources Load() => Load(System.Environment.GetEnvironmentVariable);
+    public static Resources Load() => Load(global::System.Environment.GetEnvironmentVariable);
 
-    public static Resources Load(Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
+    public static Resources Load(global::Microsoft.Extensions.Configuration.IConfiguration configuration) => Load(name => configuration[name]);
 
-    private static Resources Load(System.Func<string, string?> read) => new();
+    private static Resources Load(global::System.Func<string, string?> read) => new();
 }
 
 public static class Fixtures;
