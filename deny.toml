@@ -31,8 +31,8 @@ workspace-dependencies        = { unused = "allow", duplicates = "deny", include
 std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
-    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana-codegen", "zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-providers", wrappers = ["zirbana-document", "zirbana-tests"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
@@ -40,7 +40,7 @@ deny                          = [
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-store", wrappers = ["zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
-    { crate = "zirbana-codegen", wrappers = ["xtask"] },
+    { crate = "zirbana-codegen", wrappers = ["zirbana-tests", "xtask"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     # --- [REFUSED]
     { crate = "anyhow", reason = "Each crate returns its own error enum, the binary included" },

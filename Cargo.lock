@@ -1081,6 +1081,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonc-parser"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecded084f9b9a718d39668a42657c32253663d1f6afb3fbb9134f0305f73f48"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "jsonrpsee-types"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2632,6 +2641,7 @@ dependencies = [
  "derive_more",
  "genco",
  "heck",
+ "jsonc-parser",
  "proptest",
  "rstest",
  "serde",
@@ -2639,6 +2649,8 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "thiserror",
+ "zirbana-catalog",
+ "zirbana-types",
 ]
 
 [[package]]
@@ -2825,6 +2837,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "zirbana-catalog",
+ "zirbana-codegen",
  "zirbana-document",
  "zirbana-executor",
  "zirbana-planner",

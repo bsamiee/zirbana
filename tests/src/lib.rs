@@ -19,6 +19,7 @@ mod placement;
 mod plan;
 mod probe;
 mod resolver;
+mod resources;
 mod session;
 mod store;
 mod supervisor;

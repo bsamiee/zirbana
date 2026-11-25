@@ -38,8 +38,9 @@ pub enum Category {
     ReverseProxy,
 }
 
-/// A product the catalog integrates, in one category or two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A product the catalog integrates, in one category or two, written as its word in lower case, which an app's file types a queue's store by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display(rename_all = "lowercase")]
 pub enum Member {
     Postgres,
     Valkey,
@@ -56,7 +57,49 @@ pub struct Interface {
     /// Longest name a share may hold inside its member, measured on its owner's text, or none where its member states no limit.
     pub limit: Option<usize>,
     /// Outputs every member of the category emits, each one an environment variable of an app after the name of its need.
-    pub properties: &'static [&'static str],
+    pub properties: &'static [Property],
+}
+
+/// An output of a part, or of another app's process, written in upper case with an underscore at each word boundary as the last words of an app's
+/// variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Property {
+    Host,
+    Port,
+    User,
+    Password,
+    Database,
+    Url,
+    PoolUrl,
+    Endpoint,
+    Region,
+    Bucket,
+    AccessKeyId,
+    SecretAccessKey,
+    Prefix,
+    Store,
+    Name,
+}
+
+/// Whether a property's value holds a credential, which a record of an app's file printed or logged hides: a password, each URL holding it, and an
+/// S3 secret key (decision 500).
+#[must_use]
+pub const fn secret(property: Property) -> bool {
+    match property {
+        Property::Password | Property::Url | Property::PoolUrl | Property::SecretAccessKey => true,
+        Property::Host
+        | Property::Port
+        | Property::User
+        | Property::Database
+        | Property::Endpoint
+        | Property::Region
+        | Property::Bucket
+        | Property::AccessKeyId
+        | Property::Prefix
+        | Property::Store
+        | Property::Name => false,
+    }
 }
 
 /// What each category states:
@@ -67,11 +110,12 @@ pub struct Interface {
 /// - Each category gives the vocabulary of DESIGN 05 and decision 333: a queue and a stream their store, URL, and name
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
-    const DATABASE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL"];
-    const BUCKET: &[&str] = &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"];
-    const CACHE: &[&str] = &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"];
-    const QUEUE: &[&str] = &["STORE", "URL", "NAME"];
-    let (instance, limit, properties): (_, _, &[&str]) = match category {
+    use Property::{AccessKeyId, Bucket, Database, Endpoint, Host, Name, Password, PoolUrl, Port, Prefix, Region, SecretAccessKey, Store, Url, User};
+    const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl];
+    const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey];
+    const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url];
+    const QUEUE: &[Property] = &[Store, Url, Name];
+    let (instance, limit, properties): (_, _, &[Property]) = match category {
         Category::RelationalDatabase => ((category, Member::Postgres), Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), DATABASE),
         Category::ObjectStorage => ((category, Member::Seaweedfs), Some(63), BUCKET),
         Category::Cache | Category::KeyValue => ((category, Member::Valkey), None, CACHE),

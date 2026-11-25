@@ -1,8 +1,23 @@
-//! Each way the description fails to become builders, named by what a refusal names.
+//! Each way the description fails to become builders, named by what a refusal names, and each way an app's configs leave its file no folder.
 
-/// Each way the description fails to become builders.
+use std::io;
+use std::path::{NormalizeError, PathBuf};
+
+/// Each way the description fails to become builders, and each way an app's configs leave its file no folder.
 #[derive(Debug, thiserror::Error)]
 pub enum CodegenError {
+    #[error("`{}` could not be read", config.display())]
+    Unread { config: PathBuf, source: io::Error },
+    #[error("`{}` holds no object of compiler options", config.display())]
+    Config { config: PathBuf, source: jsonc_parser::errors::ParseError },
+    #[error("`{}` extends `{extends}`, a package, whose config the engine finds no path to", config.display())]
+    Package { config: PathBuf, extends: String },
+    #[error("`{}` extends itself through the configs it extends", config.display())]
+    Circular { config: PathBuf },
+    #[error("`{}` names `{}`, which rises above its root", config.display(), path.display())]
+    Above { config: PathBuf, path: PathBuf, source: NormalizeError },
+    #[error("`{}` states `rootDir` `{}`, which holds no `{}`, the folder the app's file must sit in", config.display(), root.display(), place.display())]
+    Roots { config: PathBuf, root: PathBuf, place: PathBuf },
     #[error("the description holds a shape no generator reads")]
     Shape {
         #[from]

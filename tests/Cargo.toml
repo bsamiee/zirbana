@@ -32,6 +32,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-catalog.workspace = true
+zirbana-codegen.workspace = true
 zirbana-document.workspace = true
 zirbana-executor.workspace = true
 zirbana-planner.workspace = true
