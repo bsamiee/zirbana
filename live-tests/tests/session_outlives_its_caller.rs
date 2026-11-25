@@ -9,7 +9,7 @@
 //! engine's version label hold, and `zirbana tend` removes them, since that version's socket refuses a connect (decisions 248 and 252).
 //!
 //! The engine runs under a home of its own in the system's temporary folder, whose `.zirbana` holds the session's lock, socket, and log, and
-//! whose engine endpoint is a link to the socket of the `docker` program's current context, Colima's on a Mac. The case builds the engine
+//! whose engine endpoint is a link to the socket of the `docker` program's current context, a Lima guest's on a Mac. The case builds the engine
 //! through Cargo and reads the executable from Cargo's messages, since `CARGO_BIN_EXE_zirbana`, which `assert_cmd`'s `cargo_bin_cmd!` reads,
 //! is set only for the tests of the package that holds the binary. Every Docker object is named `zirbana-trial-session...` and removed by that
 //! name on every path out, and the first half waits for the session process to exit before its home is removed. A sweep reads every object of

@@ -5,7 +5,7 @@
 //! and a plan whose containers removed themselves since it was made is carried out (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and 428).
 //! The order and the bound of the executor's steps are tested with no Docker in `tests/src/executor.rs`.
 //!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. Each case's backend is
+//! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. Each case's backend is
 //! `zirbana-trial-<case>`, so its containers are `zirbana.zirbana-trial-<case>.local.<name>` and its network `zirbana.zirbana-trial-<case>.local`,
 //! and each case removes every container and network of its project before it asserts. The case that pulls by tag removes `TAG` before and
 //! after it, and the case of an image with no tag removes every image of its repository before and after it.

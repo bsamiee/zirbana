@@ -16,13 +16,10 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::task;
 use zirbana_planner::access::{SCRIPT, SCRIPT_SHA256};
-use zirbana_planner::guest::{Guest, LISTED, NAME, Observed, pinned, steps};
+use zirbana_planner::guest::{Guest, LISTED, NAME, pinned, steps};
 
 use super::{Docker, DriverError};
 use crate::fetch::{Packed, Unfetched, installed};
-
-/// Where Docker's install script sits in the engine's folder once fetched at its pin.
-const SCRIPT_AT: &str = "lib/install.sh";
 
 /// What keeps the engine's guest from its stated state.
 #[derive(Debug, thiserror::Error)]
@@ -51,19 +48,19 @@ pub async fn locked(folder: &Path) -> io::Result<fs_err::File> {
     task::spawn_blocking(move || file.lock().map(|()| file)).await?
 }
 
-/// What the engine's guest is, under the engine's folder `folder` and the caller's `PATH`, with nothing made or fetched, since `plan` changes
-/// nothing (`docs/SHAPE.md` section 04).
+/// What `limactl list --json zirbana` prints of the engine's guest, under the engine's folder `folder` and the caller's `PATH`.
 ///
-/// Where the engine's `limactl` or the guest's folder under Lima's home is absent no guest was made, and no `limactl` runs.
-pub async fn observed(folder: &Path, path: &OsStr) -> Result<Observed, Unmet> {
+/// Nothing is made or fetched, since `plan` changes nothing (`docs/SHAPE.md` section 04), and where the engine's `limactl` or the guest's folder
+/// under Lima's home is absent no guest was made, and no `limactl` runs.
+pub async fn observed(folder: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, Unmet> {
     for place in [folder.join("bin/limactl"), folder.join("lima").join(NAME)] {
         if !fs_err::tokio::try_exists(place).await? {
-            return Ok(Observed::Absent);
+            return Ok(None);
         }
     }
     let output = limactl(folder, path)?.args(LISTED).output().await?;
     output.status.success().ok_or_else(|| Unmet::Ended { command: LISTED.join(" "), status: output.status })?;
-    Ok(Observed::Listed(output.stdout))
+    Ok(Some(output.stdout))
 }
 
 /// The names of the containers that run on the guest's Docker, which a planned restart of the guest stops (decision 515).
@@ -72,31 +69,32 @@ pub async fn running(docker: &Docker) -> Result<Vec<String>, DriverError> {
     Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
 }
 
-/// Makes Lima's home of the engine's folder and puts `limactl` and Docker's install script at their pins there, before a first call of
-/// `limactl` (decisions 203, 206, and 413).
+/// Makes Lima's home of the engine's folder and puts `limactl` and Docker's install script at their pins there, and returns the script's text.
 ///
-/// Each fetches where what is present is not at its pin: Lima's archive unpacked whole beside `bin` (decision 414), and the script whose bytes
-/// the guest's file holds.
-pub async fn prepared(folder: &Path) -> Result<(), Unmet> {
+/// It runs before a first call of `limactl` (decisions 203, 206, and 413), and the guest's file holds the script's text. Each fetches where what is
+/// present is not at its pin: Lima's archive unpacked whole beside `bin` (decision 414), and the script.
+pub async fn prepared(folder: &Path) -> Result<String, Unmet> {
+    /// Where Docker's install script sits in the engine's folder once fetched at its pin.
+    const SCRIPT_AT: &str = "lib/install.sh";
     let (url, sha256) = pinned(include_str!("lima.pin"), env::consts::ARCH).ok_or(Unmet::Unpinned)?;
     fs_err::tokio::create_dir_all(folder.join("lima")).await?;
     installed(url, sha256, folder, "bin/limactl", Packed::Whole("./bin/limactl")).await?;
-    Ok(installed(SCRIPT, SCRIPT_SHA256, folder, SCRIPT_AT, Packed::Bare).await?)
+    installed(SCRIPT, SCRIPT_SHA256, folder, SCRIPT_AT, Packed::Bare).await?;
+    Ok(fs_err::tokio::read_to_string(folder.join(SCRIPT_AT)).await?)
 }
 
-/// Carries out what the guest needs, each command of `limactl` in turn once the folder is `prepared`, a planned restart among them (decision
-/// 440).
+/// Carries out what the guest needs, each command of `limactl` in turn once the folder is `prepared`.
 ///
-/// A guest made afresh reads the file `written` gives of the script's text on its standard input.
-pub async fn carried(guest: &Guest, written: impl FnOnce(&str) -> String, folder: &Path, path: &OsStr) -> Result<(), Unmet> {
+/// A planned restart is among them (decision 440), and a guest made afresh reads `file`, the guest's file, on its standard input.
+pub async fn carried(guest: &Guest, file: &str, folder: &Path, path: &OsStr) -> Result<(), Unmet> {
     let file = match guest {
-        Guest::Make => Some(written(&fs_err::tokio::read_to_string(folder.join(SCRIPT_AT)).await?)),
-        Guest::Start | Guest::Unchanged | Guest::Restart { running: _, edits: _ } => None,
+        Guest::Make => Some(file),
+        Guest::Made { running: _, edits: _ } => None,
     };
     for step in steps(guest) {
         let mut command = limactl(folder, path)?;
         let mut child = command.args(&step).stdin(if file.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(io::stderr()).spawn()?;
-        if let (Some(file), Some(mut input)) = (&file, child.stdin.take()) {
+        if let (Some(file), Some(mut input)) = (file, child.stdin.take()) {
             input.write_all(file.as_bytes()).await?;
         }
         let status = child.wait().await?;

@@ -7,7 +7,7 @@
 //! The cases that read a socket of their own answer as a daemon would, and the socket by system and an older daemon's refusal told apart are the
 //! planner's, tested in `tests/src/access.rs`.
 //!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The older daemon is
+//! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. The older daemon is
 //! `docker:28.0.4-dind`, Docker 28.0.4 at API 1.48, the release GitHub's `ubuntu-24.04` runner holds, run on that daemon as the container
 //! `zirbana-trial-outdated` and reached from this computer through a Unix socket of the case's own, relayed to its published port. The case
 //! removes a container of that name a killed run left before it starts, and that container and its image before it asserts. The wait runs
@@ -165,7 +165,7 @@ async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_c
         let ports = docker.inspect_container(NAME, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
         let published = ports.get(&port).cloned().flatten().unwrap_or_default().into_iter().find_map(|published| published.host_port).ok_or_else(|| io::Error::other("Docker published no port"))?;
         let address = format!("127.0.0.1:{published}");
-        // Colima forwards the published port a moment after Docker 28.0.4 listens.
+        // Lima forwards the published port to the Mac a moment after Docker 28.0.4 listens.
         let tries = stream::repeat(()).then(async |()| {
             time::sleep(Duration::from_millis(200)).await;
             TcpStream::connect(&address).await

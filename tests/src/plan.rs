@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCreateRequest};
+use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
 use zirbana_document::{Scope, decoded};
@@ -50,20 +51,24 @@ const UNCHANGED: &str = "engine 1.4.2: unchanged\ntimer zirbana.tend: unchanged\
 /// The same two rows as JSON.
 fn unchanged_rows() -> serde_json::Value { json!([{ "thing": "engine", "name": "1.4.2", "change": "unchanged" }, { "thing": "timer", "name": "zirbana.tend", "change": "unchanged" }]) }
 
-#[test]
-fn a_first_plan_on_a_mac_starts_the_guest_and_plans_its_containers_once_it_runs() -> serde_json::Result<()> {
+#[rstest]
+#[case::never_made(Guest::Make, "start")]
+// Decision 208: a stopped guest at its file is started.
+#[case::stopped(Guest::Made { running: false, edits: None }, "start")]
+// Decisions 210 and 440: a stopped guest its file differs from is edited and started, which the plan names a restart.
+#[case::stopped_at_another_size(Guest::Made { running: false, edits: Some(nev![".memory = \"2147483648\"".to_owned()]) }, "restart")]
+fn a_plan_on_a_mac_whose_guest_does_not_run_starts_it_and_plans_its_containers_once_it_runs(#[case] guest: Guest, #[case] act: &str) -> serde_json::Result<()> {
     let install = Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, supervisor::Act::Load(files())) };
-    let plan =
-        Plan::Local { guest: Some(Guest::Make), restarted: Vec::new(), install, containers: None, daemons: vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))] };
+    let plan = Plan::Local { guest: Some(guest), restarted: Vec::new(), install, containers: None, daemons: vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))] };
     assert_eq!(
         plan.to_string(),
-        "guest: start\nengine 1.4.2: write\ntimer zirbana.tend: load\ncontainers: planned once Docker answers\ndaemon zirbana.tools.local.sync: load\n",
-        "decisions 424 and 488: the guest's start, the engine's copy written and its timer loaded, no container planned while Docker does not answer, and the daemon's load"
+        format!("guest: {act}\nengine 1.4.2: write\ntimer zirbana.tend: load\ncontainers: planned once Docker answers\ndaemon zirbana.tools.local.sync: load\n"),
+        "decisions 424 and 488: the guest's {act}, the engine's copy written and its timer loaded, no container planned while Docker does not answer, and the daemon's load"
     );
     let engine = json!([{ "thing": "engine", "name": "1.4.2", "change": "write" }, { "thing": "timer", "name": "zirbana.tend", "change": "load" }]);
     assert_eq!(
         serde_json::to_value(&plan)?,
-        json!({ "engine": engine, "restarted": [], "guest": "start", "containers": null, "daemons": [{ "thing": "daemon", "name": "zirbana.tools.local.sync", "change": "load" }] }),
+        json!({ "engine": engine, "restarted": [], "guest": act, "containers": null, "daemons": [{ "thing": "daemon", "name": "zirbana.tools.local.sync", "change": "load" }] }),
         "decision 424: the same rows as JSON"
     );
     Ok(())
@@ -143,9 +148,9 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
 }
 
 #[rstest]
-#[case::unchanged(Guest::Unchanged, "unchanged")]
+#[case::unchanged(Guest::Made { running: true, edits: None }, "unchanged")]
 // Decisions 210 and 429: a stated size the guest lacks, or another release, restarts it.
-#[case::restart(Guest::Restart { running: true, edits: vec![".cpus = 4".to_owned()] }, "restart")]
+#[case::restart(Guest::Made { running: true, edits: Some(nev![".cpus = 4".to_owned()]) }, "restart")]
 fn a_running_guest_prints_what_it_needs_beside_containers_planned_against_it(#[case] guest: Guest, #[case] change: &str) -> serde_json::Result<()> {
     let plan = Plan::Local { guest: Some(guest.clone()), restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
     assert_eq!(plan.to_string(), format!("guest: {change}\n{UNCHANGED}"), "{guest:?}: the guest's line before the engine's, with no container or daemon to change");
@@ -277,7 +282,7 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
 
 #[test]
 fn a_planned_restart_of_a_running_guest_names_each_container_it_stops_before_the_engine_s_rows() -> serde_json::Result<()> {
-    let restart = Guest::Restart { running: true, edits: vec![".param.release = \"29.10.1\"".to_owned()] };
+    let restart = Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
     let plan = Plan::Local { guest: Some(restart), restarted, install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
     assert_eq!(

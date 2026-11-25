@@ -8,11 +8,11 @@
 //! 07, and 10. The interface these tests call, in `zirbana_planner::guest`:
 //! - `file(docker: &Docker, processors: NonZero<usize>, memory: NonZero<u64>, script: &str) -> String`: the guest's file as JSON, on a Mac of
 //!   `processors` processors and `memory` bytes, holding Docker's install script `script`
-//! - `Observed::{Absent, Listed(Vec<u8>)}`: no guest made, or the bytes `limactl list --json zirbana` printed of one
-//! - `guest(docker: &Docker, home: &Path, observed: &Observed) -> Result<Guest, Unplanned>`: what the guest needs for the Mac home `home`, read
-//!   through its links
-//! - `Guest::{Make, Start, Unchanged, Restart { running: bool, edits: Vec<String> }}`, and `steps(guest: &Guest) -> Vec<Vec<String>>`: the
-//!   commands of `limactl` that carry it out, each the arguments after the program
+//! - `guest(docker: &Docker, home: &Path, listed: Option<&[u8]>, needs: bool) -> Result<Option<Guest>, Unplanned>`: what the guest needs, from
+//!   the bytes `limactl list --json zirbana` printed of a guest made or none, for a command that needs Docker or not, on the Mac home `home`
+//!   read through its links, and none where the command leaves the guest as it is
+//! - `Guest::{Make, Made { running: bool, edits: Option<NEVec<String>> }}`, and `steps(guest: &Guest) -> Vec<Vec<&str>>`: the commands of
+//!   `limactl` that carry it out, each the arguments after the program
 //! - `agent(home: &Path) -> io::Result<Daemon<Keep, Scope>>`: the daemon of the launchd agent, rendered by `supervisor::files` under `OWN`
 //! - `pinned(pin: &str, arch: &str) -> Option<(&str, &str)>`: the URL and the SHA-256 of the file a pin names for an architecture
 //!
@@ -29,12 +29,13 @@ use core::num::NonZero;
 use std::io;
 use std::path::Path;
 
+use nonempty_collections::nev;
 use proptest::prelude::{prop, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zirbana_document::{Docker, DockerStart};
-use zirbana_planner::guest::{Guest, Observed, Unplanned, agent, file, guest, pinned, steps};
+use zirbana_planner::guest::{Guest, Unplanned, agent, file, guest, pinned, steps};
 use zirbana_planner::supervisor::{OWN, files};
 use zirbana_types::{Os, Size};
 
@@ -92,7 +93,7 @@ fn written(docker: &Docker, processors: usize, memory: u64) -> Result<Written, U
 }
 
 /// What `limactl list --json zirbana` printed of a guest in `status` at these processors, bytes, and release.
-fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Observed {
+fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
     let printed = json!({
         "name": "zirbana",
         "hostname": "lima-zirbana",
@@ -109,7 +110,7 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Observed {
         "param": { "release": release },
         "config": { "vmType": "vz", "cpus": cpus, "memory": memory.to_string(), "param": { "release": release } },
     });
-    Observed::Listed(format!("{printed}\n").into_bytes())
+    format!("{printed}\n").into_bytes()
 }
 
 // --- [FILE]
@@ -216,33 +217,53 @@ fn file_resolves_host_docker_internal_to_the_mac_and_leaves_rosetta_off() -> Res
 #[case::everything_stated(Docker { start: Some(DockerStart::Login), ..docker(Some(4), Some(8 * GIB)) })]
 fn guest_never_made_is_made_from_the_engines_file(#[case] docker: Docker) {
     // DESIGN [208]: the first command that needs Docker makes and starts it, the file read from standard input.
-    let needed = guest(&docker, Path::new(HOME), &Observed::Absent);
-    assert_eq!(needed.as_ref().map(steps).ok(), Some(vec![vec!["start", "--name", "zirbana", "--tty=false", "-"]].into_iter().map(owned).collect()), "{needed:?}");
+    let needed = guest(&docker, Path::new(HOME), None, true);
+    assert_eq!(needed.as_ref().ok().map(|needed| needed.as_ref().map(steps)), Some(Some(vec![vec!["start", "--name", "zirbana", "--tty=false", "-"]])), "{needed:?}");
 }
 
 #[rstest]
 // DESIGN [210]: Lima lists a stopped guest's size, so one at its stated size and release is started.
-#[case::stopped_at_its_size(docker(Some(2), Some(2 * GIB)), listed("Stopped", 2, 2 * GIB, "29.10.1"), Guest::Start)]
-#[case::running_at_its_size(docker(Some(2), Some(2 * GIB)), listed("Running", 2, 2 * GIB, "29.10.1"), Guest::Unchanged)]
+#[case::stopped_at_its_size(docker(Some(2), Some(2 * GIB)), listed("Stopped", 2, 2 * GIB, "29.10.1"), Guest::Made { running: false, edits: None })]
+#[case::running_at_its_size(docker(Some(2), Some(2 * GIB)), listed("Running", 2, 2 * GIB, "29.10.1"), Guest::Made { running: true, edits: None })]
+// `cmd/limactl/start.go:595-621`: Lima lists a guest an unclean end of its host agent left as broken, which `limactl start` recovers and starts.
+#[case::broken_at_its_size(docker(Some(2), Some(2 * GIB)), listed("Broken", 2, 2 * GIB, "29.10.1"), Guest::Made { running: false, edits: None })]
 // Decision [210] compares a stated size alone, so a guest unlike the defaults of its Mac runs on.
-#[case::nothing_stated(Docker::default(), listed("Running", 6, 6 * GIB, "29.10.1"), Guest::Unchanged)]
+#[case::nothing_stated(Docker::default(), listed("Running", 6, 6 * GIB, "29.10.1"), Guest::Made { running: true, edits: None })]
 // DESIGN [426]: 6e9 bytes ran as 5999951872, so a guest listing those runs on.
-#[case::memory_in_decimal_units_as_lima_ran_it(docker(None, Some(6_000_000_000)), listed("Running", 4, 5_999_951_872, "29.10.1"), Guest::Unchanged)]
-#[case::memory_below_a_mebibyte(docker(None, Some(1024)), listed("Running", 4, MIB, "29.10.1"), Guest::Unchanged)]
-// DESIGN [210]: a stopped guest of another `cpus` is restarted with no stop.
-#[case::stopped_with_other_processors(docker(Some(4), None), listed("Stopped", 2, 2 * GIB, "29.10.1"), Guest::Restart { running: false, edits: owned(vec![".cpus = 4"]) })]
+#[case::memory_in_decimal_units_as_lima_ran_it(docker(None, Some(6_000_000_000)), listed("Running", 4, 5_999_951_872, "29.10.1"), Guest::Made { running: true, edits: None })]
+#[case::memory_below_a_mebibyte(docker(None, Some(1024)), listed("Running", 4, MIB, "29.10.1"), Guest::Made { running: true, edits: None })]
+// DESIGN [210]: a stopped guest of another `cpus` is edited and started with no stop.
+#[case::stopped_with_other_processors(docker(Some(4), None), listed("Stopped", 2, 2 * GIB, "29.10.1"), Guest::Made { running: false, edits: Some(nev![".cpus = 4".to_owned()]) })]
 // Bytes, never GiB rounded: a guest a MiB off 6 GiB differs.
-#[case::running_a_mebibyte_short(docker(None, Some(6 * GIB)), listed("Running", 4, 6 * GIB - MIB, "29.10.1"), Guest::Restart { running: true, edits: owned(vec![".memory = \"6442450944\""]) })]
+#[case::running_a_mebibyte_short(
+    docker(None, Some(6 * GIB)),
+    listed("Running", 4, 6 * GIB - MIB, "29.10.1"),
+    Guest::Made { running: true, edits: Some(nev![".memory = \"6442450944\"".to_owned()]) }
+)]
 // DESIGN [429]: a guest whose file names another release is raised in place by a restart, whatever its size.
-#[case::another_release(Docker::default(), listed("Running", 4, 4 * GIB, "29.10.0"), Guest::Restart { running: true, edits: owned(vec![".param.release = \"29.10.1\""]) })]
+#[case::another_release(Docker::default(), listed("Running", 4, 4 * GIB, "29.10.0"), Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) })]
 #[case::everything_differs(
     docker(Some(1), Some(3 * GIB / 2)),
-    listed("Stopped", 2, 2 * GIB, "29.9.3"),
-    Guest::Restart { running: false, edits: owned(vec![".cpus = 1", ".memory = \"1610612736\"", ".param.release = \"29.10.1\""]) }
+    listed("Broken", 2, 2 * GIB, "29.9.3"),
+    Guest::Made { running: false, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned(), ".param.release = \"29.10.1\"".to_owned()]) }
 )]
-fn listed_guest_is_left_started_or_restarted_for_what_it_lacks(#[case] docker: Docker, #[case] observed: Observed, #[case] want: Guest) {
-    let needed = guest(&docker, Path::new(HOME), &observed);
-    assert_eq!(needed.ok(), Some(want), "docker: {docker:?}, listed: {observed:?}");
+fn listed_guest_is_left_started_or_edited_for_what_it_lacks(#[case] docker: Docker, #[case] printed: Vec<u8>, #[case] want: Guest) {
+    let needed = guest(&docker, Path::new(HOME), Some(&printed), true);
+    assert_eq!(needed.ok(), Some(Some(want)), "docker: {docker:?}, listed: {}", String::from_utf8_lossy(&printed));
+}
+
+#[rstest]
+// DESIGN [208]: nothing makes or starts the guest but a command that needs Docker, an edit of a stopped one included.
+#[case::never_made(None, None)]
+#[case::stopped(Some(listed("Stopped", 2, 2 * GIB, "29.10.1")), None)]
+#[case::stopped_at_another_release(Some(listed("Stopped", 2, 2 * GIB, "29.10.0")), None)]
+#[case::broken(Some(listed("Broken", 2, 2 * GIB, "29.10.1")), None)]
+// A running guest is read for what the backend holds on its Docker, and a stated size it lacks restarts it (DESIGN [210]).
+#[case::running(Some(listed("Running", 2, 2 * GIB, "29.10.1")), Some(Guest::Made { running: true, edits: None }))]
+#[case::running_at_another_size(Some(listed("Running", 1, 2 * GIB, "29.10.1")), Some(Guest::Made { running: true, edits: Some(nev![".cpus = 2".to_owned()]) }))]
+fn command_that_needs_no_docker_leaves_a_guest_that_does_not_run(#[case] printed: Option<Vec<u8>>, #[case] want: Option<Guest>) {
+    let needed = guest(&docker(Some(2), Some(2 * GIB)), Path::new(HOME), printed.as_deref(), false);
+    assert_eq!(needed.ok(), Some(want), "listed: {:?}", printed.as_deref().map(String::from_utf8_lossy));
 }
 
 #[rstest]
@@ -251,27 +272,28 @@ fn listed_guest_is_left_started_or_restarted_for_what_it_lacks(#[case] docker: D
 // `limactl stop` refuses a stopped guest (`pkg/instance/stop.go`), so a stopped one is edited and started.
 #[case::stopped(false, vec![vec!["edit", "--tty=false", "--set", ".cpus = 1", "--set", ".memory = \"1610612736\"", "zirbana"], vec!["start", "--tty=false", "zirbana"]])]
 fn restart_stops_a_running_guest_edits_its_file_and_starts_it(#[case] running: bool, #[case] want: Vec<Vec<&str>>) {
-    let restart = Guest::Restart { running, edits: owned(vec![".cpus = 1", ".memory = \"1610612736\""]) };
-    assert_eq!(steps(&restart), want.into_iter().map(owned).collect::<Vec<_>>(), "{restart:?}");
+    let restart = Guest::Made { running, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()]) };
+    assert_eq!(steps(&restart), want, "{restart:?}");
 }
 
 #[rstest]
-#[case::start(Guest::Start, vec![vec!["start", "--tty=false", "zirbana"]])]
-#[case::unchanged(Guest::Unchanged, vec![])]
-fn guest_made_is_started_or_left_by_its_name(#[case] needed: Guest, #[case] want: Vec<Vec<&str>>) {
-    assert_eq!(steps(&needed), want.into_iter().map(owned).collect::<Vec<_>>(), "{needed:?}");
+#[case::stopped(false, vec![vec!["start", "--tty=false", "zirbana"]])]
+#[case::running(true, vec![])]
+fn guest_made_at_its_file_is_started_or_left_by_its_name(#[case] running: bool, #[case] want: Vec<Vec<&str>>) {
+    let needed = Guest::Made { running, edits: None };
+    assert_eq!(steps(&needed), want, "{needed:?}");
 }
 
 #[rstest]
-// `research/lima-alone.md` section 03: a listing missing a field fails at the record that lacks it, and a guest Lima lists as broken or a size
-// of another form at its own path.
+// `research/lima-alone.md` section 03: a listing missing a field fails at the record that lacks it, and a guest Lima lists as being made or a
+// size of another form at its own path.
 #[case::no_field("{}", ".")]
-#[case::broken(r#"{"status":"Broken","cpus":2,"memory":2147483648,"param":{"release":"29.10.1"}}"#, "status")]
+#[case::installing(r#"{"status":"Installing","cpus":2,"memory":2147483648,"param":{"release":"29.10.1"}}"#, "status")]
 #[case::memory_as_text(r#"{"status":"Running","cpus":2,"memory":"2GiB","param":{"release":"29.10.1"}}"#, "memory")]
 #[case::no_release(r#"{"status":"Running","cpus":2,"memory":2147483648,"param":{}}"#, "param")]
 #[case::nothing("", ".")]
 fn listing_the_planner_cannot_read_fails_at_its_path(#[case] printed: &str, #[case] path: &str) {
-    let refused = guest(&docker(Some(2), None), Path::new(HOME), &Observed::Listed(printed.as_bytes().to_vec()));
+    let refused = guest(&docker(Some(2), None), Path::new(HOME), Some(printed.as_bytes()), true);
     assert_matches!(refused, Err(Unplanned::Listed(error)) if error.path().to_string() == path, "listing {printed:?}");
 }
 
@@ -286,9 +308,16 @@ fn listing_the_planner_cannot_read_fails_at_its_path(#[case] printed: &str, #[ca
 #[case::a_hundred_bytes(100, Some("is 100 bytes, past the 55 bytes Lima's guest sockets under `~/.zirbana/lima` allow"))]
 fn mac_home_past_55_bytes_is_refused_at_planning(#[case] length: usize, #[case] refusal: Option<&str>) {
     let home = format!("/Users/{}", "x".repeat(length - "/Users/".len()));
-    let needed = guest(&Docker::default(), Path::new(&home), &Observed::Absent);
+    let needed = guest(&Docker::default(), Path::new(&home), None, true);
     let want = refusal.map(|tail| format!("home `{home}` {tail}"));
     assert_eq!(needed.as_ref().err().map(ToString::to_string), want, "a home of {length} bytes: {needed:?}");
+}
+
+#[test]
+fn mac_home_past_55_bytes_plans_a_command_that_needs_no_docker() {
+    // DESIGN [205] and [208]: the refusal guards a guest Lima would make, and a command of no container makes none.
+    let home = format!("/Users/{}", "x".repeat(100 - "/Users/".len()));
+    assert_matches!(guest(&Docker::default(), Path::new(&home), None, false), Ok(None), "a home of 100 bytes and no guest needed");
 }
 
 // --- [AGENT]
@@ -373,10 +402,7 @@ proptest! {
     fn every_guest_listing_what_its_file_states_runs_on(cpus in 1_u16.., memory in 1_u64.., running: bool) {
         let stated = docker(Some(cpus), Some(memory));
         let bytes = written(&stated, 1, 1)?.memory.parse::<u64>()?;
-        let needed = guest(&stated, Path::new(HOME), &listed(if running { "Running" } else { "Stopped" }, cpus, bytes, "29.10.1"));
-        prop_assert_eq!(needed.ok(), Some(if running { Guest::Unchanged } else { Guest::Start }));
+        let needed = guest(&stated, Path::new(HOME), Some(&listed(if running { "Running" } else { "Stopped" }, cpus, bytes, "29.10.1")), true);
+        prop_assert_eq!(needed.ok(), Some(Some(Guest::Made { running, edits: None })));
     }
 }
-
-/// Each word of a list as an owned word.
-fn owned(words: Vec<&str>) -> Vec<String> { words.into_iter().map(str::to_owned).collect() }

@@ -4,16 +4,17 @@
 //!
 //! Each case fetches `limactl` at its pin through the engine's own fetch into the engine's folder of a home of its own, `zirbana-trial-lima-...`
 //! under `/tmp`, since Lima refuses a socket path past 104 bytes, with `LIMA_HOME` at `lima/` of that folder, and Docker's install script at its
-//! pin with its SHA-256 checked. Its guest is `zirbana-trial-lima` at 2 processors and 2 GiB, on Ubuntu 26.10 as Lima 2.3.0 pins it, which Lima's
-//! cache under `~/Library/Caches/lima` already holds from `docker_installs_on_linux`, save the cases of smaller images, whose `HOME` for Lima is
-//! the case's home, so their images arrive cold into a cache of their own. Every command names that home, the guest is deleted on every path out,
+//! pin with its SHA-256 checked. Its guest is `zirbana-trial-lima` at 2 processors and 2 GiB, on Debian 13 as the engine's file names it, kept
+//! in Lima's cache under `~/Library/Caches/lima` once fetched, save Lima's own template's case on Ubuntu 26.10's server image and the cases of
+//! smaller images, whose `HOME` for Lima is the case's home, so their images arrive cold into a cache of their own. Every command names that home, the guest is deleted on every path out,
 //! and each launchd case's agent, `zirbana.zirbana-trial-lima.local.lima`, is booted out first, its property list in that home and never in
 //! `~/Library/LaunchAgents`, so the Mac's own Colima, Lima, Docker settings, and launchd jobs stay as they were. The cases run one at a time,
 //! each printing the time of each step.
 //!
-//! The engine's file of the guest is the one `engine_written` gives: Lima's `data` provision places the script the engine fetched, a `system`
-//! provision runs it at the release `param.release` names on each boot where Docker's package is at another, `docker.socket` is owned by the
-//! guest's user as Lima's `docker-rootful` template owns it, and Docker's socket is forwarded to `sock/docker.sock` of the guest's folder.
+//! The guest's file is the engine's own, `file` of the planner, with another release or other images where a case names them: Lima's `data`
+//! provision places the script the engine fetched, a `system` provision runs it at the release `param.release` names on each boot where Docker's
+//! package is at another, `docker.socket` is owned by the guest's user as Lima's `docker-rootful` template owns it, and Docker's socket is
+//! forwarded to `sock/docker.sock` of the guest's folder.
 
 #![cfg(target_os = "macos")]
 
@@ -56,9 +57,6 @@ const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// An image pinned by digest, whose `busybox` serves a folder over HTTP.
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-
-/// Lima's base naming Ubuntu 26.10's server cloud image, 976734208 bytes, which Lima's cache on this Mac already holds.
-const SERVER: &str = "template:_images/ubuntu-26.10";
 
 /// What `limactl list --json` prints of the guest, its sizes in bytes as its file states them (`pkg/store/instance.go:130-138` at v2.3.0).
 #[derive(Debug, Deserialize)]
@@ -268,31 +266,19 @@ fn begun(cache: Cache) -> io::Result<(Runtime, Home, Instant)> {
 /// Writes one step of the case and the seconds since it began.
 fn logged(began: Instant, step: &str) -> io::Result<()> { writeln!(io::stdout(), "{step} by {:.1} s", began.elapsed().as_secs_f64()) }
 
-/// The guest's file the engine would write for Lima alone, as JSON, which Lima reads as YAML: the system Lima's `base` names, the `images` stated
-/// ahead of its own, of which Lima boots the first of this architecture (`pkg/limatmpl/embed.go:201-249` at v2.3.0), `cpus` processors and
-/// `memory` bytes, no mount and no containerd, Docker's install script `script` placed by Lima and run at `release` on each boot where Docker's
-/// package is at another, `docker.socket` owned by the guest's user, and Docker's socket forwarded to the Mac (`templates/docker-rootful.yaml:28-38`,
-/// `:62-64`).
-fn engine_written(script: &str, release: &str, (cpus, memory): (u16, u64), base: &str, images: &Value) -> Value {
-    const INSTALL: &str = "/usr/local/lib/zirbana/install.sh";
-    let raised = format!(
-        "#!/bin/sh\nset -eu\ncase \"$(dpkg-query -W -f '${{Version}}' docker-ce 2>/dev/null || true)\" in 5:{{{{.Param.release}}}}-*) exit 0 ;; esac\nsh {INSTALL} --version {{{{.Param.release}}}}\n"
-    );
-    json!({
-        "minimumLimaVersion": "2.0.0",
-        "base": [base],
-        "images": images,
-        "cpus": cpus,
-        "memory": memory.to_string(),
-        "param": { "release": release },
-        "containerd": { "system": false, "user": false },
-        "provision": [
-            { "mode": "data", "path": INSTALL, "content": script, "permissions": "755" },
-            { "mode": "system", "script": raised },
-            { "mode": "yq", "path": "/etc/systemd/system/docker.socket.d/override.conf", "format": "ini", "expression": ".Socket.SocketUser=\"{{.User}}\"" },
-        ],
-        "portForwards": [{ "guestSocket": "/var/run/docker.sock", "hostSocket": "{{.Dir}}/sock/docker.sock" }],
-    })
+/// The engine's own file of the guest at 2 processors and 2 GiB holding `script`, as JSON, which Lima reads as YAML, with `release` in place of
+/// the release the engine pins and `images` in place of Debian 13's where a case names them, of which Lima boots the first of this
+/// architecture (`pkg/limatmpl/embed.go:201-249` at v2.3.0).
+fn engine_written(script: &str, release: &str, images: Option<Value>) -> io::Result<Value> {
+    let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
+    let text = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script);
+    let mut written: Value = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text)).map_err(io::Error::other)?;
+    for (pointer, value) in [("/param/release", Some(Value::from(release))), ("/images", images)] {
+        if let (Some(held), Some(value)) = (written.pointer_mut(pointer), value) {
+            *held = value;
+        }
+    }
+    Ok(written)
 }
 
 /// Starts a container serving `marker` on port 80, published on a port the Mac holds free, and returns that port.
@@ -409,9 +395,9 @@ fn lima_s_own_docker_template_answers_the_engine_with_the_release_docker_serves_
     let (runtime, home, began) = begun(Cache::Shared)?;
     home.prepared(&runtime)?;
     logged(began, "fetched")?;
-    // Lima's own template on the image the engine's file names, which comes first of the merged images for this architecture: its provision
-    // runs `curl -fsSL https://get.docker.com | sh` with no release.
-    let template = json!({ "base": [SERVER, "template:docker-rootful"], "cpus": 2, "memory": (2_u64 << 30).to_string() });
+    // Lima's own template on Ubuntu 26.10's server cloud image, 976734208 bytes, which Lima's cache on this Mac already holds: its provision runs
+    // `curl -fsSL https://get.docker.com | sh` with no release.
+    let template = json!({ "base": ["template:_images/ubuntu-26.10", "template:docker-rootful"], "cpus": 2, "memory": (2_u64 << 30).to_string() });
     home.made("start", &template)?;
     logged(began, "started by Lima's docker-rootful template")?;
     let (_, version) = home.answered(&runtime, 60)?;
@@ -428,7 +414,7 @@ fn the_pinned_release_answers_the_engine_and_a_published_port_answers_on_the_mac
     let (runtime, home, began) = begun(Cache::Shared)?;
     let script = home.prepared(&runtime)?;
     logged(began, "fetched")?;
-    home.made("start", &engine_written(&script, RELEASE, (2, 2 << 30), SERVER, &json!([])))?;
+    home.made("start", &engine_written(&script, RELEASE, None)?)?;
     logged(began, "started by the engine's file")?;
     let (docker, version) = home.answered(&runtime, 60)?;
     logged(began, &format!("Docker {} at API {} answered", version.version.as_deref().unwrap_or("unnamed"), version.api_version.as_deref().unwrap_or("unnamed")))?;
@@ -445,14 +431,14 @@ fn the_pinned_release_answers_the_engine_and_a_published_port_answers_on_the_mac
 
 #[test]
 fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Result<()> {
-    /// A release of Docker's repository for Ubuntu 26.10 older than the one the engine pins, whose oldest is 29.9.1
-    /// (`download.docker.com/linux/ubuntu/dists/stonking/stable/binary-arm64/Packages` on 2026-11-24).
+    /// A release of Docker's repository for Debian 13 older than the one the engine pins
+    /// (`download.docker.com/linux/debian/dists/trixie/stable/binary-arm64/Packages` on 2026-11-25).
     const OLDER: &str = "29.9.3";
     /// The volume made before a change of the guest, read after it.
     const KEPT: &str = "zirbana-trial-lima-kept";
     let (runtime, home, began) = begun(Cache::Shared)?;
     let script = home.prepared(&runtime)?;
-    home.made("start", &engine_written(&script, OLDER, (2, 2 << 30), SERVER, &json!([])))?;
+    home.made("start", &engine_written(&script, OLDER, None)?)?;
     let (docker, version) = home.answered(&runtime, 60)?;
     logged(began, &format!("started at Docker {}", version.version.as_deref().unwrap_or("unnamed")))?;
     assert_eq!(version.version.as_deref(), Some(OLDER), "a guest whose file names an older release runs it, and answers the engine's API 1.53");
@@ -498,7 +484,7 @@ fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Re
 fn two_starts_at_once_leave_one_host_agent_and_one_start_that_does_not_end_well() -> io::Result<()> {
     let (runtime, home, began) = begun(Cache::Shared)?;
     let script = home.prepared(&runtime)?;
-    home.made("create", &engine_written(&script, RELEASE, (2, 2 << 30), SERVER, &json!([])))?;
+    home.made("create", &engine_written(&script, RELEASE, None)?)?;
     let starting = || home.limactl(["start", "--tty=false", GUEST]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
     let mut starts: [Child; 2] = [starting()?, starting()?];
     let running = awaited(600, || home.listed(), |listed| listed.status == "Running")?;
@@ -535,7 +521,7 @@ fn two_starts_at_once_leave_one_host_agent_and_one_start_that_does_not_end_well(
 fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
     let (runtime, home, began) = begun(Cache::Shared)?;
     let script = home.prepared(&runtime)?;
-    home.made("create", &engine_written(&script, RELEASE, (2, 2 << 30), SERVER, &json!([])))?;
+    home.made("create", &engine_written(&script, RELEASE, None)?)?;
     let agent = Agent::new(&home)?;
     logged(began, "fetched and created")?;
     // `limactl start --foreground` runs Lima's host agent in the agent's own process (`pkg/instance/start_unix.go:20-50` at v2.3.0).
@@ -587,7 +573,7 @@ fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
 fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned_stop_shuts_it_down_in_order() -> io::Result<()> {
     let (runtime, home, began) = begun(Cache::Shared)?;
     let script = home.prepared(&runtime)?;
-    home.made("create", &engine_written(&script, RELEASE, (2, 2 << 30), SERVER, &json!([])))?;
+    home.made("create", &engine_written(&script, RELEASE, None)?)?;
     let agent = Agent::new(&home)?;
     // `limactl start` with no `--foreground` starts the host agent under `Setpgid` and no new session, and returns once the guest is ready
     // (`pkg/instance/start.go:298-317`, `pkg/executil/opts_others.go:12-15`), so the host agent holds a process group of its own, which launchd's
@@ -671,32 +657,30 @@ fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned
 }
 
 #[rstest]
-// Ubuntu 26.10's minimal cloud image as Lima 2.3.0's `_images/ubuntu-26.10` pins it, under that base for its settings.
+// Ubuntu 26.10's minimal cloud image as Lima 2.3.0's `_images/ubuntu-26.10` pins it, a template of images alone.
 #[case::ubuntu_26_10_minimal(
-    "template:_images/ubuntu-26.10",
-    json!([{
+    Some(json!([{
         "location": "https://cloud-images.ubuntu.com/minimal/releases/stonking/release-20261019/ubuntu-26.10-minimal-cloudimg-arm64.img",
         "arch": "aarch64",
         "digest": "sha256:f3590bd748db86b9e4fa298fef266105d06eea7e78d63f1a653cd458681f9bfc",
-    }])
+    }]))
 )]
 // Ubuntu 26.04's minimal cloud image, as `_images/ubuntu-26.04` pins it, the release `docker-rootful`'s `ubuntu-lts` names.
 #[case::ubuntu_26_04_minimal(
-    "template:_images/ubuntu-26.04",
-    json!([{
+    Some(json!([{
         "location": "https://cloud-images.ubuntu.com/minimal/releases/resolute/release-20261105/ubuntu-26.04-minimal-cloudimg-arm64.img",
         "arch": "aarch64",
         "digest": "sha256:750d9f0c077e64734b664d357859d1de97c29d07fa126ac602ce9a939c94eac7",
-    }])
+    }]))
 )]
-// Debian 13's `genericcloud` image, the first `_images/debian-13` names.
-#[case::debian_13_genericcloud("template:_images/debian-13", json!([]))]
+// Debian 13's `genericcloud` image, the engine's own (decision 207).
+#[case::debian_13_genericcloud(None)]
 #[test]
-fn a_smaller_image_gives_the_pinned_release_with_its_ports_on_loopback_alone(#[case] base: &str, #[case] images: Value) -> io::Result<()> {
+fn a_smaller_image_gives_the_pinned_release_with_its_ports_on_loopback_alone(#[case] images: Option<Value>) -> io::Result<()> {
     const MARKER: &str = "zirbana-trial-lima serves";
     let (runtime, home, began) = begun(Cache::Own)?;
     let script = home.prepared(&runtime)?;
-    home.made("start", &engine_written(&script, RELEASE, (2, 2 << 30), base, &images))?;
+    home.made("start", &engine_written(&script, RELEASE, images)?)?;
     let (docker, version) = home.answered(&runtime, 120)?;
     let system = home.ran(["shell", "--workdir", "/", GUEST, "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?;
     // The bytes Lima fetched into the home's own cache, each image's file `data` (`pkg/downloader/downloader.go`).
@@ -715,7 +699,8 @@ fn a_smaller_image_gives_the_pinned_release_with_its_ports_on_loopback_alone(#[c
     assert_eq!(
         (version.version.as_deref(), listed.config.mounts.len(), served.contains(MARKER), elsewhere.is_empty()),
         (Some(RELEASE), 0, true, true),
-        "{base}: the pinned release, no mount, and a published port on the Mac's loopback alone"
+        "{}: the pinned release, no mount, and a published port on the Mac's loopback alone",
+        system.trim_end()
     );
     Ok(())
 }
@@ -735,7 +720,7 @@ fn a_home_passes_lima_s_socket_check_by_the_length_of_its_guest_s_folder() -> io
     let (runtime, tools, _) = begun(Cache::Shared)?;
     let script = tools.prepared(&runtime)?;
     let file = tools.0.path().join("guest.yaml");
-    fs_err::write(&file, engine_written(&script, RELEASE, (2, 2 << 30), SERVER, &json!([])).to_string())?;
+    fs_err::write(&file, engine_written(&script, RELEASE, None)?.to_string())?;
     let room = tempfile::Builder::new().prefix("zl").tempdir_in("/private/tmp")?;
     // A home of exactly `length` bytes: a folder under `room` padded with `x`.
     let home = |length: usize| {

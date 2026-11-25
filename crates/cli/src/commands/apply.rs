@@ -44,24 +44,17 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         let found = supervisor::found(SYSTEM, &stated).await?;
         let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
         let folder = folder(host);
-        // A guest that runs for no container stays as it is, since Docker starts only for a command that needs it (decision 208).
         let sizes = document.local.as_ref().map_or_default(|local| local.docker);
         let (guest, restarted, _held) = match SYSTEM {
             Os::Macos => {
                 let held = guest::locked(&folder).await.map_err(|source| EngineError::Io { operation: Operation::Lock("lima/start.lock"), source })?;
-                let needed = Some(needed(&document, host).await?).filter(|guest| {
-                    !resolved.is_empty()
-                        || match guest {
-                            Guest::Make | Guest::Start => false,
-                            Guest::Unchanged | Guest::Restart { running: _, edits: _ } => true,
-                        }
-                });
+                let needed = needed(&document, host, !resolved.is_empty()).await?;
                 // Each container a restart of the running guest stops, named before the guest stops (decision 515).
                 let restarted = match &needed {
-                    Some(Guest::Restart { running: true, edits: _ }) => guest::running(&docker(host, &["apply", "local"]).await?).await?,
-                    Some(Guest::Make | Guest::Start | Guest::Unchanged | Guest::Restart { running: false, edits: _ }) | None => Vec::new(),
+                    Some(Guest::Made { running: true, edits: Some(_) }) => guest::running(&docker(host, &["apply", "local"]).await?).await?,
+                    Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None => Vec::new(),
                 };
-                let changing = needed.as_ref().filter(|needed| **needed != Guest::Unchanged);
+                let changing = needed.as_ref().filter(|needed| !matches!(needed, Guest::Made { running: true, edits: None }));
                 if changing.is_some() && sizes.start == Some(DockerStart::Login) {
                     let name = own(agent(&host.home.home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?.id.name.as_ref());
                     supervisor::changed(SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()) }).await?;
@@ -70,8 +63,8 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
                     let unread = |source| EngineError::System { operation: Operation::Memory, source };
                     let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
                     let (processors, memory) = (processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?);
-                    guest::prepared(&folder).await?;
-                    guest::carried(changing, |script| file(&sizes, processors, memory, script), &folder, &host.path).await?;
+                    let script = guest::prepared(&folder).await?;
+                    guest::carried(changing, &file(&sizes, processors, memory, &script), &folder, &host.path).await?;
                 }
                 (needed, restarted, Some(held))
             }

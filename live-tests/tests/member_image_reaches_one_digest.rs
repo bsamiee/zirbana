@@ -137,7 +137,7 @@ async fn started(docker: &Docker, name: &str, body: ContainerCreateBody, said: &
 }
 
 /// Starts `registry:3` as `name` on `network`, published on `127.0.0.1`, and returns the address this computer reaches it at once a connection
-/// is taken there, since Colima forwards a published port a moment after the container listens.
+/// is taken there, since Lima forwards a published port to the Mac a moment after the container listens.
 async fn registry(docker: &Docker, name: &str, network: &str) -> Result<String, Error> {
     /// `registry:3` by the digest Docker Hub served on 2026-11-24.
     const REGISTRY: &str = "registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";

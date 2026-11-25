@@ -40,8 +40,8 @@ pub mod removal;
 /// What Docker refuses the engine or fails at, and what keeps the engine from Docker on Linux.
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
-    /// Docker is older than the API version the engine names, which a Mac's guest takes as a planned replacement (decision 429) and a Linux
-    /// computer's owner meets with the command that installs the release the engine pins from the script it pins (decisions 200 and 203).
+    /// Docker is older than the API version the engine names, which a Mac's guest meets as a planned restart at the release the engine pins
+    /// (decision 429) and a Linux computer's owner with the command that installs that release from the script it pins (decisions 200 and 203).
     #[error(
         "{message}, and `curl -fsSL {SCRIPT} -o install.sh && echo '{SCRIPT_SHA256}  install.sh' | sha256sum -c && \
          sudo sh install.sh --version {RELEASE}` installs Docker {RELEASE}, the release the engine pins"
@@ -170,8 +170,9 @@ pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
-/// Logs each warning Docker answered a create of `name` with as an event at warn, and fails nothing by it, since Colima's Docker warns of each
-/// image mount it serves, and a field a guest system lacks is refused at planning by name (`DESIGN.md` section 07.1).
+/// Logs each warning Docker answered a create of `name` with as an event at warn, and fails nothing by it, since Docker warns of a limit it
+/// discards where the kernel lacks its control (`moby daemon/daemon_unix.go:404-450`), and a field a guest system lacks is refused at planning by
+/// name (`DESIGN.md` section 07.1).
 fn warned(name: &str, warnings: impl IntoIterator<Item = String>) {
     for warning in warnings.into_iter().filter(|warning| !warning.is_empty()) {
         tracing::warn!(name, warning, "Docker warned of a create");

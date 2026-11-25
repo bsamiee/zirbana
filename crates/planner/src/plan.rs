@@ -147,9 +147,9 @@ impl Plan {
                 let copied = if *differs { Act::Write } else { Act::Unchanged };
                 let engine = [row(Thing::Engine, version, Said::Change(copied)), row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))];
                 let guest = guest.as_ref().map(|guest| match guest {
-                    Guest::Make | Guest::Start => Act::Start,
-                    Guest::Unchanged => Act::Unchanged,
-                    Guest::Restart { running: _, edits: _ } => Act::Restart,
+                    Guest::Made { running: _, edits: Some(_) } => Act::Restart,
+                    Guest::Made { running: true, edits: None } => Act::Unchanged,
+                    Guest::Make | Guest::Made { running: false, edits: None } => Act::Start,
                 });
                 let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
                 let containers = containers.as_ref().map(|Steps { prepared, wanted, pooled, cleared }| {

@@ -4,7 +4,7 @@
 //! every label as unchanged, since its labels are the record, and a container or network name held by an object with no label refused at
 //! planning. A daemon's default ulimits, which an inspection reports on every container, change no plan (decisions 214 and 434).
 //!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. Each case creates the network and the
+//! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. Each case creates the network and the
 //! one container of its backend `zirbana-trial-<case>` from the planner's own bodies, as `apply` creates them, makes its change with the
 //! `docker` program, and removes that container, named `zirbana.zirbana-trial-<case>.local.search`, and that network before it asserts. The
 //! daemon with default ulimits is `docker:29.10.0-dind` run on that daemon as the container `zirbana-trial-ulimits` with
@@ -251,7 +251,7 @@ async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Erro
         let ports = docker.inspect_container(NAME, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
         let published = ports.get(&port).cloned().flatten().unwrap_or_default().into_iter().find_map(|published| published.host_port).ok_or_else(|| io::Error::other("Docker published no port"))?;
         let address = format!("127.0.0.1:{published}");
-        // Colima forwards the published port a moment after Docker listens.
+        // Lima forwards the published port to the Mac a moment after Docker listens.
         let tries = stream::repeat(()).then(async |()| {
             time::sleep(Duration::from_millis(200)).await;
             TcpStream::connect(&address).await

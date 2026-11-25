@@ -83,8 +83,8 @@ pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut File) -
 /// land in a temporary file under `folder`, and an archive among them is read as a stream from that file once its hash is checked (rule 09 of
 /// `docs/STANDARD.md` section 02), each member in the archive's order, `tar` refusing one that would land outside `folder`. A failure leaves no
 /// partial file behind. After the program, its receipt `<into>.sha256` is placed by a rename of its own, holding the SHA-256 that fetch was
-/// checked against, so a call reads those 64 bytes alone where the pin is unchanged, and a pin changed since, or a fetch cut short between the
-/// two renames, fetches again (decision 413).
+/// checked against, so a call reads those 64 bytes and finds the program where the pin is unchanged, and a pin changed since, a fetch cut short
+/// between the two renames, or a program removed beside its receipt, fetches again (decision 413).
 pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, into: &'static str, packed: Packed) -> Result<(), Unfetched> {
     let program = folder.join(into);
     let receipt = program.with_added_extension("sha256");
@@ -92,7 +92,7 @@ pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, i
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
         read => read?,
     };
-    if received == sha256.as_bytes() {
+    if received == sha256.as_bytes() && fs_err::tokio::try_exists(&program).await? {
         return Ok(());
     }
     let place = program.parent().unwrap_or(folder);

@@ -2,10 +2,10 @@
 //! `zirbana.deadline` and a recreate keeps that label, a first sweep records the label's deadline and the bytes received, pings past 16 KiB renew
 //! the deadline, and one ping below that renews nothing, each written by rename to the container's deadline file (decisions 226 to 228).
 //!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The backend is `zirbana-trial-renew`, so its
-//! container is `zirbana.zirbana-trial-renew.local.search` on the network `zirbana.zirbana-trial-renew.local`, and traffic comes from the container
-//! `zirbana-trial-renew-ping`, which pings `search` on that network. The case removes each of them before it asserts, and its deadline file sits under
-//! a temporary home. Each sweep is given an instant past the creation, since a renewal moves a deadline only by more than 5% of its time.
+//! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. The backend is `zirbana-trial-renew`, so
+//! its container is `zirbana.zirbana-trial-renew.local.search` on the network `zirbana.zirbana-trial-renew.local`, and traffic comes from the
+//! container `zirbana-trial-renew-ping`, which pings `search` on that network. The case removes each of them before it asserts, and its deadline file
+//! sits under a temporary home. Each sweep is given an instant past the creation, since a renewal moves a deadline only by more than 5% of its time.
 
 #![feature(exit_status_error)]
 

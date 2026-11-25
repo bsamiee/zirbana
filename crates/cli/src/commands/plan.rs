@@ -50,35 +50,24 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
         runtime()?.block_on(async {
             let found = supervisor::found(SYSTEM, &stated).await?;
             let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
-            let guest = match SYSTEM {
-                Os::Macos => Some(needed(&document, host).await?),
-                Os::Linux => None,
-            };
+            let guest = needed(&document, host, !containers.is_empty()).await?;
             // Docker answers where the guest runs, or on Linux where its socket is, since a plan installs and starts nothing, and a backend of no
             // container plans nothing on a Docker that does not answer, which `apply` then leaves as it is (decision 208).
-            let answers = match &guest {
-                Some(Guest::Make | Guest::Start | Guest::Restart { running: false, edits: _ }) => false,
-                Some(Guest::Unchanged | Guest::Restart { running: true, edits: _ }) => true,
-                None => fs_err::tokio::try_exists(endpoint(SYSTEM, &folder(host))).await?,
+            let answers = match SYSTEM {
+                Os::Macos => matches!(guest, Some(Guest::Made { running: true, edits: _ })),
+                Os::Linux => fs_err::tokio::try_exists(endpoint(SYSTEM, &folder(host))).await?,
             };
             let docker = if answers { Some(docker(host, again).await?) } else { None };
             // Each container a planned restart of a running guest stops, named before `apply` stops it (decision 515).
             let restarted = match (&guest, &docker) {
-                (Some(Guest::Restart { running: true, edits: _ }), Some(docker)) => guest::running(docker).await?,
-                (Some(Guest::Make | Guest::Start | Guest::Unchanged | Guest::Restart { running: _, edits: _ }) | None, _) => Vec::new(),
+                (Some(Guest::Made { running: true, edits: Some(_) }), Some(docker)) => guest::running(docker).await?,
+                (Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None, _) => Vec::new(),
             };
             let steps = match (&docker, containers.is_empty()) {
                 (Some(docker), _) => Some(steps(docker, &document.backend, &containers, bound).await?),
                 (None, true) => Some(Steps::default()),
                 (None, false) => None,
             };
-            let guest = guest.filter(|guest| {
-                !containers.is_empty()
-                    || match guest {
-                        Guest::Make | Guest::Start => false,
-                        Guest::Unchanged | Guest::Restart { running: _, edits: _ } => true,
-                    }
-            });
             let (install, daemons) = (install(host).await?, changes(host, &document, environment, supervised).await?);
             Ok::<_, EngineError>(Plan::Local { guest, restarted, install, containers: steps, daemons })
         })?
@@ -110,12 +99,16 @@ pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::avai
 /// The engine's folder of user scope (decision 205).
 pub(crate) fn folder(host: &Host) -> PathBuf { kept(Scope::User, &host.home.home, Own::Folder) }
 
-/// What the engine's guest needs for the size `docker` of `local` states and the release the engine pins, for the user's home read through its
-/// links (decisions 205, 208, 210, and 429).
-pub(crate) async fn needed(document: &Document, host: &Host) -> Result<Guest, EngineError> {
+/// What the engine's guest needs on a Mac for the size `docker` of `local` states and the release the engine pins, for a command that `needs`
+/// Docker or not and the user's home read through its links, and none on Linux or where the command leaves the guest as it is (decisions 205,
+/// 208, 210, and 429).
+pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, EngineError> {
+    if matches!(SYSTEM, Os::Linux) {
+        return Ok(None);
+    }
     let home = fs_err::tokio::canonicalize(&host.home.home).await?;
-    let observed = guest::observed(&folder(host), &host.path).await?;
-    Ok(zirbana_planner::guest::guest(&document.local.as_ref().map_or_default(|local| local.docker), &home, &observed)?)
+    let listed = guest::observed(&folder(host), &host.path).await?;
+    Ok(zirbana_planner::guest::guest(&document.local.as_ref().map_or_default(|local| local.docker), &home, listed.as_deref(), needs)?)
 }
 
 /// Docker of this computer: the guest's on a Mac, and the system's daemon on Linux, installed where absent, which runs this command again in its

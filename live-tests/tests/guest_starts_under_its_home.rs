@@ -1,8 +1,8 @@
 //! The guest a Mac runs Docker in, under Lima alone (decisions 205 to 210, 413 to 416, 426, 429, and 440): the engine fetches `limactl` and
-//! Docker's install script at their pins with each SHA-256 checked into its own folder, and again once a pin changes, a second command waits on
-//! the first one's lock of `lima/start.lock`, a guest is seen as never made or as Lima lists it with nothing made or fetched, and the engine
-//! makes its guest from its own file at the size the planner states, restarts it at another, and starts it once stopped. What `file`, `guest`,
-//! and `steps` give is tested with no program in `tests/src/guest.rs`.
+//! Docker's install script at their pins with each SHA-256 checked into its own folder, and again once a pin changes or the program is removed, a
+//! second command waits on the first one's lock of `lima/start.lock`, a guest is seen as never made or as Lima lists it with nothing made or
+//! fetched, and the engine makes its guest from its own file at the size the planner states, restarts it at another, and starts it once stopped.
+//! What `file`, `guest`, and `steps` give is tested with no program in `tests/src/guest.rs`.
 //!
 //! The observation and step cases run a stand-in `limactl`, a shell script that records what it was run with. The guest case runs the real
 //! `limactl` under a home of its own, a temporary folder under `/tmp`, since Lima refuses a socket path past 104 bytes, so the guest `zirbana`
@@ -24,6 +24,7 @@ use std::process::{Command, ExitStatusError, Output, Stdio};
 use std::{env, thread};
 
 use bollard::models::VolumeCreateRequest;
+use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
@@ -32,7 +33,7 @@ use zirbana_drivers::docker::guest::{Unmet, carried, locked, observed, prepared}
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, Unfetched, installed};
 use zirbana_planner::access::{RELEASE, endpoint};
-use zirbana_planner::guest::{Guest, LISTED, Observed, Unplanned, file, guest, pinned, steps};
+use zirbana_planner::guest::{Guest, LISTED, Unplanned, file, guest, pinned, steps};
 use zirbana_types::{Os, Size};
 
 /// The `PATH` a caller passes, holding no Lima, so the engine's `bin/` alone gives `limactl`.
@@ -109,7 +110,7 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
         left.push(entry.file_name());
     }
     let guest_s = fs_err::tokio::read_dir(folder.join("lima/zirbana")).await.ok();
-    assert_eq!(observation, Observed::Absent, "no guest was made without the engine's `limactl` and the guest's folder");
+    assert_eq!(observation, None, "no guest was made without the engine's `limactl` and the guest's folder");
     assert_eq!(
         (left, guest_s.is_some()),
         (top.iter().map(Into::into).collect::<Vec<_>>(), made.contains(&"lima/zirbana")),
@@ -133,7 +134,7 @@ async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_fold
         [LISTED.join(" "), folder.join("lima").display().to_string(), format!("{}:{PATH}", folder.join("bin").display())],
         "decision 206: the listing under `LIMA_HOME` of the engine's folder, with the engine's `bin/` first on `PATH`"
     );
-    assert_eq!(observation, Observed::Listed(format!("{PRINTED}\n").into_bytes()), "the bytes Lima printed, for the planner to read");
+    assert_eq!(observation, Some(format!("{PRINTED}\n").into_bytes()), "the bytes Lima printed, for the planner to read");
     Ok(())
 }
 
@@ -152,26 +153,24 @@ async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Unseen> {
 
 #[rstest]
 #[case::made(Guest::Make)]
-#[case::started(Guest::Start)]
-#[case::restarted(Guest::Restart { running: true, edits: vec![".cpus = 1".to_owned()] })]
+#[case::started(Guest::Made { running: false, edits: None })]
+#[case::restarted(Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) })]
 #[tokio::test]
 async fn each_step_runs_in_turn_and_a_guest_made_reads_the_engine_s_file(#[case] needed: Guest) -> Result<(), Unseen> {
     let home = TempDir::new_in("/tmp")?;
     let (seen, read) = (home.path().join("seen"), home.path().join("read"));
     // `limactl` records each command and what it read on its standard input.
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\ncat >> '{}'", seen.display(), read.display()))?;
-    fs_err::tokio::create_dir_all(folder.join("lib")).await?;
-    fs_err::tokio::write(folder.join("lib/install.sh"), "#!/bin/sh\n").await?;
     let written = file(&sized(2, 2 << 30), NonZero::<usize>::MIN, NonZero::<u64>::MIN, "#!/bin/sh\n");
     let planned = steps(&needed).into_iter().map(|step| step.join(" ")).collect::<Vec<_>>();
-    carried(&needed, |script| file(&sized(2, 2 << 30), NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), &folder, OsStr::new(PATH)).await?;
+    carried(&needed, &written, &folder, OsStr::new(PATH)).await?;
     let read = fs_err::tokio::read_to_string(&read).await?;
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?.lines().collect::<Vec<_>>(), planned, "{needed:?}: each step of `steps` in its order");
     let want = match needed {
         Guest::Make => written,
-        Guest::Start | Guest::Unchanged | Guest::Restart { running: _, edits: _ } => String::new(),
+        Guest::Made { running: _, edits: _ } => String::new(),
     };
-    assert_eq!(read, want, "{needed:?}: the file of the installed script on the made guest's standard input alone");
+    assert_eq!(read, want, "{needed:?}: the engine's file on the made guest's standard input alone");
     Ok(())
 }
 
@@ -180,7 +179,7 @@ async fn a_refused_step_ends_the_rest() -> Result<(), Unseen> {
     let home = TempDir::new_in("/tmp")?;
     let seen = home.path().join("seen");
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
-    let outcome = carried(&Guest::Restart { running: true, edits: vec![".cpus = 1".to_owned()] }, |_| String::new(), &folder, OsStr::new(PATH)).await;
+    let outcome = carried(&Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, "", &folder, OsStr::new(PATH)).await;
     // Decision 427: Lima's refusal, Apple's among them, fails the command with Lima's exit; decision 440: a restart stops the guest first.
     assert_matches!(outcome, Err(Unmet::Ended { command, status }) if command == "stop zirbana" && status.code() == Some(3), "the stop's own exit");
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?, "stop zirbana\n", "no step after the refused one");
@@ -210,9 +209,12 @@ async fn a_program_at_its_pin_is_fetched_again_once_its_pin_changes() -> Result<
     install(url, pin).await?;
     let (unchanged, changed) = (install(NOWHERE, pin).await, install(NOWHERE, CHANGED).await);
     let program = tokio::process::Command::new(folder.path().join("bin/limactl")).arg("--version").stdin(Stdio::null()).output().await?;
+    fs_err::tokio::remove_file(folder.path().join("bin/limactl")).await?;
+    let removed = install(NOWHERE, pin).await;
     assert_matches!(unchanged, Ok(()), "decision 413: the program present is at its pin, so nothing is asked of {NOWHERE}");
     assert_matches!(changed, Err(Unfetched::Request(_)), "decision 413: a program of another pin is fetched again, here from {NOWHERE}");
     assert_eq!(program.stdout, b"limactl version 2.3.0\n", "the program fetched first stays where a fetch fails");
+    assert_matches!(removed, Err(Unfetched::Request(_)), "a program removed beside its receipt is fetched again, here from {NOWHERE}");
     Ok(())
 }
 
@@ -250,51 +252,51 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (small, smaller) = (sized(2, 2 << 30), sized(1, 3 << 29));
     // What the planner makes of what the driver sees of the guest for `docker`, and that carried out with the engine's file of `docker`.
-    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, &runtime.block_on(observed(&folder, path))?)?);
-    let carry = |needed: &Guest, docker: &Docker| runtime.block_on(carried(needed, |script| file(docker, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), &folder, path));
+    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observed(&folder, path))?.as_deref(), true)?);
+    let carry = |needed: &Guest, docker: &Docker, script: &str| runtime.block_on(carried(needed, &file(docker, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), &folder, path));
     let listed = || home.ran(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
     let _lock = runtime.block_on(locked(&folder))?;
 
-    assert_eq!(planned(&small)?, Guest::Make, "decision 208: no guest was made under a new home");
+    assert_eq!(planned(&small)?, Some(Guest::Make), "decision 208: no guest was made under a new home");
     // Decisions 206, 413, and 414: `limactl` arrives in `bin/` at its release with Lima's sibling folders beside it, and the script at its pin.
-    runtime.block_on(prepared(&folder))?;
+    let script = runtime.block_on(prepared(&folder))?;
     writeln!(log, "fetched in {:.1} s", began.elapsed().as_secs_f64())?;
     let version = String::from_utf8(home.ran(["--version"])?.stdout).map_err(io::Error::other)?;
     assert_eq!(
-        (version.as_str(), fs_err::exists(folder.join("libexec/lima/lima-driver-krunkit"))?, fs_err::metadata(folder.join("lib/install.sh"))?.len()),
+        (version.as_str(), fs_err::exists(folder.join("libexec/lima/lima-driver-krunkit"))?, script.len()),
         ("limactl version 2.3.0\n", true, 23_957),
         "Lima's pinned release runs from the engine's folder, and the script at its pinned commit sits beside it"
     );
 
     // Decision 207: the guest is made at the size stated, and Docker answers at the engine's socket at the release the engine pins (decision 416).
-    carry(&Guest::Make, &small)?;
+    carry(&Guest::Make, &small, &script)?;
     writeln!(log, "made at 2 processors and 2 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
     let docker = reached(&endpoint(Os::Macos, &folder))?;
     assert_eq!(
         (planned(&small)?, listed()?, runtime.block_on(docker.version())?.version),
-        (Guest::Unchanged, "Running 2 2147483648".to_owned(), Some(RELEASE.to_owned())),
+        (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_owned())),
         "decision 210: a guest at its stated size runs on, and decision 416: its Docker at the pinned release"
     );
     runtime.block_on(docker.create_volume(VolumeCreateRequest { name: Some("zirbana-trial-guest-kept".to_owned()), ..VolumeCreateRequest::default() }))?;
 
     // Decision 440: another stated size is a planned restart, a stop, an edit of the guest's file, and a start, after which Lima lists that size.
-    let restart = planned(&smaller)?;
-    assert_eq!(restart, Guest::Restart { running: true, edits: vec![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()] }, "decision 210");
-    carry(&restart, &smaller)?;
+    let restart = planned(&smaller)?.ok_or_else(|| io::Error::other("no guest planned"))?;
+    assert_eq!(restart, Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()]) }, "decision 210");
+    carry(&restart, &smaller, &script)?;
     writeln!(log, "restarted at 1 processor and 1.5 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
     let kept = runtime.block_on(reached(&endpoint(Os::Macos, &folder))?.inspect_volume("zirbana-trial-guest-kept"))?;
     assert_eq!(
         (planned(&smaller)?, listed()?, kept.name),
-        (Guest::Unchanged, "Running 1 1610612736".to_owned(), "zirbana-trial-guest-kept".to_owned()),
+        (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned(), "zirbana-trial-guest-kept".to_owned()),
         "decision 210: the restarted guest at its stated size, and its volume kept"
     );
 
     // Decision 208: a guest stopped at its file is started by its name.
     home.ran(["stop", "zirbana"])?;
-    let start = planned(&smaller)?;
-    assert_eq!(start, Guest::Start, "Lima lists a stopped guest at the size its file states");
-    carry(&start, &smaller)?;
+    let start = planned(&smaller)?.ok_or_else(|| io::Error::other("no guest planned"))?;
+    assert_eq!(start, Guest::Made { running: false, edits: None }, "Lima lists a stopped guest at the size its file states");
+    carry(&start, &smaller, &script)?;
     writeln!(log, "started again by {:.1} s", began.elapsed().as_secs_f64())?;
-    assert_eq!((planned(&smaller)?, listed()?), (Guest::Unchanged, "Running 1 1610612736".to_owned()), "the started guest runs on");
+    assert_eq!((planned(&smaller)?, listed()?), (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned()), "the started guest runs on");
     Ok(())
 }
