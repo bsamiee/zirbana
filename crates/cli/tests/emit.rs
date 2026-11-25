@@ -667,3 +667,52 @@ fn app_file_is_refused_by_its_config_and_left_out_with_no_folder(#[case] config:
     assert!(!fs_err::exists(root.path().join("apps/shop/zirbana"))? && !fs_err::exists(root.path().join("apps/shop/src"))?, "no file is written");
     Ok(())
 }
+
+/// A backend of one .NET app with a database, a secret, and a plain setting, its project file `apps/api/Api.csproj` (`SHAPE.md` section 03.3).
+const API: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:api", source: { dotnet: { project: "./apps/api/Api.csproj" } },
+    needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
+
+/// `SHAPE.md` section 05.1, decisions 295 and 346: a command that starts from the definition writes the C# file beside the app's project file, in a
+/// folder that ignores itself, in the namespace of the project, naming one variable per property of each need and one per setting, and a second run
+/// writes nothing.
+#[test]
+fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_file() -> io::Result<()> {
+    let root = folder(&[("backend.ts", API)])?;
+    fs_err::create_dir_all(root.path().join("apps/api"))?;
+    fs_err::write(root.path().join("apps/api/Api.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk.Web" />"#)?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    let within = root.path().join("apps/api/zirbana");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    let file = fs_err::read_to_string(within.join("Zirbana.g.cs"))?;
+    let named =
+        ["ZIRBANA_DB_HOST", "ZIRBANA_DB_PORT", "ZIRBANA_DB_USER", "ZIRBANA_DB_PASSWORD", "ZIRBANA_DB_DATABASE", "ZIRBANA_DB_URL", "ZIRBANA_DB_POOL_URL", "ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY"];
+    let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
+    assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
+    assert!(file.contains("\nnamespace Api;\n"), "decision 295: the namespace its project file names, in {file}");
+    assert!(file.contains(r#"public const string Db = "{\"postgres\":{\"extensions\":[\"vector\"]}}";"#), "decision 471: the request of `db` in its document form, in {file}");
+    let written = fs_err::metadata(within.join("Zirbana.g.cs"))?.modified()?;
+    let again = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(again.status), Ok(ExitCode::Ok), "a second emit: {}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(fs_err::metadata(within.join("Zirbana.g.cs"))?.modified()?, written, "a file whose bytes hold is not written again");
+    Ok(())
+}
+
+/// A key the C# file declares a member by already ends the command as a refused input, naming the app, the key, and that member, and an app whose
+/// project file this directory lacks takes no file and stops no command.
+#[rstest]
+#[case::key_its_file_declares_already("load", true, ExitCode::DataErr, &["app `api`", "`load`", "`Load`"])]
+#[case::no_project_file("logLevel", false, ExitCode::Ok, &[])]
+fn dotnet_app_file_is_refused_by_a_key_and_left_out_with_no_project_file(#[case] key: &str, #[case] project: bool, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
+    let root = folder(&[("backend.ts", &API.replace("logLevel", key))])?;
+    fs_err::create_dir_all(root.path().join("apps/api"))?;
+    if project {
+        fs_err::write(root.path().join("apps/api/Api.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk.Web" />"#)?;
+    }
+    let output = engine(root.path(), &["emit"])?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(status), "emit: {stderr}");
+    assert_named_in_order(&stderr, named);
+    assert!(!fs_err::exists(root.path().join("apps/api/zirbana"))?, "no file is written");
+    Ok(())
+}

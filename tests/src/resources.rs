@@ -1,5 +1,6 @@
-//! Each app's file of TypeScript (decision 344): the golden of each case written byte for byte from its app's record, and the folder the file takes
-//! in its app, read from every `tsconfig*.json` of that app's folder through each relative `extends`, with each refusal by its config.
+//! Each app's file (decision 344): the golden of each case written byte for byte from its app's record in TypeScript and C#, the folder the
+//! TypeScript file takes in its app, read from every `tsconfig*.json` of that app's folder through each relative `extends`, with each refusal by its
+//! config, and the namespace of the C# file, with each key it refuses.
 
 use core::assert_matches;
 use std::collections::BTreeMap;
@@ -11,20 +12,20 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_catalog::{Category, Member, Property, interface};
 use zirbana_codegen::typescript::resources::{path, written};
-use zirbana_codegen::{App, CodegenError, Need, Needed, Setting};
+use zirbana_codegen::{App, CodegenError, Need, Needed, Setting, csharp};
 use zirbana_types::{Key, Name, Refusal};
 
 /// A setting under `key`, read from `variable`.
 fn setting(key: &str, variable: &str, secret: bool) -> Result<(Key, Setting), Refusal> { Ok((Key::try_new(key)?, Setting { variable: variable.to_owned(), secret })) }
 
-#[test]
-fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<(), Box<dyn core::error::Error>> {
+/// App `portfolio`, needing every category with a request of each form, and two plain settings and a secret one.
+fn portfolio() -> Result<App, Refusal> {
     // A key sharing a part of `category` on `member`, its request as the document states it, each property its variable after `shouted`.
     let share = |key: &str, shouted: &str, category: Category, member: Member, request: Value| -> Result<(Key, Need), Refusal> {
         let variables = interface(category).properties.iter().map(|property| (*property, format!("ZIRBANA_{shouted}_{property}"))).collect();
         Ok((Key::try_new(key)?, Need { needed: Needed::Share { category, member, request }, variables }))
     };
-    let app = App {
+    Ok(App {
         name: Name::try_new("portfolio")?,
         needs: BTreeMap::from_iter([
             share("cache", "CACHE", Category::Cache, Member::Valkey, json!("cache"))?,
@@ -43,30 +44,42 @@ fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<
             share("uploads", "UPLOADS", Category::Queue, Member::Postgres, json!({ "queue": { "name": "uploads" } }))?,
         ]),
         settings: BTreeMap::from_iter([setting("apiUrl", "ZIRBANA_API_URL", false)?, setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?, setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]),
-    };
-    assert_eq!(written(&app)?, include_str!("../fixtures/portfolio/resources.ts"), "decisions [293], [297], [376], [496], [500] to [502], every category and both settings");
+    })
+}
+
+/// App `web`, needing another app's process under `api`, with one plain setting.
+fn web() -> Result<App, Refusal> {
+    let api = Need { needed: Needed::Process, variables: vec![(Property::Host, "ZIRBANA_API_HOST".to_owned()), (Property::Port, "ZIRBANA_API_PORT".to_owned())] };
+    Ok(App { name: Name::try_new("web")?, needs: BTreeMap::from([(Key::try_new("api")?, api)]), settings: BTreeMap::from_iter([setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?]) })
+}
+
+/// App `billing`, reading one secret setting alone.
+fn billing() -> Result<App, Refusal> { Ok(App { name: Name::try_new("billing")?, needs: BTreeMap::new(), settings: BTreeMap::from_iter([setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]) }) }
+
+/// App `portfolio` with no need and no setting.
+fn bare() -> Result<App, Refusal> { Ok(App { name: Name::try_new("portfolio")?, needs: BTreeMap::new(), settings: BTreeMap::new() }) }
+
+#[test]
+fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(written(&portfolio()?)?, include_str!("../fixtures/portfolio/resources.ts"), "decisions [293], [297], [376], [496], [500] to [502], every category and both settings");
     Ok(())
 }
 
 #[test]
 fn process_of_another_app_gives_its_host_and_port_and_no_fixture() -> Result<(), Box<dyn core::error::Error>> {
-    let api = Need { needed: Needed::Process, variables: vec![(Property::Host, "ZIRBANA_API_HOST".to_owned()), (Property::Port, "ZIRBANA_API_PORT".to_owned())] };
-    let app = App { name: Name::try_new("web")?, needs: BTreeMap::from([(Key::try_new("api")?, api)]), settings: BTreeMap::from_iter([setting("logLevel", "ZIRBANA_LOG_LEVEL", false)?]) };
-    assert_eq!(written(&app)?, include_str!("../fixtures/resources-process.ts"), "decision [533], with no secret to hide");
+    assert_eq!(written(&web()?)?, include_str!("../fixtures/resources-process.ts"), "decision [533], with no secret to hide");
     Ok(())
 }
 
 #[test]
 fn secret_setting_alone_is_sealed_over_no_open_field_with_no_port_or_word_read() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App { name: Name::try_new("billing")?, needs: BTreeMap::new(), settings: BTreeMap::from_iter([setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]) };
-    assert_eq!(written(&app)?, include_str!("../fixtures/resources-secret.ts"), "decisions [496] and [500]: no helper the record reads none of");
+    assert_eq!(written(&billing()?)?, include_str!("../fixtures/resources-secret.ts"), "decisions [496] and [500]: no helper the record reads none of");
     Ok(())
 }
 
 #[test]
 fn app_without_needs_or_settings_reads_no_variable() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App { name: Name::try_new("portfolio")?, needs: BTreeMap::new(), settings: BTreeMap::new() };
-    assert_eq!(written(&app)?, include_str!("../fixtures/app/resources.ts"), "the identity and source alone");
+    assert_eq!(written(&bare()?)?, include_str!("../fixtures/app/resources.ts"), "the identity and source alone");
     Ok(())
 }
 
@@ -351,4 +364,64 @@ fn config_that_is_no_object_of_options_is_refused_at_its_path(#[case] text: &str
 fn configs_extending_each_other_are_refused_at_the_first_read_twice() {
     let refused = placed(&[("/repo/apps/portfolio/tsconfig.json", r#"{ "extends": "./a.json" }"#), ("/repo/apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)]);
     assert_matches!(refused, Err(CodegenError::Circular { config }) if config == Path::new("/repo/apps/portfolio/tsconfig.json"));
+}
+
+// --- [CSHARP]
+
+#[rstest]
+#[case::every_category_and_setting(portfolio(), "apps/portfolio/Portfolio.csproj", include_str!("../fixtures/portfolio/Zirbana.g.cs"))]
+#[case::process_of_another_app(web(), "apps/web/Web.csproj", include_str!("../fixtures/resources-process.g.cs"))]
+#[case::secret_setting_alone(billing(), "Billing.csproj", include_str!("../fixtures/resources-secret.g.cs"))]
+#[case::no_need_or_setting(bare(), "apps/portfolio/Portfolio.csproj", include_str!("../fixtures/app/Zirbana.g.cs"))]
+fn csharp_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] project: &str, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(csharp::written(&app?, Path::new(project))?, golden, "decisions [295], [297], [376], [498], and [500] to [502], under project `{project}`");
+    Ok(())
+}
+
+/// The namespace of each project file as `dotnet new classlib -n <name>` of SDK 11.0.100 writes it, which a test project made the same way nests in.
+#[rstest]
+#[case::plain("Api", "Api")]
+#[case::dotted("Shop.Api", "Shop.Api")]
+#[case::hyphen("my-api", "my_api")]
+#[case::space("Big App", "Big_App")]
+#[case::leading_digit("3d.Api", "_3d.Api")]
+#[case::digit_after_a_dot("Api.2.Web", "Api._2.Web")]
+#[case::trailing_dot("x.", "x_")]
+#[case::letter_outside_ascii("é-api", "é_api")]
+fn csharp_namespace_is_the_one_dotnet_new_writes_for_its_project(#[case] name: &str, #[case] namespace: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let file = csharp::written(&bare()?, &Path::new("apps").join(format!("{name}.csproj")))?;
+    let opening = file.lines().filter(|line| line.starts_with("global using ") || line.starts_with("namespace ")).collect::<Vec<_>>();
+    assert_eq!(opening, [format!("global using global::{namespace};"), format!("namespace {namespace};")], "decision [295], project `{name}.csproj`");
+    Ok(())
+}
+
+/// Each name a key takes in C# that the file, a record, or every object declares already, which SDK 11.0.100 refused with CS0102, CS0108, CS0542,
+/// CS8859, or CS8866, beside the needs of every category.
+#[rstest]
+#[case::method_of_the_file("load", "Load")]
+#[case::member_of_every_object("toString", "ToString")]
+#[case::member_of_every_record("equalityContract", "EqualityContract")]
+#[case::name_no_record_holds("clone", "Clone")]
+#[case::type_holding_it("resources", "Resources")]
+#[case::type_holding_each_fixture("fixtures", "Fixtures")]
+#[case::record_of_a_category("cacheValues", "CacheValues")]
+fn csharp_setting_named_as_a_member_the_file_declares_is_refused(#[case] key: &str, #[case] name: &str) -> Result<(), Refusal> {
+    let app = App { settings: BTreeMap::from_iter([setting(key, "ZIRBANA_SETTING", false)?]), ..portfolio()? };
+    assert_matches!(csharp::written(&app, Path::new("Api.csproj")), Err(CodegenError::Reserved { key: refused, name: named }) if refused.as_ref() == key && named == name);
+    Ok(())
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::parent_folder("apps/..")]
+fn csharp_project_that_names_no_file_is_refused(#[case] project: &str) -> Result<(), Refusal> {
+    assert_matches!(csharp::written(&bare()?, Path::new(project)), Err(CodegenError::Unnamed { project: named }) if named == Path::new(project));
+    Ok(())
+}
+
+#[test]
+fn csharp_need_named_as_a_member_of_every_record_is_refused() -> Result<(), Refusal> {
+    let app = App { needs: BTreeMap::from([(Key::try_new("deconstruct")?, Need { needed: Needed::Process, variables: Vec::new() })]), ..web()? };
+    assert_matches!(csharp::written(&app, Path::new("Web.csproj")), Err(CodegenError::Reserved { key, name }) if key.as_ref() == "deconstruct" && name == "Deconstruct");
+    Ok(())
 }

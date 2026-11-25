@@ -3,6 +3,8 @@
 use std::io;
 use std::path::{NormalizeError, PathBuf};
 
+use zirbana_types::Key;
+
 /// Each way the description fails to become builders, and each way an app's configs leave its file no folder.
 #[derive(Debug, thiserror::Error)]
 pub enum CodegenError {
@@ -35,6 +37,10 @@ pub enum CodegenError {
     Name { name: String, fault: Named },
     #[error("could not format the generated source of module `{module}`")]
     Format { module: String },
+    #[error("key `{key}` takes the name `{name}` in C#, which its app's file declares a member by already")]
+    Reserved { key: Key, name: String },
+    #[error("`{}` names no project file, whose name the C# file takes its namespace from", project.display())]
+    Unnamed { project: PathBuf },
 }
 
 /// What is wrong with where one field of a builder takes its value from.

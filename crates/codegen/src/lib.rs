@@ -7,6 +7,7 @@ use serde_json::Value;
 use zirbana_catalog::{Category, Member, Property};
 use zirbana_types::{Key, Name};
 
+pub mod csharp;
 mod description;
 pub mod python;
 mod refusal;

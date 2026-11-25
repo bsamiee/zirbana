@@ -8,33 +8,22 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use zirbana_catalog::Base;
-use zirbana_codegen::typescript::resources::{path, written};
-use zirbana_codegen::{App, Need, Needed, Setting};
+use zirbana_codegen::{App, Need, Needed, Setting, csharp, typescript};
 use zirbana_document::{Document, Source, given, variable};
 
 use crate::{EngineError, Operation};
 
-/// Writes the file of each app of `document` whose folder this directory holds, from the document alone, `bytes` being the document as its
-/// definition wrote it, which holds each request in the form a fixture takes.
+/// Writes the file of each app of `document` whose folder or project file this directory holds, from the document alone, `bytes` being the
+/// document as its definition wrote it, which holds each request in the form a fixture takes.
 ///
-/// A TypeScript app takes `zirbana/resources.ts` where its configs place it, beside a `.gitignore` of `*`, each written by rename where its bytes
-/// differ, so an editor reads no half-written file. An app whose folder this directory lacks takes none, as one of another repository does, and an
-/// app of another base takes none until its language's writer enters.
+/// A TypeScript app takes `zirbana/resources.ts` where its configs place it, and a .NET app `zirbana/Zirbana.g.cs` beside its project file, each
+/// beside a `.gitignore` of `*`, each written by rename where its bytes differ, so an editor reads no half-written file. An app whose folder or
+/// project file this directory lacks takes none, as one of another repository does, and an app of another base takes none until its language's
+/// writer enters.
 pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let raw = Value::deserialize(&mut json)?;
     for (index, app) in document.apps.iter().enumerate() {
-        let folder = match &app.source {
-            Source::Base(Base::Node(package)) => Path::new(&package.folder),
-            Source::Base(Base::Python(_) | Base::Dotnet(_) | Base::Rust(_)) | Source::Files(_) | Source::Image(_) => continue,
-        };
-        if !fs_err::exists(folder)? {
-            tracing::debug!(app = %app.id.name, folder = %folder.display(), "this directory holds no folder of the app, which takes no file");
-            continue;
-        }
-        // A name that is no UTF-8 is no config's, since a config is named in the text of another or by `tsconfig*.json`.
-        let names = fs_err::read_dir(folder)?.map(|entry| entry.map(|entry| entry.file_name().to_str().map(str::to_owned))).collect::<Result<Vec<_>, _>>()?;
-        let file = path(folder, names.into_iter().flatten(), |config| fs_err::read_to_string(config)).map_err(|source| EngineError::Resources { app: app.id.name.clone(), source })?;
         let needs = given(app).map(|(key, category, member, variables)| {
             let request = raw.pointer(&format!("/apps/{index}/needs/{key}")).cloned().unwrap_or_default();
             (key.clone(), Need { needed: Needed::Share { category, member, request }, variables })
@@ -47,8 +36,26 @@ pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<(), EngineError>
             (key.clone(), Setting { variable: variable(key), secret })
         });
         let record = App { name: app.id.name.clone(), needs: needs.collect(), settings: settings.collect() };
-        let text = written(&record).map_err(|source| EngineError::Io { operation: Operation::Print("an app's file"), source: std::io::Error::other(source) })?;
-        let within = file.parent().unwrap_or(folder);
+        let refused = |source| EngineError::Resources { app: app.id.name.clone(), source };
+        let printed = |source| EngineError::Io { operation: Operation::Print("an app's file"), source: std::io::Error::other(source) };
+        let (file, text) = match &app.source {
+            Source::Base(Base::Node(package)) if fs_err::exists(&package.folder)? => {
+                let folder = Path::new(&package.folder);
+                // A name that is no UTF-8 is no config's, since a config is named in the text of another or by `tsconfig*.json`.
+                let names = fs_err::read_dir(folder)?.map(|entry| entry.map(|entry| entry.file_name().to_str().map(str::to_owned))).collect::<Result<Vec<_>, _>>()?;
+                let file = typescript::resources::path(folder, names.into_iter().flatten(), |config| fs_err::read_to_string(config)).map_err(refused)?;
+                (file, typescript::resources::written(&record).map_err(printed)?)
+            }
+            Source::Base(Base::Dotnet(dotnet)) if fs_err::exists(&dotnet.project)? => {
+                let project = Path::new(&dotnet.project);
+                (csharp::path(project), csharp::written(&record, project).map_err(refused)?)
+            }
+            Source::Base(Base::Node(_) | Base::Python(_) | Base::Dotnet(_) | Base::Rust(_)) | Source::Files(_) | Source::Image(_) => {
+                tracing::debug!(app = %app.id.name, "the app takes no file: this directory holds no folder or project file of it, or its base has no writer");
+                continue;
+            }
+        };
+        let within = file.parent().unwrap_or_else(|| Path::new(""));
         fs_err::create_dir_all(within)?;
         for (place, wanted) in [(within.join(".gitignore"), "*\n"), (file.clone(), text.as_str())] {
             match fs_err::read(&place) {
