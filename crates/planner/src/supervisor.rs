@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
+use sha2::{Digest as _, Sha256};
 use zirbana_document::{Binary, CommandLine, Daemon, Program, Scope};
 use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os, Refusal, Size, Start, Subject};
@@ -341,30 +342,38 @@ pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
     })
 }
 
-/// The word of the `tend` timer, whose name [`own`] gives on every host, its label on a Mac and its units' name on Linux.
-pub const TEND: &str = "tend";
+/// The name of the `tend` timer of the engine's folder of a scope under `home`, its label on a Mac and its units' name on Linux.
+///
+/// It is `zirbana.tend.` and the first twelve hex digits of the SHA-256 of that folder's path, so two folders of one user each hold a timer of
+/// their own, which sweeps its own folder (decision 488, open row 195).
+#[must_use]
+pub fn tend(scope: Scope, home: &Path) -> String {
+    let digest = Sha256::digest(kept(scope, home, Own::Folder).as_os_str().as_encoded_bytes());
+    own(&format!("tend.{}", hex::encode(digest.iter().take(6).copied().collect::<Vec<_>>())))
+}
 
 /// Every file of the `tend` timer of a host under a scope, by path, with its bytes (section 08.5, decisions 250 and 251).
 ///
-/// Each runs the engine's own copy of `version` with `tend` (decision 241) every 15 minutes, at low priority as Apple's own periodic sweep
-/// `com.apple.newsyslog` runs: on a Mac the job `zirbana.tend` at those minutes of each hour, loading in each domain of its scope as a daemon's
-/// property list does, and on Linux the timer `zirbana.tend.timer`, which catches up a run missed while the host was off, and the service
-/// `zirbana.tend.service` it starts, which runs once per start. A home that is no UTF-8 fails.
+/// Each runs the engine's own copy of `version` with `tend --home <home>` (decision 241) every 15 minutes, at low priority as Apple's own periodic
+/// sweep `com.apple.newsyslog` runs: on a Mac the job [`tend`] names at those minutes of each hour, loading in each domain of its scope as a
+/// daemon's property list does, and on Linux the timer of that name, which catches up a run missed while the host was off, and the service it
+/// starts, which runs once per start. A home that is no UTF-8 fails.
 pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    let name = own(TEND);
+    let name = tend(scope, home);
+    let within = home.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the home a timer sweeps is no UTF-8"))?;
     let folder = folder(os, scope, home);
     let copy =
         kept(scope, home, Own::Engine { version }).into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the engine's own copy has a path that is no UTF-8"))?;
     Ok(match os {
-        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, &copy)?)]),
-        Os::Linux => systemd::timer(&copy).map(|(extension, text)| (folder.join(format!("{name}.{extension}")), text.into_bytes())).into(),
+        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, &copy, within)?)]),
+        Os::Linux => systemd::timer(&copy, within).map(|(extension, text)| (folder.join(format!("{name}.{extension}")), text.into_bytes())).into(),
     })
 }
 
 /// The prefix of each job the engine writes, a job of its own taking it alone, with no backend and no environment (decisions 209, 240, and 250).
 pub const OWN: &str = "zirbana.";
 
-/// The name of a job of the engine's own, `zirbana.<word>`: the `tend` timer's `zirbana.tend` and the guest's agent's `zirbana.lima`, which
+/// The name of a job of the engine's own, `zirbana.<word>`: the guest's agent's `zirbana.lima` and the word [`tend`] gives a timer, which
 /// [`files`] gives a daemon named under [`OWN`].
 #[must_use]
 pub fn own(word: &str) -> String { format!("{OWN}{word}") }

@@ -42,7 +42,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{DEADLINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
 use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, TEND, kept, status, timer};
+use zirbana_planner::supervisor::{Act, Change, Own, ParseStatusError, Status, kept, status, tend, timer};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Lifetime, Name, Os};
@@ -188,7 +188,9 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let files = timer(Os::Macos, Scope::User, path, VERSION)?;
         let install = async || {
             let differs = !current(engine.as_std_path(), &copy).await?;
-            Ok::<_, Untried>(installed(VERSION, differs, files.clone(), &contents(files.keys().map(PathBuf::as_path)).await?, timed(Os::Macos, Scope::User, TEND).await?))
+            let name = tend(Scope::User, path);
+            let loaded = timed(Os::Macos, Scope::User, &name).await?;
+            Ok::<_, Untried>(installed(VERSION, differs, name, files.clone(), &contents(files.keys().map(PathBuf::as_path)).await?, loaded))
         };
         let first = install().await?;
         copied(engine.as_std_path(), &copy).await?;
@@ -225,10 +227,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         }
         // The timer's bytes, loaded from a manual job's place, which reads the case's home.
         let bytes = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
-        let trial = String::from_utf8(bytes.clone())
-            .map_err(io::Error::other)?
-            .replace("<string>zirbana.tend</string>", &format!("<string>{LABEL}</string>"))
-            .replace("<string>tend</string>", &format!("<string>tend</string>\n\t\t<string>--home</string>\n\t\t<string>{}</string>", path.display()));
+        let trial = String::from_utf8(bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(Scope::User, path)), &format!("<string>{LABEL}</string>"));
         let job = BTreeMap::from([(kept(Scope::User, path, Own::Job { name: LABEL }), trial.into_bytes())]);
         changed(Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None }).await?;
         let kicked = Instant::now();

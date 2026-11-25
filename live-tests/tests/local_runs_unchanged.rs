@@ -66,7 +66,7 @@ impl Drop for Home {
 }
 
 #[tokio::test]
-#[ignore = "its apply loads `zirbana.tend` in the owner's own launchd domain until the timer's label is a home's own (open row [195])"]
+#[ignore = "its apply loads a job in the owner's own launchd domain, and its expected plans predate decision 488's rows, until a pass over this case runs it (open row [195])"]
 async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_nothing() -> io::Result<()> {
     /// The backend of the case, whose container, network, and daemon are named under `zirbana.zirbana-trial-local.local`.
     const BACKEND: &str = "zirbana-trial-local";
@@ -76,7 +76,6 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     const NETWORK: &str = "zirbana.zirbana-trial-local.local";
     /// The engine's version, whose own copy an apply installs, and the label of the `tend` timer that runs it (decisions 488 and 539).
     const VERSION: &str = env!("CARGO_PKG_VERSION");
-    const TEND: &str = "zirbana.tend";
     // The engine as Cargo builds it for this workspace.
     let failed = |output: &Output| io::Error::other(format!("cargo build of the engine ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr)));
     let cargo =
@@ -95,6 +94,8 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     let definition = format!(r#"export default {{ schema: "{VERSION}", backend: "{BACKEND}", local: {{ containers: [{container}], daemons: [{daemon}] }} }};"#);
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let (folder, path) = (home.folder(), home.0.path());
+    // The timer of this home's own folder, which no other home's shares (decision 488).
+    let timer = zirbana_planner::supervisor::tend(Scope::User, path);
     let (socket, file) = (endpoint(Os::Macos, &folder), path.join(format!("Library/LaunchAgents/{DAEMON}.plist")));
     // The exit code of one command of the engine and what it printed, its output and its time written to the case's own for its report.
     let run = async |arguments: &[&str]| {
@@ -123,11 +124,11 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
 
     assert_eq!(
         first_plan,
-        (Some(0), format!("guest: start\nengine {VERSION}: write\ntimer {TEND}: load\ncontainers: planned once Docker answers\ndaemon {DAEMON}: load\n"), String::new()),
+        (Some(0), format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\ncontainers: planned once Docker answers\ndaemon {DAEMON}: load\n"), String::new()),
         "decisions 208, 424, 425, and 488: a first plan starts the guest, installs the engine's copy and its timer, plans its containers once it runs, and loads the daemon"
     );
     assert_eq!(planned_nothing, (false, false), "a plan starts no guest and writes no daemon's file");
-    let applied = format!("guest: start\nengine {VERSION}: write\ntimer {TEND}: load\nimage {BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
+    let applied = format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\nimage {BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
     // Lima's progress is the engine's stderr, so stdout holds the plan alone.
     assert_eq!(
         (first_apply.0, first_apply.1),
@@ -136,7 +137,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     );
     assert_eq!(running, Some(true), "decision 405: a container whose `start` is `'boot'` runs once applied");
     assert!(matches!(loaded, Status::Running { pid: _ }), "the loaded daemon runs its program, where its status is {loaded:?}");
-    let nothing = format!("guest: unchanged\nengine {VERSION}: unchanged\ntimer {TEND}: unchanged\ncontainer {CONTAINER}: unchanged\ndaemon {DAEMON}: unchanged\n");
+    let nothing = format!("guest: unchanged\nengine {VERSION}: unchanged\ntimer {timer}: unchanged\ncontainer {CONTAINER}: unchanged\ndaemon {DAEMON}: unchanged\n");
     assert_eq!(second_plan, (Some(0), nothing.clone(), String::new()), "decision 425: a plan after the apply has nothing to do and exits 0");
     let (status, printed, stderr) = as_json;
     let rows = serde_path_to_error::deserialize::<_, serde_json::Value>(&mut serde_json::Deserializer::from_str(&printed)).map_err(io::Error::other)?;
@@ -147,7 +148,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
             json!({
                 "guest": "unchanged",
                 "restarted": [],
-                "engine": [{ "thing": "engine", "name": VERSION, "change": "unchanged" }, { "thing": "timer", "name": TEND, "change": "unchanged" }],
+                "engine": [{ "thing": "engine", "name": VERSION, "change": "unchanged" }, { "thing": "timer", "name": timer, "change": "unchanged" }],
                 "containers": [{ "thing": "container", "name": CONTAINER, "change": "unchanged" }],
                 "daemons": [{ "thing": "daemon", "name": DAEMON, "change": "unchanged" }],
             }),

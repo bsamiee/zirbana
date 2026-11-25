@@ -26,7 +26,7 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
-use zirbana_planner::supervisor::{Change, OWN, Own, Status, TEND, kept, located, own, path, prefixed, timer};
+use zirbana_planner::supervisor::{Change, OWN, Own, Status, kept, located, own, path, prefixed, tend, timer};
 use zirbana_resolver::{Keep, Resources, placed, resolved};
 use zirbana_types::{Name, Os};
 
@@ -150,7 +150,9 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     let differs = !current(&env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
     let files = timer(SYSTEM, Scope::User, home, VERSION).map_err(|source| EngineError::Io { operation: Operation::Render, source })?;
     let held = contents(files.keys().map(PathBuf::as_path)).await?;
-    Ok(installed(VERSION, differs, files, &held, timed(SYSTEM, Scope::User, &own(TEND)).await?))
+    let name = tend(Scope::User, home);
+    let loaded = timed(SYSTEM, Scope::User, &name).await?;
+    Ok(installed(VERSION, differs, name, files, &held, loaded))
 }
 
 /// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, each program from `/` as [`located`]

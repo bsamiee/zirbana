@@ -946,7 +946,7 @@ fn daemon_under_system_scope_is_planned_in_the_system_folders(#[case] system: Os
 )]
 // The engine's own jobs share the shorter prefix and are never removed by it (DESIGN [240]).
 #[case::own_guest_agent(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.lima.plist"], vec![])]
-#[case::own_tend_timer(Os::Linux, &["/home/dev/.config/systemd/user/zirbana.tend.timer", "/home/dev/.config/systemd/user/zirbana.tend.service"], vec![])]
+#[case::own_tend_timer(Os::Linux, &["/home/dev/.config/systemd/user/zirbana.tend.43e915c1557a.timer", "/home/dev/.config/systemd/user/zirbana.tend.43e915c1557a.service"], vec![])]
 #[case::another_backend(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.shop.local.old.plist"], vec![])]
 #[case::another_environment_of_its_backend(Os::Linux, &["/home/dev/.config/systemd/user/zirbana.tools.staging.old.service"], vec![])]
 // A prefix ends at its dot: `local-two` and `tools-x` begin with the text of `local` and `tools` alone.
@@ -988,7 +988,7 @@ fn loaded_job_whose_file_is_gone_is_removed_in_its_scope(#[case] system: Os, #[c
 
 #[rstest]
 // The engine's own jobs and other environments stay, whatever the supervisor lists (DESIGN [240]).
-#[case::own_job(&[("zirbana.lima", Scope::User), ("zirbana.tend", Scope::User)])]
+#[case::own_job(&[("zirbana.lima", Scope::User), ("zirbana.tend.43e915c1557a", Scope::User)])]
 #[case::another_environment(&[("zirbana.tools.staging.web", Scope::User)])]
 #[case::name_past_a_daemon_s(&[("zirbana.tools.local.web.service", Scope::User)])]
 fn loaded_name_outside_the_prefix_is_no_removal(#[case] listed: &[(&str, Scope)]) -> Result<(), Failure> {
@@ -1136,18 +1136,21 @@ fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[c
 /// The `tend` job of a scope on a Mac: a user's in its agents folder and both of its domains (DESIGN [251]), and the system's in its daemons
 /// folder and its domain, each running the own copy of its scope (DESIGN [205]).
 #[rstest]
-#[case::user_agent(Scope::User, "/Users/dev/Library/LaunchAgents/zirbana.tend.plist", &[])]
+#[case::user_agent(Scope::User, "/Users/dev/Library/LaunchAgents/zirbana.tend.785167436a92.plist", &[])]
 #[case::system_daemon(
     Scope::System,
-    "/Library/LaunchDaemons/zirbana.tend.plist",
+    "/Library/LaunchDaemons/zirbana.tend.44fc6530d01d.plist",
     &[
+        ("zirbana.tend.785167436a92", "zirbana.tend.44fc6530d01d"),
         ("\t\t<string>Aqua</string>\n\t\t<string>Background</string>\n", "\t\t<string>System</string>\n"),
         ("/Users/dev/.zirbana/engine/1.4.2/zirbana", "/var/lib/zirbana/engine/1.4.2/zirbana"),
     ]
 )]
 fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy(#[case] scope: Scope, #[case] path: &str, #[case] edits: &[(&str, &str)]) -> Result<(), Failure> {
-    /// The property list of `zirbana.tend` for engine 1.4.2 under `MAC_HOME`, written by hand in the form `plutil -convert xml1` writes: the own copy
-    /// and `tend` (DESIGN 08.4[07], [241]), at minutes 0, 15, 30, and 45 (DESIGN 08.5, [250]), in both domains of a user (DESIGN [251]), at low I/O priority
+    /// The property list of the timer of `MAC_HOME`'s folder for engine 1.4.2, its name ending in the first twelve hex digits of
+    /// `printf %s /Users/dev/.zirbana | shasum -a 256` and the system's in those of `/var/lib/zirbana`, written by hand in the form
+    /// `plutil -convert xml1` writes: the own copy, `tend`, and the home it sweeps (DESIGN 08.4[07], [241], [488]),
+    /// at minutes 0, 15, 30, and 45 (DESIGN 08.5, [250]), in both domains of a user (DESIGN [251]), at low I/O priority
     /// and `Nice` 1 as `com.apple.newsyslog` runs.
     const TEND_AGENT: &str = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -1155,7 +1158,7 @@ fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy(#[case] scope: Scope, 
         "<plist version=\"1.0\">\n",
         "<dict>\n",
         "\t<key>Label</key>\n",
-        "\t<string>zirbana.tend</string>\n",
+        "\t<string>zirbana.tend.785167436a92</string>\n",
         "\t<key>LimitLoadToSessionType</key>\n",
         "\t<array>\n",
         "\t\t<string>Aqua</string>\n",
@@ -1169,6 +1172,8 @@ fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy(#[case] scope: Scope, 
         "\t<array>\n",
         "\t\t<string>/Users/dev/.zirbana/engine/1.4.2/zirbana</string>\n",
         "\t\t<string>tend</string>\n",
+        "\t\t<string>--home</string>\n",
+        "\t\t<string>/Users/dev</string>\n",
         "\t</array>\n",
         "\t<key>StartCalendarInterval</key>\n",
         "\t<array>\n",
@@ -1192,21 +1197,31 @@ fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy(#[case] scope: Scope, 
     Scope::User,
     LINUX_HOME,
     "/home/dev/.config/systemd/user",
-    "[Service]\nType=oneshot\nExecStart=/home/dev/.zirbana/engine/1.4.2/zirbana tend\nNice=1\nIOSchedulingClass=idle\n"
+    "zirbana.tend.43e915c1557a",
+    "[Service]\nType=oneshot\nExecStart=/home/dev/.zirbana/engine/1.4.2/zirbana tend --home /home/dev\nNice=1\nIOSchedulingClass=idle\n"
 )]
 // A machine's baseline holds a system timer (DESIGN [251]), its own copy in `/var/lib/zirbana` (DESIGN [205]).
-#[case::system_timer_of_a_machine(Scope::System, LINUX_HOME, "/etc/systemd/system", "[Service]\nType=oneshot\nExecStart=/var/lib/zirbana/engine/1.4.2/zirbana tend\nNice=1\nIOSchedulingClass=idle\n")]
-// A home past the characters a unit writes bare is quoted as the program is, its `%` doubled and its `$` written once (DESIGN [384]).
+#[case::system_timer_of_a_machine(
+    Scope::System,
+    LINUX_HOME,
+    "/etc/systemd/system",
+    "zirbana.tend.44fc6530d01d",
+    "[Service]\nType=oneshot\nExecStart=/var/lib/zirbana/engine/1.4.2/zirbana tend --home /home/dev\nNice=1\nIOSchedulingClass=idle\n"
+)]
+// A home past the characters a unit writes bare is quoted as the program is, its `%` doubled, and its `$` written once in the program and doubled
+// in the argument that names the home (DESIGN [384]).
 #[case::home_needing_quotes(
     Scope::User,
     "/home/d $v%1",
     "/home/d $v%1/.config/systemd/user",
-    "[Service]\nType=oneshot\nExecStart=\"/home/d $v%%1/.zirbana/engine/1.4.2/zirbana\" tend\nNice=1\nIOSchedulingClass=idle\n"
+    "zirbana.tend.77dea9c45d77",
+    "[Service]\nType=oneshot\nExecStart=\"/home/d $v%%1/.zirbana/engine/1.4.2/zirbana\" tend --home \"/home/d $$v%%1\"\nNice=1\nIOSchedulingClass=idle\n"
 )]
-fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope, #[case] home: &str, #[case] folder: &str, #[case] service: &str) -> Result<(), Failure> {
+fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope, #[case] home: &str, #[case] folder: &str, #[case] name: &str, #[case] service: &str) -> Result<(), Failure> {
     let files = timer(Os::Linux, scope, Path::new(home), "1.4.2")?.into_iter().map(|(path, bytes)| Ok((path, sections(&String::from_utf8(bytes)?)))).collect::<Result<Vec<_>, Failure>>()?;
     let timer = sections("[Timer]\nOnCalendar=*:0/15\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n");
-    let want = [("zirbana.tend.service", sections(service)), ("zirbana.tend.timer", timer)].map(|(name, lines)| (Path::new(folder).join(name), lines));
+    // Each name ends in the first twelve hex digits of `printf %s <engine folder> | shasum -a 256` (DESIGN [488]).
+    let want = [("service", sections(service)), ("timer", timer)].map(|(extension, lines)| (Path::new(folder).join(format!("{name}.{extension}")), lines));
     assert_eq!(files, want, "DESIGN 08.5, [250], 08.4[07], [241]: engine 1.4.2 under {home}");
     Ok(())
 }

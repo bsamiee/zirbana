@@ -51,7 +51,7 @@ expression: members
   "zirbana-cli": {
     "dependencies": 31,
     "files": 8,
-    "lines": 1210,
+    "lines": 1212,
     "wide_lines": 53,
     "structs": 5,
     "enums": 6,
@@ -156,8 +156,8 @@ expression: members
   "zirbana-live-tests": {
     "dependencies": 31,
     "files": 25,
-    "lines": 6086,
-    "wide_lines": 428,
+    "lines": 6094,
+    "wide_lines": 429,
     "structs": 29,
     "enums": 18,
     "variants": 99,
@@ -171,14 +171,14 @@ expression: members
   "zirbana-planner": {
     "dependencies": 19,
     "files": 13,
-    "lines": 2269,
-    "wide_lines": 74,
+    "lines": 2278,
+    "wide_lines": 76,
     "structs": 20,
     "enums": 22,
     "variants": 99,
     "traits": 0,
     "aliases": 0,
-    "functions": 84,
+    "functions": 85,
     "long_functions": 1,
     "long_files": 1,
     "public": 156
@@ -231,8 +231,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 28,
     "files": 25,
-    "lines": 12474,
-    "wide_lines": 881,
+    "lines": 12489,
+    "wide_lines": 880,
     "structs": 6,
     "enums": 13,
     "variants": 65,

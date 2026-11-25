@@ -17,7 +17,7 @@ use zirbana_resolver::{Form, Placed, Placement, Resources, Run};
 
 use crate::docker::{self, Steps};
 use crate::guest::Guest;
-use crate::supervisor::{self, TEND, own};
+use crate::supervisor;
 
 /// One plan of one environment, as `plan` prints it and `apply` carries it out.
 #[derive(Debug)]
@@ -43,11 +43,11 @@ pub struct Install {
 
 /// The install of the engine of `version`, from what a driver read of this computer.
 ///
-/// It takes whether the copy differs, the files `timer` renders, the bytes a driver read at those paths, and whether the timer is loaded, none
+/// It takes whether the copy differs, the timer's name as `tend` gives it, the files `timer` renders, the bytes a driver read at those paths, and whether the timer is loaded, none
 /// where no supervisor of its scope runs. The timer is then loaded where it is not, reloaded where it is and a file differs, written alone where a
 /// file differs and no supervisor runs to load it, as on a Linux computer with no user manager (open row 195), and left as it is otherwise.
 #[must_use]
-pub fn installed(version: &str, differs: bool, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: Option<bool>) -> Install {
+pub fn installed(version: &str, differs: bool, name: String, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: Option<bool>) -> Install {
     let differ = timer.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
     let act = match (loaded, differ) {
         (Some(false), _) => supervisor::Act::Load(timer),
@@ -55,7 +55,7 @@ pub fn installed(version: &str, differs: bool, timer: BTreeMap<PathBuf, Vec<u8>>
         (None, true) => supervisor::Act::Write(timer),
         (Some(true) | None, false) => supervisor::Act::Unchanged,
     };
-    Install { version: version.to_owned(), differs, timer: supervisor::Change { name: own(TEND), scope: Scope::User, act, upload: None } }
+    Install { version: version.to_owned(), differs, timer: supervisor::Change { name, scope: Scope::User, act, upload: None } }
 }
 
 /// What a row names.

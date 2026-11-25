@@ -104,14 +104,14 @@ pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
 
 /// The job `name` of the `tend` timer: `program` with `tend` at minutes 0, 15, 30, and 45 of each hour (decision 250), at low I/O priority and
 /// `Nice` 1, as `com.apple.newsyslog` states beside its own `StartCalendarInterval`.
-pub(super) fn timer(name: &str, scope: Scope, program: &str) -> io::Result<Vec<u8>> {
+pub(super) fn timer(name: &str, scope: Scope, program: &str, home: &str) -> io::Result<Vec<u8>> {
     let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute", Value::Integer(minute))])));
     plist(BTreeMap::from([
         ("Label", Value::String(name)),
         ("LimitLoadToSessionType", sessions(scope)),
         ("LowPriorityIO", Value::Bool(true)),
         ("Nice", Value::Integer(1)),
-        ("ProgramArguments", Value::Array(vec![Value::String(program), Value::String("tend")])),
+        ("ProgramArguments", Value::Array([program, "tend", "--home", home].map(Value::String).into())),
         ("StartCalendarInterval", Value::Array(minutes.collect())),
     ]))
 }
