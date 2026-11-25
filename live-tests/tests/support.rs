@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_document::{Daemon, Scope, decoded};
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::supervisor::observed_status;
+use zirbana_drivers::supervisor::{On, observed_status};
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::Os;
@@ -124,13 +124,13 @@ pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daem
 /// The first status of the job `name` under `scope` that `holds` accepts, read once a second for at most ten seconds, or a failure naming the
 /// last one read.
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut last = observed_status(system, scope, name).await.map_err(io::Error::other)?;
+    let mut last = observed_status(On::Here, system, scope, name).await.map_err(io::Error::other)?;
     for _ in 0..10 {
         if holds(&last) {
             return Ok(last);
         }
         time::sleep(Duration::from_secs(1)).await;
-        last = observed_status(system, scope, name).await.map_err(io::Error::other)?;
+        last = observed_status(On::Here, system, scope, name).await.map_err(io::Error::other)?;
     }
     if holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }

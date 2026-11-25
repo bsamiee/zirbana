@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_document::{DockerStart, Scope};
 use zirbana_drivers::docker::{changed, guest};
-use zirbana_drivers::supervisor;
+use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::tend::copied;
 use zirbana_executor::applied;
 use zirbana_planner::access::endpoint;
@@ -57,7 +57,7 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
                 let changing = needed.as_ref().filter(|needed| !matches!(needed, Guest::Made { running: true, edits: None }));
                 if changing.is_some() && sizes.start == Some(DockerStart::Login) {
                     let name = own(agent(&host.home.home).map_err(|source| EngineError::Io { operation: Operation::Render, source })?.id.name.as_ref());
-                    supervisor::changed(SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None }).await?;
+                    supervisor::changed(On::Here, SYSTEM, &host.home.home, &Change { name, scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None }).await?;
                 }
                 if let Some(changing) = changing {
                     let unread = |source| EngineError::System { operation: Operation::Memory, source };
@@ -91,14 +91,14 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         if differs {
             copied(&std::env::current_exe()?, &kept(Scope::User, &host.home.home, Own::Engine { version: &version })).await?;
         }
-        supervisor::changed(SYSTEM, &host.home.home, &timer).await?;
+        supervisor::changed(On::Here, SYSTEM, &host.home.home, &timer).await?;
         tracing::info!(version, "installed the engine's own copy and its timer");
         if let (Some(docker), Some(containers)) = (&docker, containers) {
             applied(async |change| Box::pin(changed(docker, change)).await, bound, containers).await.map_err(EngineError::Docker)?;
             tracing::info!(bound, "carried out the containers' steps");
         }
         for change in &daemons {
-            supervisor::changed(SYSTEM, &host.home.home, change).await?;
+            supervisor::changed(On::Here, SYSTEM, &host.home.home, change).await?;
             // A daemon the engine loaded is ready once its probe passes (decision 225).
             match &change.act {
                 Act::Load(_) | Act::Reload(_) => supervisor::answered(&change.name, probes.get(&change.name)).await?,

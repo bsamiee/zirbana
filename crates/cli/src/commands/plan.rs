@@ -22,8 +22,8 @@ use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Sc
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::secrets::downloaded;
-use zirbana_drivers::supervisor::{self, timed};
-use zirbana_drivers::tend::{contents, current};
+use zirbana_drivers::supervisor::{self, On, contents, timed};
+use zirbana_drivers::tend::current;
 use zirbana_planner::access::endpoint;
 use zirbana_planner::docker::{Steps, carried, planned, wanted};
 use zirbana_planner::guest::{Guest, agent};
@@ -165,10 +165,10 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     let home = &host.home.home;
     let differs = !current(&env::current_exe()?, &kept(Scope::User, home, Own::Engine { version: VERSION })).await?;
     let files = timer(SYSTEM, Scope::User, home, VERSION).map_err(|source| EngineError::Io { operation: Operation::Render, source })?;
-    let held = contents(files.keys().map(PathBuf::as_path)).await?;
+    let held = contents(On::Here, files.keys().map(PathBuf::as_path)).await?;
     let name = tend(Scope::User, home);
-    let loaded = timed(SYSTEM, Scope::User, &name).await?;
-    Ok(installed(VERSION, differs, name, files, &held, loaded))
+    let loaded = timed(On::Here, SYSTEM, Scope::User, &name).await?;
+    Ok(installed(VERSION, differs, Scope::User, name, files, &held, loaded))
 }
 
 /// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, each program from `/` as [`located`]
@@ -176,13 +176,13 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
 /// states `start: 'login'` (decision 209).
 pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daemons: Vec<Daemon<Keep, Scope>>) -> Result<Vec<Change>, EngineError> {
     let render = |source| EngineError::Io { operation: Operation::Render, source };
-    let (held, loaded) = supervisor::observed(SYSTEM, &host.home.home, &document.backend, local, &daemons).await?;
+    let (held, loaded) = supervisor::observed(On::Here, SYSTEM, &host.home.home, &document.backend, local, &daemons).await?;
     let mut changes = zirbana_planner::supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, &daemons, &held, &loaded).map_err(render)?;
     if matches!(SYSTEM, Os::Macos) {
         let daemon = agent(&host.home.home).map_err(render)?;
         let name = own(daemon.id.name.as_ref());
-        let written = contents([zirbana_planner::supervisor::folder(SYSTEM, Scope::User, &host.home.home).join(format!("{name}.plist")).as_path()]).await?;
-        let running = match supervisor::observed_status(SYSTEM, Scope::User, &name).await? {
+        let written = contents(On::Here, [zirbana_planner::supervisor::folder(SYSTEM, Scope::User, &host.home.home).join(format!("{name}.plist")).as_path()]).await?;
+        let running = match supervisor::observed_status(On::Here, SYSTEM, Scope::User, &name).await? {
             Status::Unloaded => BTreeMap::new(),
             status @ (Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ }) => BTreeMap::from([((name, Scope::User), status)]),
         };

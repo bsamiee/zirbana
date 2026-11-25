@@ -36,8 +36,8 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_document::{Scope, decoded};
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::supervisor::{changed, timed};
-use zirbana_drivers::tend::{contents, copied, current};
+use zirbana_drivers::supervisor::{On, changed, contents, timed};
+use zirbana_drivers::tend::{copied, current};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{DEADLINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
@@ -189,8 +189,8 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let install = async || {
             let differs = !current(engine.as_std_path(), &copy).await?;
             let name = tend(Scope::User, path);
-            let loaded = timed(Os::Macos, Scope::User, &name).await?;
-            Ok::<_, Untried>(installed(VERSION, differs, name, files.clone(), &contents(files.keys().map(PathBuf::as_path)).await?, loaded))
+            let loaded = timed(On::Here, Os::Macos, Scope::User, &name).await?;
+            Ok::<_, Untried>(installed(VERSION, differs, Scope::User, name, files.clone(), &contents(On::Here, files.keys().map(PathBuf::as_path)).await?, loaded))
         };
         let first = install().await?;
         copied(engine.as_std_path(), &copy).await?;
@@ -213,7 +213,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             daemon,
             path,
         )?;
-        changed(Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None }).await?;
+        changed(On::Here, Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None }).await?;
         let log = kept(Scope::User, path, Own::Log { name: WRITER });
         let started = Instant::now();
         // The log is absent until the daemon's first line.
@@ -229,7 +229,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let bytes = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
         let trial = String::from_utf8(bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(Scope::User, path)), &format!("<string>{LABEL}</string>"));
         let job = BTreeMap::from([(kept(Scope::User, path, Own::Job { name: LABEL }), trial.into_bytes())]);
-        changed(Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None }).await?;
+        changed(On::Here, Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
         // The run has ended once its job holds no process and either the expired container is gone or the run failed, read each half second for a

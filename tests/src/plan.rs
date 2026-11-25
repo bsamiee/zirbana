@@ -6,7 +6,7 @@
 //!   }`: what one `plan` or `apply` of `local` does, in the order `apply` carries it out, its guest on a Mac alone with each container its
 //!   planned restart stops (decision [515]), and its containers none while Docker does not answer, implementing `Display` and
 //!   `serde::Serialize`
-//! - `Install { version, differs, timer }` and `installed(version, differs, name, timer, held, loaded)`: the engine's own copy of `version`, written
+//! - `Install { version, differs, timer }` and `installed(version, differs, scope, name, timer, held, loaded)`: the engine's own copy of `version`, written
 //!   where the copy on disk holds other bytes than the running engine, then the change of the `tend` timer, from the files `timer` renders, the
 //!   bytes the driver read at those paths, and whether the timer is loaded, none where no supervisor of its scope runs (decision [488])
 //! - `Plan::Placed(Placement)`: a named environment as `zirbana_resolver::placed` places it, each thing on its machines or at its vendor's form
@@ -210,7 +210,7 @@ fn engine_installs_its_copy_where_it_differs_and_its_timer_where_its_files_diffe
     #[case] loaded: Option<bool>,
     #[case] act: supervisor::Act,
 ) {
-    let install = installed("1.4.2", differs, "zirbana.tend".to_owned(), timer_files(b"[Timer]\n"), &held, loaded);
+    let install = installed("1.4.2", differs, Scope::User, "zirbana.tend".to_owned(), timer_files(b"[Timer]\n"), &held, loaded);
     assert_eq!(
         install,
         Install { version: "1.4.2".to_owned(), differs, timer: change("zirbana.tend", Scope::User, act) },

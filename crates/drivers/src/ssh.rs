@@ -21,6 +21,7 @@ use russh::client::{self, AuthResult, ChannelOpenHandle, Handle, Msg, Session};
 use russh::keys::ssh_key::Fingerprint;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelStream, Sig};
+use tokio::io::AsyncRead;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time;
@@ -72,17 +73,21 @@ pub enum Failed {
 /// How long a connection may take to answer.
 const CONNECT: Duration = Duration::from_secs(30);
 
-/// One authenticated connection to a machine, cloned by each task that opens a channel on it.
+/// One authenticated connection to a machine, cloned by each task that opens a channel on it, with the user it logged in as and the keys that
+/// connect it again.
 #[derive(Clone)]
 pub struct Machine {
-    host: Arc<str>,
+    pub(crate) host: Arc<str>,
+    pub(crate) user: Arc<str>,
+    key: Arc<PrivateKey>,
+    kept: PublicKey,
     handle: Arc<Handle<Remote>>,
     forwards: Arc<Mutex<BTreeMap<u32, SocketAddr>>>,
 }
 
 /// A connection is its machine's host to a reader, since `russh` writes no `Debug` of its handle.
 impl fmt::Debug for Machine {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("Machine").field("host", &self.host).finish_non_exhaustive() }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("Machine").field("host", &self.host).field("user", &self.user).finish_non_exhaustive() }
 }
 
 /// The machine's end of a connection: the host key it must present, and where each port it forwards back carries a connection to.
@@ -141,15 +146,22 @@ impl client::Handler for Remote {
 
 /// One connection to the machine `ssh` states, expecting `host_key`, authenticated by `key` (gap 04.3 row 04).
 pub async fn connected(ssh: &Ssh, key: Arc<PrivateKey>, host_key: PublicKey) -> Result<Machine, MachineError> {
+    connecting(ssh.host.as_ref().into(), ssh.user.as_deref().unwrap_or("root").into(), key, host_key).await
+}
+
+/// A new connection to the machine of `machine` as its user by its keys, which holds the groups that user holds now, as a login takes them
+/// (`docs/DESIGN.md` section 07.1).
+pub async fn again(machine: &Machine) -> Result<Machine, MachineError> { connecting(Arc::clone(&machine.host), Arc::clone(&machine.user), Arc::clone(&machine.key), machine.kept.clone()).await }
+
+async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: PublicKey) -> Result<Machine, MachineError> {
     let config = client::Config { keepalive_interval: Some(Duration::from_secs(15)), keepalive_max: 3, ..client::Config::default() };
-    let (host, user) = (Arc::<str>::from(ssh.host.as_ref()), ssh.user.as_deref().unwrap_or("root"));
     let forwards = Arc::<Mutex<BTreeMap<u32, SocketAddr>>>::default();
-    let remote = Remote { host: Arc::clone(&host), kept: host_key, forwards: Arc::clone(&forwards), relays: JoinSet::new() };
+    let remote = Remote { host: Arc::clone(&host), kept: kept.clone(), forwards: Arc::clone(&forwards), relays: JoinSet::new() };
     let connecting = time::timeout(CONNECT, client::connect(Arc::new(config), (&*host, 22), remote)).await;
     let mut handle = connecting.map_err(|_elapsed| MachineError::Refused { host: host.to_string(), step: Step::Connect })??;
-    match handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, None)).await? {
-        AuthResult::Success => Ok(Machine { host, handle: Arc::new(handle), forwards }),
-        AuthResult::Failure { remaining_methods: _, partial_success: _ } => Err(MachineError::Refused { host: host.to_string(), step: Step::Key { user: user.to_owned() } }),
+    match handle.authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(Arc::clone(&key), None)).await? {
+        AuthResult::Success => Ok(Machine { host, user, key, kept, handle: Arc::new(handle), forwards }),
+        AuthResult::Failure { remaining_methods: _, partial_success: _ } => Err(MachineError::Refused { host: host.to_string(), step: Step::Key { user: user.to_string() } }),
     }
 }
 
@@ -161,8 +173,8 @@ pub struct Ran {
     pub status: u32,
 }
 
-/// Runs `command` through the user's shell on an exec channel of its own, `input` on its standard input, which ends after it.
-pub async fn ran(machine: &Machine, command: &str, input: &[u8]) -> Result<Ran, MachineError> {
+/// Runs `command` through the user's shell on an exec channel of its own, `input` streamed on its standard input, which ends after it.
+pub async fn ran(machine: &Machine, command: &str, input: impl AsyncRead + Unpin) -> Result<Ran, MachineError> {
     let mut channel = machine.handle.channel_open_session().await?;
     channel.exec(true, command).await?;
     channel.data(input).await?;
@@ -186,17 +198,24 @@ pub async fn ran(machine: &Machine, command: &str, input: &[u8]) -> Result<Ran, 
     }
 }
 
-/// Writes `bytes` at `path` on a machine with `mode` and `owner`, beside it first and then renamed over it.
+/// Writes what `bytes` streams at `path` on a machine with `mode` and `owner`, beside it first and then renamed over it.
 ///
 /// A reader sees the whole file or none, and one command line serves `root` and a user with passwordless sudo alike (drafted decision new-9
 /// of `docs/research/phase-07-plan.md` section 09).
-pub async fn written(machine: &Machine, path: &str, mode: u32, owner: &str, bytes: &[u8]) -> Result<(), MachineError> {
+pub async fn written(machine: &Machine, path: &str, mode: u32, owner: &str, bytes: impl AsyncRead + Unpin) -> Result<(), MachineError> {
     let staged = format!("{path}.tmp");
     let install = shlex::try_join(["sudo", "-n", "install", "-D", "-m", &format!("{mode:04o}"), "-o", owner, "/dev/stdin", &staged])?;
     let command = format!("{install} && {}", shlex::try_join(["sudo", "-n", "mv", "-f", &staged, path])?);
-    let Ran { out: _, err, status } = ran(machine, &command, bytes).await?;
-    let failed = || MachineError::Command { host: machine.host.to_string(), command, failed: Failed::Exited { status, err: String::from_utf8_lossy(&err).into_owned() } };
-    (status == 0).ok_or_else(failed)
+    succeeded(machine, &command, ran(machine, &command, bytes).await?).map(drop)
+}
+
+/// What `command` wrote on a machine, where it exited 0, or its failure naming it.
+pub(crate) fn succeeded(machine: &Machine, command: &str, ran: Ran) -> Result<Ran, MachineError> {
+    if ran.status == 0 {
+        return Ok(ran);
+    }
+    let failed = Failed::Exited { status: ran.status, err: String::from_utf8_lossy(&ran.err).into_owned() };
+    Err(MachineError::Command { host: machine.host.to_string(), command: command.to_owned(), failed })
 }
 
 /// Forwards a port the machine's SSH server binds on its loopback to `local` on this computer, and answers that port.

@@ -29,6 +29,12 @@ slow-timeout = { period = "120s", terminate-after = 10 } # The guest case took 5
 test-group   = "lima"
 
 [[profile.live.overrides]]
+filter         = "test(/^baseline_converges::/)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # The stand-in's guest boots and installs Docker by its script and Git, and twenty minutes leave room for a cold image
+success-output = "immediate"                               # The case writes each step it reached
+test-group     = "lima"
+
+[[profile.live.overrides]]
 filter         = "test(/^bases_build_an_app::/)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # Each case pulls its base's images and builds an app from nothing, the .NET SDK's restore and self-contained publish the longest
 

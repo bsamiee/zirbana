@@ -19,6 +19,7 @@ jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 quick-xml.workspace = true
 secrecy.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true

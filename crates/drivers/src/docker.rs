@@ -36,7 +36,7 @@ use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
 use crate::fetch::Unfetched;
-use crate::ssh::{self, Machine};
+use crate::ssh::{self, Machine, MachineError};
 
 pub mod deadline;
 pub mod guest;
@@ -94,7 +94,14 @@ pub enum DriverError {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
+    Machine(Box<MachineError>),
+    #[error(transparent)]
     Docker(Error),
+}
+
+/// A machine's failure, boxed, since it holds the command it ran and both of its streams' text.
+impl From<MachineError> for DriverError {
+    fn from(value: MachineError) -> Self { Self::Machine(Box::new(value)) }
 }
 
 /// The engine's transport names `bollard`'s one version on every request, which an older daemon's refusal names.

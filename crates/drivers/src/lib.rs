@@ -4,6 +4,7 @@
 pub mod docker;
 pub mod fetch;
 pub mod git;
+pub mod machine;
 pub mod postgres;
 pub mod procedure;
 pub mod seaweedfs;

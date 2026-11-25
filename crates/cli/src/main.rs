@@ -24,6 +24,7 @@ use tracing_subscriber::filter::ParseError;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::guest::Unmet;
 use zirbana_drivers::secrets::Unread;
+use zirbana_drivers::ssh::{MachineError, Step};
 use zirbana_drivers::supervisor::JobError;
 use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::HeldError;
@@ -213,6 +214,12 @@ impl From<DriverError> for EngineError {
 
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
+        // The status of a failure of a machine's SSH server or of a command run there.
+        let machine = |error: &MachineError| match error {
+            MachineError::HostKey { host: _, kept: _, presented: _ } | MachineError::Refused { host: _, step: Step::Key { user: _ } } => Self::NoPerm,
+            MachineError::Refused { host: _, step: Step::Connect | Step::Forward } | MachineError::Command { host: _, command: _, failed: _ } | MachineError::Ssh(_) => Self::Unavailable,
+            MachineError::Quote(_) => Self::Software,
+        };
         // The status of a failure of Docker or of a container on it.
         let docker = |error: &DriverError| match error {
             DriverError::Outdated { message: _ }
@@ -230,6 +237,7 @@ impl From<EngineError> for ExitCode {
             DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Renewal(_) | DriverError::Unreproduced { built: _, pinned: _ } => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
+            DriverError::Machine(error) => machine(error),
         };
         match value {
             EngineError::Io {
@@ -274,6 +282,7 @@ impl From<EngineError> for ExitCode {
                 JobError::Run { command: _, source } | JobError::File(source) => source.into(),
                 JobError::Failed { command: _, output: _ } | JobError::Unready { name: _, port: _, within: _, answer: _, source: _ } => Self::Unavailable,
                 JobError::Status(_) => Self::Protocol,
+                JobError::Machine(error) => machine(&error),
             },
             EngineError::Held(_) => Self::CantCreat,
             EngineError::Secrets(error) => match error {

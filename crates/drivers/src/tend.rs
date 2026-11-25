@@ -186,20 +186,6 @@ pub async fn copied(engine: &Path, copy: &Path) -> io::Result<()> {
     written.await.map_err(io::Error::from)?
 }
 
-/// The bytes of each of these files that exists, by its path.
-pub async fn contents(paths: impl IntoIterator<Item = &Path>) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    let mut held = BTreeMap::new();
-    for path in paths {
-        match fs_err::tokio::read(path).await {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => (),
-            bytes => {
-                held.insert(path.to_owned(), bytes?);
-            }
-        }
-    }
-    Ok(held)
-}
-
 /// Runs `removal` on each item, at most `bound` at once, joining every failure.
 async fn each(items: BTreeSet<String>, bound: NonZero<usize>, removal: impl AsyncFn(String) -> Result<(), DriverError>) -> Result<(), NEVec<DriverError>> {
     let failed = stream::iter(items).map(|item| removal(item)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).collect().await;

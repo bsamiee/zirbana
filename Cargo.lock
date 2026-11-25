@@ -5557,6 +5557,7 @@ dependencies = [
  "nonempty-collections",
  "quick-xml",
  "secrecy",
+ "semver",
  "serde",
  "serde_jcs",
  "serde_json",

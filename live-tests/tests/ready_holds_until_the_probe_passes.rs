@@ -154,6 +154,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         | DriverError::Refused { socket: _, source: _ }
         | DriverError::Nameless { uid: _ }
         | DriverError::Io(_)
+        | DriverError::Machine(_)
         | DriverError::Docker(_)) => Err(error.into()),
     }
 }

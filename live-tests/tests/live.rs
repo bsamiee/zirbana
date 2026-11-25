@@ -7,6 +7,7 @@
 #![feature(exit_status_error)]
 
 mod apply_brings_docker_to_local;
+mod baseline_converges;
 mod bases_build_an_app;
 mod bucket_lock_refuses_a_second_holder;
 mod docker_answers_at_the_named_version;

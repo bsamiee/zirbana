@@ -25,7 +25,7 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::supervisor::observed_status;
+use zirbana_drivers::supervisor::{On, observed_status};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::supervisor::Status;
 use zirbana_types::Os;
@@ -109,7 +109,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     // The container's id and whether it runs, and the daemon's status.
     let held = async || {
         let inspected = reached(&socket).map_err(io::Error::other)?.inspect_container(CONTAINER, None).await.map_err(io::Error::other)?;
-        let status = observed_status(Os::Macos, Scope::User, DAEMON).await.map_err(io::Error::other)?;
+        let status = observed_status(On::Here, Os::Macos, Scope::User, DAEMON).await.map_err(io::Error::other)?;
         io::Result::Ok((inspected.id, inspected.state.and_then(|state| state.running), status))
     };
 

@@ -5,6 +5,7 @@ pub mod access;
 pub mod deadline;
 pub mod docker;
 pub mod guest;
+pub mod machine;
 pub mod plan;
 mod probe;
 pub mod secrets;

@@ -166,6 +166,10 @@ sysinfo         = { version = "0.40.4", default-features = false, features = ["s
 tracing            = { version = "0.1.44", default-features = false }                                   # Events of the engine's commands and drivers, each with its level and fields
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] } # Events written to stderr past the level of `-v` and `-q`, or the directives of `ZIRBANA_LOG`
 
+# --- [VERSIONS]
+
+semver = { version = "1.0.28", default-features = false } # Order of Docker's releases, so a machine's newer release stays where the baseline installs an older one at its pin
+
 # --- [SHELL]
 shlex = { version = "2.0.1", default-features = false, features = ["std"] } # Words quoted for a POSIX shell, the line `sg -c` hands to `/bin/sh -c`
 

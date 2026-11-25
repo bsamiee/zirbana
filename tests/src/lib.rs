@@ -13,6 +13,7 @@ mod environments;
 mod executor;
 mod guest;
 mod local;
+mod machine;
 mod members;
 mod metrics;
 mod parts;

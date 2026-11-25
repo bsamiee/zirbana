@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zirbana_document::Scope;
-use zirbana_drivers::supervisor::{changed, found};
+use zirbana_drivers::supervisor::{On, changed, found};
 use zirbana_planner::supervisor::{Act, Change, files, prefixed, tend, timer};
 use zirbana_types::{Name, Os};
 
@@ -63,7 +63,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let timed = tend(Scope::User, path);
     let writes = [(timed.as_str(), timer(Os::Linux, Scope::User, path, "1.4.2")?), ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path)?)];
     for (name, files) in &writes {
-        changed(Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None }).await.map_err(io::Error::other)?;
+        changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None }).await.map_err(io::Error::other)?;
     }
     // Each entry of the three folders the writes reach, by its path, with its mode, a folder not made failing the reading.
     let folders = [".config/systemd/user", ".zirbana/daemons", ".zirbana/logs"].map(|folder| path.join(folder));
@@ -79,7 +79,9 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
         assert_eq!(&fs_err::tokio::read(file).await?, bytes, "the written bytes of {}", file.display());
     }
     for (name, files) in &writes {
-        changed(Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None }).await.map_err(io::Error::other)?;
+        changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None })
+            .await
+            .map_err(io::Error::other)?;
     }
     assert_eq!(tokio::task::spawn_blocking(listed).await.map_err(io::Error::from)??, BTreeMap::new(), "a removal removes each file it names");
     Ok(())
