@@ -617,3 +617,53 @@ fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] argumen
     assert_named_in_order(&stderr, named);
     Ok(())
 }
+
+// --- [RESOURCES]
+
+/// A backend of one TypeScript app with a database, a secret, and a plain setting, its folder `apps/shop` (`SHAPE.md` section 03.3).
+const SHOP: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:shop", source: { node: { folder: "./apps/shop" } },
+    needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
+
+/// `SHAPE.md` sections 04 and 05.1, decision 471: a command that starts from the definition writes each app's file where the app's configs place
+/// it, in a folder that ignores itself, naming one variable per property of each need and one per setting, and a second run writes nothing.
+#[test]
+fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_place_it() -> io::Result<()> {
+    let root = folder(&[("backend.ts", SHOP)])?;
+    fs_err::create_dir_all(root.path().join("apps/shop"))?;
+    fs_err::write(root.path().join("apps/shop/tsconfig.json"), r#"{ "compilerOptions": { "rootDir": "src" } } // the app's own"#)?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    let within = root.path().join("apps/shop/src/zirbana");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    let file = fs_err::read_to_string(within.join("resources.ts"))?;
+    // Each property of a `postgres` request and each setting, as SHAPE 05.1 names its variable, and the request in its document form.
+    let named =
+        ["ZIRBANA_DB_HOST", "ZIRBANA_DB_PORT", "ZIRBANA_DB_USER", "ZIRBANA_DB_PASSWORD", "ZIRBANA_DB_DATABASE", "ZIRBANA_DB_URL", "ZIRBANA_DB_POOL_URL", "ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY"];
+    let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
+    assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
+    assert!(file.contains(r#"{"postgres":{"extensions":["vector"]}}"#), "decision 471: the request of `db` in its document form, which a fixture takes, in {file}");
+    let written = fs_err::metadata(within.join("resources.ts"))?.modified()?;
+    let again = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(again.status), Ok(ExitCode::Ok), "a second emit: {}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(fs_err::metadata(within.join("resources.ts"))?.modified()?, written, "a file whose bytes hold is not written again");
+    Ok(())
+}
+
+/// A config the writer cannot place the file under ends the command as a refused input, naming the app and the config (decision 344), and an app
+/// whose folder this directory lacks takes no file and stops no command.
+#[rstest]
+#[case::config_extending_a_package(Some(r#"{ "extends": "@tsconfig/node26/tsconfig.json" }"#), ExitCode::DataErr, &["app `shop`", "@tsconfig/node26/tsconfig.json"])]
+#[case::no_folder_of_the_app(None, ExitCode::Ok, &[])]
+fn app_file_is_refused_by_its_config_and_left_out_with_no_folder(#[case] config: Option<&str>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
+    let root = folder(&[("backend.ts", SHOP)])?;
+    if let Some(config) = config {
+        fs_err::create_dir_all(root.path().join("apps/shop"))?;
+        fs_err::write(root.path().join("apps/shop/tsconfig.json"), config)?;
+    }
+    let output = engine(root.path(), &["emit"])?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(status), "emit: {stderr}");
+    assert_named_in_order(&stderr, named);
+    assert!(!fs_err::exists(root.path().join("apps/shop/zirbana"))? && !fs_err::exists(root.path().join("apps/shop/src"))?, "no file is written");
+    Ok(())
+}

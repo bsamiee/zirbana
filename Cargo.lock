@@ -3129,6 +3129,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zirbana-catalog",
+ "zirbana-codegen",
  "zirbana-document",
  "zirbana-drivers",
  "zirbana-executor",

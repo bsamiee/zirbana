@@ -28,6 +28,7 @@ use zirbana_planner::guest::Unplanned;
 use zirbana_types::Name;
 
 mod commands;
+mod resources;
 
 /// Makes real systems match a backend's definition, and keeps them matched.
 #[derive(Debug, Parser)]
@@ -178,6 +179,9 @@ enum EngineError {
     Deadline(#[from] jiff::Error),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
+    /// An app's file of its resources, whose folder its own configs give.
+    #[error("could not place the file app `{app}` reads its resources through")]
+    Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("another session process holds `{}`", lock.display())]
     Locked { lock: PathBuf },
     #[error("the session process sent a line past the limit or none")]
@@ -238,7 +242,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Definitions([(_, false), (_, false)]) => Self::NoInput,
             EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) | EngineError::Unplanned(Unplanned::Home { home: _, bytes: _, longest: _ }) =>
                 Self::Config,
-            EngineError::Refused { source: _, written: _ } => Self::DataErr,
+            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
             EngineError::Decode { operation: _, source: _ }
             | EngineError::Unplanned(Unplanned::Listed(_))

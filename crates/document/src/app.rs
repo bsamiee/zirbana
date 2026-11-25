@@ -14,7 +14,7 @@ use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
-use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
+use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, Property, interface};
 use zirbana_types::{By, Days, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Origin, Owner, Refusal, Rule, Subject, Tagged, grouped, repeated};
 
 use crate::document::duplicates;
@@ -306,6 +306,24 @@ impl<'de> Tagged<'de> for Setting {
     }
 }
 
+/// The variable a key of an app's `needs` or `settings` gives its code (decision 45, `SHAPE.md` section 05.1).
+///
+/// It is `ZIRBANA_` and the key in upper case with an underscore at each word boundary, which each property of a need follows.
+#[must_use]
+pub fn variable(key: &Key) -> String { format!("ZIRBANA_{}", AsShoutySnakeCase(key.as_ref())) }
+
+/// What each key of an app's `needs` gives its code, which the binary hands each language's writer of the app's file (decision 471).
+///
+/// Each key comes with the category its request asks of, the member its category's share sits on, and each property it gives with the variable
+/// holding it.
+pub fn given(app: &App) -> impl Iterator<Item = (&Key, Category, zirbana_catalog::Member, Vec<(Property, String)>)> {
+    app.needs.iter().map(|(key, request)| {
+        let (category, need) = (Category::from(request), variable(key));
+        let stated = interface(category);
+        (key, category, stated.instance.1, stated.properties.iter().map(|property| (*property, format!("{need}_{property}"))).collect())
+    })
+}
+
 /// Each rule across the fields of `apps` it breaks: an identity declared twice, keys of one app that yield one variable, a key under both `needs`
 /// and `settings`, keys of one app equal but for case, a variable of a build that names no setting of its app or names a secret, and a named queue
 /// stated with two retentions, by each key that states it.
@@ -314,12 +332,8 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         let thing = move || Subject::Thing { kind: Kind::App, name: app.id.name.clone() };
         let owner = move |key: &Key| Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() });
         let variable = move |name| Subject::Variable { app: app.id.clone(), name };
-        let named = |key: &Key| format!("ZIRBANA_{}", AsShoutySnakeCase(key.as_ref()));
-        let needs = app.needs.iter().flat_map(|(key, request)| {
-            let need = named(key);
-            interface(Category::from(request)).properties.iter().map(move |property| (format!("{need}_{property}"), key))
-        });
-        let yielded = needs.chain(app.settings.keys().map(|key| (named(key), key)));
+        let needs = given(app).flat_map(|(key, _, _, variables)| variables.into_iter().map(move |(_, name)| (name, key)));
+        let yielded = needs.chain(app.settings.keys().map(|key| (self::variable(key), key)));
         let shared = repeated(yielded.map(|(name, key)| (name, owner(key)))).into_iter().map(move |(name, by)| Refusal::Duplicate { subject: variable(name), by });
         let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Duplicate { subject: owner(key), by: NEBTreeSet::new(thing()) });
         // Keys equal but for case, whose shares take one spelling in lower case (decisions 271 and 272), each named by the first of them.

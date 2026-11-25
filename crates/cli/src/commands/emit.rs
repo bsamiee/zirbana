@@ -158,6 +158,7 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
         }
         DocumentError::Rules(refusals) => written.refused(refusals),
     })?;
+    crate::resources::kept(&decoded, &written.bytes)?;
     Ok((written, decoded))
 }
 
