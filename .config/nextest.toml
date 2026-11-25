@@ -50,7 +50,7 @@ success-output = "immediate"                               # The case writes eac
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants)"
+filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | binary_id(zirbana-live-tests::shares_of_valkey_and_seaweedfs)"
 test-group = "sweep"
 
 [[profile.live.overrides]]

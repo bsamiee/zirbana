@@ -109,14 +109,17 @@ pub enum Kind {
 
 /// A secret an instance's containers read, which the engine generates once and the store keeps under its word, the one word of it the catalog
 /// and the store agree on (decisions 266, 286, and 455).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Its words also name the two halves of a bucket share's key in its record (decision 537).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
+#[display(rename_all = "kebab-case")]
 pub enum Generated {
     /// Password of the instance's superuser or admin user.
     Password,
-    /// Key id of SeaweedFS's admin identity.
+    /// Key id of SeaweedFS's admin identity, or of a bucket share's.
     AccessKeyId,
-    /// Secret of SeaweedFS's admin identity.
+    /// Secret of SeaweedFS's admin identity, or of a bucket share's.
     SecretAccessKey,
     /// SeaweedFS's key-encryption key.
     KeyEncryptionKey,

@@ -474,7 +474,9 @@ export type Request = {
     readonly postgres: Postgres;
 } | {
     readonly bucket: Objects;
-} | "cache" | "kv" | "stream" | {
+} | "cache" | "kv" | {
+    readonly stream: Stream;
+} | {
     readonly queue: Queue;
 } | "queue";
 
@@ -542,6 +544,12 @@ export type Stop = {
     readonly signal?: Signal;
     /** How long it may take to exit before it is killed: 10 seconds unless stated. */
     readonly within?: Duration;
+};
+
+/** How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541). */
+export type Stream = {
+    /** How long an entry no group read is kept: 7 days unless stated. */
+    readonly retention?: Duration;
 };
 
 /** Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry. */
@@ -928,9 +936,14 @@ export function kv(): "kv" {
     return "kv";
 }
 
-/** A stream. */
-export function stream(): "stream" {
-    return "stream";
+/** A stream, with how long it keeps an entry no group read. */
+export function stream(options: {
+    /** How long an entry no group read is kept: 7 days unless stated. */
+    readonly retention?: Duration;
+} = {}): {
+    readonly stream: Stream;
+} {
+    return _kernel.written({ stream: { ...options } });
 }
 
 /** A queue its app alone holds, kept at its default retention. */

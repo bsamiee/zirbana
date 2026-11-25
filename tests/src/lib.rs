@@ -25,6 +25,8 @@ mod secrets;
 mod session;
 mod shares;
 mod store;
+mod streams;
 mod supervisor;
 mod tend;
+mod users;
 mod vendors;

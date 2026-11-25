@@ -44,7 +44,8 @@ pub struct Instance {
     pub shares: BTreeMap<String, Share>,
 }
 
-/// A share's credential by word: a database share's password by role, its database's comment holding the hash of its folder (decision 462).
+/// A share's secrets by name: a password by the login it opens, or a bucket's key by the words of its two halves, a database's comment holding the
+/// hash of its folder (decision 462).
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,26 +115,41 @@ where R: CryptoRng {
     )
 }
 
-/// A database share a request asks of an instance, by its spelling, and whether its request states `structure`.
+/// A share a request asks of an instance, by its spelling, and what its record holds for it.
 #[derive(Debug, Clone, Copy)]
 pub struct Asked<'asked> {
     pub spelling: &'asked str,
-    pub structured: bool,
+    pub holds: Holds,
 }
 
-/// The record with a password for each role of each database share `asked` of `instance`.
+/// What a share's record holds by its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// A password for its login of its spelling's name: a database share's runtime role, or a cache's or kept data's user (decisions 279 and
+    /// 328).
+    Login,
+    /// Its login's password, and its migrator's `<spelling>_owner`, where its database request states `structure` (decision 329).
+    Migrated,
+    /// Its bucket's key, an access key id and a secret access key under their words of `Generated` (decisions 281 and 537).
+    Key,
+}
+
+/// The record with each secret of each share `asked` of `instance`.
 ///
-/// A share's roles are its runtime role `<spelling>` and, where its request states `structure`, its migrator `<spelling>_owner` (decisions 328
-/// and 329). Each password the record holds is kept and each it lacks is drawn from `random` as 32 letters and digits (decision 286), and
-/// every share and password it held stays, asked or not, so a share asked again logs in with its held password (decision 463).
+/// Each secret the record holds is kept and each it lacks is drawn from `random` as 32 letters and digits (decision 286), and every share and
+/// secret it held stays, asked or not, so a share asked again presents its held secret (decision 463).
 pub fn shared<R>(record: &Record, instance: &Name, asked: &[Asked<'_>], mut random: R) -> Record
 where R: CryptoRng {
     let instances = asked.iter().fold(record.instances.clone(), |mut instances, share| {
-        let roles = iter::once(share.spelling.to_owned()).chain(share.structured.then(|| format!("{}_owner", share.spelling)));
+        let names = match share.holds {
+            Holds::Login => vec![share.spelling.to_owned()],
+            Holds::Migrated => vec![share.spelling.to_owned(), format!("{}_owner", share.spelling)],
+            Holds::Key => [Generated::AccessKeyId, Generated::SecretAccessKey].map(|word| word.to_string()).into(),
+        };
         let held = instances.entry(instance.clone()).or_default().shares.entry(share.spelling.to_owned()).or_default();
-        roles.for_each(|role| {
-            held.secrets.entry(role).or_insert_with(|| Alphanumeric.sample_string(&mut random, 32).into());
-        });
+        for name in names {
+            held.secrets.entry(name).or_insert_with(|| Alphanumeric.sample_string(&mut random, 32).into());
+        }
         instances
     });
     Record { instances }

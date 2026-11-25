@@ -196,7 +196,7 @@ fn full_golden_names_each_instance_and_spells_each_share_inside_it(#[values(Os::
 #[case::bucket_holding_two_hyphens_inside("photo--desk", r#"{"files":{"bucket":{}}}"#, &[("seaweedfs", "photo--desk.files")])]
 #[case::cache_kept_data_and_stream_holding_two_hyphens(
     "photo--desk",
-    r#"{"cache":"cache","state":"kv","events":"stream"}"#,
+    r#"{"cache":"cache","state":"kv","events":{"stream":{}}}"#,
     &[("valkey-cache", "photo--desk.cache"), (KEY_VALUE, "photo--desk.state"), ("valkey-stream", "photo--desk.events")]
 )]
 #[case::bucket_holding_xn_inside("photo-xn--desk", r#"{"files":{"bucket":{}}}"#, &[("seaweedfs", "photo-xn--desk.files")])]
@@ -326,7 +326,7 @@ proptest! {
             Need::Database => (r#"{"db":{"postgres":{}}}"#.to_owned(), private(&text, "db")?, "postgres", false),
             Need::Cache => (r#"{"cache":"cache"}"#.to_owned(), private(&text, "cache")?, "valkey-cache", false),
             Need::Kv => (r#"{"state":"kv"}"#.to_owned(), private(&text, "state")?, KEY_VALUE, false),
-            Need::Stream => (r#"{"events":"stream"}"#.to_owned(), private(&text, "events")?, "valkey-stream", false),
+            Need::Stream => (r#"{"events":{"stream":{}}}"#.to_owned(), private(&text, "events")?, "valkey-stream", false),
             Need::Named => (format!(r#"{{"inbox":{{"queue":{{"name":"{text}"}}}}}}"#), backend(&text)?, "postgres", text.contains("--")),
         };
         let name = match need {

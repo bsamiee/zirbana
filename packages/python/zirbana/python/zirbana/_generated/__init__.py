@@ -10,7 +10,7 @@ import zirbana._generated.github as github
 import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
+__all__ = ["Account", "App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "DopplerProject", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "GithubMerge", "GithubRepository", "GithubVisibility", "Hosting", "Http", "HttpProbe", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Renew", "Request", "RequestBucket", "RequestPostgres", "RequestQueue", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Stop", "Stream", "Structure", "TcpProbe", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "github", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -509,7 +509,7 @@ type Ready = Literal["notify"] | HttpProbe | TcpProbe | ExecProbe
 type Renew = Literal["activity"]
 """What renews an expiring container's time."""
 
-type Request = RequestPostgres | RequestBucket | Literal["cache", "kv", "stream"] | RequestQueue | Literal["queue"]
+type Request = RequestPostgres | RequestBucket | Literal["cache", "kv"] | RequestStream | RequestQueue | Literal["queue"]
 """A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend."""
 
 class RequestPostgres(TypedDict):
@@ -521,6 +521,11 @@ class RequestBucket(TypedDict):
     """A bucket of object storage, with how its objects are served and kept."""
 
     bucket: Objects
+
+class RequestStream(TypedDict):
+    """A stream, with how long it keeps an entry no group read."""
+
+    stream: Stream
 
 class RequestQueue(TypedDict):
     """A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise."""
@@ -601,6 +606,12 @@ class Stop(TypedDict):
     """Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated."""
     within: NotRequired[Duration | None]
     """How long it may take to exit before it is killed: 10 seconds unless stated."""
+
+class Stream(TypedDict):
+    """How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541)."""
+
+    retention: NotRequired[Duration | None]
+    """How long an entry no group read is kept: 7 days unless stated."""
 
 class Structure(TypedDict):
     """Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry."""
@@ -766,7 +777,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Buck
     """
     return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment")), "apps": None if apps is None else [AppId(_kernel.thing(value, ("app", "id", ()), "environment", "apps")) for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "hosting": hosting, "instances": instances, "machines": machines, "members": members, "on": None if on is None else MachineId(_kernel.thing(on, ("machine", "id", ()), "environment", "on")), "place": place, "routes": routes, "scheduling": scheduling, "servers": None if servers is None else [MachineId(_kernel.thing(value, ("machine", "id", ()), "environment", "servers")) for value in servers], "settings": settings})
 
-def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["stream"]], name: str, /, *, keep: Keep | None = None, major: int | None = None, on: Machine | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
+def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., RequestStream], name: str, /, *, keep: Keep | None = None, major: int | None = None, on: Machine | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
     """An instance a writer names, for a part that needs its own values or its own machine.
 
     Args:
@@ -846,9 +857,13 @@ def kv() -> Literal["kv"]:
     """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
     return "kv"
 
-def stream() -> Literal["stream"]:
-    """A stream."""
-    return "stream"
+def stream(*, retention: Duration | None = None) -> RequestStream:
+    """A stream, with how long it keeps an entry no group read.
+
+    Args:
+        retention: How long an entry no group read is kept: 7 days unless stated.
+    """
+    return _kernel.written({"stream": {"retention": retention}})
 
 @overload
 def queue() -> Literal["queue"]:

@@ -37,13 +37,13 @@ std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-document", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-providers", wrappers = ["zirbana-document", "zirbana-resolver", "zirbana-tests"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-store", wrappers = ["zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-store", wrappers = ["zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
@@ -77,7 +77,7 @@ deny                          = [
 # --- [LICENSES] -------------------------------------------------------------------------
 
 [licenses]
-allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
+allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
 private = { ignore = true }
 
 # --- [SOURCES] --------------------------------------------------------------------------

@@ -28,11 +28,12 @@ use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
 use zirbana_catalog::{Category, Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
-use zirbana_drivers::postgres::{Address, ShareError, created, read};
+use zirbana_drivers::postgres::{Address, created, read};
+use zirbana_drivers::procedure::ShareError;
 use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, PartError, network, part, planned, published};
 use zirbana_planner::share::{Observed, Step, Wanted};
-use zirbana_store::{Asked, Part, Record, StoreError, drawn, ported, shared, updated};
+use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Generated, Name, Os, Owner, Refusal};
 
 /// What a case fails at before it asserts.
@@ -142,7 +143,7 @@ struct Started {
 
 /// Clears the project of `backend`, starts its PostgreSQL part as `up` does, its secrets and ports drawn and kept under the store's lock, and
 /// draws the passwords of `asks` there, the socket the daemon of the `docker` program's current context.
-async fn begun(backend: &str, asks: &[(&'static str, bool)]) -> Result<Started, Unstarted> {
+async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started, Unstarted> {
     /// Changes of one step carried out at once.
     const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
     /// The system Docker runs its guest on, or runs on.
@@ -165,7 +166,7 @@ async fn begun(backend: &str, asks: &[(&'static str, bool)]) -> Result<Started, 
         let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
         let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
         let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port.get())).collect::<Vec<_>>();
-        let asked = asks.iter().map(|(spelling, structured)| Asked { spelling, structured: *structured }).collect::<Vec<_>>();
+        let asked = asks.iter().map(|(spelling, holds)| Asked { spelling, holds: *holds }).collect::<Vec<_>>();
         Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, &asked, UnwrapErr(SysRng)))
     })
     .await?;
@@ -198,7 +199,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     fs_err::tokio::write(sql.path().join("README.md"), "# not applied\n").await?;
     let portfolio = Share { owner: owner("portfolio")?, spelling: "portfolio_db", extensions: BTreeSet::from(["vector".to_owned()]), folder: Some(read(sql.path())?) };
     let shop = Share { owner: owner("shop")?, spelling: "shop_db", extensions: BTreeSet::new(), folder: None };
-    let case = begun("zirbana-trial-front-06-s7-grants", &[("portfolio_db", true), ("shop_db", false)]).await?;
+    let case = begun("zirbana-trial-front-06-s7-grants", &[("portfolio_db", Holds::Migrated), ("shop_db", Holds::Login)]).await?;
     let outcome = async {
         let instance = Name::try_new("postgres")?;
         let (address, keys) = (address(&case.record, &instance)?, passwords(&case.record, &instance));
@@ -297,7 +298,7 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
     // PostGIS makes a table of its own, which leaves a database fresh (decision 462).
     let failing = BTreeMap::from([(PathBuf::from("001.sql"), b"create table half (x int);\n".to_vec()), (PathBuf::from("002.sql"), b"select 1/0;\n".to_vec())]);
     let blog = Share { owner: owner("blog")?, spelling: "blog_db", extensions: BTreeSet::from(["postgis".to_owned()]), folder: Some(failing) };
-    let case = begun("zirbana-trial-front-06-s7-folder", &[("blog_db", true)]).await?;
+    let case = begun("zirbana-trial-front-06-s7-folder", &[("blog_db", Holds::Migrated)]).await?;
     let outcome = async {
         let instance = Name::try_new("postgres")?;
         let (address, keys) = (address(&case.record, &instance)?, passwords(&case.record, &instance));

@@ -104,9 +104,9 @@ pub enum Request {
     /// Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "kv", "module": "zirbana", "positional": [] } }))]
     Kv,
-    /// A stream.
+    /// A stream, with how long it keeps an entry no group read.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "stream", "module": "zirbana", "positional": [] } }))]
-    Stream,
+    Stream(Stream),
     /// A queue, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
     #[schemars(extend("x-zirbana" = { "builder": { "name": "queue", "module": "zirbana", "positional": ["name"] } }))]
     Queue(Queue),
@@ -134,6 +134,14 @@ pub struct Objects {
     pub expire: Option<Days> = None,
     /// Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).
     pub versions: bool = false,
+}
+
+/// How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stream {
+    /// How long an entry no group read is kept: 7 days unless stated.
+    pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
 }
 
 /// A queue an app requests by its name, its retention, or both: the backend's where it states a name, and its app's alone otherwise.
@@ -246,16 +254,15 @@ impl<'de> Tagged<'de> for Source {
 }
 
 impl<'de> Tagged<'de> for Request {
-    const EXPECTED: &'static str = "a request: `cache`, `kv`, `stream`, or `queue`, or one key of `postgres`, `bucket`, or `queue` holding its fields";
+    const EXPECTED: &'static str = "a request: `cache`, `kv`, or `queue`, or one key of `postgres`, `bucket`, `stream`, or `queue` holding its fields";
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
         match RequestTag::deserialize(word.into_deserializer())? {
             RequestTag::Cache => Ok(Self::Cache),
             RequestTag::Kv => Ok(Self::Kv),
-            RequestTag::Stream => Ok(Self::Stream),
             RequestTag::Queue => Ok(Self::Queue(Queue::default())),
-            RequestTag::Postgres | RequestTag::Bucket => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
+            RequestTag::Postgres | RequestTag::Bucket | RequestTag::Stream => Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED)),
         }
     }
 
@@ -266,7 +273,8 @@ impl<'de> Tagged<'de> for Request {
             RequestTag::Postgres => map.next_value_seed(Object(PhantomData)).map(Self::Postgres),
             RequestTag::Queue => map.next_value_seed(Object(PhantomData)).map(Self::Queue),
             RequestTag::Bucket => map.next_value_seed(Object(PhantomData)).map(Self::Bucket),
-            RequestTag::Cache | RequestTag::Kv | RequestTag::Stream => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
+            RequestTag::Stream => map.next_value_seed(Object(PhantomData)).map(Self::Stream),
+            RequestTag::Cache | RequestTag::Kv => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
         }
     }
 }
@@ -279,7 +287,7 @@ impl From<&Request> for Category {
             Request::Bucket(_) => Self::ObjectStorage,
             Request::Cache => Self::Cache,
             Request::Kv => Self::KeyValue,
-            Request::Stream => Self::Stream,
+            Request::Stream(_) => Self::Stream,
             Request::Queue(_) => Self::Queue,
         }
     }
@@ -359,7 +367,7 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let queues = apps.iter().flat_map(|app| {
         app.needs.iter().filter_map(move |(key, request)| match request {
             Request::Queue(Queue { name: Some(name), retention }) => Some((name, (retention, Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))),
-            Request::Queue(Queue { name: None, retention: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream => None,
+            Request::Queue(Queue { name: None, retention: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) => None,
         })
     });
     let retained = grouped::<_, _, Vec<_>>(queues.map(|(name, stated)| (name, [stated]))).into_iter().filter_map(|(name, stated)| {

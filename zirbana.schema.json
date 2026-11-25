@@ -2229,9 +2229,17 @@
           }
         },
         {
-          "description": "A stream.",
-          "type": "string",
-          "const": "stream",
+          "description": "A stream, with how long it keeps an entry no group read.",
+          "type": "object",
+          "properties": {
+            "stream": {
+              "$ref": "#/$defs/Stream"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "stream"
+          ],
           "x-zirbana": {
             "builder": {
               "module": "zirbana",
@@ -2597,6 +2605,17 @@
         },
         "within": {
           "description": "How long it may take to exit before it is killed: 10 seconds unless stated.",
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Stream": {
+      "description": "How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541).",
+      "type": "object",
+      "properties": {
+        "retention": {
+          "description": "How long an entry no group read is kept: 7 days unless stated.",
           "$ref": "#/$defs/Duration"
         }
       },

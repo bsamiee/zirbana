@@ -635,7 +635,7 @@ fn bucket_takes_the_form_and_member_its_environment_gives(#[case] zones: &str, #
 #[case::database_no_vendor_offers("", "", r#""db":{"postgres":{}}"#, "db", By::NoVendor)]
 #[case::queue_on_a_database_no_vendor_offers("", "", r#""jobs":"queue""#, "jobs", By::NoVendor)]
 #[case::cache_no_vendor_offers("", "", r#""sessions":"cache""#, "sessions", By::NoVendor)]
-#[case::stream_no_vendor_offers("", "", r#""events":"stream""#, "events", By::NoVendor)]
+#[case::stream_no_vendor_offers("", "", r#""events":{"stream":{}}"#, "events", By::NoVendor)]
 #[case::kv_no_vendor_offers("", "", r#""sessions":"kv""#, "sessions", By::NoVendor)]
 #[case::bucket_two_vendors_offer(ZONE, "", r#""files":{"bucket":{}}"#, "files", By::Vendors)]
 #[case::bucket_beside_a_backup_of_another_vendor("", r#","backup":{"cloudflare.r2":{"bucket":"studio-backup"}}"#, r#""files":{"bucket":{}}"#, "files", By::Vendors)]
@@ -721,7 +721,7 @@ fn instance_major_the_catalog_does_not_name_is_refused(#[case] part: &str, #[cas
 /// Decisions 109 and 484: a `kv()` derives an instance of its own beside a `stream()`'s, so no stream's entries share its memory.
 #[test]
 fn kv_derives_an_instance_of_its_own_beside_a_streams() -> Outcome {
-    let text = document("", &portfolio(r#","needs":{"sessions":"kv","events":"stream"}"#), ONE);
+    let text = document("", &portfolio(r#","needs":{"sessions":"kv","events":{"stream":{}}}"#), ONE);
     let owner = |key: &str| -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: key.parse()? }) };
     let on_web = || -> Result<Form, Refusal> { Ok(Form::Machine { member: Member::Valkey, on: Id { name: Name::try_new("web")? }, keep: always()? }) };
     let held = planned(&text)?

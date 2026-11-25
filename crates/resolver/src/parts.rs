@@ -239,7 +239,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
                 }
                 Request::Bucket(_) => Ok((ShareKind::Bucket, owner, None)),
                 Request::Cache | Request::Kv => Ok((ShareKind::Prefix, owner, None)),
-                Request::Stream => Ok((ShareKind::Stream, owner, None)),
+                Request::Stream(_) => Ok((ShareKind::Stream, owner, None)),
                 Request::Queue(Queue { name: None, retention: _ }) => Ok((ShareKind::Queue, owner, None)),
                 Request::Queue(Queue { name: Some(name), retention: _ }) => Ok((ShareKind::Queue, Owner::Backend { name: name.clone() }, Some(owner))),
             };

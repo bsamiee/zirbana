@@ -100,6 +100,10 @@ bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false } # Do
 
 russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs"] } # One SSH connection per machine: its host key checked, commands on exec channels, Docker's API through `docker system dial-stdio`, and remote forwards
 
+# --- [VALKEY]
+
+redis = { version = "2.0.0-rc.4", default-features = false, features = ["acl", "tokio-comp"] } # Valkey's share users through `ACL SETUSER`, `ACL GETUSER`, and `ACL SAVE` at a part's loopback port, where `connection-manager` pulls `backon`, which the bans refuse
+
 # --- [POSTGRESQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] } # `timestamptz` as jiff's `Timestamp` in a worker's leases and slots (decision 532)
@@ -112,6 +116,9 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 http-body-util = { version = "0.1.5", default-features = false }                                # Frames of a response body read one at a time, as a fetch streams a program to its file
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "native-tokio", "aws-lc-rs"] } # HTTPS of each fetch over rustls with aws-lc-rs and this computer's roots, TLS 1.3 alone
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] } # SigV4 presigning of each bucket call a `hyper` client sends, its signed headers the request carries, with no client or XML of its own
+base64   = { version = "0.22.1", default-features = false, features = ["alloc"] }    # `Content-MD5` of an IAM or option call's body as S3 reads it, at `bollard`'s release, where `rusty-s3`'s own takes a second `base64`
+md-5     = { version = "0.11.0", default-features = false }                        # MD5 of that body, which SeaweedFS checks after the signature that names it (decision 544)
+url      = { version = "2.5.9", default-features = false, features = ["std"] }     # The endpoint `rusty-s3` signs each call over
 serde_urlencoded = { version = "0.7.1", default-features = false } # Query text of a value `bollard-stubs` types no field for, written as `bollard` writes every query
 
 # --- [ARCHIVES]

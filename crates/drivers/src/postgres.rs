@@ -8,12 +8,13 @@ use core::net::Ipv4Addr;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::string::FromUtf8Error;
 
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 use zirbana_planner::share::{Database, Login, Observed, Step};
+
+use crate::procedure::ShareError;
 
 /// A PostgreSQL instance as this computer reaches it: its server's and its pooler's loopback ports, and its superuser's password.
 #[derive(Debug, Clone, Copy)]
@@ -21,26 +22,6 @@ pub struct Address<'address> {
     pub server: u16,
     pub pooler: u16,
     pub password: &'address SecretString,
-}
-
-/// What stops a share procedure.
-#[derive(Debug, thiserror::Error)]
-pub enum ShareError {
-    /// `PGOPTIONS` names settings `sqlx` sends to every session it opens, which a share's statements never take (decision 546).
-    #[error("`PGOPTIONS` is set, whose settings every connection of a share procedure would send")]
-    Options,
-    /// The record holds no password of a role a step logs in as or sets.
-    #[error("the record holds no password of role `{role}`")]
-    Unkept { role: String },
-    #[error("PostgreSQL refused `{role}` on database `{database}`")]
-    Postgres { role: String, database: String, source: sqlx::Error },
-    /// A file of a share's folder whose bytes are no UTF-8, which PostgreSQL takes no statement in.
-    #[error("`{}` holds no UTF-8 text", file.display())]
-    Text { file: PathBuf, source: FromUtf8Error },
-    #[error("the folder `{}`", folder.display())]
-    Folder { folder: PathBuf, source: ignore::Error },
-    #[error(transparent)]
-    File(#[from] io::Error),
 }
 
 /// The superuser every step runs as but a folder's.
@@ -97,7 +78,28 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
                     Ok(probe) => probe.close().await.map(|()| Login::Passed).map_err(refused(&role, SUPERUSER))?,
                     // `PgBouncer` answers a wrong password and a role its `auth_query` finds none of alike with `08P01` (decision 461).
                     Err(ShareError::Postgres { role: _, database: _, source: sqlx::Error::Database(answer) }) if answer.code().is_some_and(|code| code == "08P01") => Login::Refused,
-                    Err(failed @ (ShareError::Options | ShareError::Unkept { .. } | ShareError::Postgres { .. } | ShareError::Text { .. } | ShareError::Folder { .. } | ShareError::File(_))) => {
+                    Err(
+                        failed @ (ShareError::Options
+                        | ShareError::Unkept { .. }
+                        | ShareError::Unreached { .. }
+                        | ShareError::Keyless { .. }
+                        | ShareError::Unported { .. }
+                        | ShareError::Unshared { .. }
+                        | ShareError::Refused(_)
+                        | ShareError::Postgres { .. }
+                        | ShareError::Text { .. }
+                        | ShareError::Folder { .. }
+                        | ShareError::Valkey { .. }
+                        | ShareError::Bucket { .. }
+                        | ShareError::Sent { .. }
+                        | ShareError::Read { .. }
+                        | ShareError::Answered { .. }
+                        | ShareError::Reply { .. }
+                        | ShareError::Policy { .. }
+                        | ShareError::Endpoint(_)
+                        | ShareError::Request(_)
+                        | ShareError::File(_)),
+                    ) => {
                         return Err(failed);
                     }
                 },
@@ -127,7 +129,7 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
 /// and 551). A database's grants run inside it, `PUBLIC` holding nothing on it, and where its owner is its migrator, which no name but its
 /// runtime role's own, `CONNECT` and `TEMPORARY` for the runtime role of its name and the migrator's default privileges of decision 330.
 pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap<String, SecretString>) -> Result<(), ShareError> {
-    let kept = |role: &str| passwords.get(role).ok_or_else(|| ShareError::Unkept { role: role.to_owned() });
+    let kept = |role: &str| passwords.get(role).ok_or_else(|| ShareError::Unkept { name: role.to_owned() });
     // Runs the statement the server's `format` writes of a template over its values, each identifier through `%I` and each literal through
     // `%L` (ledger row 43 of `STANDARD.md` section 03).
     let issued = async |connection: &mut PgConnection, template: &'static str, values: Vec<&str>| {

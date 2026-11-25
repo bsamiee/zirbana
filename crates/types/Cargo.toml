@@ -11,7 +11,7 @@ doctest = false # No doc comment holds an example to run
 
 [dependencies]
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["as_ref", "from_str"] }
+derive_more = { workspace = true, features = ["as_ref", "display", "from_str"] }
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true

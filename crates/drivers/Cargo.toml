@@ -10,6 +10,7 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
+base64.workspace = true
 bollard.workspace = true
 derive_more.workspace = true
 flate2.workspace = true
@@ -24,9 +25,13 @@ hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 ignore.workspace = true
 jiff.workspace = true
+md-5.workspace = true
 nonempty-collections.workspace = true
+quick-xml = { workspace = true, features = ["serialize"] }
+redis.workspace = true
 russh.workspace = true
 rustix.workspace = true
+rusty-s3.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -39,8 +44,11 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
 tracing.workspace = true
+url.workspace = true
+zirbana-catalog.workspace = true
 zirbana-document.workspace = true
 zirbana-planner.workspace = true
+zirbana-store.workspace = true
 zirbana-types.workspace = true
 
 [lints]

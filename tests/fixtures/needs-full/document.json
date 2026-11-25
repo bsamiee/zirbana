@@ -10,7 +10,7 @@
                 "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
                 "files": { "bucket": {} },
                 "cache": "cache",
-                "events": "stream",
+                "events": { "stream": {} },
                 "jobs": "queue",
                 "uploads": { "queue": { "name": "uploads" } }
             }

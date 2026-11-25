@@ -86,7 +86,7 @@ const INBOX: &str = r#"{"inbox":{"queue":{"name":"uploads"}}}"#;
 #[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL"])]
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME"])]
 #[case::shared_queue(r#"{"queue":{"name":"uploads"}}"#, &["STORE", "URL", "NAME"])]
-#[case::stream(r#""stream""#, &["STORE", "URL", "NAME", "RETENTION"])]
+#[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "RETENTION"])]
 fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
     /// Every property some category gives, with the word a setting key appends to `main` to yield that property's variable: `mainPoolUrl`
     /// yields `ZIRBANA_MAIN_POOL_URL`.
@@ -287,7 +287,7 @@ fn queue_alone_derives_the_postgres_instance_holding_its_share(#[case] needs: &s
 )]
 #[case::stream_past_63(
     "portfolio",
-    &format!(r#"{{"{}":"stream"}}"#, "s".repeat(60)),
+    &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(60)),
     || Ok(machine(Category::Stream, Member::Valkey, [Share { owner: private("portfolio", &"s".repeat(60))?, kind: ShareKind::Stream }]))
 )]
 fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Result<(), Box<dyn Error>> {
@@ -406,7 +406,7 @@ fn written(need: &Need) -> String {
         Need::Bucket => r#"{"bucket":{}}"#.to_owned(),
         Need::Cache => r#""cache""#.to_owned(),
         Need::Kv => r#""kv""#.to_owned(),
-        Need::Stream => r#""stream""#.to_owned(),
+        Need::Stream => r#"{"stream":{}}"#.to_owned(),
         Need::Queue => r#""queue""#.to_owned(),
         Need::Shared(name) => format!(r#"{{"queue":{{"name":"{name}"}}}}"#),
     }

@@ -9,11 +9,8 @@
 //! - `zirbana_catalog::Property::Retention`, displayed `RETENTION`, a property of `interface(Category::Stream)` and of no queue's (decision 333),
 //!   which the document's check forms into `ZIRBANA_<KEY>_RETENTION` as it forms every other variable
 //!
-//! These rows state decision 38 of `docs/BRIEF.md` as it stands, Valkey streams serving `stream()`, and a changed store of the design round on
-//! a stream's store replaces the `RETENTION` rows alone, since `retention` is a field of the request whatever trims by it.
-//!
-//! Paths below read as this file reads them once it sits at `tests/src/streams.rs` with `mod streams;` in `tests/src/lib.rs`, and its goldens at
-//! `tests/fixtures/stream-bare/document.json` and `tests/fixtures/stream-full/document.json`.
+//! A stream's store is a log in PostgreSQL that the worker's stores build (`research/work-model.md`, round four), and `retention` and `RETENTION`
+//! stand whatever trims by them.
 
 use core::error::Error;
 
@@ -37,11 +34,9 @@ fn stated_requests(needs: &str) -> Result<Vec<Request>, DocumentError> {
 /// A stream request of this retention.
 fn stream(retention: Span) -> Result<Request, Refusal> { Ok(Request::Stream(Stream { retention: Duration::try_from(retention)? })) }
 
-/// A key of `portfolio` as a refusal names it.
-fn owner(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
-
 /// A variable of `portfolio` that these keys of it each yield.
 fn shared(variable: &str, keys: [&str; 2]) -> Result<Refusal, Refusal> {
+    let owner = |key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) };
     let [one, two] = keys;
     Ok(Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable.to_owned() }, by: nebts![owner(one)?, owner(two)?] })
 }
@@ -140,9 +135,9 @@ proptest! {
     #[test]
     fn a_retention_of_days_is_its_count_of_24_hours(days in 1..=3650_i64) {
         let decoded = |retention: String| stated_requests(&format!(r#"{{"events":{{"stream":{{"retention":"{retention}"}}}}}}"#));
-        let want = vec![stream((24 * days).hours())?];
-        prop_assert_eq!(decoded(format!("{days}d"))?, want.clone(), "{} days", days);
-        prop_assert_eq!(decoded(format!("{}h", 24 * days))?, want.clone(), "{} hours", 24 * days);
-        prop_assert_eq!(decoded(format!("P{days}D"))?, want, "P{}D", days);
+        let want = || stream((24 * days).hours()).map(|request| vec![request]);
+        prop_assert_eq!(decoded(format!("{days}d"))?, want()?, "{} days", days);
+        prop_assert_eq!(decoded(format!("{}h", 24 * days))?, want()?, "{} hours", 24 * days);
+        prop_assert_eq!(decoded(format!("P{days}D"))?, want()?, "P{}D", days);
     }
 }

@@ -11,7 +11,7 @@
                 "media": { "bucket": { "public": true, "cors": ["https://example.com", "http://localhost:3000"], "expire": "30d", "versions": true } },
                 "cache": "cache",
                 "sessions": "kv",
-                "events": "stream",
+                "events": { "stream": {} },
                 "jobs": "queue",
                 "uploads": { "queue": { "name": "uploads" } }
             },

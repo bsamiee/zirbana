@@ -12,7 +12,7 @@ use proptest::sample::select;
 use proptest::{prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Structure};
-use zirbana_document::{App, Document, DocumentError, Image, Objects, Process, Queue, Reference, Request, Schema, Setting, Source};
+use zirbana_document::{App, Document, DocumentError, Image, Objects, Process, Queue, Reference, Request, Schema, Setting, Source, Stream};
 use zirbana_types::{Attempts, By, Days, Duration, Field, Folder, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Origin, Owner, Ready, Refusal, Restart, Rule, Signal, Start, Stop, Subject};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden};
@@ -95,7 +95,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 ),
                 (Key::try_new("cache")?, Request::Cache),
                 (Key::try_new("sessions")?, Request::Kv),
-                (Key::try_new("events")?, Request::Stream),
+                (Key::try_new("events")?, Request::Stream(Stream { .. })),
                 (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: Duration::try_from(7.days())? })),
                 (Key::try_new("uploads")?, Request::Queue(Queue { name: Some(Name::try_new("uploads")?), retention: Duration::try_from(7.days())? })),
             ]),
@@ -236,7 +236,7 @@ fn reference_outside_the_rule_is_refused_as_written(#[case] reference: &str) {
 }
 
 #[rstest]
-#[case::needs(r#""needs":{"db":"cache","db":"stream"}"#, "apps[0].needs")]
+#[case::needs(r#""needs":{"db":"cache","db":{"stream":{}}}"#, "apps[0].needs")]
 #[case::settings(r#""settings":{"logLevel":{"setting":"info"},"logLevel":"secret"}"#, "apps[0].settings")]
 #[case::processes(r#""processes":{"web":{"port":3000},"web":{}}"#, "apps[0].processes")]
 fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] map: &str, #[case] path: &str) {

@@ -10,7 +10,7 @@
                 "Files": { "bucket": {} },
                 "sessionCache": "cache",
                 "loginState": "kv",
-                "orderEvents": "stream",
+                "orderEvents": { "stream": {} },
                 "uploadQueue": "queue",
                 "inbox": { "queue": { "name": "uploads-in" } }
             }

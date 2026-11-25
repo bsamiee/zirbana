@@ -25,7 +25,7 @@
 //! - `zirbana_planner::share::planned(wanted: &[Wanted<'_>], observed: &BTreeMap<String, Observed>) -> Result<Vec<Step>, NEVec<Refusal>>`: the
 //!   steps of one instance's database shares, `observed` holding each share its record holds or a request wants by spelling, a spelling it
 //!   lacks read as nothing observed, every refusal reported together
-//! - `zirbana_store::Asked<'asked> { spelling: &'asked str, structured: bool }`, `zirbana_store::Share { secrets: BTreeMap<String,
+//! - `zirbana_store::Asked<'asked> { spelling: &'asked str, holds: Holds }`, `zirbana_store::Share { secrets: BTreeMap<String,
 //!   SecretString> }`, which holds no hash (decision 462), and `zirbana_store::shared<R: CryptoRng>(record: &Record, instance: &Name, asked:
 //!   &[Asked<'_>], random: R) -> Record`
 //!
@@ -55,7 +55,7 @@ use secrecy::ExposeSecret as _;
 use zirbana_catalog::Structure;
 use zirbana_planner::share::{Database, Login, Observed, Step, Wanted, planned};
 use zirbana_resolver::{ShareKind, resolved};
-use zirbana_store::{Asked, Instance, Record, Share, shared};
+use zirbana_store::{Asked, Holds, Instance, Record, Share, shared};
 use zirbana_types::{By, Field, Folder, Generated, Id, Key, Name, Os, Owner, Refusal, Rule, Subject};
 
 use crate::document::checked;
@@ -783,29 +783,29 @@ fn drawn_form(text: &str) -> bool { text.len() == 32 && text.bytes().all(|byte| 
 /// Decisions 286, 328, 329, and 463: each asked share keeps each password its record holds and draws one for each role it lacks, a migrator
 /// where its request states `structure`, and every share the record held stays with every password it held, asked or not.
 #[rstest]
-#[case::fresh_share_stating_no_structure(vec![], &[Asked { spelling: "shop_db", structured: false }], &[], &[("shop_db", "shop_db")])]
-#[case::fresh_share_stating_structure(vec![], &[Asked { spelling: "portfolio_db", structured: true }], &[], &[("portfolio_db", "portfolio_db"), ("portfolio_db", "portfolio_db_owner")])]
+#[case::fresh_share_stating_no_structure(vec![], &[Asked { spelling: "shop_db", holds: Holds::Login }], &[], &[("shop_db", "shop_db")])]
+#[case::fresh_share_stating_structure(vec![], &[Asked { spelling: "portfolio_db", holds: Holds::Migrated }], &[], &[("portfolio_db", "portfolio_db"), ("portfolio_db", "portfolio_db_owner")])]
 #[case::held_share_keeps_both(
     vec![("portfolio_db", share(&[("portfolio_db", TWO), ("portfolio_db_owner", THREE)]))],
-    &[Asked { spelling: "portfolio_db", structured: true }],
+    &[Asked { spelling: "portfolio_db", holds: Holds::Migrated }],
     &[("portfolio_db", "portfolio_db", TWO), ("portfolio_db", "portfolio_db_owner", THREE)],
     &[]
 )]
 #[case::structure_gained_draws_its_migrator(
     vec![("shop_db", share(&[("shop_db", TWO)]))],
-    &[Asked { spelling: "shop_db", structured: true }],
+    &[Asked { spelling: "shop_db", holds: Holds::Migrated }],
     &[("shop_db", "shop_db", TWO)],
     &[("shop_db", "shop_db_owner")]
 )]
 #[case::structure_dropped_keeps_its_migrator(
     vec![("portfolio_db", share(&[("portfolio_db", TWO), ("portfolio_db_owner", THREE)]))],
-    &[Asked { spelling: "portfolio_db", structured: false }],
+    &[Asked { spelling: "portfolio_db", holds: Holds::Login }],
     &[("portfolio_db", "portfolio_db", TWO), ("portfolio_db", "portfolio_db_owner", THREE)],
     &[]
 )]
 #[case::share_no_request_asks_stays(
     vec![("old_db", share(&[("old_db", THREE)]))],
-    &[Asked { spelling: "shop_db", structured: false }],
+    &[Asked { spelling: "shop_db", holds: Holds::Login }],
     &[("old_db", "old_db", THREE)],
     &[("shop_db", "shop_db")]
 )]
@@ -851,7 +851,7 @@ proptest! {
             })
         });
         let before = record(held.collect())?;
-        let asked = wants.iter().map(|(spelling, (structured, _))| Asked { spelling, structured: *structured }).collect::<Vec<_>>();
+        let asked = wants.iter().map(|(spelling, (structured, _))| Asked { spelling, holds: if *structured { Holds::Migrated } else { Holds::Login } }).collect::<Vec<_>>();
         let after = shared(&before, &postgres()?, &asked, StdRng::seed_from_u64(seed));
         let (one, other) = (found(&after)?, found(&before)?);
         prop_assert_eq!(plain(one).keys().cloned().collect::<BTreeSet<_>>(), wants.keys().cloned().collect::<BTreeSet<_>>(), "a share of each asked spelling");
