@@ -15,6 +15,7 @@ jiff.workspace = true
 nonempty-collections.workspace = true
 proc-macro2.workspace = true
 proptest.workspace = true
+rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,6 +30,7 @@ zirbana-executor.workspace = true
 zirbana-planner.workspace = true
 zirbana-providers.workspace = true
 zirbana-resolver.workspace = true
+zirbana-store.workspace = true
 zirbana-types.workspace = true
 
 [lints]

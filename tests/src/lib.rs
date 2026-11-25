@@ -19,6 +19,7 @@ mod plan;
 mod probe;
 mod resolver;
 mod session;
+mod store;
 mod supervisor;
 mod tend;
 mod vendors;

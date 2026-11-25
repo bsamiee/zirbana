@@ -24,6 +24,7 @@ zirbana-executor  = { path = "crates/executor" }
 zirbana-planner   = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
 zirbana-resolver  = { path = "crates/resolver" }
+zirbana-store     = { path = "crates/store" }
 zirbana-types     = { path = "crates/types" }
 
 # --- [ERRORS]
@@ -96,6 +97,10 @@ tar    = { version = "0.4.46", default-features = false }                       
 # --- [HOST]
 
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Ids and groups of this process
+
+# --- [RANDOM]
+
+rand = { version = "0.10.4", default-features = false, features = ["alloc"] } # Passwords and keys drawn from a random source the caller passes: 32 letters and digits, or 32 bytes
 
 # --- [HASH]
 

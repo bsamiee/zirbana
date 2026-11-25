@@ -1330,6 +1330,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
+ "chacha20",
  "getrandom 0.4.3",
  "rand_core",
 ]
@@ -2591,6 +2592,7 @@ dependencies = [
  "futures",
  "jiff 1.0.2",
  "nonempty-collections",
+ "rand",
  "rstest",
  "rustix",
  "serde",
@@ -2604,6 +2606,7 @@ dependencies = [
  "zirbana-executor",
  "zirbana-planner",
  "zirbana-resolver",
+ "zirbana-store",
  "zirbana-types",
 ]
 
@@ -2650,6 +2653,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-store"
+version = "0.0.0"
+dependencies = [
+ "fs-err",
+ "hex",
+ "nonempty-collections",
+ "rand",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zirbana-types",
+]
+
+[[package]]
 name = "zirbana-tests"
 version = "0.0.0"
 dependencies = [
@@ -2662,6 +2684,7 @@ dependencies = [
  "nonempty-collections",
  "proc-macro2",
  "proptest",
+ "rand",
  "rstest",
  "serde",
  "serde_json",
@@ -2676,6 +2699,7 @@ dependencies = [
  "zirbana-planner",
  "zirbana-providers",
  "zirbana-resolver",
+ "zirbana-store",
  "zirbana-types",
 ]
 

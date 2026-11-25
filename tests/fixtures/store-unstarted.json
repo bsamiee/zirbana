@@ -1,0 +1,15 @@
+{
+  "instances": {
+    "postgres": { "secrets": { "password": "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP" }, "ports": {}, "shares": {} },
+    "seaweedfs": {
+      "secrets": {
+        "access-key-id": "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf",
+        "kek": "60d6688fb95be47cfd05eb23309d117443dcc3ae62535540e4a50876bd02eebd",
+        "secret-access-key": "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU"
+      },
+      "ports": {},
+      "shares": {}
+    },
+    "valkey-cache": { "secrets": { "password": "m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA" }, "ports": {}, "shares": {} }
+  }
+}
