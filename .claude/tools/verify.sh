@@ -11,6 +11,8 @@ mkdir -p "$V"
 # Every file of the last run goes but the ignored caches (target, node_modules): untracked files first, while the copy's ignore file still
 # stands, then tracked ones. HEAD is then laid as one commit and the named paths as another.
 (cd "$V" && [ -d .git ] && { git clean -fdq; git ls-files -z | xargs -0 rm -f; }; rm -rf "$V/.git") 2>/dev/null || true
+# A folder the last run's patch added is left empty by the removal above, and a test that walks folders reads it as a case with no files.
+(cd "$V" && find . -mindepth 1 -type d -empty -not -path './target/*' -not -path '*/node_modules/*' -not -path '*/.venv/*' -delete) 2>/dev/null || true
 git -C "$R" rev-parse HEAD > "$S/verify.base"
 git -C "$R" archive HEAD | tar -x -C "$V"
 cd "$V" && git init -q . && git add -A > /dev/null 2>&1 && git -c user.email=v@v -c user.name=v commit -qm base && git branch base
