@@ -7,8 +7,9 @@ set -uo pipefail
 R=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 S=${ZIRBANA_SCRATCH:?set ZIRBANA_SCRATCH to the scratchpad folder of the session}; V=$S/verify
 mkdir -p "$V"
-# Every file of the last run goes but the ignored caches (target, node_modules), then HEAD as one commit, then the named paths as another.
-(cd "$V" && [ -d .git ] && { git ls-files -z | xargs -0 rm -f; git clean -fdq; }; rm -rf "$V/.git") 2>/dev/null || true
+# Every file of the last run goes but the ignored caches (target, node_modules): untracked files first, while the copy's ignore file still
+# stands, then tracked ones. HEAD is then laid as one commit and the named paths as another.
+(cd "$V" && [ -d .git ] && { git clean -fdq; git ls-files -z | xargs -0 rm -f; }; rm -rf "$V/.git") 2>/dev/null || true
 git -C "$R" rev-parse HEAD > "$S/verify.base"
 git -C "$R" archive HEAD | tar -x -C "$V"
 cd "$V" && git init -q . && git add -A > /dev/null 2>&1 && git -c user.email=v@v -c user.name=v commit -qm base && git branch base
