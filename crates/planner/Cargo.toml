@@ -15,7 +15,7 @@ derive_more.workspace = true
 hex.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
-nonempty-collections.workspace = true
+nonempty-collections = { workspace = true, features = ["serde"] }
 quick-xml.workspace = true
 secrecy.workspace = true
 serde.workspace = true

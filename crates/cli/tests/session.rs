@@ -95,6 +95,8 @@ fn hold(id: u32, label: &str) -> Vec<u8> { format!(r#"{{"jsonrpc":"2.0","id":{id
 #[case::hold_without_params(r#"{"jsonrpc":"2.0","id":11,"method":"hold"}"#, json!(11), None, Some(-32602))]
 #[case::hold_of_an_empty_label(r#"{"jsonrpc":"2.0","id":12,"method":"hold","params":{"label":""}}"#, json!(12), None, Some(-32602))]
 #[case::hold_with_a_field_past_its_label(r#"{"jsonrpc":"2.0","id":13,"method":"hold","params":{"label":"a","by":"b"}}"#, json!(13), None, Some(-32602))]
+// Decision 423: `hold` takes `{ "label": <text> }`, so its label as a list in place of the object is refused.
+#[case::hold_of_a_label_in_a_list(r#"{"jsonrpc":"2.0","id":16,"method":"hold","params":["a"]}"#, json!(16), None, Some(-32602))]
 #[case::object_with_no_method(r#"{"jsonrpc":"2.0","id":9}"#, Value::Null, None, Some(-32600))]
 // Section 4: a request is an object, so its fields as a list in their order are no request.
 #[case::request_as_a_list(&format!(r#"["2.0",15,"hold",{{"label":"{LABEL}"}}]"#), Value::Null, None, Some(-32600))]

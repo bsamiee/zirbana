@@ -1,2 +1,0 @@
-# Tests written ahead of their code: no crate reads them, so the census does not count them
-*.rs

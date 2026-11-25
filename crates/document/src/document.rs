@@ -61,7 +61,7 @@ pub struct Document {
 /// Why a document is refused: its text does not fit the shape, or it breaks rules across its fields.
 #[derive(Debug, thiserror::Error)]
 pub enum DocumentError {
-    /// The first field the shape refuses, by its path, or the root for a missing key and for input after the document.
+    /// The first field the shape refuses, by its path, the object that lacks a required key by its own, and the root for input after the document.
     #[error(transparent)]
     Shape(#[from] Error<serde_json::Error>),
     /// Every rule across fields the decoded document breaks.
@@ -76,8 +76,8 @@ pub enum DocumentError {
 /// Decodes one document, or names the field that refused.
 ///
 /// # Errors
-/// The error holds the path of the first field the shape refuses, or the root for a missing key and for input after the document,
-/// or else every rule across fields the document breaks.
+/// The error holds the path of the first field the shape refuses, of the object that lacks a required key, or of the root for input after the
+/// document, or else every rule across fields the document breaks.
 pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let document = read::<Document>(text)?;
     let vendors = account::broken(document.account.as_ref(), &document.environments);

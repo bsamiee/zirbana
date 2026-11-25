@@ -21,7 +21,6 @@ use std::{env, thread};
 
 use serde::Deserialize;
 use tempfile::{NamedTempFile, TempDir};
-use tokio::fs::File;
 use tokio::net::UnixListener;
 use tokio::runtime::Builder;
 use zirbana_drivers::docker::install::accessed;
@@ -39,7 +38,7 @@ fn escaped(words: impl IntoIterator<Item: AsRef<str>>) -> String { words.into_it
 #[tokio::test]
 async fn the_pinned_script_arrives_whole() -> Result<(), fetch::Unfetched> {
     let file = NamedTempFile::new()?;
-    fetched(SCRIPT, SCRIPT_SHA256, &mut File::from_std(file.reopen()?)).await?;
+    fetched(SCRIPT, SCRIPT_SHA256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(file.reopen()?, file.path()))).await?;
     let script = fs_err::tokio::read(file.path()).await?;
     assert_eq!((script.len(), script.lines().next().transpose()?), (23_957, Some("#!/bin/sh".to_owned())), "decision 203: the 23957 bytes of `install.sh` at 8ad27bd");
     Ok(())
@@ -48,7 +47,7 @@ async fn the_pinned_script_arrives_whole() -> Result<(), fetch::Unfetched> {
 #[tokio::test]
 async fn bytes_of_another_hash_are_refused() -> Result<(), fetch::Unfetched> {
     const PINNED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-    let fetch = fetched(SCRIPT, PINNED, &mut File::from_std(NamedTempFile::new()?.reopen()?)).await;
+    let fetch = fetched(SCRIPT, PINNED, &mut Vec::new()).await;
     assert_matches!(
         fetch,
         Err(fetch::Unfetched::Mismatch { url: SCRIPT, pinned: PINNED, found }) if found == "77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d",

@@ -4,7 +4,7 @@
 
 use core::marker::PhantomData;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use heck::AsShoutySnakeCase;
 use nonempty_collections::{NEBTreeSet, NEVec, NonEmptyIterator as _};
@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use zirbana_catalog::{Base, Category, Crate, Dotnet, Files, Package, Postgres, interface};
-use zirbana_types::{By, Days, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Origin, Owner, Refusal, Rule, Subject, Tagged, grouped};
+use zirbana_types::{By, Days, Duration, ExternallyTagged, Field, Id, Keep, Key, Kind, Name, Object, Origin, Owner, Refusal, Rule, Subject, Tagged, grouped, repeated};
 
 use crate::document::duplicates;
 
@@ -320,13 +320,11 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             interface(Category::from(request)).properties.iter().map(move |property| (format!("{need}_{property}"), key))
         });
         let yielded = needs.chain(app.settings.keys().map(|key| (named(key), key)));
-        let shared = grouped::<_, _, BTreeSet<_>>(yielded.map(|(name, key)| (name, [owner(key)])))
-            .into_iter()
-            .filter_map(move |(name, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject: variable(name), by }));
+        let shared = repeated(yielded.map(|(name, key)| (name, owner(key)))).into_iter().map(move |(name, by)| Refusal::Duplicate { subject: variable(name), by });
         let both = app.needs.keys().filter(|key| app.settings.contains_key(*key)).map(move |key| Refusal::Duplicate { subject: owner(key), by: NEBTreeSet::new(thing()) });
         // Keys equal but for case, whose shares take one spelling in lower case (decisions 271 and 272), each named by the first of them.
-        let cased = grouped::<_, _, BTreeSet<_>>(app.needs.keys().chain(app.settings.keys()).map(|key| (key.as_ref().to_ascii_lowercase(), [owner(key)]))).into_values();
-        let cased = cased.filter_map(|by| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject: by.nonempty_iter().min().clone(), by }));
+        let cased = repeated(app.needs.keys().chain(app.settings.keys()).map(|key| (key.as_ref().to_ascii_lowercase(), owner(key))));
+        let cased = cased.into_values().map(|by| Refusal::Duplicate { subject: by.nonempty_iter().min().clone(), by });
         let built = match &app.source {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),
             Source::Files(Files { folder: _, from: None }) | Source::Image(_) => None,

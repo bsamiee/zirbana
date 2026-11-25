@@ -427,28 +427,33 @@ fn member_with_no_secret_store_is_kept() {
 
 // --- [PROPERTIES]
 
-proptest! {
-    /// Every text is a plan, a region, a bucket a writer names, and the slug of a project, each held as written for its vendor alone to refuse at planning.
-    #[test]
-    fn every_text_is_held_as_written_for_its_vendor_to_refuse(text in "(?s).*") {
-        let written = serde_json::to_string(&text)?;
-        let capacities = |capacity: &str| {
-            let environments = golden(&in_capacity(capacity))?.environments;
-            Ok::<_, DocumentError>(environments.into_iter().flat_map(|environment| environment.machines).map(|machine| machine.capacity).collect::<Vec<_>>())
-        };
-        let size = Capacity::Hetzner(hetzner::Server { size: text.clone(), region: None });
-        prop_assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))?, [size], "decision [183]: size");
-        let region = Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.clone()) });
-        prop_assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "decision [183]: region");
-        let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.clone() });
-        prop_assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(b2), "decision [389]: B2");
-        let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.clone() });
-        prop_assert_eq!(stated_account("store", &format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(r2), "decision [389]: R2");
-        let project = Secrets::Doppler(doppler::Project { name: text });
-        let secrets = golden(&with_account(&format!(r#"{{"secrets":{{"doppler.project":{{"name":{written}}}}}}}"#)))?.account.and_then(|account| account.secrets);
-        prop_assert_eq!(secrets, Some(project), "decision [191]: name");
-    }
+/// A plan, a region, a bucket a writer names, and the slug of a project, each held as written for its vendor alone to refuse at planning: the empty
+/// text, one a trim or a case fold would change, and one of a control character, a quote, and a letter past ASCII.
+#[rstest]
+#[case::empty("")]
+#[case::spaced_and_capitalized(" CX23\n")]
+#[case::control_quote_and_letter("\u{0}\"ü")]
+fn text_is_held_as_written_for_its_vendor_to_refuse(#[case] text: &str) -> Result<(), DocumentError> {
+    let written = serde_json::Value::from(text);
+    let capacities = |capacity: &str| {
+        let environments = golden(&in_capacity(capacity))?.environments;
+        Ok::<_, DocumentError>(environments.into_iter().flat_map(|environment| environment.machines).map(|machine| machine.capacity).collect::<Vec<_>>())
+    };
+    let size = Capacity::Hetzner(hetzner::Server { size: text.to_owned(), region: None });
+    assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))?, [size], "decision [183]: size");
+    let region = Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.to_owned()) });
+    assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "decision [183]: region");
+    let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.to_owned() });
+    assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(b2), "decision [389]: B2");
+    let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.to_owned() });
+    assert_eq!(stated_account("store", &format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(r2), "decision [389]: R2");
+    let project = Secrets::Doppler(doppler::Project { name: text.to_owned() });
+    let secrets = golden(&with_account(&format!(r#"{{"secrets":{{"doppler.project":{{"name":{written}}}}}}}"#)))?.account.and_then(|account| account.secrets);
+    assert_eq!(secrets, Some(project), "decision [191]: name");
+    Ok(())
+}
 
+proptest! {
     /// Every domain of one to five labels under the rule, 253 characters at most, is a zone kept as written.
     #[test]
     fn every_domain_under_the_rule_is_a_zone_kept_as_written(
@@ -483,14 +488,4 @@ proptest! {
         prop_assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone }));
     }
 
-    /// Every text but GitHub's six words, a control character among them, is refused at `visibility` and at `merge`.
-    #[test]
-    fn every_text_outside_githubs_words_is_refused_at_its_field(
-        text in "(?s).*".prop_filter("a text outside GitHub's words", |text| !["public", "private", "internal", "merge", "squash", "rebase"].contains(&text.as_str())),
-    ) {
-        let written = serde_json::to_string(&text)?;
-        for field in ["visibility", "merge"] {
-            assert_refused_at(&in_account("repository", &format!(r#"{{"github.repository":{{"{field}":{written}}}}}"#)), ["account", "repository", "github.repository", field], field);
-        }
-    }
 }

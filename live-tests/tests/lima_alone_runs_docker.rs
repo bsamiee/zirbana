@@ -125,7 +125,7 @@ impl Home {
         runtime
             .block_on(async {
                 installed(url, sha256, &self.folder(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
-                fetched(SCRIPT, SCRIPT_SHA256, &mut tokio::fs::File::from_std(script.reopen()?)).await
+                fetched(SCRIPT, SCRIPT_SHA256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(script.reopen()?, script.path()))).await
             })
             .map_err(io::Error::other)?;
         fs_err::read_to_string(script.path())

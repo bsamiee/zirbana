@@ -101,7 +101,7 @@ where T: Deserialize<'de>
 /// Decodes one JSON object of `T`, a list in its place and input after it refused, each failure at its field.
 ///
 /// # Errors
-/// The path of the first field refused, or the root for a missing key and for input after the object.
+/// The path of the first field refused, of the object that lacks a required key, or of the root for input after the object.
 pub fn read<'de, T>(bytes: &'de [u8]) -> Result<T, Error<serde_json::Error>>
 where T: Deserialize<'de> {
     let (mut json, mut track) = (serde_json::Deserializer::from_slice(bytes), Track::new());

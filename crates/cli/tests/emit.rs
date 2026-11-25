@@ -463,7 +463,7 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
 #[case::node_not_executable("backend.ts", &[("node", "#!/bin/sh\n", 0o644)], ExitCode::Unavailable, &["could not start node: "])]
 #[case::python_absent_from_path("backend.py", &[], ExitCode::Unavailable, &["could not start python3: "])]
 #[case::python_not_executable("backend.py", &[("python3", "#!/bin/sh\n", 0o644)], ExitCode::Unavailable, &["could not start python3: "])]
-// A runtime that writes no map of where its records were written, or one no list of sites spells, gets the refusal's sentence alone
+// A runtime that writes no map of where its records were written, or one no list of sites spells whole, gets the refusal's sentence alone
 // (`ARCHITECTURE.md` section 04.2).
 #[case::runtime_writing_no_map(
     "backend.ts",
@@ -478,6 +478,19 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
         concat!(
             "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n",
             "printf '%s' '[[[], \"backend.ts\", 0]]' > \"$ZIRBANA_OUTDIR/written.json\"\n",
+        ),
+        0o755,
+    )],
+    ExitCode::DataErr,
+    &["this engine refuses: backend: "],
+)]
+#[case::runtime_writing_a_map_with_text_after_it(
+    "backend.ts",
+    &[(
+        "node",
+        concat!(
+            "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n",
+            "printf '%s' '[[[], \"backend.ts\", 3]] []' > \"$ZIRBANA_OUTDIR/written.json\"\n",
         ),
         0o755,
     )],

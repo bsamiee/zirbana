@@ -7,7 +7,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
 use zirbana_types::{
     By, Domain, ExternallyTagged, Field, Form, Host, HttpPath, Id, Keep, Key, Kind, Lifetime, Name, Object, Owner, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Word, ZoneId, grouped,
+    repeated,
 };
 
 use crate::document::duplicates;
@@ -407,10 +408,9 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> + '_ 
     };
     // Each zone and subdomain by the environments that route it, one DNS record however many paths each states.
     let records = environments.iter().flat_map(|environment| {
-        environment.routes.iter().map(|route| (Subject::from(Row::Route { zone: route.zone.clone(), subdomain: route.subdomain.clone(), path: None }), [Subject::from(&environment.id)]))
+        environment.routes.iter().map(|route| (Subject::from(Row::Route { zone: route.zone.clone(), subdomain: route.subdomain.clone(), path: None }), Subject::from(&environment.id)))
     });
-    let records = grouped::<_, _, BTreeSet<_>>(records).into_iter();
-    let records = records.filter_map(|(subject, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject, by }));
+    let records = repeated(records).into_iter().map(|(subject, by)| Refusal::Duplicate { subject, by });
     let named = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);
     let machines = duplicates(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
     named.chain(machines).chain(records).chain(environments.iter().flat_map(each))

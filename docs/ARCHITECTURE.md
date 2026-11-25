@@ -458,7 +458,7 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 
 ### [06.3]-[CRATE_DIRECTIONS]
 
-Which crate may use which. A crate boundary exists where this direction must hold, and the compiler enforces it:
+Which crate may use which in the engine its phases build. A crate boundary exists where this direction must hold. Cargo builds the edges the manifests declare, the gate holds each direct edge against `deny.toml` and the resolved graph against the direction tests of `tests/src/metrics.rs`, and an edge drawn here that no manifest declares yet grants nothing until its `deny.toml` row enters with the manifest row that makes it:
 
 ```mermaid
 flowchart BT

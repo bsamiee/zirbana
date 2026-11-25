@@ -9,8 +9,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use proptest::prelude::{ProptestConfig, prop, prop_assert, prop_assert_eq, proptest};
-use proptest::test_runner::FileFailurePersistence;
+use proptest::prelude::{prop, prop_assert, prop_assert_eq, proptest};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Deserializer, Value, json};
@@ -134,8 +133,6 @@ fn key_is_free_again_once_its_message_finishes_and_every_other_key_still_names_i
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_failure_persistence(FileFailurePersistence::WithSource("proptest-regressions")))]
-
     /// Up to two dozen sends, past the tenth id, each with an optional key drawn from three, the empty key among them, so that most repeat.
     #[test]
     fn sends_of_one_key_share_one_message_and_every_other_send_is_its_own(keys in prop::collection::vec(prop::option::of(prop::sample::select(&["", "a", "b"][..])), 0..24)) {

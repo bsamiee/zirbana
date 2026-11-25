@@ -23,6 +23,7 @@ use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Res
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
+use serde_json::value::RawValue;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -141,8 +142,13 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
     // What a line asks beside the id its answer carries: the label of a `hold`, a label of no character refused, or the error of its answer, the
     // id `null` where the line is no request, text after the request among them (section 5).
     let asked = |line: &str| match read::<Request<'_>>(line.as_bytes()).map_err(serde_path_to_error::Error::into_inner) {
-        Ok(request) if request.method_name() == HOLD =>
-            (request.id().into_owned(), request.params().parse::<Hold>().and_then(|Hold { label }| (!label.is_empty()).then_some(label).ok_or_else(|| ErrorCode::InvalidParams.into()))),
+        // The params are one object, never a list in its place, as decision 423 states them, and no params read as `null`, which no object is.
+        Ok(request) if request.method_name() == HOLD => (
+            request.id().into_owned(),
+            read::<Hold>(request.params.as_deref().map_or("null", RawValue::get).as_bytes())
+                .map_err(|refused| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some(refused.path().to_string())))
+                .and_then(|Hold { label }| (!label.is_empty()).then_some(label).ok_or_else(|| ErrorCode::InvalidParams.into())),
+        ),
         Ok(request) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
         Err(error) => match error.classify() {
             Category::Data => (Id::Null, Err(ErrorObjectOwned::from(ErrorCode::InvalidRequest))),

@@ -1,12 +1,11 @@
 //! `local` resolved on this computer.
 
 use core::iter;
-use std::collections::BTreeSet;
 
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::NEVec;
 use zirbana_document::{Document, Scope};
 use zirbana_types::Supervisor::{Launchd, Systemd};
-use zirbana_types::{Os, ProcessReference, Refusal, Subject, grouped};
+use zirbana_types::{Os, ProcessReference, Refusal, Subject, repeated};
 
 use crate::Resources;
 use crate::parts::{Instance, landed, requested};
@@ -30,8 +29,7 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
         .apps
         .iter()
         .flat_map(|app| app.processes.iter().filter_map(|(name, process)| Some((process.port?, Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })))));
-    let collided = grouped::<_, _, BTreeSet<_>>(ported.map(|(port, process)| (port, [process]))).into_iter();
-    let collided = collided.filter_map(|(port, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| Refusal::Duplicate { subject: Subject::Port(port), by }));
+    let collided = repeated(ported).into_iter().map(|(port, by)| Refusal::Duplicate { subject: Subject::Port(port), by });
     refused.extend(iter::chain(requested, collided));
     NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances }), Err)
 }

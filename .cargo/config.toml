@@ -6,7 +6,8 @@ rustflags   = ["-Zthreads=0"] # Parallel frontend on every core. This spelling m
 fingerprint = "content"       # Freshness by checksum, which `-Zchecksum-freshness` reads, where a touched file alone rebuilds under mtime
 
 [env]
-DYLINT_RUSTFLAGS = "-Zflatten-format-args=no"
+DYLINT_RUSTFLAGS                     = "-Zflatten-format-args=no"
+PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"                        # A failing case prints its seed, and no run writes a regressions file beside a test, since a case worth keeping is a row of its table
 
 [resolver]
 feature-unification = "workspace" # A build of one package takes the features the workspace's build unified, so an agent's `-p` check reuses the gate's units

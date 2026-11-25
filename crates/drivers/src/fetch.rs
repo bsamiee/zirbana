@@ -17,8 +17,7 @@ use hyper_util::rt::TokioExecutor;
 use sha2::{Digest as _, Sha256};
 use tar::Archive;
 use tempfile::NamedTempFile;
-use tokio::fs::File;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::task;
 
 /// What a fetch refuses, or fails at.
@@ -52,11 +51,11 @@ pub enum Packed {
     Whole(&'static str),
 }
 
-/// Writes what `url` answers into `file` as each frame arrives, hashing every byte on its way, and returns once their SHA-256 is `sha256`.
+/// Writes what `url` answers into `file`, a file or any other writer, as each frame arrives, hashing every byte on its way, and returns once their SHA-256 is `sha256`.
 ///
 /// Only an `Ok` lets a caller run or unpack what `file` holds. Redirects are followed to the tenth, as a release on GitHub redirects to its
 /// storage. The client trusts this computer's own roots and speaks TLS 1.3 alone, as `rustls` does without its `tls12` feature.
-pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut File) -> Result<(), Unfetched> {
+pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut (impl AsyncWrite + Unpin)) -> Result<(), Unfetched> {
     let https = HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build();
     let client = Client::builder(TokioExecutor::new()).build::<_, String>(https);
     let mut answer = client.get(Uri::from_static(url)).await?;
@@ -98,7 +97,7 @@ pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, i
     let place = program.parent().unwrap_or(folder);
     fs_err::tokio::create_dir_all(place).await?;
     let file = NamedTempFile::new_in(place)?;
-    fetched(url, sha256, &mut File::from_std(file.reopen()?)).await?;
+    fetched(url, sha256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(file.reopen()?, file.path()))).await?;
     let held = match packed {
         Packed::Bare => file,
         // The program `member` of the archive, copied into a temporary file beside its place, with every other member unpacked inside `folder`.

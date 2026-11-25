@@ -3,28 +3,19 @@
 //! read, and no command run but the POSIX shell that reads `sg`'s line.
 //!
 //! Written from `DESIGN.md` section 07.1, decisions [200], [203], [204], [396], [417], and [418] of its section 16, `research/docker-access.md`
-//! section 03, and the picks of `research/phase-05-plan.md` sections 04.1 and 04.5. The interface these tests call, in `zirbana_planner::access`:
-//! - `endpoint(os: Os, folder: &Path) -> PathBuf`: the socket of this computer's Docker, `folder` being the engine's own, on a Mac the one the
-//!   guest's file forwards to `sock/docker.sock` of the guest's folder under Lima's home (decision [396])
-//! - `outdated(status: u16, message: &str) -> bool`: whether Docker's refusal is the one of a daemon older than the API version the engine names
-//! - `user(passwd: &str, uid: u32) -> Option<&str>`: the name `/etc/passwd`, given as its text, holds for a user id
-//! - `installing(script: &Path, user: &str, terminal: bool) -> [Vec<&OsStr>; 2]`: the arguments of `sudo` for each step of the install
-//! - `regrouped(groups: &str, user: &str, held: &[u32], invocation) -> Result<[OsString; 4], Unregrouped>`: the command, program first, that runs an
-//!   invocation again under group `docker`, `groups` being the text of `/etc/group` and `held` the ids of the process's groups
+//! section 03, and the picks of `research/phase-05-plan.md` sections 04.1 and 04.5.
 //!
 //! Owed elsewhere, and tested nowhere here: the fetch of the script with its hash checked, a socket with no daemon behind it, and an install in a
 //! fresh guest, each the driver's, in `live-tests/tests/docker_installs_on_linux.rs`, and an older daemon's refusal as Docker 28.0.4 sends it, in
 //! `live-tests/tests/docker_answers_at_the_named_version.rs`.
 
 use core::{assert_matches, iter};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use proptest::collection::vec;
-use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_planner::access::{Unregrouped, endpoint, installing, outdated, regrouped, user};
 use zirbana_types::Os;
@@ -77,11 +68,13 @@ fn the_script_runs_at_the_pinned_release_and_the_user_joins_docker_each_under_su
 
 #[test]
 fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_whole() -> io::Result<()> {
-    let words = ["it's", "two words", "line\nbreak", "", "$HOME", "`id`", "a\\b", "*"];
-    let [sg, group, command, line] = regrouped(GROUPS, "zirbana-trial", &[1000, 27], iter::chain(["printf", "%s\\0"], words)).map_err(io::Error::other)?;
+    // Each word a shell would split, expand, or join, an empty one, and one of bytes that are no UTF-8, which a path can hold.
+    let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xff\x01\x7f"];
+    let invocation = iter::chain([b"printf".as_slice(), b"%s\\0"], words).map(OsStr::from_bytes);
+    let [sg, group, command, line] = regrouped(GROUPS, "zirbana-trial", &[1000, 27], invocation).map_err(io::Error::other)?;
     assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "decision 204: `sg docker -c` and one line");
     let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
-    let want = words.iter().flat_map(|word| [word.as_bytes(), b"\0"]).flatten().copied().collect::<Vec<_>>();
+    let want = words.iter().flat_map(|word| [*word, b"\0"]).flatten().copied().collect::<Vec<_>>();
     // Decision 204: each word reaches the program whole through the line `/bin/sh -c` reads, none split, expanded, or joined.
     assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {line:?}`");
     Ok(())
@@ -106,18 +99,4 @@ fn a_process_that_would_be_refused_again_is_never_run_again(#[case] user: &str, 
 fn a_group_id_that_is_no_number_is_refused() {
     let again = regrouped("docker:x:9x9:zirbana-trial\n", "zirbana-trial", &[1000], ["zirbana"]);
     assert_matches!(again, Err(Unregrouped::Group(_)), "`/etc/group` naming group `docker` by `9x9`");
-}
-
-proptest! {
-    /// Every word of bytes but NUL, text past UTF-8 and the empty word included, reaches the program whole through the `/bin/sh -c` that `sg -c`
-    /// hands its line to (decision 204, ledger row [46] of `STANDARD.md`), none split, expanded, or joined. One word at least follows the format,
-    /// since `printf` with none prints it once.
-    #[test]
-    fn every_word_reaches_its_program_whole_through_the_shell_sg_starts(words in vec(vec(1_u8..=255, 0..7), 1..5)) {
-        let invocation = iter::chain([OsString::from("printf"), OsString::from("%s\\0")], words.iter().cloned().map(OsString::from_vec));
-        let [_, _, _, line] = regrouped(GROUPS, "zirbana-trial", &[1000], invocation).map_err(io::Error::other)?;
-        let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
-        let want = words.iter().flat_map(|word| [word.as_slice(), b"\0"]).flatten().copied().collect::<Vec<_>>();
-        prop_assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {:?}`", line);
-    }
 }

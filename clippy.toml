@@ -158,6 +158,7 @@ disallowed-methods          = [
     { path = "tokio::fs::File::open", allow-invalid = true, replacement = "fs_err::tokio::File::open", reason = "`io::Error` names no path" },
     { path = "tokio::fs::File::create", allow-invalid = true, replacement = "fs_err::tokio::File::create", reason = "`io::Error` names no path" },
     { path = "tokio::fs::File::create_new", allow-invalid = true, replacement = "fs_err::tokio::File::create_new", reason = "`io::Error` names no path" },
+    { path = "tokio::fs::File::from_std", allow-invalid = true, replacement = "fs_err::tokio::File::from_std", reason = "`io::Error` names no path" },
     { path = "tokio::fs::OpenOptions::open", allow-invalid = true, reason = "`io::Error` names no path, use `fs_err::tokio::OpenOptions::open`" },
     { path = "tokio::fs::DirBuilder::create", allow-invalid = true, reason = "`io::Error` names no path, use `fs_err::tokio::DirBuilder::create`" },
     { path = "std::path::Path::to_string_lossy", reason = "Replaces non-UTF-8 bytes silently, use `Path::to_str`" },

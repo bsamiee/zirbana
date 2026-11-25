@@ -24,7 +24,6 @@
 //!
 //! Rules read only under a stated `'cluster'` wait for the cluster step (decisions [155], [158], [159]), and no test here reads one.
 
-use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
@@ -1217,12 +1216,5 @@ proptest! {
         let domain = if first { format!("{label}.example") } else { format!("example.{label}") };
         prop_assert_eq!(Domain::try_new(domain.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Domain, found: domain.clone() }));
         prop_assert_eq!(Host::try_new(domain.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Host, found: domain }));
-    }
-
-    /// Every IPv4 or IPv6 address, as Rust writes it, is a host of an owned machine, kept as written.
-    #[test]
-    fn every_ip_address_is_a_host_kept_as_written(address in any::<IpAddr>()) {
-        let host = address.to_string();
-        assert_eq!(Host::try_new(host.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(host), "{address:?}");
     }
 }

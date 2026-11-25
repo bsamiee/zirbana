@@ -11,8 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
-use proptest::test_runner::FileFailurePersistence;
+use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_codegen::{CodegenError, Fault, Named, Unbuilt, Unmade, python, typescript};
@@ -992,8 +991,6 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), Unran> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_failure_persistence(FileFailurePersistence::WithSource("proptest-regressions")))]
-
     /// TypeScript alone: each comment ends where the generator ends it, a field's doc of any text, `*/` and line breaks included, closing the field's comment and
     /// the builder's alone.
     #[test]

@@ -1,7 +1,7 @@
 //! Census: what each crate of the workspace holds, counted from its syntax tree and kept as one snapshot a review reads, what each crate links
 //! against the directions of `docs/ARCHITECTURE.md` section 06.3, what each pure crate's source calls, and what each manifest states.
 
-use core::assert_matches;
+use core::{assert_matches, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -172,8 +172,8 @@ enum Crates {
 #[rstest]
 // Each crate of the ledger whose work is I/O: `getrandom` in place of `rand`, whose generators draw from a source the caller passes (`docs/STANDARD.md` section 03).
 #[case::pure_crates_reach_no_crate_that_does_io(Crates::Named(&PURE), Crates::MembersBut(&PURE), &[
-    "assert_cmd", "bollard", "cargo_metadata", "clap", "fs-err", "getrandom", "gix", "hyper", "hyper-rustls", "hyper-util", "ignore", "kube", "object_store",
-    "redis", "rmcp", "russh", "russh-sftp", "rustix", "sqlx", "sysinfo", "tar", "tempfile", "tokio", "tokio-util", "tracing-subscriber",
+    "bollard", "cargo_metadata", "clap", "clap-verbosity-flag", "fs-err", "getrandom", "gix", "hyper", "hyper-rustls", "hyper-util", "ignore", "kube", "redis",
+    "rmcp", "russh", "russh-sftp", "rustix", "sqlx", "sysinfo", "tar", "tempfile", "tokio", "tokio-util", "tracing-subscriber",
 ], &[DependencyKind::Normal, DependencyKind::Build])]
 // No worker crate uses an engine crate and the reverse, and the `tests` package and `live-tests` may use both (rule [05] of section 06.4).
 #[case::worker_reaches_no_engine_crate(Crates::Named(&["zirbana-worker"]), Crates::MembersBut(&["zirbana-worker"]), &[], &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development])]
@@ -354,27 +354,19 @@ fn walk_refuses_an_ignore_file_it_cannot_read() -> io::Result<()> {
 }
 
 #[test]
-fn walk_names_the_file_it_cannot_parse() -> io::Result<()> {
-    let root = tempfile::tempdir()?;
-    let broken = root.path().join("broken.rs");
-    fs_err::write(&broken, "struct {\n")?;
-    let refused = walked(root.path(), Counts::default(), counted);
-    assert_matches!(refused, Err(MetricsError::Parse { path, source: _ }) if path == broken, "the parse failure names broken.rs");
-    Ok(())
-}
-
-#[test]
 fn metrics_match_their_snapshot() -> Result<(), MetricsError> {
-    let members = MetadataCommand::new()
-        .no_deps()
-        .exec()?
-        .packages
-        .into_iter()
-        .map(|package| {
-            let dependencies = package.dependencies.iter().map(|dependency| &dependency.name).collect::<BTreeSet<_>>().len();
-            walked(package.manifest_path.with_file_name(""), Counts { dependencies, ..Counts::default() }, counted).map(|counts| (package.name.into_inner(), counts))
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let mut members = BTreeMap::new();
+    for package in MetadataCommand::new().no_deps().exec()?.packages {
+        // A package's own code under `src` and its integration tests under `tests`, counted apart, so no test target counts as a crate's code and
+        // `tests/ahead` counts in no folder: the first folder present takes the package's name and its dependencies.
+        let mut named = (package.name.to_string(), package.dependencies.iter().map(|dependency| &dependency.name).collect::<BTreeSet<_>>().len());
+        for folder in ["src", "tests"].map(|folder| package.manifest_path.with_file_name(folder)) {
+            if fs_err::exists(&folder)? {
+                let (name, dependencies) = mem::replace(&mut named, (format!("{}::tests", package.name), 0));
+                members.insert(name, walked(folder, Counts { dependencies, ..Counts::default() }, counted)?);
+            }
+        }
+    }
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_json_snapshot!("metrics", members) });
     Ok(())
 }

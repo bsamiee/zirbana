@@ -13,7 +13,7 @@ doctest = false # No doc comment holds an example to run
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "from_str"] }
 jiff = { workspace = true, features = ["serde"] }
-nonempty-collections.workspace = true
+nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
 schemars.workspace = true
 serde.workspace = true

@@ -29,12 +29,12 @@ zirbana-types     = { path = "crates/types" }
 
 # --- [ERRORS]
 
-thiserror = { version = "2.0.21", default-features = false, features = ["std"] } # One error enum per crate, typed sources and subjects
+thiserror = { version = "2.0.21", default-features = false } # One error enum per crate, typed sources and subjects
 sysexits  = { version = "0.13.0", default-features = false, features = ["std"] } # Exit status of the engine, each error variant converting into its code
 
 # --- [COMMAND_LINE]
 
-clap = { version = "4.6.9", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] } # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
+clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] } # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }                          # `-v` and `-q` of every command, global and exclusive, as the level of `tracing`
 
 # --- [DERIVES]
@@ -67,13 +67,13 @@ nutype = { version = "0.8.0", default-features = false, features = ["derive_unch
 
 itertools = { version = "0.15.0", default-features = false } # Iterator members std lacks: an iterator written with a separator, and results split into their successes and failures
 
-nonempty-collections = { version = "1.4.0", default-features = false, features = ["serde"] } # Lists that hold at least one item: an argument list, and the refusals of one document
+nonempty-collections = { version = "1.4.0", default-features = false } # Lists that hold at least one item: an argument list, and the refusals of one document
 
 # --- [TIME_AND_SIZE]
 
 bytesize = { version = "2.7.0", default-features = false }                              # Sizes a document writes as text with a unit, SI and IEC
 croner   = { version = "5.0.0", default-features = false, features = ["jiff"] }         # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
-jiff     = { version = "1.0.2", default-features = false, features = ["std"] }          # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
+jiff     = { version = "1.0.3", default-features = false, features = ["alloc"] }        # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 
 # --- [FILES]
 
@@ -107,7 +107,7 @@ tar    = { version = "0.4.46", default-features = false }                       
 
 # --- [HOST]
 
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Ids and groups of this process
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] } # Ids and groups of this process, and whether it may run a file
 
 # --- [RANDOM]
 
@@ -136,7 +136,7 @@ sysinfo         = { version = "0.40.4", default-features = false, features = ["s
 
 # --- [EVENTS]
 
-tracing            = { version = "0.1.44", default-features = false, features = ["std"] }                 # Events of the engine's commands and drivers, each with its level and fields
+tracing            = { version = "0.1.44", default-features = false }                                   # Events of the engine's commands and drivers, each with its level and fields
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] } # Events written to stderr past the level of `-v` and `-q`, or the directives of `ZIRBANA_LOG`
 
 # --- [SHELL]

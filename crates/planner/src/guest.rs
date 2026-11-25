@@ -14,10 +14,10 @@ use serde::Deserialize;
 use serde_json::json;
 use zirbana_document::{CommandLine, Daemon, Docker, Program, Scope};
 use zirbana_resolver::Keep;
-use zirbana_types::{Id, Name, Restart, Size, Start, read};
+use zirbana_types::{Id, Name, Os, Restart, Size, Start, read};
 
 use crate::access::RELEASE;
-use crate::supervisor::{Own, kept};
+use crate::supervisor::{Own, kept, path};
 
 /// The engine's guest, under Lima's home of the engine's folder (decision 205).
 pub const NAME: &str = "zirbana";
@@ -179,7 +179,7 @@ pub fn agent(home: &Path) -> io::Result<Daemon<Keep, Scope>> {
         id: Id { name: Name::try_new("lima").map_err(io::Error::other)? },
         command: CommandLine { program: Program::Absolute(format!("{folder}/bin/limactl")), arguments: ["start", "--tty=false", NAME].map(str::to_owned).into() },
         scope: Scope::User,
-        env: BTreeMap::from([("LIMA_HOME".to_owned(), format!("{folder}/lima")), ("PATH".to_owned(), format!("{folder}/bin:/usr/bin:/bin:/usr/sbin:/sbin"))]),
+        env: BTreeMap::from([("LIMA_HOME".to_owned(), format!("{folder}/lima")), ("PATH".to_owned(), format!("{folder}/bin:{}", path(Os::Macos)))]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },
         on: None,
         ..

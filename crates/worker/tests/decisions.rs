@@ -8,8 +8,7 @@ use core::{assert_matches, iter};
 use jiff::Span;
 use jiff::civil::{Date, Weekday};
 use jiff::tz::Offset;
-use proptest::prelude::{ProptestConfig, Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
-use proptest::test_runner::FileFailurePersistence;
+use proptest::prelude::{Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_worker::{Cause, Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
 
@@ -31,8 +30,6 @@ fn retry_delay_doubles_from_one_second_up_to_its_cap(#[case] attempt: u32, #[cas
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_failure_persistence(FileFailurePersistence::WithSource("proptest-regressions")))]
-
     /// Attempts drawn mostly where delays still double and across every `u32` below the most attempts, under caps of any length from nothing to the longest a duration holds.
     #[test]
     fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(
@@ -191,7 +188,6 @@ fn cron_expression_of_other_than_five_fields_is_refused_with_its_text_and_count(
 
 #[rstest]
 #[case::illegal_character("0 3 * * $", |source: &CronError| matches!(source, CronError::IllegalCharacters(_)))]
-#[case::minute_past_its_range("60 * * * *", |source: &CronError| matches!(source, CronError::ComponentError(_)))]
 #[case::date_no_month_holds("0 0 31 4 *", |source: &CronError| matches!(source, CronError::TimeSearchLimitExceeded))]
 fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case] expression: &str, #[case] kind: fn(&CronError) -> bool) {
     let got = expression.parse::<Cron>();

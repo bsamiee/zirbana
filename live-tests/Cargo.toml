@@ -26,7 +26,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
-jiff.workspace = true
+jiff = { workspace = true, features = ["std"] }
 nonempty-collections.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rstest.workspace = true
@@ -39,4 +39,4 @@ serde_path_to_error.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "time"] }

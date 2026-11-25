@@ -11,7 +11,6 @@ use std::{env, process};
 
 use rustix::process::{Gid, getegid, getgroups, getuid};
 use tempfile::NamedTempFile;
-use tokio::fs::File;
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use zirbana_planner::access::{self, SCRIPT, SCRIPT_SHA256, installing, regrouped};
@@ -33,7 +32,7 @@ pub async fn accessed(socket: &Path, arguments: impl IntoIterator<Item: AsRef<Os
     let connected = match UnixStream::connect(socket).await {
         Err(absent) if absent.kind() == ErrorKind::NotFound => {
             let (user, script) = (user().await?, NamedTempFile::new()?);
-            fetched(SCRIPT, SCRIPT_SHA256, &mut File::from_std(script.reopen()?)).await?;
+            fetched(SCRIPT, SCRIPT_SHA256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(script.reopen()?, script.path()))).await?;
             for words in installing(script.path(), &user, io::stdin().is_terminal()) {
                 let mut step = Command::new("sudo");
                 let status = step.args(words).status().await?;

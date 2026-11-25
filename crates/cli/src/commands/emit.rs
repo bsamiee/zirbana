@@ -131,10 +131,13 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
         .exit_ok()
         .map_err(|source| EngineError::Failed { definition: file, source })?;
     let bytes = fs_err::read(folder.path().join("document.json")).map_err(|source| if source.kind() == ErrorKind::NotFound { EngineError::Unwritten(file) } else { source.into() })?;
-    // A map no file holds, which a runtime that writes none leaves, or one no list of sites spells, names no line.
+    // A map no file holds, which a runtime that writes none leaves, or one no list of sites spells whole, names no line.
     let sites = fs_err::read(folder.path().join("written.json"))
         .map_err(serde_json::Error::io)
-        .and_then(|sites| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&sites)).map_err(serde_path_to_error::Error::into_inner))
+        .and_then(|map| {
+            let mut json = serde_json::Deserializer::from_slice(&map);
+            serde_path_to_error::deserialize(&mut json).map_err(serde_path_to_error::Error::into_inner).and_then(|sites| json.end().map(|()| sites))
+        })
         .unwrap_or_else(|unread| {
             tracing::debug!(error = %Report::new(unread), "the definition's run wrote no map of where its records were written");
             Vec::new()

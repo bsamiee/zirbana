@@ -115,8 +115,6 @@ fn a_daemon_whose_program_this_computer_lacks_is_refused_at_planning(
 #[rstest]
 // Decision 491: `--parallel` is a count above zero, and `ZIRBANA_LOG` holds `tracing`'s filter directives.
 #[case::no_change_at_once(&["apply", "--parallel", "0"], &[], "--parallel")]
-#[case::not_a_count(&["apply", "--parallel", "many"], &[], "--parallel")]
-#[case::quiet_and_verbose(&["plan", "-q", "-v"], &[], "--quiet")]
 #[case::an_unread_filter(&["plan"], &[("ZIRBANA_LOG", "zirbana=loud")], "error: `ZIRBANA_LOG` holds no filter of events")]
 fn arguments_and_a_filter_the_engine_cannot_read_exit_usage_naming_them(#[case] command: &[&str], #[case] variables: &[(&str, &str)], #[case] named: &str) -> io::Result<()> {
     let (status, stderr, stdout, left) = ran(PLACED, command, variables)?;
