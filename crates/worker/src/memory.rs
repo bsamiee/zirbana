@@ -10,7 +10,7 @@ use std::collections::btree_map::Entry;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::value::RawValue;
 
-use crate::decisions::{Envelope, LEASE, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, next, renewals, shutdown};
+use crate::decisions::{Envelope, LEASE, Message, Next, Open, Outcome, Poll, Reason, Retry, Shutdown, next, renewals, shutdown};
 
 /// A queue held in memory, every message of it lost with it.
 #[derive(Debug)]
@@ -48,7 +48,7 @@ enum State {
 
 /// Where a shutdown stands once it starts.
 #[derive(Debug, Clone, Copy)]
-enum Stopping {
+pub(crate) enum Stopping {
     /// Running work has `grace` from `began` to finish.
     Grace { began: Timestamp, grace: Duration },
     /// A poll returned the shutdown, and no poll returns anything again.
@@ -57,9 +57,11 @@ enum Stopping {
 
 impl Memory {
     /// An empty queue of the worker `open` opens on the memory store, under the `timeout` and `retry` it states.
+    ///
+    /// Its source is the caller's to have matched, since a store reads none of a memory queue's link.
     #[must_use]
-    pub const fn new(open: Open) -> Self {
-        let Open { source: Source::Memory, timeout, retry } = open;
+    pub const fn new(open: &Open) -> Self {
+        let Open { source: _, timeout, retry } = *open;
         Self { retry, timeout, issued: 0, queued: BTreeMap::new(), keys: BTreeMap::new(), dead: Vec::new(), stopping: None }
     }
 
@@ -122,7 +124,7 @@ impl Memory {
                 continue;
             }
             let Queued { key: _, enqueued, headers, payload, read: _, state: _ } = due;
-            break Some(Poll::Work(Envelope { id: id.clone(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() }));
+            break Some(Poll::Work(Envelope { id: id.clone(), delivery: attempt.to_string(), attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() }));
         }
     }
 
@@ -147,7 +149,7 @@ impl Memory {
         }
         if let Next::Dead(cause) = ended {
             headers.insert("dead".to_owned(), cause.to_string());
-            self.dead.push(Envelope { id: held, attempt, enqueued, headers, payload });
+            self.dead.push(Envelope { id: held, delivery: attempt.to_string(), attempt, enqueued, headers, payload });
         }
     }
 

@@ -131,18 +131,24 @@ fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] 
 }
 
 /// A worker's `timeout` is none where it states none, and each field of `retry` it leaves out takes 5 attempts or a cap of 5 minutes
-/// (decisions 96, 309, and 535).
+/// (decisions 96, 309, and 535), its source the link a record holds, `{ store, url, name }` for PostgreSQL (decision 564).
 #[rstest]
-#[case::bare_golden(include_str!("messages/open-bare.json"), None, 5, Duration::from_mins(5))]
-#[case::full_golden(include_str!("messages/open-full.json"), Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
+#[case::bare_golden(include_str!("messages/open-bare.json"), None, None, 5, Duration::from_mins(5))]
+#[case::full_golden(include_str!("messages/open-full.json"), None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
+#[case::postgres_golden(include_str!("messages/open-postgres.json"), Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
 fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
     #[case] message: &str,
+    #[case] link: Option<(&str, &str)>,
     #[case] timeout: Option<Duration>,
     #[case] attempts: u32,
     #[case] cap: Duration,
 ) -> Result<(), Box<dyn Error>> {
-    let Open { source: Source::Memory, timeout: stated, retry: Retry { attempts: tried, cap: capped } } = decoded::<Open>(message)?;
-    assert_eq!((stated, tried.get(), capped), (timeout, attempts, cap), "message: {message}");
+    let Open { source, timeout: stated, retry: Retry { attempts: tried, cap: capped } } = decoded::<Open>(message)?;
+    let linked = match &source {
+        Source::Memory => None,
+        Source::Postgres { url, name } => Some((url.as_str(), name.as_str())),
+    };
+    assert_eq!((linked, stated, tried.get(), capped), (link, timeout, attempts, cap), "message: {message}");
     Ok(())
 }
 
@@ -159,6 +165,8 @@ fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: D
 #[rstest]
 #[case::field_no_opening_holds(r#"{"source":{"store":"memory"},"concurrency":4}"#, &["concurrency"])]
 #[case::field_no_retry_holds(r#"{"source":{"store":"memory"},"retry":{"backoff":"exponential"}}"#, &["retry", "backoff"])]
+#[case::postgres_link_with_no_name(r#"{"source":{"store":"postgres","url":"postgres://db/media"}}"#, &["source"])]
+#[case::store_no_worker_reads(r#"{"source":{"store":"valkey","url":"valkey://db","name":"uploads"}}"#, &["source", "store"])]
 fn opening_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
     let got = decoded::<Open>(message);
     assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
@@ -176,6 +184,7 @@ fn shutdown_asked_with_a_field_it_lacks_is_refused_at_that_field() {
 fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanosecond() -> Result<(), Box<dyn Error>> {
     let work = Poll::Work(Envelope {
         id: "1732406400000-0".to_owned(),
+        delivery: "1".to_owned(),
         attempt: NonZero::<u32>::MIN,
         enqueued: Timestamp::constant(1_795_489_200, 123_456_789),
         headers: BTreeMap::new(),
@@ -184,7 +193,8 @@ fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanose
     let encoded = serde_json::to_string(&work)?;
     let forms = decoded::<BTreeMap<&str, BTreeMap<&str, &RawValue>>>(&encoded)?;
     let got = forms.get("work").map(|fields| fields.iter().map(|(name, text)| (*name, text.get())).collect::<BTreeMap<_, _>>());
-    let fields = [("attempt", "1"), ("enqueued", r#""2026-11-24T03:00:00.123456789Z""#), ("headers", "{}"), ("id", r#""1732406400000-0""#), ("payload", "[9007199254740993,1.00]")];
+    let fields =
+        [("attempt", "1"), ("delivery", r#""1""#), ("enqueued", r#""2026-11-24T03:00:00.123456789Z""#), ("headers", "{}"), ("id", r#""1732406400000-0""#), ("payload", "[9007199254740993,1.00]")];
     assert_eq!(got, Some(BTreeMap::from(fields)), "encoded: {encoded}");
     Ok(())
 }
@@ -193,6 +203,7 @@ fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanose
 #[case::work(
     Poll::Work(Envelope {
         id: "9007199254740993".to_owned(),
+        delivery: "01a2127a-5c3e-7c01-9d6f-2f1b3c4d5e6f".to_owned(),
         attempt: const { NonZero::new(2).unwrap() },
         enqueued: Timestamp::constant(1_795_489_200, 0),
         headers: BTreeMap::from([("traceparent".to_owned(), TRACEPARENT.to_owned())]),

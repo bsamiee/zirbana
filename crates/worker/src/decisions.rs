@@ -21,7 +21,7 @@ use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 
 /// The message a binding opens a worker with.
 #[serde_as]
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Open {
     /// Where its work comes from.
@@ -38,11 +38,13 @@ pub struct Open {
 ///
 /// A form with no field reads past any other key beside its tag, as serde reads every internally tagged form, which decision 442 accepts of
 /// a message only a binding this product generates writes.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "store", rename_all = "lowercase")]
 pub enum Source {
     /// A queue held in memory, as `memory()` returns it.
     Memory,
+    /// A queue of the work schema in the PostgreSQL database `url` names, as a record's link `{ store, url, name }` holds it (decision 564).
+    Postgres { url: String, name: String },
 }
 
 /// What a worker states as `retry`, each field it leaves out taking its default, the value a worker that states none takes.
@@ -119,6 +121,8 @@ pub struct Message {
 pub struct Envelope {
     /// The id the store issued, as text.
     pub id: String,
+    /// The text the store issued for the lease this delivery holds, which its completion names.
+    pub delivery: String,
     /// The store's read count of the work, this delivery included.
     pub attempt: NonZero<u32>,
     /// The instant the work was sent.

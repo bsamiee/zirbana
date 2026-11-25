@@ -38,6 +38,10 @@ path = "tests/parts_start_under_up.rs"
 name = "postgres_image_holds_its_extensions"
 path = "tests/postgres_image_holds_its_extensions.rs"
 
+[[test]]
+name = "postgres_store_keeps_its_work"
+path = "tests/postgres_store_keeps_its_work.rs"
+
 [lints]
 workspace = true
 
@@ -50,6 +54,7 @@ zirbana-planner.workspace = true
 zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
+zirbana-worker = { workspace = true, features = ["postgres"] }
 bollard = { workspace = true, features = ["http", "pipe"] }
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }

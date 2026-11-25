@@ -14,13 +14,19 @@ doctest = false # No doc comment holds an example to run
 name = "worker"
 path = "tests/main.rs"
 
+[features]
+postgres = ["dep:jiff-sqlx", "dep:serde_path_to_error", "dep:sqlx"] # The PostgreSQL store: its work schema, a queue's poll and complete, and the mover's steps
+
 [dependencies]
 croner.workspace = true
 derive_more.workspace = true
 jiff = { workspace = true, features = ["serde"] }
+jiff-sqlx = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = { workspace = true, optional = true }
 serde_with.workspace = true
+sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

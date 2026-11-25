@@ -1,1 +1,1 @@
-{ "work": { "id": "9007199254740993", "attempt": 2, "enqueued": "2026-11-24T03:00:00Z", "headers": { "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }, "payload": { "id": "<id>" } } }
+{ "work": { "id": "9007199254740993", "delivery": "01a2127a-5c3e-7c01-9d6f-2f1b3c4d5e6f", "attempt": 2, "enqueued": "2026-11-24T03:00:00Z", "headers": { "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }, "payload": { "id": "<id>" } } }

@@ -2652,6 +2652,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-sqlx"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4996ad290ff7f7081becdda47e28556fbebb81618c599eac5d09182b5a60e38"
+dependencies = [
+ "jiff 1.0.3",
+ "sqlx",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5447,6 +5457,7 @@ dependencies = [
  "zirbana-resolver",
  "zirbana-store",
  "zirbana-types",
+ "zirbana-worker",
 ]
 
 [[package]]
@@ -5575,12 +5586,14 @@ dependencies = [
  "croner",
  "derive_more",
  "jiff 1.0.3",
+ "jiff-sqlx",
  "proptest",
  "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sqlx",
  "thiserror",
 ]
 
