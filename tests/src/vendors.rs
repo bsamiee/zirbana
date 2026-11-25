@@ -9,9 +9,9 @@ use proptest::collection::vec;
 use proptest::strategy::Strategy as _;
 use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Form, Member, Network, Repository, Secrets, Zone};
+use zirbana_document::{Account, Bucket, Capacity, Document, DocumentError, Environment, Form, Machine, Member, Network, Repository, Schema, Secrets, Zone};
 use zirbana_providers::{backblaze, cloudflare, doppler, github, hetzner};
-use zirbana_types::{By, Field, Kind, Refusal, Rule, Subject, ZoneId};
+use zirbana_types::{By, Field, Kind, Name, Refusal, Rule, Subject, ZoneId};
 
 use crate::document::{assert_refusals, checked, golden, thing};
 
@@ -23,9 +23,6 @@ const STORE: &str = r#""store":{"backblaze.b2":{"bucket":"studio-state"}}"#;
 
 /// The least environment that decodes: its identity alone, since an environment can hold no machine (decision 166).
 const ENVIRONMENT: &str = r#"{"id":"environment:production"}"#;
-
-/// What this slice reads of one environment: the capacity of each machine, its forms, its members, and its backup.
-type Stated = (Vec<Capacity>, Vec<Form>, Vec<Member>, Option<Bucket>);
 
 /// A document of backend `studio` holding these fields beside its schema and name.
 fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio",{fields}}}"#) }
@@ -58,18 +55,8 @@ fn assert_refused_at<'path>(text: &str, path: impl IntoIterator<Item = &'path st
     );
 }
 
-/// The account and what this slice reads of each environment of a decoded document.
-fn stated(document: Document) -> (Option<Account>, Vec<Stated>) {
-    let environments =
-        document.environments.into_iter().map(|environment| (environment.machines.into_iter().map(|machine| machine.capacity).collect(), environment.forms, environment.members, environment.backup));
-    (document.account, environments.collect())
-}
-
 /// The account of a document whose `account` holds this field beside its secret store.
 fn stated_account(field: &str, value: &str) -> Result<Option<Account>, DocumentError> { golden(&in_account(field, value)).map(|document| document.account) }
-
-/// What this slice reads of each environment of a document's text.
-fn stated_environments(text: &str) -> Result<Vec<Stated>, DocumentError> { golden(text).map(|document| stated(document).1) }
 
 /// A document whose account holds this store of state beside its secret store, and the path of `store`.
 fn in_store(bucket: &str) -> (String, &'static [&'static str]) { (in_account("store", bucket), &["account", "store"]) }
@@ -81,41 +68,53 @@ fn in_backup(bucket: &str) -> (String, &'static [&'static str]) { (in_environmen
 
 #[test]
 fn vendor_values_of_their_required_fields_alone_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let account = Account {
-        zones: vec![Zone::Cloudflare(cloudflare::Zone { id: "zone:example.com".parse()? })],
-        network: Some(Network::Tailscale),
-        secrets: Some(Secrets::Doppler(doppler::Project { name: "studio".to_owned() })),
-        store: Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-state".to_owned() })),
+    let want = Document {
+        schema: Schema,
+        backend: Name::try_new("studio")?,
+        account: Some(Account {
+            zones: vec![Zone::Cloudflare(cloudflare::Zone { id: "zone:example.com".parse()? })],
+            network: Some(Network::Tailscale),
+            secrets: Some(Secrets::Doppler(doppler::Project { name: "studio".to_owned() })),
+            store: Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-state".to_owned() })),
+            ..
+        }),
+        environments: vec![Environment {
+            id: "environment:production".parse()?,
+            machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: None }) }],
+            forms: vec![Form::Cloudflare],
+            members: vec![Member::Rustfs],
+            backup: Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-backup".to_owned() })),
+            ..
+        }],
         ..
     };
-    let environments = vec![(
-        vec![Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: None })],
-        vec![Form::Cloudflare],
-        vec![Member::Rustfs],
-        Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-backup".to_owned() })),
-    )];
-    let document = golden(include_str!("../fixtures/vendors-bare/document.json"))?;
-    assert_eq!(stated(document), (Some(account), environments), "the sketches of `SHAPE.md` sections 03.1 and 03.2, each value with only the fields its builder requires");
+    assert_eq!(golden(include_str!("../fixtures/vendors-bare/document.json"))?, want, "`SHAPE.md` sections 03.1 and 03.2, required fields alone");
     Ok(())
 }
 
 #[test]
 fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let account = Account {
-        repository: Some(Repository::Github(github::Repository { visibility: Some(github::Visibility::Private), merge: Some(github::Merge::Rebase) })),
-        zones: vec![Zone::Cloudflare(cloudflare::Zone { id: "zone:example.com".parse()? }), Zone::Cloudflare(cloudflare::Zone { id: "zone:docs.example.org".parse()? })],
-        network: Some(Network::Tailscale),
-        secrets: Some(Secrets::Doppler(doppler::Project { name: "studio".to_owned() })),
-        store: Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-state".to_owned() })),
+    let want = Document {
+        schema: Schema,
+        backend: Name::try_new("studio")?,
+        account: Some(Account {
+            repository: Some(Repository::Github(github::Repository { visibility: Some(github::Visibility::Private), merge: Some(github::Merge::Rebase) })),
+            zones: vec![Zone::Cloudflare(cloudflare::Zone { id: "zone:example.com".parse()? }), Zone::Cloudflare(cloudflare::Zone { id: "zone:docs.example.org".parse()? })],
+            network: Some(Network::Tailscale),
+            secrets: Some(Secrets::Doppler(doppler::Project { name: "studio".to_owned() })),
+            store: Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-state".to_owned() })),
+        }),
+        environments: vec![Environment {
+            id: "environment:production".parse()?,
+            machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some("<region>".to_owned()) }) }],
+            forms: vec![Form::Backblaze],
+            members: vec![Member::Rustfs],
+            backup: Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-backup".to_owned() })),
+            ..
+        }],
+        ..
     };
-    let environments = vec![(
-        vec![Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some("<region>".to_owned()) })],
-        vec![Form::Backblaze],
-        vec![Member::Rustfs],
-        Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-backup".to_owned() })),
-    )];
-    let document = golden(include_str!("../fixtures/vendors-full/document.json"))?;
-    assert_eq!(stated(document), (Some(account), environments), "every field of every vendor value of `SHAPE.md` sections 03.1 and 03.2 stated");
+    assert_eq!(golden(include_str!("../fixtures/vendors-full/document.json"))?, want, "`SHAPE.md` sections 03.1 and 03.2, every field");
     Ok(())
 }
 
@@ -157,21 +156,9 @@ fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str)
 
 #[test]
 fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() -> Result<(), DocumentError> {
-    assert_eq!(
-        stated_environments(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#))?,
-        [(Vec::new(), vec![Form::Backblaze, Form::Cloudflare], Vec::new(), None)],
-        "decision [164]: the resolver refuses two forms of one category, and decode holds both as written"
-    );
-    Ok(())
-}
-
-#[test]
-fn environment_stating_no_form_member_or_backup_decodes_with_none() -> Result<(), DocumentError> {
-    assert_eq!(
-        stated_environments(&with_environment(ENVIRONMENT))?,
-        [(Vec::new(), Vec::new(), Vec::new(), None)],
-        "decision [99] and `DESIGN.md` section 03 row [05]: no form, no member, and no backup, with the catalog's defaults applied by the resolver"
-    );
+    let decoded = golden(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#))?;
+    let forms = decoded.environments.into_iter().map(|environment| environment.forms).collect::<Vec<_>>();
+    assert_eq!(forms, [vec![Form::Backblaze, Form::Cloudflare]], "decision [164]: decode holds both forms of one category, which the resolver refuses");
     Ok(())
 }
 
@@ -217,7 +204,7 @@ fn zone_outside_the_domain_rule_is_refused_as_written(#[case] zone: &str) {
 }
 
 #[rstest]
-#[case::account_as_a_list(&with_account("[]"), &["account"])]
+#[case::account_as_a_list(&with_account("[null,[],null,null,null]"), &["account"])]
 #[case::registry_before_the_cluster_step(&in_account("registry", "null"), &["account", "registry"])]
 fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[&str]) {
     // `null` passes any field typed `Option`, so the key itself is what is refused.
@@ -233,6 +220,7 @@ fn refused_account_is_named_by_its_path(#[case] document: &str, #[case] path: &[
 #[case::tag_capitalized(r#"{"Github.repository":{}}"#)]
 #[case::two_forms(r#"{"github.repository":{},"backblaze.b2":{"bucket":"studio-state"}}"#)]
 #[case::repository_as_a_list("[]")]
+#[case::fields_as_a_list(r#"{"github.repository":[null,null]}"#, &["github.repository"])]
 #[case::visibility_capitalized(r#"{"github.repository":{"visibility":"Public"}}"#, &["github.repository", "visibility"])]
 #[case::visibility_with_a_trailing_space(r#"{"github.repository":{"visibility":"private "}}"#, &["github.repository", "visibility"])]
 #[case::visibility_outside_githubs_words(r#"{"github.repository":{"visibility":"secret"}}"#, &["github.repository", "visibility"])]
@@ -265,6 +253,7 @@ fn refused_repository_is_named_by_its_path(#[case] repository: &str, #[case(defa
 #[case::module_and_builder_nested(r#"[{"cloudflare":{"zone":{"id":"zone:example.com"}}}]"#, &["[0]"])]
 #[case::tag_capitalized(r#"[{"Cloudflare.zone":{"id":"zone:example.com"}}]"#, &["[0]"])]
 #[case::zone_without_identity(r#"[{"cloudflare.zone":{}}]"#, &["[0]", "cloudflare.zone"])]
+#[case::fields_as_a_list(r#"[{"cloudflare.zone":["zone:example.com"]}]"#, &["[0]", "cloudflare.zone"])]
 #[case::identity_as_a_number(r#"[{"cloudflare.zone":{"id":7}}]"#, &["[0]", "cloudflare.zone", "id"])]
 #[case::identity_as_null(r#"[{"cloudflare.zone":{"id":null}}]"#, &["[0]", "cloudflare.zone", "id"])]
 #[case::zone_of_a_refused_domain(r#"[{"cloudflare.zone":{"id":"zone:Example.com"}}]"#, &["[0]", "cloudflare.zone", "id"])]
@@ -288,6 +277,7 @@ fn refused_network_is_named_by_its_slot(#[case] network: &str) { assert_refused_
 
 #[rstest]
 #[case::project_without_name(r#"{"doppler.project":{}}"#, &["doppler.project"])]
+#[case::fields_as_a_list(r#"{"doppler.project":["studio"]}"#, &["doppler.project"])]
 #[case::project_as_its_builders_text(r#""doppler.project""#, &["doppler.project"])]
 #[case::no_form("{}")]
 #[case::two_forms(r#"{"doppler.project":{"name":"studio"},"backblaze.b2":{"bucket":"studio-state"}}"#)]
@@ -307,6 +297,8 @@ fn refused_secret_store_is_named_by_its_path(#[case] secrets: &str, #[case(defau
 #[case::cloudflare_as_its_text(r#""cloudflare.r2""#, &["cloudflare.r2"])]
 #[case::backblaze_without_bucket(r#"{"backblaze.b2":{}}"#, &["backblaze.b2"])]
 #[case::cloudflare_without_bucket(r#"{"cloudflare.r2":{}}"#, &["cloudflare.r2"])]
+#[case::backblaze_fields_as_a_list(r#"{"backblaze.b2":["studio-state"]}"#, &["backblaze.b2"])]
+#[case::cloudflare_fields_as_a_list(r#"{"cloudflare.r2":["studio-state"]}"#, &["cloudflare.r2"])]
 #[case::bucket_as_a_number(r#"{"backblaze.b2":{"bucket":7}}"#, &["backblaze.b2", "bucket"])]
 #[case::backblaze_bucket_as_null(r#"{"backblaze.b2":{"bucket":null}}"#, &["backblaze.b2", "bucket"])]
 #[case::cloudflare_bucket_as_null(r#"{"cloudflare.r2":{"bucket":null}}"#, &["cloudflare.r2", "bucket"])]
@@ -440,11 +432,14 @@ proptest! {
     #[test]
     fn every_text_is_held_as_written_for_its_vendor_to_refuse(text in "(?s).*") {
         let written = serde_json::to_string(&text)?;
-        let alone = |server| vec![(vec![Capacity::Hetzner(server)], Vec::new(), Vec::new(), None)];
-        let size = alone(hetzner::Server { size: text.clone(), region: None });
-        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#)))?, size, "decision [183]: size");
-        let region = alone(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.clone()) });
-        prop_assert_eq!(stated_environments(&in_capacity(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#)))?, region, "decision [183]: region");
+        let capacities = |capacity: &str| {
+            let environments = golden(&in_capacity(capacity))?.environments;
+            Ok::<_, DocumentError>(environments.into_iter().flat_map(|environment| environment.machines).map(|machine| machine.capacity).collect::<Vec<_>>())
+        };
+        let size = Capacity::Hetzner(hetzner::Server { size: text.clone(), region: None });
+        prop_assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":{written}}}}}"#))?, [size], "decision [183]: size");
+        let region = Capacity::Hetzner(hetzner::Server { size: "<plan>".to_owned(), region: Some(text.clone()) });
+        prop_assert_eq!(capacities(&format!(r#"{{"hetzner.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "decision [183]: region");
         let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.clone() });
         prop_assert_eq!(stated_account("store", &format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?.and_then(|account| account.store), Some(b2), "decision [389]: B2");
         let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.clone() });

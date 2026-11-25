@@ -71,7 +71,7 @@ async fn engine() -> io::Result<(Utf8PathBuf, PathBuf)> {
     let host = str::from_utf8(&context.stdout).map_err(io::Error::other)?.trim_end();
     let socket = PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?);
     let cargo =
-        Command::new(env!("CARGO")).args(["build", "--package", "zirbana", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
+        Command::new(env!("CARGO")).args(["build", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
     cargo.status.success().ok_or_else(|| failed("cargo build of the engine", &cargo))?;
     let built = Message::parse_stream(cargo.stdout.as_slice()).map(|message| {
         message.map(|message| match message {

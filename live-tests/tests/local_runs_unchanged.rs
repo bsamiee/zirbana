@@ -78,7 +78,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     // The engine as Cargo builds it for this workspace.
     let failed = |output: &Output| io::Error::other(format!("cargo build of the engine ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr)));
     let cargo =
-        Command::new(env!("CARGO")).args(["build", "--package", "zirbana", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
+        Command::new(env!("CARGO")).args(["build", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
     cargo.status.success().ok_or_else(|| failed(&cargo))?;
     let built = Message::parse_stream(cargo.stdout.as_slice()).map(|message| {
         message.map(|message| match message {

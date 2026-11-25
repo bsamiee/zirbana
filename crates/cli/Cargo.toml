@@ -1,9 +1,13 @@
 [package]
-name = "zirbana"
+name = "zirbana-cli"
 version.workspace = true
 edition.workspace = true
 description = "The engine: one program holding every piece of logic, with a command line"
 publish = false
+
+[[bin]]
+name = "zirbana"
+path = "src/main.rs"
 
 [dependencies]
 zirbana-document.workspace = true

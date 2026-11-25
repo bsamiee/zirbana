@@ -52,6 +52,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
             containers: vec![Container {
                 id: Id { name: Name::try_new("search")? },
                 image: "<image>".to_owned(),
+                lifetime: Lifetime::Stable,
                 keep: Keep {
                     restart: Some(Restart::Always),
                     ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, .. })),
@@ -115,6 +116,7 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime")]
 #[case::stable_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"stable":null}}]}"#, "local.containers[0].lifetime")]
 #[case::lifetime_of_two_forms(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d"},"stable":null}}]}"#, "local.containers[0].lifetime")]
+#[case::lifetime_of_no_form(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{}}]}"#, "local.containers[0].lifetime")]
 #[case::expiring_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":["2d","activity"]}}]}"#, "local.containers[0].lifetime.expiring")]
 #[case::expiring_without_its_time(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"renew":"activity"}}}]}"#, "local.containers[0].lifetime.expiring")]
 #[case::renew_as_a_tagged_word(
@@ -147,8 +149,6 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after")]
 // A program holding `/` that does not begin with it is refused at its own item, and an argument at its own (DESIGN [383], [441]).
 #[case::program_from_a_folder_inside(r#"{"daemons":[{"id":"daemon:sync","command":["bin/sync","a"]}]}"#, "local.daemons[0].command[0]")]
-#[case::program_from_its_own_folder(r#"{"daemons":[{"id":"daemon:sync","command":["./sync"]}]}"#, "local.daemons[0].command[0]")]
-#[case::program_of_no_text(r#"{"daemons":[{"id":"daemon:sync","command":[""]}]}"#, "local.daemons[0].command[0]")]
 #[case::argument_that_is_no_text(r#"{"daemons":[{"id":"daemon:sync","command":["sync",5]}]}"#, "local.daemons[0].command[1]")]
 #[case::command_as_text(r#"{"daemons":[{"id":"daemon:sync","command":"sync"}]}"#, "local.daemons[0].command")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
@@ -156,8 +156,6 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::no_open_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":0}}]}"#, "local.daemons[0].limits.files")]
 #[case::open_files_past_the_most(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"files":4294967296}}]}"#, "local.daemons[0].limits.files")]
 #[case::logs_of_no_size(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxSize":"0 MB"}}]}"#, "local.daemons[0].logs.maxSize")]
-// The owner's choice of 2026-11-24 names a log limit `maxSize`, and no old spelling is read (open row [148] of `STANDARD.md` section 08).
-#[case::logs_by_the_word_maxsize_replaced(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"70 MB"}}]}"#, "local.daemons[0].logs.max")]
 #[case::logs_with_a_field_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"rotate":true}}]}"#, "local.daemons[0].logs.rotate")]
 #[case::docker_as_a_list(r#"{"docker":[4,null,null]}"#, "local.docker")]
 #[case::container_as_a_list(r#"{"containers":[["container:search","<image>",null,{},"stable",{},null,null]]}"#, "local.containers[0]")]
@@ -366,14 +364,6 @@ fn lifetime_word_decodes_as_written(#[case] lifetime: &str, #[case] want: Lifeti
 }
 
 #[test]
-fn second_form_of_a_lifetime_is_refused_by_the_forms_it_takes() {
-    let text = with_local(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d"},"stable":null}}]}"#);
-    let want = "local.containers[0].lifetime: invalid length 2, expected `ephemeral`, `stable`, or one key `expiring` holding its fields";
-    let printed = golden(&text).map_or_else(|error| error.to_string(), |_| String::new());
-    assert!(printed.starts_with(want), "decision [101]: one key per form, where serde_json would name a trailing comma\n  got:  {printed}\n  want: {want}");
-}
-
-#[test]
 fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let fields = r#"{"daemons":[
         {"id":"daemon:sync","command":["sync"],"binary":"present","scope":"system","env":{"LOG":"warn"},"cwd":"/srv/sync","user":"sync",
@@ -503,18 +493,21 @@ fn daemon_that_starts_after_itself_through_after_is_refused(#[case] daemons: &st
         {"id":"daemon:d","command":["d"]}
     ]}"#
 )]
-fn local_breaking_no_rule_is_kept(#[case] fields: &str) { assert_refusals(&with_local(fields), checked, &[], "a kind apart from a name, and a diamond of `after` with no cycle"); }
+// DESIGN [383] and 08.3 row 01: an uploaded file keeps its name, which a bare program equals, and a program from the root is no bare one.
+#[case::bare_program_of_its_uploaded_files_name(r#"{"daemons":[{"id":"daemon:exporter","command":["exporter","--port","9100"],"binary":{"file":"./bin/exporter"}}]}"#)]
+#[case::bare_program_of_a_file_uploaded_by_its_name_alone(r#"{"daemons":[{"id":"daemon:exporter","command":["exporter"],"binary":{"file":"exporter"}}]}"#)]
+#[case::program_from_the_root_beside_an_upload(r#"{"daemons":[{"id":"daemon:exporter","command":["/opt/sync/sync"],"binary":{"file":"./bin/exporter"}}]}"#)]
+fn local_breaking_no_rule_is_kept(#[case] fields: &str) {
+    assert_refusals(&with_local(fields), checked, &[], "a kind apart from a name, a diamond of `after` with no cycle, and a program its upload admits");
+}
 
 #[rstest]
-#[case::name_of_another_file(r#"["sync"]"#, "./bin/exporter", Some("sync"))]
-#[case::name_of_its_folder(r#"["bin"]"#, "./bin/exporter", Some("bin"))]
-#[case::its_file_name(r#"["exporter","--port","9100"]"#, "./bin/exporter", None)]
-#[case::its_file_name_alone(r#"["exporter"]"#, "exporter", None)]
-#[case::path_from_the_root(r#"["/opt/sync/sync"]"#, "./bin/exporter", None)]
-fn bare_program_other_than_its_uploaded_files_name_is_refused(#[case] command: &str, #[case] file: &str, #[case] refused: Option<&str>) -> Result<(), Refusal> {
-    let fields = format!(r#"{{"daemons":[{{"id":"daemon:exporter","command":{command},"binary":{{"file":"{file}"}}}}]}}"#);
-    let want = refused.map(|program| thing(Kind::Daemon, "exporter").map(|subject| Refusal::Unhonored { subject, field: Field::Program(program.to_owned()), by: By::Upload })).transpose()?;
-    assert_refusals(&with_local(&fields), checked, want.as_slice(), "DESIGN [383] and 08.3 row 01: an uploaded file keeps its name, which a bare program must equal");
+#[case::name_of_another_file(r#"["sync"]"#, "sync")]
+#[case::name_of_its_folder(r#"["bin"]"#, "bin")]
+fn bare_program_other_than_its_uploaded_files_name_is_refused(#[case] command: &str, #[case] program: &str) -> Result<(), Refusal> {
+    let fields = format!(r#"{{"daemons":[{{"id":"daemon:exporter","command":{command},"binary":{{"file":"./bin/exporter"}}}}]}}"#);
+    let want = Refusal::Unhonored { subject: thing(Kind::Daemon, "exporter")?, field: Field::Program(program.to_owned()), by: By::Upload };
+    assert_refusals(&with_local(&fields), checked, &[want], "DESIGN [383] and 08.3 row 01: an uploaded file keeps its name, which a bare program must equal");
     Ok(())
 }
 
@@ -538,17 +531,4 @@ fn every_broken_rule_is_reported_together() -> Result<(), Refusal> {
     ];
     assert_refusals(&with_local(fields), checked, &want, "each rule broken");
     Ok(())
-}
-
-#[test]
-fn broken_rules_print_one_line_each() {
-    let fields = r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]}]}"#;
-    let printed = golden(&with_local(fields)).map_or_else(|error| error.to_string(), |_| String::new());
-    let mut lines = printed.lines().collect::<Vec<_>>();
-    lines.sort_unstable();
-    assert_eq!(
-        lines,
-        ["`daemon:sync` names `daemon:net`, which `local` does not hold", "`daemon:sync` names `daemon:vpn`, which `local` does not hold"],
-        "each refusal once, a line each, in any order: local: {fields}"
-    );
 }

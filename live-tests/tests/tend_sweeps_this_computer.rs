@@ -123,7 +123,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_and_unnamed_copies_and_l
     }
     // The engine as Cargo builds it, copied to its own copy's path under a home of the case's own.
     let cargo =
-        Command::new(env!("CARGO")).args(["build", "--package", "zirbana", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
+        Command::new(env!("CARGO")).args(["build", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
     cargo.status.success().ok_or_else(|| failed("cargo build of the engine", &cargo))?;
     let built = Message::parse_stream(cargo.stdout.as_slice()).map(|message| {
         message.map(|message| match message {

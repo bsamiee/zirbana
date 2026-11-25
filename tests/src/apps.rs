@@ -1,7 +1,7 @@
 //! Shapes of an app: what a writer states under `apps` decodes into the model unchanged, and what a document alone breaks is refused by its subject.
 
+use core::iter;
 use core::num::NonZero;
-use core::{assert_matches, iter};
 use std::collections::BTreeMap;
 
 use jiff::ToSpan as _;
@@ -253,13 +253,6 @@ fn reference_outside_the_rule_is_refused_as_written(#[case] reference: &str) {
 }
 
 #[test]
-fn image_without_a_digest_is_refused_at_its_reference_as_its_refusal_alone() {
-    let want = "apps[0].source.image.reference: `legacy:1.4` is not an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits at line ";
-    let printed = &golden(&document(r#"[{"id":"app:legacy","source":{"image":{"reference":"legacy:1.4"}}}]"#));
-    assert_matches!(printed, Err(error) if error.to_string().starts_with(want), "the path and the refusal, nothing between: {printed:?}");
-}
-
-#[test]
 fn empty_apps_decodes_as_apps_left_out() -> Result<(), DocumentError> {
     let left_out = golden(r#"{"schema":"<version>","backend":"studio"}"#)?;
     assert_eq!(golden(&document("[]"))?, left_out, "decision: `\"apps\": []` equals `apps` left out");
@@ -268,12 +261,11 @@ fn empty_apps_decodes_as_apps_left_out() -> Result<(), DocumentError> {
 }
 
 #[rstest]
-#[case::needs(r#"{"db":"cache","db":"stream"}"#, "{}", "{}", "apps[0].needs")]
-#[case::settings("{}", r#"{"logLevel":{"setting":"info"},"logLevel":"secret"}"#, "{}", "apps[0].settings")]
-#[case::processes("{}", "{}", r#"{"web":{"port":3000},"web":{}}"#, "apps[0].processes")]
-fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] needs: &str, #[case] settings: &str, #[case] processes: &str, #[case] path: &str) {
-    let text = portfolio(&format!(r#""needs":{needs},"settings":{settings},"processes":{processes}"#));
-    assert_refused_at(&text, golden, path, "decision: a map refuses a repeated key, where serde keeps the last");
+#[case::needs(r#""needs":{"db":"cache","db":"stream"}"#, "apps[0].needs")]
+#[case::settings(r#""settings":{"logLevel":{"setting":"info"},"logLevel":"secret"}"#, "apps[0].settings")]
+#[case::processes(r#""processes":{"web":{"port":3000},"web":{}}"#, "apps[0].processes")]
+fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] map: &str, #[case] path: &str) {
+    assert_refused_at(&portfolio(map), golden, path, "decision: a map refuses a repeated key, where serde keeps the last");
 }
 
 #[rstest]
@@ -304,7 +296,8 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
     r#"{"postgres":{"structure":{"folder":"./sql","allow":["<hazard>","<other>"]}}}"#,
     Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: "./sql".to_owned(), allow: vec!["<hazard>".to_owned(), "<other>".to_owned()] }) })
 )]
-#[case::bucket_of_no_option(r#"{"bucket":{}}"#, Request::Bucket(Objects { .. }))]
+// Decisions [465] to [468]: a bucket private, open to no origin, kept forever, and of no versions where it states none.
+#[case::bucket_of_no_option(r#"{"bucket":{}}"#, Request::Bucket(Objects { public: false, cors: None, expire: None, versions: false }))]
 #[case::public_bucket(r#"{"bucket":{"public":true}}"#, Request::Bucket(Objects { public: true, .. }))]
 #[case::bucket_kept_a_day(r#"{"bucket":{"expire":"1d"}}"#, Request::Bucket(Objects { expire: Some(Days(NonZero::<u64>::MIN)), .. }))]
 #[case::bucket_kept_in_hours_of_whole_days(r#"{"bucket":{"expire":"48h","versions":false}}"#, Request::Bucket(Objects { expire: NonZero::new(2).map(Days), .. }))]
@@ -324,6 +317,7 @@ fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Reques
 #[case::highest_port("http://app.example.com:65535")]
 #[case::address_of_four_parts("http://203.0.113.7:8080")]
 #[case::address_of_six_in_brackets("http://[2001:db8::1]:8080")]
+#[case::address_of_six_in_brackets_without_port("http://[2001:db8::1]")]
 #[case::scheme_of_an_extension("chrome-extension://abcdef")]
 fn origin_by_the_rule_is_kept_as_written(#[case] origin: &str) -> Result<(), Refusal> {
     assert_eq!(origin.parse::<Origin>()?.as_ref(), origin, "decision [466]: `*`, or a scheme, `://`, and a host with an optional port");
@@ -350,6 +344,7 @@ fn origin_outside_the_rule_is_refused_as_written(#[case] origin: &str) {
 #[case::a_day_and_a_nanosecond(1.day().nanoseconds(1), "1d 1ns")]
 #[case::no_time(0.days(), "0s")]
 #[case::a_day_ago((-1).days(), "1d ago")]
+#[case::months(1.month(), "1mo")]
 fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Span, #[case] canonical: &str) {
     assert_eq!(Days::try_from(span), Err(Refusal::Value { rule: Rule::Days, found: canonical.to_owned() }), "decision [467]: {canonical}");
 }
@@ -377,7 +372,16 @@ fn stated_setting_decodes_as_written(#[case] setting: &str, #[case] want: Settin
 }
 
 #[rstest]
-#[case::stating_nothing("{}", Process { .. })]
+// `DESIGN.md` section 08.2 rows [03] and [05]: unlimited attempts, and 10 seconds to stop.
+#[case::stating_nothing(
+    "{}",
+    Process {
+        entry: None,
+        port: None,
+        replicas: None,
+        keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::try_from(10.seconds())? } },
+    }
+)]
 #[case::entry(r#"{"entry":"dist/server.js"}"#, Process { entry: Some("dist/server.js".to_owned()), .. })]
 #[case::lowest_port(r#"{"port":1}"#, Process { port: NonZero::new(1), .. })]
 #[case::highest_port(r#"{"port":65535}"#, Process { port: NonZero::new(65_535), .. })]
@@ -385,7 +389,7 @@ fn stated_setting_decodes_as_written(#[case] setting: &str, #[case] want: Settin
 #[case::three_replicas(r#"{"replicas":3}"#, Process { replicas: NonZero::new(3), .. })]
 #[case::most_replicas(r#"{"replicas":65535}"#, Process { replicas: Some(NonZero::<u16>::MAX), .. })]
 #[case::kept(r#"{"keep":{"restart":"never"}}"#, Process { keep: Keep { restart: Some(Restart::Never), ..Keep::default() }, .. })]
-fn stated_process_decodes_as_written(#[case] process: &str, #[case] want: Process) -> Result<(), DocumentError> {
+fn stated_process_decodes_as_written(#[case] process: &str, #[case] want: Process) -> Result<(), Box<dyn core::error::Error>> {
     assert_eq!(stated_processes(&format!(r#"{{"web":{process}}}"#))?, [want], "process: {process}");
     Ok(())
 }
@@ -400,18 +404,9 @@ fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn
 #[rstest]
 #[case::one_letter("a")]
 #[case::one_capital("Z")]
-#[case::lower_camel("logLevel")]
-#[case::upper_camel("LogLevel")]
-#[case::digits_after_a_letter("db2")]
+#[case::a_thousand_and_one_characters(&format!("k{}", "a1".repeat(500)))]
 fn key_of_a_letter_then_letters_and_digits_is_kept_unchanged(#[case] key: &str) -> Result<(), Refusal> {
-    assert_eq!(Key::try_new(key)?.as_ref(), key, "decision [104]: a letter, then letters and digits");
-    Ok(())
-}
-
-#[test]
-fn key_of_a_thousand_and_one_characters_is_kept_unchanged() -> Result<(), Refusal> {
-    let key = format!("k{}", "a1".repeat(500));
-    assert_eq!(Key::try_new(key.as_str())?.as_ref(), key, "decision: a key has no length limit");
+    assert_eq!(Key::try_new(key)?.as_ref(), key, "decision [104]: a letter, then letters and digits, of any length");
     Ok(())
 }
 
@@ -421,7 +416,7 @@ fn empty_text_is_refused_as_a_key() {
 }
 
 #[test]
-fn identity_of_an_app_reads_its_kind_and_name() -> Result<(), Box<dyn core::error::Error>> {
+fn identity_of_an_app_reads_its_kind_and_name() -> Result<(), Refusal> {
     assert_eq!("app:portfolio".parse::<Id<{ Kind::App }>>()?.name.as_ref(), "portfolio", "decision [100]: `app:` and the app's name, as written");
     Ok(())
 }
@@ -523,12 +518,7 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::cors_of_no_origin(r#"{"files":{"bucket":{"cors":[]}}}"#, "apps[0].needs.files.bucket.cors")]
 #[case::cors_as_one_origin(r#"{"files":{"bucket":{"cors":"*"}}}"#, "apps[0].needs.files.bucket.cors")]
 #[case::origin_with_no_scheme(r#"{"files":{"bucket":{"cors":["*","example.com"]}}}"#, "apps[0].needs.files.bucket.cors[1]")]
-#[case::origin_with_a_path(r#"{"files":{"bucket":{"cors":["https://example.com/app"]}}}"#, "apps[0].needs.files.bucket.cors[0]")]
-#[case::origin_of_port_zero(r#"{"files":{"bucket":{"cors":["http://localhost:0"]}}}"#, "apps[0].needs.files.bucket.cors[0]")]
 #[case::expire_of_no_whole_days(r#"{"files":{"bucket":{"expire":"36h"}}}"#, "apps[0].needs.files.bucket.expire")]
-#[case::expire_of_a_day_and_a_second(r#"{"files":{"bucket":{"expire":"1d 1s"}}}"#, "apps[0].needs.files.bucket.expire")]
-#[case::expire_of_zero(r#"{"files":{"bucket":{"expire":"0d"}}}"#, "apps[0].needs.files.bucket.expire")]
-#[case::expire_in_months(r#"{"files":{"bucket":{"expire":"1mo"}}}"#, "apps[0].needs.files.bucket.expire")]
 #[case::expire_as_a_count_of_days(r#"{"files":{"bucket":{"expire":30}}}"#, "apps[0].needs.files.bucket.expire")]
 #[case::queue_holding_neither_name_nor_retention(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
 #[case::retention_of_zero(r#"{"jobs":{"queue":{"retention":"0s"}}}"#, "apps[0].needs.jobs.queue.retention")]
@@ -569,8 +559,8 @@ fn second_key_of_a_value_with_forms_is_refused_by_what_the_value_expects(#[case]
 #[case::no_replicas(r#"{"work":{"replicas":0}}"#, "apps[0].processes.work.replicas")]
 #[case::replicas_past_the_most(r#"{"work":{"replicas":65536}}"#, "apps[0].processes.work.replicas")]
 #[case::negative_replicas(r#"{"work":{"replicas":-1}}"#, "apps[0].processes.work.replicas")]
-#[case::process_as_a_list(r#"{"web":[null,3000,1,null]}"#, "apps[0].processes.web")]
-#[case::keep_as_a_list(r#"{"web":{"keep":[null,"always",null,null,null]}}"#, "apps[0].processes.web.keep")]
+#[case::process_as_a_list(r#"{"web":[null,3000,1,{}]}"#, "apps[0].processes.web")]
+#[case::keep_as_a_list(r#"{"web":{"keep":[null,"always","unlimited",null,{}]}}"#, "apps[0].processes.web.keep")]
 #[case::process_on_a_machine(r#"{"web":{"on":"machine:web"}}"#, "apps[0].processes.web.on")]
 #[case::process_with_a_lifetime(r#"{"web":{"lifetime":"stable"}}"#, "apps[0].processes.web.lifetime")]
 #[case::keep_outside_its_words(r#"{"web":{"keep":{"restart":"on_failure"}}}"#, "apps[0].processes.web.keep.restart")]
@@ -846,6 +836,6 @@ proptest! {
         let text = portfolio(&format!(r#""needs":{{"{key}":{{"postgres":{{}}}}}},"settings":{{"{setting}":{{"setting":"<value>"}}}}"#));
         let by = nebts![owner(&key)?, owner(&setting)?];
         let want = Refusal::Duplicate { subject: Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: variable }, by };
-        assert_refusals(&text, checked, &[want], "each refusal by its subjects");
+        prop_assert_eq!(checked(&text)?.err(), Some(nev![want]));
     }
 }

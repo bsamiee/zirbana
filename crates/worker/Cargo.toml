@@ -5,6 +5,9 @@ edition.workspace = true
 description = "Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them"
 publish = false
 
+[lib]
+test = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+
 [dependencies]
 croner.workspace = true
 derive_more.workspace = true

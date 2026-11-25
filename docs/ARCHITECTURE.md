@@ -59,7 +59,7 @@ Rows [02] and [03] rest on pages outside `[E]`: Pulumi's language host sends reg
 
 Forms [01], [03], and [05] meet in one Rust workspace. An engine as a separate program suits declaring and acting, where a consumer's program runs briefly and Docker, SSH, and vendor APIs do the work. A core bound into a process suits workers, where code runs for as long as an app does and a second program beside each app would be a burden.
 
-"The engine" is the word of every file for that program. Its binary crate is `zirbana`, named for the product, since real binary crates have their product's name and `engine` names libraries `[R]`.
+"The engine" is the word of every file for that program. Its binary is `zirbana`, built by the package `zirbana-cli` in `crates/cli`, as Typst, Wasmtime, SQLx, and Diesel build theirs, since the package `zirbana` is the Rust development package of `DESIGN.md` decision [393], and `engine` names libraries `[R]`.
 
 ## [02]-[ENGINE]
 
@@ -67,15 +67,15 @@ Forms [01], [03], and [05] meet in one Rust workspace. An engine as a separate p
 
 Stages a document passes through, each one a crate or a module of the binary with one job:
 
-| [INDEX] | [STAGE]    | [CRATE]                 | [TAKES]                   | [GIVES]                                       | [KNOWS_NOTHING_OF]             |
-| :-----: | :--------- | :---------------------- | :------------------------ | :-------------------------------------------- | :----------------------------- |
-|  [01]   | Emit       | `zirbana`               | A definition file         | Document, printed by that file's own language | What a document means          |
-|  [02]   | Check      | `zirbana`, with `types` | Document                  | Typed model, or errors by field               | Any real system                |
-|  [03]   | Resolve    | `resolver`              | Model, catalog, providers | Concrete resources grouped into units         | How a resource is made real    |
-|  [04]   | Plan       | `planner`               | Resources, live state     | Changes per unit, in order                    | Which language wrote the model |
-|  [05]   | Apply      | `executor`              | Changes                   | Reality changed, and a record                 | Catalog and providers          |
-|  [06]   | Operations | `zirbana`               | A name                    | A session, logs, or a new sandbox             | Declarations not yet applied   |
-|  [07]   | Lifetimes  | `zirbana`               | Things with a stated end  | Removal at that end                           | What a thing is for            |
+| [INDEX] | [STAGE]    | [CRATE]             | [TAKES]                   | [GIVES]                                       | [KNOWS_NOTHING_OF]             |
+| :-----: | :--------- | :------------------ | :------------------------ | :-------------------------------------------- | :----------------------------- |
+|  [01]   | Emit       | `cli`               | A definition file         | Document, printed by that file's own language | What a document means          |
+|  [02]   | Check      | `cli`, with `types` | Document                  | Typed model, or errors by field               | Any real system                |
+|  [03]   | Resolve    | `resolver`          | Model, catalog, providers | Concrete resources grouped into units         | How a resource is made real    |
+|  [04]   | Plan       | `planner`           | Resources, live state     | Changes per unit, in order                    | Which language wrote the model |
+|  [05]   | Apply      | `executor`          | Changes                   | Reality changed, and a record                 | Catalog and providers          |
+|  [06]   | Operations | `cli`               | A name                    | A session, logs, or a new sandbox             | Declarations not yet applied   |
+|  [07]   | Lifetimes  | `cli`               | Things with a stated end  | Removal at that end                           | What a thing is for            |
 
 Resolve is where this product's value sits: defaults of each catalog member, choice of form per environment, placement on machines, and refusal of an option a form lacks. It is pure: same model in, same resources out, with no network call, and every rule of `DESIGN.md` is tested without a machine. `resolver` links no driver, and the compiler holds that. A part's version for that reason comes from the catalog of this release, never from a registry read, and a value that needs a machine fact (memory tuning of a part) is computed when its container starts.
 
@@ -388,7 +388,7 @@ zirbana
 │   ├── document        # the document type, its slots over catalog and providers, and decode
 │   ├── store           # everything stored: OpenTofu state, history, credentials, locks, root key
 │   ├── codegen         # per language: builders of a declaring package, code an app reads
-│   ├── zirbana         # the binary: src/commands, then check, mcp, and lifetimes as each gains code
+│   ├── cli             # the binary zirbana-cli: src/commands, then check, mcp, and lifetimes as each gains code
 │   ├── worker          # poll and complete on serialized messages, stores, decisions, the Rust API; published
 │   └── worker-c        # the C interface over worker
 ├── packages
@@ -421,12 +421,12 @@ What each crate holds, and whose name and boundary it follows `[R]`:
 |  [07]   | `providers` | One file per vendor, with that provider's version and lock hashes                                                                                                     | `restate-metadata-providers`, nixpacks `providers`, OpenTofu's own term       |
 |  [08]   | `store`     | Everything stored                                                                                                                                                     | `restate-metadata-store`, `uv-state`, Omicron `ledger`                        |
 |  [09]   | `codegen`   | Builder generator, and writers of code an app reads, per language                                                                                                     | `uniffi_bindgen`, `typeshare-core`                                            |
-|  [10]   | `zirbana`   | The binary, with one file per command under `src/commands`                                                                                                            | `crates/uv`, `crates/ruff`, `crates/zed`                                      |
+|  [10]   | `cli`       | The binary package `zirbana-cli`, `[[bin]] name = "zirbana"`, with one file per command under `src/commands`                                                          | `typst-cli`, `wasmtime-cli`, `sqlx-cli`, `diesel_cli`                         |
 |  [11]   | `worker`    | What every binding uses, and the Rust API over it                                                                                                                     | `temporalio-sdk`, `apalis`                                                    |
 |  [12]   | `worker-c`  | The C interface                                                                                                                                                       | `temporalio-sdk-core-c-bridge`, `bitwarden-c`                                 |
 |  [13]   | `document`  | The document type, a plain enum per slot over the option types of `catalog` and `providers`, and decode with each failure at its field                                | Biome `biome_configuration`, `rspack_binding_api`, Rolldown's binding options |
 
-- A crate's folder drops the product's prefix and its package keeps it (`crates/types` is `zirbana-types`), as Restate and Temporal name theirs, and the binary is `zirbana`
+- A crate's folder drops the product's prefix and its package keeps it (`crates/types` is `zirbana-types`), as Restate and Temporal name theirs, and the binary is `zirbana` of the package `zirbana-cli` in `crates/cli`
 - A consumer's kind stays Vendor, and the crate is `providers`: in Rust "vendor" means vendored source
 - "Driver" is the infrastructure ecosystem's own word (Docker, Nomad), and "catalog" is platform engineering's word for a set of ready parts
 - A catalog member is one file (`relational_database/postgres.rs`) until it has a second form, and then a folder with one file per form, named by the value that selects it: `machine`, `cluster`, or a vendor's name
@@ -481,16 +481,16 @@ flowchart BT
     drivers --> planner
     drivers --> resolver
     codegen["codegen"] --> types
-    zirbana["zirbana, the binary"] --> resolver
-    zirbana --> executor
-    zirbana --> drivers
-    zirbana --> codegen
+    cli["zirbana-cli, the binary"] --> resolver
+    cli --> executor
+    cli --> drivers
+    cli --> codegen
     c["worker-c"] --> worker["worker"]
     node["Node-API binding"] --> worker
     python["PyO3 binding"] --> worker
 ```
 
-- `zirbana` uses every engine crate, and the diagram draws its direct edges to the top of each chain
+- `zirbana-cli` uses every engine crate, and the diagram draws its direct edges to the top of each chain
 - The traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implement them, forms in `catalog` are written against them, and `executor` calls them `[R]`
 - `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` reach no crate that does I/O, directly or through another, which a test of the `tests` package checks over the resolved graph
 - A plan names a procedure as data, and `executor` looks it up

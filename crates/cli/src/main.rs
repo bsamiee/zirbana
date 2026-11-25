@@ -30,7 +30,7 @@ mod commands;
 
 /// Makes real systems match a backend's definition, and keeps them matched.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(name = env!("CARGO_BIN_NAME"), version)]
 struct Arguments {
     #[command(subcommand)]
     command: Command,

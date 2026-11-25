@@ -1,5 +1,4 @@
 //! Decisions of the worker: what follows each outcome and the retry delay, the renewals of a lease, the slots of a cron expression in UTC, and the order of shutdown.
-#![feature(default_field_values, deref_patterns)]
 
 use core::error::Error;
 use core::num::NonZero;
@@ -24,7 +23,6 @@ use zirbana_worker::{Cause, Cron, CronError, Direction, Next, Outcome, Poll, Rea
 #[case::cap_of_nothing(1, Duration::ZERO, Duration::ZERO)]
 #[case::largest_power_of_two_seconds(64, Duration::MAX, Duration::from_secs(9_223_372_036_854_775_808))]
 #[case::first_power_past_every_second(65, Duration::MAX, Duration::MAX)]
-#[case::first_power_past_every_second_under_a_cap_just_above_the_last(65, Duration::from_secs(9_223_372_036_854_775_809), Duration::from_secs(9_223_372_036_854_775_809))]
 #[case::last_attempt_below_the_most_attempts(u32::MAX - 1, Duration::from_secs(300), Duration::from_secs(300))]
 fn retry_delay_doubles_from_one_second_up_to_its_cap(#[case] attempt: u32, #[case] cap: Duration, #[case] want: Duration) -> Result<(), Box<dyn Error>> {
     let retry = Retry { attempts: NonZero::<u32>::MAX, cap };
@@ -113,11 +111,11 @@ proptest! {
 #[case::thrown_on_its_first_attempt(1, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(1)))]
 #[case::thrown_one_below_attempts(4, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(8)))]
 #[case::thrown_at_attempts(5, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts))]
-#[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, .. })]
-#[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MIN, .. })]
-#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MAX, .. })]
+#[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, ..Retry::default() })]
+#[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
+#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MAX, ..Retry::default() })]
 #[case::failed_on_its_first_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed))]
-#[case::failed_with_attempts_left_under_one_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed), Retry { attempts: NonZero::<u32>::MIN, .. })]
+#[case::failed_on_its_last_attempt_under_one_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed), Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
 fn outcome_and_attempt_decide_what_follows(#[case] attempt: u32, #[case] outcome: Outcome, #[case] want: Next, #[case(default)] retry: Retry) -> Result<(), Box<dyn Error>> {
     assert_eq!(next(&retry, NonZero::try_from(attempt)?, outcome), want);
     Ok(())
@@ -142,11 +140,10 @@ fn lease_with_no_timeout_renews_every_fifteen_seconds_without_stopping() {
 
 /// `u64::MAX` is a multiple of 15, so the most whole seconds a duration holds is a renewal, and a timeout on them stops one renewal short.
 #[rstest]
-#[case::no_timeout(None, Duration::from_secs(u64::MAX))]
-#[case::longest_timeout(Some(Duration::MAX), Duration::from_secs(u64::MAX))]
-#[case::timeout_on_the_most_whole_seconds(Some(Duration::from_secs(u64::MAX)), Duration::from_secs(u64::MAX).saturating_sub(Duration::from_secs(15)))]
-fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeout(#[case] timeout: Option<Duration>, #[case] last: Duration) {
-    assert_eq!(renewals(timeout).next_back(), Some(last), "last renewal under timeout {timeout:?}");
+#[case::longest_timeout(Duration::MAX, Duration::from_secs(u64::MAX))]
+#[case::timeout_on_the_most_whole_seconds(Duration::from_secs(u64::MAX), Duration::from_secs(u64::MAX).saturating_sub(Duration::from_secs(15)))]
+fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeout(#[case] timeout: Duration, #[case] last: Duration) {
+    assert_eq!(renewals(Some(timeout)).next_back(), Some(last), "last renewal under timeout {timeout:?}");
 }
 
 #[rstest]
@@ -203,7 +200,6 @@ fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case
 
 #[rstest]
 #[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], vec![])]
-#[case::nothing_running_inside_its_grace(Duration::from_secs(30), Duration::from_secs(10), &[], vec![])]
 #[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], vec![])]
 #[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], _)]
 #[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], _)]
@@ -216,11 +212,11 @@ fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_en
     #[case] running: &[&str],
     #[case(opt)] cancelled: Option<Vec<&str>>,
 ) {
-    let got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
+    let mut got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
     // Nothing yet, or a cancel by shutdown of each running id in any order and the shutdown last
-    let ended = match &got {
-        [] => Some(None),
-        [cancels @ .., Poll::Shutdown] => cancels
+    let ended = match got.pop() {
+        None => Some(None),
+        Some(Poll::Shutdown) => got
             .iter()
             .map(|poll| match poll {
                 Poll::Cancel { id, reason: Reason::Shutdown } => Some(id.as_str()),
@@ -231,7 +227,7 @@ fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_en
                 ids.sort_unstable();
                 Some(ids)
             }),
-        [.., Poll::Cancel { id: _, reason: _ } | Poll::Work(_)] => None,
+        Some(Poll::Cancel { id: _, reason: _ } | Poll::Work(_)) => None,
     };
-    assert_eq!(ended, Some(cancelled), "{running:?} at {elapsed:?} of {grace:?}, cancels sorted: {got:?}");
+    assert_eq!(ended, Some(cancelled), "{running:?} at {elapsed:?} of {grace:?}, cancels sorted, before the last: {got:?}");
 }

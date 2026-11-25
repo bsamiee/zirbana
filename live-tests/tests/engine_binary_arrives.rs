@@ -237,7 +237,7 @@ fn packed(case: Platform) -> io::Result<Trial> {
     let engine = |platform: Facts| root.join("engines").join(platform.target).join("zirbana");
 
     let mut cargo = Command::new(env!("CARGO"));
-    cargo.args(["build", "--profile", "dist", "--package", "zirbana", "--message-format", "json-render-diagnostics"]).current_dir(WORKSPACE);
+    cargo.args(["build", "--profile", "dist", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(WORKSPACE);
     cargo.env("MACOSX_DEPLOYMENT_TARGET", "11.0");
     PLATFORMS.into_iter().map(facts).for_each(|platform| linked(cargo.args(["--target", platform.target]), platform));
     let built = prepared(cargo)?.lines().map(|line| decoded(line).map(|Message { executable }| executable)).collect::<io::Result<Vec<_>>>()?;

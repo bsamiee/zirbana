@@ -10,7 +10,7 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
-use croner::{CronError, Direction, YEAR_UPPER_LIMIT};
+use croner::{CronError, Direction};
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
@@ -19,13 +19,19 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use serde_with::{MapPreventDuplicates, serde_as};
 
-/// What a worker states as `retry`, each field at the value a worker that states none takes.
-#[derive(Debug, Clone, Copy, Default)]
+/// What a worker states as `retry`, its default the value a worker that states none takes.
+#[derive(Debug, Clone, Copy)]
 pub struct Retry {
     /// Deliveries a piece of work takes before it goes to its dead place, every delivery counted.
-    pub attempts: NonZero<u32> = const { NonZero::new(5).unwrap() },
+    pub attempts: NonZero<u32>,
     /// The longest delay of a retry the handler states no delay for.
-    pub cap: Duration = Duration::from_mins(5),
+    pub cap: Duration,
+}
+
+#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Decision 504: field defaults are a nightly feature"))]
+impl Default for Retry {
+    /// Five attempts under a cap of five minutes.
+    fn default() -> Self { Self { attempts: const { NonZero::new(5).unwrap() }, cap: Duration::from_mins(5) } }
 }
 
 /// How a handler ended one piece of work, as its binding sends it.
@@ -176,7 +182,7 @@ pub fn shutdown(grace: Duration, elapsed: Duration, running: impl IntoIterator<I
 ///
 /// Five fields name no year, and the Gregorian calendar repeats every 400 years of 146 097 days: the search runs on `at` moved by whole
 /// cycles into the years 2000 to 2399, where croner finds a slot of every expression `Cron` accepts within 40 years and inside its years,
-/// and the slot moves back by as many cycles.
+/// since a leap day falls on each weekday within 40 years, across a century with no leap day too, and the slot moves back by as many cycles.
 #[must_use]
 pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Option<Timestamp> {
     let shift = const { SignedDuration::from_hours(146_097 * 24) } * i32::from((at.to_zoned_datetime(TimeZone::UTC).year() - 2000).div_euclid(400));
@@ -192,17 +198,13 @@ pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Option<Timestam
 impl FromStr for Cron {
     type Err = WorkerError;
 
-    /// Reads `s`, refused unless it holds five fields and names a slot.
-    ///
-    /// A leap day falls on each weekday within 40 years, across a century with no leap day too, so the 40 years before croner's last year
-    /// hold every calendar a year takes, and an expression naming no slot in them names none.
+    /// Reads `s`, refused unless it holds five fields and names a slot from the year 2000 on, where `slot` searches.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        const WINDOW: DateTime = DateTime::constant(i16::try_from(YEAR_UPPER_LIMIT - 40).ok().unwrap(), 1, 1, 0, 0, 0, 0);
         let count = s.split_whitespace().count();
         (count == 5).ok_or_else(|| WorkerError::Fields { expression: s.to_owned(), count })?;
         let refused = |source| WorkerError::Cron { expression: s.to_owned(), source };
         let schedule = s.parse::<croner::Cron>().map_err(refused)?;
-        schedule.find_next_occurrence(&WINDOW, true).map(|_| Self(schedule)).map_err(refused)
+        schedule.find_next_occurrence(&const { DateTime::constant(2000, 1, 1, 0, 0, 0, 0) }, true).map(|_| Self(schedule)).map_err(refused)
     }
 }
 

@@ -2549,7 +2549,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "zirbana"
+name = "zirbana-catalog"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "hex",
+ "nonempty-collections",
+ "schemars",
+ "serde",
+ "serde_with",
+ "sha2",
+ "zirbana-types",
+]
+
+[[package]]
+name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
@@ -2579,20 +2593,6 @@ dependencies = [
  "zirbana-executor",
  "zirbana-planner",
  "zirbana-resolver",
- "zirbana-types",
-]
-
-[[package]]
-name = "zirbana-catalog"
-version = "0.0.0"
-dependencies = [
- "derive_more",
- "hex",
- "nonempty-collections",
- "schemars",
- "serde",
- "serde_with",
- "sha2",
  "zirbana-types",
 ]
 
