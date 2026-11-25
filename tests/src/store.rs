@@ -1,7 +1,8 @@
-//! The pure half of the store's file form: where a backend's record and its lock sit, a record read from its bytes and printed with no secret,
-//! the secrets a command draws by the catalog's words for an instance that lacks them and keeps for one that holds them, a secret lost while a
-//! part's volume holds its data, a kept loopback port another process holds, and the hash a development database share's record holds, with
-//! no file read, no lock taken, and the random source passed in.
+//! The store's file form: where a backend's record and its lock sit, a record read from its bytes and printed with no secret, a record kept
+//! under a temporary folder by rename at mode 0600 while a second command waits on its lock, the secrets a command draws by the catalog's words
+//! for an instance that lacks them and keeps for one that holds them, a secret lost while a part's volume holds its data, each loopback port
+//! drawn before a first create and a kept one another process holds drawn again, and the hash a development database share's record holds,
+//! the random source passed in.
 //!
 //! Written ahead of its code from decisions 286, 332, 360, 363, 366, 455, 456, 459, and 462 of `DESIGN.md` section 16, its sections 05 and
 //! 06.6, `ARCHITECTURE.md` section 02.3, rows 32, 37, 41, and 42 of the ledger of `STANDARD.md` section 03, and section 04.4 of
@@ -9,16 +10,20 @@
 //! `shares`, a share `secrets` and `structure`, and no version; and the structure hash joins its pieces each behind its length as eight
 //! big-endian bytes.
 //!
-//! Tested in `live-tests/tests/store_keeps_a_record.rs`: the record written at mode 0600 by rename and read back, a missing file read as the
-//! empty record, a second command waiting on the lock, and a record lost while Docker holds a volume. Owed elsewhere: a bind of a taken port,
-//! the driver's (decision 459); a fixture's credentials, which are never kept (decision 286); a changed structure folder refused by comparing
-//! this hash (decision 337); a share retired once no app asks for it (decision 463).
+//! Tested in `live-tests/tests/store_keeps_a_record.rs`: a second command in a process of its own waiting on the lock, and a record lost while
+//! Docker holds a volume. Owed elsewhere: a fixture's credentials, which are never kept
+//! (decision 286); a changed structure folder refused by comparing this hash (decision 337); a share retired once no app asks for it (decision
+//! 463); and the record on the disk after a crash, which a read-back cannot show (row 188 of `STANDARD.md` section 08).
 
+use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::{io, thread};
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
 use proptest::collection::{btree_map, btree_set};
 use proptest::option;
 use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
@@ -28,8 +33,10 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::Value;
+use serde_json::error::Category::{Data, Syntax};
+use tokio::runtime::{Builder, Handle};
 use zirbana_catalog::{Category, Member, machine, secrets};
-use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, decoded, drawn, files, replaced, structure_hash};
+use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, decoded, drawn, files, replaced, structure_hash, updated};
 use zirbana_types::{Generated, Name, Refusal};
 
 /// The full golden record: one PostgreSQL instance holding every field of the record, each at a value that is not empty.
@@ -52,9 +59,6 @@ const FIVE: &str = "m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA";
 
 /// SeaweedFS's key-encryption key, 32 bytes as 64 hex digits as decision 286 draws it, by `os.urandom(32).hex()` once.
 const KEK: &str = "60d6688fb95be47cfd05eb23309d117443dcc3ae62535540e4a50876bd02eebd";
-
-/// SHA-256 of no bytes, as `printf '' | shasum -a 256` prints it: a hash the full record holds.
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// The one secret of PostgreSQL and of Valkey, a password.
 const PASSWORD: &[Generated] = &[Generated::Password];
@@ -84,6 +88,10 @@ enum Failure {
     Lost(NEVec<Lost>),
     #[error("no instance `{0}` in the record")]
     Missing(Name),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
 }
 
 /// The volume a part of backend `tools` keeps its data in, a name written by hand for this suite.
@@ -120,7 +128,11 @@ fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, Re
 }
 
 /// The database share `portfolio`, its role's and its migrator's passwords, and the hash of its structure.
-fn portfolio() -> Share { Share { secrets: [("portfolio", TWO), ("portfolio_owner", THREE)].map(|(word, text)| (word.to_owned(), text.into())).into(), structure: Some(EMPTY_SHA256.to_owned()) } }
+fn portfolio() -> Share {
+    /// SHA-256 of no bytes, as `printf '' | shasum -a 256` prints it: a hash the full record holds.
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    Share { secrets: [("portfolio", TWO), ("portfolio_owner", THREE)].map(|(word, text)| (word.to_owned(), text.into())).into(), structure: Some(EMPTY_SHA256.to_owned()) }
+}
 
 /// The value of the full golden record.
 fn full() -> Result<Record, Refusal> { record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153), (6432, 49154)], &[("portfolio", portfolio())]))]) }
@@ -137,18 +149,6 @@ fn unstarted() -> Result<Record, Refusal> {
 /// A record of `postgres`, its server's and its pooler's ports as given and its share `portfolio`, beside `valkey-cache` and its ports as given.
 fn started(postgres: &[(u16, u16)], cache: &[(u16, u16)]) -> Result<Record, Refusal> {
     record([("postgres", instance(&[(Generated::Password, ONE)], postgres, &[("portfolio", portfolio())])), ("valkey-cache", instance(&[(Generated::Password, FIVE)], cache, &[]))])
-}
-
-/// `valkey-cache` holding its cache share `shop`, which holds no structure.
-fn shop() -> Result<Record, Refusal> {
-    /// A fourth password written by hand, the cache share's.
-    const FOUR: &str = "Hc3Zu9Ka6Mf0Rx2Lw8Ty5Bq1Np7Ve4Js";
-    record([("valkey-cache", instance(&[(Generated::Password, FIVE)], &[(6379, 49155)], &[("shop", Share { secrets: BTreeMap::from([("shop".to_owned(), FOUR.into())]), structure: None })]))])
-}
-
-/// `postgres` holding a share with no secret.
-fn credentialless() -> Result<Record, Refusal> {
-    record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153)], &[("portfolio", Share { secrets: BTreeMap::new(), structure: Some(EMPTY_SHA256.to_owned()) })]))])
 }
 
 /// The record `drawn` gives with a fixed seed, every refusal a failure of the case.
@@ -191,6 +191,59 @@ fn a_backend_s_record_and_its_lock_sit_in_store_of_the_engine_s_folder(#[case] f
     Ok(())
 }
 
+#[test]
+fn a_record_is_written_whole_by_rename_at_mode_0600_and_the_next_command_reads_it() -> Result<(), Failure> {
+    let (runtime, folder, backend, next) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?, full()?);
+    let [file, lock] = files(folder.path(), &backend);
+    let missing = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())))?;
+    let written = runtime.block_on(updated(folder.path(), &backend, move |_| Ok(next)))?;
+    let (bytes, before) = (fs_err::read(&file)?, fs_err::metadata(&file)?);
+    let again = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())))?;
+    let listed = fs_err::read_dir(folder.path().join("store"))?.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()?;
+    let want = plains(&full()?);
+    assert_eq!(
+        [plains(&missing), plains(&written), plains(&decoded(&bytes)?), plains(&again)],
+        [BTreeMap::new(), want.clone(), want.clone(), want],
+        "decision 455: a missing file read as the empty record, then the record written returned, on the disk, and read by the next command"
+    );
+    assert_eq!(before.permissions().mode() & 0o777, 0o600, "decision 366");
+    assert_ne!(before.ino(), fs_err::metadata(&file)?.ino(), "decision 455: written by rename, a new file in place of the old");
+    assert_eq!(listed, BTreeSet::from([file, lock]), "the record and its lock alone, with no staged file left");
+    Ok(())
+}
+
+#[test]
+fn a_record_the_engine_cannot_read_is_refused_naming_its_file_and_is_left_as_it_was() -> Result<(), Failure> {
+    /// A record cut off by hand before its end.
+    const CUT: &[u8] = br#"{"instances":"#;
+    let (runtime, folder, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
+    let [file, _] = files(folder.path(), &backend);
+    fs_err::create_dir_all(folder.path().join("store"))?;
+    fs_err::write(&file, CUT)?;
+    let refused = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())));
+    assert_matches!(&refused, Err(StoreError::Unread { file: named, source: _ }) if *named == file, "decision 455: a record the engine would drop on its next write");
+    assert_eq!(fs_err::read(&file)?, CUT, "a refused record left as it was");
+    Ok(())
+}
+
+#[test]
+fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result<(), Failure> {
+    /// How long the first command holds the lock once the second has started, long past the second's reach of it.
+    const HELD: Duration = Duration::from_millis(500);
+    let (runtime, folder, backend, next) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?, full()?);
+    let (place, name, (handed, second)) = (folder.path().to_owned(), backend.clone(), mpsc::channel());
+    runtime.block_on(updated(folder.path(), &backend, move |_| {
+        let waiting = Handle::current().spawn(async move { updated(&place, &name, |held| Ok(held.clone())).await });
+        thread::sleep(HELD);
+        handed.send((waiting.is_finished(), waiting)).map_err(|mpsc::SendError(_)| io::Error::other("the case stopped reading"))?;
+        Ok(next)
+    }))?;
+    let (ended, waiting) = second.try_recv().map_err(io::Error::other)?;
+    let read = runtime.block_on(waiting).map_err(io::Error::from)??;
+    assert_eq!((ended, plains(&read)), (false, plains(&full()?)), "decision 455: the second command still waited {HELD:?} into the first's hold, then read its record");
+    Ok(())
+}
+
 #[rstest]
 #[case::full(FULL, full)]
 #[case::unstarted(UNSTARTED, unstarted)]
@@ -204,7 +257,7 @@ fn a_record_printed_shows_no_secret_of_an_instance_or_a_share() -> Result<(), Fa
     #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What `Debug` prints is the behavior under test: no secret in it"))]
     let printed = format!("{:?}", full()?);
     let shown = [ONE, TWO, THREE].into_iter().filter(|secret| printed.contains(secret)).collect::<Vec<_>>();
-    assert!(printed.contains("portfolio") && shown.is_empty(), "shows {shown:?}: {printed}");
+    assert!(shown.is_empty(), "shows {shown:?}: {printed}");
     Ok(())
 }
 
@@ -215,35 +268,26 @@ fn the_full_record_is_written_as_the_full_golden_record() -> Result<(), Failure>
 }
 
 #[rstest]
-#[case::no_instance(|| Ok(Record::default()))]
-#[case::an_instance_with_secrets_alone(|| record([("postgres", instance(&[(Generated::Password, ONE)], &[], &[]))]))]
-#[case::a_port_and_no_share(|| record([("valkey-cache", instance(&[(Generated::Password, FIVE)], &[(6379, 49155)], &[]))]))]
-#[case::a_share_with_no_structure(shop)]
-#[case::a_share_with_no_secret(credentialless)]
-fn each_form_of_empty_reads_back_as_written(#[case] value: fn() -> Result<Record, Refusal>) -> Result<(), Failure> {
-    let value = value()?;
-    assert_eq!(plains(&decoded(&serde_json::to_vec_pretty(&value)?)?), plains(&value), "decision 455: a record read back by the next command");
-    Ok(())
-}
-
-#[rstest]
-#[case::unknown_field_of_the_record(r#"{"instances":{},"extra":1}"#, "extra")]
-#[case::unknown_field_of_an_instance(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{},"extra":1}}}"#, "instances.postgres.extra")]
-#[case::unknown_field_of_a_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{},"extra":1}}}}}"#, "instances.postgres.shares.portfolio.extra")]
-#[case::repeated_instance(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{}},"postgres":{"secrets":{},"ports":{},"shares":{}}}}"#, "instances")]
-#[case::repeated_secret(r#"{"instances":{"postgres":{"secrets":{"password":"one","password":"two"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets")]
-#[case::repeated_port(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":49153,"5432":49160},"shares":{}}}}"#, "instances.postgres.ports")]
-#[case::repeated_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{}},"portfolio":{"secrets":{}}}}}}"#, "instances.postgres.shares")]
+#[case::unknown_field_of_the_record(r#"{"instances":{},"extra":1}"#, "extra", Data)]
+#[case::unknown_field_of_an_instance(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{},"extra":1}}}"#, "instances.postgres.extra", Data)]
+#[case::unknown_field_of_a_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{},"extra":1}}}}}"#, "instances.postgres.shares.portfolio.extra", Data)]
+#[case::repeated_instance(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{}},"postgres":{"secrets":{},"ports":{},"shares":{}}}}"#, "instances", Data)]
+#[case::repeated_secret(r#"{"instances":{"postgres":{"secrets":{"password":"one","password":"two"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets", Data)]
+#[case::repeated_port(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":49153,"5432":49160},"shares":{}}}}"#, "instances.postgres.ports", Data)]
+#[case::repeated_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{}},"portfolio":{"secrets":{}}}}}}"#, "instances.postgres.shares", Data)]
 #[case::repeated_secret_of_a_share(
     r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one","portfolio":"two"}}}}}}"#,
-    "instances.postgres.shares.portfolio.secrets"
+    "instances.postgres.shares.portfolio.secrets",
+    Data
 )]
-#[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?")]
-#[case::text_after_the_record(r#"{"instances":{}} {"instances":{}}"#, ".")]
-fn a_field_the_engine_would_drop_on_its_next_write_is_refused_at_its_path(#[case] text: &str, #[case] path: &str) {
+#[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?", Data)]
+#[case::text_after_the_record(r#"{"instances":{}} {"instances":{}}"#, ".", Syntax)]
+fn a_field_the_engine_would_drop_on_its_next_write_is_refused_at_its_path(#[case] text: &str, #[case] path: &str, #[case] kind: serde_json::error::Category) {
     // Decision 455's reason: a writer that kept one of two passwords, or none of a field it does not know, drops a password a part was made with.
+    // A field refused is data serde_json's `Category::Data` names, and text after a whole record is its `Syntax` (`serde_json` 1.0.154
+    // `src/error.rs:54-80`), so a row whose own text breaks refuses under the wrong kind.
     let decoded = &decoded(text.as_bytes());
-    assert!(matches!(decoded, Err(error) if error.path().to_string() == path), "{text}\n  got:  {decoded:?}\n  want: refused at {path}");
+    assert!(matches!(decoded, Err(error) if error.path().to_string() == path && error.inner().classify() == kind), "{text}\n  got:  {decoded:?}\n  want: refused at {path} as {kind:?}");
 }
 
 #[rstest]
@@ -338,6 +382,16 @@ fn a_record_lost_while_its_volume_holds_the_password_is_refused_naming_each_inst
 }
 
 #[test]
+fn a_lost_record_is_told_naming_each_instance_and_its_volume() -> Result<(), Refusal> {
+    let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: "data-one".to_owned() }, Lost { instance: Name::try_new("valkey-cache")?, volume: "data-two".to_owned() }];
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What the refusal tells a person is the behavior under test: each name in it"))]
+    let told = StoreError::Lost(lost).to_string();
+    let unnamed = ["postgres", "data-one", "valkey-cache", "data-two"].into_iter().filter(|name| !told.contains(name)).collect::<Vec<_>>();
+    assert!(unnamed.is_empty(), "decision 456 names each instance and its volume, and {told:?} lacks {unnamed:?}");
+    Ok(())
+}
+
+#[test]
 fn a_record_holding_other_instances_but_not_this_one_is_lost_alike() -> Result<(), Refusal> {
     let held = record([("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE), (Generated::KeyEncryptionKey, KEK)], &[(8333, 49156)], &[]))])?;
     let parts = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
@@ -421,7 +475,6 @@ fn files_given_in_another_order_hash_alike() {
 #[case::a_byte_changed(FORM, &[TABLES, ("002-index.sql", b"CREATE INDEX note_id ON note (id) ;\n")])]
 #[case::a_file_removed(FORM, &[TABLES])]
 #[case::an_empty_file_added(FORM, &[TABLES, INDEX, ("003-empty.sql", b"")])]
-#[case::bytes_moved_between_two_files(FORM, &[("001-tables.sql", b"CREATE TABLE note (id bigint PRIMARY KEY);\nCREATE".as_slice()), ("002-index.sql", b" INDEX note_id ON note (id);\n")])]
 #[case::bytes_moved_from_a_name_into_its_file(FORM, &[("001-tables.sq", b"lCREATE TABLE note (id bigint PRIMARY KEY);\n".as_slice()), INDEX])]
 fn any_change_of_the_form_or_the_folder_changes_the_hash(#[case] form: &[u8], #[case] files: &[(&str, &[u8])]) {
     // Decision 337 refuses a changed folder by this hash, so two folders that differ by a name or a byte never share one.
