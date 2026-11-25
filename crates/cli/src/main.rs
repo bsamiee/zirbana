@@ -29,6 +29,7 @@ use zirbana_drivers::supervisor::JobError;
 use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::HeldError;
 use zirbana_planner::guest::Unplanned;
+use zirbana_store::StoreError;
 use zirbana_types::Name;
 
 use crate::resources::cargo::Unrooted;
@@ -206,6 +207,8 @@ enum EngineError {
     Closed,
     #[error(transparent)]
     Secrets(#[from] Unread),
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 impl From<DriverError> for EngineError {
@@ -293,6 +296,25 @@ impl From<EngineError> for ExitCode {
                 Unread::Answer { project: _, config: _, source: _ } => Self::Protocol,
                 Unread::Query(_) | Unread::Http(_) => Self::Software,
                 Unread::Io(source) => source.into(),
+            },
+            EngineError::Store(error) => match error {
+                StoreError::Held { backend: _, unit: _, holder: _ } => Self::TempFail,
+                StoreError::Cloudflare { call: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reasons: _ }
+                | StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
+                StoreError::Unlocking { bucket: _, status: _ }
+                | StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::NOT_FOUND, body: _ }
+                | StoreError::Accounts { count: _ }
+                | StoreError::Bucket { bucket: _, source: _ }
+                | StoreError::Lost(_)
+                | StoreError::Unread { file: _, source: _ }
+                | StoreError::Sealed { object: _, source: _ } => Self::DataErr,
+                StoreError::Cloudflare { call: _, status: _, reasons: _ }
+                | StoreError::Answered { bucket: _, method: _, object: _, status: _, body: _ }
+                | StoreError::Request(_)
+                | StoreError::Body(_) => Self::Unavailable,
+                StoreError::Unreadable { at: _, source: _ } | StoreError::Listing { bucket: _, source: _ } => Self::Protocol,
+                StoreError::Seal(_) | StoreError::Http(_) => Self::Software,
+                StoreError::Io(source) => source.into(),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
             EngineError::Module { app: _, source } => match source {

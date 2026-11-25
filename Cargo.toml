@@ -134,6 +134,10 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 
 rand = { version = "0.10.4", default-features = false, features = ["alloc"] } # Passwords and keys drawn from a random source the caller passes: 32 letters and digits, or 32 bytes
 
+# --- [ENCRYPTION]
+
+age = { git = "https://github.com/str4d/rage", rev = "eaa85530ba78734924ccf41b16dd55daa29b7cfd", default-features = false } # Each object of the bucket form sealed to the root key's X25519 recipient, at `main`'s commit on `rand` 0.10 and `sha2` 0.11, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387
+
 # --- [MANIFESTS]
 
 glob         = { version = "0.3.4", default-features = false }                            # Member patterns of a Cargo workspace, matched as Cargo matches them

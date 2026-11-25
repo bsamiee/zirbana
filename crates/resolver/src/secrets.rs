@@ -16,8 +16,8 @@ use crate::{Form, Placement};
 /// It wants each `secret()` setting of each app with a process there, as the variable that setting reaches its code by (decision 351); the key
 /// of each machine it owns, `ZIRBANA_MACHINE_<NAME>_KEY`, and the root key of stored state, `ZIRBANA_ROOT_KEY`, where the account names a store
 /// (gap 04.2 03 of `research/phase-07-plan.md`); and the credential of each vendor whose value the account or the environment holds, or whose
-/// form an instance takes there (decision 192). The account's slots come before the environment's, so a zone names Cloudflare's credential
-/// before a store on R2 does.
+/// form an instance takes there (decision 192), a store on R2 wanting Cloudflare's API token, the one set its S3 key derives from. The
+/// account's slots come before the environment's, so a zone names Cloudflare's credential before a backup on R2 does.
 #[must_use]
 pub fn secrets(document: &Document, environment: &Environment, placement: &Placement) -> BTreeMap<Secret, Subject> {
     let bucket = |bucket: &Bucket| match bucket {
@@ -35,7 +35,13 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         let repository = repository.iter().map(|Repository::Github(_)| (Secret::Credential(github::CREDENTIAL), Subject::Account));
         let zones = zones.iter().map(|Zone::Cloudflare(zone)| (Secret::Credential(cloudflare::CREDENTIAL), Subject::from(&zone.id)));
         let network = network.iter().map(|Network::Tailscale| (Secret::Credential(tailscale::CREDENTIAL), Subject::Account));
-        let store = store.iter().flat_map(|store| [(Secret::Named("ZIRBANA_ROOT_KEY".into()), Subject::Account), (Secret::Credential(bucket(store)), Subject::Account)]);
+        let store = store.iter().flat_map(|store| {
+            let credential = match store {
+                Bucket::Backblaze(_) => Secret::Credential(backblaze::CREDENTIAL),
+                Bucket::Cloudflare(_) => Secret::Named(cloudflare::TOKEN.into()),
+            };
+            [(Secret::Named("ZIRBANA_ROOT_KEY".into()), Subject::Account), (credential, Subject::Account)]
+        });
         repository.chain(zones).chain(network).chain(store)
     });
     let machines = environment.machines.iter().map(|machine| match &machine.capacity {

@@ -18,7 +18,7 @@ use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
-use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Scope, Secrets};
+use zirbana_document::{Bucket, Container, Daemon, DockerStart, Document, Environment, Scope, Secrets};
 use zirbana_drivers::docker::install::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::secrets::downloaded;
@@ -30,6 +30,7 @@ use zirbana_planner::guest::{Guest, agent};
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::secrets;
 use zirbana_planner::supervisor::{Change, OWN, Own, Status, kept, located, own, path, prefixed, tend, timer};
+use zirbana_providers::cloudflare;
 use zirbana_resolver::{Keep, Resources, placed, resolved};
 use zirbana_types::{Name, Os, Subject};
 
@@ -45,7 +46,8 @@ pub(crate) const SYSTEM: Os = cfg_select! {
 /// Plans an environment and prints the plan.
 ///
 /// A named environment is refused each secret it wants that its account's store lacks, by name, read where it wants one from the config of the
-/// account's Doppler project named for the environment with `token` (decisions 191 and 192, `SHAPE.md` section 03.6).
+/// account's Doppler project named for the environment with `token` (decisions 191 and 192, `SHAPE.md` section 03.6), and a store on R2 that
+/// holds no lock of a unit is refused by name (decision 548).
 pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&SecretString>) -> Result<(), EngineError> {
     let (written, document) = emitted()?;
     let bound = processors()?;
@@ -60,6 +62,12 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
             None => (BTreeMap::new(), Subject::Account),
         };
         secrets::unheld(wanted, &held, &within).map_err(|refusals| written.refused(refusals))?;
+        // The account's store on R2 holds a lock of a unit, or is refused by name (decision 548).
+        if let Some(Bucket::Cloudflare(store)) = document.account.as_ref().and_then(|account| account.store.as_ref())
+            && let Some(api) = held.get(cloudflare::TOKEN)
+        {
+            runtime()?.block_on(async { zirbana_store::checked(&zirbana_store::r2(&store.bucket, api).await?, &document.backend).await })?;
+        }
         Plan::Placed(placement)
     } else {
         let Resources { containers, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;

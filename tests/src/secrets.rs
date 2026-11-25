@@ -140,17 +140,20 @@ const BARE: &str = r#"{"DOPPLER_CONFIG":"production","DOPPLER_ENVIRONMENT":"prod
         "`account` names credential `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`",
     ]
 )]
-// A rented machine holds no key of the store, Cloudflare's credential is named once by the zone that comes before the store, and the secret of
-// an app the environment does not run is wanted by none.
+// A rented machine holds no key of the store, Cloudflare's credential is named once by the zone that comes before the store, a store on R2
+// names Cloudflare's API token, the one set its S3 key derives from (slice S1), and the secret of an app the environment does not run is
+// wanted by none.
 #[case::every_vendor_with_nothing_held(VENDORS, BARE, &[
     "`account` names credential `GITHUB_TOKEN`, or `GITHUB_APP_ID` with `GITHUB_APP_INSTALLATION_ID` with `GITHUB_APP_PEM_FILE`",
     "`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`, or `CLOUDFLARE_API_KEY` with `CLOUDFLARE_EMAIL`, or `CLOUDFLARE_API_USER_SERVICE_KEY`",
     "`account` names credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
     "`account` names secret `ZIRBANA_ROOT_KEY`",
+    "`account` names secret `CLOUDFLARE_API_TOKEN`",
     "`machine:web` names credential `DIGITALOCEAN_TOKEN`, or `DIGITALOCEAN_ACCESS_TOKEN`",
     "`environment:production` names credential `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`",
 ])]
-// Decision 192: any one complete set serves, the second of each vendor here.
+// Decision 192: any one complete set serves, the second of each vendor here, but the store on R2, whose S3 key Cloudflare derives from an API
+// token alone.
 #[case::every_vendor_by_its_second_set(
     VENDORS,
     concat!(
@@ -158,7 +161,7 @@ const BARE: &str = r#"{"DOPPLER_CONFIG":"production","DOPPLER_ENVIRONMENT":"prod
         r#""DIGITALOCEAN_ACCESS_TOKEN":"dop_v1_x","GITHUB_APP_ID":"1","GITHUB_APP_INSTALLATION_ID":"2","GITHUB_APP_PEM_FILE":"-----BEGIN RSA PRIVATE KEY-----","#,
         r#""TAILSCALE_OAUTH_CLIENT_ID":"id","TAILSCALE_OAUTH_CLIENT_SECRET":"tskey-client-x","ZIRBANA_ROOT_KEY":"AGE-SECRET-KEY-1TRIAL"}"#
     ),
-    &[]
+    &["`account` names secret `CLOUDFLARE_API_TOKEN`"]
 )]
 // Of a set, every variable: Cloudflare's email without its key, and a Tailscale client with no secret, serve no credential.
 #[case::sets_each_short_of_one(
@@ -170,6 +173,7 @@ const BARE: &str = r#"{"DOPPLER_CONFIG":"production","DOPPLER_ENVIRONMENT":"prod
     &[
         "`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`, or `CLOUDFLARE_API_KEY` with `CLOUDFLARE_EMAIL`, or `CLOUDFLARE_API_USER_SERVICE_KEY`",
         "`account` names credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
+        "`account` names secret `CLOUDFLARE_API_TOKEN`",
     ]
 )]
 // A vendor's form an instance takes wants its credential, named by its environment, and a form no request takes wants nothing.

@@ -4,12 +4,13 @@ use core::fmt;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use hyper::StatusCode;
 use nonempty_collections::NEVec;
 use tempfile::NamedTempFile;
 use tokio::task;
 use zirbana_types::{Name, read};
 
-use crate::{Lost, Record};
+use crate::{Holder, Lost, Record, Unit};
 
 /// The folder of the engine's folder that holds every record and its lock.
 const STORE: &str = "store";
@@ -23,6 +24,41 @@ pub enum StoreError {
     Lost(NEVec<Lost>),
     #[error("`{}` holds no record this engine reads", file.display())]
     Unread { file: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
+    /// Another run holds the lock of `unit`, named by what it wrote there (gap 04.1 04 of `research/phase-07-plan.md`).
+    #[error(
+        "`{unit}` of backend `{backend}` is held since {} by {} on {}, running `{}` on engine {}",
+        .holder.started, .holder.user, .holder.host, .holder.command, .holder.engine
+    )]
+    Held { backend: Name, unit: Unit, holder: Box<Holder> },
+    /// A bucket that answers a write under `If-None-Match: *` with neither 200 nor 412, as B2 answers 501 (decision 548).
+    #[error("`{bucket}` answered {status} to a write under `If-None-Match: *`, so it holds no lock of a unit")]
+    Unlocking { bucket: String, status: StatusCode },
+    /// A call of the bucket answered with a status it does not take, a refused key or a bucket the account lacks among them.
+    #[error("`{bucket}` answered {status} to `{method} {object}`: {body}")]
+    Answered { bucket: String, method: &'static str, object: String, status: StatusCode, body: String },
+    /// Cloudflare refused a call that reaches the account's R2 bucket from its API token, with the reasons it gave.
+    #[error("Cloudflare answered {status} to `GET {call}`: {}", .reasons.join("; "))]
+    Cloudflare { call: String, status: StatusCode, reasons: Vec<String> },
+    #[error("the token reaches {count} accounts of Cloudflare, where the store's bucket sits in the one account it reaches")]
+    Accounts { count: usize },
+    #[error("`{bucket}` names no bucket this engine reaches")]
+    Bucket { bucket: String, source: rusty_s3::BucketError },
+    /// A lock, or an answer of Cloudflare, whose JSON this engine cannot read.
+    #[error("`{at}` holds nothing this engine reads")]
+    Unreadable { at: String, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("`{bucket}` answered a listing this engine cannot read")]
+    Listing { bucket: String, source: quick_xml::DeError },
+    /// An object the root key does not open: written under another key, or changed.
+    #[error("`{object}` is not sealed to the root key")]
+    Sealed { object: String, source: age::DecryptError },
+    #[error("could not seal an object to the root key")]
+    Seal(#[from] age::EncryptError),
+    #[error(transparent)]
+    Http(#[from] hyper::http::Error),
+    #[error(transparent)]
+    Request(#[from] hyper_util::client::legacy::Error),
+    #[error(transparent)]
+    Body(#[from] hyper::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
 }

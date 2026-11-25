@@ -59,6 +59,7 @@ zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
+age.workspace = true
 bollard = { workspace = true, features = ["http", "pipe"] }
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }

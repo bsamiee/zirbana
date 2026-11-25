@@ -15,6 +15,7 @@ doctest = false # No doc comment holds an example to run
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 fs-err.workspace = true
+hyper.workspace = true
 ignore.workspace = true
 insta.workspace = true
 jiff.workspace = true

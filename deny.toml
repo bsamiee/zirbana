@@ -9,6 +9,9 @@ targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown
 unmaintained = "all" # cargo-deny 0.22 reads the workspace's own crates alone by default
 unsound      = "all"
 yanked       = "deny"
+ignore       = [ # One row per advisory a crate the ledger names brings by its own graph alone, each leaving when its owner moves
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, read by i18n-config 0.4.8 inside the macros of age's messages at str4d/rage eaa85530ba, the one form of age that passes the bans (ledger row 25)" },
+]
 
 # --- [BANS] -----------------------------------------------------------------------------
 # Rows of `deny` state the edges of `docs/ARCHITECTURE.md` section 06.3 the workspace holds: `wrappers` lists each crate that names the
@@ -28,6 +31,9 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
     { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },
     { crate = "parking_lot_core@0.9", reason = "parking_lot 0.12's, beside the 0.10 of parking_lot 0.13" },
+    { crate = "thiserror@1", reason = "i18n-embed 0.16.0 and i18n-config 0.4.8 name it for age's messages at str4d/rage eaa85530ba, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387" },
+    { crate = "thiserror-impl@1", reason = "thiserror 1's derive, beside the 2 of every crate of the workspace" },
+    { crate = "toml@0.5", reason = "find-crate 0.6.3 reads it inside i18n-embed-fl's macro for age's messages at str4d/rage eaa85530ba, beside the 1 of the bases' manifests" },
 ]
 wildcards                     = "deny"
 allow-wildcard-paths          = true
@@ -38,12 +44,12 @@ deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-providers", wrappers = ["zirbana-document", "zirbana-resolver", "zirbana-tests"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver", "zirbana-tests"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-store", wrappers = ["zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-store", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
@@ -84,5 +90,8 @@ private = { ignore = true }
 
 [sources]
 unknown-git      = "deny"
-allow-git        = ["https://github.com/launchbadge/sqlx"] # `sqlx` at the commit of decision 532, leaving with the first release past 0.9.1
+allow-git        = [
+    "https://github.com/launchbadge/sqlx", # `sqlx` at the commit of decision 532, leaving with the first release past 0.9.1
+    "https://github.com/str4d/rage",       # `age` at `main`'s eaa85530ba on the workspace's `rand` and `sha2`, leaving with the first release past 0.12.1 (ledger row 25)
+]
 unknown-registry = "deny"

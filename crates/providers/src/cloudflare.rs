@@ -4,10 +4,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana_types::ZoneId;
 
+/// The variable of Cloudflare's API token, the one credential an R2 bucket's S3 key derives from: its id and the SHA-256 of its text.
+pub const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+
 /// Each set of variables Cloudflare's provider reads its credential from, any one complete set serving.
 ///
 /// A token, a global key with its account's email, or a service key (`terraform-provider-cloudflare@v5.29.0`, `internal/provider.go:432-456`).
-pub const CREDENTIAL: &[&[&str]] = &[&["CLOUDFLARE_API_TOKEN"], &["CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"], &["CLOUDFLARE_API_USER_SERVICE_KEY"]];
+pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN], &["CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"], &["CLOUDFLARE_API_USER_SERVICE_KEY"]];
 
 /// A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369).
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]

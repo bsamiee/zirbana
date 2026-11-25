@@ -2,7 +2,7 @@
 name = "zirbana-store"
 version.workspace = true
 edition.workspace = true
-description = "Everything stored: the file form of `local`, one record per backend in the engine's folder"
+description = "Everything stored: the file form of `local`, one record per backend in the engine's folder, and the bucket form of every named environment"
 publish = false
 
 [lib]
@@ -10,12 +10,21 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
+age.workspace = true
+derive_more.workspace = true
 fs-err.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
+quick-xml = { workspace = true, features = ["serialize"] }
 rand.workspace = true
 rustix = { workspace = true, features = ["net"] }
+rusty-s3.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
