@@ -1,13 +1,3 @@
-//! The supervisor driver, row 03 of `docs/ARCHITECTURE.md` section 02.2: the files and jobs of a host's daemons.
-//!
-//! It reads them for `planned` under launchd on a Mac and systemd on Linux, and changes them as each change of that plan states, on this
-//! computer or on a machine over its one SSH connection, one driver over either host's commands and files (gap 04.6 row 06 of
-//! `docs/research/phase-07-plan.md`).
-//!
-//! A change of system scope reads, writes, and drives its files and jobs through `sudo -n`, and its failure names the command with `sudo -n`
-//! (decision 418). launchd and systemd are driven as their own programs, `launchctl` and `systemctl`, since no crate drives either, and
-//! `systemctl --user` reaches the user's manager at `/run/user/<uid>` whatever the caller's environment holds.
-
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::{NonZero, ParseIntError};
 use core::pin::pin;
@@ -45,7 +35,6 @@ use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, TcpPr
 
 use crate::ssh::{self, Machine, MachineError, Ran};
 
-/// What a host's supervisor or a file of it fails at, naming the command that ran.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
     #[error("`{command}` could not run")]
@@ -58,50 +47,28 @@ pub enum JobError {
     Status(#[from] ParseStatusError),
     #[error(transparent)]
     Machine(#[from] MachineError),
-    /// A daemon the engine loaded whose probe did not pass in time, with what its last try met.
     #[error("daemon `{name}` did not pass its probe within {within} s")]
     Unready { name: String, within: i64, source: Missed },
 }
 
-/// What the last try of a daemon's probe met.
 #[derive(Debug, thiserror::Error)]
 pub enum Missed {
-    /// An answer of `{ http }` at or past 400.
     #[error("its port {port} answered {status}")]
     Answered { port: NonZero<u16>, status: StatusCode },
-    /// A connection refused, an exchange that failed, or a try past its second.
     #[error("its port {port} gave no answer")]
     Unanswered { port: NonZero<u16>, source: io::Error },
-    /// A command of `{ exec }` that exited other than 0, ran past the time `within` left, or never ran.
     #[error(transparent)]
     Command(Box<JobError>),
 }
 
-/// Where the driver's commands run and its files sit: this computer, or a machine over its connection.
-///
-/// On a machine every command runs on an exec channel, and every file of root's is read and written through `sudo -n`.
 #[derive(Debug, Clone, Copy)]
 pub enum On<'machine> {
     Here,
     Machine(&'machine Machine),
 }
 
-/// Waits for a daemon the engine just loaded on its host to pass its probe, as `name` of `scope` (decision 225).
-///
-/// It tries at the start of each second until the probe passes or `within` ends, as decision 223 rules a container's probe. `{ tcp }` and
-/// `{ http }` reach the port on the host's loopback, at `127.0.0.1` and then `[::1]`, as decision 459 binds a kept port at both, here by a
-/// connect and on a machine through a channel of its connection, each try within a second: `{ tcp }` passes on a connection accepted, and
-/// `{ http }` on an answer below 400, no redirect followed. `{ exec }` runs its command on the host under the daemon's scope, as root under
-/// system scope, along the `PATH` of decision 232, within the time `within` has left, and passes on exit 0. `notify`, which systemd awaits
-/// itself, waits for nothing, as does an `{ http }` naming no port, which the resolver refuses on a daemon.
-///
-/// # Errors
-/// The probe not passing once `within` ends, with what its last try met.
 pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Ready) -> Result<(), JobError> {
-    /// How long one try of a port may take, and how long the engine waits from the start of one try to the start of the next.
     const TRY: Duration = Duration::from_secs(1);
-    /// One try within a second of `port` on the host's loopback: a connection for `{ tcp }`, and for `{ http }` an answer below 400 to a `GET`
-    /// of `path`, with a `Host` of the address it reached.
     async fn reached(on: On<'_>, port: NonZero<u16>, path: Option<&HttpPath>) -> Result<(), Missed> {
         let unanswered = |source| Missed::Unanswered { port, source };
         let [v4, v6] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].map(|address| SocketAddr::new(address, port.get()));
@@ -112,7 +79,6 @@ pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Read
                     let at = stream.peer_addr().map_err(unanswered)?;
                     exchanged(stream, at, port, path).await
                 }
-                // A channel the server could not connect is refused as one, so `[::1]` is tried where `127.0.0.1` holds no listener.
                 On::Machine(machine) => {
                     let opened = match ssh::direct(machine, v4).await {
                         Err(russh::Error::ChannelOpenFailure(_)) => ssh::direct(machine, v6).await.map(|stream| (stream, v6)),
@@ -128,15 +94,12 @@ pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Read
             Err(Elapsed { .. }) => Err(unanswered(io::ErrorKind::TimedOut.into())),
         }
     }
-    /// The exchange of one try over a stream to the probed port: none for `{ tcp }`, and a `GET` of `path` for `{ http }` passing below 400.
     async fn exchanged<S>(stream: S, at: SocketAddr, port: NonZero<u16>, path: Option<&HttpPath>) -> Result<(), Missed>
     where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let failed = |source: hyper::Error| Missed::Unanswered { port, source: io::Error::other(source) };
         let Some(path) = path else { return Ok(()) };
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(failed)?;
         let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(Empty::<Bytes>::new()).map_err(|source| Missed::Unanswered { port, source: io::Error::other(source) })?;
-        // A daemon that closes once it answered ends the connection before the answer is read, which then holds it, and a connection that
-        // failed names why no answer came.
         let answer = match future::select(pin!(sender.send_request(request)), pin!(connection)).await {
             Either::Left((answer, _)) => answer,
             Either::Right((closed, answer)) => answer.await.map_err(|unanswered| closed.err().unwrap_or(unanswered)),
@@ -178,15 +141,6 @@ pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Read
     }
 }
 
-/// Every file of an environment's daemons its host's supervisor reads, with its bytes, and the status of each job its supervisor lists.
-///
-/// Each is under the prefix `zirbana.<backend>.<environment>.` (decisions 240 and 431), a job by its name and scope. Files are read from the
-/// supervisor's folder and the engine's `daemons` folder of each scope. A supervisor is read where it runs: systemd's system manager where
-/// `/run/systemd/system` exists, a user's manager where its socket under `/run/user/<uid>` does, and on a Mac the user's domain always and the
-/// system's where a held file or one of `wanted` is of system scope, since only root lists it. A unit whose `NeedDaemonReload` is set, or that a
-/// drop-in under its scope's folder changes, as `systemctl edit` writes, is left out of the files, so the plan reads its bytes as differing
-/// (decision 235), as is each file of a wanted daemon whose uploaded binary differs from its source, read side by side as streams (decision 241),
-/// a source that is absent failing before any step. On a machine `home` is its user's, and each file is read through `sudo -n`.
 pub async fn observed<K>(
     on: On<'_>,
     os: Os,
@@ -219,7 +173,6 @@ pub async fn observed<K>(
             .filter_map(|line| line.split_whitespace().find(|word| word.starts_with(&prefix)))
             .map(|name| name.strip_suffix(".service").unwrap_or(name).to_owned())
             .collect::<BTreeSet<_>>();
-        // On systemd each held unit is read beside each listed one, for the properties that tell its bytes from those its manager runs.
         let mine = folder(os, scope, home);
         let units = match os {
             Os::Linux => held.keys().filter_map(|path| path.strip_prefix(&mine).ok()?.to_str()?.strip_suffix(".service").map(str::to_owned)).collect(),
@@ -240,7 +193,6 @@ pub async fn observed<K>(
         if let Some((copy, source)) = uploaded(&prefix, daemon, home)
             && !same(on, &source, &copy).await?
         {
-            // A file carries the daemon its first dot-free word after the prefix names (decision 240).
             let carried = |path: &PathBuf| path.file_name().and_then(OsStr::to_str).and_then(|file| file.strip_prefix(&prefix)?.split_once('.')).map(|(word, _)| Name::try_new(word));
             held.retain(|path, _| !carried(path).is_some_and(|name| name.is_ok_and(|name| name == daemon.id.name)));
         }
@@ -248,19 +200,11 @@ pub async fn observed<K>(
     Ok((held, loaded))
 }
 
-/// The status of a daemon's job, as `launchctl list <label>` (decision 233) or `systemctl show <unit>` (decision 421) prints it.
 pub async fn observed_status(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<Status, JobError> {
     let (exit, output) = reading(on, os, scope, name).await?;
     Ok(status(os, name, exit, &output)?)
 }
 
-/// Whether a timer is loaded under a scope's supervisor, none where that supervisor does not run.
-///
-/// On a Mac it is where `launchctl list <label>` reads as any status but unloaded (decision 233), a calendar job that never ran printing its
-/// `LastExitStatus` as 0, and a user's domain always runs. On Linux it is where `systemctl is-active` of its timer unit exits 0, as the
-/// `enable --now` of its load leaves it (decision 489), 3 for an inactive unit and 4 for one no file holds being unloaded and any other exit a
-/// failure (systemd's `src/systemctl/systemctl-is-active.c`), and none where the scope's manager runs no socket, as a container or a shell with
-/// no user session holds (open row 195).
 pub async fn timed(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<Option<bool>, JobError> {
     match os {
         Os::Macos => Ok(Some(observed_status(on, os, scope, name).await? != Status::Unloaded)),
@@ -276,15 +220,7 @@ pub async fn timed(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<Optio
     }
 }
 
-/// Each unqualified program of a daemon whose binary is present, by the daemon's scope and its name, with its first file along `folders` that
-/// the scope runs on the host.
-///
-/// `folders` is the supervisor's `PATH` (decision 232). A file runs under user scope where this user may execute it, as `access(2)` answers,
-/// and under system scope where any execute bit is set, as root runs it. A folder this user may not search holds none, and a program no folder
-/// holds is absent (decision 419). On a machine each program is searched by one command of the machine's shell, as its login user under user
-/// scope and as root under system scope, whose `test -x` answers alike.
 pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>]) -> Result<BTreeMap<(Scope, String), String>, JobError> {
-    /// Each program found along `folders` on this computer, by its scope and name, as [`found`] rules it.
     async fn searched(bare: BTreeSet<(Scope, String)>, folders: String) -> Result<BTreeMap<(Scope, String), String>, JobError> {
         let searched = tokio::task::spawn_blocking(move || {
             let runs = |scope, file: &str| match (scope, fs_err::metadata(file)) {
@@ -314,7 +250,6 @@ pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>]) -
     });
     let bare = bare.collect::<BTreeSet<_>>();
     let On::Machine(_) = on else { return searched(bare, folders.to_owned()).await };
-    // The script prints the first file it runs and exits 0, and exits 1 where no folder holds one.
     let script = r#"program=$1; shift; for folder do test -f "$folder/$program" && test -x "$folder/$program" && { printf %s "$folder/$program"; exit 0; }; done; exit 1"#;
     let mut found = BTreeMap::new();
     for (scope, program) in bare {
@@ -328,19 +263,7 @@ pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>]) -
     Ok(found)
 }
 
-/// Carries out one change of a host's daemons in its scope's domain, then waits on a daemon it loaded or reloaded to pass the probe it carries
-/// (decisions 225, 234, 239, 405, 430, and 431).
-///
-/// Each file is written by rename at mode 0600, a unit or a timer at 0644 since systemd reads no secret from either, beside the engine's `logs`
-/// folder of its scope, and a load, a reload, or a write first copies its upload in place of its file (decision 241). On a Mac the change is
-/// launchd's, and on Linux, this computer's or a machine's over its connection, systemd's.
 pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result<(), JobError> {
-    /// One change under launchd, in `gui/<uid>` where the user owns `/dev/console` and `user/<uid>` otherwise for user scope (decision 231), and
-    /// `system` for system scope.
-    ///
-    /// A reload or a removal boots its job out first. A load or a reload writes its list and `bootstrap`s it, with `enable` before it alone where
-    /// launchd's database of overrides holds the label as disabled, which would refuse it, so a label a person never disabled takes no entry there
-    /// (section 08.2 row 01). A removal removes its files and its uploads once its job is out.
     async fn launchd(home: &Path, Change { name, scope, act, upload, ready: _ }: &Change) -> Result<(), JobError> {
         let root = *scope == Scope::System;
         let (files, removed) = match act {
@@ -359,9 +282,6 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
         let target = format!("{domain}/{name}");
         let job = files.into_iter().flat_map(BTreeMap::keys).chain(removed.into_iter().flatten()).find(|path| path.extension().is_some_and(|extension| extension == "plist"));
         if let Act::Reload(_) | Act::Remove(_) = act {
-            // launchd kills a job the `ExitTimeOut` of its list on disk after `bootout` asks it to stop, 10 seconds where no list states one,
-            // as the engine writes a stop of no `within`, so `bootout` runs while it exits 0 or 36 for at most that and a second more, until it
-            // exits 3 or 113.
             let seconds = match job {
                 Some(file) => {
                     let (command, output) = ran(On::Here, command(On::Here, root, "plutil").args(["-extract", "ExitTimeOut", "raw", "-o", "-"]).arg(file), None).await?;
@@ -388,8 +308,6 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
             written(On::Here, root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
         }
         if let (Some(file), Act::Load(_) | Act::Reload(_)) = (job, act) {
-            // A list in the supervisor's folder that a person disabled is enabled, since launchd refuses its `bootstrap`, and none other, since an
-            // `enable` writes an entry no command removes.
             if file.starts_with(folder(Os::Macos, *scope, home))
                 && disabled(&String::from_utf8_lossy(&succeeded(ran(On::Here, command(On::Here, root, "launchctl").args(["print-disabled", &domain]), None).await?)?.stdout), name)
             {
@@ -403,16 +321,8 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
         Ok(())
     }
 
-    /// One change under systemd, this computer's or a machine's over its connection.
-    ///
-    /// A daemon's unit takes `revert`, dropping any drop-in a person made, `daemon-reload`, and `reenable`, which links a unit with an `[Install]`
-    /// section and unlinks one without, then `restart`, a reload resetting the count of its starts first. A timer, as `tend`'s, takes `daemon-reload`
-    /// and `enable --now`, `restart` on a reload, and `disable --now` on a removal, never its service (decision 489). A removal stops its job,
-    /// removes its files and its folder of uploads, reloads its manager, and resets a job it still lists as failed, so the manager collects it.
-    /// With no manager of its scope running, a write and a removal change the files alone, since no manager holds a job to change (open row 195).
     async fn systemd(on: On<'_>, home: &Path, Change { name, scope, act, upload, ready: _ }: &Change) -> Result<(), JobError> {
         let root = *scope == Scope::System;
-        // A change whose files hold a timer drives the timer, and never the service it starts (decision 489).
         let timers = |path: &PathBuf| path.extension().is_some_and(|extension| extension == "timer");
         let timer = match act {
             Act::Load(files) | Act::Reload(files) | Act::Write(files) => files.keys().any(timers),
@@ -442,7 +352,6 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
         }
         for arguments in steps {
             let (command, output) = ran(on, systemctl(on, *scope).args(*arguments), None).await?;
-            // A unit no manager holds has nothing to stop.
             if !(output.status.success() || matches!((*arguments, output.status.code()), (["stop", _], Some(5)))) {
                 return Err(JobError::Failed { command, output });
             }
@@ -469,11 +378,6 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
     }
 }
 
-/// Copies a file from its source on this computer to its place on a host at mode 0755 by rename, streamed, a daemon's uploaded binary or the
-/// engine's own copy.
-///
-/// A job running the file before runs it until its reload (decision 241). Here it is written as the engine itself under user scope, and as root
-/// through `sudo -n sh` and `cp`, and on a machine over its connection, written as root or as the machine's user by scope.
 pub async fn placed(on: On<'_>, root: bool, upload: Option<&(PathBuf, PathBuf)>) -> Result<(), JobError> {
     let Some((copy, source)) = upload else { return Ok(()) };
     match (on, root) {
@@ -486,8 +390,6 @@ pub async fn placed(on: On<'_>, root: bool, upload: Option<&(PathBuf, PathBuf)>)
             let script = r#"mkdir -p "${2%/*}" && staged=$(mktemp "${2%/*}/.tmpXXXXXX") && cp "$1" "$staged" && chmod 0755 "$staged" && mv -f "$staged" "$2""#;
             succeeded(ran(on, command(on, root, "sh").args([OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), source.as_os_str(), copy.as_os_str()]), None).await?).map(drop)
         }
-        // The bytes go to a file beside the copy at mode 0755, then by rename in place of any there, so a timer that runs the copy while it
-        // is written runs the one before or the one after.
         (On::Here, false) => {
             let (source, copy) = (source.clone(), copy.clone());
             let written = tokio::task::spawn_blocking(move || {
@@ -503,12 +405,7 @@ pub async fn placed(on: On<'_>, root: bool, upload: Option<&(PathBuf, PathBuf)>)
     }
 }
 
-/// Whether the file at `copy` on a host holds the bytes of the file at `source` on this computer, none where no copy is, an absent source
-/// failing.
-///
-/// Each is compared by its SHA-256, streamed here, and on a machine by `sha256sum` reading the copy as root (decisions 241 and 488).
 pub async fn same(on: On<'_>, source: &Path, copy: &Path) -> Result<bool, JobError> {
-    // The SHA-256 of a file of this computer in lowercase hex, none where `absent` holds and no file is there.
     let hashed = async |path: &Path, absent: bool| {
         let path = path.to_owned();
         let read = tokio::task::spawn_blocking(move || {
@@ -537,7 +434,6 @@ pub async fn same(on: On<'_>, source: &Path, copy: &Path) -> Result<bool, JobErr
     Ok(held.is_some() && held == wanted)
 }
 
-/// The bytes of each of these files of a host that exists, by its path, read as root on a machine.
 pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Vec<u8>>, JobError> {
     let mut held = BTreeMap::new();
     for path in paths {
@@ -546,7 +442,6 @@ pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Res
                 Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
                 bytes => Some(bytes.map_err(JobError::File)?),
             },
-            // `cat` of a file absent exits 1, as any failure to read one does, so absence exits 3 before it.
             On::Machine(_) =>
                 match ran(on, command(on, true, "sh").args([OsStr::new("-c"), OsStr::new(r#"test -e "$1" || exit 3; exec cat "$1""#), OsStr::new("sh"), path.as_os_str()]), None).await? {
                     (_, output) if output.status.code() == Some(3) => None,
@@ -558,8 +453,6 @@ pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Res
     Ok(held)
 }
 
-/// Each file directly under `place` on a host whose name opens with `prefix`, with its bytes, none where `place` does not exist: a file of mode
-/// 0600 under a root's folder read as root here, and every file read as root on a machine.
 async fn named(on: On<'_>, place: &Path, prefix: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, JobError> {
     let paths = match on {
         On::Here => {
@@ -596,10 +489,6 @@ async fn named(on: On<'_>, place: &Path, prefix: &str) -> Result<BTreeMap<PathBu
     Ok(held)
 }
 
-/// Writes each file by rename at its mode, the bytes going to a file of a name of its own beside its path then in place of it, with the engine's
-/// `logs` folder a supervisor opens a daemon's output in: a unit and a timer at 0644 and every other file at 0600. Under user scope the engine
-/// writes them itself, and as root through `sudo -n sh`, the staged file's name opening with a dot, so no listing of the folder reads it. On a
-/// machine each is written over its connection as root or as the machine's user by scope, the folders it makes owned alike.
 async fn written(on: On<'_>, root: bool, logs: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), JobError> {
     let mode = |path: &Path| if path.extension().is_some_and(|extension| extension == "service" || extension == "timer") { 0o644 } else { 0o600 };
     match (on, root) {
@@ -637,8 +526,6 @@ async fn written(on: On<'_>, root: bool, logs: &Path, files: &BTreeMap<PathBuf, 
     }
 }
 
-/// Whether the manager of a scope runs, where systemd's own socket of it exists: `/run/systemd/system` for the system's, and `systemd/private` of
-/// `/run/user/<uid>` for a user's (`sd_booted(3)`), the machine's user's id on a machine.
 async fn managed(on: On<'_>, scope: Scope) -> Result<bool, JobError> {
     let socket = match (on, scope) {
         (On::Here | On::Machine(_), Scope::System) => "/run/systemd/system".to_owned(),
@@ -651,8 +538,6 @@ async fn managed(on: On<'_>, scope: Scope) -> Result<bool, JobError> {
     }
 }
 
-/// What a job's supervisor prints of its status, with its exit, an exit by a signal read as -1, which no reading takes as its own: `launchctl
-/// list <label>`, or `systemctl show` of the properties of decision 421 beside `NeedDaemonReload` and `DropInPaths`.
 async fn reading(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<(i32, String), JobError> {
     let (_, output) = match os {
         Os::Macos => ran(on, command(on, scope == Scope::System, "launchctl").args(["list", name]), None).await?,
@@ -664,14 +549,11 @@ async fn reading(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<(i32, S
     Ok((output.status.code().unwrap_or(-1), String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
-/// The folder of the user's own manager and bus, `/run/user/<uid>`.
 fn runtime() -> PathBuf { PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw())) }
 
-/// A program run as root through `sudo` where `root` holds, `sudo -n` on a machine and here with no terminal, and as the caller otherwise.
 fn command(on: On<'_>, root: bool, program: &str) -> Command {
     let mut command = Command::new(if root { "sudo" } else { program });
     if root {
-        // With no terminal no one answers a password prompt (decision 418).
         if matches!(on, On::Machine(_)) || !io::stdin().is_terminal() {
             command.arg("-n");
         }
@@ -680,8 +562,6 @@ fn command(on: On<'_>, root: bool, program: &str) -> Command {
     command
 }
 
-/// `systemctl` of a scope's manager: as root under system scope, and with `--user` and the user's runtime folder under user scope, which a
-/// machine's login sets itself.
 fn systemctl(on: On<'_>, scope: Scope) -> Command {
     let mut command = command(on, scope == Scope::System, "systemctl");
     if scope == Scope::User {
@@ -690,10 +570,6 @@ fn systemctl(on: On<'_>, scope: Scope) -> Command {
     command
 }
 
-/// Runs a command with `input` on its standard input, and returns its text, `sudo -n` included, beside what it ended with.
-///
-/// On a machine its words are quoted for the user's shell and run on an exec channel, with no variable of the command's own, since a login
-/// there sets the session's (`pam_systemd(8)`), and its exit is the status the channel reports.
 async fn ran(on: On<'_>, command: &mut Command, input: Option<&[u8]>) -> Result<(String, Output), JobError> {
     let std = command.as_std();
     let words = || core::iter::once(std.get_program()).chain(std.get_args());
@@ -711,18 +587,14 @@ async fn ran(on: On<'_>, command: &mut Command, input: Option<&[u8]>) -> Result<
     let unicode = words().map(|word| word.to_str().ok_or_else(|| spawn(io::Error::new(io::ErrorKind::InvalidInput, "a word sent to a machine is no UTF-8")))).collect::<Result<Vec<_>, _>>()?;
     let line = shlex::try_join(unicode).map_err(MachineError::from)?;
     let Ran { out, err, status } = ssh::ran(machine, &line, input.unwrap_or_default()).await?;
-    // A channel's exit status is a process's exit code, at most 255, and a wait status holds it in its second byte.
     let [code, ..] = status.min(u32::from(u8::MAX)).to_le_bytes();
     Ok((text, Output { status: ExitStatus::from_raw(i32::from(code) << 8), stdout: out, stderr: err }))
 }
 
-/// A command's words as one line of text a person reads, `sudo -n` included.
 fn spoken(command: &Command) -> String { command.as_std().get_args().fold(command.as_std().get_program().display().to_string(), |line, word| format!("{line} {}", word.display())) }
 
-/// The path of a file a machine writes, which a word sent to it holds as text.
 fn text(path: &Path) -> Result<String, JobError> {
     path.to_str().map(str::to_owned).ok_or_else(|| JobError::File(io::Error::new(io::ErrorKind::InvalidInput, "a path of a machine's file is no UTF-8")))
 }
 
-/// The output of a program that exited 0, or its failure naming its command.
 fn succeeded((command, output): (String, Output)) -> Result<Output, JobError> { if output.status.success() { Ok(output) } else { Err(JobError::Failed { command, output }) } }

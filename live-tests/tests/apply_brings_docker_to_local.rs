@@ -1,16 +1,3 @@
-//! Apply of `local` on real Docker: the planner's steps, carried out by the executor through the Docker driver in their order and under a bound,
-//! pull an image by its tag at the digest `plan` read, create the project's network and its containers, start each whose `start` is `'boot'`,
-//! recreate, update in place, and remove what the document no longer holds, a running ephemeral container among them, and leave a plan with
-//! nothing to do, a pull that finds another digest than the plan's fails naming both, an image written with no tag is pulled at `latest` alone,
-//! a plan whose containers removed themselves since it was made is carried out, and a removal waits out a stop that outlasts the client's own
-//! timeout (decisions 213, 216 to 219, 380, 398, 401, 405, 406, and 428).
-//! The order and the bound of the executor's steps are tested with no Docker in `tests/src/executor.rs`.
-//!
-//! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. Each case's backend is
-//! `zirbana-trial-<case>`, so its containers are `zirbana.zirbana-trial-<case>.local.<name>` and its network `zirbana.zirbana-trial-<case>.local`,
-//! and each case removes every container and network of its project before it asserts. The case that pulls by tag removes `TAG` before and
-//! after it, and the case of an image with no tag removes every image of its repository before and after it.
-
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
@@ -32,13 +19,10 @@ use zirbana_types::{Os, Refusal};
 
 use crate::support::socket;
 
-/// An image pinned by digest, which `plan` reads with no registry.
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
-/// Changes of one step carried out at once.
 const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
 
-/// What a case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Unapplied {
     #[error(transparent)]
@@ -61,20 +45,16 @@ enum Unapplied {
     Io(#[from] io::Error),
 }
 
-/// Runs the `docker` program, its errors written where the case's are, returning what it printed, and failing where it exits other than 0.
 async fn cli(arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
     output.status.exit_ok().map_err(io::Error::other)?;
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-/// A document of backend `zirbana-trial-<case>` whose `local` holds these containers.
 fn local(case: &str, containers: &str) -> Result<Document, DocumentError> {
     decoded(format!(r#"{{"schema":"{}","backend":"zirbana-trial-{case}","local":{{"containers":[{containers}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())
 }
 
-/// The steps of a document's `local`, from the digest of each image, what is wanted, and what the driver observes, each step in one order, and
-/// failing where a container outside the project holds a wanted name.
 async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> {
     let system = cfg_select! {
         target_os = "macos" => Os::Macos,
@@ -86,7 +66,6 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
         .try_collect::<Vec<_>>()
         .await?;
     let (held, networks, listed, volumes) = observed(docker, &document.backend).await?;
-    // The changes of one step in one order, by the image or name each acts on, since no line orders the changes of a step.
     let sorted = |mut step: Vec<Change>| {
         step.sort_by_cached_key(|change| match change {
             Change::CreateNetwork(created) => created.name.clone(),
@@ -104,12 +83,10 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
     Ok(Steps { prepared: sorted(prepared), wanted: sorted(kept), pooled: sorted(pooled), cleared: sorted(cleared) })
 }
 
-/// Removes every container and network of backend `zirbana-trial-<case>` by its project label, and each container named under its project.
 async fn cleared(case: &str) -> io::Result<()> {
     let label = format!("label=zirbana.project=zirbana-trial-{case}.local");
     let named = format!("name=^/zirbana\\.zirbana-trial-{case}\\.local\\.");
     let containers = [cli(&["ps", "--all", "--quiet", "--filter", &label]).await?, cli(&["ps", "--all", "--quiet", "--filter", &named]).await?].concat();
-    // A container of the project is listed by both filters.
     let containers = containers.split_whitespace().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
     if !containers.is_empty() {
         cli(&[["rm", "--force", "--volumes"].as_slice(), &containers].concat()).await?;
@@ -122,13 +99,11 @@ async fn cleared(case: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a held container runs.
 fn running(held: &ContainerInspectResponse) -> Option<bool> { held.state.as_ref()?.running }
 
 #[tokio::test]
 async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply";
-    // An image by its tag alone, which no other case reads, so `plan` asks its registry for its digest and `apply` pulls it.
     const TAG: &str = "busybox:1.37.0-uclibc";
     let docker = reached(&socket().await?)?;
     let unpulled = async || match docker.remove_image(TAG, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
@@ -170,7 +145,6 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
         let pulled = docker.inspect_image(TAG).await?.repo_digests.unwrap_or_default();
         let made = (inspected("search").await?, inspected("cache").await?, inspected("temp").await?);
         let after_first = plan(&docker, &first).await?;
-        // Started by hand, so its removal stops it first and Docker removes it at that stop (decision 406).
         cli(&["start", &name("temp")]).await?;
         apply(&second).await?;
         let (search, cache) = (inspected("search").await?, inspected("cache").await?);
@@ -251,8 +225,6 @@ async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_an
 #[tokio::test]
 async fn image_written_with_no_tag_is_pulled_at_latest_alone() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-untagged";
-    // A repository of ten tags of a few kilobytes each, every one of which Docker pulls for a reference with no tag and no digest (moby
-    // `api/swagger.yaml`, `fromImage`), and whose `latest` serves each architecture of a Mac's guest and of a Linux computer.
     const REPOSITORY: &str = "hello-world";
     let docker = reached(&socket().await?)?;
     let reference = format!("reference={REPOSITORY}");
@@ -286,10 +258,8 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
     let docker = reached(&socket().await?)?;
     cleared(CASE).await?;
     let name = |container: &str| format!("zirbana.zirbana-trial-{CASE}.local.{container}");
-    // Two ephemeral containers that run `true`, which `apply` leaves stopped, and Docker removes at the exit of a start by hand (decision 406).
     let row = |container: &str, env: &str| format!(r#"{{"id":"container:{container}","image":"{BASE}","command":["true"],"env":{{{env}}},"lifetime":"ephemeral"}}"#);
     let (first, second) = (local(CASE, &[row("changed", ""), row("dropped", "")].join(","))?, local(CASE, &row("changed", r#""EXTRA":"1""#))?);
-    // Starts a container by hand and waits until Docker removed it at its exit, a wait that finds it removed already among them.
     let exited = async |container: &str| {
         cli(&["start", &name(container)]).await?;
         match docker.wait_container(&name(container), Some(WaitContainerOptions { condition: "removed".to_owned() })).try_collect::<Vec<_>>().await {
@@ -299,7 +269,6 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
     };
     let run = async {
         applied(|change| changed(&docker, change), BOUND, plan(&docker, &first).await?).await.map_err(Unapplied::Applied)?;
-        // Made before the exits, a recreate of `changed` and a removal of `dropped`.
         let steps = plan(&docker, &second).await?;
         exited("changed").await?;
         exited("dropped").await?;
@@ -318,8 +287,6 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
 #[tokio::test]
 async fn removal_waits_out_a_stop_past_the_clients_timeout() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-slow-stop";
-    // A client that waits 2 seconds for the head of an answer, below the 4 seconds Docker waits out the stop of a process that ignores `TERM`, as
-    // `sleep` running as PID 1 does, before it answers (decision 403).
     let docker = reached(&socket().await?)?.with_timeout(Duration::from_secs(2));
     cleared(CASE).await?;
     let slow = local(CASE, &format!(r#"{{"id":"container:slow","image":"{BASE}","command":["sleep","60"],"keep":{{"stop":{{"within":"4s"}}}}}}"#))?;

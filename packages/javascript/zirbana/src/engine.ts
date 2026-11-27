@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-// The `zirbana` command of the declaring package: it starts the engine binary of this computer's platform package, one of its optional
-// dependencies that npm and pnpm install by its `os` and `cpu`, with no install script, passing arguments, standard streams, and exit status
-// through, and a signal that ended the engine ends this process alike.
-
 import { spawnSync } from 'node:child_process';
 import { engine as found, platform } from './platform.ts';
 

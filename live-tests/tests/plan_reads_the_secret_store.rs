@@ -1,14 +1,3 @@
-//! Slice S2 of `docs/research/phase-07-plan.md`, its live read: `zirbana plan <environment>` reads the config of the account's Doppler project
-//! named for that environment with `DOPPLER_TOKEN`, through one `GET` of Doppler's secrets download, refuses each secret the environment wants
-//! that the config lacks by name, plans it as placed once the config holds every one, and is refused with Doppler's own reason for a config the
-//! project lacks and for a token Doppler refuses (decisions 191 and 192, gaps 04.2 01 to 04).
-//!
-//! The case makes its own project, `zirbana-trial-<12 hex digits>`, with an environment `production` and no `staging`, through Doppler's API,
-//! which the engine never does (decision 191), and deletes it on every path out before it asserts. A person runs it with a token that makes and
-//! deletes projects, a personal or a CLI token:
-//! 1. Sets `DOPPLER_TOKEN`, as `DOPPLER_TOKEN=$(doppler configure get token --plain)` does
-//! 2. Runs `cargo nextest run -P live -p zirbana-live-tests -E 'test(/^plan_reads_the_secret_store::/)'`
-
 use std::env::VarError;
 use std::io;
 use std::process::Stdio;
@@ -29,12 +18,10 @@ use tokio::process::Command;
 
 use crate::support::built;
 
-/// What fails the case before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error("`DOPPLER_TOKEN` is unset or not Unicode")]
     Unset(#[from] VarError),
-    /// A call of the case's own that Doppler refused, which leaves the project in its state at that call.
     #[error("Doppler answered {status} to `{method} {path}`: {body}")]
     Refused { method: Method, path: String, status: StatusCode, body: String },
     #[error(transparent)]
@@ -53,7 +40,6 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_secre
     const API: &str = "https://api.doppler.com/v3";
     let token = std::env::var("DOPPLER_TOKEN")?;
     let client = Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
-    // One call of Doppler's API under `path` with `body` as JSON, refused unless Doppler answers 200.
     let called = async |method: Method, path: &str, body: Value| {
         let request = Request::builder().method(method.clone()).uri(format!("{API}{path}")).header(AUTHORIZATION, format!("Bearer {token}")).header(CONTENT_TYPE, "application/json");
         let answer = client.request(request.body(body.to_string())?).await?;
@@ -63,8 +49,6 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_secre
     };
     let project = format!("zirbana-trial-{}", hex::encode(UnwrapErr(SysRng).random::<[u8; 6]>()));
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
-    // The definition's folder sits in Cargo's folder of this workspace, where its runner finds the declaring package `zirbana` (decision 518):
-    // `production` and `staging`, each an owned machine, under a store on B2.
     let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let definition = format!(
         concat!(
@@ -78,8 +62,6 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_secre
         project = project,
     );
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
-    // The exit code, stdout, and stderr of `zirbana plan <environment>` with `given` as `DOPPLER_TOKEN`, written to the case's own output for its
-    // report.
     let planned = async |environment: &str, given: &str| {
         let output =
             Command::new(engine.as_std_path()).args(["plan", environment]).current_dir(root.path()).env("DOPPLER_TOKEN", given).env_remove("ZIRBANA_LOG").stdin(Stdio::null()).output().await?;

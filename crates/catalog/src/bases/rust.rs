@@ -1,5 +1,3 @@
-//! The closure of a `rust` app, read from its Cargo workspace's manifests with no program run (DESIGN 09.1, "An app's paths").
-
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -9,7 +7,6 @@ use serde::{Deserialize, de};
 
 use super::closure::{Closure, ClosureError, Images, inside, joined, present, reached, rooted};
 
-/// A Cargo manifest's tables the closure reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
@@ -30,14 +27,12 @@ struct Manifest {
     bench: Vec<Target>,
 }
 
-/// A target table of a manifest: its name, and its root file where the manifest names one.
 #[derive(Deserialize)]
 struct Target {
     name: Option<String>,
     path: Option<String>,
 }
 
-/// A manifest's `[workspace]`.
 #[derive(Deserialize)]
 struct Workspace {
     #[serde(default)]
@@ -48,7 +43,6 @@ struct Workspace {
     dependencies: BTreeMap<String, Dependency>,
 }
 
-/// The dependency tables of a manifest or of one of its targets.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Depends {
@@ -60,7 +54,6 @@ struct Depends {
     build_dependencies: BTreeMap<String, Dependency>,
 }
 
-/// A dependency: a version alone, or a table naming its `path` or taking the workspace's own.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Dependency {
@@ -72,18 +65,13 @@ enum Dependency {
     },
 }
 
-/// The closure of the crate at `folder`, read from its workspace's manifests, with a stub for each target file Cargo infers of a package whose
-/// source the build copies not: each target a manifest declares with no `path`, at the file Cargo looks for first, and `src/lib.rs` where it
-/// declares no library and no binary (a trial of `cargo build -p` over such a workspace).
 pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ClosureError> {
-    // The images of Rust 1.100.0, the official image's on ECR Public at Docker Hub's digest, and Debian's (decision 524).
     const PIN: Images = Images {
         version: [1, 100, 0],
         build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2",
         run: "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
         manager: None,
     };
-    // Each root file of Cargo's ecosystem, from its workspace's root.
     const CARGO: [&str; 6] = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
     let manifest = |crate_: &str| {
         let path = inside(crate_, "Cargo.toml");

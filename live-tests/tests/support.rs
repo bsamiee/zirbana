@@ -1,7 +1,3 @@
-//! What the cases of this binary share: a program's exit read as a result, the daemon the `docker` program reaches and an older daemon run on
-//! it, the daemons a backend's `local` resolves to, a reading and a job's status awaited, and a target Cargo builds in this workspace, the
-//! engine or this binary for static musl Linux, by its executable, and a home whose engine endpoint is that daemon's socket.
-
 use core::future;
 use core::pin::pin;
 use core::time::Duration;
@@ -29,7 +25,6 @@ use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::Os;
 
-/// The output of a program that exited 0, or its exit and output as an error.
 pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     if output.status.success() {
         Ok(output)
@@ -38,7 +33,6 @@ pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     }
 }
 
-/// A home of its own whose engine folder's endpoint links to `socket`, and that folder.
 pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
     let home = TempDir::new()?;
     let folder = home.path().join(".zirbana");
@@ -54,7 +48,6 @@ pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
     Ok((home, folder))
 }
 
-/// The socket of the daemon the `docker` program reaches, which its current context names: a Lima guest's or Colima's on a Mac.
 pub(crate) async fn socket() -> io::Result<PathBuf> {
     let inspected = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stdin(Stdio::null()).output().await?;
     let host = String::from_utf8(succeeded(inspected)?.stdout).map_err(io::Error::other)?;
@@ -62,9 +55,6 @@ pub(crate) async fn socket() -> io::Result<PathBuf> {
     host.strip_prefix("unix://").map(PathBuf::from).ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))
 }
 
-/// Runs `work` against a daemon of the Docker image `image`, started on `docker` as the privileged container `name` with `arguments` and its
-/// API port published on loopback, and reached through a socket of its own relayed to that port, one connection to the port for each of the
-/// socket's. The container goes before the call returns, and the image with it where this call pulled it.
 pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments: &[&str], work: impl AsyncFnOnce(&Docker) -> T) -> Result<T, Error> {
     const LISTENING: &[u8] = b"API listen on [::]:2375";
     const PORT: &str = "2375/tcp";
@@ -92,7 +82,6 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
         let ports = docker.inspect_container(name, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
         let published = ports.get(PORT).cloned().flatten().unwrap_or_default().into_iter().find_map(|published| published.host_port).ok_or_else(|| io::Error::other("Docker published no port"))?;
         let address = format!("127.0.0.1:{published}");
-        // Lima forwards the published port to the Mac a moment after the daemon listens.
         let tries = stream::repeat(()).then(async |()| {
             time::sleep(Duration::from_millis(200)).await;
             TcpStream::connect(&address).await
@@ -101,7 +90,6 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
         time::timeout(Duration::from_secs(30), pin!(tries.skip_while(refused)).next()).await.map_err(io::Error::from)?.ok_or_else(|| io::Error::other("the published port took no connection"))??;
         let folder = tempfile::tempdir()?;
         let (listener, reached) = (UnixListener::bind(folder.path().join("docker.sock"))?, reached(&folder.path().join("docker.sock"))?);
-        // Each connection to the socket is relayed by a connection of its own to the port, every relay ending when this future is dropped.
         let relay = async |mut unix: UnixStream, mut tcp: TcpStream| tokio::io::copy_bidirectional(&mut unix, &mut tcp).await;
         let relayed = async || -> io::Result<()> {
             let mut relays = JoinSet::new();
@@ -124,7 +112,6 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
     Ok(done)
 }
 
-/// The daemons of these rows of `backend`'s `local`, as `resolved` gives them on `system`.
 pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep, Scope>>> {
     let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "local": { "daemons": rows } });
     let Resources { containers: _, daemons, instances: _ } =
@@ -132,14 +119,11 @@ pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec
     Ok(daemons)
 }
 
-/// The one daemon these rows of `backend`'s `local` resolve to on `system`.
 pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daemon<Keep, Scope>> {
     let [daemon] = <[_; 1]>::try_from(daemons(system, backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
     Ok(daemon)
 }
 
-/// The first status of the job `name` under `scope` that `holds` accepts, read once a second for at most ten seconds, or a failure naming the
-/// last one read.
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
     let mut last = observed_status(On::Here, system, scope, name).await.map_err(io::Error::other)?;
     for _ in 0..10 {
@@ -152,7 +136,6 @@ pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn
     if holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }
 
-/// The first reading that `holds` accepts, read once a second for at most `seconds`, or the last reading where none does.
 pub(crate) fn awaited<T>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
     let mut last = read()?;
     for _ in 0..seconds {
@@ -165,8 +148,6 @@ pub(crate) fn awaited<T>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, 
     Ok(last)
 }
 
-/// The executable of the target `name` that `cargo build` with `arguments` and `variables` makes in this workspace, read from Cargo's messages
-/// (`docs/STANDARD.md` section 03 rows 05 and 33).
 pub(crate) async fn built(name: &str, arguments: &[&str], variables: impl IntoIterator<Item = (String, PathBuf)>) -> io::Result<Utf8PathBuf> {
     let cargo = Command::new(env!("CARGO"))
         .arg("build")
@@ -186,9 +167,6 @@ pub(crate) async fn built(name: &str, arguments: &[&str], variables: impl IntoIt
     executables.next_back().ok_or_else(|| io::Error::other(format!("cargo built no executable of `{name}`")))
 }
 
-/// The executable `name` of the package and target `arguments` name, built for static musl Linux on this computer's architecture through
-/// `rust-lld`, with zig as the C compiler and archiver `aws-lc-sys` reads (`docs/research/crates.md` section 10.10): this binary, for a case
-/// that runs its ignored cases on a Linux guest or container, or the engine, for a case that installs its own copy on a machine.
 pub(crate) fn musl(name: &str, arguments: &[&str]) -> io::Result<Utf8PathBuf> {
     let folder = tempfile::tempdir()?;
     let arch = std::env::consts::ARCH;

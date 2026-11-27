@@ -1,5 +1,3 @@
-//! `zirbana emit`: prints the document a definition produces.
-
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -20,18 +18,13 @@ use zirbana_types::{Owner, ProcessReference, Refusal, Row, Subject, Thing};
 
 use crate::{EngineError, Operation};
 
-/// The document a definition wrote, as its bytes, with the site of each record of it a builder of the declaring package returned: the record's path of
-/// keys and indexes, and the file and line of the writer's call that built it (decision 451).
 pub(crate) struct Written {
     pub(crate) bytes: Vec<u8>,
     sites: Vec<(Vec<Value>, PathBuf, NonZero<u32>)>,
-    /// Each app's file of its resources the run kept, in the order of the apps.
     pub(crate) files: Vec<PathBuf>,
 }
 
 impl Written {
-    /// `refusals` of the document as the engine's refusal of it, naming the site of the record nearest the subject the first refusal names: the record
-    /// that repeats a duplicate's subject, and the record that holds the subject of any other, the backend's own where no record holds it.
     pub(crate) fn refused(&self, refusals: NEVec<Refusal>) -> EngineError {
         let path = match refusals.first() {
             Refusal::Duplicate { subject, by: _ } => self.holders(subject).pop(),
@@ -42,7 +35,6 @@ impl Written {
         self.nearest(&path.unwrap_or_default(), DocumentError::Rules(refusals))
     }
 
-    /// The path of each record that holds `subject` in the document, in the document's order: `local`, or each record its identity opens.
     fn holders(&self, subject: &Subject) -> Vec<Vec<Value>> {
         let identity = match subject {
             Subject::Local => return vec![vec![Value::from("local")]],
@@ -55,8 +47,6 @@ impl Written {
             Subject::Row(Row::Place { thing: Thing::Container(id) }) => id.to_string(),
             Subject::Row(Row::Place { thing: Thing::Daemon(id) }) => id.to_string(),
             Subject::Row(Row::Place { thing: Thing::Instance(id) }) => id.to_string(),
-            // The backend and its queue are the document's own, and a port, a daemon's program, a secret, the store's config, and a part's word are held
-            // by no record of their own.
             Subject::Backend
             | Subject::Owner(Owner::Backend { name: _ })
             | Subject::Port(_)
@@ -74,14 +64,12 @@ impl Written {
         }
     }
 
-    /// `source` naming the site nearest `refused`: the longest path of a site that `refused` is under.
     fn nearest(&self, refused: &[Value], source: DocumentError) -> EngineError {
         let nearest = self.sites.iter().filter(|(path, _, _)| refused.starts_with(path)).max_by_key(|(path, _, _)| path.len());
         EngineError::Refused { source, written: nearest.map(|(_, written, line)| (written.clone(), *line)) }
     }
 }
 
-/// A JSON document read for the records it holds: each by its fields, and a text kept for the `id` of one to be read.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Node {
@@ -92,7 +80,6 @@ enum Node {
 }
 
 impl Node {
-    /// The path under this node of each record whose `id` is `identity`, in the order its lists hold them.
     fn found(&self, identity: &str) -> Vec<Vec<Value>> {
         let children = match self {
             Self::Record(fields) if matches!(fields.get("id"), Some(Self::Text(id)) if id == identity) => return vec![Vec::new()],
@@ -104,20 +91,7 @@ impl Node {
     }
 }
 
-/// Runs the definition in this directory and checks the document it wrote, returning it as written beside its decoding.
-///
-/// The directory holds one definition, in TypeScript or in Python, and one holding none or both is refused naming both files (decision 521). Its runtime
-/// starts with no stdin and its stdout as the engine's stderr, so whatever the definition and its own processes print reaches stderr, and the runner writes
-/// its backend alone as `document.json`, with `written.json` beside it, into a fresh folder named in `ZIRBANA_OUTDIR`, which the engine reads once the
-/// definition exited with status 0 (decision 517), and which goes with whatever the definition wrote into it once the run ends, whatever its outcome.
-/// `written.json` holds the path of each record a builder of the declaring package returned, with the file and line of the writer's call that built it: a
-/// refused document names the nearest of those its refused path or the subject of its first refusal is under, and a map that is absent or unread names
-/// none.
 pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
-    // Each language a definition is written in: the file in the directory a command runs in that holds it, the program, with the arguments before that file,
-    // that runs it through the runner its declaring package holds, and the caller's settings of that program the run leaves out, since each can keep the
-    // runner from reading the definition as a writer runs it or reporting its throw as the writer's runtime does: type stripping turned off, the
-    // definition's folder off the module path, or an interactive prompt after a throw (decision 518).
     const LANGUAGES: [(&str, &str, &[&str], &[&str]); 2] = [
         ("backend.ts", "node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#], &["NODE_OPTIONS"]),
         ("backend.py", "python3", &["-m", "zirbana.definition"], &["PYTHONSAFEPATH", "PYTHONINSPECT"]),
@@ -142,7 +116,6 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
         .exit_ok()
         .map_err(|source| EngineError::Failed { definition: file, source })?;
     let bytes = fs_err::read(folder.path().join("document.json")).map_err(|source| if source.kind() == ErrorKind::NotFound { EngineError::Unwritten(file) } else { source.into() })?;
-    // A map no file holds, which a runtime that writes none leaves, or one no list of sites spells whole, names no line.
     let sites = fs_err::read(folder.path().join("written.json"))
         .map_err(serde_json::Error::io)
         .and_then(|map| {
@@ -172,5 +145,4 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
     Ok((Written { files: crate::resources::kept(&decoded, &written.bytes)?, ..written }, decoded))
 }
 
-/// Prints the document the definition in this directory declares, unchanged, once it is checked.
 pub(crate) fn run() -> Result<(), EngineError> { crate::printed("the document", &emitted()?.0.bytes) }

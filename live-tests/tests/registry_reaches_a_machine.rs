@@ -1,16 +1,3 @@
-//! Slice S10 of `docs/research/phase-07-plan.md`, an app image reaching a machine through the tunnelled registry of `docs/DESIGN.md` section
-//! 09.2, and trials 06 and 23 of `docs/ARCHITECTURE.md` section 09 over the drivers it composes: an image built here for the machine's platform
-//! by slice S9's solve is pushed to the registry `zirbana_drivers::docker::registry` serves on this computer's Docker, and the machine's
-//! Docker pulls it by its manifest digest at a loopback port the machine's SSH connection forwards back, moving each layer of an image it
-//! never held, and runs it.
-//!
-//! The machine is the one `ssh_reaches_docker_on_a_machine` reaches, its variables set as that module states. The image is
-//! `zirbana-trial-s10:proof`, of `busybox` and one file of text drawn for the run, under the repository `zirbana-trial-s10/proof`, and the container
-//! that reads it on the machine is `zirbana-trial-s10-run`. The registry's container and volume, `zirbana.registry`, the registry's image, and
-//! `busybox`'s go where the case made them. A Docker that lists `insecure-registries` without loopback pulls no plain HTTP from it, as Moby's
-//! registry configuration states from 29.10.0 (`daemon/pkg/registry/config.go:142-153`), which the second case reads on `docker:29.10.0-dind`
-//! run here as `zirbana-trial-s10-default` and `zirbana-trial-s10-insecure`, with no daemon setting of the machine changed.
-
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -43,7 +30,6 @@ type Failure = Box<dyn core::error::Error>;
 const BACKEND: &str = "zirbana-trial-s10";
 const RUN: &str = "zirbana-trial-s10-run";
 
-/// Whether Docker holds what it answered of, its absence answered as 404.
 fn held<T>(answer: Result<T, Error>) -> Result<bool, Error> {
     match answer {
         Ok(_) => Ok(true),
@@ -52,7 +38,6 @@ fn held<T>(answer: Result<T, Error>) -> Result<bool, Error> {
     }
 }
 
-/// Removes, gone already or not, `RUN` and each image of `docker` whose name holds the trial's repository.
 async fn removed(docker: &Docker) -> Result<(), Error> {
     held(docker.remove_container(RUN, Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await)?;
     let images = docker.list_images(Some(ListImagesOptions { all: true, ..ListImagesOptions::default() })).await?;
@@ -65,9 +50,7 @@ async fn removed(docker: &Docker) -> Result<(), Error> {
 
 #[tokio::test]
 async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_the_tunnel() -> Result<(), Failure> {
-    /// `busybox` 1.37.0 on ECR Public by the index digest it served on 2026-11-25, which neither Docker held.
     const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
-    /// The image `zirbana_drivers::docker::registry::served` runs.
     const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
     const REGISTRY: &str = "zirbana.registry";
     const BUILT: &str = "zirbana-trial-s10:proof";

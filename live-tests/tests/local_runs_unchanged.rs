@@ -1,15 +1,3 @@
-//! `zirbana plan` and `zirbana apply` of `local` on this Mac, run as the built binary: a plan changes nothing, an apply makes and starts the
-//! engine's guest under Lima, pulls an image, creates the project's network and one container, and loads one daemon under launchd, and a second apply of the
-//! same definition is a plan with nothing to do, which leaves that container and that job as they ran (`docs/SHAPE.md` section 04, `ARCHITECTURE.md`
-//! section 02.1, decisions 205 to 210, 229, 235, 399, 400, 405, 407, 424, and 425).
-//!
-//! The engine runs under a home of its own, a temporary folder under `/tmp`, since Lima refuses a socket path past 104 bytes, so its folder, its
-//! guest `zirbana` under Lima's home of that folder, and its daemon's property list sit under that home and nowhere else.
-//! The case builds the engine through Cargo and reads the executable from Cargo's messages, since `CARGO_BIN_EXE_zirbana` is set only for the
-//! tests of the package that holds the binary. On every path out it boots out its job from each user domain, deletes its guest, whose disk holds
-//! every container, network, and image it made, and removes its home. A Linux computer's half, systemd and Docker's install, has no
-//! case here: open row [160] of `docs/STANDARD.md` section 08.
-
 #![cfg(target_os = "macos")]
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -30,10 +18,8 @@ use zirbana_planner::access::endpoint;
 use zirbana_planner::supervisor::Status;
 use zirbana_types::Os;
 
-/// The label of the daemon's job, `zirbana.<backend>.local.<name>`.
 const DAEMON: &str = "zirbana.zirbana-trial-local.local.sleeper";
 
-/// A home of the case's own, whose job is booted out and whose guest is deleted with its data when it drops, before the folder goes.
 struct Home(TempDir);
 
 impl Home {
@@ -42,7 +28,6 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        // `bootout` of a job that is not loaded exits 3 or 113, so any exit stands, and a run that fails to start is a fault of the case.
         let uid = rustix::process::getuid().as_raw();
         let booted = ["gui", "user"].map(|domain| process::Command::new("launchctl").args(["bootout", &format!("{domain}/{uid}/{DAEMON}")]).stdout(Stdio::null()).stderr(Stdio::null()).status());
         let limactl = self.folder().join("bin/limactl");
@@ -68,15 +53,11 @@ impl Drop for Home {
 #[tokio::test]
 #[ignore = "its apply loads a job in the owner's own launchd domain, and its expected plans predate decision 488's rows, until a pass over this case runs it (open row [195])"]
 async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_nothing() -> io::Result<()> {
-    /// The backend of the case, whose container, network, and daemon are named under `zirbana.zirbana-trial-local.local`.
     const BACKEND: &str = "zirbana-trial-local";
-    /// An image pinned by digest, which runs `sleep`.
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     const CONTAINER: &str = "zirbana.zirbana-trial-local.local.web";
     const NETWORK: &str = "zirbana.zirbana-trial-local.local";
-    /// The engine's version, whose own copy an apply installs, and the label of the `tend` timer that runs it (decisions 488 and 539).
     const VERSION: &str = env!("CARGO_PKG_VERSION");
-    // The engine as Cargo builds it for this workspace.
     let failed = |output: &Output| io::Error::other(format!("cargo build of the engine ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr)));
     let cargo =
         Command::new(env!("CARGO")).args(["build", "--package", "zirbana-cli", "--message-format", "json-render-diagnostics"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).output().await?;
@@ -88,16 +69,13 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
         })
     });
     let engine = built.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().next_back().ok_or_else(|| io::Error::other("cargo named no engine it built"))?;
-    // The definition's folder sits in Cargo's folder of this workspace, where its runner finds the declaring package `zirbana` (decision 518).
     let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, Home(tempfile::Builder::new().prefix("zirbana-trial-local-").tempdir_in("/tmp")?));
     let (container, daemon) = (format!(r#"{{ id: "container:web", image: "{BASE}", command: ["sleep", "3600"] }}"#), r#"{ id: "daemon:sleeper", command: ["/bin/sleep", "600"] }"#);
     let definition = format!(r#"export default {{ schema: "{VERSION}", backend: "{BACKEND}", local: {{ containers: [{container}], daemons: [{daemon}] }} }};"#);
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let (folder, path) = (home.folder(), home.0.path());
-    // The timer of this home's own folder, which no other home's shares (decision 488).
     let timer = zirbana_planner::supervisor::tend(Scope::User, path);
     let (socket, file) = (endpoint(Os::Macos, &folder), path.join(format!("Library/LaunchAgents/{DAEMON}.plist")));
-    // The exit code of one command of the engine and what it printed, its output and its time written to the case's own for its report.
     let run = async |arguments: &[&str]| {
         let began = Instant::now();
         let output = Command::new(engine.as_std_path()).args(arguments).current_dir(root.path()).env("HOME", path).stdin(Stdio::null()).output().await?;
@@ -106,7 +84,6 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
         tokio::io::stdout().write_all(report.as_bytes()).await?;
         io::Result::Ok((output.status.code(), stdout, stderr))
     };
-    // The container's id and whether it runs, and the daemon's status.
     let held = async || {
         let inspected = reached(&socket).map_err(io::Error::other)?.inspect_container(CONTAINER, None).await.map_err(io::Error::other)?;
         let status = observed_status(On::Here, Os::Macos, Scope::User, DAEMON).await.map_err(io::Error::other)?;
@@ -129,7 +106,6 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     );
     assert_eq!(planned_nothing, (false, false), "a plan starts no guest and writes no daemon's file");
     let applied = format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\nimage {BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
-    // Lima's progress is the engine's stderr, so stdout holds the plan alone.
     assert_eq!(
         (first_apply.0, first_apply.1),
         (Some(0), applied),

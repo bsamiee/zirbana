@@ -1,8 +1,3 @@
-//! Access to Docker on a Linux computer, the driver of `zirbana_planner::access` (decisions 203 and 204).
-//!
-//! Docker's own install script runs where the socket is absent, the user joins group `docker`, and the engine runs again under `sg docker`
-//! where the socket refuses a process whose login predates that group.
-
 use core::iter;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind, IsTerminal as _};
@@ -18,11 +13,6 @@ use zirbana_planner::access::{self, SCRIPT, SCRIPT_SHA256, installing, regrouped
 use super::DriverError;
 use crate::fetch::fetched;
 
-/// Reaches Docker at `socket` on Linux, and gives the command that runs this program again where its process lacks group `docker`.
-///
-/// Docker's script, fetched at its pin with its hash checked, installs Docker where the socket is absent, each step under `sudo` and under `sudo
-/// -n` where no terminal can take a password, and `arguments` follow this program in the command `regrouped` gives. A socket no daemon listens
-/// on is refused by name (decision 417).
 pub async fn accessed(socket: &Path, arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Option<process::Command>, DriverError> {
     let user = async || {
         let uid = getuid().as_raw();

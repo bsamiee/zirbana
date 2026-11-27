@@ -1,5 +1,3 @@
-//! Shapes of an app: what a writer states under `apps` decodes into the model unchanged, and what a document alone breaks is refused by its subject.
-
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,36 +15,28 @@ use zirbana_types::{By, Days, Duration, Field, Folder, Http, HttpPath, HttpProbe
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden};
 
-/// A digest of SHA-256: 64 lowercase hexadecimal digits.
 const DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
-/// A document of backend `studio` whose `apps` is this list.
 fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":{apps}}}"#) }
 
-/// A document whose one app `portfolio` is on a bare node source, with these fields after its source.
 fn portfolio(fields: &str) -> String { document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},{fields}}}]"#)) }
 
-/// The source of each app of a document whose one app states this source.
 fn stated_sources(source: &str) -> Result<Vec<Source>, DocumentError> {
     golden(&document(&format!(r#"[{{"id":"app:portfolio","source":{source}}}]"#))).map(|document| document.apps.into_iter().map(|app| app.source).collect())
 }
 
-/// The requests of a document whose one app states these `needs`.
 fn stated_requests(needs: &str) -> Result<Vec<Request>, DocumentError> {
     golden(&portfolio(&format!(r#""needs":{needs}"#))).map(|document| document.apps.into_iter().flat_map(|app| app.needs.into_values()).collect())
 }
 
-/// The settings of a document whose one app states these `settings`.
 fn stated_settings(settings: &str) -> Result<Vec<Setting>, DocumentError> {
     golden(&portfolio(&format!(r#""settings":{settings}"#))).map(|document| document.apps.into_iter().flat_map(|app| app.settings.into_values()).collect())
 }
 
-/// The process rows of a document whose one app states these `processes`.
 fn stated_processes(processes: &str) -> Result<Vec<Process>, DocumentError> {
     golden(&portfolio(&format!(r#""processes":{processes}"#))).map(|document| document.apps.into_iter().flat_map(|app| app.processes.into_values()).collect())
 }
 
-/// `portfolio`'s key `key`, as a refusal names it.
 fn owner(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
 
 // --- [GOLDEN]
@@ -261,12 +251,10 @@ fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str
     r#"{"postgres":{"structure":{"folder":"./sql"}}}"#,
     Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
 )]
-// Decision 549: a folder inside its app's folder, through `.` and any number of its own folders.
 #[case::structure_two_folders_down(
     r#"{"postgres":{"structure":"db/./schema"}}"#,
     Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("db/./schema"))?, allow: Vec::new() }) })
 )]
-// Decisions [465] to [468]: a bucket private, open to no origin, kept forever, and of no versions where it states none.
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, Request::Bucket(Objects { public: false, cors: None, expire: None, versions: false }))]
 #[case::bucket_kept_a_day(r#"{"bucket":{"expire":"1d"}}"#, Request::Bucket(Objects { expire: Some(Days(NonZero::<u64>::MIN)), .. }))]
 #[case::bucket_kept_in_hours_of_whole_days(r#"{"bucket":{"expire":"48h","versions":false}}"#, Request::Bucket(Objects { expire: NonZero::new(2).map(Days), .. }))]
@@ -315,7 +303,6 @@ fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Sp
 }
 
 #[rstest]
-// `DESIGN.md` section 08.2 row [05] and decision 629: 10 seconds to stop, no probe, a process that runs continuously with no limit.
 #[case::stating_nothing(
     "{}",
     Process {
@@ -367,7 +354,6 @@ fn text_no_key_holds_is_refused_as_a_key(#[case] key: &str) {
     assert_eq!(Key::try_new(key).map(|_| ()), Err(refused), "decision [104]: a key opens with a letter, and decision [500]: one every language's file of an app spells");
 }
 
-/// Keys near a reserved word that every language spells: a name C# writes from `global::`, and words holding a keyword or a soft keyword of Python.
 #[rstest]
 #[case::name_of_a_namespace("system")]
 #[case::keyword_inside_a_word("fromAddress")]
@@ -383,7 +369,6 @@ fn key_every_language_spells_is_kept(#[case] key: &str) -> Result<(), Refusal> {
 #[case::without_its_kind("portfolio", Rule::Identity(Kind::App), "portfolio")]
 #[case::with_its_kind_capitalized("App:portfolio", Rule::Identity(Kind::App), "App:portfolio")]
 #[case::with_a_refused_name("app:Portfolio", Rule::Name, "Portfolio")]
-// Decision 365: PostgreSQL reserves each role beginning `pg_`, which an unnamed request of app `pg` would spell.
 #[case::named_pg("app:pg", Rule::Identity(Kind::App), "app:pg")]
 fn identity_of_another_kind_or_none_is_refused_as_written(#[case] id: &str, #[case] rule: Rule, #[case] found: &str) {
     assert_eq!(id.parse::<Id<{ Kind::App }>>().map(|_| ()), Err(Refusal::Value { rule, found: found.to_owned() }), "id: {id}");
@@ -437,14 +422,12 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::structure_as_a_list(r#"{"db":{"postgres":{"structure":["./sql",[]]}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_without_folder(r#"{"db":{"postgres":{"structure":{"allow":["<hazard>"]}}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_with_a_field_it_does_not_hold(r#"{"db":{"postgres":{"structure":{"folder":"./sql","hazards":[]}}}}"#, "apps[0].needs.db.postgres.structure.hazards")]
-// Decision 549: a structure folder from `/` or through `..`, in its word form and its fields form, names another app's folder or none.
 #[case::structure_from_the_root(r#"{"db":{"postgres":{"structure":"/srv/sql"}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_above_its_app(r#"{"db":{"postgres":{"structure":"../shared/sql"}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_through_a_parent_inside(r#"{"db":{"postgres":{"structure":"sql/../../other"}}}"#, "apps[0].needs.db.postgres.structure")]
 #[case::structure_folder_field_above_its_app(r#"{"db":{"postgres":{"structure":{"folder":"../sql","allow":[]}}}}"#, "apps[0].needs.db.postgres.structure.folder")]
 #[case::request_with_a_major(r#"{"db":{"postgres":{"major":19}}}"#, "apps[0].needs.db.postgres.major")]
 #[case::postgres_as_a_bare_word(r#"{"db":"postgres"}"#, "apps[0].needs.db")]
-// A bucket takes options (decision 464), so it is a record as `postgres` is, and a bare word where no form takes no field (decision 101).
 #[case::bucket_as_a_bare_word(r#"{"files":"bucket"}"#, "apps[0].needs.files")]
 #[case::bucket_with_a_field_it_does_not_hold(r#"{"files":{"bucket":{"region":"eu"}}}"#, "apps[0].needs.files.bucket.region")]
 #[case::bucket_as_a_list(r#"{"files":{"bucket":[true]}}"#, "apps[0].needs.files.bucket")]
@@ -452,7 +435,6 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::origin_with_no_scheme(r#"{"files":{"bucket":{"cors":["*","example.com"]}}}"#, "apps[0].needs.files.bucket.cors[1]")]
 #[case::expire_of_no_whole_days(r#"{"files":{"bucket":{"expire":"36h"}}}"#, "apps[0].needs.files.bucket.expire")]
 #[case::queue_holding_neither_name_nor_retention(r#"{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
-// decision 559: a named queue's home is its receiver's to state, and `receive` takes a named queue's value alone.
 #[case::named_queue_stating_a_database(r#"{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#, "apps[0].needs.uploads.queue")]
 #[case::receive_of_a_private_queue(r#"{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#, "apps[0].needs.jobs.receive.queue")]
 #[case::receive_of_the_queue_word(r#"{"jobs":{"receive":{"queue":"queue"}}}"#, "apps[0].needs.jobs.receive.queue")]
@@ -463,14 +445,12 @@ fn refused_source_is_named_by_its_path(#[case] source: &str, #[case] path: &str)
 #[case::database_of_no_key_rule(r#"{"jobs":{"queue":{"database":"main-db"}}}"#, "apps[0].needs.jobs.queue.database")]
 #[case::retention_of_zero(r#"{"jobs":{"queue":{"retention":"0s"}}}"#, "apps[0].needs.jobs.queue.retention")]
 #[case::no_part_under_a_key(r#"{"db":{}}"#, "apps[0].needs.db")]
-// Decision 626: an identity request is one key holding its roles, a bare word holding none.
 #[case::identity_as_a_bare_word(r#"{"auth":"identity"}"#, "apps[0].needs.auth")]
 #[case::callback_of_no_path(r#"{"auth":{"identity":{"callback":"auth/callback"}}}"#, "apps[0].needs.auth.identity.callback")]
 #[case::native_of_no_redirect(r#"{"auth":{"identity":{"native":[]}}}"#, "apps[0].needs.auth.identity.native")]
 #[case::identity_of_a_field_it_does_not_hold(r#"{"auth":{"identity":{"logins":["passkey"]}}}"#, "apps[0].needs.auth.identity.logins")]
 fn refused_request_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) { assert_refused_at(needs, stated_requests, path, "needs"); }
 
-/// Decision 626: a resource server, a sign-in client with a native client, and a sign-in client of a `files` app.
 #[test]
 fn identity_requests_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let needs = golden(include_str!("../fixtures/identity/document.json"))?.apps.into_iter().flat_map(|app| app.needs.into_values()).collect::<Vec<_>>();
@@ -483,8 +463,6 @@ fn identity_requests_decode_as_written() -> Result<(), Box<dyn core::error::Erro
     Ok(())
 }
 
-/// Decisions 626 and 628: every identity request gives its issuer, discovery and key set URLs, audience, and TLS mode, a callback adds a client's
-/// id and callback, and a client's secret where its app is no `files` app, whose public client holds none.
 #[rstest]
 #[case::sign_in_client_of_a_process("web", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS", "CLIENT_ID", "CLIENT_SECRET", "CALLBACK"])]
 #[case::resource_server("api", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS"])]
@@ -519,8 +497,6 @@ fn second_key_of_a_value_with_forms_is_refused_by_what_the_value_expects() {
 #[rstest]
 #[case::port_zero(r#"{"web":{"port":0}}"#, "apps[0].processes.web.port")]
 #[case::port_above_the_highest(r#"{"web":{"port":65536}}"#, "apps[0].processes.web.port")]
-// Decisions 623 and 629: `replicas` sits on a place row, `entry` is an argument list, and a process keeps `ready` and `stop` alone, since it restarts
-// whenever it exits.
 #[case::replicas(r#"{"work":{"replicas":2}}"#, "apps[0].processes.work.replicas")]
 #[case::entry_as_text(r#"{"work":{"entry":"dist/work.js"}}"#, "apps[0].processes.work.entry")]
 #[case::entry_of_no_argument(r#"{"work":{"entry":[]}}"#, "apps[0].processes.work.entry")]
@@ -564,8 +540,6 @@ fn one_named_queue_sent_by_one_app_and_received_by_another_is_kept_under_each_ke
     Ok(())
 }
 
-/// A document of apps `portfolio`, `resize`, and `docs`, each requesting the named queue `uploads` under its own key with this request's fields beside
-/// its name, `resize` receiving it.
 fn uploads_in_three_apps(fields: [&str; 3]) -> String {
     let [portfolio, resize, docs] = fields.map(|fields| format!(r#"{{"queue":{{"name":"uploads"{fields}}}}}"#));
     let resize = format!(r#"{{"receive":{{"queue":{resize}}}}}"#);
@@ -588,11 +562,9 @@ fn one_named_queue_stated_with_two_retentions_is_refused_by_each_key_that_states
     Ok(())
 }
 
-/// A named queue's value as a sender's `needs` prints it, and as its receiver's.
 const SENT: &str = r#"{"queue":{"name":"uploads"}}"#;
 const RECEIVED: &str = r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#;
 
-/// Apps `portfolio`, `resize`, and `docs`, stating `uploads` under these requests.
 fn uploads_of(requests: [&str; 3]) -> String {
     let [portfolio, resize, docs] = requests;
     document(&format!(
@@ -602,8 +574,6 @@ fn uploads_of(requests: [&str; 3]) -> String {
     ))
 }
 
-/// decision 559: a named queue has one home, its one receiver's, so one no app receives is refused by its name, and one two
-/// apps receive by both receivers, however many apps send to it.
 #[rstest]
 #[case::sent_by_three_and_received_by_none([SENT, SENT, SENT], &[])]
 #[case::received_by_two([RECEIVED, RECEIVED, SENT], &[("portfolio", "uploads"), ("resize", "inbox")])]
@@ -619,14 +589,11 @@ fn named_queue_no_app_or_two_apps_receive_is_refused(#[case] requests: [&str; 3]
     Ok(())
 }
 
-/// decision 559: one receiver beside any number of senders is kept, and so is a named queue received with no sender.
 #[rstest]
 #[case::received_by_the_first([RECEIVED, SENT, SENT])]
 #[case::received_by_the_last([SENT, SENT, RECEIVED])]
 fn named_queue_one_app_receives_is_kept(#[case] requests: [&str; 3]) { assert_refusals(&uploads_of(requests), checked, &[], "one receiver"); }
 
-/// decision 559: a queue an app receives, its own or a named one, commits in the one PostgreSQL request of its app, in the one
-/// `database` names where it holds several, or in a database of its own where it holds none.
 #[rstest]
 #[case::received_beside_one_database(r#"{"db":{"postgres":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#)]
 #[case::received_with_no_database(r#"{"files":{"bucket":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#)]
@@ -636,8 +603,6 @@ fn named_queue_one_app_receives_is_kept(#[case] requests: [&str; 3]) { assert_re
 #[case::private_beside_one_database(r#"{"db":{"postgres":{}},"jobs":"queue"}"#)]
 fn queue_an_app_receives_with_one_home_is_kept(#[case] needs: &str) { assert_refusals(&portfolio(&format!(r#""needs":{needs}"#)), checked, &[], needs); }
 
-/// decision 559: a `database` that names no PostgreSQL request of its app is refused as naming what the app does not hold,
-/// and one left out among several by the queue's key.
 #[rstest]
 #[case::received_among_two_naming_none(r#"{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#, "uploads", None)]
 #[case::private_word_among_two(r#"{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"jobs":"queue"}"#, "jobs", None)]
@@ -655,8 +620,6 @@ fn queue_an_app_receives_with_no_one_home_is_refused_by_its_key(#[case] needs: &
     Ok(())
 }
 
-/// Each setting beside each property of each category is `tests/src/catalog.rs`'s, and these rows hold what it does not: a secret, a shared queue
-/// by its key, and two needs whose words join.
 #[rstest]
 #[case::secret_and_url_of_a_database(r#"{"db":{"postgres":{}}}"#, r#"{"dbUrl":"secret"}"#, "ZIRBANA_DB_URL", ["db", "dbUrl"])]
 #[case::received_queue_by_its_key(r#"{"uploads":{"receive":{"queue":{"queue":{"name":"inbox"}}}}}"#, r#"{"uploadsUrl":{"setting":"<url>"}}"#, "ZIRBANA_UPLOADS_URL", ["uploads", "uploadsUrl"])]
@@ -672,7 +635,6 @@ fn keys_of_one_app_that_yield_one_variable_are_refused_by_it(#[case] needs: &str
 
 #[rstest]
 #[case::need_and_setting(r#"{"db":{"postgres":{}}}"#, r#"{"Db":{"setting":"main"}}"#, "Db", ["Db", "db"])]
-// Keys whose variables differ, `ZIRBANA_D_B_<PROPERTY>` and `ZIRBANA_DB_<PROPERTY>`, since every category gives `TLS` (decision [628]).
 #[case::two_needs_of_two_categories(r#"{"dB":{"bucket":{}},"Db":"cache"}"#, "{}", "Db", ["Db", "dB"])]
 fn keys_of_one_app_equal_but_for_case_are_refused_by_the_first_of_them(#[case] needs: &str, #[case] settings: &str, #[case] first: &str, #[case] keys: [&str; 2]) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
@@ -736,9 +698,7 @@ fn variable_naming_a_secret_of_its_app_is_refused(#[case] source: &str) -> Resul
 }
 
 #[rstest]
-// Decision: `env` maps to a key of that app's `settings`, and `needs` is no such key.
 #[case::key_of_its_needs(r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"DB":"db"}}},"needs":{"db":{"postgres":{}}}}]"#, "DB", "db")]
-// `SHAPE.md` section 03.3: a setting value of that app.
 #[case::setting_of_another_app(
     r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl"}}}},
         {"id":"app:api","source":{"node":{"folder":"./apps/api"}},"settings":{"apiUrl":{"setting":"<url>"}}}]"#,
@@ -755,13 +715,6 @@ fn variable_naming_a_key_that_is_no_setting_of_its_app_is_refused(#[case] apps: 
     Ok(())
 }
 
-/// Apps that come nearest a rule of decisions 271, 272, and 340 and of `DESIGN.md` section 05 and break none:
-/// - `pooled`: a setting `dbPool` beside a database `db`, whose `ZIRBANA_DB_POOL` is no variable of `db`, and a setting `uploadsUrl` beside a queue
-///   named `uploads` under the key `inbox`, since a queue's variables follow its key
-/// - `resize`: settings `dbUrl` and `db`, the variable and the key of `pooled`'s database, since each app's names are its own
-/// - All three: the named queue `uploads` stated at 7 days once and at its default twice, and `thumbs` at one length in three units, a day of 24
-///   hours, each received by one app, `pooled` receiving among one database with no `database`, and `env` naming a plain setting of its app from a
-///   node build, a .NET build of an empty default, and a Python build `files` builds from
 #[test]
 fn apps_nearest_each_rule_are_kept() {
     let apps = r#"[
@@ -812,16 +765,12 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
 // --- [PROPERTIES]
 
 proptest! {
-    /// Every text of a letter, then letters and digits, of any length to past a thousand characters, is a key, kept as written (decision 104).
     #[test]
     fn every_letter_then_letters_and_digits_is_a_key(key in "[A-Za-z][A-Za-z0-9]{0,1100}") {
-        // A key that is a keyword or a member of a file (`or`, `toString`) is refused as a key, which `text_no_key_holds_is_refused_as_a_key` holds.
         prop_assume!(!iter::once(key.as_str()).any(|text| matches!(Key::try_new(text), Err(Refusal::Value { .. }))));
         prop_assert_eq!(Key::try_new(key.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(key));
     }
 
-    /// Every text holding one character that is neither an ASCII letter nor an ASCII digit, a control character, a mark, a space, or a character past
-    /// ASCII, is refused as written, at its start or after a key's valid opening, so no other rule refuses it first.
     #[test]
     fn every_text_with_a_mark_or_a_space_is_refused_as_a_key(
         head in "(?:[A-Za-z][A-Za-z0-9]{0,8})?",
@@ -832,21 +781,17 @@ proptest! {
         prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key }));
     }
 
-    /// Every text that opens with a digit is refused as a key.
     #[test]
     fn every_text_opening_with_a_digit_is_refused_as_a_key(key in "[0-9][A-Za-z0-9]{0,8}") {
         prop_assert_eq!(Key::try_new(key.as_str()).map(|_| ()), Err(Refusal::Value { rule: Rule::Key, found: key }));
     }
 
-    /// Every name of printable ASCII but `@`, then `@sha256:` and 64 lowercase hexadecimal digits, is a reference, kept as written.
     #[test]
     fn every_name_of_printable_ascii_then_a_sha256_digest_is_a_reference(name in "[!-?A-~]{1,64}", digest in "[0-9a-f]{64}") {
         let reference = format!("{name}@sha256:{digest}");
         prop_assert_eq!(Reference::try_new(reference.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(reference));
     }
 
-    /// For every key of a database in camel case and each of its properties, a setting of that key and that property in camel case yields their
-    /// variable, its words joined by `_`, and is refused by it.
     #[test]
     fn every_setting_of_a_database_key_and_its_property_is_refused_by_their_variable(
         head in "[a-z]{1,6}",
@@ -866,7 +811,6 @@ proptest! {
         let words = iter::once(head).chain(rest).collect::<Vec<_>>();
         let (key, variable) = (words.concat(), format!("ZIRBANA_{}_{property}", words.join("_").to_ascii_uppercase()));
         let setting = format!("{key}{word}");
-        // A key that is a keyword or a member of a file (`or`, `toString`) is refused as a key, which `text_no_key_holds_is_refused_as_a_key` holds.
         prop_assume!(![key.as_str(), setting.as_str()].into_iter().any(|text| matches!(Key::try_new(text), Err(Refusal::Value { .. }))));
         let text = portfolio(&format!(r#""needs":{{"{key}":{{"postgres":{{}}}}}},"settings":{{"{setting}":{{"setting":"<value>"}}}}"#));
         let by = nebts![owner(&key)?, owner(&setting)?];

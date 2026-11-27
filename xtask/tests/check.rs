@@ -1,11 +1,3 @@
-//! `write` and `check` over a tree with no Git folder, and the built binary: `write` writes the description schemars derives from the document and
-//! each package's root builder, and keeps each file an ignore file of the tree names, a fresh tree passes `check` beside hand-written files and
-//! each such file, a file an ignore file above the tree names is an orphan, every stale or orphaned file of the description, TypeScript, or
-//! Python fails naming itself once until `write` runs again, and `check` leaves each as it found it, a manifest apart from the workspace's
-//! version, or no manifest with a version, fails naming that manifest, an ignore file it cannot read or a folder it cannot list fails naming
-//! where the walk stopped, and a file it cannot read fails by its I/O error. The binary answers a word it does not know on stderr, and help and
-//! that word each through a reader that closed its end.
-
 use core::assert_matches;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
@@ -24,7 +16,6 @@ const DESCRIPTION: &str = "zirbana.schema.json";
 const BUILDERS: &str = "packages/javascript/zirbana/src/generated/zirbana.ts";
 const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
 
-/// A change to one file of a tree: these bytes, its removal, a link to no file in its place, or the folder holding it made empty and unreadable.
 #[derive(Debug, Clone, Copy)]
 enum Edit {
     Bytes(&'static [u8]),
@@ -33,8 +24,6 @@ enum Edit {
     Locked,
 }
 
-/// A tree at `repository` in a folder removed when dropped, holding the package manifest at the workspace's version and every file `write`
-/// writes, then changed by these edits, where a path that leaves the tree reaches the folder around it.
 fn written(edits: &[(&str, Edit)]) -> Result<(TempDir, PathBuf), XtaskError> {
     let folder = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let root = folder.path().join("repository");
@@ -57,7 +46,6 @@ fn written(edits: &[(&str, Edit)]) -> Result<(TempDir, PathBuf), XtaskError> {
 fn write_writes_the_description_schemars_derives_from_the_document_and_the_root_builder_of_each_package() -> Result<(), Box<dyn core::error::Error>> {
     let (_folder, root) = written(&[])?;
     let schema = fs_err::read_to_string(root.join(DESCRIPTION))?;
-    // A change to the description is a visible change in review (ARCHITECTURE.md section 04.1): one key to a line, ending in a line break.
     assert_eq!(
         (schema.lines().take(2).collect::<Vec<_>>(), schema.ends_with("}\n")),
         (vec!["{", "  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\","], true),
@@ -169,7 +157,6 @@ fn package_version_apart_from_the_workspace_fails_check_naming_its_manifest(#[ca
 #[case::trailing(format!("{{ \"version\": \"{VERSION}\" }} {{}}\n"), &[])]
 #[case::no_version("{ \"name\": \"zirbana\" }\n", &[])]
 #[case::version_no_text("{ \"version\": 1 }\n", &["version"])]
-// Serde's derive reads a record from a list too, which every record of the engine refuses (`docs/STANDARD.md` section 03, row [02]).
 #[case::list_of_the_version(format!("[\"{VERSION}\"]\n"), &[])]
 fn manifest_with_no_version_alone_fails_check_naming_it_and_the_field(#[case] text: String, #[case] field: &[&str]) -> Result<(), XtaskError> {
     let (_folder, root) = written(&[])?;
@@ -206,7 +193,6 @@ fn walk_check_cannot_finish_fails_naming_where_it_stopped(
     #[case] kind: Option<io::ErrorKind>,
     #[case] named: (&str, Option<&str>),
 ) -> Result<(), XtaskError> {
-    /// The path and the glob of each place in `error` the walk stopped at.
     fn stopped(error: &ignore::Error) -> Vec<(Option<&Path>, Option<&str>)> {
         match error {
             ignore::Error::Partial(errors) => errors.iter().flat_map(stopped).collect(),

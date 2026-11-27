@@ -1,5 +1,3 @@
-//! Codegen and checks that need the Rust types: the interface description, the source generated from it, and the version each package states.
-
 #![feature(iterator_try_collect)]
 
 use core::{fmt, iter};
@@ -14,19 +12,19 @@ use serde_json::Value;
 use zirbana_codegen::{CodegenError, python, typescript};
 use zirbana_document::Document;
 
-/// Release of the workspace, the one version every package states.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Writes and checks what the Rust types state: `zirbana.schema.json`, the generated builders, and each package's version.
 #[derive(Debug, Clone, Copy, clap::Parser)]
+#[command(about = "Writes and checks what the Rust types state: `zirbana.schema.json`, the generated builders, and each package's \
+    version", long_about = None)]
 pub enum Command {
-    /// Writes `zirbana.schema.json` and the source generated from it, and removes each generated file it no longer writes
+    #[command(about = "Writes `zirbana.schema.json` and the source generated from it, and removes each generated file it no longer \
+        writes", long_about = None)]
     Write,
-    /// Fails when a written file is stale or orphaned, or a package's version differs from the workspace's
+    #[command(about = "Fails when a written file is stale or orphaned, or a package's version differs from the workspace's", long_about = None)]
     Check,
 }
 
-/// Each way a task of `xtask` fails.
 #[derive(Debug, thiserror::Error)]
 pub enum XtaskError {
     #[error(transparent)]
@@ -56,16 +54,11 @@ impl From<XtaskError> for sysexits::ExitCode {
     }
 }
 
-/// The part of a package manifest this task reads.
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
 }
 
-/// Runs `command` over the repository at `root`, against each file the Rust types state there.
-///
-/// A generated file is one under the deepest folder that holds every file a package's generator writes, hidden or not, unless an ignore file
-/// of the repository at `root` names it, in a Git checkout and in an export of one alike.
 pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
     let description = schemars::schema_for!(Document);
     let packages =

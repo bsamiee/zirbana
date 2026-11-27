@@ -1,15 +1,3 @@
-//! Slice S11 of `docs/research/phase-06-plan.md`, run as the built engine: `zirbana up` of a backend whose app requests a database, a bucket, a
-//! cache, and kept data starts each part under the session label `<backend>.local`, makes each share, and prints each part's loopback ports and
-//! the app's file; `zirbana exec` of that app beside it runs a command with the app's values set, through which a host process logs in to each
-//! part as its share, and starts no second part; and once `up` ends on `INT`, the session process removes the parts and keeps their volumes
-//! (`SHAPE.md` sections 04, 05.1, and 08, decisions 284, 287, 288, 331, 336, 361, 362, 473, 474, and 566).
-//!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The engine runs under a home of its own in
-//! `/tmp`, whose engine endpoint links to that daemon's socket and, on a Mac, whose `limactl` is a stand-in that lists the engine's guest as
-//! running at the release the engine pins, so no guest is made. The definition sits under the target folder, where Node finds the repository's
-//! `zirbana` package. The backend is `zirbana-trial-front-06-s11`, and every container, network, and volume of its project is removed before the
-//! case starts and on every path out, the session process awaited until it ends idle and its socket goes.
-
 use core::error::Error;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -39,15 +27,12 @@ use crate::support::{built, socket};
 
 #[tokio::test]
 async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them() -> Result<(), Box<dyn Error>> {
-    /// The backend of the case, whose project every object of the case is labelled with.
     const BACKEND: &str = "zirbana-trial-front-06-s11";
-    /// The definition: one app on a node folder of its own, requesting a database, a bucket, a cache, and kept data, with one plain setting.
     const DEFINITION: &str = concat!(
         r#"export default { schema: "<version>", backend: "zirbana-trial-front-06-s11", apps: [{ id: "app:portfolio", source: { node: { folder: "./portfolio" } }, "#,
         r#"needs: { db: { postgres: { extensions: ["vector"] } }, files: { bucket: {} }, cache: "cache", sessions: "kv" }, settings: { logLevel: { setting: "info" } }, "#,
         r#"processes: { web: { replicas: 2 } } }] };"#,
     );
-    /// Reads `read` each second until `holds` passes or `seconds` pass, returning the last reading.
     async fn awaited<T, E>(seconds: u64, read: impl AsyncFn() -> Result<T, E>, holds: impl Fn(&T) -> bool) -> Result<T, E> {
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut last = read().await?;
@@ -57,7 +42,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         }
         Ok(last)
     }
-    /// A removal Docker answers with 404, of an object already gone, as one done.
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
             Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -66,8 +50,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     }
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let docker = reached(&socket)?;
-    // A home of its own under `/tmp`, short enough for Lima's socket paths, whose engine endpoint links to the socket, and on a Mac whose
-    // `limactl` lists the engine's guest as running at the pinned release.
     let home = tempfile::Builder::new().prefix("zirbana-trial-front-06-s11-").tempdir_in("/tmp")?;
     let folder = home.path().join(".zirbana");
     let system = cfg_select! {
@@ -87,7 +69,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     fs_err::tokio::write(root.path().join("backend.ts"), DEFINITION.replace("<version>", env!("CARGO_PKG_VERSION"))).await?;
     fs_err::tokio::create_dir_all(root.path().join("portfolio")).await?;
     let filters = || Some([("label".to_owned(), vec![format!("zirbana.project={BACKEND}.local")])].into());
-    // Each container of the project, by its name, and each volume of it.
     let containers = async || {
         let listed = docker.list_containers(Some(ListContainersOptions { all: true, filters: filters(), ..ListContainersOptions::default() })).await?;
         Ok::<_, bollard::errors::Error>(listed.into_iter().filter_map(|held| Some((held.names.as_ref()?.first()?.trim_start_matches('/').to_owned(), held))).collect::<BTreeMap<_, _>>())
@@ -96,7 +77,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         let listed = docker.list_volumes(Some(ListVolumesOptions { filters: filters() })).await?;
         Ok::<_, bollard::errors::Error>(listed.volumes.into_iter().flatten().map(|volume| volume.name).collect::<Vec<_>>())
     };
-    // Removes every container, network, and volume of the project.
     let cleared = async || {
         for name in containers().await?.into_keys() {
             gone(docker.remove_container(&name, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await)?;
@@ -115,7 +95,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     cleared().await?;
     let outcome = async {
         let mut up = run(&["up"]).stdout(Stdio::piped()).spawn()?;
-        // `up` prints its parts and files once each part is ready and each share made, the member image built where Docker lacks it.
         let mut lines = BufReader::new(up.stdout.take().ok_or_else(|| io::Error::other("up has no stdout"))?).lines();
         let mut printed = Vec::new();
         while !printed.last().is_some_and(|last: &String| last.starts_with("file ")) {
@@ -140,7 +119,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
             redis::cmd("SET").arg(&key).arg("yes").query_async::<()>(&mut connection).await?;
             redis::cmd("GET").arg(&key).query_async::<String>(&mut connection).await
         };
-        // A host process logs in to each part with its app's values alone, within a minute, since a refused login may wait on its server.
         let logins = time::timeout(Duration::from_mins(1), async {
             let mut database = PgConnection::connect(&value("ZIRBANA_DB_URL")?).await?;
             let database = sqlx::query_as::<_, (String, String, i32)>("select current_user::text, current_database()::text, rolconnlimit from pg_roles where rolname = current_user")
@@ -159,7 +137,6 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         });
         let (database, pooled, cache, sessions, put, got) = logins.await??;
         let beside = containers().await?;
-        // `INT` ends `up`, and the session process removes the parts 10 seconds after its hold closes.
         let pid = up.id().and_then(|pid| Pid::from_raw(pid.cast_signed())).ok_or_else(|| io::Error::other("up has no process id"))?;
         kill_process(pid, Signal::INT)?;
         let ended = up.wait().await?;

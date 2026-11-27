@@ -1,6 +1,3 @@
-//! Census: what each crate of the workspace holds, counted from its syntax tree and kept as one snapshot a review reads, what each crate links
-//! against the directions of `docs/ARCHITECTURE.md` section 06.3, what each pure crate's source calls, and what each manifest states.
-
 use core::{assert_matches, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -14,7 +11,6 @@ use serde::Serialize;
 use syn::visit::{self, Visit};
 use syn::{Block, ImplItemFn, Item, ItemUse, Signature, TraitItemFn, UseTree, Visibility};
 
-/// The crates that read no clock, file, socket, or variable (`docs/STANDARD.md` section 02 rule [07]).
 const PURE: [&str; 7] = ["zirbana-types", "zirbana-document", "zirbana-resolver", "zirbana-planner", "zirbana-catalog", "zirbana-providers", "zirbana-codegen"];
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -94,7 +90,6 @@ fn counted(mut counts: Counts, source: &str) -> Result<Counts, syn::Error> {
     Ok(Counts { files: counts.files + 1, lines: counts.lines + lines, wide_lines: counts.wide_lines + wide, long_files: counts.long_files + usize::from(lines > 400), ..counts })
 }
 
-/// Paths a source names that reach a clock, a file, a socket, a process, or a variable, each written as its words joined by `::`.
 #[derive(Debug, Default)]
 struct Reaches(Vec<String>);
 
@@ -133,7 +128,6 @@ fn reaching(mut reaches: Reaches, source: &str) -> Result<Reaches, syn::Error> {
     Ok(reaches)
 }
 
-/// Each Rust file under `root` that no ignore file under `root` names, folded into `held` by `step`, as `xtask` walks the generated files.
 fn walked<T>(root: impl AsRef<Path>, held: T, step: impl Fn(T, &str) -> Result<T, syn::Error>) -> Result<T, MetricsError> {
     let types = TypesBuilder::new().add_defaults().select("rust").build()?;
     let mut walk = WalkBuilder::new(root);
@@ -162,7 +156,6 @@ where Id: Ord + Copy {
     seen
 }
 
-/// Crates a direction names: these, or every member of the workspace but these.
 #[derive(Debug, Clone, Copy)]
 enum Crates {
     Named(&'static [&'static str]),
@@ -170,12 +163,10 @@ enum Crates {
 }
 
 #[rstest]
-// Each crate of the ledger whose work is I/O: `getrandom` in place of `rand`, whose generators draw from a source the caller passes (`docs/STANDARD.md` section 03).
 #[case::pure_crates_reach_no_crate_that_does_io(Crates::Named(&PURE), Crates::MembersBut(&PURE), &[
     "bollard", "cargo_metadata", "clap", "clap-verbosity-flag", "fs-err", "getrandom", "gix", "hyper", "hyper-rustls", "hyper-util", "ignore", "kube", "redis",
     "rmcp", "russh", "russh-sftp", "rustix", "sqlx", "sysinfo", "tar", "tempfile", "tokio", "tokio-util", "tracing-subscriber",
 ], &[DependencyKind::Normal, DependencyKind::Build])]
-// No worker crate uses an engine crate and the reverse, and the `tests` package and `live-tests` may use both (rule [05] of section 06.4).
 #[case::worker_reaches_no_engine_crate(Crates::Named(&["zirbana-worker"]), Crates::MembersBut(&["zirbana-worker"]), &[], &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development])]
 #[case::engine_reaches_no_worker_crate(
     Crates::MembersBut(&["zirbana-worker", "zirbana-tests", "zirbana-live-tests"]),
@@ -183,11 +174,8 @@ enum Crates {
     &[],
     &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development]
 )]
-// `xtask`'s library reaches engine crates, so no crate names it, a test of either kind included.
 #[case::no_crate_reaches_xtask(Crates::MembersBut(&["xtask"]), Crates::Named(&["xtask"]), &[], &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development])]
 fn crates_reach_no_crate_their_direction_refuses(#[case] roots: Crates, #[case] refused: Crates, #[case] effects: &[&str], #[case] kinds: &[DependencyKind]) -> Result<(), cargo_metadata::Error> {
-    // The engine builds for the targets of `rust-toolchain.toml` alone, as `[graph] targets` of `deny.toml` names them, so a crate of another
-    // platform alone (`russh-util`'s wasm32 `chrono`) links nothing, where every feature a member turns on still unifies across the workspace.
     const TARGETS: [&str; 3] = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
     let metadata = MetadataCommand::new().other_options(TARGETS.into_iter().flat_map(|target| ["--filter-platform", target]).map(str::to_owned).collect::<Vec<_>>()).exec()?;
     let named = |crates: Crates, package: &Package| match crates {
@@ -203,7 +191,6 @@ fn crates_reach_no_crate_their_direction_refuses(#[case] roots: Crates, #[case] 
     let refusing =
         metadata.packages.iter().filter(|package| effects.contains(&package.name.as_str()) || named(refused, package)).map(|package| (&package.id, package.name.as_str())).collect::<BTreeMap<_, _>>();
     let from = metadata.packages.iter().filter(|package| named(roots, package)).collect::<Vec<_>>();
-    // A metadata with no resolve links nothing, so each root is a node of the resolve, and each root the specs name is a member.
     let found = from.iter().filter(|package| linked.contains_key(&package.id)).map(|package| package.name.as_str()).collect::<BTreeSet<_>>();
     let whole = match roots {
         Crates::Named(names) => found == names.iter().copied().collect(),
@@ -308,8 +295,6 @@ fn counted_file_adds_its_hand_count_to_what_its_crate_holds(#[case] source: &str
 }
 
 #[rstest]
-// Gate row [11] of `docs/STANDARD.md`: a line past 150 columns, counted in characters, a function past 60 lines from `fn` to its brace, and a file
-// past 400 lines (rule [12] of section 02).
 #[case::a_line_of_150_characters(format!("// {}\n", "é".repeat(147)), (0, 0, 0))]
 #[case::a_line_of_151_characters(format!("// {}\n", "é".repeat(148)), (1, 0, 0))]
 #[case::a_function_of_60_lines(format!("fn short() {{\n{}}}\n", "    step();\n".repeat(58)), (0, 0, 0))]
@@ -330,7 +315,6 @@ fn walk_counts_the_rust_files_the_ignore_files_under_its_folder_keep_with_no_git
     let folder = tempfile::tempdir()?;
     let root = folder.path().join("crate");
     fs_err::create_dir(&root)?;
-    // An ignore file above the folder, as one above a checkout, keeps every file it names in the count.
     fs_err::write(folder.path().join(".gitignore"), "kept.rs\n")?;
     [
         (".gitignore", "ignored.rs\n"),
@@ -360,8 +344,6 @@ fn walk_refuses_an_ignore_file_it_cannot_read() -> io::Result<()> {
 fn metrics_match_their_snapshot() -> Result<(), MetricsError> {
     let mut members = BTreeMap::new();
     for package in MetadataCommand::new().no_deps().exec()?.packages {
-        // A package's own code under `src` and its integration tests under `tests`, counted apart, so no test target counts as a crate's code and
-        // `tests/ahead` counts in no folder: the first folder present takes the package's name and its dependencies.
         let mut named = (package.name.to_string(), package.dependencies.iter().map(|dependency| &dependency.name).collect::<BTreeSet<_>>().len());
         for folder in ["src", "tests"].map(|folder| package.manifest_path.with_file_name(folder)) {
             if fs_err::exists(&folder)? {

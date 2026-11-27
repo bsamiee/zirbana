@@ -1,9 +1,3 @@
-//! Each app's file (decision 344): the golden of each case written byte for byte from its app's record in each language, the folder the
-//! TypeScript file takes in its app, read from every `tsconfig*.json` of that app's folder through each relative `extends`, with each refusal by its
-//! config, the place and namespace of the C# file, the package the Python file takes in its app, read from its `pyproject.toml` as its build
-//! backend reads it, with each refusal by that file, and the Rust module, compiled into this crate as an app compiles it, read from a fixture's
-//! lookup and printed with no secret.
-
 use core::assert_matches;
 use std::collections::BTreeMap;
 use std::io;
@@ -17,13 +11,9 @@ use zirbana_codegen::typescript::resources::{path, written};
 use zirbana_codegen::{App, CodegenError, Need, Setting, csharp, python};
 use zirbana_types::{Key, Name, Refusal};
 
-/// A setting under `key`, read from `variable`.
 fn setting(key: &str, variable: &str, secret: bool) -> Result<(Key, Setting), Refusal> { Ok((Key::try_new(key)?, Setting { variable: variable.to_owned(), secret })) }
 
-/// App `portfolio`, needing every category with a request of each form, and two plain settings and a secret one.
 fn portfolio() -> Result<App, Refusal> {
-    // A key sharing a part of `category` on the member its catalog names, its request as the document states it, each property its variable
-    // after `shouted`.
     let share = |key: &str, shouted: &str, category: Category, request: Value| -> Result<(Key, Need), Refusal> {
         let stated = interface(category);
         let variables = stated.properties.iter().map(|property| (*property, format!("ZIRBANA_{shouted}_{property}"))).collect();
@@ -45,10 +35,8 @@ fn portfolio() -> Result<App, Refusal> {
     })
 }
 
-/// App `billing`, reading one secret setting alone.
 fn billing() -> Result<App, Refusal> { Ok(App { name: Name::try_new("billing")?, needs: BTreeMap::new(), settings: BTreeMap::from_iter([setting("stripeKey", "ZIRBANA_STRIPE_KEY", true)?]) }) }
 
-/// App `portfolio` with no need and no setting.
 fn bare() -> Result<App, Refusal> { Ok(App { name: Name::try_new("portfolio")?, needs: BTreeMap::new(), settings: BTreeMap::new() }) }
 
 #[test]
@@ -69,8 +57,6 @@ fn app_without_needs_or_settings_reads_no_variable() -> Result<(), Box<dyn core:
     Ok(())
 }
 
-/// What Node prints of one read of a golden file's `resources()`, `found`, under these variables and no other of the engine's, which may call `inspect`
-/// of `node:util` or `resources()` again, or the message it fails with.
 fn ran(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
     const RUN: &str = r#"
 const [file, read] = process.argv.slice(1);
@@ -88,8 +74,6 @@ try {
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-/// Every variable of app `portfolio`'s golden file, each secret holding `hush`, which no printed form of a record may show, and each TLS `false`
-/// but `media`'s, which an S3 vendor's endpoint takes (decision 628).
 const PORTFOLIO: [(&str, &str); 51] = [
     ("ZIRBANA_API_URL", "https://api.example.com"),
     ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
@@ -144,29 +128,22 @@ const PORTFOLIO: [(&str, &str); 51] = [
     ("ZIRBANA_UPLOADS_URL", "postgresql://u:hush-uploads@127.0.0.1:5432/queue"),
 ];
 
-/// `PORTFOLIO` with each variable `changes` names set to its value, or unset where it holds none.
 fn changed<'value>(changes: &[(&str, Option<&'value str>)]) -> Vec<(&'value str, &'value str)> {
     let value = |name: &'value str, value: &'value str| changes.iter().find(|(changed, _)| *changed == name).map_or(Some(value), |(_, held)| *held).map(|held| (name, held));
     PORTFOLIO.iter().filter_map(|(name, held)| value(name, held)).collect()
 }
 
-/// Variables a file refuses beside the rest of `PORTFOLIO`, with the refusal of each in its order, each value it names between `<` and `>`, which
-/// each language writes in its own quotes.
 type Refused = (&'static [(&'static str, Option<&'static str>)], &'static str);
 
-/// One variable unset.
 const ONE_UNSET: Refused = (&[("ZIRBANA_LOG_LEVEL", None)], "ZIRBANA_LOG_LEVEL is not set");
 
-/// Several unset or malformed, named in the order the file reads them.
 const EACH_UNSET_OR_MALFORMED: Refused = (
     &[("ZIRBANA_CACHE_HOST", None), ("ZIRBANA_CACHE_PORT", Some("06380")), ("ZIRBANA_LOG_LEVEL", None)],
     "ZIRBANA_CACHE_HOST is not set, ZIRBANA_CACHE_PORT holds <06380>, not a port from 1 to 65535, ZIRBANA_LOG_LEVEL is not set",
 );
 
-/// A port past its range.
 const PORT_PAST_ITS_RANGE: Refused = (&[("ZIRBANA_SESSIONS_PORT", Some("65536"))], "ZIRBANA_SESSIONS_PORT holds <65536>, not a port from 1 to 65535");
 
-/// A TLS of neither `true` nor `false`, each in the case another language writes a boolean, and one unset (decision 628).
 const FLAG_NEITHER_TRUE_NOR_FALSE: Refused = (
     &[("ZIRBANA_DB_TLS", Some("True")), ("ZIRBANA_EVENTS_TLS", None), ("ZIRBANA_MEDIA_TLS", Some("1"))],
     "ZIRBANA_DB_TLS holds <True>, not true or false, ZIRBANA_EVENTS_TLS is not set, ZIRBANA_MEDIA_TLS holds <1>, not true or false",
@@ -232,11 +209,8 @@ fn queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
     Ok(())
 }
 
-/// The folder of app `portfolio` at `/repo/apps/portfolio`.
 const FOLDER: &str = "/repo/apps/portfolio";
 
-/// Where the app's file goes in a tree of these files, each a path and its text, the app's folder listing every file directly in it in the order given,
-/// as a directory's listing comes in no order.
 fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
     let names = files.iter().map(|(file, _)| Path::new(file)).filter(|file| file.parent() == Some(Path::new(FOLDER))).filter_map(|file| file.file_name()?.to_str());
     path(Path::new(FOLDER), names, |file| files.iter().find(|(path, _)| Path::new(path) == file).map(|(_, text)| (*text).to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into()))
@@ -333,7 +307,6 @@ fn folder_written_through_another_is_read_as_its_normal_form() -> Result<(), Cod
     Ok(())
 }
 
-/// Two configs listed either way: the file sits in the first config's root, by name, so the second's is refused.
 const SPLIT: [(&str, &str); 2] =
     [("/repo/apps/portfolio/tsconfig.lib.json", r#"{ "compilerOptions": { "rootDir": "lib" } }"#), ("/repo/apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)];
 
@@ -374,7 +347,6 @@ fn extends_naming_no_file_is_refused_at_the_path_it_tried_last(#[case] text: &st
     assert_matches!(refused, Err(CodegenError::Unread { config, source }) if config == tried && source.kind() == io::ErrorKind::NotFound, "TS5083 of `tsc -p`, own root or none");
 }
 
-/// Each text `tsc -p` of TypeScript 7.1 refuses: TS5024, TS1005, TS1327, and TS5092.
 #[rstest]
 #[case::root_of_a_number(r#"{ "compilerOptions": { "rootDir": 3 } }"#)]
 #[case::options_as_a_list(r#"{ "compilerOptions": ["src"] }"#)]
@@ -404,8 +376,6 @@ fn csharp_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[ca
     Ok(())
 }
 
-/// The namespace of each project file as `dotnet new classlib -n <name>` of SDK 11.0.100 writes it, which a test project made the same way nests in,
-/// beside which the file sits.
 #[rstest]
 #[case::plain("Api", "Api")]
 #[case::dotted("Shop.Api", "Shop.Api")]
@@ -420,7 +390,6 @@ fn csharp_file_sits_beside_its_project_in_the_namespace_dotnet_new_writes(#[case
     assert_eq!(placed, Some((PathBuf::from("apps/api/zirbana/Zirbana.g.cs"), namespace.to_owned())), "decisions [295] and [346], project `{name}.csproj`");
 }
 
-/// A project of F# or Visual Basic, whose compiler reads no C# file, and a path naming no `.csproj`, take no file.
 #[rstest]
 #[case::fsharp("apps/api/Api.fsproj")]
 #[case::visual_basic("apps/api/Api.vbproj")]
@@ -442,8 +411,6 @@ fn rust_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case
     Ok(())
 }
 
-/// App `portfolio`'s golden as a module of this crate, compiled as an app compiles it, under `#[rustfmt::skip]` (decision 499); each lint it expects is
-/// one of this repository's that an app's own lints leave out.
 #[rustfmt::skip]
 #[expect(clippy::disallowed_methods, clippy::inline_trait_bounds, clippy::std_instead_of_core, unreachable_pub, reason = "Lints of this repository alone, which an app does not run")]
 #[cfg_attr(
@@ -453,11 +420,8 @@ fn rust_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case
 #[path = "../fixtures/portfolio/backend/mod.rs"]
 mod backend;
 
-/// A lookup answering each value of `values` by its property's name, as a fixture of crate `zirbana` answers (decision 503).
 fn lookup<'values>(values: &'values [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'values { |name| values.iter().find(|(property, _)| *property == name).map(|(_, value)| (*value).to_owned()) }
 
-/// Every value app `portfolio`'s records read, by property name, each secret holding `hush`, a queue's store `postgres`, TLS `true`, and one
-/// variable of the engine's beside them, which no lookup by property reads.
 const VALUES: [(&str, &str); 19] = [
     ("ACCESS_KEY_ID", "fk"),
     ("BUCKET", "portfolio-files"),
@@ -531,7 +495,6 @@ fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<
     Ok(())
 }
 
-/// Each port value a record refuses, and none it takes: a whole number from 1 to 65535, written as one (decision 297), as the TypeScript file reads it.
 #[rstest]
 #[case::missing(None, "PORT is not set")]
 #[case::zero(Some("0"), r#"PORT holds "0", not a port from 1 to 65535"#)]
@@ -556,7 +519,6 @@ fn rust_record_read_takes_a_port_at_each_end_of_its_range(#[case] port: &str, #[
     Ok(())
 }
 
-/// Each TLS value a record refuses: `true` and `false` alone, in this case (decision 628).
 #[rstest]
 #[case::missing(None, "TLS is not set")]
 #[case::capitalized(Some("True"), r#"TLS holds "True", not true or false"#)]
@@ -655,8 +617,6 @@ fn python_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[ca
     Ok(())
 }
 
-/// What Python prints of `read`, an expression over the golden file loaded as module `file` beside `os`, `json`, and `dataclasses`, under these
-/// variables and no other of the engine's, or the message a `LookupError` of it holds, writing no bytecode beside the golden.
 fn evaluated(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
     const RUN: &str = r#"
 import dataclasses, importlib.util, json, os, sys
@@ -688,7 +648,6 @@ fn python_file_fails_once_naming_every_variable_unset_or_malformed(#[case] (chan
     Ok(())
 }
 
-/// Each text that is no whole number from 1 to 65535 written as one, those Python's `int` reads among them.
 #[rstest]
 #[case::zero("0")]
 #[case::with_a_sign_int_reads("+3000")]
@@ -762,16 +721,13 @@ fn python_fixture_holds_each_share_request_and_the_record_class_it_builds(#[case
     Ok(())
 }
 
-/// The folder of app `api` at `/repo/apps/api`.
 const API: &str = "/repo/apps/api";
 
-/// Where the Python app's file goes under these files, each a path and its text, and these packages, each a folder holding an `__init__.py`.
 fn packaged(files: &[(&str, &str)], packages: &[&str]) -> Result<PathBuf, CodegenError> {
     let read = |file: &Path| files.iter().find(|(path, _)| Path::new(path) == file).map(|(_, text)| (*text).to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into());
     python::resources::path(Path::new(API), read, |marker| Ok(packages.iter().any(|package| Path::new(package).join("__init__.py") == marker)))
 }
 
-/// Each layout `uv init` 0.13.10, hatchling 1.33.0, and maturin 1.16.0 build a package from, and the package each builds.
 #[rstest]
 #[case::package_under_src("[project]\nname = \"api\"", &["/repo/apps/api/src/api"], "/repo/apps/api/src/api")]
 #[case::app_with_no_package("[project]\nname = \"api\"", &[], "/repo/apps/api/api")]

@@ -1,18 +1,10 @@
-//! The store's bucket form, its pure half: the object each unit's state, credentials, lock, and history sit at in the account's bucket, the
-//! lock's JSON naming the run that holds it, and the refusals of a held lock and of a bucket that holds no lock.
-//!
-//! Written ahead of its code from `ARCHITECTURE.md` section 02.3, decision 548 of `DESIGN.md` section 16, and gaps 04.1 03, 04, and 10 of
-//! `research/phase-07-plan.md` with its drafted decision new-1; `live-tests/tests/store_locks_a_unit.rs` holds the half only a bucket shows.
-
 use hyper::StatusCode;
 use jiff::Timestamp;
 use zirbana_store::{Holder, Kept, StoreError, Unit, object};
 use zirbana_types::{Name, Refusal};
 
-/// The lock a run of `zirbana apply production` wrote, by hand from gap 04.1 04: its user, host, engine version, command, and start.
 const LOCK: &str = include_str!("../fixtures/store-lock.json");
 
-/// What fails a case before its assertions run.
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
@@ -25,7 +17,6 @@ enum Failure {
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
 }
 
-/// The holder the golden lock names.
 fn ann() -> Result<Holder, jiff::Error> {
     Ok(Holder { user: "ann".into(), host: "ann-mac.local".into(), engine: "0.7.0".into(), command: "zirbana apply production".into(), started: "2026-11-25T09:30:07Z".parse()? })
 }

@@ -1,6 +1,3 @@
-//! The resolver over `local`: each declared container and daemon with every default applied for the operating system of this computer,
-//! or every refusal a supervisor forces.
-
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,16 +17,12 @@ use zirbana_types::{
 
 use crate::document::{golden, thing};
 
-/// A document of backend `tools` whose `local` holds these fields, decoded.
 fn with_local(fields: &str) -> Result<Document, DocumentError> { golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#)) }
 
-/// `local` holding the one container `search` of image `<image>`, with these fields after its image.
 fn search(fields: &str) -> String { format!(r#"{{"containers":[{{"id":"container:search","image":"<image>"{fields}}}]}}"#) }
 
-/// `local` holding the one daemon `sync` of command `sync`, with these fields after its command.
 fn sync(fields: &str) -> String { format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]}}"#) }
 
-/// What fails a case before its assertions run.
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
@@ -40,17 +33,14 @@ enum Failure {
     Unrefused,
 }
 
-/// What a test returns: nothing, or the first fault of its own arrangement.
 type Outcome = Result<(), Failure>;
 
-/// Refusals in one order, by their text, since no line orders them.
 fn ordered(refusals: impl IntoIterator<Item = Refusal>) -> Result<NEVec<Refusal>, Failure> {
     let mut refusals = NEVec::try_from_vec(refusals.into_iter().collect()).ok_or(Failure::Unrefused)?;
     refusals.sort_by_key(ToString::to_string);
     Ok(refusals)
 }
 
-/// An outcome in one order, since no line orders resources or refusals: containers and daemons by identity, refusals by their text.
 fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, NEVec<Refusal>> {
     outcome
         .map(|Resources { mut containers, mut daemons, instances }| {
@@ -64,20 +54,15 @@ fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, NEVec
         })
 }
 
-/// What the resolver gives a document of these `local` fields on a system, settled.
 fn resolving(fields: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, DocumentError> {
     let document = with_local(fields)?;
     Ok(sorted(resolved(&document, system)))
 }
 
-/// A daemon as the resolver gives it, its `keep` resolved.
 type Resolved = Daemon<Keep, Scope>;
 
-/// Resources of these containers and daemons alone.
 const fn only(containers: Vec<Container<Keep>>, daemons: Vec<Resolved>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
 
-/// The container `search` stating its image alone, resolved: stable (decision 112), and kept at boot, always, unlimited, ready once started,
-/// and stopped by its image's own signal within 10 seconds (DESIGN 08.2 rows 01 to 05, 08.2 kept thing 04, decision 378).
 fn kept_search() -> Result<Container<Keep>, Refusal> {
     let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
@@ -85,10 +70,6 @@ fn kept_search() -> Result<Container<Keep>, Refusal> {
     Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, on: () })
 }
 
-/// The daemon `sync` stating its command alone, resolved: its program present on the host (DESIGN 08.3 row 02), user scope on `local`
-/// (DESIGN 08.3 row 03), no limit (DESIGN 08.3 row 07), logs rotated at 50 MB (DESIGN 08.3 row 09), and kept at login, on failure, unlimited,
-/// ready once started, and stopped by the signal its supervisor sends by itself within 10 seconds (DESIGN 08.2 rows 01 to 05, 08.2 kept thing 01,
-/// decision 378).
 fn kept_sync() -> Result<Resolved, Refusal> {
     let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
     Ok(Daemon {
@@ -256,7 +237,6 @@ fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &s
     Ok(())
 }
 
-/// An ephemeral container takes the sandbox's row of DESIGN 08.2: it starts by a stated act alone and never restarts (decision 112).
 #[rstest]
 #[case::lifetime_alone(r#","lifetime":"ephemeral""#)]
 #[case::never_stated(r#","lifetime":"ephemeral","keep":{"restart":"never"}"#)]
@@ -276,9 +256,6 @@ fn every_signal_stops_a_container(#[values(Signal::Hup, Signal::Int, Signal::Qui
     Ok(())
 }
 
-/// DESIGN 08.2: Docker refuses `'login'`, `'boot'` under a `restart` other than `'always'`, and `'notify'`, and takes a count of attempts
-/// under `'on-failure'` alone (`research/this-computer.md` 0404), and a request that names no port is refused where its container states
-/// none (decision 224).
 #[rstest]
 #[case::login(r#","keep":{"start":"login"}"#, vec![Field::Start])]
 #[case::login_with_a_count_under_always_by_default(r#","keep":{"start":"login","attempts":3}"#, vec![Field::Start, Field::Attempts])]
@@ -303,7 +280,6 @@ fn container_keep_docker_cannot_honor_is_refused(#[case] fields: &str, #[case] f
     Ok(())
 }
 
-/// Decision 224: a request that names no port goes to the `port` its container states, and the probe stays as stated.
 #[test]
 fn container_request_that_names_no_port_goes_to_the_port_its_container_states() -> Outcome {
     let (local, kept) = (search(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#), kept_search()?);
@@ -313,8 +289,6 @@ fn container_request_that_names_no_port_goes_to_the_port_its_container_states() 
     Ok(())
 }
 
-/// DESIGN 08.2 row 04 and decision 359: Docker counts the time of an `{ exec }` probe, its health check, in nanoseconds a create body holds
-/// below 2^53, a day counting 24 hours, so 104 days pass and 105 do not.
 #[rstest]
 #[case::one_nanosecond_past(r#"{"exec":["true"],"within":"9007199254740992ns"}"#)]
 #[case::in_days(r#"{"exec":["true"],"within":"105d"}"#)]
@@ -447,7 +421,6 @@ fn every_signal_but_term_stops_a_daemon_on_linux_and_is_refused_on_a_mac(
     Ok(())
 }
 
-/// DESIGN 08.2: launchd keeps no order of start, and systemd keeps every daemon a daemon starts after.
 #[rstest]
 #[case::one(&["net"])]
 #[case::two(&["cache", "net"])]
@@ -466,8 +439,6 @@ fn daemon_after_others_is_refused_on_a_mac_and_kept_whole_on_linux(#[case] after
     Ok(())
 }
 
-/// DESIGN 08.2 and 08.3 and decisions 224 and 480: launchd and systemd alike refuse a `user` under user scope, a start at boot under user scope
-/// and at login under system scope, and a request that names no port, which no daemon states, each field at once.
 #[rstest]
 #[case::user(r#","user":"backup""#, &[Field::User])]
 #[case::user_under_stated_user_scope(r#","scope":"user","user":"backup""#, &[Field::User])]
@@ -487,7 +458,6 @@ fn daemon_field_either_supervisor_cannot_honor_is_refused_by_each(#[case] fields
     Ok(())
 }
 
-/// DESIGN 08.2 and 08.3: launchd refuses each field it cannot honor of a daemon at once.
 #[rstest]
 #[case::memory_and_processors_beside_open_files(r#","limits":{"memory":"1GiB","cpus":2,"files":4096}"#, &[Field::Memory, Field::Cpus])]
 #[case::count_notice_and_interrupt(r#","keep":{"attempts":3,"ready":"notify","stop":{"signal":"INT"}}"#, &[Field::Attempts, Field::Ready, Field::Signal])]
@@ -521,7 +491,6 @@ fn every_refusal_of_every_container_and_daemon_is_reported_at_once(#[case] syste
     Ok(())
 }
 
-/// A refused container, a refused database, and two processes of one port are reported at once (decision 255).
 #[test]
 fn refusals_of_local_and_of_the_requests_and_processes_of_apps_are_reported_at_once() -> Outcome {
     let document = golden(concat!(
@@ -540,8 +509,6 @@ fn refusals_of_local_and_of_the_requests_and_processes_of_apps_are_reported_at_o
     Ok(())
 }
 
-/// The apps `portfolio`, of `web` on port 3000 and `work` on none, `api`, of `web` on this port, and `docs`, of no process, with these processes of
-/// `portfolio` beside its own.
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     golden(&format!(
         r#"{{"schema":"<version>","backend":"tools","apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"processes":{{"web":{{"port":3000}},"work":{{}}{more}}}}},
@@ -549,8 +516,6 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     ))
 }
 
-/// Decision 255: two processes of `local` that state one port, of two apps or of one, are refused by that port, naming both, since `exec` runs
-/// each on this computer, where one port holds one listener.
 #[rstest]
 #[case::of_two_apps(3000, "", &[("portfolio", "web"), ("api", "web")])]
 #[case::of_one_app(3001, r#","admin":{"port":3000}"#, &[("portfolio", "admin"), ("portfolio", "web")])]
@@ -564,7 +529,6 @@ fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[cas
     Ok(())
 }
 
-/// Decision 255: processes of two ports, or of none, are not refused.
 #[test]
 fn processes_of_local_stating_two_ports_or_none_resolve() -> Outcome {
     assert_eq!(sorted(resolved(&ported(3001, "")?, Os::Linux)), Ok(only(Vec::new(), Vec::new())), "api on 3001");
@@ -574,9 +538,6 @@ fn processes_of_local_stating_two_ports_or_none_resolve() -> Outcome {
 // --- [PROPERTIES]
 
 proptest! {
-    /// On Linux every daemon that names no user, starts at no boot under user scope, and at no login under system scope resolves, with its scope
-    /// and each `keep` field it states as stated, and each one it leaves out at its default: a start at login under user scope and at boot under
-    /// system scope. A boot under user scope is drawn by no case, since systemd refuses it as launchd does (decision 480).
     #[test]
     fn every_daemon_naming_no_user_resolves_on_linux_as_it_states(
         ((scope, unstated), start) in prop_oneof![
@@ -633,8 +594,6 @@ proptest! {
         prop_assert_eq!(resolving(&local, Os::Linux)?, Ok(only(Vec::new(), vec![want])), "local: {}", local);
     }
 
-    /// A document of containers alone resolves alike on a Mac and on Linux, since Docker keeps a container on both, and any refusal of it is
-    /// Docker's, never launchd's or systemd's.
     #[test]
     fn every_container_resolves_alike_on_a_mac_and_on_linux(
         (lifetime, restart) in prop_oneof![

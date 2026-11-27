@@ -1,15 +1,3 @@
-//! Docker on a Linux computer (decisions 203 and 204, decision 43 of `docs/BRIEF.md`, and `docs/research/phase-05-plan.md` section 04.5): the
-//! engine fetches Docker's install script at its pinned commit with its SHA-256 checked, runs it at the pinned Engine release, adds its user to
-//! group `docker`, each step under `sudo` of its own and under `sudo -n` with no terminal, and runs itself again once under `sg docker -c` where
-//! the socket refuses a process whose login predates that group.
-//!
-//! The script's arguments and the quoted `sg` command are the planner's, tested in `tests/src/access.rs`, and the script's fetch at its pin is
-//! held by the guest case of `guest_starts_under_its_home.rs`. Its case of a socket no daemon listens on sits in `here.rs`. The guest case builds this binary
-//! for Linux on this Mac's architecture through `support::musl`, starts a
-//! fresh Lima guest of Ubuntu 26.10, `zirbana-trial-docker-linux`, under a `LIMA_HOME` of its own, and runs the case
-//! `docker_answers_inside_a_guest` of that build there as the guest's user, who holds passwordless sudo, with no terminal. That case is ignored
-//! on any other run, since it installs Docker on the computer that runs it. The guest is deleted on every path out of the case.
-
 use std::ffi::OsStr;
 use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::process::CommandExt as _;
@@ -26,10 +14,8 @@ use zirbana_types::Os;
 
 use crate::support::{musl, succeeded};
 
-/// The guest.
 const GUEST: &str = "zirbana-trial-docker-linux";
 
-/// Words on one line, each escaped as a Rust string's characters, a line break among them.
 fn escaped(words: impl IntoIterator<Item: AsRef<str>>) -> String { words.into_iter().map(|word| word.as_ref().escape_debug().to_string()).collect::<Vec<_>>().join(" ") }
 
 #[test]
@@ -46,7 +32,6 @@ fn docker_answers_inside_a_guest() -> io::Result<()> {
     writeln!(io::stdout(), "reached Docker {}", version.ok_or_else(|| io::Error::other("Docker named no version"))?)
 }
 
-/// A Lima guest under a `LIMA_HOME` of the case's own, deleted when dropped.
 struct Guest {
     home: TempDir,
 }
@@ -70,7 +55,6 @@ impl Drop for Guest {
 
 #[test]
 fn docker_installs_on_a_fresh_linux_guest() -> io::Result<()> {
-    // The case run inside the guest, and a word of its invocation holding a quote, a space, and a line break, which names no case.
     const INSIDE: &str = "docker_installs_on_linux::docker_answers_inside_a_guest";
     const WORDS: &str = "it's two\nwords";
     let executable = musl("live", &["--package", "zirbana-live-tests", "--test", "live"])?;

@@ -1,4 +1,3 @@
-//! Units, ordering, wanted against live.
 #![feature(default_field_values, deref_patterns, iter_next_chunk)]
 
 pub mod access;

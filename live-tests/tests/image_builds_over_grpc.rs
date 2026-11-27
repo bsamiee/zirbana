@@ -1,14 +1,3 @@
-//! Trials 13 and 15 of `docs/ARCHITECTURE.md` section 09 for slice S9 of `docs/research/phase-07-plan.md`, over the build of
-//! `zirbana_drivers::docker::solve::built`: one `Control.Solve` of `BuildKit` over gRPC on the daemon's own socket, with no session, refuses a
-//! snapshot whose commit differs from its checksum naming both commits, gives one image id for two builds of one tree, builds over a base its
-//! daemon lacks once the driver pulled it, since the solve takes no registry's token (gap 04.9 row 04), and builds a pnpm workspace app on a
-//! machine's Docker through `docker system dial-stdio`, its builder fetching this computer's snapshot through a remote forward of the
-//! repository's own port (decision 578).
-//!
-//! The cases build the apps of `bases_build_an_app`, each image named `zirbana-trial-bases:<case>` and removed by that name, and the case of a
-//! base the daemon lacks removes the `hello-world` image it pulled. The machine's case runs where the variables of
-//! `ssh_reaches_docker_on_a_machine` are set, and removes the image and the container `zirbana-trial-s9-run` it made there.
-
 use core::assert_matches;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +27,6 @@ use crate::support::socket;
 
 type Failure = Box<dyn core::error::Error>;
 
-/// A repository of the file server's app of `bases_build_an_app`, committed, with its snapshot.
 async fn committed() -> Result<(TempDir, Snapshot), Trial> {
     let home = TempDir::new()?;
     for (path, bytes) in [("apps/docs/public/index.html", &b"<p>docs</p>\n"[..]), ("notes.txt", b"outside the folder served\n")] {
@@ -53,7 +41,6 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
     Ok((home, taken))
 }
 
-/// Builds the file server's app of `taken` on this computer's Docker as `name`.
 async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     let files = Build::Files { folder: "./apps/docs/public" };
     let (dockerfile, bases, held) = (dockerfile(&files), bases(&files), served(&taken.repository).await?);
@@ -63,7 +50,6 @@ async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     Ok(built(&docker, &app).await?)
 }
 
-/// Removes `image` from `docker`, gone already or not.
 async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
     match docker.remove_image(image, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
         Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -99,7 +85,6 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
 
 #[tokio::test]
 async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() -> Result<(), Failure> {
-    /// `hello-world` on ECR Public, the registry of the base pins, by the index digest it served on 2026-11-25, which no other case pulls.
     const BASE: &str = "public.ecr.aws/docker/library/hello-world@sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa";
     const NAME: &str = "zirbana-trial-bases:resolved";
     let docker = reached(&socket().await?)?;
@@ -154,7 +139,6 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     Ok(())
 }
 
-/// `busybox` by the digest Docker Hub served on 2026-11-24, as the trial of open row 52 pinned it.
 const BUSYBOX: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 #[rstest]
@@ -195,7 +179,6 @@ async fn a_cache_mount_keeps_what_an_earlier_build_wrote() -> Result<(), Failure
 
 #[tokio::test]
 async fn a_second_fetch_through_the_forward_after_one_changed_file_is_small() -> Result<(), Failure> {
-    /// The size of the file the repository holds beside the app, which a first fetch moves whole.
     const HELD: usize = 16 << 20;
     let (machine, home) = (machine().await?, TempDir::new()?);
     let docker = dialed(&machine)?;
@@ -209,11 +192,9 @@ async fn a_second_fetch_through_the_forward_after_one_changed_file_is_small() ->
     ran("git", home.path(), &["init", "--quiet"]).await?;
     ran("git", home.path(), &["add", "--all"]).await?;
     ran("git", home.path(), &["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "held"]).await?;
-    // A port of the case's own in front of the Git driver's daemon, which counts the bytes each fetch takes from it.
     let (git, proxy) = (served(&home.path().join(".git")).await?, TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let (port, fetched) = (proxy.local_addr()?.port(), Arc::new(AtomicU64::new(0)));
     let counting = Arc::clone(&fetched);
-    // Each connection relayed in turn, as a builder's Git fetches one at a time.
     let accepting = tokio::spawn(async move {
         let relayed = stream::repeat(()).map(Ok).try_for_each(async |()| {
             let ((mut client, _), mut daemon) = (proxy.accept().await?, TcpStream::connect((Ipv4Addr::LOCALHOST, git.port)).await?);

@@ -1,5 +1,3 @@
-//! Codegen and checks that need the Rust types.
-
 #![feature(error_reporter)]
 
 use std::error::Report;
@@ -10,8 +8,6 @@ use clap::Parser as _;
 use sysexits::ExitCode;
 use xtask::Command;
 
-/// Runs `command` over the repository that holds the folder `manifest`, writing a refusal to `stderr`, and returns the status it exits with, where
-/// help whose reader closed stdout before its write is a write no one needed.
 fn execute(command: Result<Command, clap::Error>, manifest: &Path, mut stderr: impl Write) -> ExitCode {
     match command.map(|command| xtask::run(command, manifest.parent().unwrap_or(manifest))) {
         Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),

@@ -1,21 +1,3 @@
-//! Trial [19] of `docs/ARCHITECTURE.md` section 09: launchd keeps a daemon as `docs/DESIGN.md` section 08 states, from the property list
-//! `zirbana_planner::supervisor::files` writes, at mode 0600, in each domain of decision 231, and restarts its job after an exit by
-//! signal under `KeepAlive` of `{ SuccessfulExit: false }`, the `restart` a daemon takes by default. Each status is what `launchctl list`
-//! printed, read by `zirbana_planner::supervisor::status` (decision 233).
-//!
-//! Every job is of the backend `zirbana-trial-launchd`, so its label and file are `zirbana.zirbana-trial-launchd.local.<name>`. A user-scope job
-//! keeps its files under a home of the case's own, `zirbana-trial-launchd-...` in the temporary folder, and its property list in the user's
-//! `~/Library/LaunchAgents`. A system-scope job takes its property list in `/Library/LaunchDaemons`, owned by root, and its log in
-//! `/var/lib/zirbana/logs`, through `sudo`. Each case boots out its job and removes each file and folder it made, on every path out of it.
-//!
-//! Steps a person runs on a Mac, which no case can, each with an agent of label `zirbana-trial-launchd-manual`:
-//! 1. A job in `user/<uid>` after a restart with no login: write the agent to `~/Library/LaunchAgents`, restart the Mac, log in at no console,
-//!    reach it over SSH, and run `launchctl print user/$(id -u)/zirbana-trial-launchd-manual` and `launchctl list zirbana-trial-launchd-manual`,
-//!    then `launchctl bootout user/$(id -u)/zirbana-trial-launchd-manual` and remove the file
-//! 2. A calendar run missed while off: bootstrap into `gui/$(id -u)` an agent whose `StartCalendarInterval` names a minute five minutes on and
-//!    whose program appends `date` to a file, shut the Mac down before that minute and start it after, log in, and read whether the file holds a
-//!    line; then the same across sleep, where `launchd.plist(5)` states the missed run starts once at wake; then boot it out and remove its files
-
 #![cfg(target_os = "macos")]
 
 use core::num::NonZero;
@@ -38,25 +20,19 @@ use crate::support::{awaited, daemon, succeeded};
 
 const BACKEND: &str = "zirbana-trial-launchd";
 
-/// A launchd domain of decision 231.
 #[derive(Debug, Clone, Copy)]
 enum Domain {
-    /// The console user's login session.
     Gui,
-    /// A user with no login session at the console.
     User,
-    /// The system's, as root.
     System,
 }
 
-/// The user's id, the user's home, and a home of the case's own for every file of a user-scope job but its property list.
 struct Here {
     uid: String,
     home: PathBuf,
     own: TempDir,
 }
 
-/// A job a case loads: booted out of its domain, and each file and folder the case made for it removed, when it drops.
 struct Loaded {
     target: String,
     root: bool,
@@ -66,7 +42,6 @@ struct Loaded {
 
 impl Drop for Loaded {
     fn drop(&mut self) {
-        // `bootout` of a job that never loaded exits 3 or 113, and each removal stands either way.
         let booted = run(self.root, "launchctl", ["bootout", &self.target]);
         let removed = run(self.root, "rm", iter::once(Path::new("-f")).chain(self.files.iter().map(PathBuf::as_path))).and_then(succeeded);
         let emptied = self.folders.iter().rev().try_for_each(|folder| run(self.root, "rmdir", [folder]).and_then(succeeded).map(drop));
@@ -77,7 +52,6 @@ impl Drop for Loaded {
     }
 }
 
-/// Runs a program, as root through `sudo` where `root` holds.
 fn run<A>(root: bool, program: &str, arguments: impl IntoIterator<Item = A>) -> io::Result<Output>
 where A: AsRef<OsStr> {
     if root { Command::new("sudo").arg("-n").arg(program).args(arguments).output() } else { Command::new(program).args(arguments).output() }
@@ -90,9 +64,6 @@ fn here() -> io::Result<Here> {
     Ok(Here { uid, home, own: tempfile::Builder::new().prefix("zirbana-trial-launchd-").tempdir()? })
 }
 
-/// Writes the property list of a daemon at mode 0600 into its domain's folder, with the folders its job runs and logs in, and bootstraps it.
-///
-/// Returns the job's guard, its label, and what `launchctl bootstrap` ended with.
 fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Result<(Loaded, String, Output)> {
     let label = format!("zirbana.{BACKEND}.local.{}", daemon.id.name);
     let rendered = files(Os::Macos, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), daemon, here.own.path())?;
@@ -118,7 +89,6 @@ fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Resu
     Ok((guard, label, bootstrapped))
 }
 
-/// What `launchctl list <label>` printed of a job in its domain, read as its status.
 fn listed(root: bool, label: &str) -> io::Result<Status> {
     let output = run(root, "launchctl", ["list", label])?;
     let exit = output.status.code().ok_or_else(|| io::Error::other(format!("`launchctl list {label}` ended by a signal")))?;
@@ -144,7 +114,6 @@ fn a_property_list_of_mode_0600_loads_and_runs_in_each_domain(#[case] domain: Do
 #[case::failed("failed", "echo ran; exit 3", 2, Status::Exited { code: 3 })]
 #[case::finished("finished", "echo ran; exit 0", 1, Status::Exited { code: 0 })]
 fn a_job_kept_on_failure_restarts_after_a_signal_or_a_code_and_never_after_success(#[case] name: &str, #[case] script: &str, #[case] runs: usize, #[case] last: Status) -> io::Result<()> {
-    // launchd spawns a job at most once in 10 seconds (`launchd.plist(5)` on `ThrottleInterval`), so 20 seconds after the first run hold a second.
     let here = here()?;
     let (_guard, label, bootstrapped) = loaded(&here, Domain::Gui, &daemon(Os::Macos, BACKEND, &json!([{ "id": format!("daemon:{name}"), "command": ["/bin/sh", "-c", script], "scope": "user" }]))?)?;
     assert!(bootstrapped.status.success(), "`launchctl bootstrap` of {label} exited {}: {}", bootstrapped.status, String::from_utf8_lossy(&bootstrapped.stderr));

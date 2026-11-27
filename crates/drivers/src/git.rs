@@ -1,9 +1,3 @@
-//! The Git driver, row 07 of `docs/ARCHITECTURE.md` section 02.2.
-//!
-//! A build's input is written in process through `gix` as one tree object of the repository, named by a ref, and served to a builder by `git
-//! daemon` on a loopback port (`docs/DESIGN.md` section 09.1, decisions 354 and 358). No `git` program writes anything, and the user's index,
-//! branches, and stash stay as they were.
-
 use core::net::Ipv4Addr;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -35,59 +29,37 @@ use tokio::net::TcpSocket;
 use tokio::process::Command;
 use tokio::task::{self, JoinHandle, JoinSet};
 
-/// Where each snapshot's ref sits, `refs/zirbana/snapshots/<tree>`, which a builder's Git source fetches by name and offers as a "have" on its
-/// next fetch (`docs/DESIGN.md` section 09.1).
 pub const SNAPSHOTS: &str = "refs/zirbana/snapshots/";
 
-/// A build's input as one tree, with the commit its ref names.
 #[derive(Debug)]
 pub struct Snapshot {
-    /// The tree, whose id names the input on any computer.
     pub tree: ObjectId,
-    /// HEAD where the tree is HEAD's, else a commit of the tree whose parent is HEAD, by this computer's author at this time (decision 358).
     pub commit: ObjectId,
-    /// HEAD's commit, none in a repository with no commit yet.
     pub revision: Option<ObjectId>,
-    /// The committer time of HEAD, or of `commit` in a repository with no commit yet, in seconds, which a build takes as `SOURCE_DATE_EPOCH`
-    /// (`docs/DESIGN.md` section 09.1).
     pub epoch: i64,
-    /// Each path that enters from the index or the disk in place of HEAD's, which `plan` and `apply` state.
     pub entered: BTreeMap<BString, Entered>,
-    /// Whether a submodule of the tree's own `.gitmodules` lies inside the paths, which a builder's Git source then fetches, where with none
-    /// it fetches no submodule and an unreachable one outside the paths fails no build.
     pub submodules: bool,
-    /// The repository's own Git folder, which `served` serves.
     pub repository: PathBuf,
 }
 
-/// What a path of a snapshot takes from the index or the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entered {
-    /// A file or a link, of its size on disk, or in the index where it enters from there.
     Blob { size: u64 },
-    /// A submodule at the commit its gitlink names, an object of the submodule's own repository alone.
     Commit { id: ObjectId },
 }
 
-/// Why a path is refused (`docs/DESIGN.md` section 09.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Unbuilt {
-    /// Under large-file storage inside the paths, whose pointer file a builder's checkout holds in place of its content.
     #[display("is under large-file storage, which a builder checks out as its pointer file")]
     Stored,
-    /// A submodule inside the paths holding work its checked-out commit leaves out, whatever its `ignore` setting.
     #[display("is a submodule holding uncommitted work, which its commit leaves out")]
     Unclean,
-    /// A submodule inside the paths whose `.gitmodules` remote is no `http`, `https`, or `git` URL, which a builder's
-    /// `git submodule update` reaches with no session, a relative URL naming a repository `served` does not serve.
     #[display("is a submodule of a remote no builder reaches, which fetches over `http`, `https`, or `git` with no credential")]
     Unreached,
-    /// Unmerged in the index outside the paths, which `git add -A -- <pathspec>` leaves so and `git write-tree` refuses.
     #[display("is unmerged outside the paths, and Git writes no tree of an index holding it")]
     Unmerged,
 }
 
-/// What a snapshot refuses, or fails at.
 #[derive(Debug, thiserror::Error)]
 pub enum Unsnapped {
     #[error("`{path}` {reason}")]
@@ -98,10 +70,6 @@ pub enum Unsnapped {
     Io(#[from] io::Error),
 }
 
-/// The working tree at `folder` as Git would commit it inside `pathspecs`, every path where none is given, with its ref written.
-///
-/// It is HEAD's tree with each change the index holds, then each change of the disk inside the pathspecs, cleaned through the repository's
-/// filters, which equals the tree `git add -A -- <pathspec>` writes from a copy of the index (decision 354).
 pub async fn snapshot(folder: PathBuf, pathspecs: Vec<String>) -> Result<Snapshot, Unsnapped> { task::spawn_blocking(move || written(&folder, &pathspecs)).await.map_err(io::Error::from)? }
 
 fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
@@ -112,7 +80,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
     let patterns = pathspecs.iter().map(|pathspec| BString::from(pathspec.as_str())).collect::<Vec<_>>();
     let mut pathspec = repo.pathspec(true, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
     let refused = |path: &BStr, reason| Unsnapped::Refused { path: path.to_owned(), reason };
-    // A path under large-file storage inside the pathspecs, tracked or added, by its `filter` attribute, since BuildKit checks out its pointer.
     let mut attributes = repo.attributes_only(&index, Source::WorktreeThenIdMapping)?;
     let mut filter = attributes.selected_attribute_matches(["filter"]);
     let mut stored = |path: &BStr| {
@@ -129,7 +96,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
     }
     let mut editor = repo.edit_tree(head)?;
     let mut entered = BTreeMap::new();
-    // Renames stay off, so a change's destination is its whole effect, and a path with none is removed; an unmerged path keeps HEAD's entry.
     repo.tree_index_status(&head, &index, None, TrackRenames::Disabled, |change, _, _| {
         let Some((location, _, mode, id)) = change.rhs_fields() else {
             editor.remove(change.location())?;
@@ -145,8 +111,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
         Ok(Action::Continue(()))
     })?;
     let capabilities = repo.filesystem_options()?;
-    // The kind a disk file takes: without `core.fileMode` its index entry's executable bit, or none for a new file, and without `core.symlinks`
-    // a tracked link stays a link, since gix's filter pipeline reads both from the disk (decision 354).
     let kept = |kind, entry: Option<gix::index::entry::Mode>| {
         let tracked = entry.and_then(|mode| mode.to_tree_entry_mode()).map(EntryKind::from);
         match (kind, tracked) {
@@ -156,7 +120,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
         }
     };
     let (mut pipeline, _) = repo.filter_pipeline(None)?;
-    // Each submodule's whole status whatever `diff.ignoreSubmodules` or its own `ignore` hides, since its uncommitted work never enters.
     for item in repo
         .status(Discard)?
         .untracked_files(UntrackedFiles::Files)
@@ -165,7 +128,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
         .into_index_worktree_iter(patterns)?
     {
         let (path, entry) = match item? {
-            // A submodule checked out at another commit takes that commit, as `git add` does unless its own `ignore` is `all`.
             Item::Modification { entry: _, entry_index: _, rela_path, status: EntryStatus::Change(Change::SubmoduleModification(status)) } => {
                 let id = status.checked_out_head_id.filter(|_| status.changes.as_ref().is_none_or(Vec::is_empty)).ok_or_else(|| refused(rela_path.as_ref(), Unbuilt::Unclean))?;
                 let ignored = repo.submodules()?.into_iter().flatten().find(|module| module.path().is_ok_and(|path| path == rela_path)).map(|module| module.ignore()).transpose()?;
@@ -185,7 +147,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
                 (!stored(entry.rela_path.as_bstr())?).ok_or_else(|| refused(entry.rela_path.as_bstr(), Unbuilt::Stored))?;
                 (entry.rela_path, None)
             }
-            // Rewrites stay off, so none arrives.
             Item::Modification { entry: _, entry_index: _, rela_path: _, status: EntryStatus::NeedsUpdate(_) }
             | Item::DirectoryContents { entry: _, collapsed_directory_status: _ }
             | Item::Rewrite { .. } => continue,
@@ -203,7 +164,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
         entered.insert(path, taken);
     }
     let tree = editor.write()?.detach();
-    // Each gitlink of the tree inside the pathspecs, by the remote the tree's own `.gitmodules` names, which a builder reads with no override.
     let mut submodules = false;
     if let written = repo.find_tree(tree)?
         && let Some(modules) = written.find_entry(".gitmodules").map(|entry| entry.object()).transpose()?
@@ -218,8 +178,6 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
             submodules |= linked;
         }
     }
-    // HEAD for HEAD's own tree, the commit the ref already names where its parent is HEAD, so one tree keeps one commit and a builder's cache
-    // its key, else a new one by this computer's author (decision 358).
     let name = format!("{SNAPSHOTS}{tree}");
     let named = repo.try_find_reference(name.as_str())?.map(|mut reference| reference.peel_to_commit()).transpose()?;
     let standing = named.filter(|commit| commit.parent_ids().map(gix::Id::detach).eq(revision)).map(|commit| commit.id);
@@ -238,17 +196,10 @@ fn written(folder: &Path, pathspecs: &[String]) -> Result<Snapshot, Unsnapped> {
     Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, repository: repo.common_dir().to_owned() })
 }
 
-/// `git daemon` serving one repository on a loopback port of this computer for as long as this value lives.
-///
-/// Each connection takes a daemon of its own in its `--inetd` form over the connection's socket, and dropping this value closes the port and
-/// ends each daemon.
 #[derive(Debug)]
 pub struct Served {
-    /// The loopback port, the repository's own across commands (decision 578).
     pub port: u16,
-    /// The repository's path in a `git://` URL of that port.
     pub path: String,
-    /// The task that takes each connection, which a drop of this value aborts.
     pub accepting: JoinHandle<()>,
 }
 
@@ -256,12 +207,6 @@ impl Drop for Served {
     fn drop(&mut self) { self.accepting.abort(); }
 }
 
-/// Serves the Git folder `repository` that `snapshot` names, and no other repository of this computer.
-///
-/// Its port is the repository's own across commands, since a builder keeps one repository per remote URL, port included, and a URL of a port
-/// drawn per command fetches the whole snapshot at every build (decision 578). It is one of the 4,096 ports below the ephemeral ranges of
-/// Linux, 32768 to 60999, and macOS, 49152 to 65535, so no outgoing connection holds it, chosen by the SHA-256 of the Git folder's path. Two
-/// commands of one repository share it, each listening with `SO_REUSEPORT`, and a port another program holds is refused as `AddrInUse`.
 pub async fn served(repository: &Path) -> io::Result<Served> {
     const PORTS: u16 = 4_096;
     let digest = Hash::hash(fs_err::tokio::canonicalize(repository).await?.as_os_str().as_bytes());
@@ -274,7 +219,6 @@ pub async fn served(repository: &Path) -> io::Result<Served> {
     let mut base = OsString::from("--base-path=");
     base.push(repository.parent().unwrap_or(repository));
     let repository = repository.to_owned();
-    // One `git daemon --inetd` on a connection's socket, which it reads and writes as its standard input and output.
     let session = move |stream: TcpStream| {
         stream.set_nonblocking(false)?;
         let output = OwnedFd::from(stream.try_clone()?);

@@ -1,5 +1,3 @@
-//! The share users of a Valkey instance through `redis` at its loopback port, as its default user (decisions 262, 275, 279, 461, and 493).
-
 use core::iter;
 use std::collections::BTreeMap;
 
@@ -11,17 +9,14 @@ use zirbana_planner::share::{Acl, User, rules};
 
 use crate::procedure::ShareError;
 
-/// A Valkey instance as this computer reaches it: its loopback port and its default user's password.
 #[derive(Debug, Clone, Copy)]
 pub struct Address<'address> {
     pub port: u16,
     pub password: &'address SecretString,
 }
 
-/// The default user, which holds every command and writes every share user (decision 262).
 const ADMIN: &str = "default";
 
-/// A connection as the default user at `127.0.0.1:<port>`.
 async fn connected(address: &Address<'_>) -> Result<MultiplexedConnection, ShareError> {
     let refused = |source| ShareError::Valkey { user: ADMIN.to_owned(), command: "AUTH", source };
     let info = ConnectionAddr::Tcp("127.0.0.1".to_owned(), address.port).into_connection_info().map_err(refused)?;
@@ -29,10 +24,6 @@ async fn connected(address: &Address<'_>) -> Result<MultiplexedConnection, Share
     Client::open(info).map_err(refused)?.get_multiplexed_async_connection().await.map_err(refused)
 }
 
-/// Each of `users` that `ACL GETUSER` finds, read against its rules under its record's password.
-///
-/// A user is `Off` where its flags hold `off`, `Current` where its flags, password, keys, channels, and commands read back as `rules` of its
-/// record's password with no selector, and `Stale` otherwise, a user whose record holds no password among them (decision 461).
 pub async fn observed<'user>(address: &Address<'_>, users: impl IntoIterator<Item = &'user str>, passwords: &BTreeMap<String, SecretString>) -> Result<BTreeMap<String, User>, ShareError> {
     let mut connection = connected(address).await?;
     let mut observed = BTreeMap::new();
@@ -53,7 +44,6 @@ pub async fn observed<'user>(address: &Address<'_>, users: impl IntoIterator<Ite
     Ok(observed)
 }
 
-/// Carries out each step of a plan in its order, each user set from its record's password.
 pub async fn created(address: &Address<'_>, steps: &[Acl], passwords: &BTreeMap<String, SecretString>) -> Result<(), ShareError> {
     let mut connection = connected(address).await?;
     for step in steps {

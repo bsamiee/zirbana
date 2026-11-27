@@ -1,10 +1,3 @@
-//! `zirbana tend`, run as the built binary under a home of its own on a Mac, whose engine endpoint holds no Docker: the sweep fails reading Docker
-//! with the status of an unavailable service and prints nothing, and still trims the engine's folder, so an empty home stays empty and a held one
-//! has its logs rotated and removed and its unnamed copies removed, and a failure of the trim is reported beside Docker's (`DESIGN.md` section
-//! 08.5, decisions 236, 241, 252, 485, and 486).
-//!
-//! On Linux the endpoint is the system's own socket, so a case there would sweep the host, and the live case `tend_sweeps_this_computer` holds it.
-
 #![cfg(target_os = "macos")]
 
 use core::iter;
@@ -18,10 +11,8 @@ use std::process::{Command, Output};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 
-/// What `tend` ended with under a home.
 fn tended(home: &Path) -> io::Result<Output> { Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("tend").env("HOME", home).env_remove("ZIRBANA_LOG").output() }
 
-/// Each entry of a folder by its name, in byte order.
 fn listed(folder: &Path) -> io::Result<Vec<OsString>> {
     let mut names = fs_err::read_dir(folder)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
     names.sort();
@@ -41,8 +32,6 @@ fn a_sweep_whose_docker_does_not_answer_exits_unavailable_and_changes_nothing() 
     Ok(())
 }
 
-/// Decision 251: a machine's system timer runs `tend --system`, which reads no home and sweeps `/var/lib/zirbana`, here a folder this computer
-/// lacks beside a system Docker that does not answer, and a sweep of neither a home nor `--system` is refused as usage before any sweep.
 #[test]
 fn a_system_sweep_needs_no_home_where_a_user_sweep_needs_one() -> io::Result<()> {
     let swept = |arguments: &[&str]| Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).env_remove("HOME").env_remove("ZIRBANA_LOG").output();
@@ -57,19 +46,12 @@ fn a_system_sweep_needs_no_home_where_a_user_sweep_needs_one() -> io::Result<()>
     Ok(())
 }
 
-/// A property list of a label with these keys after it.
 fn plist(label: &str, keys: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{label}</string>\n{keys}</dict>\n</plist>\n")
 }
 
-/// The key of a log's limit of 8 bytes.
 const EIGHT_BYTES: &str = "\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>8</integer>\n";
 
-/// A login daemon's property list holding a limit of 8 bytes beside its log of 11 held open for appending and its four rotated files, a manual
-/// daemon's list in the engine's `daemons` folder beside its log at that limit, the logs of a daemon no file names beside the session process's
-/// own, the copy the timer runs, a copy no job names, and a folder a write by rename stages: the log is copied to `.1` and emptied in place, so the
-/// open handle's next line starts it, `.1` to `.3` move up one and `.4` falls away, the manual daemon's log stays, the unnamed daemon's logs and
-/// copy go, and every other file stays.
 #[test]
 fn a_sweep_whose_docker_does_not_answer_still_rotates_and_removes_logs_and_copies() -> io::Result<()> {
     let home = TempDir::new()?;
@@ -117,7 +99,6 @@ fn a_sweep_whose_docker_does_not_answer_still_rotates_and_removes_logs_and_copie
     Ok(())
 }
 
-/// A log the sweep cannot rotate fails the trim, which is reported beside Docker's failure, naming that log (decision 252).
 #[test]
 fn a_sweep_reports_the_failure_of_its_trim_beside_docker_s() -> io::Result<()> {
     let home = TempDir::new()?;

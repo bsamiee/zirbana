@@ -1,15 +1,3 @@
-//! Trial [12] of `docs/ARCHITECTURE.md` section 09: the PostgreSQL member's image, as the engine's pull of a part brings it where no registry
-//! answers, built from `crates/catalog/src/postgres.Dockerfile` through the driver's one solve to the pin's digest, starts under the command and
-//! the variable the catalog's `machine` form gives (decisions 268 and 453), lists in `pg_available_extension_versions` the names
-//! `crates/catalog/src/postgres.extensions` holds (decision 443), `pg_partman` among them and pgmq not, creates each of them in one database, and
-//! runs `PgBouncer` by the catalog's command and the two files the driver's create puts into its container, which takes a client to the server
-//! (decisions 269, 452, and 494).
-//!
-//! Each case reaches the daemon of the `docker` program's current context through the engine's transport, brings the part's image by the
-//! planner's routes, and starts the instance `zirbana-trial-image-<case>` on the network of that name from `sha256:<digest>`. It removes what a
-//! killed run left under those names before it starts, and its containers with their volumes, the network, and the image with every name it
-//! holds before it asserts. The cases run one at a time, since each builds the one image (`.config/nextest.toml`).
-
 use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,11 +20,8 @@ use zirbana_planner::docker::{Change, Wanted, image};
 use zirbana_types::{Generated, Name, Ready};
 
 const EXTENSIONS: &str = include_str!("../../crates/catalog/src/postgres.extensions");
-/// A password holding `"`, which the pooler's auth file doubles.
 const PASSWORD: &str = "zirbana\"trial";
 
-/// Runs `command` in `container` with the instance's password as `PGPASSWORD`, the variable `psql` and `pg_isready` read, and returns its exit
-/// code and what it wrote.
 async fn ran(docker: &Docker, container: &str, command: &[impl AsRef<str>]) -> Result<(Option<i64>, String), Error> {
     let options = CreateExecOptions {
         cmd: Some(command.iter().map(|word| word.as_ref().to_owned()).collect()),
@@ -53,7 +38,6 @@ async fn ran(docker: &Docker, container: &str, command: &[impl AsRef<str>]) -> R
     Ok((docker.inspect_exec(&exec.id).await?.exit_code, said))
 }
 
-/// `psql` as `postgres` on database `database` of `container`, each statement in its own `-c`, stopping at the first error, rows unaligned.
 async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&str]) -> Result<String, Error> {
     let command =
         iter::chain(["psql", "--username=postgres", "--dbname", database, "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1"], statements.iter().flat_map(|statement| ["--command", statement]));
@@ -63,8 +47,6 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
     }
 }
 
-/// Brings the member's image, starts the instance `zirbana-trial-image-<case>` with its `PgBouncer` where `fronted`, waits on each by the
-/// catalog's `ready`, runs `case` over the server's container and the pooler's, and removes both, their volumes, the network, and the image.
 async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &str, &str) -> Result<T, Error>) -> Result<T, Error> {
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
@@ -86,8 +68,6 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             Err(error) => Err(error),
         }
     };
-    // Each container runs the case's image on the instance's network, and the driver's create puts into it the files the catalog states before
-    // its first start (decision 452).
     let started = async |name: &str, container: &Server| {
         let body = ContainerCreateBody {
             image: Some(wanted.name.clone()),
@@ -101,8 +81,6 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         Box::pin(changed(&docker, Change::Create(made))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.start_container(name, None).await
     };
-    // Runs a probe in the server's container until it exits 0, every 200 ms within its `within`, failing on what it last wrote or on the
-    // container's last lines where it ended: the server's own probe, and the pooler's port tried with the server's `pg_isready`.
     let settled = async |ready: &Ready| -> Result<(), Error> {
         let (command, within) = match ready {
             Ready::Exec(probe) => (probe.exec.iter().cloned().collect::<Vec<_>>(), probe.within.as_ref().unsigned_abs()),

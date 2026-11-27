@@ -1,9 +1,3 @@
-//! Each daemon under the supervisor of its host, and the `tend` timer.
-//!
-//! The files each supervisor reads of a daemon, by path, with their bytes, the status each supervisor printed of a job, the plan of a host's
-//! daemons against the files and jobs a driver read (decision 235), and the files of the `tend` timer. What differs per supervisor is written
-//! by its own module: the property list of launchd and the unit of systemd.
-
 mod launchd;
 mod systemd;
 
@@ -22,11 +16,6 @@ use zirbana_types::{Name, Os, Ready, Refusal, Size, Start, Subject};
 
 use crate::folder::{Own, kept};
 
-/// One change of a host's daemons: its daemon's name, `zirbana.<backend>.<environment>.<name>`, the scope whose supervisor carries it out, and
-/// what it does (decisions 235, 405, 430, and 431).
-///
-/// A load, a reload, or a write copies its daemon's uploaded binary first, by its file in the engine's `daemons` folder and its source (decision
-/// 241), and a load or a reload ends once the probe it carries passes, before the next change starts (decision 225).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub name: String,
@@ -36,40 +25,23 @@ pub struct Change {
     pub ready: Option<Box<Ready>>,
 }
 
-/// What a change does, with every file its supervisor reads by path and its bytes, or every file it removes.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Write each file and load the job.
     Load(BTreeMap<PathBuf, Vec<u8>>),
-    /// Write each file and load the job again under them, with each file a supervisor reads at login or boot enabled and no other.
     Reload(BTreeMap<PathBuf, Vec<u8>>),
-    /// Write each file and leave the job unloaded.
     Write(BTreeMap<PathBuf, Vec<u8>>),
     Unchanged,
-    /// Unload the job and remove each file.
     Remove(BTreeSet<PathBuf>),
 }
 
-/// The status of a job, as `launchctl list <label>` (decision 233) or `systemctl show` (decision 421) printed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Loaded in no domain the reading reached.
     Unloaded,
-    Running {
-        pid: NonZero<u32>,
-    },
-    /// Its last run exited with this code.
-    Exited {
-        code: u8,
-    },
-    /// This signal ended its last run.
-    Signalled {
-        signal: NonZero<u8>,
-    },
+    Running { pid: NonZero<u32> },
+    Exited { code: u8 },
+    Signalled { signal: NonZero<u8> },
 }
 
-/// A reading of a supervisor's command that states no status, naming that command, `launchctl list <label>` or `systemctl show <unit>`, with its
-/// exit and output (decisions 233 and 421).
 #[derive(Debug, thiserror::Error)]
 #[error("`{command}` exited {exit} with no status of its job: {output}")]
 pub struct ParseStatusError {
@@ -78,13 +50,6 @@ pub struct ParseStatusError {
     output: String,
 }
 
-/// Every file a host's supervisor reads of a daemon named `prefix` and its id, by path, with its bytes (decisions 230, 239, and 405).
-///
-/// A daemon of `local` takes the prefix of its backend and environment, and a job of the engine's own [`OWN`] alone (decision 240). On a Mac it is
-/// its property list, in the folder of its scope or, for a `'manual'` daemon, in the engine's `daemons` folder, and on Linux its unit beside its
-/// environment file. Where the daemon states none they hold the `PATH` of decision 232, the engine's folder as its folder, and no user (decision
-/// 391). The program is its uploaded file in the engine's `daemons` folder where `binary` uploads one (decision 232), and as written otherwise,
-/// which [`located`] gives from `/`. A home that is no UTF-8 fails, since both files are text.
 pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let name = format!("{prefix}{}", daemon.id.name);
     let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path of the engine's folder is no UTF-8"));
@@ -108,10 +73,6 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
     })
 }
 
-/// The file a daemon's binary is uploaded to and the file it is copied from, where its `binary` uploads one (decisions 232, 241, and 420).
-///
-/// The first is its program's name in the engine's `daemons` folder of its scope, and the second the path `file(...)` states, which a relative
-/// path reads from the definition's folder, where the engine runs. A program from `/` names no upload, and runs as written.
 #[must_use]
 pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Option<(PathBuf, PathBuf)> {
     match (&daemon.command.program, &daemon.binary) {
@@ -120,9 +81,6 @@ pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Opti
     }
 }
 
-/// The `PATH` of decision 232, each supervisor's own search path.
-///
-/// A daemon that states none runs under it, and a driver finds an unqualified program along it, the first folder holding it first.
 #[must_use]
 pub const fn path(os: Os) -> &'static str {
     match os {
@@ -131,11 +89,6 @@ pub const fn path(os: Os) -> &'static str {
     }
 }
 
-/// Each daemon with the unqualified program its host holds written from `/` (decisions 232, 419, and 441).
-///
-/// `found` holds each such program the driver found along [`path`] for the scope of a daemon that names it, by that scope and its name, with its
-/// path. A program from `/` and one of an uploaded binary stay as written, and an unqualified one `found` lacks is refused as `Unresolved`,
-/// naming the daemon, the program, and `local`, beside every other refusal of the daemons.
 pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
     let (located, refused): (Vec<_>, Vec<_>) = daemons
         .into_iter()
@@ -150,23 +103,13 @@ pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, Strin
     NEVec::try_from_vec(refused).map_or(Ok(located), Err)
 }
 
-/// Whether `launchctl print-disabled <domain>` printed `label` as disabled.
-///
-/// Such an entry of launchd's database of overrides refuses the job's `bootstrap` until an `enable`, which writes an entry of its own that no
-/// command removes (section 08.2 row 01).
 #[must_use]
 pub fn disabled(printed: &str, label: &str) -> bool {
     printed.lines().any(|line| line.trim().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
 }
 
-/// The status of a job from what its supervisor printed and its exit, `name` being the label or the unit's daemon.
-///
-/// The reading is `launchctl list <label>` (decision 233) or `systemctl show <unit>` of `MainPID`, `ExecMainCode`, and `ExecMainStatus`
-/// (decision 421).
 pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, ParseStatusError> {
     let read = match os {
-        // Exit 113 is unloaded, a `PID` running, and a `LastExitStatus` a wait status of an exit code or a signal, any other exit, or an exit 0
-        // with neither key, stating none. A key of the job's own dictionary sits one tab in, and a key of a nested dictionary two or more.
         Os::Macos => {
             let value = |key: &str| output.lines().find_map(|line| line.strip_prefix('\t')?.strip_prefix(key)?.strip_prefix(" = ")?.strip_suffix(';'));
             match (exit, value(r#""PID""#).map(str::parse::<NonZero<u32>>), value(r#""LastExitStatus""#).map(str::parse::<u16>)) {
@@ -179,8 +122,6 @@ pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, Par
                 (0, Some(Err(ParseIntError { .. })), _) | (0, None, Some(Err(ParseIntError { .. })) | None) | (i32::MIN..=-1 | 1..=112 | 114..=i32::MAX, _, _) => None,
             }
         }
-        // A main process is running, code 0 with none is not loaded, code 1 an exit of `ExecMainStatus`, codes 2 and 3 a signal of it, and any
-        // other code, exit, or output states none.
         Os::Linux => {
             let value = |key: &str| output.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='));
             match (exit, value("MainPID").map(str::parse::<u32>), value("ExecMainCode").map(str::parse::<u8>), value("ExecMainStatus").map(str::parse::<u8>)) {
@@ -208,25 +149,7 @@ pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, Par
     })
 }
 
-/// The plan of the daemons named under `prefix` on a host: every removal, then each wanted daemon's change after those its `after` names.
-///
-/// Removals come in byte order of names, so a port a removal frees is free, and wanted daemons in byte order of names where no `after` orders
-/// them, so a unit `Wants=` names is written and started when its dependent loads (section 08.4 row 02, decision 225).
-///
-/// `held` holds each file the driver read with its bytes, a path under `home` being of user scope and any other of system scope, and `loaded`
-/// the status of each job under the prefix its scope's supervisor lists (decision 431). A name under the prefix that a held file carries, its first
-/// dot-free word after the prefix where that word is a `Name` (decision 240), or that `loaded` lists, is removed in each scope no wanted daemon of
-/// that name takes, with its held files there and on systemd the link its `[Install]` section makes.
-/// A held file of a wanted daemon's own scope at a path its files lack, as after a change of its start on a Mac, is removed with its job before
-/// its change (decision 430).
-///
-/// A wanted daemon's bytes differ where a file of `files` is absent from `held` or holds other bytes, and its job is loaded where its status is
-/// any but `Unloaded` and no removal of its own scope came before: a loaded job whose bytes differ is reloaded, an unloaded one loaded, and a
-/// manual one written and left unloaded (decisions 233, 235, and 405). Each change but `Unchanged` of a daemon whose binary is uploaded carries
-/// that upload, and a driver leaves a daemon's files out of `held` where its uploaded file differs from its source, so it reads as differing
-/// (decision 241). A load and a reload carry the daemon's probe (decision 225).
 pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], held: &BTreeMap<PathBuf, Vec<u8>>, loaded: &BTreeMap<(String, Scope), Status>) -> io::Result<Vec<Change>> {
-    // A word after the prefix that is no name carries no daemon's name (decision 240), and a name refuses nothing else.
     let under = |word: &str| match Name::try_new(word) {
         Ok(name) => Some(format!("{prefix}{name}")),
         Err(Refusal::Value { rule: _, found: _ } | Refusal::Duplicate { .. } | Refusal::Unresolved { .. } | Refusal::Unhonored { .. } | Refusal::Cycle { .. }) => None,
@@ -241,7 +164,6 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
         present
     });
     let mut waiting = wanted.iter().map(|daemon| Ok((format!("{prefix}{}", daemon.id.name), (daemon, files(os, prefix, daemon, home)?)))).collect::<io::Result<BTreeMap<_, _>>>()?;
-    // A scope no wanted daemon of the name takes loses every file and job there, and the wanted daemon's own scope each file its files lack.
     let mut plan = present
         .into_iter()
         .filter_map(|((name, scope), mut paths)| {
@@ -254,8 +176,6 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
         })
         .collect::<Vec<_>>();
     let cleared = plan.iter().filter(|change| waiting.get(&change.name).is_some_and(|(daemon, _)| daemon.scope == change.scope)).map(|change| change.name.clone()).collect::<BTreeSet<_>>();
-    // Each round takes every daemon whose `after` names none still waiting, and a round that frees none, as only a cycle the resolver refuses
-    // would, takes every one left.
     while !waiting.is_empty() {
         let free = waiting.iter().filter(|(_, (daemon, _))| daemon.after.iter().all(|before| waiting.values().all(|(other, _)| other.id.name != before.name)));
         let round = free.map(|(name, _)| name.clone()).collect::<Vec<_>>();
@@ -280,8 +200,6 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
     Ok(plan)
 }
 
-/// The folder of a host's supervisor files under a scope: `~/Library/LaunchAgents` or `/Library/LaunchDaemons` on a Mac, and
-/// `~/.config/systemd/user` or `/etc/systemd/system` on Linux (section 08.3 row 03).
 #[must_use]
 pub fn folder(os: Os, scope: Scope, home: &Path) -> PathBuf {
     match (os, scope) {
@@ -292,9 +210,6 @@ pub fn folder(os: Os, scope: Scope, home: &Path) -> PathBuf {
     }
 }
 
-/// The size in bytes a daemon's log rotates past, as its own supervisor file at `path` holds it: a key of a property list on a Mac and of a unit
-/// on Linux, which each module writes and reads by one name (decision 485). Any other file, as an environment file whose variable holds that
-/// key's text (decision 384), and one that holds none, as a timer's or one an engine before that decision wrote, gives none.
 #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
 pub(crate) fn limit(os: Os, path: &Path, bytes: &[u8]) -> Option<Size> {
     match (os, path.extension().and_then(OsStr::to_str)) {
@@ -304,8 +219,6 @@ pub(crate) fn limit(os: Os, path: &Path, bytes: &[u8]) -> Option<Size> {
     }
 }
 
-/// Whether a supervisor's file names `program` as its writer writes a program, which a sweep finds an own copy by: as XML text on a Mac
-/// (decision 230) and as the first word of `ExecStart=` on Linux (decision 384), a file that is no UTF-8 naming none.
 pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
     core::str::from_utf8(bytes).is_ok_and(|text| match os {
         Os::Macos => launchd::names(text, program),
@@ -313,23 +226,12 @@ pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
     })
 }
 
-/// The name of the `tend` timer of the engine's folder of a scope under `home`, its label on a Mac and its units' name on Linux.
-///
-/// It is `zirbana.tend.` and the first twelve hex digits of the SHA-256 of that folder's path, so two folders of one user each hold a timer of
-/// their own, which sweeps its own folder (decision 488, open row 195).
 #[must_use]
 pub fn tend(scope: Scope, home: &Path) -> String {
     let digest = Hash::hash(kept(scope, home, Own::Folder).as_os_str().as_encoded_bytes());
     own(&format!("tend.{}", hex::encode(&digest[..6])))
 }
 
-/// Every file of the `tend` timer of a host under a scope, by path, with its bytes (section 08.5, decisions 250 and 251).
-///
-/// Each runs the engine's own copy of `version` (decision 241) every 15 minutes with `tend --home <home>` under user scope and `tend --system`
-/// under system scope, which sweeps `/var/lib/zirbana` whatever the home, at low priority as Apple's own periodic sweep `com.apple.newsyslog`
-/// runs: on a Mac the job [`tend`] names at those minutes of each hour, loading in each domain of its scope as a daemon's property list does,
-/// and on Linux the timer of that name, which catches up a run missed while the host was off, and the service it starts, which runs once per
-/// start. A home of user scope that is no UTF-8 fails.
 pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let name = tend(scope, home);
     let unicode = |path: PathBuf, what: &str| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{what} is no UTF-8")));
@@ -345,14 +247,10 @@ pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTr
     })
 }
 
-/// The prefix of each job the engine writes, a job of its own taking it alone, with no backend and no environment (decisions 209, 240, and 250).
 pub const OWN: &str = "zirbana.";
 
-/// The name of a job of the engine's own, `zirbana.<word>`: the guest's agent's `zirbana.lima` and the word [`tend`] gives a timer, which
-/// [`files`] gives a daemon named under [`OWN`].
 #[must_use]
 pub fn own(word: &str) -> String { format!("{OWN}{word}") }
 
-/// The prefix of each daemon's name of an environment of a backend, `zirbana.<backend>.<environment>.` (section 08.4).
 #[must_use]
 pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }

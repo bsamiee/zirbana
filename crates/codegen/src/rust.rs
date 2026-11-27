@@ -1,11 +1,3 @@
-//! The module an app on the `rust` base reads its resources through, `backend/mod.rs` (decisions 344, 472, and 499).
-//!
-//! It holds, from `std` alone, one record per category its app requests, a queue's and a stream's store typed by the word of its member (decision
-//! 376), `Resources` over them, `resources()`, which reads every variable at its call and fails once naming each one missing or malformed (decision
-//! 297), each record's `read` over any lookup of a property's name, which a fixture answers (decision 503), and `fixtures`, each share's request in
-//! its document form (decision 296). A variable that is no UTF-8 is refused by name, as an unset one is. Each record holding a password, a URL, a
-//! key, or a secret writes its `Debug` by hand, leaving that field out (decision 500).
-
 use core::fmt;
 use std::collections::BTreeSet;
 
@@ -17,7 +9,6 @@ use zirbana_catalog::Category;
 
 use crate::{App, Need, Read, Valued, header, records, valued};
 
-/// A field of a record: its doc comment, its name, its type, how `of` builds it, and whether a printed record hides it.
 struct Field {
     doc: String,
     name: String,
@@ -26,9 +17,6 @@ struct Field {
     hidden: bool,
 }
 
-/// The record of a category, by its name in upper camel case, from `need`, one of its needs: each field by its property in snake case, a port a
-/// `NonZero<u16>`, a store the word of its member, and `tls` a `bool`, then a bucket's path-style addressing as a literal (decision 502), its
-/// `read` over any lookup, `of`, which `resources()` and `read` build it by, and its `Debug`, written by hand where it hides a field.
 fn record(name: &str, need: &Need) -> rust::Tokens {
     let read = valued(need).map(|Valued { property, variable: _, read, hidden }| {
         let named = quoted(property.to_string());
@@ -86,11 +74,6 @@ fn record(name: &str, need: &Need) -> rust::Tokens {
     }
 }
 
-/// The module of `app`, byte for byte: its header, each word type a record reads, each record, `Resources`, `resources()`, `Unset`, the lookup
-/// that keeps each fault, and `fixtures`.
-///
-/// # Errors
-/// `genco`'s, where it refuses the tokens as a stream it cannot format.
 pub fn written(app: &App) -> Result<String, fmt::Error> {
     const UNSET: &str = "impl fmt::Debug for Unset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -105,7 +88,6 @@ struct Read<L> {
     lookup: L,
     faults: Vec<String>,
 }";
-    // The lookup's helpers, each written where a field reads it, so the file holds no code it never runs.
     const HELD: &str = r#"fn held(&mut self, name: &str) -> Option<String> {
         match (self.lookup)(name) {
             Ok(held) => Some(held),
@@ -153,7 +135,6 @@ struct Read<L> {
     let name = &app.name;
     let needs = app.needs.iter().map(|(key, need)| {
         let typed = AsUpperCamelCase(need.category.to_string()).to_string();
-        // Every variable of a need is its key's own followed by its property (decision 331), so the key's own reads off any of them.
         let prefix = need.variables.first().and_then(|(property, variable)| variable.strip_suffix(&property.to_string()));
         let built = prefix.map_or_else(|| quote!($(&typed)::of(&mut read, "")), |prefix| quote!($(&typed)::of(&mut read, $(quoted(prefix)))));
         Field { doc: format!("/// Key `{key}` of `needs`."), name: AsSnakeCase(key.as_ref()).to_string(), typed: quote!($typed), built, hidden: false }
@@ -188,8 +169,6 @@ struct Read<L> {
     let imports = if ported { "use std::{env, error, fmt, num::NonZero};" } else { "use std::{env, error, fmt};" };
     let fixtures = app.needs.iter().map(|(key, need)| {
         let text = need.request.to_string();
-        // The fewest hashes of a raw string that holds the text, one past the longest run after a quote, as `clippy::needless_raw_string_hashes`
-        // asks of an app.
         let hashes = "#".repeat(text.split('"').skip(1).map(|after| after.len() - after.trim_start_matches('#').len()).max().unwrap_or_default() + 1);
         quote! {
             $(format!("/// Key `{key}` of `needs`."))

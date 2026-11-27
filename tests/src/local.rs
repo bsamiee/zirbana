@@ -1,5 +1,3 @@
-//! Shapes of `local`: what a writer states for this computer decodes into the model unchanged, and what a document alone breaks is refused by its subject.
-
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,16 +80,12 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
     Ok(())
 }
 
-/// A document whose `local` holds these fields.
 fn with_local(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#) }
 
-/// A document whose one daemon of `local` states this `keep`.
 fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{keep}}}]}}"#)) }
 
-/// `local` of a document whose `local` holds these fields, decoded.
 fn local(fields: &str) -> Result<Option<Local>, DocumentError> { golden(&with_local(fields)).map(|document| document.local) }
 
-/// `keep` of a daemon that states this one, decoded.
 fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(keep)).map(|document| document.local.and_then(|local| local.daemons.into_iter().next()).map(|daemon| daemon.keep)) }
 
 #[rstest]
@@ -124,9 +118,7 @@ fn kept(keep: &str) -> Result<Option<Keep>, DocumentError> { golden(&with_keep(k
 #[case::scope_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":{"system":null}}]}"#, "local.daemons[0].scope")]
 #[case::binary_present_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"present":null}}]}"#, "local.daemons[0].binary.present")]
 #[case::binary_file_as_a_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"file"}]}"#, "local.daemons[0].binary")]
-// A daemon is after another once (open row [39] of `STANDARD.md` section 08).
 #[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after")]
-// A program holding `/` that does not begin with it is refused at its own item, and an argument at its own (DESIGN [383], [441]).
 #[case::program_from_a_folder_inside(r#"{"daemons":[{"id":"daemon:sync","command":["bin/sync","a"]}]}"#, "local.daemons[0].command[0]")]
 #[case::argument_that_is_no_text(r#"{"daemons":[{"id":"daemon:sync","command":["sync",5]}]}"#, "local.daemons[0].command[1]")]
 #[case::command_as_text(r#"{"daemons":[{"id":"daemon:sync","command":"sync"}]}"#, "local.daemons[0].command")]
@@ -215,8 +207,6 @@ fn time_reads_as_jiff_reads_it(#[case] text: &str, #[case] want: SignedDuration)
     Ok(())
 }
 
-/// A time reaches Docker, launchd, and systemd in whole seconds, rounded up (decision 220). The largest time sums jiff's largest count of each unit
-/// below a month: 631,106,985,600 seconds of weeks, six times 631,107,417,600 of days to microseconds, and 9,223,372,036.854775807 of nanoseconds.
 #[rstest]
 #[case::whole_second("1s", 1)]
 #[case::a_nanosecond_past_a_second("1s 1ns", 2)]
@@ -333,7 +323,6 @@ fn daemon_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::erro
 fn daemon_command_decodes_into_its_program_and_its_arguments(#[case] command: &str, #[case] want: CommandLine) -> Result<(), DocumentError> {
     let fields = format!(r#"{{"daemons":[{{"id":"daemon:sync","command":{command}}}]}}"#);
     let got = local(&fields)?.and_then(|local| local.daemons.into_iter().next()).map(|daemon| daemon.command);
-    // DESIGN [441]: an argument holding `/` is kept as written, since the rule reads the program alone.
     assert_eq!(got, Some(want), "command: {command}");
     Ok(())
 }
@@ -416,10 +405,6 @@ fn bare_program_other_than_its_uploaded_files_name_is_refused(#[case] command: &
     Ok(())
 }
 
-/// `local` nearest each of its rules, breaking none: a container whose lifetime admits its restart, ephemeral and restarting `never` or left
-/// unstated, stable and expiring and restarting `always`, a container and a daemon of one name, a diamond of `after` with no cycle, and a program
-/// its upload admits, a bare program of its uploaded file's name, from a path or that name alone, and a program from the root beside an upload,
-/// which no name binds (DESIGN [112], [383], and 08.3 row 01).
 #[test]
 fn local_nearest_each_rule_is_kept() {
     let fields = r#"{
@@ -438,8 +423,6 @@ fn local_nearest_each_rule_is_kept() {
     assert_refusals(&with_local(fields), checked, &[], "no rule broken");
 }
 
-/// Each rule is broken past the first row that could break it: a container restarts after another, two daemons are each stated twice, and each
-/// of them starts after one `local` does not declare, from its first row alone.
 #[test]
 fn every_broken_rule_is_reported_together() -> Result<(), Refusal> {
     let fields = r#"{

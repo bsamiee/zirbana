@@ -1,11 +1,3 @@
-//! `zirbana plan [environment]`: what an apply of an environment would change, printed as text or as JSON, with nothing changed (decisions 424,
-//! 425, and 490).
-//!
-//! Of `local`, the engine runs the definition, resolves `local`, sees what it installs of itself and what its guest needs on a Mac, and plans
-//! its containers on Docker and its daemons under the supervisor against what each holds. Of a named environment, it places that environment,
-//! refuses each secret it wants that its backend's store lacks, and prints what runs on which machine, since no driver reaches a machine before
-//! the machine step. The steps `apply` shares sit here, since an apply is this plan carried out.
-
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -38,12 +30,6 @@ use zirbana_types::{Form, Name, Os, Subject};
 use super::emit::emitted;
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
-/// Plans an environment and prints the plan.
-///
-/// A named environment is refused each secret it wants that its backend's store lacks, by name, read where it wants one from the config named for
-/// the environment of the Doppler project named for the backend, where its `forms` or the backend's name `doppler.project`, with `token`
-/// (decisions 191, 192, and 622, `SHAPE.md` section 03.6), and a store on R2, the bucket `<backend>-state`, that holds no lock of a unit is refused by
-/// name (decisions 548 and 620).
 pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&SecretString>) -> Result<(), EngineError> {
     let (written, document) = emitted()?;
     let bound = processors()?;
@@ -58,7 +44,6 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
             (BTreeMap::new(), Subject::Backend)
         };
         secrets::unheld(wanted, &held, &within).map_err(|refusals| written.refused(refusals))?;
-        // The backend's store on R2 holds a lock of a unit, or is refused by name (decision 548).
         if document.forms.contains(&Form::Cloudflare)
             && let Some(api) = held.get(cloudflare::TOKEN)
         {
@@ -72,14 +57,11 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
             let found = supervisor::found(On::Here, path(SYSTEM), &stated).await?;
             let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
             let guest = needed(&document, host, !containers.is_empty()).await?;
-            // Docker answers where the guest runs, or on Linux where its socket is, since a plan installs and starts nothing, and a backend of no
-            // container plans nothing on a Docker that does not answer, which `apply` then leaves as it is (decision 208).
             let answers = match SYSTEM {
                 Os::Macos => matches!(guest, Some(Guest::Made { running: true, edits: _ })),
                 Os::Linux => fs_err::tokio::try_exists(endpoint(SYSTEM, &folder(host))).await?,
             };
             let docker = if answers { Some(docker(host).await?) } else { None };
-            // Each container a planned restart of a running guest stops, named before `apply` stops it (decision 515).
             let restarted = match (&guest, &docker) {
                 (Some(Guest::Made { running: true, edits: Some(_) }), Some(docker)) => guest::running(docker).await?,
                 (Some(Guest::Make | Guest::Made { running: _, edits: _ }) | None, _) => Vec::new(),
@@ -97,8 +79,6 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
     crate::printed("the plan", text.as_bytes())
 }
 
-/// The named environment of the document a command names, none for `local`, and a refusal naming every environment it holds where it holds none
-/// of that name.
 pub(crate) fn named<'document>(document: &'document Document, environment: &Name) -> Result<Option<&'document Environment>, EngineError> {
     match environment.as_ref() {
         "local" => Ok(None),
@@ -111,12 +91,8 @@ pub(crate) fn named<'document>(document: &'document Document, environment: &Name
     }
 }
 
-/// The engine's folder of user scope (decision 205).
 pub(crate) fn folder(host: &Host) -> PathBuf { kept(Scope::User, &host.home.home, Own::Folder) }
 
-/// What the engine's guest needs on a Mac for the size `docker` of `local` states and the release the engine pins, for a command that `needs`
-/// Docker or not and the user's home read through its links, and none on Linux or where the command leaves the guest as it is (decisions 205,
-/// 208, 210, and 429).
 pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, EngineError> {
     if matches!(SYSTEM, Os::Linux) {
         return Ok(None);
@@ -126,9 +102,6 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
     Ok(zirbana_planner::guest::guest(&document.local.as_ref().map_or_default(|local| local.docker), &home, listed.as_deref(), needs)?)
 }
 
-/// Docker of this computer: the guest's on a Mac, and the system's daemon on Linux, installed where absent, which runs this command again in its
-/// place under group `docker`, with every argument it was given after the engine and its home and `PATH` after them, which replace any it was
-/// given, where its socket refuses this process (decisions 203, 204, and 396).
 pub(crate) async fn docker(host: &Host) -> Result<Docker, EngineError> {
     let socket = endpoint(SYSTEM, &folder(host));
     #[expect(clippy::disallowed_methods, reason = "A run again under `sg` takes every argument as this process was given it, which no parser writes back")]
@@ -141,8 +114,6 @@ pub(crate) async fn docker(host: &Host) -> Result<Docker, EngineError> {
     Ok(reached(&socket).map_err(DriverError::from)?)
 }
 
-/// The steps that bring a backend's containers on Docker to those resolved and to its development `parts`, each image's digest read and each
-/// expiring container's deadline carried at this instant, at most `bound` digests read at once (decisions 217, 226, 432, and 460).
 pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Container<Keep>], parts: &[Machine<Wanted>], bound: NonZero<usize>) -> Result<Steps, EngineError> {
     let (held, networks, listed, volumes) = observed(docker, backend).await?;
     let now = Timestamp::now();
@@ -157,8 +128,6 @@ pub(crate) async fn steps(docker: &Docker, backend: &Name, containers: &[Contain
     planned(&project(backend), &wanted, parts, &held, &networks, &listed, &volumes).map_err(EngineError::Held)
 }
 
-/// What `apply` of `local` installs of this engine under the user's home, against the copy and the timer's files this computer holds and whether
-/// its supervisor loaded the timer (decision 488).
 pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let home = &host.home.home;
@@ -170,9 +139,6 @@ pub(crate) async fn install(host: &Host) -> Result<Install, EngineError> {
     Ok(installed(VERSION, differs, Scope::User, name, files, &held, loaded))
 }
 
-/// The changes that bring a backend's daemons of `local` under this computer's supervisor to those resolved, each program from `/` as [`located`]
-/// gives it, from the files and jobs it holds (decision 235), and on a Mac the change of the guest's agent, wanted where `docker` of `local`
-/// states `start: 'login'` (decision 209).
 pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daemons: &[Daemon<Keep, Scope>]) -> Result<Vec<Change>, EngineError> {
     let render = |source| EngineError::Io { operation: Operation::Render, source };
     let (held, loaded) = supervisor::observed(On::Here, SYSTEM, &host.home.home, &document.backend, local, daemons).await?;

@@ -1,12 +1,3 @@
-//! Renewal of an expiring container's deadline by traffic on real Docker: the landed apply creates the container with its deadline as the label
-//! `zirbana.deadline` and a recreate keeps that label, a first sweep records the label's deadline and the bytes received, pings past 16 KiB renew
-//! the deadline, and one ping below that renews nothing, each written by rename to the container's deadline file (decisions 226 to 228).
-//!
-//! Docker of this computer is the daemon of the `docker` program's current context, a Lima guest's on a Mac. The backend is `zirbana-trial-renew`, so
-//! its container is `zirbana.zirbana-trial-renew.local.search` on the network `zirbana.zirbana-trial-renew.local`, and traffic comes from the
-//! container `zirbana-trial-renew-ping`, which pings `search` on that network. The case removes each of them before it asserts, and its deadline file
-//! sits under a temporary home. Each sweep is given an instant past the creation, since a renewal moves a deadline only by more than 5% of its time.
-
 use core::error::Error;
 use core::num::NonZero;
 use std::io;
@@ -28,7 +19,6 @@ use zirbana_types::{Os, Refusal};
 
 use crate::support::socket;
 
-/// What the case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Unrenewed {
     #[error(transparent)]
@@ -60,9 +50,7 @@ enum Unrenewed {
 #[tokio::test]
 async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and_traffic_below_it_renews_nothing() -> Result<(), Box<dyn Error>> {
     const NAME: &str = "zirbana.zirbana-trial-renew.local.search";
-    // An image pinned by digest, which `plan` reads with no registry and which holds `sleep` and `ping`.
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    // Runs the `docker` program, its errors written where the case's are, returning what it printed, and failing where it exits other than 0.
     let cli = async |arguments: &[&str]| {
         let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
         output.status.exit_ok().map_err(io::Error::other)?;
@@ -71,12 +59,10 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
     let (docker, home) = (reached(&socket().await?)?, tempfile::tempdir()?);
     let file = kept(Scope::User, home.path(), Own::Deadline { name: NAME });
     let created = Timestamp::from_second(Timestamp::now().as_second())?;
-    // The container `search` of backend `zirbana-trial-renew`, expiring an hour after it is made and renewed by traffic, with these variables.
     let local = |env: &str| {
         let container = format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"env":{{{env}}},"lifetime":{{"expiring":{{"time":"1h","renew":"activity"}}}}}}"#);
         decoded(format!(r#"{{"schema":"{}","backend":"zirbana-trial-renew","local":{{"containers":[{container}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())
     };
-    // Applies a document's `local` at `now`, each expiring container carrying the deadline Docker holds for it or one from `now` (decision 226).
     let apply = async |document: &Document, now: Timestamp| {
         let system = cfg_select! {
             target_os = "macos" => Os::Macos,
@@ -92,18 +78,14 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let steps = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unrenewed::Held)?;
         applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
     };
-    // The `zirbana.deadline` label of the container `search`.
     let labelled = async || {
         let labels = docker.inspect_container(NAME, None).await?.config.and_then(|config| config.labels).unwrap_or_default();
         Ok::<_, Unrenewed>(labels.get("zirbana.deadline").ok_or(Unrenewed::Unlabelled)?.parse::<Timestamp>()?)
     };
-    // `count` packets of `size` bytes from a container on the project's network to `search`.
     let pinged = async |count: &str, size: &str| {
         cli(&["run", "--rm", "--name", "zirbana-trial-renew-ping", "--network", "zirbana.zirbana-trial-renew.local", BASE, "ping", "-c", count, "-s", size, "-i", "0.2", "search"]).await
     };
-    // The record the deadline file holds.
     let recorded = async || Ok::<Record, Unrenewed>(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&fs_err::tokio::read(&file).await?))?);
-    // Removes every container and network of the project by its label, each container named under it, and the pinging container.
     let cleared = async || {
         let label = "label=zirbana.project=zirbana-trial-renew.local";
         let filters = [label, "name=^/zirbana\\.zirbana-trial-renew\\.local\\.", "name=^/zirbana-trial-renew-ping$"];
@@ -111,7 +93,6 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         for filter in filters {
             containers.extend(cli(&["ps", "--all", "--quiet", "--filter", filter]).await?.split_whitespace().map(str::to_owned));
         }
-        // A container of the project is listed by both of its filters.
         containers.sort_unstable();
         containers.dedup();
         if !containers.is_empty() {
@@ -128,7 +109,6 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
     let run = Box::pin(async {
         apply(&local("")?, created).await?;
         let made = labelled().await?;
-        // A changed variable recreates the container ten minutes on (decision 213).
         apply(&local(r#""EXTRA":"1""#)?, created.checked_add(10.minutes())?).await?;
         let relabelled = labelled().await?;
         let (_, _, listed, _) = observed(&docker, &local("")?.backend).await?;

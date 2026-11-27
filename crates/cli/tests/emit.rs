@@ -1,6 +1,3 @@
-//! `zirbana emit`, run as the built binary: the document a definition in TypeScript or Python declares, printed on stdout, and each failure told apart by
-//! exit status and stderr.
-
 #![feature(iterator_try_collect, try_blocks)]
 
 use core::iter;
@@ -22,21 +19,17 @@ use tempfile::TempDir;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools" };"#;
 const REFUSED: &str = r#"export default { schema: "<version>", backend: "Tools" };"#;
-/// A document longer than the buffers of stdout and of a pipe, so its print reaches the reader before any flush.
 const LONG_DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools", local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(200000)] }] } };"#;
 const FAILED: &str = "definition `backend.ts` failed: ";
 const FAILED_PYTHON: &str = "definition `backend.py` failed: ";
 const UNDECLARED: &str = "`backend.ts` declares no backend: it has no default export, or one JSON cannot hold";
 
-/// Fresh directory holding these files, each `<version>` written as the engine's, removed when dropped.
 fn folder(files: &[(&str, &str)]) -> io::Result<TempDir> {
     let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     files.iter().try_for_each(|(file, text)| fs_err::write(root.path().join(file), text.replace("<version>", VERSION)))?;
     Ok(root)
 }
 
-/// `PATH` holding the repository's Python environment first, as `uv run` puts it, so `python3` imports `zirbana`, then the caller's own, where Node and
-/// the repository's `node_modules` are found.
 #[expect(clippy::disallowed_methods, reason = "The child's `PATH` extends the test's own, which no argument of a test harness parses")]
 fn path() -> io::Result<OsString> {
     let python = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/bin"))?;
@@ -44,20 +37,17 @@ fn path() -> io::Result<OsString> {
     env::join_paths(iter::once(python).chain(caller.iter().flat_map(env::split_paths))).map_err(io::Error::other)
 }
 
-/// The engine run in `root` with `arguments` under [`path`].
 fn engine(root: &Path, arguments: &[&str]) -> io::Result<Command> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
     command.args(arguments).current_dir(root).env("PATH", path()?);
     Ok(command)
 }
 
-/// Exit status and stderr of `output`, beside its stdout as one JSON document, `None` where it is none.
 #[expect(clippy::disallowed_methods, reason = "Any JSON decodes into a `Value`, so its decode fails only at a line and column, with no field path to name")]
 fn printed(output: &Output) -> (Result<ExitCode, TryFromExitStatusError>, String, Option<Value>) {
     (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), serde_json::from_slice(&output.stdout).ok())
 }
 
-/// Asserts that `stream` names each of `parts` after the one before it.
 #[track_caller]
 fn assert_named_in_order(stream: &str, parts: &[&str]) {
     let mut rest = stream;
@@ -70,7 +60,6 @@ fn assert_named_in_order(stream: &str, parts: &[&str]) {
 fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let cases = fs_err::read_dir(&fixtures)?.map(|entry| entry.and_then(|entry| entry.file_type().map(|kind| kind.is_dir().then(|| entry.path())))).try_collect::<Vec<_>>()?;
-    // Every run starts before the first is read, so the runs overlap as the cases of a table would, and each folder lives until its run is read.
     let started = cases
         .into_iter()
         .flatten()
@@ -126,7 +115,6 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_writes_and_warning
         (Ok(ExitCode::Ok), document.replace("<version>", VERSION).into()),
         "status, and stdout the document alone, in the key order its runner wrote, which neither sorted keys nor the fields of `Document` follow: {stderr}"
     );
-    // Writes through a buffer and around it reach stderr in no order a runtime states.
     assert_eq!(named.iter().copied().filter(|part| stderr.contains(part)).collect::<Vec<_>>(), named, "the parts stderr names: {stderr}");
     Ok(())
 }
@@ -218,9 +206,6 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     ExitCode::Config,
     &["definition `backend.ts` ended before its document was written"],
 )]
-// Two ways Node can still cut short what a definition writes, which open row 156 of `docs/STANDARD.md` holds: each fails with no document, and what reaches
-// stderr past the engine's own sentence is not stated, since Node drops what a pipe still holds when it exits on an uncaught throw or with a handle of the
-// definition's own still writing.
 #[case::throwing_from_a_timer_after_its_module_evaluated(
     &[("backend.ts", r#"setTimeout(() => { throw new Error("broke after its module evaluated"); }, 10); export default { schema: "<version>", backend: "tools" };"#)],
     ExitCode::Config,
@@ -279,8 +264,6 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     ExitCode::DataErr,
     &["refuses, written at part.ts:2: local.daemons[0].id: "],
 )]
-// A frame of code `new Function` compiled names no file, and one of a `vm` context names the file its caller gave, which is no path: the writer's call is
-// the first frame past each.
 #[case::field_of_a_record_built_by_a_function_of_no_file(
     &[("backend.ts", "import { backend } from \"zirbana\";\nexport default new Function(\"backend\", \"return backend('Tools');\")(backend);\n")],
     ExitCode::DataErr,
@@ -291,7 +274,6 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     ExitCode::DataErr,
     &["refuses, written at backend.ts:3: backend: "],
 )]
-// A rule across records names the record that repeats the subject of its first refusal.
 #[case::rule_across_records_of_builders(
     &[("backend.ts", concat!(
         "import { backend, daemon } from \"zirbana\";\nconst first = daemon(\"api\", { command: [\"a\"] });\n",
@@ -411,8 +393,6 @@ fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&s
     Ok(())
 }
 
-/// What a run leaves on disk once it ends: no file in the temporary folder, where the folder the engine named in `ZIRBANA_OUTDIR` was made, with whatever the
-/// definition wrote into it, and in the definition's folder no file beside its own, where Python writes the bytecode of each module it imports.
 #[rstest]
 #[case::document(&[("backend.ts", DOCUMENT)], ExitCode::Ok)]
 #[case::python_document_from_a_module_of_its_own(
@@ -464,14 +444,11 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
     Ok(())
 }
 
-/// A runtime on `PATH` that cannot start, or one that writes the document itself in place of the runner, under a `PATH` of the folder alone.
 #[rstest]
 #[case::node_absent_from_path("backend.ts", &[], ExitCode::Unavailable, &["could not start node: "])]
 #[case::node_not_executable("backend.ts", &[("node", "#!/bin/sh\n", 0o644)], ExitCode::Unavailable, &["could not start node: "])]
 #[case::python_absent_from_path("backend.py", &[], ExitCode::Unavailable, &["could not start python3: "])]
 #[case::python_not_executable("backend.py", &[("python3", "#!/bin/sh\n", 0o644)], ExitCode::Unavailable, &["could not start python3: "])]
-// A runtime that writes no map of where its records were written, or one no list of sites spells whole, gets the refusal's sentence alone
-// (`ARCHITECTURE.md` section 04.2).
 #[case::runtime_writing_no_map(
     "backend.ts",
     &[("node", "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n", 0o755)],
@@ -517,7 +494,6 @@ fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[ca
     Ok(())
 }
 
-/// The runner of each language, run by hand with no folder or no definition named, ends before it reads the definition, naming what it lacks.
 #[rstest]
 #[case::typescript_with_no_folder("node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#, "backend.ts"], &[], "ZIRBANA_OUTDIR names no folder")]
 #[case::python_with_no_folder("python3", &["-m", "zirbana.definition", "backend.py"], &[], "ZIRBANA_OUTDIR names no folder")]
@@ -531,7 +507,6 @@ fn runner_run_by_hand_ends_naming_what_it_lacks(#[case] program: &str, #[case] a
     Ok(())
 }
 
-/// A definition reading stdin reads its end at once, where the engine's own stdin holds bytes (decision 517).
 #[test]
 fn definition_reading_stdin_reads_none_of_the_engines() -> io::Result<()> {
     let root = folder(&[("input", "held"), ("backend.ts", r#"import { readFileSync } from "node:fs"; export default { schema: "<version>", backend: readFileSync(0, "utf8") || "tools" };"#)])?;
@@ -540,8 +515,6 @@ fn definition_reading_stdin_reads_none_of_the_engines() -> io::Result<()> {
     Ok(())
 }
 
-/// A caller's `PYTHONINSPECT`, which reports the runner's own exit after a throw, leaves the report of a failing definition as `python backend.py` prints
-/// it (decision 518).
 #[test]
 fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Result<()> {
     let root = folder(&[("backend.py", "raise RuntimeError(\"definition broke\")\n")])?;
@@ -621,13 +594,9 @@ fn arguments_outside_a_command_exit_usage_and_print_it_on_stderr(#[case] argumen
 
 // --- [RESOURCES]
 
-/// A backend of one TypeScript app with a database, a secret, and a plain setting, its folder `apps/shop` (`SHAPE.md` section 03.3).
 const SHOP: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:shop", source: { node: { folder: "./apps/shop" } },
     needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
 
-/// `SHAPE.md` sections 04 and 05.1, decision 471: a command that starts from the definition writes each app's file where the app's configs place
-/// it, in a folder that ignores itself, readable as a file `fs::write` makes is, naming one variable per property of each need and one per setting;
-/// a second run writes nothing, and a run after the file changed writes it again (`SHAPE.md` section 05.1: stale until the next command).
 #[test]
 fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_place_it() -> io::Result<()> {
     let root = folder(&[("backend.ts", SHOP)])?;
@@ -638,7 +607,6 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     let within = root.path().join("apps/shop/src/zirbana");
     assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
     let file = fs_err::read_to_string(within.join("resources.ts"))?;
-    // Each property of a `postgres` request and each setting, as SHAPE 05.1 names its variable, and the request in its document form.
     let named = [
         "ZIRBANA_DB_HOST",
         "ZIRBANA_DB_PORT",
@@ -655,7 +623,6 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
     assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
     assert!(file.contains(r#"{"postgres":{"extensions":["vector"]}}"#), "decision 471: the request of `db` in its document form, which a fixture takes, in {file}");
-    // A file the process writes as any program does, whose mode the umask alone narrows.
     fs_err::write(root.path().join("probe"), "")?;
     let mode = |path: &Path| fs_err::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777);
     assert_eq!(mode(&within.join("resources.ts"))?, mode(&root.path().join("probe"))?, "the file reads for every user a file `fs::write` makes reads for");
@@ -670,8 +637,6 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     Ok(())
 }
 
-/// A config the writer cannot place the file under ends the command as a refused input, naming the app and the config (decision 344), and an app
-/// whose folder this directory lacks takes no file and stops no command.
 #[rstest]
 #[case::config_extending_a_package(Some(r#"{ "extends": "@tsconfig/node26/tsconfig.json" }"#), ExitCode::DataErr, &["app `shop`", "@tsconfig/node26/tsconfig.json"])]
 #[case::no_folder_of_the_app(None, ExitCode::Ok, &[])]
@@ -689,13 +654,9 @@ fn app_file_is_refused_by_its_config_and_left_out_with_no_folder(#[case] config:
     Ok(())
 }
 
-/// A backend of one .NET app with a database, a secret, and a plain setting, its project file `apps/api/Api.csproj` (`SHAPE.md` section 03.3).
 const API: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:api", source: { dotnet: { project: "./apps/api/Api.csproj" } },
     needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
 
-/// `SHAPE.md` section 05.1, decisions 295 and 346: a command that starts from the definition writes the C# file beside the app's project file, in a
-/// folder that ignores itself, in the namespace of the project, naming one variable per property of each need and one per setting, and a second run
-/// writes nothing.
 #[test]
 fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_file() -> io::Result<()> {
     let root = folder(&[("backend.ts", API)])?;
@@ -730,8 +691,6 @@ fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_fil
     Ok(())
 }
 
-/// A key one language's file of an app cannot spell, a member C#'s `Resources` declares already, ends the command as a refused document, naming it,
-/// whatever the app's language, and an app whose project file this directory lacks, or whose project is F#'s, takes no file and stops no command.
 #[rstest]
 #[case::key_one_language_spells_no_field_by("load", Some("apps/api/Api.csproj"), ExitCode::DataErr, &["`load` is not a key"])]
 #[case::no_project_file("logLevel", None, ExitCode::Ok, &[])]
@@ -750,13 +709,9 @@ fn dotnet_app_file_is_refused_by_a_key_and_left_out_with_no_csharp_project(#[cas
     Ok(())
 }
 
-/// A backend of one Python app with a database, a queue, a secret, and a plain setting, its folder `apps/ingest` (`SHAPE.md` section 03.3).
 const INGEST: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:ingest", source: { python: { folder: "./apps/ingest" } },
     needs: { db: { postgres: { extensions: ["vector"] } }, jobs: "queue" }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
 
-/// `SHAPE.md` sections 05.1 and 07.2, decisions 344 and 497: a command that starts from the definition writes the Python file inside the package
-/// the app's `pyproject.toml` names, under `src` where `uv init --package` puts it and at the app's root where `uv init --app` leaves none, in a
-/// folder that ignores itself, and app code imports it as `<package>.zirbana` and reads each value with no secret in its printed form.
 #[rstest]
 #[case::package_under_src(&["apps/ingest/src/ingest/__init__.py"], "apps/ingest/src")]
 #[case::app_with_no_package(&[], "apps/ingest")]
@@ -797,7 +752,6 @@ fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[ca
     Ok(())
 }
 
-/// A `pyproject.toml` the writer cannot place the file by ends the command as a refused input, naming the app and that file (decision 344).
 #[rstest]
 #[case::no_project_file(None)]
 #[case::project_with_no_name(Some("[project]\nversion = \"0.1.0\"\n"))]
@@ -813,12 +767,9 @@ fn python_app_file_is_refused_by_its_project_file(#[case] pyproject: Option<&str
     Ok(())
 }
 
-/// A backend of one Rust app with a database, a secret, and a plain setting, its folder `apps/tiler`, its source stating the binary `bin` where
-/// `<bin>` is replaced (`SHAPE.md` section 03.3).
 const TILER: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:tiler", source: { rust: { folder: "./apps/tiler"<bin> } },
     needs: { db: { postgres: { extensions: ["vector"] } } }, settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#;
 
-/// The manifest of package `tiler`, a workspace of its own, under the lints decision 499 names an app's module passing, beside `<more>`.
 const MANIFEST: &str = r#"[workspace]
 
 [package]
@@ -836,7 +787,6 @@ nursery = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 "#;
 
-/// Writes each of `files`, a path under `folder` and its text, with each folder it sits in.
 fn laid<'file>(folder: &Path, files: impl IntoIterator<Item = (&'file str, &'file str)>) -> io::Result<()> {
     files.into_iter().try_for_each(|(file, text)| {
         let path = folder.join(file);
@@ -845,7 +795,6 @@ fn laid<'file>(folder: &Path, files: impl IntoIterator<Item = (&'file str, &'fil
     })
 }
 
-/// A definition of app `tiler` in a fresh directory, beside each of `files` under `apps/tiler`, its manifest stating `more`.
 fn tiler(bin: Option<&str>, more: &str, files: &[(&str, &str)]) -> io::Result<TempDir> {
     let stated = match bin {
         Some(bin) => TILER.replace("<bin>", &format!(r#", bin: "{bin}""#)),
@@ -857,10 +806,6 @@ fn tiler(bin: Option<&str>, more: &str, files: &[(&str, &str)]) -> io::Result<Te
     Ok(root)
 }
 
-/// `SHAPE.md` section 05.1, decisions 344, 347, and 499: a command that starts from the definition writes `backend/mod.rs` beside the root of the app's
-/// library, in a folder that ignores itself, which the app's binary and its integration tests reach, and which passes `cargo fmt --check` under
-/// `#[rustfmt::skip]` and `clippy` under `-D warnings`, `missing_docs`, `pedantic`, and `nursery` on Rust's newest stable release, its binary failing at
-/// its first line, naming every variable unset and one that is no UTF-8, as `main` prints `Unset`.
 #[test]
 fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root() -> io::Result<()> {
     let files = [
@@ -874,7 +819,6 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
     let within = root.path().join("apps/tiler/src/backend");
     assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
     let module = fs_err::read_to_string(within.join("mod.rs"))?;
-    // `cargo` of Rust's newest stable release in the app, as a consumer's app builds, with none of this test's toolchain or flags.
     let cargo = |folder: &Path, arguments: &[&str]| {
         let mut command = Command::new("rustup");
         command.args(["run", "stable", "cargo"]).args(arguments).current_dir(folder);
@@ -883,7 +827,6 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
         }
         command
     };
-    // The app copied outside this repository, whose `.cargo/config.toml` names this toolchain's unstable settings.
     let app = TempDir::new()?;
     let manifest = MANIFEST.replace("<more>", "");
     laid(app.path(), iter::once(("Cargo.toml", manifest.as_str())).chain(files).chain([("src/backend/mod.rs", module.as_str())]))?;
@@ -899,12 +842,9 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
     Ok(())
 }
 
-/// A binary's root file at `src/main.rs`, and another at `src/bin/import.rs`, each a `main` alone.
 const MAIN: (&str, &str) = ("src/main.rs", "fn main() {}\n");
 const IMPORT: (&str, &str) = ("src/bin/import.rs", "fn main() {}\n");
 
-/// Decision 347: the module sits beside the root of the library where the package holds one, or else of the binary its source's `bin` names, or else
-/// of the one `cargo run` picks, its `default-run` or its one binary.
 #[rstest]
 #[case::binary_alone(None, "", &[MAIN], "src/backend/mod.rs")]
 #[case::binary_bin_names(Some("import"), "", &[MAIN, IMPORT], "src/bin/backend/mod.rs")]
@@ -920,8 +860,6 @@ fn rust_module_sits_beside_the_root_its_package_reads_it_from(#[case] bin: Optio
     Ok(())
 }
 
-/// Decision 499: a package, a dependency, or a module of the crate root holding the name `backend` is refused before the file is written, naming it,
-/// as a package with no root the module can sit beside is.
 #[rstest]
 #[case::package_named_backend("[package]\nname = \"tiler\"", "[package]\nname = \"backend\"", None, &[MAIN], &["app `tiler`", "its package takes the name `backend`"])]
 #[case::dependency_named_backend("[lints.rust]", "[dependencies]\nbackend = \"1\"\n\n[lints.rust]", None, &[MAIN], &["app `tiler`", "its dependency `backend`"])]

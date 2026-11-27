@@ -1,14 +1,3 @@
-//! Slice S12 of `docs/research/phase-06-plan.md` and trial [37] of `docs/ARCHITECTURE.md` section 09, run as the built engine: two `zirbana
-//! session attach` of one test run each take `fixture` of one PostgreSQL request, and each gets a fresh database copied from one template that
-//! holds the request's extensions and its structure, on one server of the run, `zirbana.fixture.<label>.postgres`, reached directly and through
-//! `PgBouncer`; `instance: 'own'` gives a server of its own, which `release` removes, and `release` of a copy drops it; and once the run's process
-//! group is killed, the session process removes every object of its label (`SHAPE.md` section 06, decisions 56, 247, 289, 290, 338, 363, 475,
-//! and 476). A TypeScript test run by Node 26 takes its fixture through `zirbana/test` under `await using`, which releases it at its scope's end.
-//!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac, whose socket the engine's endpoint under a
-//! home of its own in the system's temporary folder links to, and the member's image is the one `image` names, pulled or built. Every object of a
-//! case's label is removed on every path out, and each case waits for its session process to end idle before its home goes.
-
 use core::assert_matches;
 use core::num::TryFromIntError;
 use core::time::Duration;
@@ -38,13 +27,11 @@ use zirbana_types::Os;
 
 use crate::support::{built, home, socket};
 
-/// The system of this computer, which places the engine's endpoint.
 const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
     _ => Os::Linux,
 };
 
-/// What a case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error(transparent)]
@@ -59,22 +46,18 @@ enum Untried {
     Process(#[from] TryFromIntError),
     #[error("the label's objects were not all removed: {0:?}")]
     Removed(NEVec<DriverError>),
-    /// A request answered by its error, or with no result.
     #[error("`{method}` was answered with no result: {fault:?}")]
     Answered { method: &'static str, fault: Option<Fault> },
-    /// A process that closed its output, or ended, before the case read what it awaited.
     #[error("{0:?} ended before the case read it")]
     Ended(Program),
 }
 
-/// A program a case reads.
 #[derive(Debug)]
 enum Program {
     Attach,
     Node,
 }
 
-/// One JSON-RPC 2.0 answer: its id, and its result or its error.
 #[derive(Debug, Deserialize)]
 struct Answer<T> {
     id: Option<u64>,
@@ -82,7 +65,6 @@ struct Answer<T> {
     error: Option<Fault>,
 }
 
-/// The error of an answer.
 #[derive(Debug, Deserialize)]
 struct Fault {
     #[expect(dead_code, reason = "Its `Debug` names the refusal of a failed case")]
@@ -91,7 +73,6 @@ struct Fault {
     message: String,
 }
 
-/// A fixture's answer: the handle its `release` names, and each value by its property.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Given {
@@ -99,7 +80,6 @@ struct Given {
     values: Values,
 }
 
-/// Each value of a PostgreSQL fixture, by the property names of `SHAPE.md` section 05.1.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 struct Values {
@@ -115,7 +95,6 @@ struct Values {
     tls: String,
 }
 
-/// What the TypeScript test prints of its fixture, its port a number.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Printed {
@@ -124,13 +103,11 @@ struct Printed {
     port: u16,
 }
 
-/// One line of JSON decoded, failing at its path.
 fn decoded<T>(line: &str) -> Result<T, Untried>
 where T: DeserializeOwned {
     Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(line))?)
 }
 
-/// One `attach` the case talks to over its standard streams, and the id of its last request.
 struct Attached {
     child: Child,
     input: ChildStdin,
@@ -139,7 +116,6 @@ struct Attached {
 }
 
 impl Attached {
-    /// `attach` under `home` in the folder `folder`, in the process group `group`, a new one where it is 0, and the label it printed.
     async fn started(engine: &Utf8PathBuf, home: &Path, folder: &Path, group: i32) -> Result<(Self, String), Untried> {
         let mut child = Command::new(engine.as_std_path())
             .args(["session", "attach"])
@@ -158,7 +134,6 @@ impl Attached {
         Ok((Self { child, input, output, id: 0 }, label))
     }
 
-    /// The result of one request, `null` its absence, or its error as a failure.
     async fn asked<T>(&mut self, method: &'static str, params: Value) -> Result<Option<T>, Untried>
     where T: DeserializeOwned {
         self.id += 1;
@@ -171,19 +146,15 @@ impl Attached {
         }
     }
 
-    /// A fixture of `request` on `instance`.
     async fn fixture(&mut self, request: &Value, instance: &str) -> Result<Given, Untried> {
         self.asked("fixture", json!({ "request": request, "instance": instance })).await?.ok_or(Untried::Answered { method: "fixture", fault: None })
     }
 
-    /// The release of the fixture of `handle`, answered `null`.
     async fn release(&mut self, handle: u64) -> Result<(), Untried> { self.asked::<()>("release", json!({ "handle": handle })).await.map(drop) }
 }
 
-/// A session at `url` and the one row it reads.
 async fn logged(url: &str) -> Result<i32, sqlx::Error> { sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut PgConnection::connect(url).await?).await }
 
-/// The last reading of `read` once `holds` passes, read each half second for at most `seconds`.
 async fn awaited<T>(seconds: u64, read: impl AsyncFn() -> Result<T, Untried>, holds: impl Fn(&T) -> bool) -> Result<T, Untried> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut last = read().await?;
@@ -194,13 +165,11 @@ async fn awaited<T>(seconds: u64, read: impl AsyncFn() -> Result<T, Untried>, ho
     Ok(last)
 }
 
-/// Whether the session process under `folder` still listens once it ends idle, read until its socket file goes.
 async fn listening(folder: &Path) -> Result<bool, Untried> {
     let socket = folder.join(format!("session/{}.sock", env!("CARGO_PKG_VERSION")));
     awaited(100, async || Ok(fs_err::tokio::try_exists(&socket).await?), |held| !*held).await
 }
 
-/// Docker's name of each container a session label holds, in byte order, or every fixture server's label where none is named.
 async fn listed(docker: &Docker, label: Option<&str>) -> Result<Vec<(String, Option<String>)>, Untried> {
     let filter = label.map_or_else(|| ("name".to_owned(), vec!["zirbana.fixture.".to_owned()]), |label| ("label".to_owned(), vec![format!("{SESSION}={label}")]));
     let listed = docker.list_containers(Some(ListContainersOptions { all: true, filters: Some([filter].into()), ..ListContainersOptions::default() })).await?;
@@ -217,7 +186,6 @@ async fn listed(docker: &Docker, label: Option<&str>) -> Result<Vec<(String, Opt
 
 #[tokio::test]
 async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_leaves_nothing() -> Result<(), Untried> {
-    /// The structure of the case's request: one table holding a vector, which only the template's extension makes.
     const STRUCTURE: &str = "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));\n";
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
@@ -234,7 +202,6 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
         let (one, two) = tokio::join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"));
         let (one, two) = (one?, two?);
         let servers = held().await?;
-        // Each copy holds the template's table and extension, and a row one test writes the other never reads.
         let (mut mine, mut other) = (PgConnection::connect(&one.values.url).await?, PgConnection::connect(&two.values.url).await?);
         sqlx::query("INSERT INTO notes VALUES (1, 'one', '[1,2,3]')").execute(&mut mine).await?;
         let counted = "SELECT count(*) FROM notes";
@@ -243,16 +210,13 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
         let marked = "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1";
         let template = sqlx::query_as::<_, (bool, bool)>(marked).bind(one.values.database.rsplit_once('_').map(|(template, _)| template)).fetch_one(&mut other).await?;
         mine.close().await?;
-        // `own` starts a server of its own beside the run's, and its release removes it.
         let own = first.fixture(&json!({ "postgres": {} }), "own").await?;
         let owned = (held().await?.len(), logged(&own.values.url).await, own.values.port != one.values.port);
         first.release(own.handle).await?;
         let unowned = awaited(10, held, |names| *names == servers).await?;
-        // A released copy is dropped, its login refused, while the other stays.
         first.release(one.handle).await?;
         let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_database WHERE datname = $1").bind(&one.values.database).fetch_one(&mut other).await?;
         let released = (logged(&one.values.url).await, left);
-        // The run's processes end at once, as a killed test run does, and the session process removes what their label held.
         kill_process_group(Pid::from_raw(group).ok_or(Untried::Ended(Program::Attach))?, Signal::KILL).map_err(io::Error::from)?;
         let killed = Instant::now();
         let gone = awaited(20, held, Vec::is_empty).await?;
@@ -283,8 +247,6 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
 
 #[tokio::test]
 async fn typescript_test_takes_its_fixture_under_await_using_and_its_scope_releases_it() -> Result<(), Untried> {
-    /// A test of Node 26, which strips its types: it prints its fixture's URL and database, waits for a line, ends the fixture's scope, prints
-    /// once its release is answered, and waits for its input to close.
     const TEST: &str = "
 import { fixture } from 'zirbana/test';
 import { postgres } from 'zirbana';
@@ -300,7 +262,6 @@ const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 console.log('released');
 await lines.next();
 ";
-    /// The platform package's name of this computer, in Node's words (`process.platform`, `process.arch`).
     const PLATFORM: &str = cfg_select! {
         all(target_os = "macos", target_arch = "aarch64") => "darwin-arm64",
         all(target_os = "linux", target_arch = "aarch64") => "linux-arm64",
@@ -310,7 +271,6 @@ await lines.next();
     let (home, folder) = home(&socket).await?;
     let docker = reached(&endpoint(SYSTEM, &folder))?;
     let project = tempfile::tempdir()?;
-    // The declaring package as it publishes, and a platform package around the built engine, as npm installs both.
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/javascript/zirbana");
     let installed = project.path().join("node_modules/zirbana");
     fs_err::tokio::create_dir_all(&installed).await?;
@@ -340,7 +300,6 @@ await lines.next();
         input.write_all(b"\n").await?;
         let said = output.next_line().await?;
         let after = logged(&given.url).await;
-        // Its input closes after its second line, which ends the reader the test holds open.
         input.write_all(b"\n").await?;
         drop(input);
         Ok::<_, Untried>((given, during, said, after, test.wait().await?))

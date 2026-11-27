@@ -1,7 +1,3 @@
-//! Vendor values of the backend and its environments: what a writer states as the backend's `network` and `forms`, an environment's `zone`, a
-//! machine's `capacity`, and an environment's `forms`, `members`, and `backup` decodes into the model unchanged, and a value outside the forms of its
-//! slot is refused at its path.
-
 use core::iter;
 use std::collections::BTreeSet;
 
@@ -15,23 +11,16 @@ use zirbana_types::{Form, Name, Refusal, Rule, ZoneId};
 
 use crate::document::golden;
 
-/// An environment of no field but its identity.
 const ENVIRONMENT: &str = r#"{"id":"environment:production"}"#;
 
-/// A document of backend `studio` holding these fields.
 fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio",{fields}}}"#) }
 
-/// A document of the backend's tailnet and object storage form, which an environment with machines needs (decisions 620 and 621), whose one
-/// environment is this object.
 fn with_environment(environment: &str) -> String { backend(&format!(r#""network":"tailscale.tailnet","forms":["backblaze.b2"],"environments":[{environment}]"#)) }
 
-/// A document whose one environment holds this field.
 fn in_environment(field: &str, value: &str) -> String { with_environment(&format!(r#"{{"id":"environment:production","{field}":{value}}}"#)) }
 
-/// A document whose one environment holds one machine `web` of this capacity.
 fn in_capacity(capacity: &str) -> String { in_environment("machines", &format!(r#"[{{"id":"machine:web","capacity":{capacity}}}]"#)) }
 
-/// Asserts that a document's text is refused at the path of these segments, compared one at a time since a tag holds a `.` of its own.
 #[track_caller]
 fn assert_refused_at<'path>(text: &str, path: impl IntoIterator<Item = &'path str>, context: &str) {
     let (refused, path) = (&golden(text), path.into_iter().collect::<Vec<_>>());
@@ -121,17 +110,12 @@ fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() -> Result<(), D
 #[case::last_label_of_63_characters(&format!("zone:example.{}", "a".repeat(63)))]
 #[case::domain_of_253_characters(&format!("zone:{}", ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(61)].join(".")))]
 fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(), Refusal> {
-    // Decision [142]: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all,
-    // the last row 63 + 63 + 63 + 61 + 3 dots = 253; decision [369] keeps one label and `a.b`, which Cloudflare refuses at planning. The properties below hold
-    // every other domain under the rule.
     assert_eq!(zone.parse::<ZoneId>()?.to_string(), zone, "decisions [142] and [369]: zone: {zone:?}");
     Ok(())
 }
 
 #[test]
 fn plan_and_region_complete_from_digitaloceans_lists_beside_any_text() {
-    // `research/machine-vendors.md` section 04 names `s-2vcpu-4gb` the plan of a small backend and DigitalOcean's 16 open regions, read apart from the
-    // lists decision [184] holds; the generated builder is what a writer's editor completes, and `cargo xtask check` holds it to the Rust types.
     let builder = include_str!("../../packages/javascript/zirbana/src/generated/zirbana/digitalocean.ts");
     let known = |field: &str| {
         let typed = builder.lines().find_map(|line| line.trim().strip_prefix("readonly ")?.strip_prefix(field))?;
@@ -169,12 +153,10 @@ fn plan_and_region_complete_from_digitaloceans_lists_beside_any_text() {
 #[case::first_label_of_64_characters(&format!("zone:{}.example", "a".repeat(64)))]
 #[case::domain_of_254_characters(&format!("zone:{}", ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62)].join(".")))]
 fn zone_outside_the_domain_rule_is_refused_as_written(#[case] zone: &str) {
-    // The last row is 63 + 63 + 63 + 62 + 3 dots = 254 characters, one past decision [142]'s 253; the properties below hold every other mark and every longer label.
     assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone.to_owned() }), "decision [142]: zone: {zone:?}");
 }
 
 #[rstest]
-// Decisions 620 and 622: `account`, its repository, and its stated buckets and project leave.
 #[case::account(r#""account":{}"#, &["account"])]
 #[case::repository(r#""repository":{"github.repository":{}}"#, &["repository"])]
 #[case::store(r#""store":{"backblaze.b2":{"bucket":"studio-state"}}"#, &["store"])]
@@ -205,7 +187,6 @@ fn refused_root_is_named_by_its_path(#[case] fields: &str, #[case] path: &[&str]
 #[case::zone_naming_its_domain_apart(r#"{"cloudflare.zone":{"domain":"example.com"}}"#, &["cloudflare.zone", "domain"])]
 #[case::zone_naming_its_account(r#"{"cloudflare.zone":{"id":"zone:example.com","account":null}}"#, &["cloudflare.zone", "account"])]
 fn refused_zone_is_named_by_its_path(#[case] zone: &str, #[case(default)] inside: &[&str]) {
-    // Decision [374] holds the identity as `id`, so `domain` is a field the zone does not hold.
     assert_refused_at(&in_environment("zone", zone), iter::chain(["environments", "[0]", "zone"], inside.iter().copied()), "decisions [142], [187], [197], [374], and [627]");
 }
 
@@ -261,7 +242,6 @@ fn refused_backup_is_named_by_its_path(#[case] bucket: &str, #[case(default)] in
 #[case::image_of_its_own(r#"{"digitalocean.server":{"size":"<plan>","image":"debian-13-x64"}}"#, &["digitalocean.server", "image"])]
 #[case::plan_as_the_apis_slug(r#"{"digitalocean.server":{"slug":"<plan>"}}"#, &["digitalocean.server", "slug"])]
 fn refused_capacity_is_named_by_its_path(#[case] capacity: &str, #[case(default)] inside: &[&str]) {
-    // Decision [185] maps `size` and `region` to the fields of `digitalocean_droplet` that bear those names, and the engine states its `name` and `image`.
     let path = iter::chain(["environments", "[0]", "machines", "[0]", "capacity"], inside.iter().copied());
     assert_refused_at(&in_capacity(capacity), path, "decisions [185] and [197]: a required `size`, an optional `region`, and no other field");
 }
@@ -305,8 +285,6 @@ fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] 
 
 // --- [PROPERTIES]
 
-/// A plan, a region, and a bucket a writer names, each held as written for its vendor alone to refuse at planning: the empty text, one a trim or a
-/// case fold would change, and one of a control character, a quote, and a letter past ASCII.
 #[rstest]
 #[case::empty("")]
 #[case::spaced_and_capitalized(" S-2VCPU-4GB\n")]
@@ -330,7 +308,6 @@ fn text_is_held_as_written_for_its_vendor_to_refuse(#[case] text: &str) -> Resul
 }
 
 proptest! {
-    /// Every domain of one to five labels under the rule, 253 characters at most, is a zone kept as written.
     #[test]
     fn every_domain_under_the_rule_is_a_zone_kept_as_written(
         labels in vec("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", 1..=5).prop_filter("253 characters in all", |labels| labels.join(".").len() <= 253),
@@ -340,7 +317,6 @@ proptest! {
         prop_assert_eq!(zone.as_ref().map(|kept| kept.domain.as_ref()), Ok(domain.as_str()));
     }
 
-    /// Every domain holding a character that is no lowercase letter, digit, hyphen, or dot, a control character among them, is refused as written, in any label.
     #[test]
     fn every_domain_with_a_character_outside_the_rule_is_refused_as_written(
         before in vec("[a-z0-9]{1,8}", 0..=2),
@@ -353,7 +329,6 @@ proptest! {
         prop_assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone }));
     }
 
-    /// Every label past 63 characters, digits and inner hyphens among them, is refused as written, in any position.
     #[test]
     fn every_label_past_63_characters_is_refused_as_written(
         before in vec("[a-z0-9]{1,8}", 0..=2),

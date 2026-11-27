@@ -1,22 +1,3 @@
-//! Trial 21 of `docs/ARCHITECTURE.md` section 09, slice S6 of `docs/research/phase-07-plan.md`: one SSH converge path brings a machine to its
-//! baseline, and a hand edit of a unit the engine wrote there is seen by the next plan (`docs/DESIGN.md` sections 07.1, 07.2, and 08.5,
-//! decisions 203, 205, 225, 232, 251, 488, 489, and 514).
-//!
-//! The stand-in is a Lima guest of this computer's own, Debian 13 by the image the engine's guest names, on Apple's virtualization with a
-//! `vzNAT` network that gives it an address this computer reaches at port 22. Root logs in first, as a rented machine's does, and its converge
-//! installs Docker at the pinned release by Docker's own script and Git; the user Lima makes, who runs any command through `sudo -n` as an owned
-//! machine's stated user does, then joins group `docker` and connects again. The engine's own Linux copy, built for static musl, and its system
-//! timer are installed and edited by hand, the timer's service sweeps `/var/lib/zirbana`, and two daemons of unqualified programs, one of each
-//! scope, are loaded once their probes pass over the connection, edited, and removed. Lima runs from its pin under a home of the case's own,
-//! `zirbana-trial-s6-...` under `/tmp`, short enough for the guest's SSH socket, with the guest `zirbana-trial-s6`, deleted with that home on
-//! every path out, so the Mac's own Colima, Lima, Docker settings, and launchd stay as they were.
-//!
-//! The owned machine is one its owner holds and reaches over a tailnet alone, as `ssh_reaches_docker_on_a_machine.rs` reaches it: its Docker
-//! and its owner's services stay as they are, so its case reads its baseline and goes no further where any step of Docker, the group, or Git
-//! would run, then installs a stand-in of the engine's copy, a shell script that exits 0, and the `tend` timer, edits the timer's unit by hand,
-//! sees it planned again, and removes the timer and `/var/lib/zirbana`, which it reads as absent first. A person runs it with
-//! `ZIRBANA_TRIAL_MACHINE` and `ZIRBANA_TRIAL_HOST_KEY` set as that case states, and `cargo nextest run -P live -E 'test(/^baseline_converges::/)'`.
-
 use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::env::VarError;
@@ -50,14 +31,10 @@ use zirbana_types::{Host, Name, Os, Refusal, Size};
 
 use crate::support::{daemons, musl};
 
-/// The version the stand-in copy is installed under, `/var/lib/zirbana/engine/<version>/zirbana`.
 const VERSION: &str = "0.0.0-zirbana-trial-s6";
-/// The guest of the stand-in.
 const GUEST: &str = "zirbana-trial-s6";
-/// The home a machine's timer sweeps, root's, which runs it.
 const ROOT: &str = "/root";
 
-/// What fails a case before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error("`{name}` is unset or not Unicode")]
@@ -94,24 +71,19 @@ enum Untried {
     Io(#[from] io::Error),
 }
 
-/// What a command printed on the machine, after it exited 0.
 async fn printed(machine: &Machine, command: &str) -> Result<String, Untried> {
     let Ran { out, err, status } = ran(machine, command, &b""[..]).await?;
     (status == 0).then(|| String::from_utf8_lossy(&out).trim_end().to_owned()).ok_or_else(|| Untried::Exited { command: command.to_owned(), status, err: String::from_utf8_lossy(&err).into_owned() })
 }
 
-/// The engine's copy of a machine and its timer from nothing, a hand edit of the timer's unit seen and reloaded, and a plan after each
-/// changing nothing.
 async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Untried> {
     let (on, home) = (On::Machine(machine), Path::new(ROOT));
     let (name, wanted, copy) = (tend(Scope::System, home), timer(Os::Linux, Scope::System, home, VERSION)?, kept(Scope::System, home, Own::Engine { version: VERSION }));
-    // The engine's install on the machine from what it holds, its own copy of `VERSION` against `engine` and the system timer that runs it.
     let install = async || -> Result<Install, Untried> {
         let differs = !same(on, engine, &copy).await?;
         let held = contents(on, wanted.keys().map(PathBuf::as_path)).await?;
         Ok(installed(VERSION, differs, Scope::System, name.clone(), wanted.clone(), &held, timed(on, Os::Linux, Scope::System, &name).await?))
     };
-    // The install carried out as `apply` carries out a computer's: the copy, then its timer (decision 488).
     let installing = async |planned: &Install| -> Result<(), Untried> {
         if planned.differs {
             placed(on, true, Some(&(copy.clone(), engine.to_owned()))).await?;
@@ -135,10 +107,8 @@ async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Un
     Ok(())
 }
 
-/// A change of the timer under system scope.
 fn change(name: &str, act: Act) -> Change { Change { name: name.to_owned(), scope: Scope::System, act, upload: None, ready: None } }
 
-/// A home of the case's own under `/tmp`, holding Lima at its pin, whose guest is deleted when dropped.
 struct Stand(TempDir);
 
 impl Stand {
@@ -149,7 +119,6 @@ impl Stand {
         command
     }
 
-    /// What `limactl` printed, after it exited 0.
     fn ran<I>(&self, arguments: I) -> Result<String, Untried>
     where I: IntoIterator<Item: AsRef<OsStr>> {
         let output = self.limactl(arguments).output()?;
@@ -160,7 +129,6 @@ impl Stand {
             .ok_or_else(|| Untried::Lima { status: output.status, err: String::from_utf8_lossy(&output.stderr).into_owned() })
     }
 
-    /// One command run in the guest by `limactl shell`.
     fn shell(&self, words: &[&str]) -> Result<String, Untried> { self.ran(iter::chain(&["shell", "--workdir", "/", GUEST], words)) }
 }
 
@@ -171,7 +139,6 @@ impl Drop for Stand {
     }
 }
 
-/// The images of the engine's own guest file, by architecture.
 #[derive(Debug, serde::Deserialize)]
 struct Guest {
     images: Vec<Image>,
@@ -187,13 +154,11 @@ struct Image {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_daemons_and_sweep_run_there() -> Result<(), Untried> {
-    // The engine's own Linux copy, built before the guest starts, since one heavy build or guest runs at a time.
     let engine = tokio::task::spawn_blocking(|| musl("zirbana", &["--package", "zirbana-cli"])).await.unwrap_or_else(|failed| panic::resume_unwind(failed.into_panic()))?;
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
     let (url, sha256) = LIMA;
     fetched(url, sha256, stand.0.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
-    // The images of the engine's own guest file, 2 processors, 2 GiB, no mount, no containerd, and a `vzNAT` network.
     let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
     let guest = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "");
     let Guest { images } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&guest))?;
@@ -217,7 +182,6 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let user = stand.shell(&["id", "-un"])?;
     let host_key = PublicKey::from_openssh(&stand.shell(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])?)?;
     let key = Arc::new(load_secret_key(stand.0.path().join("lima/_config/user"), None)?);
-    // Root logs in by the key its user holds, as a rented machine's does (decision 186), so the first converge runs as root.
     stand.shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
     let reach = async |login: &str| connected(&Ssh { host: host.clone(), user: Some(login.to_owned()) }, Arc::clone(&key), host_key.clone()).await;
 
@@ -240,8 +204,6 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(version.version.as_deref(), Some(RELEASE), "DESIGN 07.1: the new connection holds the group, and reaches Docker as the user");
 
     installed_and_edited(&machine, Path::new(engine.as_std_path())).await?;
-    // One run of the system timer's service, the engine's own Linux copy's `tend --system`, on a folder holding a copy and a log no unit names,
-    // which it removes, and the copy the timer runs, which it keeps (decisions 241, 251, and 486).
     let (timer, folder) = (tend(Scope::System, Path::new(ROOT)), kept(Scope::System, Path::new(ROOT), Own::Folder));
     let (stale, orphan) = (folder.join("engine/0.0.0-zirbana-trial-stale/zirbana"), folder.join("logs/zirbana.zirbana-trial-s6.local.gone.log"));
     printed(&machine, &format!("sudo -n install -D -m 0755 /dev/null {} && sudo -n install -D -m 0600 /dev/null {}", stale.display(), orphan.display())).await?;
@@ -256,10 +218,6 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(printed(&machine, &left).await?.lines().collect::<Vec<_>>(), ["absent", "absent", "held"], "decisions 241, 486: what no unit names goes, the copy the timer runs stays");
     logged("the system timer's sweep ran")?;
 
-    // Two declared daemons with unqualified programs found on the machine (decisions 232 and 419), each loaded once its probe passes over the
-    // connection (decision 225): `web` of system scope, Python's own server bound to `[::1]` alone under `{ http }`, and `napper` of user scope
-    // under the login user's manager, with `{ exec }`. A hand edit of `web`'s unit is seen and reloaded, and both go with their rows (decisions 235,
-    // 240).
     let (on, home) = (On::Machine(&machine), PathBuf::from(printed(&machine, "printf %s \"$HOME\"").await?));
     let backend = "zirbana-trial-s6";
     let (named, local) = (Name::try_new(backend)?, Name::try_new("local")?);
@@ -315,11 +273,9 @@ async fn on_an_owned_machine_the_baseline_is_read_and_the_engines_own_install_is
     let before = printed(&machine, units).await?;
     assert_eq!(before.lines().collect::<Vec<_>>(), ["0", "absent"], "the owned machine holds none of the engine's units or files before the case");
     let folder = tempfile::tempdir()?;
-    // A stand-in of the engine's copy, a script that exits 0, since the owner's machine runs no copy of this engine.
     let engine = folder.path().join("zirbana");
     fs_err::tokio::write(&engine, "#!/bin/sh\nexit 0\n").await?;
     let reached = machine.clone();
-    // The work runs as a task of its own, so a failed assertion inside it still reaches the removal below.
     let made = tokio::spawn(async move { installed_and_edited(&reached, &engine).await }).await;
     let name = tend(Scope::System, Path::new(ROOT));
     let removal = change(&name, Act::Remove(timer(Os::Linux, Scope::System, Path::new(ROOT), VERSION)?.into_keys().collect()));

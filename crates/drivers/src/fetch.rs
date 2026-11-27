@@ -1,6 +1,3 @@
-//! What the engine runs and fetches on first need, over HTTPS at a pinned version with its hash checked, into its own folder (`docs/ARCHITECTURE.md`
-//! section 03).
-
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -21,18 +18,14 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::task;
 
-/// What a fetch refuses, or fails at.
 #[derive(Debug, thiserror::Error)]
 pub enum Unfetched {
     #[error("`{url}` answered {status}")]
     Refused { url: &'static str, status: StatusCode },
-    /// A redirect of `url` named no URL.
     #[error("`{url}` redirected to no URL")]
     Location { url: &'static str, source: InvalidUri },
-    /// The bytes differ from the release the engine pins, so nothing runs or unpacks them.
     #[error("`{url}` answered bytes of SHA-256 {found}, where the engine pins {pinned}")]
     Mismatch { url: &'static str, pinned: &'static str, found: String },
-    /// The archive at `url` holds no member at the path the engine reads its program from.
     #[error("`{url}` holds no `{member}`")]
     Unpacked { url: &'static str, member: &'static str },
     #[error(transparent)]
@@ -43,25 +36,16 @@ pub enum Unfetched {
     Io(#[from] io::Error),
 }
 
-/// How a fetched file holds its program.
 #[derive(Debug)]
 pub enum Packed {
-    /// The file is the program.
     Bare,
-    /// A gzip tar archive unpacked whole into the folder, its member at this path the program.
     Whole(&'static str),
 }
 
-/// The HTTPS client of each fetch and each read of the secret store, which trusts this computer's own roots and speaks TLS 1.3 alone, as
-/// `rustls` does without its `tls12` feature.
 pub(crate) fn client() -> io::Result<Client<HttpsConnector<HttpConnector>, String>> {
     Ok(Client::builder(TokioExecutor::new()).build(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build()))
 }
 
-/// Writes what `url` answers into `file`, a file or any other writer, as each frame arrives, hashing every byte on its way, and returns once their SHA-256 is `sha256`.
-///
-/// Only an `Ok` lets a caller run or unpack what `file` holds. Redirects are followed to the tenth, as a release on GitHub redirects to its
-/// storage.
 pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut (impl AsyncWrite + Unpin)) -> Result<(), Unfetched> {
     let client = client()?;
     let mut answer = client.get(Uri::from_static(url)).await?;
@@ -82,14 +66,6 @@ pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut (impl A
     if found == sha256 { Ok(()) } else { Err(Unfetched::Mismatch { url, pinned: sha256, found }) }
 }
 
-/// Places the program `url` holds at `into` under `folder`, unless the program there is already the one `sha256` pins.
-///
-/// The program is made executable and placed by a rename once every other member is in place, so a program present is a fetch whole. The bytes
-/// land in a temporary file under `folder`, and an archive among them is read as a stream from that file once its hash is checked (rule 09 of
-/// `docs/STANDARD.md` section 02), each member in the archive's order, `tar` refusing one that would land outside `folder`. A failure leaves no
-/// partial file behind. After the program, its receipt `<into>.sha256` is placed by a rename of its own, holding the SHA-256 that fetch was
-/// checked against, so a call reads those 64 bytes and finds the program where the pin is unchanged, and a pin changed since, a fetch cut short
-/// between the two renames, or a program removed beside its receipt, fetches again (decision 413).
 pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, into: &'static str, packed: Packed) -> Result<(), Unfetched> {
     let program = folder.join(into);
     let receipt = program.with_added_extension("sha256");
@@ -106,7 +82,6 @@ pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, i
     fetched(url, sha256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(file.reopen()?, file.path()))).await?;
     let held = match packed {
         Packed::Bare => file,
-        // The program `member` of the archive, copied into a temporary file beside its place, with every other member unpacked inside `folder`.
         Packed::Whole(member) => {
             let (place, folder) = (place.to_owned(), folder.to_owned());
             task::spawn_blocking(move || {

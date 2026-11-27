@@ -1,11 +1,3 @@
-//! The file an app on the `node` base reads its resources through, `zirbana/resources.ts` (decision 344), and the folder it sits in.
-//!
-//! It exports one `interface` per category its app requests, a store typed as its member's word, `Resources` over them, `resources()`, which reads
-//! every variable at its call and fails once naming each one missing or malformed (decision 297), and `fixtures`, each share's request in its
-//! document form (decision 352). It imports
-//! nothing (decision 496), reads variables through `globalThis` at each call (decision 293), and builds each record holding a password, a URL, a
-//! key, or a secret with that field an enumerable getter over a prototype whose `toJSON`, which no key may shadow, writes `<hidden>` (decision 500).
-
 use core::cmp::Reverse;
 use core::fmt;
 use std::collections::BTreeSet;
@@ -25,7 +17,6 @@ use zirbana_types::Object;
 
 use crate::{App, CodegenError, Need, Read, Valued, header, records, valued};
 
-/// A field of a record: its name, its type, the expression `resources()` builds it by, and whether a printed record hides it.
 struct Field {
     name: String,
     typed: js::Tokens,
@@ -33,13 +24,7 @@ struct Field {
     hidden: bool,
 }
 
-/// The file of `app`, byte for byte: its header, each helper a field reads, each interface, `Resources`, `resources()`, and `fixtures`.
-///
-/// # Errors
-/// `genco`'s, where it refuses the tokens as a stream it cannot format.
 pub fn written(app: &App) -> Result<String, fmt::Error> {
-    // A record whose secret fields are enumerable getters over a prototype whose `toJSON` hides them, which Node, Bun, and Deno print as `[Getter]`
-    // and serialize as `<hidden>` (`research/accessors-typescript.md` section 10, row 10), that `toJSON` defined as no key a `for...in` reads.
     const SEALED: &str = r#"const hiding = Object.defineProperty({}, "toJSON", {
     value(this: object): object {
         return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [key, field.get === undefined ? field.value : "<hidden>"]));
@@ -48,9 +33,6 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
 
 const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
     Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);"#;
-    // The helpers of `resources()`, each indented as its body sits: `read` beneath every other, over the variables as they stand at the call at
-    // their one source, which Node, Bun, and Deno each expose, with no type of `@types/node` (decision 293), then each helper a field reads, written
-    // where one does, since a consumer's `noUnusedLocals` refuses an unread one.
     const READ: &str = "const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;
     const refused: string[] = [];
     const read = (name: string): string | undefined => {
@@ -74,7 +56,6 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         if (value !== undefined && value !== "true" && value !== "false") refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
         return value === "true";
     };"#;
-    /// A block of these lines, one to a line, or `{}` for none.
     fn block(lines: impl IntoIterator<Item = js::Tokens>) -> js::Tokens {
         match &lines.into_iter().collect::<Vec<_>>() {
             [] => quote!({}),
@@ -85,8 +66,6 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
             },
         }
     }
-    /// A record of these entries, each a name, its expression, and whether it is hidden: an object, or `sealed` over its open entries and its
-    /// hidden ones, the open ones one to a line where `lined`.
     fn literal<'name>(entries: impl IntoIterator<Item = (&'name str, js::Tokens, bool)>, lined: bool) -> js::Tokens {
         let object = |listed: &[(&str, js::Tokens, bool)], apart: bool| match listed {
             [] => quote!({}),
@@ -100,9 +79,6 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
             hidden => quote!(sealed($open, $(object(hidden, false)))),
         }
     }
-    // Each field of the record of `need`, by its property in the case a client's option names it (`accessKeyId`), a port a number, a store the
-    // word of its member, and `tls` a boolean, then a bucket's path-style addressing and the checksum setting of a presigned upload as literals
-    // (decision 502).
     let fields = |need: &Need| -> Vec<Field> {
         let literal = |name: &str, literal: &'static str| Field { name: name.to_owned(), typed: quote!($literal), read: quote!($literal), hidden: false };
         let addressed = match need.category {
@@ -168,9 +144,6 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
     tokens.to_file_string()
 }
 
-/// The compiler options of a `tsconfig.json` that place the app's file, and each config it extends, in order, later over earlier: an empty file
-/// or one of comments alone, and `compilerOptions` of `null`, state none, and a list in place of either object is refused, as TypeScript reads them
-/// (TS5092, TS5024).
 #[serde_as]
 #[derive(Default, Deserialize)]
 struct Config {
@@ -184,29 +157,13 @@ struct Config {
 
 #[derive(Deserialize)]
 struct Options {
-    /// The `rootDir` stated, where `null` unsets the one an extended config states, as TypeScript reads it.
     #[expect(clippy::option_option, reason = "TypeScript reads a `rootDir` of `null` as one unset over each extended config, apart from one left out")]
     #[serde(default, rename = "rootDir", with = "serde_with::rust::double_option")]
     root: Option<Option<String>>,
 }
 
-/// Where the file of an app in `folder` sits: `zirbana/resources.ts` inside the deepest `rootDir` of its configs (decision 344, open row 119).
-///
-/// Its configs are every `tsconfig*.json` among `names`, the files of that folder, each read through `read` with each relative `extends`, and
-/// `${configDir}` naming `folder`, each path read by its components with its backslashes as slashes, as `tsc` reads it. A config stating no `rootDir`,
-/// or one of `null`, keeps the app's folder, as TypeScript 6 and later do, so the file sits in the deepest root inside the app's folder, the first
-/// config's of two as deep, or in that folder where none is inside it, and every root holds the folder it sits in.
-///
-/// # Errors
-/// A config `read` fails on, every one it extends included, or that holds no object of options, an `extends` into a package, which only Node's
-/// resolution finds, a config extending itself, a path rising above its root, the app's folder among them, and a root that holds no folder the app's
-/// folder or another config keeps the file in.
 pub fn path(folder: &Path, names: impl IntoIterator<Item: AsRef<str>>, mut read: impl FnMut(&Path) -> io::Result<String>) -> Result<PathBuf, CodegenError> {
-    /// The `rootDir` `config`, holding `text`, states, or else the last config it extends states, from the folder of the config stating it, with
-    /// `${configDir}` and `null` naming `folder`, an `extends` naming no file taking `.json` after it as TypeScript's does, and `extending` each config
-    /// that extends it, back to the app's: every config it extends is read, as `tsc` refuses one it cannot read under a root stated over it (TS5083).
     fn rooted(folder: &Path, config: &Path, text: &str, read: &mut impl FnMut(&Path) -> io::Result<String>, extending: &[PathBuf]) -> Result<Option<PathBuf>, CodegenError> {
-        /// A config's text as `tsc` reads it: JSON with comments and trailing commas, every other form JSON5 allows refused (TS1005, TS1327).
         const JSONC: ParseOptions = ParseOptions {
             allow_comments: true,
             allow_trailing_commas: true,

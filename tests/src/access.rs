@@ -1,14 +1,3 @@
-//! The pure half of reaching Docker on this computer: the socket by system, an older daemon's refusal told apart from every other, the user a
-//! process runs as, the two steps of Docker's install script on Linux, and the engine run again under `sg docker`, with no socket opened, no file
-//! read, and no command run but the POSIX shell that reads `sg`'s line.
-//!
-//! Written from `DESIGN.md` section 07.1, decisions [200], [203], [204], [396], [417], and [418] of its section 16, `research/docker-access.md`
-//! section 03, and the picks of `research/phase-05-plan.md` sections 04.1 and 04.5.
-//!
-//! Owed elsewhere, and tested nowhere here: the fetch of the script with its hash checked, a socket with no daemon behind it, and an install in a
-//! fresh guest, each the driver's, in `live-tests/tests/docker_installs_on_linux.rs`, and an older daemon's refusal as Docker 28.0.4 sends it, in
-//! `live-tests/tests/docker_answers_at_the_named_version.rs`.
-
 use core::{assert_matches, iter};
 use std::ffi::OsStr;
 use std::io;
@@ -20,11 +9,8 @@ use rstest::rstest;
 use zirbana_planner::access::{Unregrouped, endpoint, installing, outdated, regrouped, user};
 use zirbana_types::Os;
 
-/// An `/etc/group` where `docker` lists `zirbana-trial` between two others, and `zirbana`, a prefix of that name, sits in another group whose
-/// name `docker` begins.
 const GROUPS: &str = "root:x:0:\nsudo:x:27:zirbana-trial\ndocker-users:x:990:zirbana\ndocker:x:989:ann,zirbana-trial,bob\nzirbana-trial:x:1000:\n";
 
-// Decision [396]: the socket the guest's file forwards to `sock/docker.sock` of the guest's folder under Lima's home.
 #[rstest]
 #[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/lima/zirbana/sock/docker.sock")]
 #[case::linux(Os::Linux, "/var/run/docker.sock")]
@@ -49,7 +35,6 @@ fn only_a_400_calling_the_client_version_too_new_is_an_older_daemon_s_refusal(#[
 #[case::root(0, Some("root"))]
 #[case::an_id_held_as_a_group_alone(1001, None)]
 fn a_user_id_names_the_user_whose_third_field_it_is(#[case] uid: u32, #[case] name: Option<&str>) {
-    // `ann`'s group id is 1000, the user id of `zirbana-trial`, and `bob`'s is 1001, no user's id.
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\nbob:x:1003:1001::/home/bob:/bin/sh\n";
     assert_eq!(user(PASSWD, uid), name, "user id {uid}");
 }
@@ -68,14 +53,12 @@ fn the_script_runs_at_the_pinned_release_and_the_user_joins_docker_each_under_su
 
 #[test]
 fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_whole() -> io::Result<()> {
-    // Each word a shell would split, expand, or join, an empty one, and one of bytes that are no UTF-8, which a path can hold.
     let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xff\x01\x7f"];
     let invocation = iter::chain([b"printf".as_slice(), b"%s\\0"], words).map(OsStr::from_bytes);
     let [sg, group, command, line] = regrouped(GROUPS, "zirbana-trial", &[1000, 27], invocation).map_err(io::Error::other)?;
     assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "decision 204: `sg docker -c` and one line");
     let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
     let want = words.iter().flat_map(|word| [*word, b"\0"]).flatten().copied().collect::<Vec<_>>();
-    // Decision 204: each word reaches the program whole through the line `/bin/sh -c` reads, none split, expanded, or joined.
     assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {line:?}`");
     Ok(())
 }

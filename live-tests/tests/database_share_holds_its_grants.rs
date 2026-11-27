@@ -1,12 +1,3 @@
-//! Slice S7 of `docs/research/phase-06-plan.md`: the database shares of a PostgreSQL development part, observed by the driver, planned by
-//! `share::planned`, and carried out by the driver at the part's loopback ports, hold the roles, grants, bounds, extensions, folder, and
-//! comment decisions 277, 278, 328 to 330, 337, 461 to 463, 546, 550, 551, and 566 state, and a second plan over what they left takes nothing.
-//!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. Each case's backend is
-//! `zirbana-trial-front-06-s7-<case>` with its store in a temporary folder, and each removes every container, network, and volume under its
-//! project's name before it starts and after it ends. Its part runs this repository's PostgreSQL image by its pin, pulled by its routes or built to the
-//! pin's digest, and kept for the next case.
-
 #![feature(deref_patterns)]
 
 use core::error::Error;
@@ -36,7 +27,6 @@ use zirbana_planner::share::{Bound, Server, Step, Wanted};
 use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Generated, Name, Os, Owner, Refusal};
 
-/// What a case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
     #[error("apply failed: {0:?}")]
@@ -65,7 +55,6 @@ enum Unstarted {
     Port(#[from] ParseIntError),
 }
 
-/// Removes every container, network, and volume under the project's name, each Docker no longer holds removed already.
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
@@ -89,12 +78,10 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     Ok(())
 }
 
-/// Each role's password the record holds for the instance's shares.
 fn passwords(record: &Record, instance: &Name) -> BTreeMap<String, SecretString> {
     record.instances.get(instance).into_iter().flat_map(|held| held.shares.values()).flat_map(|share| share.secrets.iter().map(|(role, text)| (role.clone(), text.clone()))).collect()
 }
 
-/// The part's address: its server's and pooler's loopback ports and its superuser's password.
 fn address<'record>(record: &'record Record, instance: &Name) -> Result<Address<'record>, Unstarted> {
     let held = record.instances.get(instance).ok_or_else(|| io::Error::other("no record of the instance"))?;
     let port = |port: u16| held.ports.get(&port).copied().ok_or_else(|| io::Error::other(format!("no port kept for {port}")));
@@ -102,7 +89,6 @@ fn address<'record>(record: &'record Record, instance: &Name) -> Result<Address<
     Ok(Address { server: port(5432)?, pooler: port(6432)?, password })
 }
 
-/// One share a case wants: its owner, its spelling, its extensions, its folder's files where it states one, and its processes' replicas.
 struct Share {
     owner: Owner,
     spelling: &'static str,
@@ -111,7 +97,6 @@ struct Share {
     replicas: u16,
 }
 
-/// The steps of these shares over what the driver observes of them and of `also`, which the record holds and no request may ask.
 async fn plan(address: &Address<'_>, wanted: &[&Share], also: &[&str], passwords: &BTreeMap<String, SecretString>) -> Result<Vec<Step>, Unstarted> {
     let spellings = wanted.iter().map(|share| share.spelling).chain(also.iter().copied()).collect::<BTreeSet<_>>();
     let seen: Server = zirbana_drivers::postgres::observed(address, spellings, passwords).await?;
@@ -128,13 +113,11 @@ async fn plan(address: &Address<'_>, wanted: &[&Share], also: &[&str], passwords
     zirbana_planner::share::planned(&wanted, &seen).map_err(Unstarted::Planned)
 }
 
-/// A session at `127.0.0.1:<port>` as `role` on `database`, with this password.
 async fn login(port: u16, role: &str, password: &str, database: &str) -> Result<PgConnection, sqlx::Error> {
     let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(port).username(role).password(password).database(database).ssl_mode(PgSslMode::Disable);
     PgConnection::connect_with(&options).await
 }
 
-/// The SQLSTATE of a refusal, or the failure itself where it is none.
 fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Error> {
     match outcome {
         Ok(_) => Ok(None),
@@ -143,7 +126,6 @@ fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Erro
     }
 }
 
-/// The part of a case, started over a store of its own, and its address once the store draws each asked share's passwords.
 struct Started {
     docker: Docker,
     backend: Name,
@@ -151,12 +133,8 @@ struct Started {
     _store: tempfile::TempDir,
 }
 
-/// Clears the project of `backend`, starts its PostgreSQL part as `up` does, its secrets and ports drawn and kept under the store's lock, and
-/// draws the passwords of `asks` there, the socket the daemon of the `docker` program's current context.
 async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started, Unstarted> {
-    /// Changes of one step carried out at once.
     const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
-    /// The system Docker runs its guest on, or runs on.
     const SYSTEM: Os = cfg_select! {
         target_os = "macos" => Os::Macos,
         _ => Os::Linux,
@@ -189,18 +167,14 @@ async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started,
     Ok(Started { docker, backend, record, _store: store })
 }
 
-/// The owner `app:<app>.db`.
 fn owner(app: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: format!("app:{app}").parse()?, key: "db".parse()? }) }
 
 #[tokio::test]
 async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> Result<(), Box<dyn Error>> {
-    /// The two files of `portfolio.db`'s folder: a table holding a row, then a table of a sequence and a function.
     const FOLDER: [(&str, &str); 2] = [
         ("001_note.sql", "create table note (body text not null);\ninsert into note values ('kept');\n"),
         ("002_item.sql", "create table item (id bigserial primary key, name text);\ncreate function answer() returns int language sql as 'select 42';\n"),
     ];
-    /// The SHA-256 of `FOLDER`, each name and each file's bytes behind its length as eight big-endian bytes in byte order of names, by
-    /// Python's `hashlib` once (decision 462).
     const FOLDER_SHA256: &str = "60aabd9abf4b1c6f79969133dc8ca69f565db4e9e1b791da69a0c6108b161b55";
     let sql = tempfile::Builder::new().prefix("zirbana-trial-front-06-s7-sql-").tempdir()?;
     for (name, text) in FOLDER {
@@ -228,8 +202,6 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
             .fetch_one(&mut admin)
             .await?;
         admin.close().await?;
-        // The runtime role through `PgBouncer`: its bounds as its sessions read them, the folder's row, a row of its own by the sequence, the
-        // function, and no table of its own.
         let mut runtime = login(address.pooler, "portfolio_db", &key("portfolio_db")?, "portfolio_db").await?;
         let settings = "SELECT current_setting('idle_in_transaction_session_timeout'), (SELECT setting FROM pg_settings WHERE name = 'temp_file_limit')";
         let timed = sqlx::query_as::<_, (String, String)>(settings).fetch_one(&mut runtime).await?;
@@ -238,9 +210,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let answer = sqlx::query_scalar::<_, i32>("SELECT answer()").fetch_one(&mut runtime).await?;
         let creates = code(sqlx::raw_sql("CREATE TABLE mine (x int)").execute(&mut runtime).await)?;
         runtime.close().await?;
-        // A role of another share is refused at the database's door, `PUBLIC` holding no `CONNECT`, and owns a table in its own.
         let foreign = code(login(address.server, "shop_db", &key("shop_db")?, "portfolio_db").await)?;
-        // Two replicas of four connections each and two more, `PgBouncer`'s pooled sessions among them, then the server refusing the next.
         let (mut watch, mut sessions) = (login(address.server, "postgres", address.password.expose_secret(), "postgres").await?, Vec::new());
         let refusal = loop {
             match login(address.server, "shop_db", &key("shop_db")?, "shop_db").await {
@@ -257,13 +227,11 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let mut own = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
         let owns = code(sqlx::raw_sql("CREATE TABLE mine (x int)").execute(&mut own).await)?;
         own.close().await?;
-        // Retired with its data kept, refused at login, then asked again and logging in with its held password.
         let retire = plan(&address, &[&shop], &["portfolio_db"], &keys).await?;
         created(&address, &retire, &keys).await?;
         let retired = code(login(address.pooler, "portfolio_db", &key("portfolio_db")?, "portfolio_db").await)?;
         let mut inside = login(address.server, "postgres", address.password.expose_secret(), "portfolio_db").await?;
         let kept = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note").fetch_one(&mut inside).await?;
-        // A hand edit while it is retired leaves a password the record does not hold, which its return sets again in one run (decision 461).
         sqlx::raw_sql("ALTER ROLE portfolio_db PASSWORD 'not the record''s'").execute(&mut inside).await?;
         inside.close().await?;
         let back = plan(&address, &[&portfolio, &shop], &[], &keys).await?;
@@ -273,12 +241,9 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         Ok::<_, Unstarted>((first, second, (before, after), made, (note, item, answer, creates), (foreign, owns), (retire, retired, kept, back, returned), bounds))
     }
     .await;
-    // Each assertion follows the sweep, so a failing one leaves nothing of the case on Docker.
     let swept = cleared(&case.docker, &case.backend).await;
     let (first, second, (before, after), made, read_back, (foreign, owns), (retire, retired, kept, back, returned), (free, limits, timed, held)) = outcome?;
     swept?;
-    // The `temp_file_limit` of the first plan: the largest power of two in kB whose product with 10 + 10 connections stays under half the free
-    // volume (decision 566), and the next power of two past it.
     let temp = first.iter().find_map(|step| match step {
         Step::Bound { database: _, bound } => Some(bound.temp),
         Step::CreateRole { role: _ }
@@ -328,7 +293,6 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         (vec![("portfolio_db".to_owned(), 10), ("shop_db".to_owned(), 10)], ("1min".to_owned(), temp.to_string()), (Some("53300".to_owned()), 10)),
         "decision 566: each runtime role's limit of its replicas' pools and two more, and its session's timeout and temporary limit in its database"
     );
-    // `shop_db` asked alone holds half the connections of the two, so its temporary limit doubles, and both asked again take the first's.
     let alone = (temp * 2).min(1 << 30);
     let retired_steps = vec![bounded("shop_db", 10, alone), Step::Retire { role: "portfolio_db".to_owned() }, Step::Retire { role: "portfolio_db_owner".to_owned() }];
     let enabled = vec![Step::EnableLogin { role: "portfolio_db".to_owned() }, Step::EnableLogin { role: "portfolio_db_owner".to_owned() }, bounded("shop_db", 10, temp)];
@@ -343,10 +307,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
 #[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "The case hands its part's address to a copy of itself run under the caller's `PG*` variables, which no argument of a test carries")]
 async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller_reaches_a_session() -> Result<(), Box<dyn Error>> {
-    /// The variable through which the case hands its part's address to a copy of itself.
     const HANDED: &str = "ZIRBANA_TRIAL_FRONT_06_S7_ADDRESS";
-    // The copy's half: under `PGOPTIONS` the driver refuses before it connects, and under every other `PG*` variable it still reaches the
-    // part handed to it (decision 546).
     if let Some(handed) = env::var_os(HANDED) {
         let handed = handed.into_string().map_err(|text| io::Error::other(format!("an address of no UTF-8: {}", text.display())))?;
         let (server, rest) = handed.split_once(':').ok_or_else(|| io::Error::other("no server port handed"))?;
@@ -360,14 +321,12 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
         }
         return Ok(());
     }
-    // PostGIS makes a table of its own, which leaves a database fresh (decision 462).
     let failing = BTreeMap::from([(PathBuf::from("001.sql"), b"create table half (x int);\n".to_vec()), (PathBuf::from("002.sql"), b"select 1/0;\n".to_vec())]);
     let blog = Share { owner: owner("blog")?, spelling: "blog_db", extensions: BTreeSet::from(["postgis".to_owned()]), folder: Some(failing), replicas: 1 };
     let case = begun("zirbana-trial-front-06-s7-folder", &[("blog_db", Holds::Migrated)]).await?;
     let outcome = async {
         let instance = Name::try_new("postgres")?;
         let (address, keys) = (address(&case.record, &instance)?, passwords(&case.record, &instance));
-        // A folder that fails leaves its database with no comment and no relation but its extension's, which the next plan takes as fresh.
         let broken = plan(&address, &[&blog], &[], &keys).await?;
         let failed = created(&address, &broken, &keys).await;
         let mended = Share { folder: Some(BTreeMap::from([(PathBuf::from("001.sql"), b"create table half (x int);\n".to_vec())])), ..blog };

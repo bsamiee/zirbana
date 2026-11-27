@@ -1,22 +1,3 @@
-//! Trial 06 of `docs/ARCHITECTURE.md` section 09 on a machine its owner holds and reaches over a tailnet alone, whose SSH server is Tailscale
-//! SSH, since the machine's OpenSSH is masked, through the SSH driver of slice S3 of `docs/research/phase-07-plan.md`: one connection checks the
-//! machine's host key, authenticates, runs a command with its exit status and both streams, writes a file through a command's standard input,
-//! and reaches Docker's API through `bollard`'s custom transport (slice S3, decisions 186 and 395); a remote forward carrying this computer's
-//! registry to the machine is the case of `registry_reaches_a_machine`.
-//!
-//! Tailscale SSH at v1.104.7 refuses Docker's socket as a forwarded stream: it opens a `direct-streamlocal` channel only to a socket under the
-//! user's home, `/tmp`, or `/run/user/<uid>` (`ssh/tailssh/fwdmonitor.go:64-90`), so the driver reaches Docker's API as the Docker CLI reaches a
-//! daemon over SSH, by `docker system dial-stdio` on an exec channel of its own per request. It authenticates by its tailnet's policy alone,
-//! admitting a client key it never saw as it admits no key at all (`ssh/tailssh/tailssh.go:586-626`). The two cases that show both open their
-//! own `russh` connection, since the driver opens no socket channel and authenticates by key alone.
-//!
-//! The file case writes under `/tmp/zirbana-trial-06-files`, removing what a killed run left there before it starts and what it made before it
-//! asserts, and no other path. A person runs it:
-//! 1. Joins this computer to the machine's tailnet as an identity the tailnet policy's `ssh` rules accept for `root`
-//! 2. Sets `ZIRBANA_TRIAL_MACHINE` to the machine's name on the tailnet, and `ZIRBANA_TRIAL_HOST_KEY` to its Ed25519 host key as
-//!    `ssh-keyscan -t ed25519 <machine>` prints it after the name, or as `tailscale status --json` lists it among the peer's `sshHostKeys`
-//! 3. Runs `cargo nextest run -P live -E 'test(/^ssh_reaches_docker_on_a_machine::/)'`
-
 use core::time::Duration;
 use core::{assert_matches, future};
 use std::env::VarError;
@@ -36,10 +17,8 @@ use zirbana_drivers::docker::{DriverError, daemon, dialed};
 use zirbana_drivers::ssh::{Machine, MachineError, Ran, connected, ran, written};
 use zirbana_types::{Host, Refusal};
 
-/// The user decision 186 takes where `ssh({ host })` names none.
 const USER: &str = "root";
 
-/// What fails a case before it asserts.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Untried {
     #[error("`{name}` is unset or not Unicode")]
@@ -68,30 +47,23 @@ pub(crate) enum Untried {
     Io(#[from] io::Error),
 }
 
-/// The variable `name`, which the person running the case set.
 #[expect(clippy::disallowed_methods, reason = "A machine reaches a trial through the variables its person set, which no argument of a test carries")]
 fn variable(name: &'static str) -> Result<String, Untried> { std::env::var(name).map_err(|source| Untried::Unset { name, source }) }
 
-/// The machine as an environment states it, reached as `root`.
 fn ssh() -> Result<Ssh, Untried> { Ok(Ssh { host: Host::try_new(variable("ZIRBANA_TRIAL_MACHINE")?)?, user: None }) }
 
-/// The machine's host key as its person stated it, with the comment a `.pub` file holds and the wire's key never does.
 fn host_key() -> Result<PublicKey, Untried> {
     let mut key = PublicKey::from_openssh(&variable("ZIRBANA_TRIAL_HOST_KEY")?)?;
     key.set_comment("root@machine");
     Ok(key)
 }
 
-/// A new Ed25519 key, which no machine holds.
 fn drawn() -> Result<PrivateKey, Untried> { Ok(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?) }
 
-/// The driver's connection to the machine, by a key the store would hold, here one the machine never saw.
 pub(crate) async fn machine() -> Result<Machine, Untried> { Ok(connected(&ssh()?, Arc::new(drawn()?), host_key()?).await?) }
 
-/// Writes one measured line to the run's output.
 async fn written_out(line: String) -> io::Result<()> { tokio::io::stdout().write_all(format!("{line}\n").as_bytes()).await }
 
-/// A connection of `russh`'s own that takes any host key, for the two cases that read Tailscale SSH beside the driver.
 struct Unchecked;
 
 impl client::Handler for Unchecked {
@@ -100,7 +72,6 @@ impl client::Handler for Unchecked {
     fn check_server_key(&mut self, _server_public_key: &PublicKeyOrCertificate) -> impl Future<Output = Result<bool, Self::Error>> + Send { future::ready(Ok(true)) }
 }
 
-/// An unauthenticated connection of `russh`'s own to the machine.
 async fn unchecked() -> Result<client::Handle<Unchecked>, Untried> {
     let connecting = client::connect(Arc::new(client::Config::default()), (variable("ZIRBANA_TRIAL_MACHINE")?, 22), Unchecked);
     Ok(time::timeout(Duration::from_secs(30), connecting).await??)
@@ -181,7 +152,6 @@ async fn dockers_socket_is_refused_as_a_forwarded_stream_where_tmp_is_dialed() -
 
 #[tokio::test]
 async fn the_machines_docker_answers_the_driver_over_dial_stdio() -> Result<(), Untried> {
-    /// The platform of the machine the case was written against, a Hostinger KVM whose `uname -m` answers `x86_64`.
     const PLATFORM: &str = "linux/amd64";
     let docker = dialed(&machine().await?)?;
     let started = Instant::now();

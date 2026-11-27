@@ -1,21 +1,3 @@
-//! One sweep of `zirbana tend` on real Docker and real files, run by the property list `zirbana_planner::supervisor::timer` gives, loaded under
-//! launchd and started at once, beside a daemon whose log it rotates as the daemon writes (`docs/DESIGN.md` sections 08.3, 08.5, and 11,
-//! decisions 226, 236, 241, 250 to 252, 432, and 485 to 488).
-//!
-//! The case makes six containers named `zirbana-trial-tend-...`: an expiring one past its label's deadline, which goes, and an expiring one past
-//! its label but renewed by its deadline file, an expiring one whose label is ahead, a stable one with a past deadline label, a probe helper made
-//! now, and one with no label, which stay. Under a home of its own it installs the engine's own copy as `apply` does, once its plan names it,
-//! beside one of another version, which goes, and it holds a deadline file of no container, which goes, and the logs of a daemon no file names,
-//! which go, beside the session process's log, which stays.
-//!
-//! A manual daemon `zirbana.zirbana-trial-tend.local.writer` writes one numbered line every 20 milliseconds to its log under a limit of 1 KiB,
-//! its property list in the engine's own `daemons` folder, which no domain loads at login, so no entry of launchd's database of overrides is
-//! written. Once its log passes the limit the timer's bytes run, loaded as the manual job `zirbana-trial-tend` with `--home` naming the case's
-//! home, so no file of the owner's home is read, beside the timer's own file, which stays unloaded and names the copy. `launchctl kickstart`
-//! starts it in place of the next quarter hour. The sweep copies the log to `.1` and truncates it while the daemon writes, and every number the
-//! daemon wrote is found once, in order, across the two files. Both jobs are booted out and every container removed on every path out. A sweep
-//! reads every object of every project on this Docker, so the case runs only where Docker holds no object a sweep reads but its own.
-
 #![cfg(target_os = "macos")]
 
 use core::time::Duration;
@@ -49,11 +31,9 @@ use zirbana_types::{Lifetime, Name, Os};
 
 use crate::support::{built, socket};
 
-/// The label of the timer's job the case loads, and of the daemon whose log it rotates.
 const LABEL: &str = "zirbana-trial-tend";
 const WRITER: &str = "zirbana.zirbana-trial-tend.local.writer";
 
-/// What the case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error(transparent)]
@@ -70,15 +50,12 @@ enum Untried {
     Foreign(Vec<String>),
 }
 
-/// The user's domain the case's jobs load in, each booted out of it when this drops: `gui/<uid>` where the user owns the console, as the
-/// supervisor driver loads a user's job.
 struct Jobs {
     domain: String,
 }
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        // `bootout` of a job that is not loaded exits 3 or 113, so any exit stands, and a run that fails to start is a fault of the case.
         let booted = [LABEL, WRITER].map(|label| std::process::Command::new("launchctl").args(["bootout", &format!("{}/{label}", self.domain)]).status());
         assert!(booted.iter().all(Result::is_ok) || std::thread::panicking(), "the case boots out its jobs: {booted:?}");
     }
@@ -87,11 +64,8 @@ impl Drop for Jobs {
 #[tokio::test]
 async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_written_and_leaves_the_rest() -> Result<(), Untried> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
-    /// An image pinned by digest.
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    /// The labels of an expiring container of the case's project whose label holds this deadline.
     fn expiring(deadline: &str) -> Vec<(&str, &str)> { vec![(PROJECT, LABEL), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, deadline)] }
-    // The names of a folder's files in byte order, those a write by rename stages left out.
     let entries = async |folder: &PathBuf| {
         let (mut read, mut found) = (fs_err::tokio::read_dir(folder).await?, Vec::new());
         while let Some(entry) = read.next_entry().await? {
@@ -100,9 +74,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         found.sort();
         io::Result::Ok(found)
     };
-    // A failure naming what ran and what it wrote to its error stream.
     let failed = |what: &str, output: &Output| io::Error::other(format!("{what} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr)));
-    // Runs a program and fails where it exits other than 0, returning what it printed.
     let ran = async |program: &str, arguments: &[&str]| {
         let output = Command::new(program).args(arguments).output().await?;
         output.status.success().ok_or_else(|| failed(program, &output))?;
@@ -110,14 +82,12 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     };
     let socket = socket().await?;
     let docker = reached(&socket)?;
-    // Whether Docker holds a container of this name.
     let held = async |name: &str| match docker.inspect_container(name, None).await {
         Ok(_) => Ok(true),
         Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(false),
         Err(error) => Err(error),
     };
     let names = ["expired", "renewed", "ahead", "stable", "probe", "plain", "active"].map(|name| format!("{LABEL}-{name}"));
-    // Removes each container of the case, gone already where Docker answers 404.
     let missing = |removal: Result<(), Error>| match removal {
         Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
         removal => removal,
@@ -130,7 +100,6 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         Ok::<_, Error>(())
     };
     cleared().await?;
-    // Every object a sweep reads by its labels, by name, past this case's own.
     let mut foreign = Vec::new();
     for filter in listed() {
         let containers =
@@ -143,9 +112,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     if !foreign.is_empty() {
         return Err(Untried::Foreign(foreign));
     }
-    // The engine as Cargo builds it, installed as its own copy under a home of the case's own.
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
-    // A home in the system's temporary folder with a short name, since the engine's endpoint under it is a socket path of at most 104 bytes.
     let home = tempfile::tempdir()?;
     let path = home.path();
     let (copy, other) = (kept(Scope::User, path, Own::Engine { version: VERSION }), kept(Scope::User, path, Own::Engine { version: "0.0.1-trial" }));
@@ -166,10 +133,8 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     for file in [renewed.clone(), renewed.with_file_name(format!("{LABEL}-gone"))] {
         fs_err::tokio::write(file, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, received: 0 })?).await?;
     }
-    // What a crashed write by rename leaves, and a folder's own file, which a sweep reads past.
     fs_err::tokio::write(renewed.with_file_name(".tmpstray"), b"half a record").await?;
     fs_err::tokio::write(other.parent().and_then(|version| version.parent()).ok_or_else(|| io::Error::other("a copy with no folder"))?.join(".DS_Store"), b"").await?;
-    // A container traffic renews, ahead of its deadline, whose first sweep records its deadline in a file (decision 228).
     let active = [expiring(&ahead), vec![(RENEW, "activity"), (TIME, "1h")]].concat();
     let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![(LIFETIME, "stable"), (DEADLINE, &past)], vec![(PROJECT, PROBE)], vec![], active];
     let uid = rustix::process::getuid().as_raw();
@@ -181,10 +146,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             let body = ContainerCreateBody { image: Some(BASE.to_owned()), cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]), labels: Some(labelled), ..ContainerCreateBody::default() };
             docker.create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
         }
-        // Traffic is read of a running container's networks.
         docker.start_container(&names[6], None).await?;
-        // The install `apply` plans of this engine: its copy written once it differs, and its timer's files, here written and left unloaded under
-        // the owner's own label, so the timer is loaded at each plan (decision 488).
         let files = timer(Os::Macos, Scope::User, path, VERSION)?;
         let install = async || {
             let differs = !same(On::Here, engine.as_std_path(), &copy).await?;
@@ -199,8 +161,6 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             fs_err::tokio::write(file, bytes).await?;
         }
         let second = install().await?;
-        // The daemon writes its numbered lines under a limit of 1 KiB, from a list in the engine's own folder, which launchd loads by `bootstrap`
-        // alone.
         let document = json!({ "schema": VERSION, "backend": "zirbana-trial-tend", "local": { "daemons": [{
             "id": "daemon:writer", "command": ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done"], "logs": { "maxSize": "1KiB" }, "keep": { "start": "manual" }
         }] } });
@@ -216,7 +176,6 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         changed(On::Here, Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
         let log = kept(Scope::User, path, Own::Log { name: WRITER });
         let started = Instant::now();
-        // The log is absent until the daemon's first line.
         while match fs_err::tokio::metadata(&log).await {
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => 0,
             metadata => metadata?.len(),
@@ -225,28 +184,23 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         {
             time::sleep(Duration::from_millis(100)).await;
         }
-        // The timer's bytes, loaded from a manual job's place, which reads the case's home.
         let bytes = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
         let trial = String::from_utf8(bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(Scope::User, path)), &format!("<string>{LABEL}</string>"));
         let job = BTreeMap::from([(kept(Scope::User, path, Own::Job { name: LABEL }), trial.into_bytes())]);
         changed(On::Here, Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
-        // The run has ended once its job holds no process and either the expired container is gone or the run failed, read each half second for a
-        // minute.
         let ended = loop {
             let listing = Command::new("launchctl").args(["list", LABEL]).output().await?;
             let read = status(Os::Macos, LABEL, listing.status.code().unwrap_or(-1), &String::from_utf8_lossy(&listing.stdout));
             let gone = !held(&names[0]).await?;
             match read {
                 Ok(read @ (Status::Exited { .. } | Status::Signalled { .. })) if gone || read != (Status::Exited { code: 0 }) => break Some(read),
-                // A job loaded and never run prints neither key, which reads as no status.
                 Ok(Status::Unloaded | Status::Running { .. } | Status::Exited { .. } | Status::Signalled { .. }) | Err(ParseStatusError { .. }) if kicked.elapsed() > Duration::from_secs(60) =>
                     break None,
                 Ok(Status::Unloaded | Status::Running { .. } | Status::Exited { .. } | Status::Signalled { .. }) | Err(ParseStatusError { .. }) => time::sleep(Duration::from_millis(500)).await,
             }
         };
-        // The daemon writes on past the rotation, then stops.
         time::sleep(Duration::from_millis(500)).await;
         ran("launchctl", &["bootout", &format!("{}/{WRITER}", jobs.domain)]).await?;
         let mut left = Vec::new();

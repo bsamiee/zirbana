@@ -1,8 +1,3 @@
-//! The bases an app's image is built on (slice S8 of `docs/research/phase-07-plan.md`): the closure of an app in its workspace as its
-//! manifests and lockfile state it or its tool lists it, the images its toolchain fields choose, the multi-stage Dockerfile the engine
-//! generates for each base, and the hash that decides a rebuild, each expected value written from `DESIGN.md` sections 09.1 and 09.2,
-//! decisions 344, 350, and 524, the pin files, `global.json`'s matching rules, and the recipes and tool output trials 14, 28, and 29 ran.
-
 use core::cell::RefCell;
 use core::error::Error;
 use core::pin::pin;
@@ -19,7 +14,6 @@ use tempfile::TempDir;
 use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Images, Package, Roll, closure, dockerfile, rebuild};
 use zirbana_types::Key;
 
-/// What a closure's reading fails at here: the catalog's refusal, a command the reading of a base that runs none asked for, or a wait.
 #[derive(Debug, thiserror::Error)]
 enum Read {
     #[error(transparent)]
@@ -30,7 +24,6 @@ enum Read {
     Waited,
 }
 
-/// What `reading` gives, every command of which this file answers at once, so its first poll holds it.
 fn polled(reading: impl Future<Output = Result<Closure, Read>>) -> Result<Closure, Read> {
     match pin!(reading).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(read) => read,
@@ -38,16 +31,12 @@ fn polled(reading: impl Future<Output = Result<Closure, Read>>) -> Result<Closur
     }
 }
 
-/// The closure of `base` in `snapshot`, where no command of its tool runs.
 fn read(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Read> { polled(closure(base, snapshot, async |_: Evaluation<'_>| Err(Read::Ran))) }
 
-/// A Node package folder with nothing of its build stated.
 fn node(folder: &str) -> Base { Base::Node(package(folder)) }
 
-/// The final image of the `python` and `rust` pins.
 const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
-/// The newest Node pin, the one a workspace stating no Node version takes.
 const NODE26: Images = Images {
     version: [26, 13, 1],
     build: "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
@@ -55,7 +44,6 @@ const NODE26: Images = Images {
     manager: Some("12.23.0"),
 };
 
-/// The one Rust pin.
 const RUST: Images = Images {
     version: [1, 100, 0],
     build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2",
@@ -63,15 +51,10 @@ const RUST: Images = Images {
     manager: None,
 };
 
-/// The one uv pin.
 const UV: Images =
     Images { version: [0, 13, 10], build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None };
 
-/// A pnpm workspace as a snapshot holds it, each root file and manifest by its path: an app reaching a package that reaches another as a
-/// development dependency, and a package that reaches the app's dependency in turn.
 fn workspace() -> BTreeMap<String, Vec<u8>> {
-    // The lockfile of the pnpm workspace below, as pnpm 12.23.0 wrote it for a root `package.json` naming `pnpm@12.23.0`: its own version's
-    // document first, its packages left out here, then the workspace's.
     const LOCKFILE: &str = "---
 lockfileVersion: '9.0'
 
@@ -127,7 +110,6 @@ importers:
     files.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect()
 }
 
-/// A closure of a workspace at `root` on `images` from its parts, with no stub.
 fn closure_of<const F: usize, const M: usize, const S: usize>(root: &str, files: [&str; F], manifests: [&str; M], sources: [&str; S], images: Images) -> Closure {
     let set = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
     Closure { root: root.to_owned(), files: set(&files), manifests: set(&manifests), sources: set(&sources), stubs: BTreeSet::new(), images }
@@ -156,7 +138,6 @@ fn pnpm_closure_of_a_workspace_below_the_root_reads_its_own_lockfile() -> Result
     Ok(())
 }
 
-/// A lone package, which pnpm locks as the one importer `.` with no workspace file.
 fn lone() -> BTreeMap<String, Vec<u8>> {
     let lockfile = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n";
     BTreeMap::from([("package.json".to_owned(), br#"{ "name": "solo", "version": "1.0.0" }"#.to_vec()), ("pnpm-lock.yaml".to_owned(), lockfile.as_bytes().to_vec())])
@@ -210,8 +191,6 @@ fn node_no_pin_admits_is_refused_at_the_package_stating_it() {
     assert_matches!(&refused, Err(Read::Closure(ClosureError::Unpinned { path, range })) if path == "apps/portfolio/package.json" && Ok(range) == stated.as_ref());
 }
 
-/// A Cargo workspace: an app reaching a member through `workspace = true`, that member reaching a crate outside every member glob as a
-/// dev-dependency, a member nothing reaches, and a member glob's folder the workspace excludes.
 const CARGO: [(&str, &str); 9] = [
     ("Cargo.toml", "[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\nexclude = [\"crates/legacy\"]\nresolver = \"3\"\n\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n"),
     ("Cargo.lock", "version = 4\n"),
@@ -224,10 +203,8 @@ const CARGO: [(&str, &str); 9] = [
     ("README.md", "Not a manifest\n"),
 ];
 
-/// The Cargo workspace as a snapshot holds it.
 fn crates() -> BTreeMap<String, Vec<u8>> { CARGO.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect() }
 
-/// A crate of `CARGO` by its folder.
 fn crate_(folder: &str) -> Base { Base::Rust(Crate { folder: folder.to_owned(), bin: None, build: None, cache: Vec::new(), env: BTreeMap::new() }) }
 
 #[test]
@@ -272,7 +249,6 @@ fn cargo_closure_equals_what_cargo_metadata_resolves() -> Result<(), Box<dyn Err
 
 #[test]
 fn cargo_closure_with_its_stubs_is_a_workspace_cargo_loads() -> Result<(), Box<dyn Error>> {
-    // A Cargo workspace whose root is a package, with members declaring targets with and with no `path`, as their sources lay them out.
     const TARGETED: [(&str, &str); 9] = [
         ("Cargo.toml", "[package]\nname = \"site\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\n"),
         ("Cargo.lock", "version = 4\n"),
@@ -342,10 +318,8 @@ fn cargo_closure_with_no_lockfile_is_refused() {
     assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlocked { folder, lockfile: "Cargo.lock" })) if folder == "apps/tiler");
 }
 
-/// Each evaluation a reading asked for, by its image, the paths it holds, the folder it runs in, and its command.
 type Asked = RefCell<Vec<(&'static str, BTreeSet<String>, String, String)>>;
 
-/// The closure of `base` in `snapshot`, each command answered by `answer` and recorded in `asked`.
 fn evaluated(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, asked: &Asked, answer: impl Fn(&str) -> &'static str) -> Result<Closure, Read> {
     let run = async |evaluation: Evaluation<'_>| {
         let command = evaluation.command.join(" ");
@@ -356,7 +330,6 @@ fn evaluated(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, asked: &Asked, a
     polled(closure(base, snapshot, run))
 }
 
-/// The uv workspace of `live-tests/tests/bases_build_an_app/python`, with an app source and a file below it no reading needs.
 fn services() -> BTreeMap<String, Vec<u8>> {
     let files = [
         ("services/pyproject.toml", "[project]\nname = \"studio\"\nversion = \"0.1.0\"\n\n[tool.uv.workspace]\nmembers = [\"apps/*\", \"packages/*\"]\n\n[tool.uv]\npackage = false\n"),
@@ -372,13 +345,10 @@ fn services() -> BTreeMap<String, Vec<u8>> {
     files.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect()
 }
 
-/// What `uv export --format pylock.toml --only-emit-local` of uv 0.13.10 printed of the app over that workspace, its header left out (a run
-/// in the pinned image).
 const INGEST: &str = include_str!("../fixtures/bases-uv-ingest.pylock.toml");
 
 #[test]
 fn uv_closure_is_what_uv_export_lists_of_the_app_and_of_its_workspace() -> Result<(), Box<dyn Error>> {
-    // What it printed of the whole workspace.
     const WORKSPACE: &str = include_str!("../fixtures/bases-uv-workspace.pylock.toml");
     let asked = Asked::default();
     let read = evaluated(&Base::Python(package("./services/apps/ingest")), &services(), &asked, |command| if command.contains("--all-packages") { WORKSPACE } else { INGEST })?;
@@ -402,7 +372,6 @@ fn uv_closure_of_a_folder_with_no_pyproject_is_refused() {
     assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlisted { folder, root })) if folder == "services/apps/blog" && root == "services");
 }
 
-/// The .NET repository of `live-tests/tests/bases_build_an_app/dotnet`, with a `global.json` holding a comment and an import of `Shared`.
 fn solution(global: Option<&str>) -> BTreeMap<String, Vec<u8>> {
     let files = [
         ("Directory.Build.props", "<Project />\n"),
@@ -417,9 +386,6 @@ fn solution(global: Option<&str>) -> BTreeMap<String, Vec<u8>> {
     iter::chain(files, global).map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect()
 }
 
-/// The answer of the SDK 11.0.100 to each command of a .NET reading of `Api.csproj` (a run in the pinned image): its restore graph, the
-/// projects left as they are and the rest of it out, and the boundaries `-preprocess` marks each file it imports with, one from the SDK and
-/// one of the repository among them.
 fn sdk(command: &str) -> &'static str {
     const GRAPH: &str = include_str!("../fixtures/bases-dotnet-graph.json");
     const PREPROCESSED: &str = include_str!("../fixtures/bases-dotnet-preprocessed.xml");
@@ -473,10 +439,8 @@ fn dotnet_sdk_no_pin_matches_is_refused_at_its_global_json(#[case] global: &str,
     Ok(())
 }
 
-/// A Node, Python, or Rust package folder with nothing of its build stated.
 fn package(folder: &str) -> Package { Package { folder: folder.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() } }
 
-/// The closure of `node('./apps/portfolio')` in the workspace of `DESIGN.md` section 09.1's example.
 fn portfolio() -> Closure {
     let manifests = ["apps/portfolio/package.json", "packages/ui/package.json", "packages/unrelated/package.json"];
     closure_of("", ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], manifests, ["apps/portfolio", "packages/ui"], NODE26)
@@ -551,7 +515,6 @@ fn a_stated_build_copies_the_whole_snapshot_runs_its_arguments_under_its_caches_
     Ok(())
 }
 
-/// Tree ids of two paths of an app, the empty tree's and the empty blob's.
 fn trees() -> BTreeMap<String, String> {
     BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())])
 }
@@ -559,8 +522,6 @@ fn trees() -> BTreeMap<String, String> {
 #[test]
 fn rebuild_hash_is_the_sha256_of_its_canonical_inputs() -> Result<(), serde_json::Error> {
     let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
-    // SHA-256 of `{"dockerfile":"FROM scratch\n","env":{"API_URL":"https://api.example"},"trees":{"apps/portfolio":"4b82…","pnpm-lock.yaml":"e69d…"}}`
-    // with each id whole, written by Python's `json.dumps(sort_keys=True, separators=(",", ":"))` and `hashlib.sha256`.
     assert_eq!(rebuild("FROM scratch\n", &env, &trees())?, "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f");
     Ok(())
 }

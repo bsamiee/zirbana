@@ -1,5 +1,3 @@
-//! `local` resolved on this computer.
-
 use core::iter;
 
 use nonempty_collections::NEVec;
@@ -11,17 +9,12 @@ use crate::Resources;
 use crate::parts::{Instance, landed, requested};
 use crate::rules::kept;
 
-/// Resolves `local` on this computer, each field left out at its default and each request of an app a share of a derived instance.
-///
-/// Every refusal is joined: a value a supervisor cannot honor, an extension no instance can install, a name past its limit, and two processes that
-/// state one port, since `exec` runs each on this computer, where one port holds one listener (decision 255).
 pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
     let supervisor = match system {
         Os::Macos => Launchd,
         Os::Linux => Systemd,
     };
     let (containers, daemons) = document.local.as_ref().map_or((&[][..], &[][..]), |local| (&local.containers, &local.daemons));
-    // A daemon of `local` runs under its user's supervisor unless it states the system's (DESIGN 08.3), and every thing on this computer.
     let (containers, daemons, mut refused) = kept(containers, daemons, supervisor, Scope::User, |_| Ok(()));
     let (shares, requested) = requested(&document.apps);
     let instances = landed(shares, &[], &[]).0.map(|((category, member), _, shares)| Instance { category, shares, placed: member }).collect();

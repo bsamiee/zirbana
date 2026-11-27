@@ -1,14 +1,3 @@
-//! Trials 26, 27, and 31 of `docs/ARCHITECTURE.md` section 09 over the Git driver, with the Git program of this computer as the oracle: a
-//! snapshot's tree is the tree `git add -A -- <pathspec>` writes from a copy of the index, the user's index stays as it was, its ref and commit
-//! keep HEAD as decision 358 states, a laptop's uncommitted work and a shallow clone of that work committed give one tree, a snapshot limited
-//! by pathspecs gives each app's paths the subtrees a full one gives, and `git daemon` serves its ref on loopback for as long as the engine
-//! holds it (slice S7 of `docs/research/phase-07-plan.md`, decision 354, and `docs/DESIGN.md` section 09.1). A path under large-file storage,
-//! a submodule holding uncommitted work or named by a remote no builder reaches inside the paths, and an unmerged path outside them, which
-//! Git writes no tree of, are refused by name.
-//!
-//! Each repository sits under a temporary folder of its case, removed on every path out, and reads this computer's Git configuration as the
-//! driver does, so the oracle and the driver read one configuration. The large-file case runs `git-lfs`, which GitHub's runner images hold.
-
 use core::assert_matches;
 use core::time::Duration;
 use std::fs::Permissions;
@@ -28,21 +17,18 @@ use zirbana_drivers::git::{Entered, SNAPSHOTS, Unbuilt, Unsnapped, served, snaps
 
 type Failure = Box<dyn core::error::Error>;
 
-/// What `git <arguments>` printed in `folder`, trimmed, with commits unsigned and no hook run, or its exit as an error.
 async fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("git").arg("-C").arg(folder).args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"]).args(arguments).stdin(Stdio::null()).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("git {arguments:?} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
 }
 
-/// Writes `bytes` at `path` under `folder`, its parents made.
 async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
     let file = folder.join(path);
     fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
     fs_err::tokio::write(file, bytes).await
 }
 
-/// A repository of one commit: two apps' files, a library outside both, root files, and an ignore file for `*.log`, under `user.name` `Trial`.
 async fn committed(folder: &Path) -> io::Result<()> {
     git(folder, &["init", "-q", "-b", "main"]).await?;
     git(folder, &["config", "user.name", "Trial"]).await?;
@@ -61,7 +47,6 @@ async fn committed(folder: &Path) -> io::Result<()> {
     git(folder, &["commit", "-q", "-m", "base"]).await.map(drop)
 }
 
-/// The tree `git add -A -- <pathspecs>` then `git write-tree` write from a copy of `folder`'s index, the oracle of decision 354.
 async fn oracle(folder: &Path, pathspecs: &[&str]) -> io::Result<String> {
     let copy = TempDir::new()?;
     let index = copy.path().join("index");
@@ -75,10 +60,8 @@ async fn oracle(folder: &Path, pathspecs: &[&str]) -> io::Result<String> {
     run(&["write-tree"]).await
 }
 
-/// The bytes of `folder`'s own index, which a snapshot leaves as it found them.
 async fn index(folder: &Path) -> io::Result<Vec<u8>> { fs_err::tokio::read(folder.join(".git/index")).await }
 
-/// Changes inside and outside `apps`, staged and on disk alone, as trial 26's probe held them (`research/behind/plan-07-build.md` row 13).
 async fn staged_and_on_disk(folder: &Path) -> io::Result<()> {
     wrote(folder, "apps/web/index.js", b"console.log('changed on disk')\n").await?;
     wrote(folder, "apps/web/new.js", b"untracked\n").await?;
@@ -91,56 +74,48 @@ async fn staged_and_on_disk(folder: &Path) -> io::Result<()> {
     wrote(folder, "libs/x/lib.js", b"export const x = 2\n").await
 }
 
-/// A file removed on disk inside `apps`, one removed from the index alone outside it, and one renamed inside.
 async fn removed(folder: &Path) -> io::Result<()> {
     fs_err::tokio::remove_file(folder.join("apps/web/index.js")).await?;
     git(folder, &["rm", "-q", "--cached", "libs/x/lib.js"]).await?;
     fs_err::tokio::rename(folder.join("apps/api/main.py"), folder.join("apps/api/app.py")).await
 }
 
-/// `core.autocrlf` on, with a changed file and a new one written with CRLF line endings.
 async fn crlf_under_autocrlf(folder: &Path) -> io::Result<()> {
     git(folder, &["config", "core.autocrlf", "true"]).await?;
     wrote(folder, "apps/web/index.js", b"one\r\ntwo\r\n").await?;
     wrote(folder, "apps/web/new.js", b"three\r\n").await
 }
 
-/// `text=auto` from a new `.gitattributes` inside `apps`, with a CRLF file it normalizes and a binary file it leaves.
 async fn crlf_under_text_auto(folder: &Path) -> io::Result<()> {
     wrote(folder, "apps/.gitattributes", b"* text=auto\n").await?;
     wrote(folder, "apps/web/index.js", b"one\r\ntwo\r\n").await?;
     wrote(folder, "apps/web/blob.bin", b"\0\r\n\x01").await
 }
 
-/// A clean filter of this repository's configuration that writes each letter in upper case, for `*.up` files.
 async fn clean_filter(folder: &Path) -> io::Result<()> {
     git(folder, &["config", "filter.upper.clean", "tr a-z A-Z"]).await?;
     wrote(folder, ".gitattributes", b"*.up filter=upper\n").await?;
     wrote(folder, "apps/web/shout.up", b"quiet words\n").await
 }
 
-/// A new link, and a tracked file replaced by a link.
 async fn links(folder: &Path) -> io::Result<()> {
     symlink("../../root.txt", folder.join("apps/web/root")).await?;
     fs_err::tokio::remove_file(folder.join("apps/web/package.json")).await?;
     symlink("index.js", folder.join("apps/web/package.json")).await
 }
 
-/// The executable bit set on a tracked file and on a new one.
 async fn executable(folder: &Path) -> io::Result<()> {
     fs_err::tokio::set_permissions(folder.join("apps/web/index.js"), Permissions::from_mode(0o755)).await?;
     wrote(folder, "apps/web/run.sh", b"#!/bin/sh\n").await?;
     fs_err::tokio::set_permissions(folder.join("apps/web/run.sh"), Permissions::from_mode(0o755)).await
 }
 
-/// Without `core.fileMode`, the executable bit set on a changed tracked file and on a new one, which Git takes from the index, or leaves off.
 async fn executable_without_file_mode(folder: &Path) -> io::Result<()> {
     git(folder, &["config", "core.fileMode", "false"]).await?;
     wrote(folder, "apps/web/index.js", b"console.log('changed')\n").await?;
     executable(folder).await
 }
 
-/// Without `core.symlinks`, a committed link checked out as a regular file of its target, whose target changes on disk.
 async fn link_without_symlinks(folder: &Path) -> io::Result<()> {
     symlink("../../root.txt", folder.join("apps/web/root")).await?;
     git(folder, &["add", "apps/web/root"]).await?;
@@ -150,8 +125,6 @@ async fn link_without_symlinks(folder: &Path) -> io::Result<()> {
     wrote(folder, "apps/web/root", b"../../libs/x/lib.js").await
 }
 
-/// A submodule at `apps/sub` whose `.gitmodules` names `url`, committed at its origin's first commit, then checked out at its second, which
-/// `git submodule add` reads from the folder beside the superproject.
 async fn submodule_from(folder: &Path, url: &str) -> io::Result<()> {
     let origin = folder.join("../origin");
     fs_err::tokio::create_dir_all(&origin).await?;
@@ -166,40 +139,33 @@ async fn submodule_from(folder: &Path, url: &str) -> io::Result<()> {
     git(&folder.join("apps/sub"), &["checkout", "-q", "main"]).await.map(drop)
 }
 
-/// A submodule of a remote a builder reaches, moved on disk.
 async fn submodule_moved(folder: &Path) -> io::Result<()> { submodule_from(folder, "https://example.invalid/origin.git").await }
 
-/// A moved submodule whose move `git add` stages.
 async fn submodule_staged(folder: &Path) -> io::Result<()> {
     submodule_moved(folder).await?;
     git(folder, &["add", "apps/sub"]).await.map(drop)
 }
 
-/// A moved submodule under `diff.ignoreSubmodules=all`, which `git status` reads and `git add` does not.
 async fn submodule_moved_under_diff_ignore(folder: &Path) -> io::Result<()> {
     submodule_moved(folder).await?;
     git(folder, &["config", "diff.ignoreSubmodules", "all"]).await.map(drop)
 }
 
-/// A moved submodule whose `.gitmodules` entry gains `ignore = all` on disk, which `git add` reads and keeps the committed gitlink by.
 async fn submodule_ignored_in_gitmodules(folder: &Path) -> io::Result<()> {
     submodule_moved(folder).await?;
     git(folder, &["config", "-f", ".gitmodules", "submodule.apps/sub.ignore", "all"]).await.map(drop)
 }
 
-/// A moved submodule with a tracked file of its own changed.
 async fn submodule_dirty(folder: &Path) -> io::Result<()> {
     submodule_moved(folder).await?;
     wrote(folder, "apps/sub/root.txt", b"uncommitted\n").await
 }
 
-/// A moved submodule holding a file its repository does not track.
 async fn submodule_untracked(folder: &Path) -> io::Result<()> {
     submodule_moved(folder).await?;
     wrote(folder, "apps/sub/new.txt", b"untracked\n").await
 }
 
-/// `path` changed on two branches and merged, its conflict on disk and unresolved in the index.
 async fn conflicted(folder: &Path, path: &str) -> io::Result<()> {
     git(folder, &["checkout", "-q", "-b", "other"]).await?;
     wrote(folder, path, b"other\n").await?;
@@ -207,12 +173,10 @@ async fn conflicted(folder: &Path, path: &str) -> io::Result<()> {
     git(folder, &["checkout", "-q", "main"]).await?;
     wrote(folder, path, b"main\n").await?;
     git(folder, &["commit", "-q", "-am", "main"]).await?;
-    // Git ends a merge that leaves a conflict with status 1.
     let merged = Command::new("git").arg("-C").arg(folder).args(["merge", "-q", "other"]).stdin(Stdio::null()).stdout(Stdio::null()).status().await?;
     (merged.code() == Some(1)).ok_or_else(|| io::Error::other(format!("the merge of `{path}` ended with {merged}, where a conflict ends it with 1")))
 }
 
-/// A file under large-file storage staged at the repository's root, outside `apps`, cleaned into its pointer by `git-lfs`.
 async fn large_file_outside(folder: &Path) -> io::Result<()> {
     git(folder, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]).await?;
     git(folder, &["config", "filter.lfs.required", "true"]).await?;
@@ -270,7 +234,6 @@ async fn a_second_snapshot_of_one_tree_names_the_first_commit() -> Result<(), Fa
     committed(home.path()).await?;
     staged_and_on_disk(home.path()).await?;
     let first = snapshot(home.path().to_owned(), vec!["apps".to_owned()]).await?;
-    // A commit's time has whole seconds, so a new commit of one tree a second later takes another id.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let second = snapshot(home.path().to_owned(), vec!["apps".to_owned()]).await?;
     assert_eq!((second.tree, second.commit), (first.tree, first.commit), "BuildKit keys a Git source by its commit, so one tree keeps one commit while HEAD stays");
@@ -317,8 +280,6 @@ async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] move
     Ok(())
 }
 
-// BuildKit's Git source runs `git submodule update --init --recursive` over its whole checkout unless its URL states `submodules=false`
-// (`buildkit@v0.35.1 source/git/source.go:1292`), so a build fetches submodules only where its paths hold one.
 #[rstest]
 #[case::inside(&["apps"], "https://example.invalid/origin.git", true)]
 #[case::outside_of_no_reachable_remote(&["libs"], "../origin", false)]
@@ -364,7 +325,6 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
     git(&pushed, &["-c", "user.name=CI", "-c", "user.email=ci@example.com", "add", "-A"]).await?;
     git(&pushed, &["-c", "user.name=CI", "-c", "user.email=ci@example.com", "commit", "-q", "-m", "work"]).await?;
     git(&pushed, &["push", "-q", "origin", "main"]).await?;
-    // A local clone takes no depth, and `--no-local` sends it through Git's transport, which does.
     git(home.path(), &["clone", "-q", "--no-local", "--depth", "1", "origin.git", "ci"]).await?;
     let clean = snapshot(ci.clone(), Vec::new()).await?;
     assert_eq!(git(&ci, &["rev-parse", "--is-shallow-repository"]).await?, "true", "the CI clone is shallow");
@@ -375,7 +335,6 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
 
 #[tokio::test]
 async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_full_one_gives() -> Result<(), Failure> {
-    // Files of a tree large enough that a walk of all of it shows in its time.
     const FILES: usize = 20_000;
     const PATHS: [&str; 3] = ["apps/web", "libs/x", "root.txt"];
     let home = TempDir::new()?;
@@ -406,22 +365,17 @@ async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_f
     Ok(())
 }
 
-/// A file under large-file storage inside `apps`, untracked.
 async fn large_file_inside(folder: &Path) -> io::Result<()> {
     wrote(folder, ".gitattributes", b"*.bin filter=lfs diff=lfs merge=lfs -text\n").await?;
     wrote(folder, "apps/web/model.bin", b"version https://git-lfs.github.com/spec/v1\n").await
 }
 
-/// That file committed.
 async fn large_file_committed(folder: &Path) -> io::Result<()> {
     large_file_inside(folder).await?;
     git(folder, &["add", "-A"]).await?;
     git(folder, &["commit", "-q", "-m", "model"]).await.map(drop)
 }
 
-// BuildKit's Git source checks out a pointer file, and runs `git submodule update --init --recursive` against each submodule's own remote
-// with no session, so no credential, an SSH agent, or this computer's folders (`research/build-input.md` section 13); `git write-tree` refuses
-// an index holding an unmerged path, which `git add -A -- apps` leaves unmerged outside `apps`.
 #[rstest]
 #[case::large_file_untracked(large_file_inside, "apps/web/model.bin", Unbuilt::Stored)]
 #[case::large_file_tracked(large_file_committed, "apps/web/model.bin", Unbuilt::Stored)]
@@ -471,7 +425,6 @@ async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result
     git(&builder, &["init", "-q", "--bare"]).await?;
     let held = served(&taken.repository).await?;
     let reference = format!("{SNAPSHOTS}{}", taken.tree);
-    // BuildKit's Git source fetches a named ref into a tag of that name at depth 1 (`research/build-input.md` section 13).
     let url = format!("git://127.0.0.1:{}/{}", held.port, held.path);
     git(&builder, &["fetch", "-q", "--depth=1", "--no-tags", &url, &format!("{reference}:refs/tags/{reference}")]).await?;
     let fetched = (git(&builder, &["rev-parse", &format!("refs/tags/{reference}")]).await?, git(&builder, &["rev-parse", &format!("refs/tags/{reference}^{{tree}}")]).await?);

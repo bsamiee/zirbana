@@ -1,5 +1,3 @@
-//! What each supervisor cannot honor of a kept thing, as the tables of DESIGN 08.2 and 08.3, and each container and daemon kept under them.
-
 use core::iter;
 use core::num::NonZero;
 
@@ -9,9 +7,6 @@ use zirbana_types::{Attempts, By, Field, Lifetime, Ready, Refusal, Restart, Sign
 
 use crate::{Keep, keep, split};
 
-/// Each field of a kept thing's `keep` that its supervisor refuses, read beside the `port` of its row, by DESIGN 08.2: Docker takes a count of
-/// attempts under `on-failure` alone (`research/this-computer.md` 04.04) and counts a health check's time in nanoseconds a create body holds below
-/// 2^53 (decision 359), and a request that names no port goes to its row's `port`, which no daemon or instance states (decision 224).
 pub(crate) fn unhonored_by(supervisor: Supervisor, keep: &Keep, port: Option<NonZero<u16>>) -> impl Iterator<Item = (Field, By)> {
     const KEEP: [(Field, &[Supervisor], fn(&Keep, Option<NonZero<u16>>) -> bool); 8] = [
         (Field::Start, &[Docker], |keep, _| keep.start == Start::Login),
@@ -27,12 +22,6 @@ pub(crate) fn unhonored_by(supervisor: Supervisor, keep: &Keep, port: Option<Non
     fields.map(move |(field, _, _)| (field, By::Supervisor(supervisor)))
 }
 
-/// The containers and daemons of one environment, each kept by Docker or by `supervisor` with each `keep` field it leaves out at its kept thing's
-/// own, each daemon under `scope` where it states none, and each on the machine `land` lands its thing on, beside each refusal of a supervisor or of
-/// `land`.
-///
-/// A daemon starts at its user's login under user scope and with its computer under system scope (DESIGN 08.2 kept thing 01), and a declared
-/// container is kept as section 08.2 keeps one, an ephemeral one as it keeps a sandbox (decision 112).
 pub(crate) fn kept<On>(
     containers: &[Container],
     daemons: &[Daemon],
@@ -40,8 +29,6 @@ pub(crate) fn kept<On>(
     scope: Scope,
     land: impl Fn(&Thing) -> Result<On, Option<(Field, By)>>,
 ) -> (Vec<Container<Keep, On>>, Vec<Daemon<Keep, Scope, On>>, Vec<Refusal>) {
-    // A field of a daemon its supervisor refuses by more than `keep`, by DESIGN 08.2 and 08.3: a user's supervisor starts nothing at boot, since
-    // the engine turns on no lingering (decision 480), and a system's starts nothing at a login.
     const DAEMON: [(Field, &[Supervisor], fn(&Daemon<Keep, Scope>) -> bool); 6] = [
         (Field::Start, &[Launchd, Systemd], |daemon| daemon.keep.start == Start::Boot && daemon.scope == Scope::User),
         (Field::Start, &[Launchd, Systemd], |daemon| daemon.keep.start == Start::Login && daemon.scope == Scope::System),

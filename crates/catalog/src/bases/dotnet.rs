@@ -1,5 +1,3 @@
-//! The closure of a `dotnet` app, read by `MSBuild` in a container of the SDK its `global.json` selects (DESIGN 09.1, "An app's paths").
-
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,14 +9,12 @@ use serde::Deserialize;
 use super::closure::{Closure, ClosureError, Evaluation, Images, inside, joined, nearest, within};
 use super::recipe::repo;
 
-/// The fields of a `global.json` that choose an SDK.
 #[derive(Default, Deserialize)]
 struct Global {
     #[serde(default)]
     sdk: Sdk,
 }
 
-/// The SDK a `global.json` states, and how far it may roll forward.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Sdk {
@@ -27,8 +23,6 @@ struct Sdk {
     roll_forward: Roll,
 }
 
-/// How far `dotnet` rolls forward from the SDK a `global.json` states, `patch` where it states none (learn.microsoft.com,
-/// `dotnet/core/tools/global-json`, "Matching rules").
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display(rename_all = "camelCase")]
@@ -45,23 +39,13 @@ pub enum Roll {
     Disable,
 }
 
-/// The restore graph `GenerateRestoreGraphFile` writes: each project the restore of its entry walks to, by its path in the container.
 #[derive(Deserialize)]
 struct Graph {
     restore: BTreeMap<String, serde_json::Value>,
 }
 
-/// The closure of the .NET project file at `project`, read in a container of the SDK its root's `global.json` selects over every file of the
-/// snapshot `MSBuild`, `NuGet`, and the host read: its projects are those its restore graph walks through evaluated `ProjectReference` items, and its
-/// root files each file of the repository `-preprocess` shows a project imports, with each `global.json`, `NuGet` configuration, and
-/// `Directory.Build.rsp` the host and `NuGet` read from a project's folder up.
-///
-/// The root is the folder of the `global.json` nearest the project, the repository's root where none sits above it, since `dotnet` reads
-/// the one nearest the folder it runs in.
 pub(super) async fn read<E>(project: &str, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
 where E: From<ClosureError> {
-    // The images of each .NET SDK in support whose feature band MCR publishes on 2026-11-25, newest first: the SDK's, and the runtime
-    // dependencies' a self-contained publish runs on (decision 524, `regctl image digest`, both platforms, 2026-11-25).
     const PINS: [Images; 2] = [
         Images {
             version: [11, 0, 100],
@@ -76,10 +60,8 @@ where E: From<ClosureError> {
             manager: None,
         },
     ];
-    // Extensions of the files MSBuild evaluates, and the names of those the host and NuGet read from a project's folder up.
     const MSBUILD: [&str; 6] = ["csproj", "fsproj", "vbproj", "proj", "props", "targets"];
     const HOST: [&str; 5] = ["global.json", "NuGet.Config", "NuGet.config", "nuget.config", "Directory.Build.rsp"];
-    // The folder of a path, the repository's root for a file at the root.
     let parent = |path: &str| {
         let mut parts = Path::new(path).components();
         parts.next_back();
@@ -88,9 +70,6 @@ where E: From<ClosureError> {
     let project = joined("", project)?;
     let root = nearest(&parent(&project), "global.json", snapshot);
     snapshot.contains_key(&project).then_some(()).ok_or_else(|| ClosureError::Unlisted { folder: project.clone(), root: root.clone() })?;
-    // The pinned SDK `dotnet` selects for `stated` under `roll`: one at or above it whose major, minor, and feature band keep the stated
-    // version's as far as `roll` holds them, the stated version itself under `disable`, the newest under `patch` and a `latest` policy, and
-    // otherwise the newest patch of the lowest feature band.
     let rolled = |path: String, stated: Version, roll: Roll| {
         let wanted = [stated.major(), stated.minor(), stated.patch()];
         let bands = |[major, minor, patch]: [u64; 3]| [major, minor, patch / 100];
@@ -126,7 +105,6 @@ where E: From<ClosureError> {
     let printed = run(evaluation(shell(script, vec![within(&project, &root)]))).await?;
     let graph = format!("the restore graph of {project}");
     let Graph { restore } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&printed)).map_err(|source| ClosureError::Json { path: graph, source })?;
-    // A path the container printed, from the repository's root where it sits inside it.
     let held = |text: &str| text.strip_prefix(&repo("")).and_then(|held| held.strip_prefix('/')).map(str::to_owned);
     let projects = restore.into_keys().map(|key| held(&key).ok_or_else(|| ClosureError::Unlisted { folder: key, root: root.clone() })).collect::<Result<BTreeSet<_>, _>>()?;
     let each = projects.iter().map(|member| within(member, &root)).collect();

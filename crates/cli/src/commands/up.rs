@@ -1,12 +1,3 @@
-//! `zirbana up`: the parts the apps of this directory's definition need, started on this computer under the session label `<backend>.local`
-//! with their shares made, printed with their loopback ports and each app's file, and held until `INT` or `TERM` (decisions 288, 332, 361, 362,
-//! and 474).
-//!
-//! The parts' start is the one `exec` shares, so an `exec` beside an `up` joins the parts it holds (decision 336): the guest on a Mac, the hold of
-//! the session label before any part is created, each part's secrets, loopback ports, and shares drawn and kept under the store's lock, the parts
-//! planned beside the declared containers of `local`, which the plan would otherwise remove as no row's, carried out by the executor, and each
-//! instance's shares made through the share procedure of its member (decisions 455 to 463).
-
 use core::fmt::{self, Write as _};
 use core::iter;
 use core::num::NonZero;
@@ -39,8 +30,6 @@ use super::plan::{docker, folder, steps};
 use super::session::held;
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
-/// What starting a backend's parts leaves: the connection that holds `<backend>.local`, whose close ends them 10 seconds later (decision 362),
-/// the name of each part's instance, the record the store keeps of them, and each loopback port it replaced (decision 332).
 pub(crate) struct Started {
     pub(crate) session: Framed<UnixStream, LinesCodec>,
     pub(crate) parts: Vec<Name>,
@@ -48,8 +37,6 @@ pub(crate) struct Started {
     pub(crate) replaced: BTreeSet<Replaced>,
 }
 
-/// One part as the store's blocking task takes it, owned: its instance, its member, the volume its server keeps data in, the secrets its
-/// containers read, and each share asked of it by its spelling.
 struct Wanting {
     instance: Name,
     member: Member,
@@ -58,21 +45,12 @@ struct Wanting {
     asked: Vec<(String, Holds)>,
 }
 
-/// Starts the parts `local` runs for `instances` on this computer's Docker beside its declared `containers`, at most `bound` changes at once,
-/// and makes their shares, once the session process holds `<backend>.local` for this command.
-///
-/// Each part's secrets, loopback ports, and shares are drawn and kept under the store's lock, a kept port another process holds replaced
-/// (decisions 332, 360, 455, 456, 459, and 463), a database holding the work schema asking its mover's login and each sender's beside its own
-/// (decision 283), and each share is made through its member's share procedure once its part is ready, its work schema's rows among it (decisions
-/// 461, 559, and 560).
 pub(crate) async fn started(document: &Document, host: &Host, containers: &[Container<Keep>], instances: &[Instance], bound: NonZero<usize>) -> Result<Started, EngineError> {
     let backend = &document.backend;
-    // A project of the directory, which no share procedure makes yet, refuses the command before it changes anything.
     let unshared = instances.iter().flat_map(|instance| &instance.shares).find_map(|share| matches!(share.kind, ShareKind::Project).then(|| share.owner.clone()));
     if let Some(owner) = unshared {
         return Err(EngineError::Unshared { owner, category: Category::Identity });
     }
-    // The rows and senders' roles of each share, the work schema's where it is a database (decisions 283 and 560).
     let work = |kind: &ShareKind| match kind {
         ShareKind::Database { extensions: _, structure: _, work, senders } => worked(work, senders),
         ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => (Vec::new(), Vec::new()),
@@ -103,7 +81,6 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let (session, _) = held(&host.home.home, &project(backend)).await?;
     let (observed, _, _, volumes) = observed(&docker, backend).await?;
     let (names, publishing) = (volumes.into_iter().map(|volume| volume.name).collect::<BTreeSet<_>>(), published(&observed));
-    // The ports the draw replaced, which the record keeps no trace of, leave the store's task beside it.
     let (tell, told) = oneshot::channel();
     let record = updated(&folder(host), backend, move |before| {
         let drawing = wanting.iter().map(|part| Part { instance: part.instance.clone(), volume: &part.volume, secrets: part.secrets }).collect::<Vec<_>>();
@@ -114,13 +91,11 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             let asked = part.asked.iter().map(|(spelling, holds)| Asked { spelling, holds: *holds }).collect::<Vec<_>>();
             shared(&record, &part.instance, &asked, UnwrapErr(SysRng))
         });
-        // A receiver that went holds no command to tell.
         match tell.send(replaced) {
             Ok(()) | Err(_) => Ok(after),
         }
     })
     .await?;
-    // The task sends what it replaced before it returns the record it wrote, so a record comes with its replaced ports.
     let replaced = told.await.map_err(|source| EngineError::Io { operation: Operation::Lock("store"), source: io::Error::other(source) })?;
     let record_of = |instance: &Name| record.instances.get(instance).ok_or_else(|| EngineError::Unkept { instance: instance.clone() });
     let daemon = daemon(&docker).await?;
@@ -133,8 +108,6 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         .collect::<Result<Vec<_>, _>>()?;
     let steps = steps(&docker, backend, containers, &machines, bound).await?;
     applied(async |change| Box::pin(changed(&docker, change)).await, bound, steps).await.map_err(EngineError::Docker)?;
-    // The copies of the processes that reach a share: one of each of its app's processes, since a process's copies are a place row's of a named
-    // environment (decision 623), and one where the app states no process, which `exec` runs as one (decision 306).
     let replicas = |owner: &Owner| match owner {
         Owner::App { app, key: _ } => {
             let processes = document.apps.iter().filter(|held| held.id == *app).flat_map(|held| held.processes.values());
@@ -168,8 +141,6 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     Ok(Started { session, parts, record, replaced })
 }
 
-/// Starts the parts the apps need, prints each part with each loopback port it publishes and the container port behind it, each port the store
-/// replaced, and each app's file (decision 474), and holds them until `INT` or `TERM` reaches this process, or the session process ends its hold.
 pub(crate) fn run(host: &Host) -> Result<(), EngineError> {
     let (written, document) = emitted()?;
     let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;

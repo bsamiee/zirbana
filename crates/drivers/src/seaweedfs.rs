@@ -1,7 +1,3 @@
-//! The bucket shares of a SeaweedFS instance through the IAM API and the S3 API of its loopback S3 port.
-//!
-//! Each call is presigned by `rusty-s3` with the admin key and sent by `hyper` (decisions 266, 275, 281, 544, and 545).
-
 use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -25,7 +21,6 @@ use zirbana_types::Generated;
 
 use crate::procedure::ShareError;
 
-/// A SeaweedFS instance as this computer reaches it: its S3 port's loopback port and its admin key (decision 266).
 #[derive(Debug, Clone, Copy)]
 pub struct Address<'address> {
     pub port: u16,
@@ -33,20 +28,16 @@ pub struct Address<'address> {
     pub secret: &'address SecretString,
 }
 
-/// The region every SDK requires and SeaweedFS ignores (decision 333).
 const REGION: &str = "us-east-1";
 
-/// How long a presigned call stays valid, past its send (decision 544).
 const EXPIRES: Duration = Duration::from_secs(60);
 
-/// A call's answer: its status and its body.
 #[derive(Debug)]
 struct Answer {
     status: StatusCode,
     body: String,
 }
 
-/// An IAM refusal as SeaweedFS writes it, read for its code alone.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Refused {
@@ -59,7 +50,6 @@ struct Coded {
     code: String,
 }
 
-/// `ListAccessKeys`'s answer: each key of its user.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Listed {
@@ -85,14 +75,12 @@ struct Metadata {
     status: Status,
 }
 
-/// Whether a key authenticates, as `ListAccessKeys` reads what `UpdateAccessKey` sets (decision 545).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 enum Status {
     Active,
     Inactive,
 }
 
-/// `GetUserPolicy`'s answer: the policy document as JSON text.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Policed {
@@ -105,7 +93,6 @@ struct PolicyResult {
     policy_document: String,
 }
 
-/// The IAM and S3 API of one instance, signed by its admin key.
 struct Port {
     client: Client<HttpConnector, String>,
     endpoint: Url,
@@ -119,12 +106,10 @@ impl Port {
         Ok(Self { client: Client::builder(TokioExecutor::new()).build_http(), endpoint, admin })
     }
 
-    /// The bucket of a share's spelling at this port, addressed by its path.
     fn bucket(&self, share: &str) -> Result<Bucket, ShareError> {
         Bucket::new(self.endpoint.clone(), UrlStyle::Path, share.to_owned(), REGION).map_err(|source| ShareError::Bucket { share: share.to_owned(), source })
     }
 
-    /// Sends one presigned request carrying its signed headers and its body, and reads the whole answer.
     async fn sent(&self, (call, share): (&'static str, &str), method: Method, url: &Url, headers: &[(&str, &str)], body: String) -> Result<Answer, ShareError> {
         let request = headers.iter().fold(Request::builder().method(method.to_str()).uri(url.as_str()), |request, &(name, value)| request.header(name, value));
         let request = request.body(body)?;
@@ -134,9 +119,7 @@ impl Port {
         Ok(Answer { status, body: String::from_utf8_lossy(&bytes).into_owned() })
     }
 
-    /// An IAM call `POST /` with its parameters in its form body, its `content-md5` signed so the URL serves this body alone (decision 544).
     async fn iam(&self, action: &'static str, share: &str, parameters: &[(&str, &str)]) -> Result<Answer, ShareError> {
-        /// The version of the IAM API each call names.
         const VERSION: &str = "2010-05-08";
         let pairs = iter::chain([("Action", action), ("Version", VERSION)], parameters.iter().copied());
         let body = form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish();
@@ -147,10 +130,8 @@ impl Port {
         self.sent((action, share), Method::Post, &url, &headers, body).await
     }
 
-    /// An IAM call that reads a user's state, its answer where it succeeds and none where SeaweedFS finds no such user or policy.
     async fn read(&self, action: &'static str, share: &str, parameters: &[(&str, &str)]) -> Result<Option<String>, ShareError> {
         let answer = self.iam(action, share, parameters).await?;
-        // SeaweedFS answers `NoSuchEntity` with 404, which it also answers an unknown action with (`s3api_embedded_iam.go:369-385`).
         match answer.status {
             status if status.is_success() => Ok(Some(answer.body)),
             StatusCode::NOT_FOUND => match quick_xml::de::from_str::<Refused>(&answer.body) {
@@ -163,21 +144,17 @@ impl Port {
     }
 }
 
-/// The body of an IAM or S3 call's answer where it succeeds, and the call refused where it does not.
 fn succeeded(answer: Answer, call: &'static str, share: &str) -> Result<String, ShareError> {
     let Answer { status, body } = answer;
     if status.is_success() { Ok(body) } else { Err(ShareError::Answered { call, share: share.to_owned(), status, body }) }
 }
 
-/// The secret of `word` the record keeps for the bucket share `share` (decision 537).
 pub fn kept<'held>(held: &'held Instance, share: &str, word: Generated) -> Result<&'held SecretString, ShareError> {
     let name = word.to_string();
     held.shares.get(share).and_then(|kept| kept.secrets.get(&name)).ok_or_else(|| ShareError::Keyless { share: share.to_owned(), word })
 }
 
-/// Each bucket share by spelling as an admin-signed `HeadBucket`, `GetUser`, `ListAccessKeys`, and `GetUserPolicy` read it (decision 545).
 pub async fn observed<'share>(address: &Address<'_>, shares: impl IntoIterator<Item = &'share str>) -> Result<BTreeMap<String, Objects>, ShareError> {
-    /// What `ListAccessKeys` and `GetUserPolicy` read of the identity of a share that `GetUser` found.
     async fn identity(port: &Port, share: &str) -> Result<Identity, ShareError> {
         let reply = |call| move |source| ShareError::Reply { call, share: share.to_owned(), source };
         let listed = succeeded(port.iam("ListAccessKeys", share, &[("UserName", share)]).await?, "ListAccessKeys", share)?;
@@ -206,7 +183,6 @@ pub async fn observed<'share>(address: &Address<'_>, shares: impl IntoIterator<I
     Ok(observed)
 }
 
-/// Carries out each call of a plan in its order, a share's key the one its record keeps.
 pub async fn created(address: &Address<'_>, calls: &[Call], held: &Instance) -> Result<(), ShareError> {
     let port = Port::new(address)?;
     for call in calls {

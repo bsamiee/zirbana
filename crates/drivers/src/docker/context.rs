@@ -1,8 +1,3 @@
-//! An app's paths, "context" being Docker's word (`docs/ARCHITECTURE.md` section 02.2).
-//!
-//! A base's own tool runs in a container of its build image over the snapshot's manifests, and the catalog reads its output into the
-//! closure of a uv or a .NET app (DESIGN 09.1).
-
 use bollard::body_full;
 use bollard::container::LogOutput;
 use bollard::errors::Error;
@@ -13,15 +8,6 @@ use zirbana_catalog::Evaluation;
 
 use super::{Docker, DriverError, gone, pulled, warned};
 
-/// What `evaluation`'s command printed to its standard output in a container of its image on `docker`, with each of its files at
-/// `/repo/<path>`.
-///
-/// The image is pulled by its digest where Docker holds it not. The files enter the created container as one archive, each entry mode
-/// 0644, and the container is removed on every path once its output is read.
-///
-/// # Errors
-/// Docker's, the registry's where the image is pulled, and a command that ends with a status other than 0, with what it printed to its
-/// standard error.
 pub async fn evaluated(docker: &Docker, evaluation: Evaluation<'_>) -> Result<Vec<u8>, DriverError> {
     let Evaluation { image, files, workdir, command } = evaluation;
     if gone(docker.inspect_image(image).await)?.is_none() {

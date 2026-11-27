@@ -1,5 +1,3 @@
-//! Removal of what a session label holds, which the session process runs 10 seconds after that label's last connection closed (decision 248).
-
 use core::time::Duration;
 use std::collections::HashMap;
 
@@ -12,17 +10,8 @@ use zirbana_planner::docker::{ENGINE, SESSION};
 
 use super::{Docker, DriverError, gone};
 
-/// Removes every container, then every network, then every volume a session label and this engine's version label hold (decision 248).
-///
-/// A container goes by force with its anonymous volumes, and each object is tried whatever another's removal answered.
-///
-/// The whole removal is tried up to 10 times one second apart while it fails, and each failure of the last try is returned, which leaves the rest
-/// to `tend` (decision 248), and an older daemon's refusal is returned at once, since no later try changes it. An object Docker answers 404 for
-/// is gone already, as a container with `AutoRemove` is once it stops. The version keeps one engine's session process from removing what another
-/// engine's holds under the same label, since a label names a test runner and the socket names a version (decisions 242 and 246).
 pub async fn removed(docker: &Docker, label: &str) -> Result<(), NEVec<DriverError>> {
     const TRIES: usize = 10;
-    /// The failure of a kind's listing, or of the removal of each object it lists by id or name, every object tried.
     async fn each(listed: Result<Vec<Result<String, DriverError>>, Error>, removal: impl AsyncFn(String) -> Result<(), Error>) -> Result<(), NEVec<DriverError>> {
         let failed = stream::iter(listed.map_err(DriverError::from)?).then(async |object| Ok::<_, DriverError>(gone(removal(object?).await)?)).filter_map(async |removed| removed.err());
         NEVec::try_from_vec(failed.collect().await).map_or(Ok(()), Err)

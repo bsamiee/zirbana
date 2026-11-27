@@ -1,5 +1,3 @@
-//! The closure of a `node` app, read from its pnpm workspace's lockfile and manifests with no program run (DESIGN 09.1, "An app's paths").
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use nodejs_semver::{Range, Version};
@@ -7,14 +5,12 @@ use serde::Deserialize;
 
 use super::closure::{Closure, ClosureError, Images, inside, joined, present, reached, rooted};
 
-/// One document of `pnpm-lock.yaml`: pnpm 12 writes its own version's document before the workspace's, each with `importers`.
 #[derive(Deserialize)]
 struct Lock {
     #[serde(default)]
     importers: BTreeMap<String, Importer>,
 }
 
-/// A workspace project of the lockfile, by its folder from the lockfile's, with each dependency it resolves.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Importer {
@@ -26,30 +22,23 @@ struct Importer {
     optional_dependencies: BTreeMap<String, Resolved>,
 }
 
-/// A dependency as the lockfile resolves it: `link:<folder>` from its importer's for a `workspace:` one.
 #[derive(Deserialize)]
 struct Resolved {
     version: String,
 }
 
-/// The fields of a `package.json` that state a toolchain.
 #[derive(Deserialize)]
 struct Stated {
     #[serde(default)]
     engines: Engines,
 }
 
-/// A package's `engines`: the range of Node versions it runs on.
 #[derive(Default, Deserialize)]
 struct Engines {
     node: Option<Range>,
 }
 
-/// The closure of the pnpm package at `folder`, read from its workspace's lockfile, on the newest Node the package's `engines.node` or its
-/// workspace's admits.
 pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ClosureError> {
-    // The images of each Node line in support on 2026-11-25, newest first, on ECR Public at Docker Hub's digests of `node:<version>-slim`, each
-    // installing pnpm 12.23.0 (`regctl image digest`, both platforms, 2026-11-25).
     const PINS: [Images; 3] = [
         Images {
             version: [26, 13, 1],
@@ -70,7 +59,6 @@ pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result
             manager: Some("12.23.0"),
         },
     ];
-    // Each root file of pnpm's ecosystem, from its workspace's root: `pnpm fetch` reads the first six, and a TypeScript build the last two.
     const PNPM: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches", "tsconfig.json", "tsconfig.base.json"];
     let (root, folder) = rooted(folder, "pnpm-lock.yaml", snapshot)?;
     let path = inside(&root, "pnpm-lock.yaml");

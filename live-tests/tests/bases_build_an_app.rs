@@ -1,16 +1,3 @@
-//! Trials 14 and 28 of `docs/ARCHITECTURE.md` section 09 for slice S8 of `docs/research/phase-07-plan.md`: the Dockerfile the catalog
-//! generates for each base builds one app of a small workspace from its closure's paths alone, fetched by Git from the Git driver's `git
-//! daemon` with no session, through one `Control.Solve` of `zirbana_drivers::docker::solve::built` (slice S9), and the image runs that app,
-//! its workspace package and the app's own file of decision 344 among what it reads, where `pnpm deploy` of pnpm 12.23.0 yields a runnable
-//! app (trial 14). Each image holds the id the solve answered, its revision, its snapshot's tree, and its rebuild hash as labels, and HEAD's
-//! committer time as its creation (gap 04.9 row 06, `docs/DESIGN.md` sections 09.1 and 09.2), each read back from Docker.
-//!
-//! The closures of pnpm and Cargo are read by the catalog from each snapshot, and those of uv and .NET by their tool's own command in a
-//! container of the base's image through `zirbana_drivers::docker::context::evaluated`, each equal to the closure its manifests state, and
-//! pnpm's reading equals what `pnpm list` gives of the app's dependencies (trial 29). A lone pnpm package at the repository's root, whose
-//! `engines.node` admits Node 24 alone, runs on Node 24. Each image is tagged `zirbana-trial-bases:<case>` and removed by that name, and each
-//! snapshot's repository is served while its case runs. The solve pulls each base the catalog states first (`image_builds_over_grpc`).
-
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -29,7 +16,6 @@ use crate::support::socket;
 
 type Failure = Box<dyn core::error::Error>;
 
-/// What a case's step fails at: a program or a file, Docker's API, a build, or the catalog's reading of a snapshot.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Trial {
     #[error(transparent)]
@@ -48,7 +34,6 @@ pub(crate) enum Trial {
     Hash(#[from] serde_json::Error),
 }
 
-/// A pnpm workspace whose app reads a workspace package, with a package it does not read.
 pub(crate) const NODE: &[&str] = &[
     "package.json",
     "pnpm-workspace.yaml",
@@ -60,7 +45,6 @@ pub(crate) const NODE: &[&str] = &[
     "packages/unrelated/package.json",
 ];
 
-/// A uv workspace below the repository's root whose app reads a workspace package, with a package it does not read.
 const PYTHON: &[&str] = &[
     "services/pyproject.toml",
     "services/.python-version",
@@ -72,17 +56,13 @@ const PYTHON: &[&str] = &[
     "services/packages/other/pyproject.toml",
 ];
 
-/// A Cargo workspace whose app reads a member, with a member it does not read, whose sources the snapshot holds but no build copies.
 const RUST: &[&str] =
     &["Cargo.toml", "Cargo.lock", "apps/tiler/Cargo.toml", "apps/tiler/src/main.rs", "crates/geo/Cargo.toml", "crates/geo/src/lib.rs", "crates/other/Cargo.toml", "crates/other/src/lib.rs"];
 
-/// A .NET project referencing a library, with a library it does not reference, under one `Directory.Build.props`.
 const DOTNET: &[&str] = &["Directory.Build.props", "apps/api/Api.csproj", "apps/api/Program.cs", "libs/Shared/Shared.csproj", "libs/Shared/Word.cs", "libs/Other/Other.csproj"];
 
-/// A lone pnpm package at the repository's root, whose `engines.node` admits Node 24 alone.
 const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
 
-/// The files of `case`, read from its folder beside this file, each by its path.
 async fn snapshot(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
     let mut snapshot = BTreeMap::new();
     for path in files {
@@ -92,28 +72,20 @@ async fn snapshot(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>
     Ok(snapshot)
 }
 
-/// The closure of `base` in `snapshot`, each command of its tool run in a container on `docker`.
 pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Trial> {
     closure(base, snapshot, async |evaluation: Evaluation<'_>| Ok::<_, Trial>(evaluated(docker, evaluation).await?)).await
 }
 
-/// The Dockerfile of `build`, the bases it names, and each path of `closure`, which the rebuild hash covers.
 pub(crate) fn generated(build: &Build<'_>, paths: Vec<String>) -> (String, BTreeSet<&'static str>, Vec<String>) { (dockerfile(build), bases(build), paths) }
 
-/// Runs `program` with `arguments` in `folder`, and returns its standard output, or its status and standard error where it fails.
 pub(crate) async fn ran(program: &str, folder: &std::path::Path, arguments: &[&str]) -> Result<String, Trial> {
     let output = Command::new(program).current_dir(folder).args(arguments).output().await?;
     let said = || format!("{program} {} ended with {}: {}", arguments.join(" "), output.status, String::from_utf8_lossy(&output.stderr));
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned()).ok_or_else(|| io::Error::other(said()).into())
 }
 
-/// What an image states of its build: its id, its labels of the engine's (`docs/DESIGN.md` section 09.2), and its creation time in seconds.
 pub(crate) type Stated = (String, BTreeMap<String, String>, i64);
 
-/// Commits each of `files`, read from this case's folder beside this file, into a repository, writes its snapshot and serves it through the
-/// Git driver, and builds the Dockerfile `generated` makes of the snapshot on the bases it names over gRPC on `docker`, naming
-/// the image `zirbana-trial-bases:<case>`; returns that tag and what the image must state, each value read by the Git program, the rebuild
-/// hash over the tree id of each path the build reads.
 pub(crate) async fn served(
     docker: &Docker,
     case: &str,
@@ -150,7 +122,6 @@ pub(crate) async fn served(
     Ok((tag, (id, labels, epoch.parse().map_err(io::Error::other)?)))
 }
 
-/// What the image `tag` states of its build, read back from `docker`.
 pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<Stated, Trial> {
     let inspected = docker.inspect_image(tag).await?;
     let labels = inspected.config.and_then(|config| config.labels).unwrap_or_default();
@@ -160,26 +131,20 @@ pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<Stated, Trial> 
     Ok((inspected.id.ok_or_else(|| unstated("id"))?, ours, created))
 }
 
-/// What the image `tag` prints for `arguments`, with `tag` removed after it ran.
 async fn printed(tag: &str, arguments: &[&str]) -> Result<String, Trial> {
     let printed = ran("docker", std::path::Path::new("."), &[&["run", "--rm", tag], arguments].concat()).await;
     reached(&socket().await?)?.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
     printed
 }
 
-/// A package folder with nothing of its build stated.
 pub(crate) fn package(folder: &str) -> Package { Package { folder: folder.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() } }
 
-/// Each path a build of `closure` reads, which its rebuild hash covers.
 pub(crate) fn paths(closure: &Closure) -> Vec<String> { iter::chain(&closure.files, &closure.manifests).chain(&closure.sources).cloned().collect() }
 
-/// A crate folder with nothing of its build stated.
 fn crate_(folder: &str) -> Base { Base::Rust(Crate { folder: folder.to_owned(), bin: None, build: None, cache: Vec::new(), env: BTreeMap::new() }) }
 
-/// A .NET project with nothing of its build stated.
 fn project(project: &str) -> Base { Base::Dotnet(Dotnet { project: project.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }) }
 
-/// The root files, manifests, and sources of a closure, each from the repository's root.
 fn listed(files: &[&str], manifests: &[&str], sources: &[&str]) -> [BTreeSet<String>; 3] { [files, manifests, sources].map(|paths| paths.iter().map(|path| (*path).to_owned()).collect()) }
 
 #[rstest]
@@ -208,7 +173,6 @@ async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_the
     Ok(())
 }
 
-/// What `pnpm list` prints of a package in JSON: its folder in the container.
 #[derive(serde::Deserialize)]
 struct Project {
     path: String,

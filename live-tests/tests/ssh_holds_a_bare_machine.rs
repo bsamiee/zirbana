@@ -1,14 +1,3 @@
-//! The SSH driver of slice S3 against OpenSSH on a machine before its baseline, as a rented machine's first connection meets it: a host key
-//! of the second algorithm the machine holds, a command whose input outruns its channel's window and which exits before it reads it, Docker
-//! reached where the machine holds none, a remote forward of a stated port, and that port forwarded by a second connection while the first
-//! holds it (`docs/DESIGN.md` decisions 576 and 578, gap 04.3 of `docs/research/phase-07-plan.md`).
-//!
-//! The machine is a Lima guest of this computer's own, Debian 13 by the image the engine's guest names, on Apple's virtualization with a
-//! `vzNAT` network that gives it an address this computer reaches at port 22, its root logging in by the key Lima made for its user. Lima runs
-//! from its pin under a home of the case's own, `zirbana-trial-ssh-...` under `/tmp`, short enough for the guest's own SSH socket, with the
-//! guest `zirbana-trial-ssh`, deleted with that home on every path out, so the Mac's own Colima, Lima, Docker settings, and launchd stay as
-//! they were. A person runs it with `cargo nextest run -P live -E 'test(/^ssh_holds_a_bare_machine::/)'`.
-
 use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
@@ -37,14 +26,11 @@ use zirbana_types::Host;
 
 type Failure = Box<dyn core::error::Error>;
 
-/// The guest of the stand-in.
 const GUEST: &str = "zirbana-trial-ssh";
 
-/// A home of the case's own under `/tmp`, holding Lima at its pin, whose guest is deleted when dropped.
 struct Home(TempDir);
 
 impl Home {
-    /// What `limactl` printed for `arguments` under this home, once it exited 0.
     fn limactl<I>(&self, arguments: I) -> io::Result<String>
     where I: IntoIterator<Item: AsRef<OsStr>> {
         let mut command = Command::new(self.0.path().join("bin/limactl"));
@@ -61,7 +47,6 @@ impl Drop for Home {
     }
 }
 
-/// The images of the engine's own guest file, which the stand-in boots.
 #[derive(serde::Deserialize)]
 struct Images {
     images: serde_json::Value,
@@ -70,9 +55,7 @@ struct Images {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_and_its_forwards() -> Result<(), Failure> {
-    /// A loopback port below the ephemeral ranges, as a repository's `git daemon` takes one (decision 578).
     const PORT: u16 = 31_337;
-    // The stand-in under a home of its own, its root taking the key Lima made for its user, and expected by its ECDSA host key.
     let home = Home(tempfile::Builder::new().prefix("zirbana-trial-ssh-").tempdir_in("/tmp")?);
     let (url, sha256) = LIMA;
     installed(url, sha256, home.0.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
@@ -92,7 +75,6 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let reach = async || connected(&Ssh { host: host.clone(), user: None }, Arc::clone(&key), ecdsa.clone()).await;
     let machine = reach().await?;
 
-    // Four MiB past the 2 MiB window OpenSSH opens, into a command that reads none of it.
     let early = time::timeout(Duration::from_secs(30), ran(&machine, "exit 3", &*vec![b'x'; 4 << 20])).await?;
     assert_eq!(early?, Ran { out: Vec::new(), err: Vec::new(), status: 3 }, "a command that exits before it reads its input answers its status, the rest unsent");
 

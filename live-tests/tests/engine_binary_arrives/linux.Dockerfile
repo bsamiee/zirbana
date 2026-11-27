@@ -1,4 +1,3 @@
-# One clean Linux holding each package manager the trial installs by, at the versions `mise.toml` pins, and nothing of zirbana
 FROM mcr.microsoft.com/dotnet/sdk:11.0.100
 COPY --from=node:26.13.1-trixie-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=node:26.13.1-trixie-slim /usr/local/lib/node_modules /usr/local/lib/node_modules

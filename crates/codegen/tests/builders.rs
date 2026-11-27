@@ -1,8 +1,3 @@
-//! The builder generators of every language, read through what a writer meets: one description per capability and one row per language holding the calls a
-//! writer writes there. Each module passes its language's checker beside those calls, refuses what the shapes refuse, and prints the one document the
-//! description states, in Node for TypeScript and through the kernel's `stated` for Python. Each refusal of a description names its builder and field, its kind,
-//! or its path, through the one reader both generators call first, and a test of one language states what that language alone shows a writer.
-
 use core::assert_matches;
 use core::num::ParseIntError;
 use std::collections::BTreeSet;
@@ -16,9 +11,6 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_codegen::{CodegenError, Fault, Named, Unbuilt, Unmade, python, typescript};
 
-/// A language's generator, with what checks a writer's calls against its modules and runs them: a program, run in the folder of its declaring package, and its
-/// arguments, the last a loader taking the calls, the wrong calls, then the path and the text of each module, and the text its checker prints before the line
-/// of each refusal of the wrong calls.
 #[derive(Clone, Copy)]
 struct Runner {
     generate: fn(&Value) -> Result<Vec<(PathBuf, String)>, CodegenError>,
@@ -28,8 +20,6 @@ struct Runner {
     marker: &'static str,
 }
 
-/// TypeScript: `tsc` under the package's own compiler options, strict and with `exactOptionalPropertyTypes`, over the modules, the package's manifest and
-/// kernel, the calls, and the wrong calls, then Node, which prints the `document` the calls export.
 const TYPESCRIPT: Runner = Runner {
     generate: typescript::builders::modules,
     program: "node",
@@ -69,8 +59,6 @@ try {
     marker: "src/wrong.ts(",
 };
 
-/// Python: `ty` over the private `_generated` package, a copy of the kernel, the calls, and the wrong calls, which read the package as `g`, in the package's
-/// environment, then Python, which prints the `document` the calls bind as the kernel's `stated` holds it.
 const PYTHON: Runner = Runner {
     generate: python::builders::modules,
     program: "uv",
@@ -104,8 +92,6 @@ with tempfile.TemporaryDirectory() as root:
     marker: "wrong.py:",
 };
 
-/// What keeps a writer's calls from printing a document and the refusals of the wrong calls: the generator's refusal, the loader failing to start, the document
-/// it prints, a line number of a refusal, or what the loader printed where a checker refuses a generated module or the calls, or the calls fail as they run.
 #[derive(Debug, thiserror::Error)]
 enum Unran {
     #[error(transparent)]
@@ -120,9 +106,6 @@ enum Unran {
     Failed(Output),
 }
 
-/// Writes the modules `runner` generates of `description` beside a copy of its package's kernel, checks `calls` and `wrong` with them in one run of the checker,
-/// and runs `calls`, in a folder the loader removes after: the `document` the calls bind, printed as a definition prints it, and the line of `wrong` of each
-/// refusal of the checker, which refuses nothing else.
 fn ran(runner: Runner, description: &Value, calls: &str, wrong: &str) -> Result<(Value, Vec<u32>), Unran> {
     let modules = (runner.generate)(description)?;
     let files = modules.iter().flat_map(|(path, source)| [path.as_os_str(), OsStr::new(source)]);
@@ -141,10 +124,8 @@ fn ran(runner: Runner, description: &Value, calls: &str, wrong: &str) -> Result<
     }
 }
 
-/// The release the kernel states, which every manifest holds.
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
-/// A description whose root builds `backend` from these fields, those it takes by position required, beside these named shapes.
 fn rooted(properties: &Value, positional: &Value, shapes: &Value) -> Value {
     json!({
         "title": "Document",
@@ -961,7 +942,6 @@ fn reference_in_a_union_takes_the_thing_and_prints_its_identity_beside_other_val
     Ok(())
 }
 
-/// TypeScript alone, whose doc comment `*/` ends: a doc of that text, of one line or of many, stays inside its comment.
 #[test]
 fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), Unran> {
     let description = json!({
@@ -1011,8 +991,6 @@ fn doc_text_stays_inside_its_comment_on_every_line() -> Result<(), Unran> {
 }
 
 proptest! {
-    /// TypeScript alone: each comment ends where the generator ends it, a field's doc of any text, `*/` and line breaks included, closing the field's comment and
-    /// the builder's alone.
     #[test]
     fn doc_of_any_text_closes_only_the_comments_the_generator_writes(text in "[a-z */\\\\\n\r]{1,40}") {
         let description = rooted(&json!({ "backend": { "description": text, "type": "string" } }), &json!(["backend"]), &json!({}));
@@ -1021,8 +999,6 @@ proptest! {
     }
 }
 
-/// Python alone, whose docstring a quote or a backslash would end or escape and which lists each argument under `Args:`: a doc of that text, of one line or of
-/// many, stays inside its docstring, and a builder of no doc keeps that list.
 #[test]
 fn doc_text_stays_inside_its_docstring_on_every_line() -> Result<(), Unran> {
     let description = json!({
@@ -1146,7 +1122,6 @@ fn option_of_a_key_no_identifier_spells_prints_the_identity_of_each_thing_it_ref
     Ok(())
 }
 
-/// TypeScript alone, which quotes each key no identifier spells, where the test of every key of a Python record holds Python's.
 #[test]
 fn key_of_any_spelling_is_typed_and_printed_as_written() -> Result<(), Unran> {
     let keys = ["", "1st", "$ok", "_ok", "a-b", "google.server", "class", "default", "from", "None", "on-failure", "__secret", "__kept__"];
@@ -1590,7 +1565,6 @@ fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prin
     Ok(())
 }
 
-/// Python alone, whose overloads state which maps a call passes: a map a builder attaches references to, taken by position and left out, is typed absent.
 #[test]
 fn map_attached_and_taken_by_position_is_typed_present_only_where_a_call_passes_it() -> Result<(), Unran> {
     let built = |name: &str, positional: Value| json!({ "builder": { "name": name, "module": "zirbana", "positional": positional } });
@@ -1835,7 +1809,6 @@ fn reference_to_a_thing_whose_builder_tags_it_prints_the_identity_under_its_tag(
     Ok(())
 }
 
-/// Python alone, which states a record no name holds as a class: each such class holds the fields of where it sits, which no other shape's class takes.
 #[test]
 fn record_no_name_holds_takes_a_class_named_from_where_it_sits_that_no_other_shape_takes() -> Result<(), Unran> {
     let tagged = |key: &str, field: &str, word: &str| {
@@ -1903,8 +1876,6 @@ g.store(limits={"min": 1})
     Ok(())
 }
 
-/// Python alone, which reads a class off the module that defines it: a builder whose shape another module exports takes each class its parameters take off that
-/// module.
 #[test]
 fn builder_of_a_shape_another_module_exports_reads_each_class_its_parameters_take_off_that_module() -> Result<(), Unran> {
     let fields = |size: &str| json!({ "backup": { "type": "object", "properties": { "days": { "type": "integer" } }, "required": ["days"] }, size: { "type": "string" } });
@@ -1932,7 +1903,6 @@ fn builder_of_a_shape_another_module_exports_reads_each_class_its_parameters_tak
     Ok(())
 }
 
-/// Python alone, which states a record in a class body unless a key spells no name there: each key, whichever form its record takes, the key of that record.
 #[test]
 fn every_key_stays_the_key_of_its_record_whether_or_not_python_spells_it_as_a_name() -> Result<(), Unran> {
     let keys = "False None True and as assert async await break class continue def del elif else except finally for from global \
@@ -2427,7 +2397,6 @@ fn name_of_no_one_thing_a_module_declares_is_refused(#[case] generate: fn(&Value
     assert_matches!(generate(&description), Err(CodegenError::Name { name, fault }) if (name.as_str(), fault) == refusal, "the name, and what it names besides or fails to");
 }
 
-/// Python alone, which spells each parameter in snake case and names a class field by its key.
 #[rstest]
 #[case::options_python_spells_alike(json!({ "on-failure": { "type": "string" }, "on_failure": { "type": "string" } }), &[], json!({}), ("on_failure", Fault::Collides))]
 #[case::option_python_spells_as_a_keyword_with_its_underscore(json!({ "class": { "type": "string" }, "class_": { "type": "string" } }), &[], json!({}), ("class_", Fault::Collides))]

@@ -1,11 +1,3 @@
-//! Trial [01] of `docs/ARCHITECTURE.md` section 09: the engine binary arrives through each package manager with no install script, under each
-//! registry's size limit.
-//!
-//! Each case builds the engine for every platform, packs it as section 04.3 states each registry carries it, and installs it from those files
-//! into clean projects by npm, pnpm, uv, and dotnet, either on this Mac or in a fresh Linux container of one architecture. Nothing is published:
-//! a registry of the trial's own serves the per-platform npm packages, a folder of wheels stands for `PyPI`, and a folder feed for nuget.org.
-//! npm runs with install scripts refused and pnpm refuses them by default, and every project then starts the engine through its own command.
-
 use core::iter;
 use core::time::Duration;
 use std::ffi::{OsStr, OsString};
@@ -32,10 +24,8 @@ enum Platform {
     LinuxX64,
 }
 
-/// Every platform the engine is built for, each packed into every case.
 const PLATFORMS: [Platform; 3] = [Platform::MacArm64, Platform::LinuxArm64, Platform::LinuxX64];
 
-/// What one platform's engine is called by Rust, npm, and `NuGet`, and the arguments maturin tags its wheel by.
 #[derive(Debug, Clone, Copy)]
 struct Facts {
     target: &'static str,
@@ -45,7 +35,6 @@ struct Facts {
     wheel: &'static [&'static str],
 }
 
-/// One static musl binary serves glibc and musl alike, so its wheel takes the tag of each.
 const fn facts(platform: Platform) -> Facts {
     const STATIC: &[&str] = &["--compatibility", "manylinux2014", "musllinux_1_2"];
     match platform {
@@ -55,14 +44,12 @@ const fn facts(platform: Platform) -> Facts {
     }
 }
 
-/// How a project shows that the engine started: the document of its definition, or the engine's version line.
 #[derive(Debug, Clone, Copy)]
 enum Prints {
     Document,
     Version,
 }
 
-/// One package manager's project: the command that installs the engine into it, and the command that starts the engine from it.
 #[derive(Debug)]
 struct Manager {
     project: &'static str,
@@ -71,15 +58,11 @@ struct Manager {
     prints: Prints,
 }
 
-/// Where a step runs: here, under a home and a temporary folder of the trial's own, or in one container holding the trial's folder at `/trial`.
-///
-/// Here, .NET keeps no build node or compiler server alive past its command, since one would outlive the trial and serve another trial's build.
 enum Place<'trial> {
     Here { root: &'trial Path, path: &'trial OsStr },
     Container(&'trial str),
 }
 
-/// One finished command: how long it ran, how it ended, and what it wrote.
 struct Ran {
     took: Duration,
     status: ExitStatus,
@@ -87,7 +70,6 @@ struct Ran {
     stderr: String,
 }
 
-/// One entry of what `npm pack --json` prints.
 #[derive(Debug, Deserialize)]
 struct Packed {
     filename: String,
@@ -95,7 +77,6 @@ struct Packed {
     integrity: String,
 }
 
-/// The manifest of one per-platform npm package, and with its `dist` that version's entry in the registry's document.
 #[derive(Debug, Clone, Serialize)]
 struct Manifest {
     name: String,
@@ -108,27 +89,23 @@ struct Manifest {
     dist: Option<Dist>,
 }
 
-/// Where a registry serves one tarball, and its digest.
 #[derive(Debug, Clone, Serialize)]
 struct Dist {
     tarball: String,
     integrity: String,
 }
 
-/// One line Cargo prints under `--message-format json`, read for the executable it names.
 #[derive(Debug, Deserialize)]
 struct Message {
     executable: Option<PathBuf>,
 }
 
-/// Everything one case packed, in a folder of its own under `/tmp`, whose path stays short enough for the Unix sockets .NET opens there.
 struct Trial {
     folder: TempDir,
     path: OsString,
     sizes: Vec<(String, u64, Option<u64>)>,
 }
 
-/// A Docker object the trial made, removed by its name when dropped.
 struct Made<'name> {
     kind: &'static str,
     name: &'name str,
@@ -143,7 +120,6 @@ impl Drop for Made<'_> {
     }
 }
 
-/// The trial's npm registry, stopped when dropped.
 struct Serving(Child);
 
 impl Drop for Serving {
@@ -180,7 +156,6 @@ fn ran(mut command: Command) -> io::Result<Ran> {
     Ok(Ran { took: started.elapsed(), status: output.status, stdout: text(&output.stdout), stderr: text(&output.stderr) })
 }
 
-/// Runs a step of the trial's own preparation, which every case needs to succeed.
 fn prepared(command: Command) -> io::Result<String> {
     let shown = format!("{command:?}");
     let done = ran(command)?;
@@ -188,23 +163,15 @@ fn prepared(command: Command) -> io::Result<String> {
     Ok(done.stdout)
 }
 
-/// One file of the trial's own material, each `{version}` in it written as the engine's.
 fn material(file: &str) -> io::Result<String> {
     const MATERIAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine_binary_arrives");
     fs_err::read_to_string(Path::new(MATERIAL).join(file)).map(|text| text.replace("{version}", VERSION))
 }
 
-/// Builds the engine of every platform, packs it for npm, `PyPI`, and `NuGet`, and writes each manager's clean project beside the packed files.
-///
-/// One Cargo run builds every engine under the `dist` profile with maturin's own default `MACOSX_DEPLOYMENT_TARGET`, so the wheel's build
-/// reuses it in place of compiling again. Rust's own `lld` links each musl engine on this Mac, and zig compiles the C of `aws-lc-sys` for it
-/// through wrappers that drop Rust's `--target=` for zig's own spelling and turn off the undefined-behavior checks zig adds, as the cases
-/// `docker_installs_on_linux` and `systemd_keeps_a_unit` build (`docs/research/crates.md` section 10.10). A local registry's document of each
-/// per-platform npm package names its tarball by path alone.
 fn packed(case: Platform) -> io::Result<Trial> {
     const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    const PYPI_LIMIT: u64 = 100_000_000; // "By default, PyPI limits the size of individual files to 100.0 MB", docs.pypi.org storage limits
-    const NUGET_LIMIT: u64 = 250_000_000; // "Nuget.org has a package size limit of about 250 MB", learn.microsoft.com on publishing a package
+    const PYPI_LIMIT: u64 = 100_000_000;
+    const NUGET_LIMIT: u64 = 250_000_000;
     fn decoded<T>(printed: &str) -> io::Result<T>
     where T: DeserializeOwned {
         serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(printed)).map_err(io::Error::other)
@@ -265,8 +232,6 @@ fn packed(case: Platform) -> io::Result<Trial> {
         Ok(entry)
     });
     let npm = npm.collect::<io::Result<Vec<_>>>()?;
-    // The declaring package as its registry carries it: its own manifest and built modules, and the optional dependency of each platform
-    // package at the engine's version, which its release writes, since no registry holds one before it.
     let declaring = Path::new(WORKSPACE).join("packages/javascript/zirbana");
     let mut tsc = Command::new("pnpm");
     tsc.args(["exec", "tsc", "--build"]).arg(&declaring).current_dir(WORKSPACE);
@@ -323,7 +288,6 @@ fn packed(case: Platform) -> io::Result<Trial> {
     Ok(Trial { folder, path, sizes })
 }
 
-/// Starts the trial's registry where the managers run, and returns once it listens and named its port to npm and pnpm.
 fn serving(place: &Place<'_>) -> io::Result<Serving> {
     let mut child = command(place, "", ("node", &["registry.mjs", "registry", "projects/npm", "projects/pnpm"])).stdout(Stdio::piped()).spawn()?;
     let mut line = String::new();
@@ -333,11 +297,6 @@ fn serving(place: &Place<'_>) -> io::Result<Serving> {
     Ok(serving)
 }
 
-/// Installs and starts the engine through every manager, writes each step's time and output to stdout, and returns each failure, among them
-/// an npm or pnpm project whose `zirbana` resolves a per-platform package beside the one of `platform`, as its launcher resolves its own.
-///
-/// A file-based C# program keeps a folder under the user's own data folder, named for the program and found in the line `dotnet build` prints
-/// for its output, and a run here removes it by that name.
 fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<String>> {
     const MANAGERS: [Manager; 5] = [
         Manager { project: "npm", install: ("npm", &["install", "--ignore-scripts", "--no-audit", "--no-fund"]), run: ("npx", &["--no", "--", "zirbana", "emit"]), prints: Prints::Document },
@@ -350,8 +309,6 @@ fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<St
         r#"const zirbana = require("node:module").createRequire(require("node:fs").realpathSync("node_modules/zirbana/package.json")); "#,
         r#"console.log(process.argv.slice(1).filter((name) => { try { return zirbana.resolve(`${name}/package.json`); } catch { return false; } }).join(" "));"#,
     );
-    // The document `backend('tools')` of either language declares, as `tests/fixtures/bare/document.json` holds it, which each runner writes as
-    // its own language spells JSON.
     let (document, version) = (json!({ "schema": VERSION, "backend": "tools" }), format!("zirbana {VERSION}\n"));
     let (own, names) = (format!("@zirbana/cli-{}-{}\n", platform.os, platform.cpu), PLATFORMS.map(|each| format!("@zirbana/cli-{}-{}", facts(each).os, facts(each).cpu)));
     let reach = [&["-e", REACHED][..], &names.each_ref().map(String::as_str)].concat();
@@ -393,7 +350,6 @@ fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<St
     Ok(failures)
 }
 
-/// Writes each packed file's size beside its registry's limit, holds the claim against every failure and size, and removes the trial's folder.
 fn finish(trial: Trial, failures: &[String]) -> io::Result<()> {
     let limited = |limit: Option<u64>| limit.map_or_else(|| "none published".to_owned(), |limit| format!("{limit} bytes"));
     let mut report = io::stdout().lock();
@@ -415,8 +371,6 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
     finish(trial, &failures)
 }
 
-/// Builds the clean Linux image, starts one container of it in place of any a stopped run left under its name, copies the packed files in, and
-/// installs through every manager there.
 #[rstest]
 #[case::arm64(Platform::LinuxArm64, "linux/arm64")]
 #[ignore = "x64 needs an amd64 handler, which the guest registers none of (decision 516), and .NET fails under QEMU"]

@@ -1,12 +1,3 @@
-"""The runner of the declaring package, which the engine starts in a definition's folder as `python3 -m zirbana.definition backend.py`.
-
-It runs the named file from its source as the module its stem names, as `python backend.py` runs it from its source, so a package or a stale bytecode
-file of that name is never read in its place, a `__main__` block of it does not run, and no bytecode is written beside it. It finds the one module-level
-value `backend(...)` returned, under any name, a lazy import's included, and writes it as `document.json`, with `written.json` beside it, into the
-folder `ZIRBANA_OUTDIR` names. A file holding none or more than one is refused, naming what it holds, and a throw while the definition runs ends with
-status 1 and the report `python backend.py` prints, from the writer's own first frame, after what stdout holds.
-"""
-
 import json
 import os
 import sys
@@ -27,8 +18,6 @@ if __name__ == "__main__":
         exec(compile(definition.read_bytes(), module.__file__, "exec"), vars(module))
         declared = {id(value): (name, value) for name in tuple(vars(module)) if isinstance(value := getattr(module, name), _kernel.Declared)}
     except Exception as error:
-        # Shown as `python backend.py` shows it: what stdout holds first, then the traceback past this frame, given to `sys.excepthook`, the hook a
-        # writer can set.
         sys.stdout.flush()
         writers = error.__traceback__ and error.__traceback__.tb_next
         sys.excepthook(type(error), error.with_traceback(writers), writers)

@@ -1,5 +1,3 @@
-//! Messages between the worker core and a binding, each one JSON value tagged as a value with forms is: a bare word for a form with no field, else one key holding its fields.
-
 use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
@@ -14,15 +12,12 @@ use serde_json::{Deserializer, Value};
 use serde_path_to_error::{Path, Segment, Track};
 use zirbana_worker::{Envelope, Message, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, Timestamp};
 
-/// `message` decoded as `T`, a refusal naming the path of the field it refuses, or the root for input after the message, since a message is
-/// one JSON value (decision 114).
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'message> {
     let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
     T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }
 
-/// The name of each step of `path`, a field or a form, or none where a step is an index or a key that is no text.
 fn keys(path: &Path) -> Option<Vec<&str>> {
     path.iter()
         .map(|segment| match segment {
@@ -32,7 +27,6 @@ fn keys(path: &Path) -> Option<Vec<&str>> {
         .collect()
 }
 
-/// The `traceparent` header the golden messages carry.
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
 #[rstest]
@@ -46,13 +40,11 @@ fn handler_answer_decodes_from_its_golden_message(#[case] message: &str, #[case]
     Ok(())
 }
 
-/// A payload is any JSON value, kept as the text its writer sent, since the core never reads it (decision 114).
 #[rstest]
 #[case::bare_golden(include_str!("messages/send-bare.json"), r#"{ "id": "<id>" }"#, None, None, &[])]
 #[case::full_golden(include_str!("messages/send-full.json"), r#"{ "id": "<id>" }"#, Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
 #[case::payload_of_null(r#"{"payload":null}"#, "null", None, None, &[])]
 #[case::payload_of_text(r#"{"payload":"hello"}"#, r#""hello""#, None, None, &[])]
-// 2^53 + 1 is past what a double holds exactly, and `1.00` reads as the number 1.
 #[case::payload_of_numbers_a_double_would_change(r#"{"payload":[9007199254740993,1.00]}"#, "[9007199254740993,1.00]", None, None, &[])]
 #[case::key_of_null(r#"{"payload":{},"key":null}"#, "{}", None, None, &[])]
 #[case::key_of_no_text(r#"{"payload":{},"key":""}"#, "{}", Some(""), None, &[])]
@@ -85,7 +77,6 @@ fn delay_of_a_retry_or_a_send_reads_a_document_time_or_null(#[case] delay: &str,
     Ok(())
 }
 
-/// A time is text jiff reads, above zero, and holds no month or year (decisions 102 and 119).
 #[rstest]
 #[case::zero(r#""0s""#)]
 #[case::zero_in_iso_8601(r#""PT0S""#)]
@@ -131,8 +122,6 @@ fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] 
     assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
 }
 
-/// A worker's `timeout` is none where it states none, and each field of `retry` it leaves out takes 5 attempts or a cap of 5 minutes
-/// (decisions 96, 309, and 535), its source the link a record holds, `{ store, url, name }` for PostgreSQL (decision 564).
 #[rstest]
 #[case::bare_golden(include_str!("messages/open-bare.json"), None, None, 5, Duration::from_mins(5))]
 #[case::full_golden(include_str!("messages/open-full.json"), None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
@@ -153,7 +142,6 @@ fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
     Ok(())
 }
 
-/// A shutdown's grace is the time it states, 8 seconds where it states none (decisions 321 and 535).
 #[rstest]
 #[case::golden(include_str!("messages/shutdown-asked.json"), Duration::from_secs(30))]
 #[case::no_grace("{}", Duration::from_secs(8))]
@@ -162,7 +150,6 @@ fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: D
     Ok(())
 }
 
-/// A key no form holds is refused at the field holding it (decision 101).
 #[rstest]
 #[case::field_no_opening_holds(r#"{"source":{"store":"memory"},"concurrency":4}"#, &["concurrency"])]
 #[case::field_no_retry_holds(r#"{"source":{"store":"memory"},"retry":{"backoff":"exponential"}}"#, &["retry", "backoff"])]
@@ -173,7 +160,6 @@ fn opening_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[cas
     assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
 }
 
-/// Each field of `retry` left out takes its own default, 5 attempts or a cap of 5 minutes (decisions 96 and 535).
 #[rstest]
 #[case::both_left_out(r#"{"source":{"store":"memory"},"retry":{}}"#, 5, Duration::from_mins(5))]
 #[case::attempts_left_out(r#"{"source":{"store":"memory"},"retry":{"cap":"2m"}}"#, 5, Duration::from_mins(2))]
@@ -184,7 +170,6 @@ fn each_field_retry_leaves_out_takes_its_own_default(#[case] message: &str, #[ca
     Ok(())
 }
 
-/// An opening names its store, and a time of a worker is above zero, each refused at its field (decisions 101, 102, 119, and 535).
 #[rstest]
 #[case::no_source("{}", &[])]
 #[case::store_of_no_word_a_worker_reads(r#"{"source":{"store":"other"}}"#, &["source", "store"])]
@@ -207,8 +192,6 @@ fn shutdown_asked_with_a_field_it_lacks_is_refused_at_that_field() {
     assert_matches!(&got, Err(error) if keys(error.path()) == Some(vec!["timeout"]) && error.inner().classify() == Category::Data);
 }
 
-/// An envelope writes its payload as the text it holds, every header map, an empty one too, and its enqueued instant to the nanosecond, each
-/// member read by its name in any order (decisions 114 and 115).
 #[test]
 fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanosecond() -> Result<(), Box<dyn Error>> {
     let work = Poll::Work(Envelope {

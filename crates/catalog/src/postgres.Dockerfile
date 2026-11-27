@@ -1,14 +1,6 @@
-# The PostgreSQL member's image (decisions 201, 443, 482, and 524): `postgres:19` from ECR Public at the digest `postgres.pin` names as `base`
-# and PGDG's packages at the versions below, built by one `Control.Solve` of BuildKit to one digest under the pin's `SOURCE_DATE_EPOCH`,
-# `rewrite-timestamp`, and OCI media types. A queue is the work schema's SQL and no extension, so the image holds no pgmq.
 ARG BASE
 FROM ${BASE}
 
-# Debian comes from the dated snapshot the base names in a comment of its own sources, so a newer base moves it, and PGDG from its archive,
-# which keeps every version it published, each package and each PGDG dependency named at its version: pg_partman 5.5.1, an extension a
-# request creates with no worker preloaded (decision 318), pgvector, PostGIS, pg_textsearch (decision 444), PgBouncer (decision 269), and
-# pgBackRest 2.60.1 (decision 356). The archive answers HTTPS alone, so the snapshot's `ca-certificates` comes first. The five files a run
-# writes with its own times and the package lists leave in the same step.
 RUN set -eux; \
     sed -i -e '/^URIs: http:\/\/deb\.debian\.org/d' -e 's|^# \(http://snapshot\.debian\.org/.*\)$|URIs: \1\nCheck-Valid-Until: no|' /etc/apt/sources.list.d/debian.sources; \
     apt-get update; \

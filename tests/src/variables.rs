@@ -1,9 +1,3 @@
-//! What a process `exec` runs on this computer receives beside its settings: each output of a share its app requests, at `127.0.0.1` and the
-//! loopback port the store keeps, from the share's secrets in the store's record, and OpenTelemetry's own variables.
-//!
-//! Written ahead of its code from decisions 279, 285, 287, 331, 333, 334, 360, and 580 of `DESIGN.md` section 16, its section 05, and slice S11
-//! of `research/phase-06-plan.md`: every value is typed here by hand from those lines, never read back from the code.
-
 use core::error::Error;
 use core::iter;
 use std::collections::BTreeMap;
@@ -17,24 +11,18 @@ use zirbana_types::Name;
 
 use crate::document::golden;
 
-/// A share's password written by hand, 32 letters and digits as decision 286 draws it.
 const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
 
-/// A bucket share's access key id, 32 letters and digits.
 const KEY: &str = "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf";
 
-/// The loopback ports a record keeps for an instance, by container port.
 fn kept(ports: &[(u16, u16)]) -> BTreeMap<u16, u16> { ports.iter().copied().collect() }
 
-/// A share's secrets as a record keeps them, by name.
 fn secrets(named: &[(&str, &str)]) -> BTreeMap<String, SecretString> { named.iter().map(|(name, text)| ((*name).to_owned(), SecretString::from(*text))).collect() }
 
-/// Each output of a share by its property's word, with its text exposed, or none where `outputs` gives none.
 fn exposed(category: Category, member: Member, spelling: &str, ports: &BTreeMap<u16, u16>, held: &BTreeMap<String, SecretString>) -> Option<Vec<(String, String)>> {
     outputs(category, member, spelling, ports, held).map(|outputs| outputs.into_iter().map(|(property, value)| (property.to_string(), value.expose_secret().to_owned())).collect())
 }
 
-/// The pairs of words a case expects, owned.
 fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> { expected.iter().map(|(property, value)| ((*property).to_owned(), (*value).to_owned())).collect() }
 
 #[test]
@@ -60,7 +48,6 @@ fn database_share_gives_its_role_its_database_and_both_urls_at_the_servers_and_t
 
 #[test]
 fn bucket_share_gives_an_http_endpoint_us_east_1_and_its_two_keys() {
-    /// Its secret access key, 32 letters and digits.
     const SECRET: &str = "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU";
     let outputs = exposed(Category::ObjectStorage, Member::Seaweedfs, "portfolio-files", &kept(&[(8333, 50003)]), &secrets(&[("access-key-id", KEY), ("secret-access-key", SECRET)]));
     let expected = pairs(&[("ENDPOINT", "http://127.0.0.1:50003"), ("REGION", "us-east-1"), ("BUCKET", "portfolio-files"), ("ACCESS_KEY_ID", KEY), ("SECRET_ACCESS_KEY", SECRET), ("TLS", "false")]);
@@ -96,7 +83,6 @@ fn share_whose_record_lacks_a_value_it_gives_gives_none(#[case] category: Catego
     assert_eq!(exposed(category, member, "portfolio_db", &kept(ports), &secrets(held)), None, "decision 360: a value is read from the record alone");
 }
 
-/// OpenTelemetry's variables of the one app of a document whose app states this source, as `exec` sets them for that app.
 fn telemetry_of(backend: &Name, source: &str) -> Result<BTreeMap<String, String>, DocumentError> {
     let document = golden(&format!(r#"{{"schema":"<version>","backend":"{backend}","apps":[{{"id":"app:portfolio","source":{source}}}]}}"#))?;
     Ok(document.apps.iter().flat_map(|app| telemetry(backend, app, "portfolio.4242")).map(|(name, value)| (name.to_owned(), value)).collect())

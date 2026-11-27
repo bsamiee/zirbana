@@ -1,16 +1,3 @@
-//! Trial [38] of `docs/ARCHITECTURE.md` section 09 and slice S1 of `docs/research/phase-06-plan.md`: the catalog's PostgreSQL Dockerfile,
-//! built through the driver's one solve on the pin's base under the pin's `SOURCE_DATE_EPOCH`, reaches the pin's manifest and config
-//! digests of its platform from nothing, twice; the engine's pull of a part's image brings it by its routes in order, from the second registry
-//! where the first is stopped, and by a build where no registry answers, and refuses a build that reaches another digest, naming both; a
-//! container created by `sha256:<digest>` names it (decisions 482 and 508); and Docker's older image store, where an image's id is its config
-//! digest, names a pulled image by the pin's config digest and finds none by its manifest's.
-//!
-//! The registries are `registry:3` containers named `zirbana-trial-image-<case>-<letter>`, published on `127.0.0.1`, and the older store is
-//! Docker 29.10.0's `dind` image by digest, run with `--storage-driver=overlay2` as
-//! `zirbana-trial-image-older-docker`. The index is made by `docker buildx imagetools create`, the release's merge (`research/phase-06-plan.md`
-//! gap [04.1][13]). Each case removes what a killed run left under its names before it starts, and its containers with their volumes, its
-//! network, and the image it built or pulled with every name it holds before it asserts. A build the case makes writes its time, and the index
-//! case the sizes it read.
 #![feature(deref_patterns)]
 
 use core::pin::pin;
@@ -35,23 +22,18 @@ use zirbana_drivers::docker::solve::solved;
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, digest, reached};
 use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, image};
 
-/// The repository each local registry holds the image under.
 const REPOSITORY: &str = "zirbana-trial-image-postgres";
 
-/// The layers of an OCI image manifest, which a pull downloads.
 #[derive(Debug, serde::Deserialize)]
 struct Manifest {
     layers: Vec<Layer>,
 }
 
-/// One layer of a manifest, by its compressed size.
 #[derive(Debug, serde::Deserialize)]
 struct Layer {
     size: u64,
 }
 
-/// Docker of the `docker` program's current context through the engine's transport, which writes the `moby` exporter's options of decision 482
-/// into each `/build` (open row 173).
 async fn docker() -> Result<Docker, Error> {
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
@@ -59,7 +41,6 @@ async fn docker() -> Result<Docker, Error> {
     reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
-/// The pin of the PostgreSQL member's image, which this repository builds.
 fn built_pin() -> Result<Built, Error> {
     match pin(Member::Postgres).map_err(io::Error::other)? {
         Pin::Built(built) => Ok(built),
@@ -67,15 +48,12 @@ fn built_pin() -> Result<Built, Error> {
     }
 }
 
-/// The image of a PostgreSQL part on this Docker, as the planner names it, with the platform and store the driver read of it.
 async fn part_image(docker: &Docker) -> Result<(Daemon, Image), Error> {
     let daemon = daemon(docker).await.map_err(io::Error::other)?;
     let image = image(Member::Postgres, &daemon).map_err(io::Error::other)?;
     Ok((daemon, image))
 }
 
-/// Builds the catalog's Dockerfile for `platform`, or the daemon's own where empty, on the pin's base under `epoch` as `tag`, from nothing, by
-/// the driver's one solve with no cache, and returns the id the build answered, with the time the build took written out.
 async fn build(docker: &Docker, tag: &str, platform: &str, epoch: u64) -> Result<String, Error> {
     let Built { repositories: _, base, epoch: _, platforms: _, dockerfile } = built_pin()?;
     let stated = [("build-arg:BASE", base), ("build-arg:SOURCE_DATE_EPOCH", &epoch.to_string()), ("no-cache", "")].map(|(key, value)| (key.to_owned(), value.to_owned()));
@@ -87,7 +65,6 @@ async fn build(docker: &Docker, tag: &str, platform: &str, epoch: u64) -> Result
     Ok(id)
 }
 
-/// Removes the containers named `names` with their volumes, where they exist.
 async fn removed(docker: &Docker, names: &[&str]) -> Result<(), Error> {
     for name in names {
         match docker.remove_container(name, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await {
@@ -98,7 +75,6 @@ async fn removed(docker: &Docker, names: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Removes the image `image` with every name it holds, where it exists.
 async fn unpulled(docker: &Docker, image: &str) -> Result<(), Error> {
     match docker.remove_image(image, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
         Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -106,7 +82,6 @@ async fn unpulled(docker: &Docker, image: &str) -> Result<(), Error> {
     }
 }
 
-/// Starts `body` as the container `name`, waits until its log holds `said`, and returns the port it publishes for `port`, where it publishes one.
 async fn started(docker: &Docker, name: &str, body: ContainerCreateBody, said: &[u8], port: Option<&str>) -> Result<Option<String>, Error> {
     docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
     docker.start_container(name, None).await?;
@@ -120,10 +95,7 @@ async fn started(docker: &Docker, name: &str, body: ContainerCreateBody, said: &
     Ok(port.and_then(|port| ports.get(port).cloned().flatten()).unwrap_or_default().into_iter().find_map(|published| published.host_port))
 }
 
-/// Starts `registry:3` as `name` on `network`, published on `127.0.0.1`, and returns the address this computer reaches it at once a connection
-/// is taken there, since Lima forwards a published port to the Mac a moment after the container listens.
 async fn registry(docker: &Docker, name: &str, network: &str) -> Result<String, Error> {
-    /// `registry:3` by the digest Docker Hub served on 2026-11-24.
     const REGISTRY: &str = "registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
     let host_config = HostConfig { network_mode: Some(network.to_owned()), port_bindings: Some([("5000/tcp".to_owned(), Some(vec![binding]))].into()), ..HostConfig::default() };
@@ -139,7 +111,6 @@ async fn registry(docker: &Docker, name: &str, network: &str) -> Result<String, 
     Ok(address)
 }
 
-/// Tags the image `id` as `<address>/<REPOSITORY>:<tag>` and pushes it there.
 async fn pushed(docker: &Docker, id: &str, address: &str, tag: &str) -> Result<(), Error> {
     let repository = format!("{address}/{REPOSITORY}");
     docker.tag_image(id, Some(TagImageOptions { repo: Some(repository.clone()), tag: Some(tag.to_owned()) })).await?;
@@ -185,7 +156,6 @@ async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_crea
     removed(&docker, &[CREATED]).await?;
     unpulled(&docker, &wanted.name).await?;
     let outcome = async {
-        // No image of this repository is published before phase [08]'s release, so GHCR answers `denied` and Docker Hub `not found`.
         Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         let held = docker.inspect_image(&wanted.name).await?.id;
         let body = ContainerCreateBody { image: Some(wanted.name.clone()), ..ContainerCreateBody::default() };
@@ -216,7 +186,6 @@ async fn a_build_that_reaches_another_digest_is_refused_naming_both() -> Result<
     let Some(Route::Build { dockerfile, base, platform, epoch, tag }) = wanted.routes.iter().last().cloned() else {
         return Err(io::Error::other("the part's last route is no build").into());
     };
-    // The same build one second later, which `rewrite-timestamp` writes into every file and the history.
     let later = Route::Build { dockerfile, base, platform, epoch: epoch + 1, tag };
     unpulled(&docker, &wanted.name).await?;
     let refused = Box::pin(changed(&docker, Change::Pull(Image { routes: nev![later], ..wanted.clone() }))).await;
@@ -263,7 +232,6 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
         let Manifest { layers } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&raw.stdout)).map_err(io::Error::other)?;
         docker.stop_container(first, None).await?;
         unpulled(&docker, &id).await?;
-        // The part's image with these two registries as its routes, the stopped one first and no build after them.
         let routes = nev![Route::Registry(format!("{one}/{REPOSITORY}@{id}")), Route::Registry(format!("{two}/{REPOSITORY}@{id}"))];
         Box::pin(changed(&docker, Change::Pull(Image { routes, ..wanted.clone() }))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         let held = docker.inspect_image(&wanted.name).await?.repo_digests.unwrap_or_default();
@@ -289,10 +257,8 @@ async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_an
     const NETWORK: &str = "zirbana-trial-image-older";
     const STORE: &str = "zirbana-trial-image-older-docker";
     const HELD: &str = "zirbana-trial-image-older-registry";
-    /// `docker:29.10.0-dind` by the digest Docker Hub served on 2026-11-24.
     const OLDER: &str = "docker@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c";
     let (docker, tag) = (docker().await?, format!("{REPOSITORY}:older"));
-    // Runs `command` in the older store's container, and returns its exit code and what it wrote.
     let ran = async |command: &[&str]| {
         let options = CreateExecOptions { cmd: Some(command.to_vec()), attach_stdout: Some(true), attach_stderr: Some(true), ..CreateExecOptions::default() };
         let exec = docker.create_exec(STORE, options).await?;

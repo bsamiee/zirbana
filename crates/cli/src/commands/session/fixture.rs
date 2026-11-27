@@ -1,12 +1,3 @@
-//! The fixtures `attach` starts for its caller's test scopes: a PostgreSQL request's copy of its template on the run's server, or on a server of
-//! its own scope, and each released at its scope's end (decisions 56, 289, 290, 338, 363, 475, 476, and 570).
-//!
-//! The run's server is the container `zirbana.fixture.<label>.<instance>` of the Docker project `fixture.<label>`, on a bridge network of that
-//! project, both held by the run's session label, so the session process removes them once the run's last test process ends. The first test
-//! process of a run makes it under a lock of the engine's folder, and a later one finds it by that name and reads its secrets from its
-//! container's variables, since no store keeps a fixture's credentials (decision 286). An own server is the same part in the project
-//! `fixture.<label>.<n>`, removed by its release.
-
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -33,7 +24,6 @@ use zirbana_types::{Generated, Name, Owner};
 
 use crate::{EngineError, Operation, SYSTEM};
 
-/// The server a fixture runs on: the run's, or one of its own scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Instance {
@@ -41,7 +31,6 @@ pub(super) enum Instance {
     Own,
 }
 
-/// What a fixture holds until its release: its copy on its server, and the project of an own server, which its release removes.
 #[derive(Debug)]
 pub(super) struct Held {
     copy: String,
@@ -49,7 +38,6 @@ pub(super) struct Held {
     own: Option<String>,
 }
 
-/// A started server as a test process reaches it: its two loopback ports and its superuser's password.
 #[derive(Debug, Clone)]
 struct Server {
     ports: BTreeMap<u16, u16>,
@@ -64,14 +52,6 @@ impl Server {
     }
 }
 
-/// The fixture of `request`, its document form `form`, on `instance` for the session label `label`, as its hold and its values by property,
-/// its structure folder read from the test process's folder.
-///
-/// The run's server is found by its name, its superuser's password read from the variable its member's form names it by and its loopback ports
-/// from its containers' bindings, or made: its secrets and ports drawn and never kept, its containers created on the member's image with no kept
-/// volume and the settings of decision 290, which change durability and no SQL behavior, on a bridge network of its project held by `label`
-/// beside them. A category no fixture takes a share of yet is refused by name before Docker is reached: a cache's, kept data's, and bucket's share
-/// per test of decision 291, a queue's, which names its app's copy of decision 570, and a stream's and an identity's, which no decision forms.
 pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u64, request: &Request, form: &str, instance: Instance) -> Result<(Held, Vec<(Property, SecretString)>), EngineError> {
     let unfixed = |category| Err(EngineError::Unfixed { category });
     let asked = match request {
@@ -88,7 +68,6 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
     let instance_name = Name::try_new(zirbana_catalog::instance(category, member)).map_err(refused)?;
     let files = asked.structure.as_ref().map(|structure| read(&structure.folder)).transpose()?;
     let named = files.iter().flatten().map(|(path, bytes)| Some((path.to_str()?, bytes.as_slice()))).collect::<Option<Vec<_>>>().ok_or(EngineError::Unfolded)?;
-    // The template's name: `t_` and the first 16 hex digits of the hash, which holds 64 (decision 363).
     let hash = structure_hash(form.as_bytes(), named.iter().copied());
     let template = format!("t_{}", hash.chars().take(16).collect::<String>());
     let own = (instance == Instance::Own).then(|| format!("fixture.{label}.{handle}"));
@@ -97,14 +76,12 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
     let found = async || -> Result<Option<Server>, EngineError> {
         let server = name(&project, &instance_name);
         let (Some(held), Some(pooler)) = (inspected(docker, &server).await?, inspected(docker, &format!("{server}-pgbouncer")).await?) else { return Ok(None) };
-        // The variable of the superuser's password, found by a form whose password is a word of its own.
         let marker = SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32));
         let words = secrets(category, member).unwrap_or_default().iter().map(|word| (*word, marker.clone())).collect::<BTreeMap<_, _>>();
         let sample = machine(category, member, &instance_name, &words).ok_or_else(unkept)?;
         let variable = sample.server.env.into_iter().find_map(|(variable, value)| (value.expose_secret() == marker.expose_secret()).then_some(variable)).ok_or_else(unkept)?;
         let mut env = held.config.as_ref().and_then(|config| config.env.clone()).into_iter().flatten();
         let password = env.find_map(|pair| Some(pair.strip_prefix(variable)?.strip_prefix('=')?.to_owned())).ok_or_else(unkept)?;
-        // Each container port the two publish, by the loopback port Docker binds it at.
         let bindings = [&held, &pooler].into_iter().flat_map(|held| held.host_config.iter().flat_map(|host| host.port_bindings.iter().flatten()));
         #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A binding that reads as no port is Docker's draw of a create the engine never sends"))]
         let ports = bindings.filter_map(|(exposed, bound)| Some((exposed.strip_suffix("/tcp")?.parse().ok()?, bound.iter().flatten().find_map(|binding| binding.host_port.as_deref()?.parse().ok())?)));
@@ -121,7 +98,6 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
         formed.server.command.extend(["fsync=off", "synchronous_commit=off", "full_page_writes=off"].into_iter().flat_map(|setting| ["-c".to_owned(), setting.to_owned()]));
         let part = part(&Project { name: &project, session: label }, &instance_name, &image(member, &daemon(docker).await?)?, formed, &kept.ports, &[], SYSTEM)?;
         let mut steps = zirbana_planner::docker::planned(&project, &[], &[part], &[], &[], &[], &[]).map_err(EngineError::Held)?;
-        // The project's network is the run's to remove, so it holds the run's label beside its project's.
         for change in &mut steps.prepared {
             if let Change::CreateNetwork(created) = change {
                 let labels = created.labels.take().into_iter().flatten().chain([(SESSION.to_owned(), label.to_owned()), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
@@ -131,7 +107,6 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
         applied(async |change| Box::pin(changed(docker, change)).await, const { NonZero::new(2).unwrap() }, steps).await.map_err(EngineError::Docker)?;
         Ok(Server { ports: kept.ports.clone(), password: kept.secrets.get(&Generated::Password).cloned().ok_or_else(unkept)? })
     };
-    // One test process at a time finds or makes a run's server and its template, which a second finds made.
     let lock = kept(Scope::User, home, Own::Folder).join(format!("fixture/{instance_name}.lock"));
     let locking = |source| EngineError::Io { operation: Operation::Lock("fixture"), source };
     let locked = tokio::task::spawn_blocking(move || -> Result<fs_err::File, io::Error> {
@@ -152,7 +127,6 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
             if unmarked.is_some() {
                 fixed(&address, Fixture::Unmade { database: &template }).await?;
             }
-            // A refusal of the template's share names the fixture, which no app's key owns.
             let owner = Owner::Backend { name: Name::try_new("fixture").map_err(refused)? };
             let holds = if files.is_some() { Holds::Migrated } else { Holds::Login };
             let record = zirbana_store::Instance { secrets: BTreeMap::from([(Generated::Password, server.password.clone())]), ports: server.ports.clone(), shares: BTreeMap::new() };
@@ -173,7 +147,6 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
     Ok((Held { copy, server, own }, values))
 }
 
-/// Drops a fixture's copy, and removes the containers and network of an own server.
 pub(super) async fn released(docker: &Docker, held: Held) -> Result<(), EngineError> {
     let Held { copy, server, own } = held;
     match own {

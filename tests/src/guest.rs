@@ -1,28 +1,3 @@
-//! The pure half of the guest a Mac runs Docker in, under Lima alone: the file Lima makes it from, whether a guest is made, started, left, or
-//! restarted for a stated size or the pinned release, the commands of `limactl` that carry each out, the refusal of a home Lima's sockets cannot
-//! sit under, the launchd agent of `start: 'login'`, and the row of a pin that names a program's file for an architecture, with no program
-//! fetched, no command run, and no variable read.
-//!
-//! Written from `DESIGN.md` section 07.1, decisions [203], [205] to [210], [256], [396], [413], [415], [416], [426], [427], [429], [440], [515],
-//! and [516] of its section 16, the `docker` field of `local` in `SHAPE.md` section 03.4, and `research/lima-alone.md` sections 01, 03, 05, 06,
-//! 07, and 10. The interface these tests call, in `zirbana_planner::guest`:
-//! - `file(docker: &Docker, processors: NonZero<usize>, memory: NonZero<u64>, script: &str) -> String`: the guest's file as JSON, on a Mac of
-//!   `processors` processors and `memory` bytes, holding Docker's install script `script`
-//! - `guest(docker: &Docker, home: &Path, listed: Option<&[u8]>, needs: bool) -> Result<Option<Guest>, Unplanned>`: what the guest needs, from
-//!   the bytes `limactl list --json zirbana` printed of a guest made or none, for a command that needs Docker or not, on the Mac home `home`
-//!   read through its links, and none where the command leaves the guest as it is
-//! - `Guest::{Make, Made { running: bool, edits: Option<NEVec<String>> }}`, and `steps(guest: &Guest) -> Vec<Vec<&str>>`: the commands of
-//!   `limactl` that carry it out, each the arguments after the program
-//! - `agent(home: &Path) -> io::Result<Daemon<Keep, Scope>>`: the daemon of the launchd agent, rendered by `supervisor::files` under `OWN`
-//!
-//! A listing is written as Lima 2.3.0 prints an instance (`pkg/limatype/lima_instance.go:26-51`): sizes in bytes as the guest's file states them,
-//! running or stopped (`research/lima-alone.md` section 03), and `param` holding the file's variables.
-//!
-//! Owed elsewhere, and tested nowhere here: the fetch of `limactl` and of the script at their pins, Lima's home made before the first call, the
-//! lock of `lima/start.lock`, the `PATH` holding the engine's `bin/` first, an observation that makes and fetches nothing, and each step run in
-//! turn, the driver's, in `live-tests/tests/guest_starts_under_its_home.rs`, and what the file gives a real guest, in
-//! `live-tests/tests/lima_alone_runs_docker.rs`.
-
 use core::assert_matches;
 use core::num::NonZero;
 use std::io;
@@ -38,26 +13,18 @@ use zirbana_planner::guest::{Guest, Unplanned, agent, file, guest, steps};
 use zirbana_planner::supervisor::{OWN, files};
 use zirbana_types::{Os, Size};
 
-/// One MiB in bytes.
 const MIB: u64 = 1 << 20;
 
-/// One GiB in bytes.
 const GIB: u64 = 1 << 30;
 
-/// A home of ordinary length on a Mac.
 const HOME: &str = "/Users/dev";
 
-/// A stand-in for Docker's install script, whose bytes the file holds whole.
 const SCRIPT: &str = "#!/bin/sh\necho \"install $1 $2\"\n";
 
-/// `docker` of `local` stating these processors and bytes of memory.
 fn docker(cpus: Option<u16>, memory: Option<u64>) -> Docker { Docker { cpus: cpus.and_then(NonZero::new), memory: memory.and_then(NonZero::new).map(Size), start: None } }
 
-/// A decode of the guest's file that failed at its path.
 type Unread = serde_path_to_error::Error<serde_json::Error>;
 
-/// The guest's file as Lima reads it: every key the engine writes and no other, so a `mounts`, a `disk`, or a `vmOpts` of Rosetta fails its
-/// decode.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Written {
@@ -72,7 +39,6 @@ struct Written {
     port_forwards: Value,
 }
 
-/// One provision of the guest's file, each key Lima reads of its mode.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Provision {
@@ -85,13 +51,11 @@ struct Provision {
     expression: Option<String>,
 }
 
-/// The guest's file of `docker` on a Mac of this many processors and bytes, read back.
 fn written(docker: &Docker, processors: usize, memory: u64) -> Result<Written, Unread> {
     let text = file(docker, NonZero::new(processors).unwrap_or(NonZero::<usize>::MIN), NonZero::new(memory).unwrap_or(NonZero::<u64>::MIN), SCRIPT);
     serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text))
 }
 
-/// What `limactl list --json zirbana` printed of a guest in `status` at these processors, bytes, and release.
 fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
     let printed = json!({
         "name": "zirbana",
@@ -115,26 +79,18 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
 // --- [FILE]
 
 #[rstest]
-// DESIGN [207] and SHAPE 03.4: with no stated size, every processor and half the memory of the Mac, in bytes.
 #[case::nothing_stated(Docker::default(), 14, 36 * GIB, 14, 19_327_352_832)]
-// DESIGN [426], each other size drawn by `every_file_states_each_size_in_whole_mebibytes`: 6e9 bytes are 5722 MiB rounded down, 5999951872 bytes.
 #[case::memory_in_decimal_units(docker(None, Some(6_000_000_000)), 14, 36 * GIB, 14, 5_999_951_872)]
-// DESIGN [209]: `start: 'login'` changes when the guest starts, never its file.
 #[case::started_at_login(Docker { start: Some(DockerStart::Login), ..Docker::default() }, 14, 36 * GIB, 14, 19_327_352_832)]
 fn guest_takes_its_stated_size_or_its_macs_in_whole_mebibytes(#[case] docker: Docker, #[case] processors: usize, #[case] bytes: u64, #[case] cpus: u64, #[case] memory: u64) -> Result<(), Unread> {
     let file = written(&docker, processors, bytes)?;
-    // Lima reads `memory` as bytes through `units.RAMInBytes` (`pkg/limayaml/validate.go:112-116`), so the file states no GiB text.
     assert_eq!((file.cpus, file.memory), (cpus, memory.to_string()), "docker: {docker:?}, Mac: {processors} processors, {bytes} bytes");
     Ok(())
 }
 
 #[test]
 fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each_host_mapping() -> Result<(), Unread> {
-    // DESIGN [516]: Rosetta stays off, which `vmOpts.vz.rosetta.enabled` holds by default (`templates/default.yaml:426-433`), so the decode of a
-    // file stating no `vmOpts`, no `mounts`, and no `disk` passes.
     let file = written(&docker(Some(2), Some(2 * GIB)), 14, 36 * GIB)?;
-    // DESIGN [207] and `research/lima-alone.md` section 06: Debian 13's `genericcloud` image of 20261103-2651, at the digest Lima's
-    // `_images/debian-13` template states, for each architecture.
     let images = json!([
         {
             "location": "https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-amd64-20261103-2651.qcow2",
@@ -148,9 +104,6 @@ fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each
         },
     ]);
     assert_eq!(file.images, images, "DESIGN [207]: Debian 13 at its digest per architecture");
-    // DESIGN [207]: `vz` and no containerd; DESIGN [203]: Docker 29.10.1 as the release the provision installs; DESIGN [396]: Docker's socket
-    // forwarded to `sock/docker.sock` of the guest's folder (`templates/docker-rootful.yaml:62-64`); DESIGN [256]: `host.docker.internal` mapped
-    // to `host.lima.internal` through `hostResolver.hosts` (`templates/docker-rootful.yaml:57-61`).
     assert_eq!(
         (file.vm_type.as_str(), &file.containerd, &file.param, &file.port_forwards, &file.host_resolver),
         (
@@ -162,7 +115,6 @@ fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each
         ),
         "DESIGN [203], [207], [256], [396]"
     );
-    // DESIGN [207]: the script placed whole, `docker.socket` owned by the guest's user as `templates/docker-rootful.yaml:35-38` owns it.
     let data = Provision {
         mode: "data".to_owned(),
         path: Some("/usr/local/lib/zirbana/install.sh".to_owned()),
@@ -178,7 +130,6 @@ fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each
         ..Provision::default()
     };
     let system = file.provision.iter().find(|provision| provision.mode == "system").and_then(|provision| provision.script.as_deref());
-    // DESIGN [207], [429]: the script runs at `param.release` unless `docker-ce` is at that release already, as Docker's packages version it.
     assert_eq!(
         (
             file.provision.contains(&data),
@@ -199,27 +150,19 @@ fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each
 #[case::nothing_stated(Docker::default())]
 #[case::everything_stated(Docker { start: Some(DockerStart::Login), ..docker(Some(4), Some(8 * GIB)) })]
 fn guest_never_made_is_made_from_the_engines_file(#[case] docker: Docker) {
-    // DESIGN [208]: the first command that needs Docker makes and starts it, the file read from standard input.
     let needed = guest(&docker, Path::new(HOME), None, true);
     assert_eq!(needed.as_ref().ok().map(|needed| needed.as_ref().map(steps)), Some(Some(vec![vec!["start", "--name", "zirbana", "--tty=false", "-"]])), "{needed:?}");
 }
 
 #[rstest]
-// DESIGN [210]: Lima lists a stopped guest's size, so one at its stated size and release is started, each size drawn by
-// `every_guest_listing_what_its_file_states_runs_on`; `cmd/limactl/start.go:595-621`: a guest an unclean end of its host agent left is listed as
-// broken, which `limactl start` recovers and starts.
 #[case::broken_at_its_size(docker(Some(2), Some(2 * GIB)), listed("Broken", 2, 2 * GIB, "29.10.1"), Guest::Made { running: false, edits: None })]
-// Decision [210] compares a stated size alone, so a guest unlike the defaults of its Mac runs on.
 #[case::nothing_stated(Docker::default(), listed("Running", 6, 6 * GIB, "29.10.1"), Guest::Made { running: true, edits: None })]
-// DESIGN [210]: a stopped guest of another `cpus` is edited and started with no stop.
 #[case::stopped_with_other_processors(docker(Some(4), None), listed("Stopped", 2, 2 * GIB, "29.10.1"), Guest::Made { running: false, edits: Some(nev![".cpus = 4".to_owned()]) })]
-// Bytes, never GiB rounded: a guest a MiB off 6 GiB differs.
 #[case::running_a_mebibyte_short(
     docker(None, Some(6 * GIB)),
     listed("Running", 4, 6 * GIB - MIB, "29.10.1"),
     Guest::Made { running: true, edits: Some(nev![".memory = \"6442450944\"".to_owned()]) }
 )]
-// DESIGN [429]: a guest whose file names another release is raised in place by a restart, whatever its size.
 #[case::another_release(Docker::default(), listed("Running", 4, 4 * GIB, "29.10.0"), Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) })]
 #[case::everything_differs(
     docker(Some(1), Some(3 * GIB / 2)),
@@ -232,11 +175,9 @@ fn listed_guest_is_left_started_or_edited_for_what_it_lacks(#[case] docker: Dock
 }
 
 #[rstest]
-// DESIGN [208]: nothing makes or starts the guest but a command that needs Docker, an edit of a stopped one included.
 #[case::never_made(None, None)]
 #[case::stopped(Some(listed("Stopped", 2, 2 * GIB, "29.10.1")), None)]
 #[case::stopped_at_another_release(Some(listed("Stopped", 2, 2 * GIB, "29.10.0")), None)]
-// A running guest is read for what the backend holds on its Docker, and a stated size it lacks restarts it (DESIGN [210]).
 #[case::running(Some(listed("Running", 2, 2 * GIB, "29.10.1")), Some(Guest::Made { running: true, edits: None }))]
 #[case::running_at_another_size(Some(listed("Running", 1, 2 * GIB, "29.10.1")), Some(Guest::Made { running: true, edits: Some(nev![".cpus = 2".to_owned()]) }))]
 fn command_that_needs_no_docker_leaves_a_guest_that_does_not_run(#[case] printed: Option<Vec<u8>>, #[case] want: Option<Guest>) {
@@ -247,12 +188,10 @@ fn command_that_needs_no_docker_leaves_a_guest_that_does_not_run(#[case] printed
 #[rstest]
 #[case::stopped(Guest::Made { running: false, edits: None }, vec![vec!["start", "--tty=false", "zirbana"]])]
 #[case::running(Guest::Made { running: true, edits: None }, vec![])]
-// DESIGN [440]: `limactl edit` refuses a running guest, so a restart stops it first, edits its file, and starts it.
 #[case::running_with_edits(
     Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()]) },
     vec![vec!["stop", "zirbana"], vec!["edit", "--tty=false", "--set", ".cpus = 1", "--set", ".memory = \"1610612736\"", "zirbana"], vec!["start", "--tty=false", "zirbana"]]
 )]
-// `limactl stop` refuses a stopped guest (`pkg/instance/stop.go`), so a stopped one is edited and started.
 #[case::stopped_with_edits(
     Guest::Made { running: false, edits: Some(nev![".cpus = 1".to_owned()]) },
     vec![vec!["edit", "--tty=false", "--set", ".cpus = 1", "zirbana"], vec!["start", "--tty=false", "zirbana"]]
@@ -262,8 +201,6 @@ fn guest_made_is_started_left_or_restarted_by_its_name(#[case] needed: Guest, #[
 }
 
 #[rstest]
-// `research/lima-alone.md` section 03: a listing missing a field fails at the record that lacks it, and a guest Lima lists as being made or a
-// size of another form at its own path.
 #[case::no_field("{}", ".")]
 #[case::installing(r#"{"status":"Installing","cpus":2,"memory":2147483648,"param":{"release":"29.10.1"}}"#, "status")]
 #[case::memory_as_text(r#"{"status":"Running","cpus":2,"memory":"2GiB","param":{"release":"29.10.1"}}"#, "memory")]
@@ -277,8 +214,6 @@ fn listing_the_planner_cannot_read_fails_at_its_path(#[case] printed: &str, #[ca
 // --- [HOME]
 
 #[rstest]
-// DESIGN [205]: a home of 55 bytes was created under `.zirbana/lima` with the guest `zirbana`, and one of 56 refused (`research/lima-alone.md`
-// section 07).
 #[case::fifty_five_bytes(55, None)]
 #[case::fifty_six_bytes(56, Some("is 56 bytes, past the 55 bytes Lima's guest sockets under `~/.zirbana/lima` allow"))]
 fn mac_home_past_55_bytes_is_refused_at_planning(#[case] length: usize, #[case] refusal: Option<&str>) {
@@ -290,7 +225,6 @@ fn mac_home_past_55_bytes_is_refused_at_planning(#[case] length: usize, #[case] 
 
 #[test]
 fn mac_home_past_55_bytes_plans_a_command_that_needs_no_docker() {
-    // DESIGN [205] and [208]: the refusal guards a guest Lima would make, and a command of no container makes none.
     let home = format!("/Users/{}", "x".repeat(100 - "/Users/".len()));
     assert_matches!(guest(&Docker::default(), Path::new(&home), None, false), Ok(None), "a home of 100 bytes and no guest needed");
 }
@@ -303,8 +237,6 @@ fn agent_runs_plain_starts_of_the_guest_kept_alive_under_lima_s_home() -> io::Re
     let rendered = files(Os::Macos, OWN, &daemon, Path::new(HOME))?;
     let [(path, bytes)] = <[_; 1]>::try_from(rendered.into_iter().collect::<Vec<_>>()).map_err(|rendered| io::Error::other(format!("{} files", rendered.len())))?;
     let text = String::from_utf8(bytes).map_err(io::Error::other)?;
-    // DESIGN [209]: `zirbana.lima` in `~/Library/LaunchAgents`, `limactl start --tty=false zirbana` with no `--foreground`, `RunAtLoad`,
-    // `KeepAlive` true, `LIMA_HOME` and `PATH` of the engine's folder (decision [206]), and no `ProcessType`.
     let fragments = [
         "<key>Label</key>\n\t<string>zirbana.lima</string>",
         concat!(
@@ -328,8 +260,6 @@ fn agent_runs_plain_starts_of_the_guest_kept_alive_under_lima_s_home() -> io::Re
 // --- [PROPERTIES]
 
 proptest! {
-    /// Every stated size, or the Mac's processors and half its memory where none is stated, reaches the file whatever the Mac holds, the memory as
-    /// a multiple of one MiB no larger than asked and never below one, half the draws asking under a few MiB (DESIGN [207], [426], [427]).
     #[test]
     fn every_file_states_each_size_in_whole_mebibytes(
         cpus in prop::option::of(1_u16..),
@@ -344,8 +274,6 @@ proptest! {
         prop_assert_eq!((bytes % MIB, bytes >= MIB, bytes <= asked.max(MIB), asked - bytes.min(asked) < MIB), (0, true, true, true), "asked {} bytes, file states {}", asked, bytes);
     }
 
-    /// A guest listing the bytes and processors its file was written with, at the pinned release, runs on, half the draws stating under a few MiB
-    /// (DESIGN [210], [426]).
     #[test]
     fn every_guest_listing_what_its_file_states_runs_on(cpus in 1_u16.., memory in prop_oneof![1_u64..4 * MIB, 1_u64..], running: bool) {
         let stated = docker(Some(cpus), Some(memory));

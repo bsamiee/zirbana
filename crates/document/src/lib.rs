@@ -1,4 +1,3 @@
-//! The document type, its slots over catalog and providers, and decode with each failure at its field.
 #![feature(default_field_values, deref_patterns, iterator_try_collect)]
 
 mod app;

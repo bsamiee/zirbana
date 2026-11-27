@@ -1,6 +1,3 @@
-//! PostgreSQL, the member of the relational database category, by the options of a request of its database and the containers of its `machine`
-//! form.
-
 use core::marker::PhantomData;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -16,35 +13,34 @@ use zirbana_types::{ExecProbe, ExternallyTagged, Folder, Generated, Name, Object
 
 use crate::{Machine, Server, Upload};
 
-/// A request of a PostgreSQL database.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(description = "A request of a PostgreSQL database.")]
 #[serde(deny_unknown_fields)]
 pub struct Postgres {
-    /// Extensions the database installs.
+    #[schemars(description = "Extensions the database installs.")]
     #[serde(default)]
     pub extensions: Vec<String>,
-    /// Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
+    #[schemars(description = "Wanted structure of the database, written as its folder alone or with the hazards a change may carry.")]
     #[serde_as(deserialize_as = "Option<ExternallyTagged<Structure>>")]
     #[schemars(schema_with = "folder_or_structure")]
     pub structure: Option<Structure>,
 }
 
-/// Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
+#[schemars(description = "Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.")]
 #[serde(deny_unknown_fields)]
 pub struct Structure {
-    /// Folder of SQL.
+    #[schemars(description = "Folder of SQL.")]
     #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
     #[schemars(with = "String")]
     pub folder: Folder,
-    /// Hazard kinds a change that loses data may carry, in the diff tool's own words.
+    #[schemars(description = "Hazard kinds a change that loses data may carry, in the diff tool's own words.")]
     #[serde(default)]
     pub allow: Vec<String>,
 }
 
-/// The two forms a writer states a structure in, as the description shows them: its folder alone, or its fields.
 fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema { json_schema!({ "anyOf": [{ "type": "string" }, generator.subschema_for::<Structure>()] }) }
 
 impl<'de> Tagged<'de> for Structure {
@@ -61,23 +57,12 @@ impl<'de> Tagged<'de> for Structure {
     }
 }
 
-/// The work schema the engine installs in each database whose app names a queue or a stream (decisions 299 and 560).
-///
-/// It is the worker crate's own file, read here with no crate edge between them, and a stream's database holds it too.
 pub const WORK: &str = include_str!("../../../worker/src/postgres.sql");
 
-/// The version of the work schema `WORK` writes in `zirbana.self`, which the engine installs and reads back (decision 560).
 pub const WORK_VERSION: i32 = 1;
 
-/// Ports PostgreSQL and `PgBouncer` listen on in their network.
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 
-/// The image's `postgres` under decision 268's settings and 19.0's own for the rest (decision 453), ready by `pg_isready` (decision 259), and
-/// `PgBouncer` as `postgres`, since it refuses root and the image's entrypoint runs any command but `postgres` as root, over its two files
-/// (decisions 269 and 494).
-///
-/// Each file is owned by `postgres`, uid and gid 999 (docker-library/postgres `19/trixie/Dockerfile:11-13`), and the password's every `"` is
-/// doubled in the auth file, as `PgBouncer` reads a field (`PgBouncer` 1.26.1 `doc/config.md:1643`).
 pub(crate) fn machine(instance: &Name, secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERLIST: &str = "/etc/pgbouncer/userlist.txt";

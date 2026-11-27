@@ -1,10 +1,3 @@
-//! `zirbana exec <app> -- <command>`, run as the built binary over an app that needs no part, so no Docker: its command runs with its app's
-//! settings and OpenTelemetry's variables set, on a raw pseudo-terminal for each output stream, in the engine's own process group, and the
-//! engine exits with its status; a secret its caller's environment lacks and an app the definition lacks are refused before any command runs
-//! (`SHAPE.md` sections 04 and 05.1, decisions 335, 473, 580, and 594).
-//!
-//! An app's parts, which only Docker starts, are the live case `live-tests/tests/up_serves_an_app.rs`.
-
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -13,9 +6,7 @@ use rstest::rstest;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 
-/// A fresh directory holding the definition, under the target folder, where Node finds the repository's `node_modules`.
 fn folder() -> io::Result<TempDir> {
-    /// A definition of backend `tools` whose one app `web`, on a node source no folder holds, reads a plain setting and a secret.
     const DEFINITION: &str = concat!(
         r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } }, "#,
         r#"settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#,
@@ -25,8 +16,6 @@ fn folder() -> io::Result<TempDir> {
     Ok(root)
 }
 
-/// `exec web` of the definition in `root` running `sh -c <script>`, under a home of `root`'s own, with `ZIRBANA_STRIPE_KEY` where `secret` is
-/// one, and its output.
 fn exec(root: &Path, app: &str, script: &str, secret: Option<&str>) -> io::Result<Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
     command.args(["exec", app, "--", "sh", "-c", script]).current_dir(root).env("HOME", root).env_remove("ZIRBANA_STRIPE_KEY").stdin(Stdio::null());
@@ -36,10 +25,8 @@ fn exec(root: &Path, app: &str, script: &str, secret: Option<&str>) -> io::Resul
     command.output()
 }
 
-/// The status a process exits with for `code`.
 fn status(code: ExitCode) -> i32 { i32::from(u8::from(code)) }
 
-/// The status, stdout, and stderr of `output`, its streams as text.
 fn read(output: &Output) -> (Option<i32>, String, String) { (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned()) }
 
 #[rstest]

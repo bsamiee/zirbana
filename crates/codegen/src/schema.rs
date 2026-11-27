@@ -1,20 +1,13 @@
-//! The interface description as JSON Schema writes it, read into the shapes every generator reads: each node with its doc, its role, and the values it
-//! admits.
-
 use core::iter;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_with::{OneOrMany, serde_as};
 
-/// A node of the description that holds no shape a generator reads: a set of no word, a word or a key holding a control character, which genco 0.20.1
-/// escapes wrongly in both languages, or a kind holding other than lowercase letters, digits, `.`, `_`, and `-`, which each language writes inside a
-/// template of its identity.
 #[derive(Debug, thiserror::Error)]
 #[error("holds no shape a generator reads")]
 pub(crate) struct Untyped;
 
-/// The root of the description: the name of its shape, and the shapes it names under `$defs`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Root<'description> {
     pub(crate) title: &'description str,
@@ -22,7 +15,6 @@ pub(crate) struct Root<'description> {
     pub(crate) shapes: BTreeMap<&'description str, Node<'description>>,
 }
 
-/// One node of the description as JSON Schema writes it, before it is read: `type` is one JSON type, or several of which one is `null`.
 #[serde_as]
 #[derive(Debug, Deserialize)]
 struct Raw<'description> {
@@ -53,7 +45,6 @@ struct Raw<'description> {
     additional_properties: Option<AdditionalProperties<'description>>,
 }
 
-/// A JSON type a generator reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Json {
@@ -65,7 +56,6 @@ enum Json {
     Object,
 }
 
-/// `additionalProperties` of an object: closed, or the shape of each value of a map.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum AdditionalProperties<'description> {
@@ -73,9 +63,6 @@ enum AdditionalProperties<'description> {
     Each(#[serde(borrow)] Box<Node<'description>>),
 }
 
-/// `x-zirbana` of a node: the builder it declares, the kernel value a field takes, the mark of a field that is the identity of what its builder makes,
-/// the kind an identity shape holds, the field of the nearest builder holding it whose keys a map prints in place of its values, the shape the builder
-/// whose record holds a map attaches to each of its values, or the named shape whose builders a field of words takes uncalled.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Role<'description> {
@@ -93,16 +80,13 @@ pub(crate) enum Role<'description> {
     Uncalled(&'description str),
 }
 
-/// A value the kernel of each language holds, exported under its word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub(crate) enum Fill {
-    /// Release of the declaring package, which a document states as its schema.
     Version,
 }
 
-/// One shape of the description as a generator reads it, with what it means.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Raw<'description>")]
 pub(crate) struct Node<'description> {
@@ -111,32 +95,22 @@ pub(crate) struct Node<'description> {
     pub(crate) shape: Shape<'description>,
 }
 
-/// What values a node admits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Shape<'description> {
     Null,
     String,
     Integer,
     Boolean,
-    /// One word of a closed set.
     Word(&'description str),
-    List {
-        item: Box<Node<'description>>,
-        /// Whether it holds at least one item.
-        non_empty: bool,
-    },
-    /// Text keys, each holding a value of one shape.
+    List { item: Box<Node<'description>>, non_empty: bool },
     Map(Box<Node<'description>>),
     Record(Fields<'description>),
     Union(Vec<Node<'description>>),
-    /// A shape the description names under `$defs`.
     Named(&'description str),
 }
 
-/// The fields of a record, by key.
 pub(crate) type Fields<'description> = BTreeMap<&'description str, Field<'description>>;
 
-/// One field of a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Field<'description> {
     pub(crate) required: bool,

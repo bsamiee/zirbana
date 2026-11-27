@@ -1,6 +1,3 @@
-//! Reading the description: each builder placed from its shape, each kind from its builders, and the description whole, each refused where no generator
-//! writes it.
-
 use core::{iter, ptr};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,8 +7,6 @@ use super::{Attach, Builder, Description, Kind, Made, ParameterKind, Tag, identi
 use crate::refusal::{CodegenError, Fault, Named, Unbuilt, Unmade};
 use crate::schema::{Field, Fields, Node, Role, Root, Shape};
 
-/// Whether a builder that places `fields` of shapes under `shapes`, of which `kinds` are identities, may return a word where its argument and options are
-/// absent: it takes one argument of text, a count, a truth, or a word, then options alone, each of which it may leave out.
 fn worded(shapes: &BTreeMap<&str, Node<'_>>, kinds: &BTreeMap<&str, &str>, fields: &[(&str, Field<'_>, ParameterKind<'_>)]) -> bool {
     fn plain(shapes: &BTreeMap<&str, Node<'_>>, kinds: &BTreeMap<&str, &str>, node: &Node<'_>) -> bool {
         match &node.shape {
@@ -28,8 +23,6 @@ fn worded(shapes: &BTreeMap<&str, Node<'_>>, kinds: &BTreeMap<&str, &str>, field
     }
 }
 
-/// The record a builder of `node` places, with the key that tags it where `node` is a form of a union whose one key holds a record, inline or named: none where
-/// `node` is no record.
 fn placed<'shape, 'description>(
     shapes: &'shape BTreeMap<&'description str, Node<'description>>,
     node: &'shape Node<'description>,
@@ -52,18 +45,9 @@ fn placed<'shape, 'description>(
     })
 }
 
-/// What one builder makes, with each map below its record a key role marks that its record prints the keys of, with that map's field, the map, and the
-/// values it prints, and each such map no other builder stands above, with its key.
 type Built<'shape, 'description> =
     (Builder<'description>, Vec<(&'description str, &'shape Node<'description>, &'description str, &'shape Node<'description>)>, Vec<(&'description str, &'shape Node<'description>)>);
 
-/// Places each field of the shape `node` holds as builder `name` declares it, with each map below its record a key role marks.
-///
-/// A form of a `union`, empty for a node that is none, whose one key holds a record, inline or named, is tagged by that key, and its builder places that
-/// record's fields. Where the union holds that key as a word too, the builder returns the word where it is given none of the one plain field it takes by
-/// position, and no other field. The fields it takes by position come first, then each key of its options and each kernel value. A field taken by
-/// position that may be left out is followed by no required field, which no language writes after an optional parameter. An attach role it cannot serve
-/// is refused.
 impl<'description> Builder<'description> {
     fn built<'shape>(
         shapes: &'shape BTreeMap<&'description str, Node<'description>>,
@@ -71,12 +55,7 @@ impl<'description> Builder<'description> {
         (shape, node, union): (&'description str, &'shape Node<'description>, &[Node<'description>]),
         (name, positional): (&'description str, &[&'description str]),
     ) -> Result<Built<'shape, 'description>, CodegenError> {
-        /// A node marked with a role that reads a builder, the key it sits under, each step from the builder's record to it where no list stands between, a
-        /// key or each value of a map, a marked map's own values last, and the record of each other builder crossed on the way.
         type Mark<'shape, 'description> = (&'description str, Option<Vec<Option<&'description str>>>, &'shape Node<'description>, Vec<&'shape Fields<'description>>);
-        /// Each node marked with a role that reads a builder at or below `node`, the value of `key` of a record where it is one, through records, unions, named
-        /// shapes but those of `named`, and maps, and through lists with no path, into `marked`. `node` is a form of a union where `variant`, and its record
-        /// joins `crossed` where it is a builder's.
         fn marks<'shape, 'description>(
             shapes: &'shape BTreeMap<&'description str, Node<'description>>,
             (key, node, variant): (Option<&'description str>, &'shape Node<'description>, bool),
@@ -120,7 +99,6 @@ impl<'description> Builder<'description> {
                 path.truncate(path.len() - usize::from(key.is_some()));
             }
         }
-        /// The values of the map field `by` of `record` holds, where it holds one.
         fn values<'shape, 'description>(record: &'shape Fields<'description>, by: &str) -> Option<&'shape Node<'description>> {
             record.get(by).and_then(|field| match &field.node.shape {
                 Shape::Map(item) => Some(&**item),
@@ -128,7 +106,6 @@ impl<'description> Builder<'description> {
             })
         }
         let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
-        // Whether a word is reserved in a module's strict JavaScript, or is `arguments` or `eval`, which strict code names no parameter.
         let reserved = |word: &str| {
             matches!(
                 word,
@@ -231,8 +208,6 @@ impl<'description> Builder<'description> {
             return Err(refused(field, Fault::Order));
         }
         let made = Made::Record { tag, fields };
-        // The reference of named shape `reference` this builder attaches to each value of the map `node`: none where it tags what it makes, makes no identity,
-        // those values are no named shape, or that shape is no record of two fields, one of this builder's identity and one of text.
         let identity = naming(&made).and_then(|(_, _, word)| kinds.iter().find_map(|(identity, kind)| (*kind == word).then_some(*identity)));
         let attachment = |map: &Node<'description>, reference: &'description str| {
             let Made::Record { tag: None, fields: _ } = made else { return None };
@@ -247,7 +222,6 @@ impl<'description> Builder<'description> {
             marks(shapes, (Some(key), &field.node, false), Some(&mut Vec::new()), &mut Vec::new(), &mut vec![shape], &mut marked);
         }
         let (mut keyed, mut attached, mut served, mut near) = (Vec::<(&str, &str, Vec<Vec<Option<&str>>>)>::new(), Vec::new(), Vec::new(), Vec::new());
-        // A path to a node below `above` whose values print keys of `by`, where one prints, beside each other path below `above` to such a node.
         let mut run = |by: &'description str, printed: Option<(&'description str, &[Option<&'description str>])>| {
             let Some((above, steps)) = printed else { return };
             match keyed.iter_mut().find(|(last, of, _)| (*last, *of) == (above, by)) {
@@ -277,7 +251,6 @@ impl<'description> Builder<'description> {
     }
 }
 
-/// Each identity shape of `kinds`, by its name, with the shape and the field of the things `builders` make of its kind, and each tag they hold it under.
 impl<'description> Kind<'description> {
     fn identified(kinds: &BTreeMap<&'description str, &'description str>, builders: &[(&str, Builder<'description>)]) -> Result<BTreeMap<&'description str, Self>, CodegenError> {
         let mut makers = BTreeMap::<_, Vec<_>>::new();
@@ -304,9 +277,7 @@ impl<'description> Kind<'description> {
 }
 
 impl<'description> Description<'description> {
-    /// Refuses a name a node refers to that names no shape, and a shape holding itself through unions and names alone, which no language types.
     fn referable(shapes: &BTreeMap<&str, Node<'_>>) -> Result<(), CodegenError> {
-        /// Each name `node` refers to, with whether it sits below no record, list, or map.
         fn names<'description>(node: &Node<'description>, bare: bool, found: &mut Vec<(&'description str, bool)>) {
             match &node.shape {
                 Shape::Named(name) => found.push((name, bare)),
@@ -327,7 +298,6 @@ impl<'description> Description<'description> {
             return Err(refused(name, Named::Unknown));
         }
         let bare = |name: &str| edges.get(name).into_iter().flatten().filter(|(_, bare)| *bare).map(|(name, _)| *name);
-        // Whether a name reaches itself: each name it reaches, once, until none is left.
         let cycle = shapes.keys().find(|start| {
             let (mut reached, mut seen) = (bare(start).collect::<Vec<_>>(), BTreeSet::new());
             while let Some(name) = reached.pop() {
@@ -338,7 +308,6 @@ impl<'description> Description<'description> {
         cycle.map_or(Ok(()), |name| Err(refused(name, Named::Cycle)))
     }
 
-    /// Reads every shape and builder the description declares, at its root and under `$defs`, each builder of a union among its variants.
     pub(crate) fn read(description: &'description Value) -> Result<Self, CodegenError> {
         let Root { title, mut shapes } = serde_path_to_error::deserialize(description)?;
         if shapes.insert(title, serde_path_to_error::deserialize(description)?).is_some() {
@@ -366,8 +335,6 @@ impl<'description> Description<'description> {
                 })
             })
             .try_collect::<Vec<_>>()?;
-        // A map a builder reaches with no other builder between is refused where no builder prints its values as keys, and a field two builders hold as maps of
-        // different values is refused where a map prints its keys.
         let served = built.iter().flat_map(|(_, (builder, served, _))| served.iter().map(|(field, map, by, values)| (builder.name, *field, *map, *by, *values))).collect::<Vec<_>>();
         let unserved = built.iter().flat_map(|(_, (builder, _, near))| near.iter().map(|(field, map)| (builder.name, *field, *map)));
         if let Some((builder, field, _)) = unserved.into_iter().find(|(_, _, map)| !served.iter().any(|(_, _, other, _, _)| ptr::eq(*other, *map))) {
@@ -380,15 +347,12 @@ impl<'description> Description<'description> {
         let builders = built.into_iter().map(|(module, (builder, _, _))| (module, builder)).collect::<Vec<_>>();
         let attached = builders.iter().flat_map(|(_, builder)| builder.attached.iter().map(|(_, attach)| (attach.shape, attach.row))).collect();
         let identities = Kind::identified(kinds, &builders)?;
-        // A shape built in one module sits in it, and one built in several, which no vendor's module owns, sits in the first.
         let first = builders.iter().map(|(module, _)| *module).min();
         let home = |name: &str| {
             let mut homes = builders.iter().filter(|(_, builder)| builder.shape == name).map(|(module, _)| *module);
             homes.next().filter(|module| homes.all(|other| other == *module)).or(first)
         };
         let homes = shapes.keys().filter(|name| !identities.contains_key(*name)).filter_map(|name| home(name).map(|module| (*name, module))).collect::<BTreeMap<_, _>>();
-        // Two builders of one name in one module are one where one returns a word of its shape and the other, of another shape, a form tagged by that word with one
-        // plain argument and options after it: that builder returns the word where its argument and options are absent. Any other two are refused.
         let joined = |said: &Builder<'description>, record: &mut Builder<'description>| match (&said.made, &mut record.made) {
             (Made::Word(word), Made::Record { tag: Some(Tag { key, word: held @ None }), fields }) if key == word && worded(named, kinds, fields) => {
                 *held = Some(Node { doc: said.doc, role: None, shape: Shape::Word(word) });
@@ -414,7 +378,6 @@ impl<'description> Description<'description> {
         })?;
         let shapes = shapes.into_iter().filter_map(|(name, node)| homes.get(name).map(|module| (name, (*module, node)))).collect();
         let read = Self { root: title, shapes, modules, identities, attached, keys };
-        // A field that takes builders uncalled, or a member of its union that does, is refused where a word it holds no builder of that role's shape makes.
         let fields = read.modules.values().flatten().flat_map(|builder| placing(&builder.made).iter().map(move |(field, placed, _)| (builder.name, *field, &placed.node)));
         let mut nodes = fields.flat_map(|(builder, field, node)| {
             let members = match &node.shape {

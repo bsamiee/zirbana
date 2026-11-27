@@ -390,7 +390,8 @@ non_kebab_case_packages = "deny"                            # Package names off 
 # --- [RUSTDOC]
 
 [workspace.lints.rustdoc]
-all = { level = "deny", priority = -1 } # Broken and private intra-doc links, missing crate docs, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
+all                      = { level = "deny", priority = -1 } # Broken and private intra-doc links, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
+missing_crate_level_docs = "allow"                           # Asks for `//!` docs atop every crate, names and types state each contract in place of doc comments
 
 # --- [DYLINT]
 

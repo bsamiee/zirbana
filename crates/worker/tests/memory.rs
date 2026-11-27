@@ -1,8 +1,3 @@
-//! The worker core over the memory store: a send reaches one poll as work, and a complete removes, delays, or kills that work as `next` decides.
-//!
-//! A lease, named by its id and attempt, holds work while its handler runs, and shutdown reaches a binding through poll.
-//! Each call takes the clock as a value: `now` is the instant a test says it is, and no test reads the real clock.
-
 use core::error::Error;
 use core::iter;
 use core::num::NonZero;
@@ -16,17 +11,14 @@ use serde_json::{Deserializer, Value, json};
 use serde_path_to_error::Track;
 use zirbana_worker::{Memory, Outcome, Poll, Reason, Timestamp};
 
-/// The instant `second` seconds and `nanosecond` nanoseconds after 2026-11-24T03:00:00Z, the instant each test starts from.
 const fn at(second: i64, nanosecond: i32) -> Timestamp { Timestamp::constant(1_795_489_200 + second, nanosecond) }
 
-/// `message` decoded as `T`, a refusal naming the path of the field it refuses, or the root for input after the message.
 fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'message> {
     let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
     T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }
 
-/// What a binding reads of one poll result: work by its id, attempt, and payload, a cancel by its id and reason, or the shutdown, with `None` while nothing is due.
 #[derive(Debug, PartialEq)]
 enum Seen {
     Work { id: String, attempt: u32, payload: Value },
@@ -34,7 +26,6 @@ enum Seen {
     Shutdown,
 }
 
-/// The poll result as a binding reads it, and the delivery token its completion names, empty where it hands out no work.
 fn read(poll: Option<Poll>) -> Result<(Option<Seen>, String), serde_json::Error> {
     let delivery = match &poll {
         Some(Poll::Work(envelope)) => envelope.delivery.clone(),
@@ -43,7 +34,6 @@ fn read(poll: Option<Poll>) -> Result<(Option<Seen>, String), serde_json::Error>
     Ok((seen(poll)?, delivery))
 }
 
-/// The poll result as a binding reads it.
 fn seen(poll: Option<Poll>) -> Result<Option<Seen>, serde_json::Error> {
     poll.map(|poll| match poll {
         Poll::Work(envelope) => Ok(Seen::Work { id: envelope.id, attempt: envelope.attempt.get(), payload: serde_json::to_value(&envelope.payload)? }),
@@ -53,18 +43,14 @@ fn seen(poll: Option<Poll>) -> Result<Option<Seen>, serde_json::Error> {
     .transpose()
 }
 
-/// Each envelope of the dead place by its id, the attempt it died on, the cause its header `dead` names, and its payload as its send held it.
 fn dead(queue: &Memory) -> Vec<(&str, u32, Option<&str>, &str)> {
     queue.dead().iter().map(|envelope| (envelope.id.as_str(), envelope.attempt.get(), envelope.headers.get("dead").map(String::as_str), envelope.payload.get())).collect()
 }
 
-/// The opening message of a worker on the memory store that states no `timeout` and no `retry`.
 const BARE: &str = r#"{"source":{"store":"memory"}}"#;
 
-/// Second attempt, the first a retry or a lapsed lease reaches.
 const SECOND: NonZero<u32> = NonZero::new(2).unwrap();
 
-/// What a timed handler's opening states: a `timeout` of 10 seconds, whose lease lapses 30 seconds after its read, before any renewal.
 const TIMED: &str = r#"{"source":{"store":"memory"},"timeout":"10s"}"#;
 
 // --- [SEND_AND_POLL]
@@ -148,7 +134,6 @@ fn key_is_free_again_once_its_message_finishes_and_every_other_key_still_names_i
 }
 
 proptest! {
-    /// Up to two dozen sends, past the tenth id, each with an optional key drawn from three, the empty key among them, so that most repeat.
     #[test]
     fn sends_of_one_key_share_one_message_and_every_other_send_is_its_own(keys in prop::collection::vec(prop::option::of(prop::sample::select(&["", "a", "b"][..])), 0..24)) {
         let mut queue = Memory::new(&decoded(BARE)?);
@@ -166,7 +151,6 @@ proptest! {
                 prop_assert_eq!(id == other_id, key.is_some() && key == other_key, "keys {:?} and {:?} as ids {} and {}", key, other_key, id, other_id);
             }
         }
-        // Each id once, with the payload of its first send, in any order
         let mut first = BTreeSet::new();
         let firsts = iter::zip(&ids, 0_usize..).filter(|&(id, _)| first.insert(id));
         let want = firsts.map(|(id, index)| Some(Seen::Work { id: id.clone(), attempt: 1, payload: Value::from(index) })).collect::<Vec<_>>();
@@ -187,7 +171,6 @@ fn headers_a_send_carries_reach_its_work_and_its_dead_envelope() -> Result<(), B
     assert_eq!((&work.id, &work.headers), (&id, &want), "work of {want:?}");
     queue.complete(&id, &work.delivery, Outcome::Failed, at(1, 0));
     let dead = queue.dead().iter().map(|envelope| (envelope.id.as_str(), &envelope.headers)).collect::<Vec<_>>();
-    // Decisions 303 and 390: the dead place writes header `dead` naming the cause, over one its send carried, beside the others it carried
     let killed = BTreeMap::from([header("dead", "failed"), header("tenant", "<tenant>"), header("traceparent", "<traceparent>")]);
     assert_eq!(dead, [(id.as_str(), &killed)], "the dead envelope of a failed send");
     Ok(())
@@ -211,8 +194,6 @@ fn payload_reaches_its_work_its_retry_and_its_dead_envelope_as_the_text_its_send
     Ok(())
 }
 
-/// A keyed send merging into a waiting message changes none of its headers, and a read after a timeout keeps the headers and the instant
-/// of the first send (decisions 115 and 301).
 #[test]
 fn work_keeps_the_headers_and_instant_of_its_first_send_through_a_merge_and_a_timeout() -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(&decoded(TIMED)?);
@@ -241,8 +222,6 @@ fn delay_past_the_last_instant_keeps_its_message_hidden_at_every_instant() -> Re
 
 // --- [LEASE]
 
-/// A poll that may not lease, as a binding whose handlers are all busy sends, hands out no work and still hears a timeout's cancel, and the
-/// next poll that may lease takes the work it left (decision 305).
 #[test]
 fn poll_that_may_not_lease_hands_out_no_work_and_still_cancels() -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(&decoded(TIMED)?);
@@ -261,16 +240,13 @@ fn work_stays_held_while_a_handler_with_no_timeout_runs() -> Result<(), Box<dyn 
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0), true))?, Some(Seen::Work { id, attempt: 1, payload: json!({}) }), "setup: the message is held");
     assert_eq!(seen(queue.poll(at(30, 0), true))?, None, "one lease after it was handed out");
-    // Decision 309: renewals never stop, so no instant a timestamp holds lapses the lease
     assert_eq!(seen(queue.poll(Timestamp::MAX, true))?, None, "at the last instant a timestamp holds");
     Ok(())
 }
 
 #[rstest]
 #[case::before_any_renewal(10, 30)]
-// Renewed at 15 s to 105 s, the last before its timeout, a lease of 30 s ends at 135 s
 #[case::of_two_minutes(120, 135)]
-// Renewed last at 249 999 999 990 s, the greatest multiple of 15 s below its timeout
 #[case::of_millennia(250_000_000_000, 250_000_000_020)]
 fn timeout_cancels_work_and_its_lease_lapses_one_lease_after_its_last_renewal(#[case] timeout: i64, #[case] lapse: i64) -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(&decoded(&format!(r#"{{"source":{{"store":"memory"}},"timeout":"{timeout}s"}}"#))?);
@@ -299,7 +275,6 @@ fn timeout_seen_late_ends_the_lease_one_lease_after_its_last_renewal() -> Result
     let mut queue = Memory::new(&decoded(r#"{"source":{"store":"memory"},"timeout":"20s"}"#)?);
     let id = queue.send(decoded(r#"{"payload":{}}"#)?, at(0, 0));
     assert_eq!(seen(queue.poll(at(0, 0), true))?, Some(Seen::Work { id: id.clone(), attempt: 1, payload: json!({}) }), "setup: the message is held");
-    // Renewed at 15 s alone, the last before its timeout of 20 s, a lease of 30 s ends at 45 s
     assert_eq!(seen(queue.poll(at(44, 0), true))?, Some(Seen::Cancel { id: id.clone(), reason: Reason::Timeout }), "the first poll past its timeout");
     assert_eq!(seen(queue.poll(at(45, 0), true))?, Some(Seen::Work { id, attempt: 2, payload: json!({}) }), "as its last lease ends");
     Ok(())
@@ -336,8 +311,6 @@ fn complete_before_any_read_changes_nothing() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// An id is the text the store issued, so another spelling of a later one names no message, and a delivery is the token of the lease that
-/// holds it, so the id or the token of another read names no lease (decisions 115 and 563).
 #[rstest]
 #[case::id_with_a_leading_zero(|id: &str, _: &str| format!("0{id}"), |_: &str, delivery: &str| delivery.to_owned())]
 #[case::id_with_a_sign(|id: &str, _: &str| format!("+{id}"), |_: &str, delivery: &str| delivery.to_owned())]
@@ -345,7 +318,6 @@ fn complete_before_any_read_changes_nothing() -> Result<(), Box<dyn Error>> {
 #[case::token_of_another_read(|id: &str, _: &str| id.to_owned(), |_: &str, delivery: &str| format!("{delivery}0"))]
 fn complete_naming_no_lease_of_a_held_message_changes_nothing(#[case] named: fn(&str, &str) -> String, #[case] token: fn(&str, &str) -> String) -> Result<(), Box<dyn Error>> {
     let mut queue = Memory::new(&decoded(BARE)?);
-    // Ten messages ahead, so the id held is past one digit
     for _ in 0..10 {
         queue.send(decoded(r#"{"payload":{},"delay":"1h"}"#)?, at(0, 0));
     }
@@ -360,8 +332,6 @@ fn complete_naming_no_lease_of_a_held_message_changes_nothing(#[case] named: fn(
     Ok(())
 }
 
-/// A lease of a handler with a `timeout` of 10 s lapses 30 s after its read, so its holder completes before then, cancelled or not, and
-/// changes nothing from then on, its work read again (decision 563).
 #[rstest]
 #[case::cancelled_inside_its_lease(true, 29, Some("failed"))]
 #[case::uncancelled_inside_its_lease(false, 29, Some("failed"))]
@@ -388,13 +358,10 @@ fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_th
     let mut queue = Memory::new(&decoded(r#"{"source":{"store":"memory"},"timeout":"10s","retry":{"attempts":2}}"#)?);
     let spent = queue.send(decoded(r#"{"payload":{"n":1},"key":"<id>"}"#)?, at(0, 0));
     let behind = queue.send(decoded(r#"{"payload":{"n":2},"delay":"1m"}"#)?, at(0, 0));
-    // A timeout before any renewal ends each lease 30 s after its read: reads at 0 s and 30 s, and a third read at 60 s, as message {behind}'s delay ends
     for (attempt, read) in [(1, 0), (2, 30)] {
         assert_eq!(seen(queue.poll(at(read, 0), true))?, Some(Seen::Work { id: spent.clone(), attempt, payload: json!({ "n": 1 }) }), "setup: read {attempt} at {read} s");
         assert_eq!(seen(queue.poll(at(read + 10, 0), true))?, Some(Seen::Cancel { id: spent.clone(), reason: Reason::Timeout }), "setup: read {attempt} times out");
     }
-    // Decision 390: the third read and message {behind}'s first fall at 60 s, and the third reaches no handler and kills its message in the
-    // same poll, so whichever is read first, the first poll hands out message {behind} and the next finds nothing
     assert_eq!(seen(queue.poll(at(60, 0), true))?, Some(Seen::Work { id: behind, attempt: 1, payload: json!({ "n": 2 }) }), "the first poll at 60 s");
     assert_eq!(seen(queue.poll(at(60, 0), true))?, None, "the second poll at 60 s");
     assert_eq!(dead(&queue), [(spent.as_str(), 3, Some("attempts"), r#"{"n":1}"#)], "dead at the read count of the read that passed its attempts");
@@ -502,7 +469,6 @@ fn dead_place_keeps_each_dead_envelope_as_it_was_sent() -> Result<(), Box<dyn Er
         let held = handed.iter().find_map(|(got, delivery)| matches!(got, Some(Seen::Work { id: work, attempt: _, payload: _ }) if work == id).then_some(delivery));
         queue.complete(id, held.map_or("", String::as_str), Outcome::Failed, at(at_second, 0));
     }
-    // Sorted, since the dead place promises no order, and kept as a list, since each death adds one envelope
     let mut got = queue.dead().iter().map(|kept| (kept.id.as_str(), kept.attempt.get(), kept.enqueued, kept.payload.get())).collect::<Vec<_>>();
     got.sort_unstable();
     assert_eq!(got, [(first.as_str(), 1, at(0, 0), r#"{"n":1}"#), (second.as_str(), 1, at(4, 0), r#"{"n":2}"#)]);

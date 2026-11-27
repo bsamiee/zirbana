@@ -1,12 +1,3 @@
-//! The supervisor driver's half of the daemons slice on launchd: the files and jobs `zirbana_drivers::supervisor::observed` reads, the plan
-//! `zirbana_planner::supervisor::planned` gives against them, and each change `zirbana_drivers::supervisor::changed` carries out, until a plan
-//! of the same document changes nothing (`docs/DESIGN.md` sections 08.2 and 08.4, decisions 231, 234, 235, 239, 240, 241, 405, and 431).
-//!
-//! Each case's daemon is of a backend of its own, `zirbana-trial-<case>`, so its label and file are `zirbana.zirbana-trial-<case>.local.<name>`
-//! and no case removes another's job, which a plan of its backend would (decision 431). The home every path of a case sits under is a folder of
-//! its own, `zirbana-trial-supervisor-...` in the temporary folder, which launchd loads a user's job from as from `~/Library/LaunchAgents`. Each
-//! case boots out its job from each user domain and removes that folder on every path out of it.
-
 #![cfg(target_os = "macos")]
 
 use core::assert_matches;
@@ -25,7 +16,6 @@ use zirbana_types::{Name, Os};
 
 use crate::support::{daemon, daemons, settled};
 
-/// A case's home and the label of its job, booted out of each user domain when it drops, before the folder goes.
 struct Home {
     folder: TempDir,
     label: &'static str,
@@ -33,23 +23,19 @@ struct Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        // `bootout` of a job that is not loaded exits 3 or 113, so any exit stands, and a run that fails to start is a fault of the case.
         let uid = rustix::process::getuid().as_raw();
         let booted = ["gui", "user"].map(|domain| Command::new("launchctl").args(["bootout", &format!("{domain}/{uid}/{}", self.label)]).status()).into_iter().collect::<io::Result<Vec<_>>>();
         assert!(booted.is_ok() || thread::panicking(), "the case boots out {}: {booted:?}", self.label);
     }
 }
 
-/// A home of a case's own, for the job of this label.
 fn home(label: &'static str) -> io::Result<Home> { Ok(Home { folder: tempfile::Builder::new().prefix("zirbana-trial-supervisor-").tempdir()?, label }) }
 
-/// The one daemon these rows of a backend resolve to, and the property list `files` renders of it under a home, by its path.
 fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
     let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon(Os::Macos, backend, rows)?, home)?;
     Ok((rendered.keys().next().cloned().ok_or(io::ErrorKind::NotFound)?, rendered))
 }
 
-/// Observes the host, plans the daemons of these rows of a backend against it, and carries out each change, returning the plan.
 async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Macos, backend, rows)?);
     let (held, loaded) = observed(On::Here, Os::Macos, home, &named, &environment, &wanted).await.map_err(io::Error::other)?;
@@ -60,26 +46,20 @@ async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Re
     Ok(plan)
 }
 
-/// The user's domain as the driver takes it: `gui/<uid>` where the user owns `/dev/console`, and `user/<uid>` otherwise (decision 231).
 async fn domain() -> io::Result<String> {
     let uid = rustix::process::getuid().as_raw();
     Ok(format!("{}/{uid}", if fs_err::tokio::metadata("/dev/console").await?.uid() == uid { "gui" } else { "user" }))
 }
 
-/// The line of a label's entry in launchd's database of overrides, as `launchctl print-disabled` of the user's domain prints it, if any.
 async fn overridden(label: &str) -> io::Result<Option<String>> {
     let printed = tokio::process::Command::new("launchctl").arg("print-disabled").arg(domain().await?).output().await?;
     Ok(String::from_utf8_lossy(&printed.stdout).lines().find(|line| line.contains(&format!("\"{label}\""))).map(str::to_owned))
 }
 
-/// A user's change of a job of this label.
 fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 
-/// A login daemon's list sits in the user's agents and loads with no entry of launchd's database of overrides, since its label was never disabled
-/// (section 08.2 row 01, open row [161]).
 #[tokio::test]
 async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its_row() -> io::Result<()> {
-    // A label no earlier run left in launchd's database of overrides, where each run before open row [161] closed left an `enabled` entry.
     const BACKEND: &str = "zirbana-trial-supervisor-login";
     const LABEL: &str = "zirbana.zirbana-trial-supervisor-login.local.sleeper";
     let home = home(LABEL)?;
@@ -110,12 +90,8 @@ async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its
     Ok(())
 }
 
-/// A manual daemon's list sits in the engine's `daemons` folder, which no domain loads at login, and is written unloaded; a person's start of it
-/// is reloaded under new bytes by `bootstrap` alone; and neither leaves an entry in launchd's database of overrides (decision 405, section 08.2
-/// row 01).
 #[tokio::test]
 async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row() -> io::Result<()> {
-    // A label no earlier run left in launchd's database of overrides, where a `disabled` entry refuses a person's `bootstrap` with exit 5.
     const BACKEND: &str = "zirbana-trial-supervisor-by-hand";
     const LABEL: &str = "zirbana.zirbana-trial-supervisor-by-hand.local.idler";
     let home = home(LABEL)?;
@@ -151,7 +127,6 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     Ok(())
 }
 
-/// A job a person left running with its list deleted is listed by launchd, and a plan whose rows want none boots it out (decision 431).
 #[tokio::test]
 async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_wants_none() -> io::Result<()> {
     const BACKEND: &str = "zirbana-trial-supervisor-orphan";
@@ -169,8 +144,6 @@ async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_
     Ok(())
 }
 
-/// A daemon whose binary is uploaded runs its copy in the engine's `daemons` folder, written at mode 0755 from the source `file(...)` names,
-/// which a change of the source reloads and a removal of its row removes with its folder (decision 241).
 #[tokio::test]
 async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_removed_with_its_row() -> io::Result<()> {
     const BACKEND: &str = "zirbana-trial-supervisor-upload";

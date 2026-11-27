@@ -1,6 +1,3 @@
-//! Valkey, the member of the cache and key-value categories, by what both its forms share: one image, port, folder, probe, variable, and ACL
-//! file.
-
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -12,13 +9,8 @@ use zirbana_types::{ExecProbe, Generated, Ready};
 
 use crate::{Machine, Server, Upload};
 
-/// Port a Valkey server listens on in its network.
 pub(crate) const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
 
-/// The server of a Valkey instance under the settings of its category (decisions 260, 262 to 264, and 493).
-///
-/// Its ACL file holds the default user alone under the SHA-256 of its password and is owned by `valkey`, uid and gid 999 (valkey-container
-/// `9.2/debian/Dockerfile:92-93`), and `-e` makes its probe fail under `-LOADING`, `-NOAUTH`, and `WRONGPASS`.
 pub(crate) fn machine(settings: &[&str], secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {
     const ACL: &str = "/data/users.acl";
     let password = secrets.get(&Generated::Password)?;

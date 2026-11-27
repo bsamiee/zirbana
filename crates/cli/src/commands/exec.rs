@@ -1,10 +1,3 @@
-//! `zirbana exec <app> -- <command>`: one command on this computer with an app's values set, the parts its app needs started for its life where
-//! no `up` holds them (`SHAPE.md` sections 04 and 05.1, decisions 335, 336, 473, 580, and 594).
-//!
-//! The command runs in the engine's process group, so a terminal's `INT` reaches both, and the engine waits on it before it releases its hold of
-//! `<backend>.local` and exits with its status. Each of its output streams is a raw pseudo-terminal of its own, at the window size of the engine's
-//! stream where that is a terminal, so the program keeps its colors and its two streams stay apart, and its input stays on the engine's.
-
 use core::iter;
 use std::collections::BTreeMap;
 use std::env;
@@ -38,22 +31,12 @@ use super::emit::emitted;
 use super::up::{Started, started};
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
-/// Runs `command` for `app` with its values set, and returns its status: 128 and the signal's number where a signal ended it, as a shell reports
-/// it, and the engine's own where no command started.
-///
-/// The command receives each output of each share its `needs` holds, from the record the store keeps once its parts started (decision 331), each
-/// plain setting's value, each secret from this process's own environment, refused by name where it lacks one (decision 335), and
-/// OpenTelemetry's variables (decision 580). Each of its output streams is a raw pseudo-terminal, its output processing off, at the window size of
-/// the engine's stream where that is a terminal, copied on each change; what it writes there is copied to the engine's stream as it arrives,
-/// until every copy of the terminal closes, which a controller reads as `EIO` on Linux and as its end on a Mac; and `TERM` reaching the engine is
-/// sent to it (decision 594).
 pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, EngineError> {
     let failed = |operation: Operation| move |source| EngineError::Io { operation, source };
     let [program, arguments @ ..] = command else { return Err(failed(Operation::Run)(ErrorKind::InvalidInput.into())) };
     let (written, document) = emitted()?;
     let apps = || document.apps.iter().map(|held| held.id.name.clone()).collect();
     let app = document.apps.iter().find(|held| held.id.name == *app).ok_or_else(|| EngineError::Stranger { app: app.clone(), held: apps() })?;
-    // Each variable this process holds that reads as text, the secrets a person passes through `op run` or an export among them.
     let caller = env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, SecretString::from(value.into_string().ok()?)))).collect::<BTreeMap<_, _>>();
     let secrets = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret));
     let secrets = secrets.map(|(key, _)| (Secret::Named(variable(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })));
@@ -105,12 +88,10 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
         let opened = |of| terminal(of).map_err(io::Error::from).map_err(failed(Operation::Terminal));
         let ((out, out_terminal), (err, err_terminal)) = (opened(stdout.as_fd())?, opened(stderr.as_fd())?);
         let listened = |kind| signal(kind).map_err(failed(Operation::Signal));
-        // The terminal's `INT` reaches the command in this process group, which `exec` keeps running until the command ends.
         let (mut interrupted, mut terminated, mut resized) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?, listened(SignalKind::window_change())?);
         let mut child = {
             let mut spawned = Command::new(program);
             spawned.args(arguments).envs(variables.iter().map(|(name, value)| (name, value.expose_secret()))).stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal));
-            // The command alone holds each terminal once it starts, so each controller ends with it.
             spawned.spawn().map_err(failed(Operation::Run))?
         };
         let waited = async {
@@ -132,7 +113,6 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
         let (copied_out, copied_err, ended) = tokio::join!(relayed(&out, stdout.as_fd()), relayed(&err, stderr.as_fd()), waited);
         let ended = ended?;
         copied_out.and(copied_err).map_err(failed(Operation::Relay))?;
-        // The hold of `<backend>.local` closes once the command ended, never before.
         drop(started);
         let code = match (ended.code(), ended.signal()) {
             (Some(code), _) => code,

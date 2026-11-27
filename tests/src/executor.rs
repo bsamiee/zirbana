@@ -1,23 +1,3 @@
-//! The order and the bound under which the executor carries out the steps of a plan of `local`, through a change of the test's own, with no Docker.
-//!
-//! Written from decisions [399], [428], and [460] of `DESIGN.md` section 16 and rule [10] of `STANDARD.md` section 02. The interface these tests call, in
-//! `zirbana_executor`:
-//! - `applied(changed: impl AsyncFn(Change) -> Result<(), NEVec<E>>, bound: NonZero<usize>, steps: Steps) -> Result<(), NEVec<E>>`: each step of
-//!   `steps` carried out after the one before it ends, at most `bound` of its changes at once and each run to its end, and a step with a failure
-//!   ending the apply with each failure of each change of that step
-//!
-//! Each change of these cases is a removal by name: it marks its start, yields to the runtime once, so every other change its step runs at once
-//! starts before it ends, marks its end, and fails with each failure a case pairs with its name, as a probe and the removal of its helper both
-//! fail. No line orders the changes of one step, so a case reads their marks and failures as sets.
-//!
-//! Every change of a plan of `local` is carried out by the executor through `Drivers` of the test's own, which mark each change they carry out
-//! and fail the one a case names, from decisions [225], [428], [440], and [488] and `ARCHITECTURE.md` section 02.1:
-//! - `guested(drivers, agent, guest)`: the agent of `start: 'login'` booted out before the guest's step
-//! - `carried(drivers, bound, install, containers, daemons)`: the engine's own copy where it differs, the timer that runs it, the containers'
-//!   steps, and each daemon in its plan's order, the first failure ending the apply
-//!
-//! What a real daemon settles, a pull, a create, or a removal carried out, is a live case of `live-tests/tests/apply_brings_docker_to_local.rs`.
-
 use core::cell::{Cell, RefCell};
 use core::num::NonZero;
 use std::collections::BTreeSet;
@@ -31,8 +11,6 @@ use zirbana_planner::guest::Guest;
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
 
-/// What an apply did: the failures it returned and the name of each change that ran to its end, each sorted, the most changes that ran at once,
-/// and the name of each change at its start and at its end, in the order each was marked.
 struct Applied {
     failures: Vec<String>,
     ended: Vec<String>,
@@ -40,10 +18,8 @@ struct Applied {
     marks: Vec<String>,
 }
 
-/// A removal of each name, in its order.
 fn removals(names: &[&str]) -> Vec<Change> { names.iter().map(|name| Change::Remove { name: (*name).to_owned() }).collect() }
 
-/// Carries out `steps` under `bound`, each removal failing with each failure `faults` pairs with its name.
 async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) -> Applied {
     let (open, peak, marks, ended) = (Cell::new(0_usize), Cell::new(0_usize), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
     let changed = async |change: Change| {
@@ -66,7 +42,6 @@ async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) 
 }
 
 #[rstest]
-// A bound of one runs the changes of a step in turn, each ending before the next starts.
 #[case::one_at_a_time(const { NonZero::new(1).unwrap() }, &["a", "b", "c"], 1)]
 #[case::two_of_five(const { NonZero::new(2).unwrap() }, &["a", "b", "c", "d", "e"], 2)]
 #[case::bound_reached_exactly(const { NonZero::new(3).unwrap() }, &["a", "b", "c"], 3)]
@@ -78,8 +53,6 @@ async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[ca
     let Applied { failures, ended, peak: most, marks: _ } = applying(bound, steps, &[]).await;
     let mut each = [names; 4].concat().into_iter().map(str::to_owned).collect::<Vec<_>>();
     each.sort_unstable();
-    // STANDARD 02[10]: every concurrent call takes its bound from its caller, and each step runs as many changes at once as its bound lets, each
-    // to its end.
     assert_eq!((most, failures, ended), (peak, Vec::<String>::new(), each), "the most changes at once, failures, and changes ended, {} changes in each step under a bound of {bound}", names.len());
 }
 
@@ -89,8 +62,6 @@ async fn each_step_starts_once_the_one_before_it_ends() {
     let steps = Steps { prepared: removals(prepared), wanted: removals(wanted), pooled: removals(pooled), cleared: removals(cleared) };
     let Applied { failures, ended: _, peak: _, marks } = applying(const { NonZero::new(4).unwrap() }, steps, &[]).await;
     let step = marks.iter().map(|name| order.iter().position(|names| names.contains(&name.as_str()))).collect::<Vec<_>>();
-    // DESIGN [399] and [460]: one apply frees names and creates the network, then creates, recreates, and updates, then does the same of each
-    // pooler once its server is ready, then removes the network, with room for every change at once.
     assert_eq!((failures, step), (Vec::<String>::new(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3].map(Some).to_vec()), "no failure, and the step of each mark");
 }
 
@@ -116,7 +87,6 @@ async fn each_step_starts_once_the_one_before_it_ends() {
     &["cache"],
     &["cache", "network", "search"]
 )]
-// An empty step ends nothing, so the step after it runs.
 #[case::last_step_after_an_empty_one(
     const { NonZero::new(2).unwrap() },
     Steps { prepared: removals(&["network"]), wanted: vec![], pooled: vec![], cleared: removals(&["old", "bridge"]) },
@@ -140,8 +110,6 @@ async fn failed_step_ends_the_apply_with_each_of_its_failures_and_no_later_step_
     #[case] ran: &[&str],
 ) {
     let Applied { failures, ended, peak: _, marks: _ } = applying(bound, steps, faults).await;
-    // DESIGN [428]: the executor orders the changes, and a step left undone leaves no later step to run over it, every change of the failed step
-    // run to its end.
     assert_eq!(
         (failures, ended),
         (failed.iter().map(|name| (*name).to_owned()).collect(), ran.iter().map(|name| (*name).to_owned()).collect()),
@@ -151,23 +119,19 @@ async fn failed_step_ends_the_apply_with_each_of_its_failures_and_no_later_step_
 
 // --- [ORDER]
 
-/// Drivers that mark each change they carry out, by its name, and fail the one of the name `failing`.
 struct Marked {
     marks: RefCell<Vec<String>>,
     failing: &'static str,
 }
 
-/// The names a failed apply ended with.
 #[derive(Debug, PartialEq, Eq)]
 struct Failed(Vec<String>);
 
-/// The failures of one step of the containers, as the names they failed with.
 impl From<NEVec<Self>> for Failed {
     fn from(value: NEVec<Self>) -> Self { Self(value.into_iter().flat_map(|Self(names)| names).collect()) }
 }
 
 impl Marked {
-    /// Marks `name` once the runtime ran every other ready task, as a driver's call yields.
     async fn marked(&self, name: &str) -> Result<(), Failed> {
         tokio::task::yield_now().await;
         self.marks.borrow_mut().push(name.to_owned());
@@ -191,11 +155,9 @@ impl Drivers for Marked {
     }
 }
 
-/// A change of the supervisor's of user scope that removes nothing, by its name.
 fn job(name: &str) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None, ready: None } }
 
 #[rstest]
-// DESIGN [440]: the agent of `start: 'login'` would start the guest again under its step, so it goes first.
 #[case::agent_of_a_login_start(Some(job("zirbana.lima")), &["zirbana.lima", "guest"])]
 #[case::no_agent(None, &["guest"])]
 #[tokio::test]
@@ -206,10 +168,8 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
 }
 
 #[rstest]
-// DESIGN [488]: the copy before the timer that runs it, then the containers, then the daemons in their plan's order.
 #[case::copy_differing(true, "", &["copy 1.4.2", "zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db", "zirbana.tools.local.api"], None)]
 #[case::copy_held(false, "", &["zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db", "zirbana.tools.local.api"], None)]
-// The first failure ends the apply: a timer, a step of the containers, and a daemon whose probe never passed.
 #[case::timer_failing(true, "zirbana.tend.43e915c1557a", &["copy 1.4.2", "zirbana.tend.43e915c1557a"], Some("zirbana.tend.43e915c1557a"))]
 #[case::container_failing(false, "pull", &["zirbana.tend.43e915c1557a", "pull"], Some("pull"))]
 #[case::daemon_failing(false, "zirbana.tools.local.db", &["zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db"], Some("zirbana.tools.local.db"))]

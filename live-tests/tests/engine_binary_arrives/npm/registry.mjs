@@ -1,5 +1,3 @@
-// A read-only npm registry over one folder: each package's document at its name, its tarballs beside it, each tarball's address written
-// from the host the request names. It listens on a port the system picks, and names that port in the `.npmrc` of each project folder.
 import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";

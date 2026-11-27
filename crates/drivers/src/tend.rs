@@ -1,9 +1,3 @@
-//! The driver's half of a sweep of `tend` on a host.
-//!
-//! What it lists of Docker by label and reads of the engine's folder and the supervisor's of one scope, the user's under its home on this
-//! computer and the system's on a machine, and the removals and rotations a sweep decides (decisions 229, 236, 241, 248, 251, 252, and 485 to
-//! 487).
-
 use core::future::ready;
 use core::num::NonZero;
 use core::time::Duration;
@@ -25,8 +19,6 @@ use zirbana_types::Os;
 
 use crate::docker::{Docker, DriverError, deadline, gone};
 
-/// Each entry of a folder by its name with its kind, none where the folder does not exist, and none whose name opens with a dot, as a file a
-/// write by rename stages does until it lands.
 async fn entries(place: &Path) -> io::Result<Vec<(String, PathBuf, std::fs::FileType)>> {
     let mut read = match fs_err::tokio::read_dir(place).await {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -41,10 +33,6 @@ async fn entries(place: &Path) -> io::Result<Vec<(String, PathBuf, std::fs::File
     Ok(found)
 }
 
-/// What a sweep reads of Docker on its host and of the engine's folder of a scope, with at most `bound` sockets tried at once.
-///
-/// Docker is listed by the planner's label filters, one listing after another, and a container two filters list is one. Each file of `deadlines`
-/// is a deadline record by its container's name, and each socket of `session` answers where a connect ends within one second.
 pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero<usize>) -> Result<Observed, DriverError> {
     let filtered = |filter: String| Some(HashMap::from([("label".to_owned(), vec![filter])]));
     let mut containers = BTreeMap::new();
@@ -73,10 +61,6 @@ pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero
     Ok(Observed { containers: containers.into_values().collect(), networks, volumes: volumes.volumes.unwrap_or_default(), deadlines, answered })
 }
 
-/// What a sweep reads of the engine's folder and the supervisor's of a scope (decisions 241, 485, and 486).
-///
-/// Each folder of `engine` is a copy by its version, each file named under `zirbana.` of the supervisor's folder and of the engine's `daemons` is
-/// read whole, and each file of `logs` is listed with its length.
 pub async fn held(os: Os, scope: Scope, home: &Path) -> io::Result<Held> {
     let place = kept(scope, home, Own::Folder);
     let copies = entries(&place.join("engine")).await?.into_iter().filter(|(_, _, kind)| kind.is_dir());
@@ -94,11 +78,6 @@ pub async fn held(os: Os, scope: Scope, home: &Path) -> io::Result<Held> {
     Ok(Held { copies, jobs, logs })
 }
 
-/// Removes what a sweep decides of Docker and its deadline files of a scope, with at most `bound` removals at once, each kind once the one before
-/// it ended with no failure.
-///
-/// Each container goes by force with its anonymous volumes, then each network, then each volume (decision 248), where an object Docker answers
-/// 404 for is gone already, then each deadline file (decision 487).
 pub async fn cleared(docker: &Docker, scope: Scope, home: &Path, sweep: Sweep, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let Sweep { containers, networks, volumes, deadlines } = sweep;
     let forced = Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
@@ -108,12 +87,6 @@ pub async fn cleared(docker: &Docker, scope: Scope, home: &Path, sweep: Sweep, b
     each(deadlines, bound, async |name| removed(&kept(scope, home, Own::Deadline { name: &name })).await).await
 }
 
-/// Trims what a sweep decides of the engine's folder of a scope, with at most `bound` changes at once, every one tried whatever another met.
-///
-/// Each own copy's folder goes, and each named file of `logs`. A daemon's log rotates as `logrotate`'s `copytruncate` does (decision 236): its
-/// `.3` to `.1` move up one, the fourth falling away, then the live file is copied to `.1` and truncated in place, since launchd and systemd
-/// open it before the daemon starts, with `O_APPEND`, and never again, so its next write lands at the start of the file. What the daemon writes
-/// between the end of the copy and the truncation is lost, as `logrotate` states of its own.
 pub async fn tidied(scope: Scope, home: &Path, trim: Trim, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let Trim { copies, rotated, removed: files } = trim;
     let place = kept(scope, home, Own::Folder);
@@ -141,13 +114,11 @@ pub async fn tidied(scope: Scope, home: &Path, trim: Trim, bound: NonZero<usize>
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }
 
-/// Runs `removal` on each item, at most `bound` at once, joining every failure.
 async fn each(items: BTreeSet<String>, bound: NonZero<usize>, removal: impl AsyncFn(String) -> Result<(), DriverError>) -> Result<(), NEVec<DriverError>> {
     let failed = stream::iter(items).map(|item| removal(item)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).collect().await;
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }
 
-/// Removes a file, one already gone standing.
 async fn removed(file: &Path) -> Result<(), DriverError> {
     match fs_err::tokio::remove_file(file).await {
         Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(()),

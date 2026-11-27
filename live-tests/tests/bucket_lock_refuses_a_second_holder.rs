@@ -1,23 +1,3 @@
-//! Trial 04 of `docs/ARCHITECTURE.md` section 09 on each vendor's bucket: the store's lock of a unit is one object, `<backend>/<unit>/lock`, taken
-//! by `PUT` with `If-None-Match: *`, so of two runs at once one holds it and the other is refused, a record changed by `If-Match` refuses a stale
-//! `ETag`, and the holder releases its lock by a plain `DELETE` (ARCH 02.3, the drafted decision new-1 of `docs/research/phase-07-plan.md`, its
-//! gaps 04.1 05 and 06). Each request is presigned by `rusty-s3`, its conditional header among the signed ones, and sent by `hyper` over
-//! `hyper-rustls`, the client ledger row 24 names; the store's bucket form is not landed, so its calls are written here.
-//!
-//! The bucket is the store's, made by a person (gap 04.1 09), since both vendors refuse a presigned `CreateBucket`: R2 answers 400
-//! `InvalidArgument`, "Unsupported search param(s) … on a PUT bucket route", and B2 501 `NotImplemented`. Each case writes under a prefix of its
-//! own, `trial-<12 hex digits>/`, and removes every version of every object it wrote on every path out, before it asserts. A person runs it:
-//! 1. Makes a private bucket on each vendor, as `aws s3api create-bucket` or each vendor's console does, with a key that reads, writes, and
-//!    deletes its objects
-//! 2. Sets `BACKBLAZE_ACCESS_KEY_ID`, `BACKBLAZE_SECRET_ACCESS_KEY`, `BACKBLAZE_S3_ENDPOINT` (the account's `s3ApiUrl`, such as
-//!    `https://s3.us-east-005.backblazeb2.com`), and `BACKBLAZE_BUCKET`, and `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`
-//!    (`https://<account>.r2.cloudflarestorage.com`), and `R2_BUCKET`
-//! 3. Runs `cargo nextest run -P live -p zirbana-live-tests -E 'test(/^bucket_lock_refuses_a_second_holder::/)'`
-//! 4. Removes each bucket
-//!
-//! DigitalOcean Spaces is untried: it takes a Spaces key and its endpoint `https://<region>.digitaloceanspaces.com`, and its `PutObject`
-//! documents no `If-None-Match` (`research/machine-vendors-mechanism.md` section 06).
-
 use core::time::Duration;
 use std::env::VarError;
 use std::io;
@@ -37,18 +17,14 @@ use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
 
-/// Rounds of two writers racing for one lock, as the SeaweedFS run of `research/behind/plan-07-bucket.md` row 32 raced them.
 const ROUNDS: usize = 20;
 
-/// What fails a case before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error("`{name}` is unset or not Unicode")]
     Unset { name: &'static str, source: VarError },
-    /// A write answered 200 with no `ETag` to compare by.
     #[error("`{0}` answered its write with no `ETag`")]
     Untagged(String),
-    /// An object the case wrote and could not remove, named so a person removes it.
     #[error("`{object}` answered {status} to its removal and is left in the bucket")]
     Left { object: String, status: StatusCode },
     #[error(transparent)]
@@ -63,14 +39,12 @@ enum Untried {
 
 type Https = Client<HttpsConnector<HttpConnector>, String>;
 
-/// The vendor a case reaches, each through the variables the owner's secret stores hold it under.
 #[derive(Debug, Clone, Copy)]
 enum Vendor {
     B2,
     R2,
 }
 
-/// What a vendor answered one request.
 #[derive(Debug)]
 struct Answer {
     status: StatusCode,
@@ -79,27 +53,19 @@ struct Answer {
     body: String,
 }
 
-/// What a vendor did with each step of the lock and the record.
 #[derive(Debug, PartialEq, Eq)]
 struct Held {
-    /// Each round's two answers to `If-None-Match: *` on one absent lock, lowest first.
     rounds: Vec<[StatusCode; 2]>,
-    /// Rounds whose lock read back as the body of the write answered 200, or as absent where none was.
     kept: usize,
-    /// A third run's `If-None-Match: *` on a held lock.
     late: StatusCode,
-    /// A `PUT` with `If-Match` of the record's earlier `ETag`, and with its current one.
     stale: StatusCode,
     current: StatusCode,
-    /// A `DELETE` with `If-Match` of an earlier `ETag`, then `HEAD` of the record.
     stale_delete: StatusCode,
     after_stale_delete: StatusCode,
-    /// The holder's plain `DELETE`, then `HEAD` of the lock.
     released: StatusCode,
     after_release: StatusCode,
 }
 
-/// The bucket and S3 key of `vendor`, from the variables the person running the case set.
 #[expect(clippy::disallowed_methods, reason = "A vendor's credential reaches a trial through the variables its secret stores hold, which no argument of a test carries")]
 fn reached(vendor: Vendor) -> Result<(Bucket, Credentials), Untried> {
     let [key, secret, endpoint, bucket] = match vendor {
@@ -117,12 +83,9 @@ fn reached(vendor: Vendor) -> Result<(Bucket, Credentials), Untried> {
     Ok((bucket, Credentials::new(key?, secret?)))
 }
 
-/// Presigns `action` with each of `headers` signed, then sends it carrying them and `payload`, and reads the whole answer.
 async fn acted<'action, A>(client: &Https, mut action: A, headers: &[(&'action str, &'action str)], payload: &str) -> Result<Answer, Untried>
 where A: S3Action<'action> {
-    /// How long a presigned request stays valid, long past its send.
     const EXPIRES: Duration = Duration::from_secs(60);
-    /// The header naming the version a write or a delete made, on a bucket that keeps versions.
     const VERSION: &str = "x-amz-version-id";
     for &(name, value) in headers {
         action.headers_mut().insert(name, value);
@@ -136,8 +99,6 @@ where A: S3Action<'action> {
     Ok(Answer { status, etag, version, body })
 }
 
-/// Races two writers for each round's lock under `prefix`, then changes a record by `If-Match` and deletes it, keeping each object version
-/// it wrote in `written`.
 async fn held(client: &Https, (bucket, key): &(Bucket, Credentials), prefix: &str, written: &mut Vec<(String, Option<String>)>) -> Result<Held, Untried> {
     let absent = [(IF_NONE_MATCH.as_str(), "*")];
     let mut kept = |name: &str, answer: &Answer| {
@@ -195,9 +156,6 @@ async fn held(client: &Https, (bucket, key): &(Bucket, Credentials), prefix: &st
     })
 }
 
-/// Removes each version in `written`, refusing an answer that leaves one. B2 keeps every version, so a plain `DELETE` there would add a delete
-/// marker; R2 names a version in `x-amz-version-id` yet answers 501 to a `DELETE` of it, keeping only the current object, which a plain
-/// `DELETE` then removes.
 async fn removed(client: &Https, (bucket, key): &(Bucket, Credentials), written: &[(String, Option<String>)]) -> Result<(), Untried> {
     for (name, version) in written {
         let mut delete = bucket.delete_object(Some(key), name);
@@ -220,7 +178,6 @@ async fn removed(client: &Https, (bucket, key): &(Bucket, Credentials), written:
     late: StatusCode::PRECONDITION_FAILED,
     stale: StatusCode::PRECONDITION_FAILED,
     current: StatusCode::OK,
-    // R2 lists no conditional header on `DeleteObject` (`plan-07-vendors` row 10), and this case's first run on 2026-11-25 answered 412 to it.
     stale_delete: StatusCode::PRECONDITION_FAILED,
     after_stale_delete: StatusCode::OK,
     released: StatusCode::NO_CONTENT,

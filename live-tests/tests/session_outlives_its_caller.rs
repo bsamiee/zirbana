@@ -1,20 +1,3 @@
-//! Trial [03] of `docs/ARCHITECTURE.md` section 09.
-//!
-//! Its first half: `zirbana session attach` in a process group of its own holds its runner's label, the case labels a container, a network, and a
-//! volume with it, the group is killed by `SIGKILL`, and the session process, outside that group, removes all three 10 seconds after the
-//! connection closed and within 15 (decisions 244 to 248), leaving the objects of another label and of another engine's version, then exits 60
-//! seconds after that removal ended with its socket file removed (decision 247, open row 159).
-//!
-//! Its second half: the session process is killed before the caller's group, so nothing removes the three objects a session label and this
-//! engine's version label hold, and `zirbana tend` removes them, since that version's socket refuses a connect (decisions 248 and 252).
-//!
-//! The engine runs under a home of its own in the system's temporary folder, whose `.zirbana` holds the session's lock, socket, and log, and
-//! whose engine endpoint is a link to the socket of the `docker` program's current context, a Lima guest's on a Mac. The case builds the engine
-//! through Cargo and reads the executable from Cargo's messages, since `CARGO_BIN_EXE_zirbana`, which `assert_cmd`'s `cargo_bin_cmd!` reads,
-//! is set only for the tests of the package that holds the binary. Every Docker object is named `zirbana-trial-session...` and removed by that
-//! name on every path out, and the first half waits for the session process to exit before its home is removed. A sweep reads every object of
-//! every session on this Docker, so the second half runs `tend` only where Docker holds no object a sweep reads but its own.
-
 use core::time::Duration;
 use std::collections::HashMap;
 use std::fs::TryLockError;
@@ -40,13 +23,11 @@ use zirbana_planner::tend::listed;
 
 use crate::support::{built, home, socket};
 
-/// The answer `attach` prints to its hold, whose result is the label it holds.
 #[derive(Debug, Deserialize)]
 struct Answer {
     result: String,
 }
 
-/// What the case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error(transparent)]
@@ -59,10 +40,8 @@ enum Untried {
     Foreign(Vec<String>),
 }
 
-/// A failure naming what ran and what it wrote to its error stream.
 fn failed(what: &str, output: &Output) -> io::Error { io::Error::other(format!("{what} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))) }
 
-/// `attach` under a home, in a process group of its own, and the label it printed.
 async fn attached(engine: &Utf8PathBuf, home: &Path) -> Result<(Child, String), Untried> {
     let mut attach = Command::new(engine.as_std_path())
         .args(["session", "attach"])
@@ -79,10 +58,7 @@ async fn attached(engine: &Utf8PathBuf, home: &Path) -> Result<(Child, String), 
     Ok((attach, label))
 }
 
-/// A container, network, and volume of this name, each holding these labels (decision 248), the container with an anonymous volume, whose name
-/// it gives.
 async fn made(docker: &Docker, name: &str, labels: &HashMap<String, String>) -> Result<Option<String>, Error> {
-    /// An image pinned by digest, which runs `sleep`.
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     docker.create_network(NetworkCreateRequest { name: name.to_owned(), labels: Some(labels.clone()), ..NetworkCreateRequest::default() }).await?;
@@ -100,7 +76,6 @@ async fn made(docker: &Docker, name: &str, labels: &HashMap<String, String>) -> 
     Ok(mounts.into_iter().find(|mount| mount.destination.as_deref() == Some("/anonymous")).and_then(|mount| mount.name))
 }
 
-/// Removes the container, network, and volume of this name, each gone already where Docker answers 404.
 async fn cleared(docker: &Docker, name: &str) -> Result<(), Error> {
     let missing = |removal: Result<(), Error>| match removal {
         Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -111,7 +86,6 @@ async fn cleared(docker: &Docker, name: &str) -> Result<(), Error> {
     missing(docker.remove_volume(name, None::<RemoveVolumeOptions>).await)
 }
 
-/// Whether Docker holds an object of this name under each kind: container, network, volume.
 async fn held(docker: &Docker, name: &str) -> Result<[bool; 3], Error> {
     let found = |found: Result<(), Error>| match found {
         Ok(()) => Ok(true),
@@ -124,9 +98,7 @@ async fn held(docker: &Docker, name: &str) -> Result<[bool; 3], Error> {
 #[tokio::test]
 async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(), Untried> {
     const NAME: &str = "zirbana-trial-session";
-    /// Beside the label's own objects, one of another label and one of the label under another engine's version, which stay (decision 248).
     const OTHERS: [&str; 2] = ["zirbana-trial-session-other-label", "zirbana-trial-session-other-engine"];
-    /// The instant something first holds, read every `step` until `limit` after `from`, or none.
     async fn first(from: Instant, step: Duration, limit: Duration, mut holds: impl AsyncFnMut() -> Result<bool, Untried>) -> Result<Option<Duration>, Untried> {
         loop {
             let (held, at) = (holds().await?, from.elapsed());
@@ -156,7 +128,6 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
         let status = attach.wait().await?;
         let gone = first(killed, Duration::from_millis(250), Duration::from_secs(20), async || Ok(held(&docker, NAME).await? == [false; 3])).await?;
         let lock = folder.join(format!("session/{}.lock", env!("CARGO_PKG_VERSION")));
-        // The lock can be taken once the session process that held it exited.
         let free = async || match fs_err::tokio::File::open(&lock).await?.into_std().await.try_lock() {
             Ok(()) => Ok(true),
             Err(TryLockError::WouldBlock) => Ok(false),
@@ -201,7 +172,6 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     let (home, folder) = home(&socket).await?;
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;
-    // Every object a sweep reads by its labels, by name, past this case's own.
     let mut foreign = Vec::new();
     for filter in listed() {
         let containers =
@@ -218,7 +188,6 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
         let anonymous = made(&docker, NAME, &HashMap::from([(SESSION.to_owned(), label), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
-        // The session process holds its lock, which `lsof` names it by.
         let lock = folder.join(format!("session/{}.lock", env!("CARGO_PKG_VERSION")));
         let holder = Command::new("lsof").arg("-t").arg(&lock).output().await?;
         holder.status.success().ok_or_else(|| failed("lsof of the session's lock", &holder))?;
@@ -227,7 +196,6 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
         let group = attach.id().ok_or_else(|| io::Error::other("attach ended before its kill")).and_then(|id| i32::try_from(id).map_err(io::Error::other))?;
         kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("attach has no process id"))?, Signal::KILL).map_err(io::Error::from)?;
         attach.wait().await?;
-        // Past the 10 seconds after which a living session process would have removed them (decision 247).
         time::sleep(Duration::from_secs(12)).await;
         let left = held(&docker, NAME).await?;
         let tended = Command::new(engine.as_std_path()).arg("tend").env("HOME", home.path()).output().await?;

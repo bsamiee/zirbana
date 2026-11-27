@@ -1,24 +1,3 @@
-//! Valkey users and SeaweedFS identities (slice S8 of `docs/research/phase-06-plan.md`, section 04.8): the rules each cache and kv share's user
-//! takes, what a plan does for each user of one Valkey instance over what `ACL GETUSER` read, the IAM and S3 calls a plan makes for each bucket
-//! share of one SeaweedFS instance over what `HeadBucket`, `GetUser`, `ListAccessKeys`, and `GetUserPolicy` read, and the secrets the store
-//! keeps for each, written before the slice's code from decisions 262, 278, 279, 281, 286, 461, 484, 493, 537, 544, and 545 of `DESIGN.md`
-//! section 16.
-//!
-//! Interface beside slice S7's `zirbana_planner::share`:
-//! - `rules(user: &str, password: &SecretString) -> Vec<String>`: the arguments of `ACL SETUSER`, the user first and its password as the
-//!   lowercase hex of its SHA-256
-//! - `User::{Current, Stale, Off}`: a user `ACL GETUSER` holds on under its rules and its record's password alone, on under others, or `off`
-//! - `Acl::{Set { user }, Off { user }, Save}` and `users(wanted: &[&str], observed: &BTreeMap<String, User>) -> Vec<Acl>`
-//! - `Kept { spelling, key }`, the record's access key id beside its spelling; `Objects { bucket: bool, user: Option<Identity> }` and `Identity {
-//!   keys: BTreeMap<String, bool>, policy: Option<Value> }`, each key by its id with whether `ListAccessKeys` reads it `Active`
-//! - `Call::{CreateBucket { bucket }, CreateUser { user }, CreateAccessKey { user }, Enable { user, key }, PutUserPolicy { user }, Retire { user,
-//!   key }}`, `Enable` and `Retire` sent as `UpdateAccessKey` (decision 545), and `calls(wanted: &[Kept<'_>], observed) -> Vec<Call>`
-//! - `zirbana_store::Holds::{Login, Migrated, Key}` of `Asked`, `Key` drawing `access-key-id` and `secret-access-key` (decision 537)
-//!
-//! A share's user, bucket, and identity take its spelling: `portfolio.cache` is user `portfolio_cache` and `portfolio.files` is bucket and
-//! identity `portfolio-files` (decision 271). A stream's store is a log in PostgreSQL (`research/work-model.md`, round four), so no stream user
-//! is planned here. Tested live in `live-tests/tests/shares_of_valkey_and_seaweedfs.rs`.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::collection::btree_map;
@@ -33,28 +12,20 @@ use zirbana_planner::share::{Acl, Call, Identity, Kept, Objects, User, calls, po
 use zirbana_store::{Asked, Holds, Instance, Record, shared};
 use zirbana_types::{Name, Refusal};
 
-/// A cache share's password, 32 letters and digits written by hand as decision 286 draws it.
 const CACHE: &str = "Hq3Zt8Wm1Rk6Vx0Bn5Lp2Dy7Cf4Gs9Ja";
 
-/// The SHA-256 of `CACHE` in lowercase hex, which `printf '%s' <CACHE> | shasum -a 256` printed, and `ACL GETUSER` of Valkey 9.2.0 read back.
 const CACHE_HASH: &str = "#1cef5cdbe426a9ae9e3afdc7e6f7e6d46af8f62a7ba2e51e93879992a81bb1b4";
 
-/// Another share's password, written by hand.
 const SESSIONS: &str = "u7Ke2Nb9Xq4Ws1Mz6Rd3Ht8Pv0Ly5FcA";
 
-/// The SHA-256 of `SESSIONS` in lowercase hex, which `printf '%s' <SESSIONS> | shasum -a 256` printed.
 const SESSIONS_HASH: &str = "#30588c4d048220ad4a25348c9e1d5910b7100402a7cf6e941afcd8a5825438a9";
 
-/// A bucket share's access key id in its record, 32 letters and digits written by hand.
 const KEY: &str = "R4mW8tZq2Nc6Yb0Hx3Kd7Lp1Vs5Gf9Ja";
 
-/// Another access key id `ListAccessKeys` lists, one no record holds.
 const OTHER: &str = "B9xT2kQ7wM4nZ1cV8rH5dL0pS6gF3jYa";
 
 // --- [RULES]
 
-/// Decisions 279 and 484: a cache share and a kv share are each a user on its prefix `n:` and its channels `&n:*` with every command but the
-/// admin and dangerous ones and with `INFO`, over the SHA-256 of its own password, in the order and form `ACL GETUSER` read them back.
 #[rstest]
 #[case::cache_share("portfolio_cache", CACHE, CACHE_HASH)]
 #[case::kv_share_under_another_password("portfolio_sessions", SESSIONS, SESSIONS_HASH)]
@@ -66,17 +37,12 @@ fn a_users_rules_are_its_grants_over_its_passwords_hash(#[case] user: &str, #[ca
 
 // --- [USERS]
 
-/// What `ACL GETUSER` found of these users.
 fn found(users: &[(&str, User)]) -> BTreeMap<String, User> { users.iter().map(|(user, state)| ((*user).to_owned(), *state)).collect() }
 
-/// `ACL SETUSER` of a user's rules.
 fn set(user: &str) -> Acl { Acl::Set { user: user.to_owned() } }
 
-/// `ACL SETUSER <user> off`.
 fn off(user: &str) -> Acl { Acl::Off { user: user.to_owned() } }
 
-/// Asserts that a plan of users makes each change of `want` and no other, in any order, and ends with `ACL SAVE` where it makes one and holds
-/// none where it makes none, under decision 262's "every change of a share user ends with `ACL SAVE`".
 #[track_caller]
 fn assert_saved(got: &[Acl], want: &[Acl], context: &str) {
     let changes = got.iter().filter(|step| **step != Acl::Save).collect::<Vec<_>>();
@@ -85,8 +51,6 @@ fn assert_saved(got: &[Acl], want: &[Acl], context: &str) {
     assert!(same && saved, "{context}\n  got:  {got:?}\n  want: {want:?} then one `ACL SAVE`");
 }
 
-/// Decisions 262, 278, 461, and 493: a wanted user takes its rules where `ACL GETUSER` finds none, as after a recreate uploads the file of
-/// decision 493 over the saved one, where it is stale, and where it is `off`, and nothing where it is current.
 #[rstest]
 #[case::missing(&[], &[set("portfolio_cache")])]
 #[case::current(&[("portfolio_cache", User::Current)], &[])]
@@ -96,15 +60,12 @@ fn a_wanted_user_takes_what_its_acl_lacks(#[case] observed: &[(&str, User)], #[c
     assert_saved(&users(&["portfolio_cache"], &found(observed)), want, &format!("`portfolio_cache` over {observed:?}"));
 }
 
-/// Decision 278: a user its record holds and no request asks is set `off`, current or stale, and takes nothing where it is `off` already.
 #[rstest]
 #[case::current(User::Current, &[off("old_cache")])]
 #[case::stale(User::Stale, &[off("old_cache")])]
 #[case::off_already(User::Off, &[])]
 fn a_user_no_request_asks_is_set_off(#[case] state: User, #[case] want: &[Acl]) { assert_saved(&users(&[], &found(&[("old_cache", state)])), want, &format!("`old_cache` {state:?}")); }
 
-/// Decisions 278, 461, and 493, every user of one instance in one plan: a user made, one set again, one current, and one set `off`, each taking
-/// its own step alone, with one `ACL SAVE` after them all.
 #[test]
 fn users_wanted_and_retired_plan_together() {
     let observed = found(&[("shop_cache", User::Off), ("portfolio_cache", User::Current), ("old_cache", User::Stale)]);
@@ -113,28 +74,20 @@ fn users_wanted_and_retired_plan_together() {
 
 // --- [BUCKETS]
 
-/// A bucket share a request wants, with `KEY` in its record.
 fn kept(spelling: &'static str) -> Kept<'static> { Kept { spelling, key: KEY } }
 
-/// What was read of one share whose identity stands: whether its bucket answered, each key with whether it is active, and its policy.
 fn listing(bucket: bool, keys: &[(&str, bool)], policy: Option<Value>) -> Objects {
     Objects { bucket, user: Some(Identity { keys: keys.iter().map(|(key, active)| ((*key).to_owned(), *active)).collect(), policy }) }
 }
 
-/// What was read of one share whose identity is missing: whether its bucket answered.
 fn bare(bucket: bool) -> Objects { Objects { bucket, user: None } }
 
-/// The three calls of decision 281 that make a share's identity once its bucket stands.
 fn identity(user: &str) -> Vec<Call> { vec![Call::CreateUser { user: user.to_owned() }, Call::CreateAccessKey { user: user.to_owned() }, Call::PutUserPolicy { user: user.to_owned() }] }
 
-/// `CreateBucket` of `bucket`.
 fn bucket(bucket: &str) -> Call { Call::CreateBucket { bucket: bucket.to_owned() } }
 
-/// `UpdateAccessKey` of `key` of `user` to `Inactive`.
 fn retire(user: &str, key: &str) -> Call { Call::Retire { user: user.to_owned(), key: key.to_owned() } }
 
-/// Decision 281: an identity's policy allows the object calls of reading, writing, deleting, listing, and tagging on its bucket alone, as the
-/// phase 06 plan refresh's run of section 05.3 row 05 sent it, with `s3:DeleteObject` beside them.
 #[test]
 fn a_bucket_shares_policy_reaches_its_own_bucket_alone() {
     let want = json!({
@@ -148,9 +101,6 @@ fn a_bucket_shares_policy_reaches_its_own_bucket_alone() {
     assert_eq!(policy("portfolio-files"), want, "decision 281: `portfolio-files` and its objects alone");
 }
 
-/// Decisions 281 and 545 with gap 04.8 row 04: a wanted bucket share takes what was read missing, its bucket before its identity since IAM checks
-/// no bucket, then its user, its record's key, made where it is missing and enabled where it is inactive, and its policy where it holds another
-/// or none, and retires each other active key of its identity, which no record holds.
 #[rstest]
 #[case::nothing_read(None, [vec![bucket("portfolio-files")], identity("portfolio-files")].concat())]
 #[case::nothing_found(Some(bare(false)), [vec![bucket("portfolio-files")], identity("portfolio-files")].concat())]
@@ -172,8 +122,6 @@ fn a_wanted_bucket_share_takes_what_was_read_missing_in_order(#[case] observed: 
     assert_eq!(calls(&[kept("portfolio-files")], &observed), want, "{context}");
 }
 
-/// Decisions 278 and 545: a bucket share no request asks retires each active key of its identity, and never deletes its bucket or its objects,
-/// taking nothing where no key is active or no identity stands.
 #[rstest]
 #[case::identity_and_bucket(listing(true, &[(KEY, true)], None), vec![retire("old-files", KEY)])]
 #[case::two_keys_active(listing(true, &[(KEY, true), (OTHER, true)], None), vec![retire("old-files", OTHER), retire("old-files", KEY)])]
@@ -186,7 +134,6 @@ fn a_bucket_share_no_request_asks_retires_its_keys_and_keeps_its_bucket(#[case] 
     assert_eq!(calls(&[], &BTreeMap::from([("old-files".to_owned(), observed)])), want, "{context}");
 }
 
-/// The share a call touches, a bucket and its identity sharing one spelling.
 fn subject(call: &Call) -> &str {
     match call {
         Call::CreateBucket { bucket: name }
@@ -198,8 +145,6 @@ fn subject(call: &Call) -> &str {
     }
 }
 
-/// Decisions 278, 281, and 545, every bucket share of one instance in one plan: a fresh share, one whose bucket alone stands, one whole, and one
-/// retired, each taking its own calls in its own order.
 #[test]
 fn bucket_shares_wanted_and_retired_plan_together() {
     let observed = BTreeMap::from([
@@ -220,8 +165,6 @@ fn bucket_shares_wanted_and_retired_plan_together() {
 
 // --- [STORE]
 
-/// Decisions 281, 286, 463, and 537: a bucket share keeps its key under the words of `Generated`, each half drawn as 32 letters and digits where
-/// the record lacks it and kept where it holds it, beside a login's one password under its spelling.
 #[test]
 fn a_bucket_share_keeps_its_key_by_its_two_words_beside_a_logins_password() -> Result<(), Refusal> {
     let instance = Name::try_new("seaweedfs-object-storage")?;
@@ -248,8 +191,6 @@ fn a_bucket_share_keeps_its_key_by_its_two_words_beside_a_logins_password() -> R
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
 
-    /// Decisions 262, 278, 461, and 493 over any users of one instance: a wanted user is never set `off` and an unwanted one never set, each
-    /// user takes one change at most, a plan that changes anything ends with one `ACL SAVE`, and a second plan over what the first left takes nothing.
     #[test]
     fn a_second_plan_of_users_takes_nothing(
         seeded in btree_map("[a-z]{1,4}_[a-z]{1,4}", (any::<bool>(), option::of(prop_oneof![Just(User::Current), Just(User::Stale), Just(User::Off)])), 1..=6),
@@ -274,13 +215,9 @@ proptest! {
         prop_assert_eq!(users(&wanted, &after), Vec::new(), "after {:?}", first);
     }
 
-    /// Decisions 281 and 545 over any wanted bucket shares of one instance: each share's calls run in decision 281's order, and a second plan over
-    /// what the first made takes nothing.
     #[test]
     fn a_second_plan_of_bucket_shares_takes_nothing(
         seeded in proptest::collection::vec("[a-z]{1,4}-[a-z]{1,4}".prop_flat_map(|spelling: String| {
-            // Its reads: nothing, its bucket alone, or its bucket and an identity whose record's key is active or not, holding its policy or
-            // none, beside another key active or not.
             let identity = (any::<bool>(), any::<bool>(), option::of(any::<bool>())).prop_map({
                 let spelling = spelling.clone();
                 move |(active, policed, other)| listing(true, &[Some((KEY, active)), other.map(|other| (OTHER, other))].into_iter().flatten().collect::<Vec<_>>(), policed.then(|| policy(&spelling)))
@@ -294,7 +231,6 @@ proptest! {
         let first = calls(&wanted, &observed);
         for spelling in seeded.keys() {
             let mine = first.iter().filter(|call| subject(call) == spelling).collect::<Vec<_>>();
-            // Rank of a call among one share's calls in decision 281's order.
             let rank = |call: &&Call| match call {
                 Call::CreateBucket { bucket: _ } => 0,
                 Call::CreateUser { user: _ } => 1,

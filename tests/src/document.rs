@@ -1,8 +1,3 @@
-//! Documents: what `document` decodes into its model, and what it refuses by field.
-//!
-//! Every module of this crate reads a document's text through `golden` and `checked` here, and asserts what a check refuses through
-//! `assert_refusals` and where a decode is refused through `assert_refused_at`.
-
 use core::assert_matches;
 use core::fmt::Debug;
 
@@ -14,10 +9,8 @@ use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Restart, Rul
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A document's text with `<version>` written as the engine's, decoded.
 pub(crate) fn golden(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", VERSION).as_bytes()) }
 
-/// A document's text decoded as `golden` decodes it, with the rules across fields it breaks held apart from the field its shape is refused at.
 pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
     match golden(text) {
         Ok(document) => Ok(Ok(document)),
@@ -26,8 +19,6 @@ pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Er
     }
 }
 
-/// Asserts that a check of a document's text refuses each of `want` and nothing else, in any order, or passes where `want` is empty, `want` holding
-/// no refusal twice.
 #[track_caller]
 pub(crate) fn assert_refusals<T>(text: &str, check: impl FnOnce(&str) -> Result<Result<T, NEVec<Refusal>>, Error<serde_json::Error>>, want: &[Refusal], context: &str)
 where T: Debug {
@@ -36,7 +27,6 @@ where T: Debug {
     assert!(refused || matches!(got, Ok(Ok(_)) if want.is_empty()), "{context}: {text}\n  got:  {got:?}\n  want: {want:?}");
 }
 
-/// Asserts that a decode of a document's text is refused at the field of this path, as `serde_path_to_error` writes it.
 #[track_caller]
 pub(crate) fn assert_refused_at<T>(text: &str, decode: impl FnOnce(&str) -> Result<T, DocumentError>, path: &str, context: &str)
 where T: Debug {
@@ -44,7 +34,6 @@ where T: Debug {
     assert_matches!(decoded, Err(DocumentError::Shape(error)) if error.path().to_string() == path, "{context}: {text}\n  got:  {decoded:?}\n  want: refused at {path}");
 }
 
-/// `name` of kind `kind`, as a refusal names it.
 pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
 
 #[test]
@@ -74,7 +63,6 @@ fn name_within_the_rule_is_kept_unchanged(#[case] name: &str) -> Result<(), Refu
 #[case::trailing_hyphen("tools-")]
 #[case::underscore("to_ols")]
 #[case::non_ascii("töols")]
-// Decision 92: two hyphens in a row, anywhere, which a member refusing `--` would refuse at a later growth step, punycode's `xn--` among them.
 #[case::hyphens_in_a_row_inside("a--b")]
 #[case::three_hyphens_in_a_row("a---b")]
 #[case::punycode_opening("xn--tools")]
@@ -90,10 +78,8 @@ fn schema_of_another_release_is_refused_as_written(#[case] schema: &str) {
     assert_eq!(schema.parse::<Schema>(), Err(Refusal::Value { rule: Rule::Schema, found: schema.to_owned() }), "a release no engine of this version printed: {schema:?}");
 }
 
-/// `portfolio`'s key `key`, as a refusal names it.
 fn key(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
 
-/// `portfolio`'s variable `name`, as a refusal names it.
 fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: name.to_owned() }) }
 
 #[rstest]
@@ -146,12 +132,10 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
     || Ok(Refusal::Unhonored { subject: key("files")?, field: Field::Name, by: By::Limit(63) }),
     "`portfolio.files` holds a name, past 63 characters, the limit of its member"
 )]
-// Decision 447: a spelling one member of its category refuses, in a clause as every other word.
 #[case::unhonored_by_a_members_spelling(
     || Ok(Refusal::Unhonored { subject: key("s3alias")?, field: Field::Name, by: By::Spelling }),
     "`portfolio.s3alias` holds a name, which its member refuses as a spelling"
 )]
-// decision 559: a named queue with no receiver, and a received queue with no home among several databases.
 #[case::named_queue_no_app_receives(
     || Ok(Refusal::Unhonored { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), field: Field::Name, by: By::Unreceived }),
     "`uploads` holds a name, which no app receives"
@@ -166,7 +150,6 @@ fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Re
     Ok(())
 }
 
-/// Decisions 166 and 373: an empty list or map equals one left out wherever both mean none, at each field of each shape that holds one.
 #[rstest]
 #[case::of_the_backend(r#""apps":[],"environments":[],"local":{"containers":[],"daemons":[]}"#, r#""local":{}"#)]
 #[case::of_an_app_and_an_environment(

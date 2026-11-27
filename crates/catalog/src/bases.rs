@@ -1,6 +1,3 @@
-//! Each base an app's image is built on, by its option types: `node`, `python`, `dotnet`, `rust`, and `files`, with the images each pins, the
-//! closure of an app in its workspace, the Dockerfile the engine generates for it, and the hash that decides its rebuild.
-
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -23,112 +20,108 @@ pub use closure::{Closure, ClosureError, Evaluation, Images, closure};
 pub use dotnet::Roll;
 use recipe::{recipe, repo};
 
-/// A project folder on a named base, which the engine builds by its package manager's own recipe.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(description = "A project folder on a named base, which the engine builds by its package manager's own recipe.")]
 #[serde(rename_all = "lowercase")]
 pub enum Base {
-    /// A package folder of a pnpm workspace.
+    #[schemars(description = "A package folder of a pnpm workspace.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } }))]
     Node(#[serde_as(deserialize_as = "Object<Package>")] Package),
-    /// A project folder of a uv workspace.
+    #[schemars(description = "A project folder of a uv workspace.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "python", "module": "zirbana", "positional": ["folder"] } }))]
     Python(#[serde_as(deserialize_as = "Object<Package>")] Package),
-    /// A .NET project file.
+    #[schemars(description = "A .NET project file.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "dotnet", "module": "zirbana", "positional": ["project"] } }))]
     Dotnet(#[serde_as(deserialize_as = "Object<Dotnet>")] Dotnet),
-    /// A crate folder of a Cargo workspace.
+    #[schemars(description = "A crate folder of a Cargo workspace.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "rust", "module": "zirbana", "positional": ["folder"] } }))]
     Rust(#[serde_as(deserialize_as = "Object<Crate>")] Crate),
 }
 
-/// A package or project folder of a Node or Python workspace, and how its build departs from its base's own.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(description = "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.")]
 #[serde(deny_unknown_fields)]
 pub struct Package {
-    /// Folder, from the repository's root.
+    #[schemars(description = "Folder, from the repository's root.")]
     pub folder: String,
-    /// Argument list run after the install at the workspace root, in place of the base's own build.
+    #[schemars(description = "Argument list run after the install at the workspace root, in place of the base's own build.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<Command>,
-    /// Folders kept between builds.
+    #[schemars(description = "Folders kept between builds.")]
     #[serde(default)]
     pub cache: Vec<String>,
-    /// Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
+        setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
     pub env: BTreeMap<String, Key>,
 }
 
-/// A .NET project file, and how its build departs from `dotnet publish`.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(description = "A .NET project file, and how its build departs from `dotnet publish`.")]
 #[serde(deny_unknown_fields)]
 pub struct Dotnet {
-    /// Project file, from the repository's root.
+    #[schemars(description = "Project file, from the repository's root.")]
     pub project: String,
-    /// Argument list run after the restore, in place of `dotnet publish`.
+    #[schemars(description = "Argument list run after the restore, in place of `dotnet publish`.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<Command>,
-    /// Folders kept between builds.
+    #[schemars(description = "Folders kept between builds.")]
     #[serde(default)]
     pub cache: Vec<String>,
-    /// Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
+        setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
     pub env: BTreeMap<String, Key>,
 }
 
-/// A crate folder and the binary its image runs, and how its build departs from building that binary.
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(description = "A crate folder and the binary its image runs, and how its build departs from building that binary.")]
 #[serde(deny_unknown_fields)]
 pub struct Crate {
-    /// Crate folder, from the repository's root.
+    #[schemars(description = "Crate folder, from the repository's root.")]
     pub folder: String,
-    /// Binary the image runs.
+    #[schemars(description = "Binary the image runs.")]
     pub bin: Option<String>,
-    /// Argument list run after the fetch, in place of building the binary.
+    #[schemars(description = "Argument list run after the fetch, in place of building the binary.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<Command>,
-    /// Folders kept between builds.
+    #[schemars(description = "Folders kept between builds.")]
     #[serde(default)]
     pub cache: Vec<String>,
-    /// Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
+    #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
+        setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
     pub env: BTreeMap<String, Key>,
 }
 
-/// A folder of files a file server serves: one that needs no build, or the output folder of a base's build.
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(description = "A folder of files a file server serves: one that needs no build, or the output folder of a base's build.")]
 #[serde(deny_unknown_fields)]
 pub struct Files {
-    /// Folder served, from the repository's root, or inside the output of `from`.
+    #[schemars(description = "Folder served, from the repository's root, or inside the output of `from`.")]
     pub folder: String,
-    /// Base whose build writes the folder.
+    #[schemars(description = "Base whose build writes the folder.")]
     pub from: Option<Base>,
 }
 
-/// What an image is built from, as a source value names it (DESIGN 09.1).
 #[derive(Debug, Clone, Copy)]
 pub enum Build<'build> {
-    /// A project folder on its base with the paths its closure reads, the app's own file of decision 344 as its path and text, and under a
-    /// `files` source the folder of its build's output a file server serves.
     Base { base: &'build Base, closure: &'build Closure, file: (&'build str, &'build str), served: Option<&'build str> },
-    /// A folder that needs no build, which a file server serves as it is.
     Files { folder: &'build str },
 }
 
-/// The file server's image, by digest, which serves a `files` source: static-web-server on GHCR (decision 524).
 const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
 
-/// Each image the stages of `image`'s Dockerfile run on, by digest, which a build pulls first where its daemon holds none, since a solve
-/// with no session pulls no base (DESIGN 09.1).
 #[must_use]
 pub fn bases(image: &Build<'_>) -> BTreeSet<&'static str> {
     match *image {
@@ -137,12 +130,6 @@ pub fn bases(image: &Build<'_>) -> BTreeSet<&'static str> {
     }
 }
 
-/// The multi-stage Dockerfile of an image, which the engine holds in memory alone (DESIGN 09.1).
-///
-/// A `src` stage fetches the snapshot by Git. The build stage, on the closure's images, then copies the root files, installs from the
-/// manifests with a stub for each target of a member it copies no source of, copies the closure's sources or, where the app states `build`,
-/// the whole snapshot, writes the app's file into its tree (decision 350), and builds. A final stage holds what the base's packaging rule
-/// keeps, or the folder a file server serves.
 #[must_use]
 pub fn dockerfile(image: &Build<'_>) -> String {
     const SOURCE: &str = "FROM scratch AS src\nARG SOURCE\nADD ${SOURCE} /";
@@ -163,7 +150,6 @@ pub fn dockerfile(image: &Build<'_>) -> String {
         Base::Dotnet(Dotnet { project, build, cache, env }) => (stated(project), build, cache, env),
     };
     let images = &closure.images;
-    // The folder or project from the workspace's root, which the closure reading placed at or below it.
     let app = Path::new(&named).components().skip(Path::new(&closure.root).components().count()).collect::<PathBuf>().display().to_string();
     let folder = match base {
         Base::Dotnet(_) => Path::new(&named).parent().unwrap_or_else(|| Path::new("")).display().to_string(),
@@ -195,13 +181,6 @@ pub fn dockerfile(image: &Build<'_>) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-/// The rebuild hash of an image, which its label `zirbana.build` holds (DESIGN 09.2).
-///
-/// It is the SHA-256 of the canonical bytes of its generated Dockerfile, which names each base pin by digest, the values of the variables its
-/// build reads, and the tree id of each of its app's paths.
-///
-/// # Errors
-/// The canonicalizer's, which refuses none of these strings.
 pub fn rebuild(dockerfile: &str, env: &BTreeMap<String, String>, trees: &BTreeMap<String, String>) -> Result<String, serde_json::Error> {
     let hashed = serde_json::json!({ "dockerfile": dockerfile, "env": env, "trees": trees });
     serde_jcs::to_vec(&hashed).map(|bytes| hex::encode(Hash::hash(&bytes)))

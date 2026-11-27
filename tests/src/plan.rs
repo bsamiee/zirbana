@@ -1,27 +1,3 @@
-//! What `zirbana plan` prints of a plan, as text and as JSON, with no Docker, no supervisor, and no guest.
-//!
-//! Written from decisions [210], [399], [400], [405], [424], [425], [429], [488], and [490] of `DESIGN.md` section 16 and the commands of
-//! `SHAPE.md` section 04. The interface these tests call, in `zirbana_planner::plan`:
-//! - `Plan::Local { guest: Option<Guest>, restarted: Vec<String>, install: Install, containers: Option<Steps>, daemons: Vec<supervisor::Change>
-//!   }`: what one `plan` or `apply` of `local` does, in the order `apply` carries it out, its guest on a Mac alone with each container its
-//!   planned restart stops (decision [515]), and its containers none while Docker does not answer, implementing `Display` and
-//!   `serde::Serialize`
-//! - `Install { version, differs, timer }` and `installed(version, differs, scope, name, timer, held, loaded)`: the engine's own copy of `version`, written
-//!   where the copy on disk holds other bytes than the running engine, then the change of the `tend` timer, from the files `timer` renders, the
-//!   bytes the driver read at those paths, and whether the timer is loaded, none where no supervisor of its scope runs (decision [488])
-//! - `Plan::Placed(Placement)`: a named environment as `zirbana_resolver::placed` places it, each thing on its machines or at its vendor's form
-//!
-//! The form of each line is the slice's own, since no decision states one: the guest's line `guest: <change>` first, with `container <name>:
-//! restart` for each container its restart stops, then the engine's own copy as
-//! `engine <version>: <change>` and its timer as `timer zirbana.tend: <change>`, then one line per change of the containers in the order of their
-//! steps, or the line `containers: planned once Docker answers`, then one line per change of the daemons, each `<thing> <name>: <change>`, and a
-//! change left as it is prints `unchanged`. JSON holds the same rows under `guest`, `restarted`, `engine`, `containers`, and `daemons`, each row an object of
-//! `thing`, `name`, and `change`, and `null` for a guest of no Mac and for containers no plan reached. A placed environment
-//! prints one line per thing, `<thing> <name>: on <machine>`, a process's `on <machine> (<replicas>), ...` over each machine it runs on, or
-//! `<thing> <name>: at <form>`, a writer's instance by its name and a derived one by its category, a process as `<app>.<process>`, in the order
-//! of things, then of names, and JSON holds the rows under `placed`, each with `on` or `at` in place of `change`, a process's `on` an object of
-//! each machine's replicas.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -36,24 +12,16 @@ use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::supervisor;
 use zirbana_resolver::placed;
 
-/// A change of a daemon of this name in a scope, which no line prints.
 fn change(name: &str, scope: Scope, act: supervisor::Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope, act, upload: None, ready: None } }
 
-/// The files of a daemon's change, which no line prints.
 fn files() -> BTreeMap<PathBuf, Vec<u8>> { BTreeMap::from([(PathBuf::from("/home/ada/Library/LaunchAgents/zirbana.tools.local.sync.plist"), b"<plist/>".to_vec())]) }
 
-/// An engine 1.4.2 whose copy and timer this computer holds as `apply` writes them.
 fn installed_as_written() -> Install { Install { version: "1.4.2".to_owned(), differs: false, timer: change("zirbana.tend", Scope::User, supervisor::Act::Unchanged) } }
 
-/// The two lines of an engine 1.4.2 whose copy and timer are unchanged.
 const UNCHANGED: &str = "engine 1.4.2: unchanged\ntimer zirbana.tend: unchanged\n";
 
-/// The same two rows as JSON.
 fn unchanged_rows() -> serde_json::Value { json!([{ "thing": "engine", "name": "1.4.2", "change": "unchanged" }, { "thing": "timer", "name": "zirbana.tend", "change": "unchanged" }]) }
 
-/// The guest's line, `guest: <change>`, first where a Mac holds a guest (decisions 208, 210, 429, and 440), then the engine's two lines, with no
-/// container or daemon to change: a guest never made or stopped at its file is started, one its file differs from is restarted, running or not,
-/// and one running at its file is left.
 #[rstest]
 #[case::no_guest_of_a_computer_with_none(None, None)]
 #[case::never_made(Some(Guest::Make), Some("start"))]
@@ -71,10 +39,8 @@ fn guest_line_names_what_the_guest_needs_before_the_engine_s_lines(#[case] guest
 
 #[test]
 fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_takes() -> serde_json::Result<()> {
-    // A part's image of this repository, by its repositories in order and then a build (decision 482), whose Dockerfile no line prints.
     const GHCR: &str = "ghcr.io/bsamiee/zirbana-postgres:19";
     const MEMBER: &str = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
-    // A wanted container of this name, whose body no line prints.
     let wanted =
         |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, helper: None, uploads: Vec::new(), routes: nev![docker::Route::Registry(String::new())] };
     let network = NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() };
@@ -159,7 +125,6 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
     Ok(())
 }
 
-/// Decision 208 and `SHAPE.md` section 04: a plan installs and starts nothing, so on Linux a Docker whose socket is absent plans no container.
 #[test]
 fn a_plan_on_linux_whose_docker_does_not_answer_plans_its_containers_once_it_does() -> serde_json::Result<()> {
     let daemons = vec![change("zirbana.tools.local.sync", Scope::User, supervisor::Act::Load(files()))];
@@ -178,7 +143,6 @@ fn a_plan_on_linux_whose_docker_does_not_answer_plans_its_containers_once_it_doe
 
 // --- [INSTALL]
 
-/// The two files of a timer at a path of `apply`'s, and the bytes a driver read there.
 fn timer_files(bytes: &[u8]) -> BTreeMap<PathBuf, Vec<u8>> {
     BTreeMap::from([
         (PathBuf::from("/home/dev/.config/systemd/user/zirbana.tend.service"), b"[Service]\n".to_vec()),
@@ -186,14 +150,10 @@ fn timer_files(bytes: &[u8]) -> BTreeMap<PathBuf, Vec<u8>> {
     ])
 }
 
-/// Decision 488: the timer is loaded where it is not, reloaded where it is and its files hold other bytes, and left where neither holds, whatever
-/// its copy, whose difference the driver reads; where no supervisor of its scope runs, as a Linux computer with no user manager, its files are
-/// written where they differ and nothing is loaded (open row [195]).
 #[rstest]
 #[case::first_install(true, BTreeMap::new(), Some(false), supervisor::Act::Load(timer_files(b"[Timer]\n")))]
 #[case::unloaded_with_its_files_written(false, timer_files(b"[Timer]\n"), Some(false), supervisor::Act::Load(timer_files(b"[Timer]\n")))]
 #[case::loaded_with_its_files_written(false, timer_files(b"[Timer]\n"), Some(true), supervisor::Act::Unchanged)]
-// A file of other bytes, as a release naming another copy writes, reloads the loaded timer, and one file absent differs alike.
 #[case::loaded_with_a_file_of_other_bytes(true, timer_files(b"[Timer]\nOnCalendar=hourly\n"), Some(true), supervisor::Act::Reload(timer_files(b"[Timer]\n")))]
 #[case::loaded_with_a_file_absent(
     false,
@@ -230,10 +190,6 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
     Ok(())
 }
 
-/// Each thing a named environment runs, on the machine its place row names (decision 623), a bucket at the vendor form `forms` names, the reverse
-/// proxy on each machine a route lands on (decision 529), and each process on each machine with its replicas there, the total of `work` over
-/// the two machines its row names (decision 630), as one line each (decision 490), in an order of their own whatever order the resolver gives the
-/// two proxies.
 #[test]
 fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(

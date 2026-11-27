@@ -1,5 +1,3 @@
-"""App code of `SHAPE.md` section 07.2 over the golden file: each record's fields typed by name, a fixture's record its category's class, a misspelled field refused."""
-
 import typing
 
 from resources import RelationalDatabase, fixtures, resources

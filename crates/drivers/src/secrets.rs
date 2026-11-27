@@ -1,8 +1,3 @@
-//! The account's secret store, read from Doppler.
-//!
-//! Every value of one config of a Doppler project, read by one `GET` of Doppler's secrets download over HTTPS with no helper program (decision
-//! 191, gaps 04.2 01, 02, and 04 of `research/phase-07-plan.md`).
-
 use std::collections::BTreeMap;
 use std::io;
 
@@ -15,13 +10,10 @@ use zirbana_types::Name;
 
 use crate::fetch::client;
 
-/// What a read of the secret store refuses, or fails at.
 #[derive(Debug, thiserror::Error)]
 pub enum Unread {
-    /// The engine reads Doppler's token from `DOPPLER_TOKEN` of the environment that runs it alone (gap 04.2 02).
     #[error("`DOPPLER_TOKEN` is unset, where it reads the config `{config}` of Doppler's project `{project}`")]
     Token { project: String, config: Name },
-    /// Doppler refused the read, with the reason it gave: a project or a config it holds none of, or a token it refuses.
     #[error("Doppler answered {status} to a read of the config `{config}` of its project `{project}`: {reason}")]
     Refused { project: String, config: Name, status: StatusCode, reason: String },
     #[error("Doppler answered a read of the config `{config}` of its project `{project}` with no object of text values")]
@@ -38,17 +30,11 @@ pub enum Unread {
     Io(#[from] io::Error),
 }
 
-/// What Doppler answers a request it refuses.
 #[derive(Deserialize)]
 struct Reasons {
     messages: Vec<String>,
 }
 
-/// Every secret of the config `config` of the Doppler project `project`, by name, read with `token`.
-///
-/// The variables Doppler adds to each config, `DOPPLER_CONFIG`, `DOPPLER_ENVIRONMENT`, and `DOPPLER_PROJECT`, sit among them. The project is
-/// sent as written for Doppler to refuse (decision 191), and a config takes its environment's name (gap 04.2 04). The client trusts this
-/// computer's own roots and speaks TLS 1.3 alone, the client of each fetch, and the token's header is marked sensitive.
 pub async fn downloaded(project: &str, config: &Name, token: Option<&SecretString>) -> Result<BTreeMap<String, SecretString>, Unread> {
     const DOWNLOAD: &str = "https://api.doppler.com/v3/configs/config/secrets/download";
     let token = token.ok_or_else(|| Unread::Token { project: project.to_owned(), config: config.clone() })?;

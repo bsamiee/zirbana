@@ -1,14 +1,3 @@
-//! Slice S9 of `docs/research/phase-06-plan.md`: the queue and stream shares of a PostgreSQL development part, from a document resolved to each
-//! queue's home and each stream's database, planned and carried out through the share procedure, hold the work schema, its rows, and the roles
-//! decisions 283, 559, 560, 562, and 572 state; a send committed in one app's database arrives once in its receiver's through the mover's
-//! transfer (decision 324), a stream's send reaches its log, a sender holding no database sends through `send` alone, and a second plan takes
-//! nothing.
-//!
-//! Docker of this computer is the daemon of the `docker` program's current context, Colima's on a Mac. The case's backend is
-//! `zirbana-trial-front-06-s9-sends` with its store in a temporary folder, and it removes every container, network, and volume under its project's
-//! name before it starts and after it ends. Its part runs this repository's PostgreSQL image by its pin, pulled by its routes or built to the
-//! pin's digest.
-
 use core::error::Error;
 use core::num::NonZero;
 use core::{iter, slice};
@@ -37,7 +26,6 @@ use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, share
 use zirbana_types::{Name, Os, Refusal};
 use zirbana_worker::{Disposition, transfer};
 
-/// What the case fails at before it asserts.
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
     #[error("apply failed: {0:?}")]
@@ -68,13 +56,11 @@ enum Unstarted {
     Io(#[from] io::Error),
 }
 
-/// The system Docker runs its guest on, or runs on.
 const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
     _ => Os::Linux,
 };
 
-/// Removes every container, network, and volume under the project's name, each Docker no longer holds removed already.
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
@@ -98,7 +84,6 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     Ok(())
 }
 
-/// One database share as the planner reads it: its owner, its spelling, its extensions, its rows, and its senders' roles.
 struct Database {
     share: Share,
     spelling: String,
@@ -106,7 +91,6 @@ struct Database {
     senders: Vec<String>,
 }
 
-/// The part of the case, started over a store of its own, its record holding each asked login's password.
 struct Started {
     docker: Docker,
     backend: Name,
@@ -116,9 +100,7 @@ struct Started {
 
 #[tokio::test]
 async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -> Result<(), Box<dyn Error>> {
-    /// Rows one transfer moves at most.
     const BOUND: NonZero<u32> = NonZero::new(100).unwrap();
-    /// Each database share the document's `local` resolves to, on the one PostgreSQL instance it derives.
     fn databases(text: &str) -> Result<Vec<Database>, Unstarted> {
         let document = zirbana_document::decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes())?;
         let Resources { containers: _, daemons: _, instances } = resolved(&document, SYSTEM).map_err(Unstarted::Refused)?;
@@ -133,10 +115,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         });
         Ok(databases.collect())
     }
-    /// Clears the project of `backend`, starts its PostgreSQL part as `up` does, its secrets and ports drawn and kept under the store's lock, and
-    /// draws the password of each of `asks`, the socket the daemon of the `docker` program's current context.
     async fn begun(backend: &str, asks: Vec<String>) -> Result<Started, Unstarted> {
-        /// Changes of one step carried out at once.
         const CHANGES: NonZero<usize> = NonZero::new(2).unwrap();
         let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stderr(Stdio::inherit()).output().await?;
         let host = String::from_utf8(output.stdout).map_err(io::Error::other)?;
@@ -165,18 +144,14 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, CHANGES, steps)).await.map_err(Unstarted::Applied)?;
         Ok(Started { docker, backend, record, _store: store })
     }
-    /// A session at the part's server as `role` on `database`, under the password the record keeps for it.
     async fn login(record: &Record, role: &str, database: &str) -> Result<PgConnection, Unstarted> { Ok(PgConnection::connect_with(&options(record, role, database)?).await?) }
-    /// A pool of one session at the part's server as `role` on `database`, which the worker's mover steps take.
     async fn pool(record: &Record, role: &str, database: &str) -> Result<PgPool, Unstarted> { Ok(PgPoolOptions::new().max_connections(1).connect_with(options(record, role, database)?).await?) }
-    /// The options of a session at the part's server as `role` on `database`.
     fn options(record: &Record, role: &str, database: &str) -> Result<PgConnectOptions, Unstarted> {
         let held = record.instances.values().next().ok_or_else(|| io::Error::other("no record of the instance"))?;
         let password = held.shares.values().find_map(|share| share.secrets.get(role)).ok_or_else(|| io::Error::other(format!("no password of {role}")))?;
         let port = held.ports.get(&5432).copied().ok_or_else(|| io::Error::other("no port kept for 5432"))?;
         Ok(PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(port).username(role).password(password.expose_secret()).database(database).ssl_mode(PgSslMode::Disable))
     }
-    /// The SQLSTATE of a refusal, or none where the call passed.
     fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Error> {
         match outcome {
             Ok(_) => Ok(None),
@@ -184,8 +159,6 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
             Err(other) => Err(other),
         }
     }
-    // `api` holds a database, sends `uploads`, and holds the stream `events`; `media` receives `uploads` and holds no database, so the queue
-    // commits in a database of its own; `notify` holds none and sends `uploads` under a role of its own there.
     const TEXT: &str = r#"{"schema":"<version>","backend":"zirbana-trial-front-06-s9-sends","apps":[
         {"id":"app:api","source":{"node":{"folder":"./apps/api"}},"needs":{"db":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d"}},"events":{"stream":{"retention":"5d"}}}},
         {"id":"app:media","source":{"node":{"folder":"./apps/media"}},"needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"3d"}}}}}},
@@ -206,7 +179,6 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let first = planned(Member::Postgres, held, &wanted).await?;
         carried(held, &first).await?;
         let second = planned(Member::Postgres, held, &wanted).await?;
-        // `api`'s upload row and its send commit together, a rolled-back send is never sent, and a stream's send goes into the same outbox.
         let mut api = login(&case.record, "api_db", "api_db").await?;
         sqlx::raw_sql("CREATE TABLE upload (id int)").execute(&mut api).await?;
         let mut together = api.begin().await?;
@@ -218,13 +190,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         sqlx::query("SELECT zirbana.send('uploads', '{\"id\":2}'::json)").execute(&mut *undone).await?;
         undone.rollback().await?;
         api.close().await?;
-        // `notify`'s role sends into the home and reaches nothing else of the work schema.
         let mut notify = login(&case.record, "notify_uploads", "media_inbox").await?;
         let sent = code(sqlx::query("SELECT zirbana.send('uploads', '{\"id\":3}'::json)").execute(&mut notify).await)?;
         let read = code(sqlx::query("SELECT count(*) FROM zirbana.job").execute(&mut notify).await)?;
         let keyed = code(sqlx::query("SELECT zirbana.key(uuidv7(), 'a')").execute(&mut notify).await)?;
         notify.close().await?;
-        // The mover moves `api`'s outbox into each home, and once more after every acknowledgment is undone, which its receipts answer.
         let (source, home, log) =
             (pool(&case.record, "api_db_mover", "api_db").await?, pool(&case.record, "media_inbox_mover", "media_inbox").await?, pool(&case.record, "api_events_mover", "api_events").await?);
         let moved = (transfer(&source, &home, BOUND).await?, transfer(&source, &log, BOUND).await?);
@@ -232,7 +202,6 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         sqlx::raw_sql("UPDATE zirbana.outbox SET acked_at = NULL, accepted = NULL").execute(&source).await?;
         let retaken = transfer(&source, &home, BOUND).await?;
         let logged = zirbana_worker::log(&log, "api_events", BOUND).await?;
-        // `media`'s role leases each job its home holds, once each.
         let mut media = login(&case.record, "media_inbox", "media_inbox").await?;
         let lease = "SELECT message FROM zirbana.lease('uploads', 5, '30 seconds')";
         let mut messages = Vec::new();
@@ -252,7 +221,6 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         Ok::<_, Unstarted>((first, second, (sent, read, keyed), (moved, again, retaken, logged), messages, entries, rows))
     }
     .await;
-    // Each assertion follows the sweep, so a failing one leaves nothing of the case on Docker.
     let swept = cleared(&case.docker, &case.backend).await;
     let (first, second, notified, transfers, messages, entries, rows) = outcome?;
     swept?;
@@ -277,7 +245,6 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
             .count(),
         Plan::Users(_) | Plan::Buckets(_) => usize::MAX,
     };
-    // Three schemas, `api_db`'s two outbox rows and each other database's home row, three runtime roles' use, and `notify`'s grant.
     assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Plan::Databases(Vec::new())), "decision 560: the work schema planned whole, and a second plan takes nothing");
     assert_eq!(notified, (None, Some("42501".to_owned()), Some("42501".to_owned())), "decision 283: a sender's role calls `send` and reaches no table and no other function, not even a pure one");
     let (moved, again, retaken, logged) = transfers;

@@ -1,8 +1,3 @@
-//! Shapes of an environment: its machines, its rows, and the containers, daemons, and instances it holds decode into the model unchanged, and what a document alone breaks is refused
-//! as the relation it breaks, naming its subjects.
-//!
-//! Rules read only under a stated `'cluster'` wait for the cluster step (decisions [155], [158], [159]), and no test here reads one.
-
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
@@ -22,20 +17,14 @@ use zirbana_types::{
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden, thing};
 
-/// The backend's tailnet and its object storage form, which a backend with machines states (decisions 620 and 621).
 const ROOT: &str = r#""network":"tailscale.tailnet","forms":["backblaze.b2"]"#;
 
-/// A document of backend `tools` with these fields of its root, this `local`, and these environments, each `@<name>` written as its machine and
-/// each `@com` and `@org` as its zone.
 fn backend(root: Option<&str>, local: Option<&str>, environments: &str) -> String {
-    /// Apps an environment names: `portfolio` states a process `web` with a port, a process `work` without one, a plain setting, and a secret,
-    /// and `docs` states no process.
     const APPS: &str = r#"[
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}},
          "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000},"work":{}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}}
     ]"#;
-    /// Owned machines a row writes as `@<name>`, and zones `example.com` and `example.org` as `@com` and `@org`, each held whole where it is written.
     const HELD: [(&str, &str); 8] = [
         ("@com", r#"{"cloudflare.zone":{"id":"zone:example.com"}}"#),
         ("@org", r#"{"cloudflare.zone":{"id":"zone:example.org"}}"#),
@@ -51,7 +40,6 @@ fn backend(root: Option<&str>, local: Option<&str>, environments: &str) -> Strin
     format!(r#"{{"schema":"<version>","backend":"tools",{}}}"#, stated.into_iter().flatten().collect::<Vec<_>>().join(","))
 }
 
-/// What fails a case before its assertions run.
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
@@ -60,55 +48,40 @@ enum Failure {
     Environments(usize),
 }
 
-/// A document of `ROOT` and these environments.
 fn document(environments: &str) -> String { backend(Some(ROOT), None, environments) }
 
-/// One environment `production` under zone `example.com` holding these fields.
 fn production(fields: &str) -> String { format!(r#"[{{"id":"environment:production","zone":@com,{fields}}}]"#) }
 
-/// The one environment of a document's text.
 fn environment(text: &str) -> Result<Environment, Failure> {
     <[Environment; 1]>::try_from(golden(text)?.environments).map(|[environment]| environment).map_err(|environments| Failure::Environments(environments.len()))
 }
 
-/// The one environment of a document of `ROOT` whose environment `production` holds these fields.
 fn stated(fields: &str) -> Result<Environment, Failure> { environment(&document(&production(fields))) }
 
-/// Identity of an environment by its name.
 fn environment_named(name: &str) -> Result<Id<{ Kind::Environment }>, Refusal> { Name::try_new(name).map(|name| Id { name }) }
 
-/// Identity of a machine by its name.
 fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Name::try_new(name).map(|name| Id { name }) }
 
-/// Identity of an app by its name.
 fn app(name: &str) -> Result<Id<{ Kind::App }>, Refusal> { Name::try_new(name).map(|name| Id { name }) }
 
-/// A process of an app, by the app's name and its own.
 fn process(app_name: &str, process: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: app(app_name)?, process: Name::try_new(process)? }) }
 
-/// A process of `portfolio` by its name.
 fn portfolio(name: &str) -> Result<ProcessReference, Refusal> { process("portfolio", name) }
 
-/// A machine of this name a project owns, reached at this host as this user.
 fn owned(name: &str, host: &str, user: Option<&str>) -> Result<Machine, Refusal> {
     Ok(Machine { id: machine(name)?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: user.map(str::to_owned) }) })
 }
 
-/// A zone by its domain.
 fn zone(domain: &str) -> Result<ZoneId, Refusal> { Domain::try_new(domain).map(|domain| ZoneId { domain }) }
 
-/// The place row of a thing, as a refusal names it.
 fn row(thing: Thing) -> Subject { Subject::from(Row::Place { thing }) }
 
-/// The environment `production`, as a refusal names it.
 fn in_production() -> Result<Subject, Refusal> { thing(Kind::Environment, "production") }
 
-/// A route by the address it answers: its zone, its subdomain, and its path.
 fn address(domain: &str, subdomain: Option<&str>, path: Option<&str>) -> Result<Subject, Refusal> {
     Ok(Subject::from(Row::Route { zone: zone(domain)?, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()? }))
 }
 
-/// A subject naming another its scope does not hold.
 fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Refusal::Unresolved { subject, names, within: Box::new(within) } }
 
 // --- [GOLDEN]
@@ -131,8 +104,6 @@ fn owned_machine_of_host_alone_decodes_as_written() -> Result<(), Box<dyn core::
     Ok(())
 }
 
-/// Each field of the sketch of `SHAPE.md` sections 03.2 and 03.5 as stated: `forms`, `members`, and `backup` left out, a container's lifetime and a
-/// daemon's scope at their types' own, and a daemon's logs rotating at 50 MB (`DESIGN.md` section 08.3 row [09]).
 #[test]
 fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let (search, exporter, main) = (Id { name: Name::try_new("search")? }, Id { name: Name::try_new("exporter")? }, Id { name: Name::try_new("main")? });
@@ -250,7 +221,6 @@ fn instance_part_decodes_from_its_request_word(#[case] word: &str, #[case] want:
     Ok(())
 }
 
-/// Decision 623: `on` is a machine, a list of them, or a vendor's form, and `replicas` a count above zero, each left out where unstated.
 #[rstest]
 #[case::machine(
     r#"{"thing":"instance:main","on":"machine:web"}"#,
@@ -350,21 +320,18 @@ fn refused_environment_is_named_by_its_path(#[case] environments: &str, #[case] 
 
 #[rstest]
 #[case::field_an_environment_does_not_hold(r#""region":"nyc3""#, "environments[0].region")]
-// Decisions 623, 631, and 637: `hosting`, an environment's `on`, and `servers` leave.
 #[case::hosting(r#""hosting":"vendor""#, "environments[0].hosting")]
 #[case::on_of_the_environment(r#""machines":[@web],"on":"machine:web""#, "environments[0].on")]
 #[case::servers(r#""machines":[@web],"servers":["machine:web"]"#, "environments[0].servers")]
 #[case::scheduling_as_a_tagged_word(r#""scheduling":{"machine":null}"#, "environments[0].scheduling")]
 #[case::machine_by_identity_alone(r#""machines":["machine:web"]"#, "environments[0].machines[0]")]
 #[case::empty_apps(r#""apps":[]"#, "environments[0].apps")]
-// Decision 625: a label is a name.
 #[case::label_outside_the_name_rule(r#""label":"Live""#, "environments[0].label")]
 #[case::label_of_two_hyphens(r#""label":"pr--7""#, "environments[0].label")]
 fn refused_environment_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
     assert_refused_at(&document(&production(fields)), golden, path, "decisions [147], [156], [167], [373], [623], [625], [631], and [637]");
 }
 
-/// Decision 627: a zone is a value of a zone's module, never its identity alone.
 #[rstest]
 #[case::identity_alone(r#"[{"id":"environment:production","zone":"zone:example.com"}]"#, "environments[0].zone")]
 #[case::form_of_no_vendor(r#"[{"id":"environment:production","zone":{"example.zone":{"id":"zone:example.com"}}}]"#, "environments[0].zone")]
@@ -400,7 +367,6 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::serves_a_queue_as_a_list(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":["uploads",null]}]}"#, ".serves[0].queue")]
 #[case::serves_a_request_other_than_a_queue(r#"{"part":"postgres","id":"instance:main","serves":[{"postgres":{}}]}"#, ".serves[0]")]
 #[case::serves_a_queue_and_a_second_key(r#"{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads"},"postgres":{}}]}"#, ".serves[0]")]
-// Decisions 623, 624, 629, and 638: an instance's `keep` and `on` leave, and its `move` is a word of four.
 #[case::keep(r#"{"part":"postgres","id":"instance:main","keep":{}}"#, ".keep")]
 #[case::on(r#"{"part":"postgres","id":"instance:main","on":"machine:web"}"#, ".on")]
 #[case::move_outside_its_words(r#"{"part":"postgres","id":"instance:main","move":"dump"}"#, ".move")]
@@ -454,7 +420,6 @@ fn refused_set_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::container_port_zero(r#""containers":[{"id":"container:search","image":"<image>","port":0}]"#, "environments[0].containers[0].port")]
 #[case::container_port_above_the_highest(r#""containers":[{"id":"container:search","image":"<image>","port":65536}]"#, "environments[0].containers[0].port")]
 #[case::daemon_with_a_port(r#""daemons":[{"id":"daemon:exporter","command":["exporter"],"port":9100}]"#, "environments[0].daemons[0].port")]
-// Decision 623: a container's and a daemon's `on` leave for a place row.
 #[case::container_on_a_machine(r#""containers":[{"id":"container:search","image":"<image>","on":"machine:web"}]"#, "environments[0].containers[0].on")]
 #[case::daemon_on_a_machine(r#""daemons":[{"id":"daemon:exporter","command":["exporter"],"on":"machine:web"}]"#, "environments[0].daemons[0].on")]
 fn refused_container_or_daemon_of_an_environment_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
@@ -516,7 +481,6 @@ fn app_named_twice_in_apps_is_refused_once() -> Result<(), Refusal> {
 }
 
 #[rstest]
-// Decisions 147 and 623: a machine a place row names sits in that row's environment.
 #[case::process(r#""place":[{"thing":{"app":"app:portfolio","process":"work"},"on":"machine:far"}]"#, Thing::Process(portfolio("work")?))]
 #[case::container(
     r#""containers":[{"id":"container:search","image":"<image>"}],"place":[{"thing":"container:search","on":["machine:web","machine:far"]}]"#,
@@ -697,9 +661,7 @@ fn route_to_a_target_of_no_port_is_refused_by_its_address(#[case] route: &str, #
     "www",
     "/shop"
 )]
-// Decision 625: the directory's host is `auth` unless stated.
 #[case::directory_and_a_route_to_auth(r#"[{"target":"identity"},{"target":"container:search","subdomain":"auth"}]"#, "auth")]
-// Decision 627: a route's own zone answers its names as its environment's does.
 #[case::own_zone_equal_to_its_environments(r#"[{"target":"container:search","zone":@com},{"target":{"app":"app:portfolio","process":"web"}}]"#)]
 fn routes_of_one_name_and_path_are_refused_once_by_their_environment(#[case] routes: &str, #[case(opt)] subdomain: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>","port":7700}}],"routes":{routes}"#);
@@ -723,7 +685,6 @@ fn routes_of_one_name_and_path_are_refused_once_by_their_environment(#[case] rou
     None,
     nev!["production", "staging", "preview"]
 )]
-// Decision 625: a label's name is a label's own, so a label equal to another environment's subdomain is one name.
 #[case::label_equal_to_a_subdomain(
     r#"[{"id":"environment:production","zone":@com,"routes":[{"target":{"app":"app:portfolio","process":"web"},"subdomain":"staging"}]},
         {"id":"environment:staging","zone":@com,"label":"staging","routes":[{"target":{"app":"app:portfolio","process":"web"}}]}]"#,
@@ -737,7 +698,6 @@ fn one_name_routed_from_several_environments_is_refused_once_by_each(#[case] env
     Ok(())
 }
 
-/// Decision 625: an environment's label puts its names beside another's under one zone, `<label>`, `<label>-<subdomain>`, and `auth-<label>`.
 #[test]
 fn labelled_environment_shares_a_zone_and_its_routes_with_another() {
     let routes = r#"[{"target":{"app":"app:portfolio","process":"web"}},{"target":{"app":"app:portfolio","process":"web"},"subdomain":"api"},{"target":"identity"}]"#;
@@ -835,20 +795,6 @@ fn daemons_of_an_environment_around_a_ring_of_five_are_refused_each_beside_an_un
     Ok(())
 }
 
-/// Environments that come nearest a rule of decisions 143 to 161 and 620 to 638 and break none, each named for what it holds:
-/// - `scopes` and `kinds`: a container, a daemon, and an instance of one name in two environments, the first two in `local` too, which counts as
-///   one environment, and a container, a daemon, and an instance of one name in `kinds`, since two kinds can share a name
-/// - `web`: a machine and its environment of one name, machines of other names sitting in other environments
-/// - `near`: a machine and an instance named `local`, a name refused for an environment alone, an ephemeral container that restarts `never`, and
-///   a daemon after a daemon of its own environment
-/// - `placed`: a place row of each kind of thing, each naming a machine of its environment, a part at a form of its category, and a row of
-///   neither `on` nor `replicas`
-/// - `unplaced`: several machines and no place row under a stated `'machine'`, which only the resolver would refuse
-/// - `narrowed`: a place row of a process its `apps` holds
-/// - `routed`: a process and a container listed after one of no port, each with a port, routes apart in one of name and path, and a route under
-///   a zone of its own
-/// - `com` and `org`: one subdomain under two zones, and set rows of one app, one in each environment
-/// - `staging`: production's routes under a label
 #[test]
 fn environments_nearest_each_rule_are_kept() {
     let local = r#"{"containers":[{"id":"container:search","image":"<image>"}],"daemons":[{"id":"daemon:exporter","command":["exporter"]}]}"#;
@@ -889,9 +835,6 @@ fn environments_nearest_each_rule_are_kept() {
     assert_refusals(&backend(Some(ROOT), Some(local), environments), checked, &[], "no rule broken");
 }
 
-/// Each rule is broken past the first row or key that could break it: a second route names an app the backend does not declare, a second set row
-/// holds a secret and a key its app lacks beside a plain setting, and a place row names both a machine outside its environment and a process its app
-/// does not declare.
 #[test]
 fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), Refusal> {
     let environments = r#"[
@@ -980,7 +923,6 @@ fn each_refusal_of_an_environment_prints_its_subjects_in_one_sentence(#[case] re
 // --- [PROPERTIES]
 
 proptest! {
-    /// Every one to four labels under the domain label rule, joined by `.`, are a domain and a host kept as written; a label is held to 61 characters so that four fit in 253.
     #[test]
     fn every_domain_under_the_rule_is_a_domain_and_a_host_kept_as_written(labels in vec("[a-z0-9]([a-z0-9-]{0,59}[a-z0-9])?", 1..=4)) {
         let domain = labels.join(".");
@@ -988,8 +930,6 @@ proptest! {
         prop_assert_eq!(Host::try_new(domain.as_str()).map(|kept| kept.as_ref().to_owned()), Ok(domain));
     }
 
-    /// Every label holding a character that is no lowercase letter, digit, or hyphen, a control character among them, first or last, makes its domain and its
-    /// host refused as written.
     #[test]
     fn every_label_holding_a_mark_outside_the_rule_is_refused_as_a_domain_and_a_host(head in "[a-z0-9]{0,8}", mark in r"[\x00-,/:-@A-Z\[-`{-\x7füé]", tail in "[a-z0-9]{0,8}", first in any::<bool>()) {
         let label = format!("{head}{mark}{tail}");

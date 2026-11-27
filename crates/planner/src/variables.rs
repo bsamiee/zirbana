@@ -1,7 +1,3 @@
-//! What a process `exec` runs on this computer receives beside its settings.
-//!
-//! Each output of a share its app requests, at `127.0.0.1` and the loopback port the store keeps for it, and OpenTelemetry's own variables.
-
 use core::iter;
 use std::collections::BTreeMap;
 
@@ -10,20 +6,8 @@ use zirbana_catalog::{Base, Category, Member, Property, ports};
 use zirbana_document::{App, Source};
 use zirbana_types::{Generated, Name};
 
-/// Each output of a share of `category` on an instance of `member` that a host process receives, in the order its category lists them.
-///
-/// Each is read from the record alone: the loopback port it keeps for each container port of the instance, `ports`, and the share's own secrets
-/// by the name it keeps each under, `secrets` (decisions 279, 287, 331, 333, 334, and 360).
-///
-/// A database gives its runtime role and its database, its `URL` at the server's port and its `POOL_URL` at `PgBouncer`'s, and its `READ_URL` at
-/// the server's port with every transaction of its session read-only by `default_transaction_read_only`, each URL naming `sslmode=disable`; a
-/// bucket its key at `http://127.0.0.1:<port>` in `us-east-1`; a cache or kept data its user, the prefix `<spelling>:` its rules hold, and a
-/// `redis://` URL; and each its `TLS`, `false`, since no loopback connection takes it (decision 628).
-/// None where the record lacks a value one of them reads, where the member publishes another count of ports than its category's outputs read,
-/// or where no slice makes a share of the category.
 #[must_use]
 pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTreeMap<u16, u16>, secrets: &BTreeMap<String, SecretString>) -> Option<Vec<(Property, SecretString)>> {
-    /// The address of every part a host process reaches (decision 284).
     const LOOPBACK: &str = "127.0.0.1";
     let published = self::ports(member).iter().map(|port| ports.get(&port.get()).copied()).collect::<Option<Vec<_>>>()?;
     let secret = |name: &str| secrets.get(name).map(|text| text.expose_secret().to_owned());
@@ -75,10 +59,6 @@ pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTree
     Some(outputs.into_iter().map(|(property, value)| (property, SecretString::from(value))).collect())
 }
 
-/// OpenTelemetry's own variables of a process of `app` that `exec` runs on this computer, `instance` its `service.instance.id` (decision 580).
-///
-/// Each limit and the protocol are the engine's, its logs go to no exporter of the SDK, and `node` takes its resource detectors and `python` its
-/// log correlation. The Collector's endpoint waits on the Collector of `local`.
 #[must_use]
 pub fn telemetry(backend: &Name, app: &App, instance: &str) -> Vec<(&'static str, String)> {
     let based = match &app.source {

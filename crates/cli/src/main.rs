@@ -1,5 +1,3 @@
-//! The engine: one program holding every piece of logic, with a command line.
-
 #![feature(closure_lifetime_binder, deref_patterns, error_reporter, exit_status_error, try_blocks)]
 
 use core::fmt;
@@ -43,97 +41,101 @@ use crate::resources::cargo::Unrooted;
 mod commands;
 mod resources;
 
-/// Makes real systems match a backend's definition, and keeps them matched.
 #[derive(Debug, Parser)]
+#[command(about = "Makes real systems match a backend's definition, and keeps them matched", long_about = None)]
 #[command(name = env!("CARGO_BIN_NAME"), version, args_override_self = true)]
 struct Arguments {
     #[command(subcommand)]
     command: Command,
     #[command(flatten)]
     verbosity: Verbosity<WarnLevel>,
-    /// Filter directives of the events written to stderr, which replace the level `-v` and `-q` set
+    #[arg(help = "Filter directives of the events written to stderr, which replace the level `-v` and `-q` set", long_help = None)]
     #[arg(long, env = "ZIRBANA_LOG", hide = true, global = true)]
     log: Option<String>,
 }
 
-/// Each command of the engine.
 #[derive(Debug, clap::Subcommand)]
+#[command(about = "Each command of the engine", long_about = None)]
 enum Command {
-    /// Prints the document the definition in this directory produces
+    #[command(about = "Prints the document the definition in this directory produces", long_about = None)]
     Emit,
-    /// Prints what an apply of an environment would change, and changes nothing: of `local`, on this computer, and of another, what runs on which
-    /// machine
+    #[command(about = "Prints what an apply of an environment would change, and changes nothing: of `local`, on this computer, and of another, \
+        what runs on which machine", long_about = None)]
     Plan {
-        /// The environment, `local` where none is named
+        #[arg(help = "The environment, `local` where none is named", long_help = None)]
         #[arg(default_value = "local")]
         environment: Name,
-        /// Prints the plan as JSON, for a program to read
+        #[arg(help = "Prints the plan as JSON, for a program to read", long_help = None)]
         #[arg(long)]
         json: bool,
         #[command(flatten)]
         host: Host,
-        /// The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone (gap 04.2 02)
+        #[arg(help = "The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone (gap 04.2 \
+            02)", long_help = None)]
         #[arg(long, env = "DOPPLER_TOKEN", hide = true)]
         doppler_token: Option<String>,
     },
-    /// Makes an environment match the definition in this directory, printing its plan first: `local` on this computer
+    #[command(about = "Makes an environment match the definition in this directory, printing its plan first: `local` on this \
+        computer", long_about = None)]
     Apply {
-        /// The environment, `local` where none is named
+        #[arg(help = "The environment, `local` where none is named", long_help = None)]
         #[arg(default_value = "local")]
         environment: Name,
-        /// How many changes it makes at once, this computer's processors where none is stated
+        #[arg(help = "How many changes it makes at once, this computer's processors where none is stated", long_help = None)]
         #[arg(long)]
         parallel: Option<NonZero<usize>>,
         #[command(flatten)]
         host: Host,
     },
-    /// Starts the parts this directory's apps need on this computer and makes their shares, prints each part's ports and each app's file, and
-    /// holds them until `INT` or `TERM`, their volumes kept once they end
+    #[command(about = "Starts the parts this directory's apps need on this computer and makes their shares, prints each part's ports and each \
+        app's file, and holds them until `INT` or `TERM`, their volumes kept once they end", long_about = None)]
     Up(Host),
-    /// Runs a command on this computer with an app's values and settings set, starting the parts it needs for its life where no `up` holds them,
-    /// and exits with its status
+    #[command(about = "Runs a command on this computer with an app's values and settings set, starting the parts it needs for its life where no \
+        `up` holds them, and exits with its status", long_about = None)]
     Exec {
-        /// The app whose values the command receives
+        #[arg(help = "The app whose values the command receives", long_help = None)]
         app: Name,
-        /// The command and its arguments, after `--`
+        #[arg(help = "The command and its arguments, after `--`", long_help = None)]
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
         #[command(flatten)]
         host: Host,
     },
-    /// The process that removes a test run's fixtures once its last connection closes, and the hold a test process keeps on it
+    #[command(about = "The process that removes a test run's fixtures once its last connection closes, and the hold a test process keeps on \
+        it", long_about = None)]
     #[command(subcommand)]
     Session(commands::session::Session),
-    /// Sweeps this computer once: rotates daemons' logs and removes the logs and own copies no job names, renews expiring containers by traffic, and removes what
-    /// expired, what a dead session left, old probe helpers, and deadline files no container holds
+    #[command(about = "Sweeps this computer once: rotates daemons' logs and removes the logs and own copies no job names, renews expiring \
+        containers by traffic, and removes what expired, what a dead session left, old probe helpers, and deadline files no container \
+        holds", long_about = None)]
     Tend(Swept),
 }
 
-/// The home whose `.zirbana` folder is the engine's folder of user scope (decision 205), its spelling's `//`, `.`, and trailing `/` dropped, so
-/// one folder takes one name of its timer (decision 488).
 #[derive(Debug, clap::Args)]
+#[command(about = "The home whose `.zirbana` folder is the engine's folder of user scope (decision 205), its spelling's `//`, `.`, and trailing \
+    `/` dropped, so one folder takes one name of its timer (decision 488)", long_about = None)]
 struct Home {
     #[arg(long, env = "HOME", hide = true, value_parser = normal())]
     home: PathBuf,
 }
 
-/// The engine's folder one sweep reads: the user's under its home, or the system's, `/var/lib/zirbana`, which names no home (decisions 205 and
-/// 251).
 #[derive(Debug, clap::Args)]
+#[command(about = "The engine's folder one sweep reads: the user's under its home, or the system's, `/var/lib/zirbana`, which names no home \
+    (decisions 205 and 251)", long_about = None)]
 struct Swept {
-    /// Sweeps the system's folder in place of the user's, as a machine's timer runs it as root
+    #[arg(help = "Sweeps the system's folder in place of the user's, as a machine's timer runs it as root", long_help = None)]
     #[arg(long)]
     system: bool,
-    /// The home of user scope, `/` under `--system`, whose folder names no home
+    #[arg(help = "The home of user scope, `/` under `--system`, whose folder names no home", long_help = None)]
     #[arg(long, env = "HOME", hide = true, value_parser = normal(), required = false, required_unless_present = "system", default_value_if("system", ArgPredicate::IsPresent, "/"))]
     home: PathBuf,
 }
 
-/// A path read with its `//`, `.`, and trailing `/` dropped, as `Path::components` reads it.
 fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
 
-/// What a command of `local` reads of this computer: its user's home, and the `PATH` the engine's helpers run under.
 #[derive(Debug, clap::Args)]
+#[command(about = "What a command of `local` reads of this computer: its user's home, and the `PATH` the engine's helpers run \
+    under", long_about = None)]
 struct Host {
     #[command(flatten)]
     home: Home,
@@ -141,7 +143,6 @@ struct Host {
     path: OsString,
 }
 
-/// What the engine was doing when the system refused it.
 #[derive(Debug, derive_more::Display)]
 enum Operation {
     #[display("read the definition")]
@@ -184,17 +185,14 @@ enum Operation {
     Run,
 }
 
-/// Each way a command of the engine fails, and through `sysexits::ExitCode` the status it exits with.
 #[derive(Debug, thiserror::Error)]
 enum EngineError {
     #[error("could not {operation}")]
     Io { operation: Operation, source: io::Error },
-    /// A file call, which `fs_err` names with its path.
     #[error(transparent)]
     File(#[from] io::Error),
     #[error("`ZIRBANA_LOG` holds no filter of events")]
     Log(#[from] ParseError),
-    /// A directory holding no definition or two: each file a definition is written in, with whether the directory holds it.
     #[error("this directory holds {}", fmt::from_fn(|out| match _0 {
         [(typescript, false), (python, false)] => write!(out, "no definition, `{typescript}` or `{python}`"),
         [(typescript, _), (python, _)] => write!(out, "both `{typescript}` and `{python}`, where a definition is one file"),
@@ -204,13 +202,10 @@ enum EngineError {
     Failed { definition: &'static str, source: ExitStatusError },
     #[error("definition `{0}` ended before its document was written")]
     Unwritten(&'static str),
-    /// A refused document, with the file and line of the writer's source where the builder of the nearest record holding the refused field, or the
-    /// subject of the first refusal, was called, where the definition's run wrote one.
     #[error("the definition printed a document this engine refuses{}", fmt::from_fn(|out| written.iter().try_for_each(|(file, line)| write!(out, ", written at {}:{line}", file.display()))))]
     Refused { source: zirbana_document::DocumentError, written: Option<(PathBuf, NonZero<u32>)> },
     #[error("the definition holds no environment `{environment}`, where it holds `local`{}", held.iter().format_with("", |name, out| out(&format_args!(", `{name}`"))))]
     Absent { environment: Name, held: Vec<Name> },
-    /// An apply of a named environment, which reaches its machines through a driver phase 07 builds.
     #[error("`apply` of `{environment}` needs the driver of its machines, which this engine does not hold yet: `plan {environment}` prints where each thing runs")]
     Unplaced { environment: Name },
     #[error("could not {operation}")]
@@ -231,10 +226,8 @@ enum EngineError {
     Deadline(#[from] jiff::Error),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
-    /// An app's file of its resources, whose folder its own configs give.
     #[error("could not place the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
-    /// A Rust app's package, which holds no root file to place its module beside, or holds the name the module takes.
     #[error("could not place the module app `{app}` reads its resources through")]
     Module { app: Name, source: Unrooted },
     #[error("another session process holds `{}`", lock.display())]
@@ -255,21 +248,16 @@ enum EngineError {
     Part(#[from] PartError),
     #[error(transparent)]
     Share(#[from] ShareError),
-    /// A file of a fixture's structure folder whose name is no UTF-8, which no template's name hashes (decision 363).
     #[error("a file of the structure folder is named in no UTF-8")]
     Unfolded,
-    /// A fixture of a category no fixture takes a share of yet (decisions 291 and 570).
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: Category },
-    /// A share no procedure of the engine makes yet, which a request of an app holds.
     #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
     Unshared { owner: Owner, category: Category },
     #[error("the definition holds no app `{app}`, where it holds{}", held.iter().format_with(",", |name, out| out(&format_args!(" `{name}`"))))]
     Stranger { app: Name, held: Vec<Name> },
-    /// Each secret of the app that this process's environment lacks, which `local` reads from there (decision 335).
     #[error("{}", _0.iter().format("\n"))]
     Unset(NEVec<Refusal>),
-    /// A value the store's record of an instance lacks, which it drew and kept before the instance's parts started.
     #[error("the store's record of `{instance}` holds no value a container or an app reads")]
     Unkept { instance: Name },
 }
@@ -278,20 +266,17 @@ impl From<DriverError> for EngineError {
     fn from(value: DriverError) -> Self { Self::Docker(value.into()) }
 }
 
-/// Every failure of one step of an apply's containers.
 impl From<NEVec<DriverError>> for EngineError {
     fn from(value: NEVec<DriverError>) -> Self { Self::Docker(value) }
 }
 
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
-        // The status of a failure of a machine's SSH server or of a command run there.
         let machine = |error: &MachineError| match error {
             MachineError::HostKey { host: _, kept: _, presented: _ } | MachineError::Refused { host: _, step: Step::Key { user: _ } } => Self::NoPerm,
             MachineError::Refused { host: _, step: Step::Connect | Step::Forward { port: _ } } | MachineError::Command { host: _, command: _, failed: _ } | MachineError::Ssh(_) => Self::Unavailable,
             MachineError::Quote(_) => Self::Software,
         };
-        // The status of a failure of Docker or of a container on it.
         let docker = |error: &DriverError| match error {
             DriverError::Outdated { message: _ }
             | DriverError::Registry { image: _, source: _ }
@@ -436,22 +421,17 @@ impl From<EngineError> for ExitCode {
     }
 }
 
-/// The system this engine was built for, which decides its Docker and its supervisor.
 pub(crate) const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
     _ => Os::Linux,
 };
 
-/// A runtime on this thread alone, since each command awaits one thing after another and fans out within a stream alone.
 pub(crate) fn runtime() -> Result<Runtime, EngineError> { Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start("a runtime"), source }) }
 
-/// This computer's processors, which size the guest and bound an apply's changes and a sweep's calls at once (decisions 207 and 407).
 pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::available_parallelism().map_err(|source| EngineError::Io { operation: Operation::Count, source }) }
 
-/// A write to stdout whose reader closed its end before the write, as a write no one needed.
 fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
-/// Prints what a command gives on stdout, where a reader that closed its end needed none of it.
 fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
     let mut stdout = io::stdout().lock();
     unread(try {
@@ -461,8 +441,6 @@ fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
     .map_err(|source| EngineError::Io { operation: Operation::Print(what), source })
 }
 
-/// Parses the command, writes its events to stderr at the level `-v` and `-q` set or past the directives of `ZIRBANA_LOG` (decision 491), runs
-/// it, and exits with its status, a failure written as one `error:` line, and `exec` with its command's.
 fn main() -> process::ExitCode {
     let done = |ran: Result<(), EngineError>| ran.map(|()| u8::from(ExitCode::Ok));
     let ran = Arguments::try_parse().map(|Arguments { command, verbosity, log }| {

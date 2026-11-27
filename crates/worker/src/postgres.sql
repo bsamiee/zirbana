@@ -1,29 +1,20 @@
--- The work schema of zirbana-worker, version 1, in every PostgreSQL database of an app naming a queue or a stream and in each stream's
--- database: one job table per database holding every queue homed there, an outbox for each queue or stream homed elsewhere, the receipts and
--- high-water of admission, schedule slots, the operations, waits, and events of durable steps, and a stream's intake, head, log, and readers.
--- Functions are plpgsql and sql over tables, with `uuidv7()` and `md5()` of the core server, and no extension.
---
--- Errors: ZW001 a delivery that no longer holds its lease, ZW002 a name this database does not know, ZW003 a stream sent a key, a delay, or an
--- event, ZW004 a replay meeting a step other than its next recorded one, ZW005 a lease of a queue homed in another database.
-
 create schema zirbana;
 
 create table zirbana.self (
     one            boolean primary key default true check (one),
     version        int not null,
-    origin         uuid not null default uuidv7(), -- this database as a source in every home's receipts
-    restore_window interval not null default '0'   -- the oldest point a restore of this database accepts, the engine's to set
+    origin         uuid not null default uuidv7(),
+    restore_window interval not null default '0'
 );
 insert into zirbana.self (version) values (1);
 
--- Each queue and stream this database names: homed here, or a sender's outbox row; a stream homed here is this database's own log.
 create table zirbana.queue (
     name        text primary key,
     home        boolean not null,
     stream      boolean not null default false,
-    receiver    text,                                  -- the app whose database is the home, where this one is not
-    retention   interval not null default '7 days',    -- finished and dead work, or a stream's entries, kept this long
-    home_window interval not null default '0'          -- the home's restore window, which an acknowledged outbox row outlives
+    receiver    text,
+    retention   interval not null default '7 days',
+    home_window interval not null default '0'
 );
 
 create table zirbana.job (
@@ -33,10 +24,10 @@ create table zirbana.job (
     headers     jsonb not null default '{}',
     key         text,
     state       text not null default 'waiting' check (state in ('waiting', 'done', 'dead')),
-    attempt     int not null default 0,                -- leases not ended by a suspension
-    delivery    uuid,                                  -- the token of the lease that holds it
+    attempt     int not null default 0,
+    delivery    uuid,
     lease_until timestamptz,
-    replayed    int not null default 0,                -- operations this delivery has replayed or recorded
+    replayed    int not null default 0,
     visible_at  timestamptz not null,
     enqueued_at timestamptz not null,
     finished_at timestamptz
@@ -52,12 +43,12 @@ create table zirbana.outbox (
     message    json not null,
     headers    jsonb not null default '{}',
     key        text,
-    event      text,                                    -- the name an emission carries, none for a send
+    event      text,
     visible_at timestamptz not null,
     sent_at    timestamptz not null default clock_timestamp(),
     digest     text not null,
     acked_at   timestamptz,
-    accepted   bigint                                   -- the home's acceptance number its acknowledgment carried
+    accepted   bigint
 );
 create index outbox_open on zirbana.outbox (position) where acked_at is null;
 
@@ -69,7 +60,7 @@ create table zirbana.received (
     origin      uuid not null,
     digest      text not null,
     job         uuid,
-    disposition text not null check (disposition in ('job', 'merged', 'event')), -- how its first admission went
+    disposition text not null check (disposition in ('job', 'merged', 'event')),
     accepted    bigint not null
 );
 create index received_origin on zirbana.received (origin);
@@ -91,17 +82,16 @@ create table zirbana.event (queue text not null, name text not null, payload jso
 create table zirbana.intake (id uuid primary key, stream text not null references zirbana.queue on delete cascade, payload json not null, headers jsonb not null default '{}', at timestamptz not null);
 create table zirbana.head (
     stream     text primary key references zirbana.queue on delete cascade,
-    number     int generated always as identity unique, -- names the stream's partitions, whatever its name holds
+    number     int generated always as identity unique,
     next       bigint not null default 0,
     width      bigint not null default 200000,
-    allocation bigint,                                 -- bytes its partitions keep, the engine's to set at apply
-    dropped    bigint not null default 0               -- entries no group read when their partition went
+    allocation bigint,
+    dropped    bigint not null default 0
 );
 create table zirbana.log (stream text not null, position bigint not null, at timestamptz not null, payload json not null, headers jsonb not null, primary key (stream, position))
     partition by range (stream, position);
 create table zirbana.reader (stream text not null references zirbana.queue on delete cascade, grp text not null, position bigint not null, token uuid, until timestamptz, primary key (stream, grp));
 
--- Rows of the engine's, or of `install` in a program with no backend: a queue or stream homed here, its head where it is a stream.
 create function zirbana.home(name text, stream boolean, retention interval) returns void language sql as $$
     insert into zirbana.queue (name, home, stream, retention) values (name, true, stream, retention)
         on conflict on constraint queue_pkey do update set home = true, stream = excluded.stream, retention = excluded.retention;
@@ -119,8 +109,6 @@ begin
     return named;
 end $$;
 
--- An operation's identity: inside a handler's transaction, once `complete` or `step` named its job, the n-th send under that step is
--- md5(<job>/<step>/<n>) as a uuid, which a rerun after a rollback or a restore repeats, and a `uuidv7()` elsewhere.
 create function zirbana.opid() returns uuid language plpgsql as $$
 declare
     job text := nullif(current_setting('zirbana.job', true), '');
@@ -136,7 +124,6 @@ end $$;
 
 create function zirbana.key(job uuid, name text) returns uuid language sql immutable as $$ select md5(job::text || '/key:' || name)::uuid $$;
 
--- A job of a queue homed here, a key held by a waiting job merging into that job, whose id it returns.
 create function zirbana.enqueue(made uuid, homed text, body json, carried jsonb, keyed text, visible timestamptz, sent timestamptz) returns uuid language plpgsql as $$
 declare
     got uuid;
@@ -158,8 +145,6 @@ begin
     end loop;
 end $$;
 
--- `send` and `emit` run as the schema's owner, so a sender role granted the schema's usage alone sends and emits and reads no table (decision
--- 283), each name they reach written whole under a search path of the catalog alone.
 create function zirbana.send(name text, message json, key text default null, delay interval default null, headers jsonb default '{}') returns uuid
     language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
@@ -182,16 +167,12 @@ begin
     return zirbana.enqueue(made, send.name, send.message, send.headers, send.key, clock_timestamp() + coalesce(send.delay, '0'), clock_timestamp());
 end $$;
 
--- The newest slot of a schedule at or before now, enqueued once: the slot row, the removal of that queue's slots older than a day before it,
--- and the job of its instant as an RFC 3339 UTC string where the slot row was taken, in one statement (decision 304).
 create function zirbana.schedule(name text, due timestamptz) returns uuid language sql as $$
     with taken as (insert into zirbana.slot (queue, at) values (name, due) on conflict do nothing returning at),
          gone as (delete from zirbana.slot s where s.queue = name and s.at < due - interval '1 day')
     select zirbana.enqueue(uuidv7(), name, to_json(to_char(at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, clock_timestamp(), clock_timestamp()) from taken
 $$;
 
--- A lease of the next visible job: a new delivery token and its deadline, read past every job whose read passes `attempts`, which goes to its
--- dead place with header `dead` naming `attempts` (decision 390).
 create function zirbana.lease(name text, attempts int, lease interval)
     returns table (id text, delivery text, attempt int, enqueued_at timestamptz, headers jsonb, message text) language plpgsql as $$
 #variable_conflict use_column
@@ -220,7 +201,6 @@ begin
     end loop;
 end $$;
 
--- The job's row, locked, unless its delivery no longer holds it before `clock_timestamp()`; it names the job and the step for the sends after it.
 create function zirbana.hold(job uuid, delivery uuid, step text) returns zirbana.job language plpgsql as $$
 declare
     got zirbana.job;
@@ -245,7 +225,6 @@ begin
     update zirbana.job j set lease_until = clock_timestamp() + renew.lease, visible_at = clock_timestamp() + renew.lease where j.id = renew.id;
 end $$;
 
--- A failure the core decided: visible again after `retry`, or in the dead place under `dead`, its cause.
 create function zirbana.fail(id uuid, delivery uuid, retry interval, dead text) returns void language plpgsql as $$
 begin
     perform zirbana.hold(fail.id, fail.delivery, '');
@@ -258,7 +237,6 @@ begin
         where j.id = fail.id;
 end $$;
 
--- The recorded operation this delivery meets next, none past the recorded ones, refused where its kind or name differs (decision 565).
 create function zirbana.recorded(got zirbana.job, kind text, name text) returns zirbana.op language plpgsql stable as $$
 declare
     found_op zirbana.op;
@@ -270,7 +248,6 @@ begin
     return found_op;
 end $$;
 
--- A step's first result, kept and returned to every replay; with no result it reads the recorded one alone, none where the step is new.
 create function zirbana.step(id uuid, delivery uuid, name text, result jsonb) returns jsonb language plpgsql as $$
 declare
     got zirbana.job := zirbana.hold(step.id, step.delivery, step.name);
@@ -286,13 +263,10 @@ begin
     return coalesce(met.outcome, step.result);
 end $$;
 
--- A suspension: no delivery holds the job until `until`, and the lease it took gives back its attempt.
 create function zirbana.suspend(job uuid, due timestamptz) returns void language sql as $$
     update zirbana.job j set visible_at = due, delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = suspend.job
 $$;
 
--- A sleep keeps the deadline its first call recorded: true once it passed, else the job suspends until it; it takes a duration alone, as
--- `ctx.sleep(d)` does, so its replay meets it by its kind under the name `sleep`.
 create function zirbana.sleep(id uuid, delivery uuid, duration interval) returns boolean language plpgsql as $$
 declare
     got zirbana.job := zirbana.hold(sleep.id, sleep.delivery, 'sleep');
@@ -310,9 +284,6 @@ begin
     return false;
 end $$;
 
--- A wait on an event of its own queue: the event emitted at or before its deadline, else a timeout once the deadline passed, recorded once;
--- none while neither holds, the job suspended until the deadline. A wait and an emission of one queue and name take one lock. A wait states its
--- timeout, refused as null where it states none, since a wait with no deadline never ends.
 create function zirbana.wait(id uuid, delivery uuid, name text, timeout interval) returns jsonb language plpgsql as $$
 declare
     got zirbana.job := zirbana.hold(wait.id, wait.delivery, wait.name);
@@ -344,7 +315,6 @@ begin
     return outcome;
 end $$;
 
--- An event of a queue homed here, its first emission per name kept, waking each run that waits on it.
 create function zirbana.emitted(queue text, name text, payload jsonb) returns int language plpgsql as $$
 declare
     woken int;
@@ -357,7 +327,6 @@ begin
     return woken;
 end $$;
 
--- An emission takes the send's path to its queue's home: an event there, else an outbox row the mover admits as one.
 create function zirbana.emit(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     named zirbana.queue := zirbana.known(emit.queue);
@@ -373,20 +342,16 @@ begin
     return 0;
 end $$;
 
--- A home's queues and streams and its high-water, which a source reads to take the rows homed there and to reopen them after a restore.
 create function zirbana.homed() returns json language sql stable as $$
     select json_build_object('queues', coalesce((select json_agg(name) from zirbana.queue where home), '[]'), 'accepted', (select accepted from zirbana.high))
 $$;
 
--- Source side of a transfer: unacknowledged rows homed where `homed` names, read with no lock held, this database's origin beside them.
 create function zirbana.take(homed json, bound int) returns json language sql stable as $$
     select json_build_object('origin', (select origin from zirbana.self), 'rows', coalesce(json_agg(t order by t.position), '[]'))
     from (select position, id, queue, message, headers, key, event, visible_at, sent_at, digest from zirbana.outbox
           where acked_at is null and queue in (select json_array_elements_text(homed->'queues')) order by position limit bound) t
 $$;
 
--- Home side: each receipt inserted first, a job, a merge, an event, or a log entry made only for an id admitted now, and the high-water raised in
--- the same transaction; an id admitted before answers `duplicate`, or `conflict` where its digest differs, with its first acceptance number.
 create function zirbana.admit(taken json) returns json language plpgsql as $$
 declare
     source uuid := (taken->>'origin')::uuid;
@@ -431,8 +396,6 @@ create function zirbana.ack(answers json) returns int language sql as $$
     select count(*)::int from acked
 $$;
 
--- Receipts a home holds of one source, the ids of them that source reports settled (acknowledged earlier than its own restore window, or gone),
--- and their removal.
 create function zirbana.receipts(source uuid) returns uuid[] language sql stable as $$ select coalesce(array_agg(id), '{}') from zirbana.received where origin = source $$;
 create function zirbana.settled(ids uuid[]) returns uuid[] language sql stable as $$
     select coalesce(array_agg(i), '{}') from unnest(ids) i
@@ -442,14 +405,12 @@ create function zirbana.retire(ids uuid[]) returns int language sql as $$
     with gone as (delete from zirbana.received where id = any(ids) returning 1) select count(*)::int from gone
 $$;
 
--- After a home's restore, each source's reopening of the rows it acknowledged with an acceptance number past the restored high-water.
 create function zirbana.reopen(homed json) returns int language sql as $$
     with reopened as (update zirbana.outbox o set acked_at = null, accepted = null
                       where o.queue in (select json_array_elements_text(homed->'queues')) and o.accepted > (homed->>'accepted')::bigint returning 1)
     select count(*)::int from reopened
 $$;
 
--- A stream homed here: entries of its intake given positions under its head row's lock, its partitions attached ahead of the head.
 create function zirbana.ahead(stream text) returns void language plpgsql as $$
 declare
     head zirbana.head;
@@ -482,8 +443,6 @@ begin
     return given;
 end $$;
 
--- Partitions to drop, oldest first: each whose newest entry passes its stream's retention, then the oldest while the stream's partitions pass its
--- allocation, never the one its head writes into; each as the statement that detaches it.
 create function zirbana.doomed() returns table (stream text, part text, detach text) language sql stable as $$
     with parts as (
         select h.stream, c.relname::text as part, (regexp_match(c.relname, '_(\d+)$'))[1]::bigint * h.width as low, h.width, h.next, h.allocation, q.retention,
@@ -502,7 +461,6 @@ create function zirbana.doomed() returns table (stream text, part text, detach t
     order by r.stream, r.low
 $$;
 
--- A detached partition dropped, the entries of it no group of its stream read counted in the stream's `dropped`.
 create function zirbana.dropped(stream text, part text) returns bigint language plpgsql as $$
 declare
     unread bigint;
@@ -513,7 +471,6 @@ begin
     return unread;
 end $$;
 
--- A group's lease of its stream: its row made at the first kept entry or at the head as `from_start` says, and a new token where none holds it.
 create function zirbana.claim(stream text, grp text, from_start boolean, lease interval) returns uuid language plpgsql as $$
 declare
     taken uuid := uuidv7();
@@ -528,7 +485,6 @@ begin
     return case when found then taken end;
 end $$;
 
--- Entries past a group's kept position under its token, which the read renews.
 create function zirbana.entries(stream text, grp text, token uuid, bound int, lease interval)
     returns table ("position" bigint, at timestamptz, headers jsonb, payload text) language plpgsql as $$
 #variable_conflict use_column
@@ -553,8 +509,6 @@ begin
     end if;
 end $$;
 
--- Retention, once a minute by the mover, in batches of `bound`: finished and dead jobs past their queue's retention with their operations and
--- waits, events past it that no run waits on, and acknowledged outbox rows past the larger of both restore windows and a day.
 create function zirbana.swept(bound int) returns int language plpgsql as $$
 declare
     jobs int;

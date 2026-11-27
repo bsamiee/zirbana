@@ -1,8 +1,3 @@
-//! The database shares of a PostgreSQL instance through `sqlx` at its loopback ports.
-//!
-//! Each share is observed as the planner reads it, each step of a plan carried out as `postgres` or as a share's migrator, and a share's folder
-//! read from this computer (decisions 275, 277, 329, 330, 337, 461, 462, 546, and 566).
-
 use core::iter;
 use core::net::Ipv4Addr;
 use std::collections::BTreeMap;
@@ -18,7 +13,6 @@ use zirbana_planner::share::{Bound, Database, Home, IDLE, Login, Observed, Row, 
 
 use crate::procedure::ShareError;
 
-/// A PostgreSQL instance as this computer reaches it: its server's and its pooler's loopback ports, and its superuser's password.
 #[derive(Debug, Clone, Copy)]
 pub struct Address<'address> {
     pub server: u16,
@@ -26,34 +20,21 @@ pub struct Address<'address> {
     pub password: &'address SecretString,
 }
 
-/// The superuser every step runs as but a folder's.
 const SUPERUSER: &str = "postgres";
 
-/// The refusal of a statement or a login of `role` on `database`.
 fn refused(role: &str, database: &str) -> impl Fn(sqlx::Error) -> ShareError {
     let (role, database) = (role.to_owned(), database.to_owned());
     move |source| ShareError::Postgres { role: role.clone(), database: database.clone(), source }
 }
 
-/// A session at `127.0.0.1:<port>` as `role`, opened from the options decision 546 sets alone, `PGOPTIONS` refused.
 async fn session(port: u16, role: &str, password: &SecretString, database: &str) -> Result<PgConnection, ShareError> {
     let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").hostaddr(Ipv4Addr::LOCALHOST).port(port).username(role).password(password.expose_secret());
     options.get_options().map_or(Ok(()), |_| Err(ShareError::Options))?;
     PgConnection::connect_with(&options.database(database).ssl_mode(PgSslMode::Disable)).await.map_err(refused(role, database))
 }
 
-/// The free volume of the server and each share's roles and database by spelling.
-///
-/// `postgres` reads them at the server's port, the free bytes of the volume of `$PGDATA` by `stat` run through `COPY FROM PROGRAM`, which only
-/// the superuser may, and each role that can log in meets `PgBouncer`'s `auth_query` at the pooler's port, with its record's password, to
-/// database `postgres` (decision 461). A relation is one no extension made, a table, view, or sequence of a schema not the server's own outside
-/// a session's temporary schema, so an extension's own tables leave a failed folder's database fresh (decision 462).
 pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item = &str>, passwords: &BTreeMap<String, SecretString>) -> Result<Server, ShareError> {
-    /// The work schema of the database `inside` is connected to, the database of the runtime role `database`'s name, as `Work` holds it, refused
-    /// where it holds another version than the engine's, which no step of this release changes.
     async fn worked(inside: &mut PgConnection, database: &str) -> Result<Work, ShareError> {
-        /// Inside a database holding the work schema: its version, whether the runtime role `$1` holds every right of `Step::Use` on it, a partition
-        /// of the mover's own read through its parent, and each role but a superuser holding what `Step::Send` grants.
         const WORK: &str = "SELECT (SELECT version FROM zirbana.self), \
              coalesce((SELECT has_schema_privilege(r.oid, 'zirbana', 'USAGE') \
              AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = 'zirbana'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition \
@@ -64,7 +45,6 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
              ARRAY(SELECT r.rolname::text FROM pg_roles r WHERE NOT r.rolsuper AND has_database_privilege(r.oid, current_database(), 'CONNECT') \
              AND has_schema_privilege(r.oid, 'zirbana', 'USAGE') AND has_function_privilege(r.oid, to_regproc('zirbana.send'), 'EXECUTE') \
              AND has_function_privilege(r.oid, to_regproc('zirbana.emit'), 'EXECUTE'))";
-        /// Each row of `zirbana.queue`, its retention in microseconds.
         const ROWS: &str = "SELECT name, home, stream, coalesce(receiver, ''), (extract(epoch FROM retention) * 1000000)::bigint FROM zirbana.queue";
         let within = refused(SUPERUSER, database);
         let (version, used, senders) = sqlx::query_as::<_, (i32, bool, Vec<String>)>(WORK).bind(database).fetch_one(&mut *inside).await.map_err(&within)?;
@@ -74,11 +54,8 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
             rows.into_iter().map(|(name, home, stream, receiver, micros)| Row { name, stream, home: if home { Home::Here(SignedDuration::from_micros(micros)) } else { Home::There { receiver } } });
         Ok(Work { rows: rows.collect(), used, senders: senders.into_iter().collect() })
     }
-    /// The blocks of the volume of the server's data free to it and their size, in a table of the session.
     const FREE: &str = "CREATE TEMPORARY TABLE free (blocks bigint, size bigint); \
          COPY free FROM PROGRAM 'stat --file-system --format=\"%a %S\" \"$PGDATA\"' WITH (DELIMITER ' ')";
-    /// A database's owner, its comment, whether `PUBLIC` holds `CONNECT` or `TEMPORARY` on it, whether the role of its name holds both, that
-    /// role's `CONNECTION LIMIT` where it holds one, and the `temp_file_limit` the database sets it, and whether it sets it the setting `$2`.
     const DATABASE: &str = "WITH runtime AS (SELECT r.oid, nullif(r.rolconnlimit, -1) AS limited FROM pg_roles r WHERE r.rolname = $1), \
          settings AS (SELECT s.setconfig FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = $1 AND s.setrole = (SELECT oid FROM runtime)) \
          SELECT pg_get_userbyid(d.datdba)::text, shobj_description(d.oid, 'pg_database'), \
@@ -88,8 +65,6 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
          (SELECT substring(c FROM '^temp_file_limit=([0-9]+)$')::int FROM settings, unnest(settings.setconfig) c WHERE c ~ '^temp_file_limit=[0-9]+$'), \
          coalesce((SELECT $2 = ANY(setconfig) FROM settings), false) \
          FROM pg_database d WHERE d.datname = $1";
-    /// Inside a database: whether a relation no extension made sits in its schemas but the work schema, its extensions, and whether the default privileges of the
-    /// migrator `$1` grant the runtime role `$2` what decision 330 states and leave `PUBLIC` no `EXECUTE`.
     const INSIDE: &str = "WITH acl AS (SELECT d.defaclobjtype::text AS kind, a.grantee, a.privilege_type FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a \
          WHERE d.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = $1) AND d.defaclnamespace = 0) \
          SELECT EXISTS (SELECT FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
@@ -116,7 +91,6 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
                 (true, None) => Login::Refused,
                 (true, Some(password)) => match session(address.pooler, &role, password, SUPERUSER).await {
                     Ok(probe) => probe.close().await.map(|()| Login::Passed).map_err(refused(&role, SUPERUSER))?,
-                    // `PgBouncer` answers a wrong password and a role its `auth_query` finds none of alike with `08P01` (decision 461).
                     Err(ShareError::Postgres { role: _, database: _, source: sqlx::Error::Database(answer) }) if answer.code().is_some_and(|code| code == "08P01") => Login::Refused,
                     Err(
                         failed @ (ShareError::Options
@@ -166,17 +140,7 @@ pub async fn observed(address: &Address<'_>, spellings: impl IntoIterator<Item =
     Ok(Server { free, shares })
 }
 
-/// Carries out each step of a plan in its order.
-///
-/// Each runs in a session of its own as `postgres` at the server's port, connected to the share's database for what acts inside it, and a
-/// folder as its migrator in one transaction ending with its comment, each role's password its record's (decisions 277, 329, 330, 461, 462,
-/// and 551). A database's grants run inside it, `PUBLIC` holding nothing on it, and where its owner is its migrator, which no name but its
-/// runtime role's own, `CONNECT` and `TEMPORARY` for the runtime role of its name and the migrator's default privileges of decision 330. A
-/// bound sets the runtime role's `CONNECTION LIMIT`, and in its database its `idle_in_transaction_session_timeout` and its `temp_file_limit`,
-/// which only a superuser sets, so the role cannot lift it (decision 566).
 pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap<String, SecretString>) -> Result<(), ShareError> {
-    /// Runs the work schema's SQL as `mover` where `database` holds none, in one transaction under the lock the worker's own `install` takes, and
-    /// leaves `PUBLIC` no `EXECUTE` of its functions, so each role reaches them by its own grant alone (decisions 283 and 560).
     async fn installed(port: u16, database: &str, mover: &str, password: &SecretString) -> Result<(), ShareError> {
         let (mut connection, on) = (session(port, mover, password, database).await?, refused(mover, database));
         let mut transaction = connection.begin().await.map_err(&on)?;
@@ -190,8 +154,6 @@ pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap
         connection.close().await.map_err(on)
     }
     let kept = |role: &str| passwords.get(role).ok_or_else(|| ShareError::Unkept { name: role.to_owned() });
-    // The statement the server's `format` writes of a template over its values, each identifier through `%I`, each literal through `%L`, and
-    // each number through `%s` of an `int` (ledger row 43 of `STANDARD.md` section 03).
     let format = |template: &'static str| sqlx::query_scalar::<Postgres, String>(template);
     let issued = async |connection: &mut PgConnection, written: QueryScalar<'_, Postgres, String, PgArguments>| {
         let statement = written.fetch_one(&mut *connection).await?;
@@ -255,7 +217,6 @@ pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap
             }
             Step::Apply { database, files, hash } => (vec![format("SELECT format('COMMENT ON DATABASE %I IS %L', $1::text, $2::text)").bind(database).bind(hash)], database, Some(files)),
         };
-        // A folder runs as its migrator, and every other step as `postgres`.
         let role = files.map_or_else(|| SUPERUSER.to_owned(), |_| zirbana_planner::share::migrator(database));
         let password = if files.is_some() { kept(&role)? } else { address.password };
         let (mut connection, on) = (session(address.server, &role, password, database).await?, refused(&role, database));
@@ -284,7 +245,6 @@ pub async fn created(address: &Address<'_>, steps: &[Step], passwords: &BTreeMap
     Ok(())
 }
 
-/// Whether `pg_database` holds `database` marked as a template, or none of its name, read as `postgres` at the server's port (decision 289).
 pub async fn templated(address: &Address<'_>, database: &str) -> Result<Option<bool>, ShareError> {
     let administered = refused(SUPERUSER, SUPERUSER);
     let mut admin = session(address.server, SUPERUSER, address.password, SUPERUSER).await?;
@@ -293,23 +253,14 @@ pub async fn templated(address: &Address<'_>, database: &str) -> Result<Option<b
     Ok(marked)
 }
 
-/// What a fixture asks of its server beside its template's share, each statement run as `postgres` at the server's port (decisions 278, 289, and
-/// 570).
 #[derive(Debug, Clone, Copy)]
 pub enum Fixture<'fixture> {
-    /// `ALTER DATABASE … IS_TEMPLATE true ALLOW_CONNECTIONS false` of a template once its share is made.
     Template { database: &'fixture str },
-    /// A copy of `template`: `CREATE ROLE … LOGIN PASSWORD … IN ROLE` the template's runtime role, so it holds what the template's grants give
-    /// that role, `CREATE DATABASE … OWNER … TEMPLATE … STRATEGY WAL_LOG` under the role of its name, and `REVOKE ALL ON DATABASE … FROM PUBLIC`.
     Copy { database: &'fixture str, template: &'fixture str, password: &'fixture SecretString },
-    /// `DROP DATABASE … WITH (FORCE)` of a copy, and its role.
     Drop { database: &'fixture str },
-    /// `DROP DATABASE … WITH (FORCE)` of a template a killed process left unmarked, its roles kept, since a copy made before its kill holds
-    /// grants to its runtime role.
     Unmade { database: &'fixture str },
 }
 
-/// Runs what a fixture asks, each statement written by the server's `format` as `created` writes its own.
 pub async fn fixed(address: &Address<'_>, asked: Fixture<'_>) -> Result<(), ShareError> {
     let format = |template: &'static str| sqlx::query_scalar::<Postgres, String>(template);
     let statements = match asked {
@@ -332,9 +283,6 @@ pub async fn fixed(address: &Address<'_>, asked: Fixture<'_>) -> Result<(), Shar
     admin.close().await.map_err(administered)
 }
 
-/// The next number of a fixture's copy on its server, so two test processes of one run never name one copy alike (decision 289).
-///
-/// It is read from the sequence `fixtures` of database `postgres`, made where the server holds none.
 pub async fn numbered(address: &Address<'_>) -> Result<i64, ShareError> {
     let administered = refused(SUPERUSER, SUPERUSER);
     let mut admin = session(address.server, SUPERUSER, address.password, SUPERUSER).await?;
@@ -344,7 +292,6 @@ pub async fn numbered(address: &Address<'_>) -> Result<i64, ShareError> {
     Ok(number)
 }
 
-/// Every file under a share's folder by its path inside it, as the planner reads a folder, each followed through a link.
 pub fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, ShareError> {
     let walked = ignore::WalkBuilder::new(folder).standard_filters(false).follow_links(true).build();
     walked.into_iter().try_fold(BTreeMap::new(), |mut files, entry| {

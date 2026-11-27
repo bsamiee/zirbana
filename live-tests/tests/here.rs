@@ -1,9 +1,3 @@
-//! The cases of this binary that reach nothing outside their own process, which the gate runs beside every other test: the Docker transport
-//! against a socket of its own that answers as a daemon would (decisions 202, 217, and 397), a socket no daemon listens on (gap 04.5 row 02 of
-//! `research/phase-05-plan.md`), the guest's observation and steps against a stand-in `limactl` that records what it was run with, and its lock
-//! (decisions 206, 415, 427, and 440), and in `unmanaged` the supervisor driver on a Mac with no manager running. The silent daemon's case runs
-//! under a paused clock. Every path sits under a temporary folder of the case's own, removed on every path out.
-
 use core::assert_matches;
 use core::num::NonZero;
 use core::time::Duration;
@@ -33,10 +27,8 @@ use zirbana_types::Size;
 mod answered;
 mod unmanaged;
 
-/// The `PATH` a caller passes, holding no Lima, so the engine's `bin/` alone gives `limactl`.
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// Accepts one connection, reads the head of its request, writes `answer`, and returns that head with the connection, still open.
 async fn answered(listener: &UnixListener, answer: &[u8]) -> io::Result<(Vec<String>, UnixStream)> {
     let mut lines = BufReader::new(listener.accept().await?.0).lines();
     let mut head = Vec::new();
@@ -50,7 +42,6 @@ async fn answered(listener: &UnixListener, answer: &[u8]) -> io::Result<(Vec<Str
 
 #[tokio::test]
 async fn every_request_names_the_version_and_the_host_over_a_connection_of_its_own() -> Result<(), Error> {
-    // An answer of status 200 holding `{}`.
     const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
@@ -99,7 +90,6 @@ async fn an_upgraded_call_carries_its_stream_through_the_transport() -> Result<(
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
     let docker = reached(&folder.path().join("docker.sock"))?;
-    // Docker's multiplexed form: standard output, three zero bytes, and the length 2 in big-endian order, then the two bytes.
     let answer = b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n\x01\x00\x00\x00\x00\x00\x00\x02ok";
     let attaching = async {
         match docker.start_exec("zirbana-trial-exec", None).await? {
@@ -113,7 +103,6 @@ async fn an_upgraded_call_carries_its_stream_through_the_transport() -> Result<(
     Ok(())
 }
 
-// The clock stands still while the client waits, so the limit of 2 seconds passes once every task is idle.
 #[tokio::test(start_paused = true)]
 async fn a_daemon_that_never_answers_ends_at_the_limit() -> Result<(), Error> {
     let folder = TempDir::new()?;
@@ -148,7 +137,6 @@ async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::R
     Ok(())
 }
 
-/// The engine's folder under `home`, Lima's home and the guest's folder made in it, and a stand-in `limactl` that runs `script`.
 fn stood_in(home: &Path, script: &str) -> io::Result<PathBuf> {
     let folder = home.join(".zirbana");
     fs_err::create_dir_all(folder.join("lima/zirbana"))?;
@@ -160,7 +148,6 @@ fn stood_in(home: &Path, script: &str) -> io::Result<PathBuf> {
 
 #[tokio::test]
 async fn a_second_command_waits_on_the_first_ones_lock_and_wakes_at_its_release() -> Result<(), Box<dyn core::error::Error>> {
-    // How long the second command is seen waiting, where a lock taken at once returns in a millisecond.
     const HELD: Duration = Duration::from_millis(300);
     let folder = TempDir::new_in("/tmp")?;
     let (first, place) = (locked(folder.path()).await?, folder.path().to_owned());
@@ -168,7 +155,6 @@ async fn a_second_command_waits_on_the_first_ones_lock_and_wakes_at_its_release(
     time::sleep(HELD).await;
     let waited = !waiting.is_finished();
     drop(first);
-    // Decision 415: the waiting command wakes at the release, where one that tried again each second would wake up to a second later.
     time::timeout(Duration::from_millis(300), waiting).await?.map_err(io::Error::from)??;
     assert!(waited, "decision 415: a second command still waited {HELD:?} into the first's hold of `lima/start.lock`");
     Ok(())
@@ -203,11 +189,9 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
 
 #[tokio::test]
 async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_folder() -> Result<(), Box<dyn core::error::Error>> {
-    /// Lima's listing of a running guest of 2 processors and 2 GiB at the release the engine pins, as `limactl list --json` prints one.
     const PRINTED: &str = r#"{"name":"zirbana","status":"Running","cpus":2,"memory":2147483648,"disk":107374182400,"param":{"release":"29.10.1"}}"#;
     let home = TempDir::new_in("/tmp")?;
     let seen = home.path().join("seen");
-    // `limactl` records its arguments, `LIMA_HOME`, and `PATH`, and prints a listing.
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" \"${{LIMA_HOME-none}}\" \"$PATH\" > '{}'\nprintf '%s\\n' '{PRINTED}'", seen.display()))?;
     let observation = observed(&folder, OsStr::new(PATH)).await?;
     let ran = fs_err::tokio::read_to_string(&seen).await?;
@@ -241,7 +225,6 @@ async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn cor
 async fn each_step_runs_in_turn_and_a_guest_made_reads_the_engine_s_file(#[case] needed: Guest) -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let (seen, read) = (home.path().join("seen"), home.path().join("read"));
-    // `limactl` records each command and what it read on its standard input.
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\ncat >> '{}'", seen.display(), read.display()))?;
     let written = file(&Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None }, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "#!/bin/sh\n");
     let planned = steps(&needed).into_iter().map(|step| step.join(" ")).collect::<Vec<_>>();
@@ -262,7 +245,6 @@ async fn a_refused_step_ends_the_rest() -> Result<(), Box<dyn core::error::Error
     let seen = home.path().join("seen");
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
     let outcome = carried(&Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, "", &folder, OsStr::new(PATH)).await;
-    // Decision 427: Lima's refusal, Apple's among them, fails the command with Lima's exit; decision 440: a restart stops the guest first.
     assert_matches!(outcome, Err(Unmet::Ended { command, status }) if command == "stop zirbana" && status.code() == Some(3), "the stop's own exit");
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?, "stop zirbana\n", "no step after the refused one");
     Ok(())

@@ -1,6 +1,3 @@
-//! The resolver over each named environment: the form each category takes, the machine each thing lands on, each default a writer leaves to
-//! what a thing is and where it runs, each route derived, and every refusal planning makes of them.
-
 use core::num::{NonZero, TryFromIntError};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +13,6 @@ use zirbana_types::{
 
 use crate::document::{assert_refusals, checked, thing};
 
-/// What fails a case before its assertions run.
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
@@ -29,20 +25,16 @@ enum Failure {
     Unplaced,
 }
 
-/// What a test returns: nothing, or the first fault of its own arrangement.
 type Outcome = Result<(), Failure>;
 
-/// What planning a document's text places in each environment, or every refusal of its check or of its placing.
 type Planned = Result<BTreeMap<Id<{ Kind::Environment }>, Placement>, NEVec<Refusal>>;
 
-/// Each environment of a document placed, or every refusal of every environment joined, each environment giving its own.
 fn every(document: &Document) -> Planned {
     let outcomes = document.environments.iter().map(|environment| placed(document, environment).map(|placement| (environment.id.clone(), placement))).collect::<Vec<_>>();
     let refused = outcomes.iter().filter_map(|outcome| outcome.as_ref().err()).flatten().cloned().collect();
     NEVec::try_from_vec(refused).map_or_else(|| Ok(outcomes.into_iter().flatten().collect()), Err)
 }
 
-/// What planning a document's text gives, each list in one order, since no line orders resources, processes, shares, or routes.
 fn planned(text: &str) -> Result<Planned, serde_path_to_error::Error<serde_json::Error>> {
     let settled = |Placement { resources: Resources { mut containers, mut daemons, instances }, mut processes, mut routes }: Placement| {
         containers.sort_by(|one, other| one.id.cmp(&other.id));
@@ -54,7 +46,6 @@ fn planned(text: &str) -> Result<Planned, serde_path_to_error::Error<serde_json:
                 Instance { category, shares, placed }
             })
             .collect::<Vec<_>>();
-        // Two derived instances of one category, a reverse proxy's on each of two machines among them, part by their machines.
         instances.sort_by_cached_key(|Instance { category, shares: _, placed: Placed { id, form } }| {
             let on = match form {
                 Form::Machine { member: _, on, keep: _ } => Some(on.clone()),
@@ -69,30 +60,23 @@ fn planned(text: &str) -> Result<Planned, serde_path_to_error::Error<serde_json:
     checked(text).map(|checked| checked.and_then(|document| every(&document)).map(|placed| placed.into_iter().map(|(id, placement)| (id, settled(placement))).collect()))
 }
 
-/// A process of an app.
 fn process(app: &str, name: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: Id { name: Name::try_new(app)? }, process: Name::try_new(name)? }) }
 
-/// The request of an app under a key, as a refusal names it.
 fn request(app: &str, key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new(app)? }, key: key.parse()? })) }
 
-/// A field its subject holds that planning refuses.
 const fn unhonored(subject: Subject, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject, field, by } }
 
-/// How a thing is kept that states no `keep`, by its start and restart: ready once started, stopped within 10 seconds (DESIGN 08.2 rows 03 to 05).
 fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
     Ok(Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::try_from(10.seconds())? } })
 }
 
-/// A part self-hosted in a container, and an app process, are kept at boot, always (DESIGN 08.2 kept things 05 and 06).
 fn always() -> Result<Keep, Refusal> { kept(Start::Boot, Restart::Always) }
 
-/// Replicas of a process on each machine named, as a run holds them.
 fn spread(counts: &[(&str, usize)]) -> Result<NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>, Failure> {
     let counts = counts.iter().map(|(machine, count)| Ok((Id { name: Name::try_new(*machine)? }, NonZero::try_from(*count)?))).collect::<Result<_, Failure>>()?;
     NEBTreeMap::try_from_map(counts).ok_or(Failure::Unplaced)
 }
 
-/// The reverse proxy instance on a machine: Traefik, the category's default, derived and kept as a part is (DESIGN 06.3, decision 529).
 fn proxy(machine: &str) -> Result<Instance<Placed>, Refusal> {
     Ok(Instance {
         category: Category::ReverseProxy,
@@ -101,20 +85,15 @@ fn proxy(machine: &str) -> Result<Instance<Placed>, Refusal> {
     })
 }
 
-/// One environment placing these resources, processes, and routes.
 fn only(name: &str, resources: Resources<Id<{ Kind::Machine }>, Placed>, processes: Vec<Run>, routes: Vec<Route>) -> Result<Planned, Refusal> {
     Ok(Ok(BTreeMap::from([(Id { name: Name::try_new(name)? }, Placement { resources, processes, routes })])))
 }
 
-/// One environment placing nothing.
 fn empty(name: &str) -> Result<Planned, Refusal> { only(name, Resources { containers: Vec::new(), daemons: Vec::new(), instances: Vec::new() }, Vec::new(), Vec::new()) }
 
-/// Asserts that planning a document's text refuses each of `want` and nothing else, in any order.
 #[track_caller]
 fn assert_planned_refuses(text: &str, want: &[Refusal], context: &str) { assert_refusals(text, |text| checked(text).map(|checked| checked.and_then(|document| every(&document))), want, context); }
 
-/// A backend `studio` on a tailnet with its state on B2 and its secrets at Doppler, these apps, and one environment `production` under `zone`, a
-/// zone's field or none, of these fields.
 fn document(zone: &str, apps: &str, fields: &str) -> String {
     format!(
         r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["backblaze.b2","doppler.project"],
@@ -122,55 +101,39 @@ fn document(zone: &str, apps: &str, fields: &str) -> String {
     )
 }
 
-/// The app `portfolio` on a bare node source, stating these fields after its source.
 fn portfolio(fields: &str) -> String { format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}}{fields}}}"#) }
 
-/// Machines `web` and `box`, owned, of an environment.
 const TWO: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#;
 
-/// The machine `web`, owned, alone in an environment.
 const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#;
 
-/// The environment's zone (decision 627).
 const ZONE: &str = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}}"#;
 
-/// Processes `web` on a port and `work` on none.
 const WORK: &str = r#"{"web":{"port":3000},"work":{}}"#;
 
-/// Place rows of these things, each its document form, on these machines by name.
 fn placing(rows: &[(&str, &str)]) -> String {
     let rows = rows.iter().map(|(thing, machine)| format!(r#"{{"thing":{thing},"on":"machine:{machine}"}}"#)).collect::<Vec<_>>().join(",");
     format!(r#","place":[{rows}]"#)
 }
 
-/// A process of `portfolio`, `resize`, or `docs` as a place row's thing writes it.
 fn row_of(app: &str, process: &str) -> String { format!(r#"{{"app":"app:{app}","process":"{process}"}}"#) }
 
 // --- [GOLDEN]
 
-/// Decision 166: an environment of no machine places nothing where nothing needs a machine, and decision 109 derives no instance where no app
-/// requests a share.
 #[test]
 fn bare_golden_places_nothing() -> Outcome {
     assert_eq!(planned(include_str!("../fixtures/environment-bare/document.json"))?, empty("production")?, "the bare golden");
     Ok(())
 }
 
-/// SHAPE 03.5: an environment of no app, container, or daemon places nothing on its one machine.
 #[test]
 fn owned_golden_places_nothing_on_its_one_machine() -> Outcome {
     assert_eq!(planned(include_str!("../fixtures/environment-owned/document.json"))?, empty("home")?, "the owned golden");
     Ok(())
 }
 
-/// The production golden: each thing on its place row's machine, a daemon under system scope starting at boot (DESIGN 08.3 row 03, open row 121),
-/// the queue `uploads` on `jobs`, whose `serves` names it, and `main` holding no share, three replicas of `work` of `portfolio` over `web` and `box`
-/// (decision 623), its four routes as stated, the first two under the label `live`, and a reverse proxy of Traefik on `web` and on `box`, where
-/// those routes land (decision 529). `jobs` and the processes no row places are refused by name over two machines, until slice [04] of phase [R]
-/// places what no row does (decision 630).
 #[test]
 fn production_golden_places_each_thing_its_rows_place_and_refuses_the_rest() -> Outcome {
-    // A named queue sits in its receiver's database, so `jobs` serves the app alone here (decision 559).
     let placed_rows = include_str!("../fixtures/environment-production/document.json").replace(r#", { "queue": { "name": "uploads", "retention": "7d" } }"#, "").replace(
         r#"{ "thing": "identity" }"#,
         concat!(
@@ -225,7 +188,6 @@ fn production_golden_places_each_thing_its_rows_place_and_refuses_the_rest() -> 
     Ok(())
 }
 
-/// Decision 156: a stated `'cluster'` is refused until the cluster step, and the fleet golden states no `servers`, which are derived (decision 637).
 #[test]
 fn fleet_golden_is_refused_for_its_cluster() -> Outcome {
     assert_eq!(planned(include_str!("../fixtures/environment-fleet/document.json"))?, Err(nev![unhonored(thing(Kind::Environment, "fleet")?, Field::Scheduling, By::Cluster)]), "the fleet golden");
@@ -234,8 +196,6 @@ fn fleet_golden_is_refused_for_its_cluster() -> Outcome {
 
 // --- [PLACEMENT]
 
-/// Decision 623 until slice [04] of phase [R] derives the rest (decision 630): over several machines, a thing no place row places is refused by
-/// name, and one row of one machine places it.
 #[rstest]
 #[case::process(&portfolio(r#","processes":{"work":{}}"#), "", || Ok(Subject::Process(process("portfolio", "work")?)))]
 #[case::container("", r#","containers":[{"id":"container:search","image":"<image>"}]"#, || thing(Kind::Container, "search"))]
@@ -246,8 +206,6 @@ fn thing_no_row_places_over_several_machines_is_refused_by_name(#[case] apps: &s
     Ok(())
 }
 
-/// Decision 623: a place row that makes more than one copy of a container, a daemon, or an instance is refused by name, since this release runs
-/// more than one copy of an app process alone.
 #[rstest]
 #[case::container_on_two_machines(
     r#","containers":[{"id":"container:search","image":"<image>"}],"place":[{"thing":"container:search","on":["machine:web","machine:box"]}]"#,
@@ -263,8 +221,6 @@ fn place_row_of_copies_of_a_thing_other_than_a_process_is_refused_by_name(#[case
     Ok(())
 }
 
-/// Decision 166, and SHAPE 03.4 for a container and a daemon: an environment of no machine refuses each thing it would place, each by name, and a
-/// part at a vendor needs none.
 #[rstest]
 #[case::process(&portfolio(r#","processes":{"web":{"port":3000}}"#), "", || Ok(vec![Subject::Process(process("portfolio", "web")?)]))]
 #[case::implied_web_process(&portfolio(""), "", || Ok(vec![Subject::Process(process("portfolio", "web")?)]))]
@@ -277,7 +233,6 @@ fn thing_an_environment_of_no_machine_would_place_is_refused_by_name(#[case] app
     Ok(())
 }
 
-/// Decisions 166 and 620: a database a derived instance holds names its instance by its request, and a bucket at the backend's form needs no machine.
 #[test]
 fn derived_instance_of_no_machine_is_refused_by_its_requests_and_a_vendors_needs_none() -> Outcome {
     let apps = portfolio(r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}}},"processes":{"work":{}}"#);
@@ -288,8 +243,6 @@ fn derived_instance_of_no_machine_is_refused_by_its_requests_and_a_vendors_needs
     Ok(())
 }
 
-/// SHAPE 03.5 and DESIGN 08.3 row 03 with open row 121: with one machine, every thing lands on it, a daemon that states no scope runs under the
-/// system's supervisor and starts at boot, and one that states user scope starts at its user's login.
 #[rstest]
 #[case::scope_left_out("", Scope::System, Start::Boot)]
 #[case::system_scope_stated(r#","scope":"system""#, Scope::System, Start::Boot)]
@@ -315,8 +268,6 @@ fn daemon_of_an_environment_runs_under_the_systems_supervisor_unless_it_states_i
     Ok(())
 }
 
-/// DESIGN 08.2 and 08.3: a machine is Linux, so systemd refuses what it cannot honor of a daemon there, and Docker what it cannot of a container
-/// or an instance, whose row states no port a request goes to (decision 224).
 #[rstest]
 #[case::user_under_user_scope(r#","daemons":[{"id":"daemon:sync","command":["sync"],"scope":"user","user":"backup"}]"#, Kind::Daemon, "sync", Field::User, Supervisor::Systemd)]
 #[case::login_under_system_scope(r#","daemons":[{"id":"daemon:sync","command":["sync"],"keep":{"start":"login"}}]"#, Kind::Daemon, "sync", Field::Start, Supervisor::Systemd)]
@@ -327,8 +278,6 @@ fn field_the_supervisor_of_a_machine_cannot_honor_is_refused(#[case] fields: &st
     Ok(())
 }
 
-/// DESIGN 08.2 kept thing 06 and decision 224: Docker keeps an app process, refusing what it cannot honor, and a request that names no port goes
-/// to the process's own `port`, where one with none is refused.
 #[rstest]
 #[case::ready_on_notice(r#"{"port":3000,"keep":{"ready":"notify"}}"#, &[Field::Ready])]
 #[case::request_to_its_own_port(r#"{"port":3000,"keep":{"ready":{"http":"/health"}}}"#, &[])]
@@ -340,7 +289,6 @@ fn process_keep_docker_cannot_honor_is_refused(#[case] web: &str, #[case] fields
     Ok(())
 }
 
-/// Decisions 623 and 635: a routed process runs on each machine its row names, every machine running the reverse proxy over each of its replicas.
 #[test]
 fn routed_process_on_two_machines_runs_a_replica_on_each() -> Outcome {
     let rows = r#","place":[{"thing":{"app":"app:portfolio","process":"web"},"on":["machine:web","machine:box"],"replicas":2}]"#;
@@ -350,8 +298,6 @@ fn routed_process_on_two_machines_runs_a_replica_on_each() -> Outcome {
     Ok(())
 }
 
-/// SHAPE 03.5 and decisions 176 and 627: one process with a port under its environment's zone derives its route at the zone's apex, beside the
-/// routes a writer states, an environment of no zone derives none, and a stated route at the apex replaces it under any path.
 #[rstest]
 #[case::its_zone(ZONE, WORK, "", &[("web", None, None)])]
 #[case::no_zone("", WORK, "", &[])]
@@ -374,7 +320,6 @@ fn route_derives_from_one_ported_process_under_its_environments_zone(
 ) -> Outcome {
     let fields = format!(r#"{ONE},"containers":[{{"id":"container:search","image":"<image>","port":8080}}]{stated}"#);
     let text = document(zone, &portfolio(&format!(r#","processes":{processes}"#)), &fields);
-    // Each route wanted under the zone, by its target, `web` of `portfolio` or the container `search`, its subdomain, and its path.
     let wanted = |(target, subdomain, path): &(&str, Option<&str>, Option<&str>)| -> Result<Route, Failure> {
         let target = if *target == "web" { Target::Process(process("portfolio", "web")?) } else { Target::Container(Id { name: Name::try_new(*target)? }) };
         Ok(Route { target, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(str::parse).transpose()?, timeout: None, zone: None })
@@ -386,9 +331,7 @@ fn route_derives_from_one_ported_process_under_its_environments_zone(
     Ok(())
 }
 
-/// The process `work` of `portfolio`, of no port, its place row of these fields over these machines, of `box`, `edge`, and `web`.
 fn worked(fields: &str, machines: &[&str]) -> String {
-    /// Machines `box`, `edge`, and `web`, owned, of an environment.
     const THREE: &str = concat!(
         r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:edge","capacity":{"ssh":{"host":"203.0.113.9"}}},"#,
         r#"{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#
@@ -399,9 +342,6 @@ fn worked(fields: &str, machines: &[&str]) -> String {
     document("", &portfolio(r#","processes":{"work":{}}"#), &format!("{THREE}{row}"))
 }
 
-/// Decisions 623 and 630: `replicas` of a place row is a process's total, each machine its `on` names taking that total divided by their count and
-/// the first machines by name one more for the remainder, in whichever order `on` lists them, so a total below the machines runs one on each of
-/// the first, and a row of no `on` counts every machine, one on each where it states no `replicas`, so a machine row added needs no edit.
 #[rstest]
 #[case::left_out_on_every_machine("", &[], &[("box", 1), ("edge", 1), ("web", 1)])]
 #[case::left_out_over_two_machines("", &["web", "box"], &[("box", 1), ("web", 1)])]
@@ -419,7 +359,6 @@ fn replicas_spread_as_a_total_over_the_machines_a_place_row_names(#[case] fields
     Ok(())
 }
 
-/// Decision 529: a reverse proxy instance runs on each machine a route lands on, its target's, and on no other.
 #[rstest]
 #[case::no_route("", "", &[])]
 #[case::derived_route_to_a_process_on_web(ZONE, "", &["web"])]
@@ -441,11 +380,6 @@ fn reverse_proxy_runs_on_each_machine_a_route_lands_on(#[case] zone: &str, #[cas
     Ok(())
 }
 
-/// Decision 528: an app process publishes no host port, so two processes of one port share a machine, and a part a process on another machine
-/// reads, through its app's share, a database of its queue's own among them, or as a sender its database admits, publishes each port of its member
-/// on its own machine's private address (decision 258), so two holders of one port there are refused as that port by both, PostgreSQL's 5432 and `PgBouncer`'s 6432 (decision 269), Valkey's
-/// 6379 for a cache and kept key-value data alike (decision 484), and `RustFS`'s S3 port 9000, a derived one named by each share it holds. The
-/// app `docs`, of no request, reads no part where it runs.
 #[rstest]
 #[case::two_processes_of_one_port_on_one_machine(r#","processes":{"web":{"port":3000}}"#, r#","processes":{"web":{"port":3000}}"#, "", &[], &[], || Ok(vec![]))]
 #[case::two_databases_on_one_machine_read_from_another(
@@ -520,11 +454,9 @@ fn two_holders_of_one_host_port_on_one_machine_are_refused_by_both(
     #[case] ports: &[u16],
     #[case] by: fn() -> Result<Vec<Subject>, Failure>,
 ) -> Outcome {
-    // Each app states its `web`, since a place row names no implied one (decision 372).
     let web = |stated: &str| if stated.contains("processes") { stated.to_owned() } else { format!(r#"{stated},"processes":{{"web":{{}}}}"#) };
     let docs = r#"{"id":"app:docs","source":{"node":{"folder":"./apps/docs"}},"processes":{"web":{}}}"#;
     let apps = [portfolio(&web(portfolio_fields)), format!(r#"{{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}}{}}}"#, web(resize)), docs.to_owned()].join(",");
-    // Each process no case moves to `box` runs on `web`.
     let on_web = [row_of("portfolio", "web"), row_of("resize", "web"), row_of("docs", "web")].into_iter().filter(|thing| !on_box.contains(&thing.as_str()));
     let rows = on_web.map(|thing| (thing, "web")).chain(on_box.iter().map(|thing| ((*thing).to_owned(), "box"))).collect::<Vec<_>>();
     let rows = placing(&rows.iter().map(|(thing, machine)| (thing.as_str(), *machine)).collect::<Vec<_>>());
@@ -535,8 +467,6 @@ fn two_holders_of_one_host_port_on_one_machine_are_refused_by_both(
     Ok(())
 }
 
-/// SHAPE 03.2 row 10: an app an environment's `apps` leaves out requests nothing and derives no route there, so its extension no image holds and
-/// its ported process leave that environment placing the one app it runs.
 #[test]
 fn app_its_environment_leaves_out_derives_no_share_and_no_route() -> Outcome {
     let resize = r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}},"processes":{"web":{"port":4000}}}"#;
@@ -551,8 +481,6 @@ fn app_its_environment_leaves_out_derives_no_share_and_no_route() -> Outcome {
 
 // --- [FORMS]
 
-/// DESIGN 05 and decisions 620 and 623: a bucket takes its place row's form, else its environment's `forms`, else the backend's, and a row on a
-/// machine holds it self-hosted there, where `members` serves its category by another member.
 #[rstest]
 #[case::backblaze_of_the_backend("", || Ok(Form::Vendor(Vendor::Backblaze)))]
 #[case::backblaze_beside_a_member(r#","members":["rustfs"]"#, || Ok(Form::Vendor(Vendor::Backblaze)))]
@@ -573,7 +501,6 @@ fn bucket_takes_the_form_and_member_its_environment_gives(#[case] fields: &str, 
     Ok(())
 }
 
-/// Decision 164: two forms or two members of one category are refused by their environment, once however many repeat.
 #[rstest]
 #[case::two_forms_of_object_storage(r#","forms":["backblaze.b2","cloudflare.r2"]"#, Field::Forms)]
 #[case::one_form_twice(r#","forms":["cloudflare.r2","cloudflare.r2","cloudflare.r2"]"#, Field::Forms)]
@@ -583,8 +510,6 @@ fn two_forms_or_members_of_one_category_are_refused(#[case] fields: &str, #[case
     Ok(())
 }
 
-/// Decisions 169, 174, and 638 and DESIGN 05: an instance at a vendor's form refuses a `major` its vendor does not serve, which no object storage
-/// vendor serves, and one that leaves it out is kept.
 #[rstest]
 #[case::major_stated(r#","major":4"#, &[Field::Major])]
 #[case::left_out("", &[])]
@@ -595,13 +520,10 @@ fn instance_at_a_vendor_refuses_a_major_it_does_not_serve(#[case] stated: &str, 
     Ok(())
 }
 
-/// An environment of one instance `main` of a part, at a stated `major`, beside these fields, a bucket placed on `web` (decision 623).
 fn raised(part: &str, members: &str, stated: u16) -> String {
     document("", "", &format!(r#"{ONE}{members},"instances":[{{"part":"{part}","id":"instance:main","major":{stated}}}],"place":[{{"thing":"instance:main","on":"machine:web"}}]"#))
 }
 
-/// Decision 174 and DESIGN 06.7: an instance's `major` is the one its member's pin names, 19 for PostgreSQL, 9 for Valkey, and 1 for `RustFS`
-/// where `members` names it.
 #[rstest]
 #[case::the_catalogs("postgres", "", 19)]
 #[case::valkeys("cache", "", 9)]
@@ -612,8 +534,6 @@ fn instance_major_the_catalog_names_is_kept(#[case] part: &str, #[case] members:
     Ok(())
 }
 
-/// Decision 174 and DESIGN 06.7: a `major` other than the one its member's pin names is refused by name, 4 for SeaweedFS among them where
-/// `members` names `RustFS`.
 #[rstest]
 #[case::one_below("postgres", "", 18)]
 #[case::one_above("postgres", "", 20)]
@@ -627,8 +547,6 @@ fn instance_major_the_catalog_does_not_name_is_refused(#[case] part: &str, #[cas
 
 // --- [INSTANCES]
 
-/// Decisions 484, 568, and 572: a `kv()` derives a Valkey instance of its own, and a `stream()` is a database of its own on the PostgreSQL
-/// instance, holding its row, so no stream's entries share its memory.
 #[test]
 fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
     let text = document("", &portfolio(r#","needs":{"sessions":"kv","events":{"stream":{}}}"#), ONE);
@@ -656,8 +574,6 @@ fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
     Ok(())
 }
 
-/// SHAPE 03.2 and decisions 153 and 154: a second instance whose `serves` names an app holds that app's share, and the derived instance holds the
-/// rest, both on the environment's one machine.
 #[test]
 fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
     let apps = [portfolio(r#","needs":{"db":{"postgres":{}}}"#), r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}}}"#.to_owned()].join(",");
@@ -675,8 +591,6 @@ fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
     Ok(())
 }
 
-/// Decisions 153 and 559: a queue's home is the database of the app that receives it, so an instance whose `serves` names a queue is refused by
-/// name.
 #[test]
 fn instance_serving_a_named_queue_is_refused() -> Outcome {
     let text = document(
@@ -688,8 +602,6 @@ fn instance_serving_a_named_queue_is_refused() -> Outcome {
     Ok(())
 }
 
-/// SHAPE 03.2 and DESIGN 04: only a second instance of one member states `serves`, so a second that states none is refused by name, in whichever
-/// order a writer lists the two, and one instance each of two members, or of two categories one member serves, needs none.
 #[rstest]
 #[case::neither_serves(r#"{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:spare"}"#, &["spare"])]
 #[case::three_of_which_none_serves(
@@ -706,15 +618,12 @@ fn second_instance_of_one_member_stating_no_serves_is_refused(#[case] instances:
     Ok(())
 }
 
-/// The app `portfolio` holding the database `db` and receiving the queue `uploads`, beside the app `resize` of no request, in an environment of
-/// these instances.
 fn passing(instances: &str) -> String {
     let apps =
         [portfolio(r#","needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#), r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}}}"#.to_owned()];
     document("", &apps.join(","), &format!(r#"{ONE},"instances":[{instances}]"#))
 }
 
-/// Decision 153: a share two of a writer's instances take alike is refused by them, a queue its app receives no share of its own beside it.
 #[test]
 fn share_two_instances_take_alike_is_refused_by_both() -> Outcome {
     let text = passing(r#"{"part":"postgres","id":"instance:one","serves":["app:portfolio"]},{"part":"postgres","id":"instance:two","serves":["app:portfolio"]}"#);
@@ -724,15 +633,12 @@ fn share_two_instances_take_alike_is_refused_by_both() -> Outcome {
     Ok(())
 }
 
-/// Decisions 153 and 559: a named queue is a row of its receiver's database, so it sits on whichever instance holds that database: the one that
-/// states no `serves`, the one naming its app, or the derived one where a writer's instance names another app.
 #[rstest]
 #[case::one_stating_no_serves_replaces_the_derived(r#"{"part":"postgres","id":"instance:main"}"#, &[(Some("main"), &["db"][..])])]
 #[case::one_names_its_app(r#"{"part":"postgres","id":"instance:own","serves":["app:portfolio"]}"#, &[(Some("own"), &["db"][..])])]
 #[case::one_names_another_app(r#"{"part":"postgres","id":"instance:own","serves":["app:resize"]}"#, &[(None, &["db"][..]), (Some("own"), &[][..])])]
 fn named_queue_sits_in_its_home_database_wherever_that_lands(#[case] instances: &str, #[case] held: &[(Option<&str>, &[&str])]) -> Outcome {
     let (db, uploads) = (Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? }, Owner::Backend { name: Name::try_new("uploads")? });
-    // The database `db` of `portfolio`, homing the queue `uploads` it receives.
     let share = |_: &&str| -> Result<Share, Refusal> {
         let row = Work { name: uploads.clone(), stream: false, home: Home::Here(Duration::try_from(7.days())?) };
         Ok(Share { owner: db.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, work: BTreeSet::from([row]), senders: BTreeSet::new() } })
@@ -745,9 +651,6 @@ fn named_queue_sits_in_its_home_database_wherever_that_lands(#[case] instances: 
     Ok(())
 }
 
-/// Decisions 161 and 176 hold a derived route to its address as check holds a stated one: two apps that each derive the apex of the one zone, and
-/// an apex another environment states under any path or derives, are refused as that address, naming each environment that routes it, by the
-/// plan of each.
 #[rstest]
 #[case::two_apps_of_one_environment(r#","processes":{"web":{"port":4000}}"#, None, &["production"])]
 #[case::another_environment_states_it(
@@ -764,7 +667,6 @@ fn named_queue_sits_in_its_home_database_wherever_that_lands(#[case] instances: 
 #[case::one_environment_one_app("", None, &[])]
 fn derived_route_at_an_address_routed_twice_is_refused_by_its_environments(#[case] resize: &str, #[case] staging: Option<&str>, #[case] by: &[&str]) -> Outcome {
     let apps = [portfolio(r#","processes":{"web":{"port":3000}}"#), format!(r#"{{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}}{resize}}}"#)].join(",");
-    // `staging`, where stated, closes the fields of `production`, on a machine of its own.
     let stage = r#","machines":[{"id":"machine:stage","capacity":{"ssh":{"host":"203.0.113.9"}}}]"#;
     let fields = staging.map_or_else(|| ONE.to_owned(), |staging| format!(r#"{ONE}}},{{"id":"environment:staging"{ZONE}{stage}{staging}"#));
     let text = document(ZONE, &apps, &fields);
@@ -775,8 +677,6 @@ fn derived_route_at_an_address_routed_twice_is_refused_by_its_environments(#[cas
     Ok(())
 }
 
-/// Decision 156: a stated `'cluster'` is refused beside each refusal of its environment that reads no cluster: an extension its requests name, and
-/// a field systemd refuses of a daemon, which stays a unit under a cluster (decision 37), under system scope where it states none (DESIGN 08.3).
 #[test]
 fn cluster_is_refused_beside_its_requests_and_its_daemons() -> Outcome {
     let fields = format!(r#"{ONE},"scheduling":"cluster","daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{{"start":"login"}}}}]"#);

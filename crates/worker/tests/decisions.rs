@@ -1,5 +1,3 @@
-//! Decisions of the worker: what follows each outcome and the retry delay, the renewals of a lease, the slots of a cron expression in UTC, and the order of shutdown.
-
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
@@ -30,7 +28,6 @@ fn retry_delay_doubles_from_one_second_up_to_its_cap(#[case] attempt: u32, #[cas
 }
 
 proptest! {
-    /// Attempts drawn mostly where delays still double and across every `u32` below the most attempts, under caps of any length from nothing to the longest a duration holds.
     #[test]
     fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(
         [first, second] in prop::array::uniform2(prop_oneof![0_u32..80, 0_u32..u32::MAX - 2].prop_map(|offset| NonZero::<u32>::MIN.saturating_add(offset))),
@@ -45,7 +42,6 @@ proptest! {
         );
     }
 
-    /// Renewals are the walk from 15 seconds in steps of 15 seconds while it stays before the timeout, read the same from either end.
     #[test]
     fn lease_renews_every_fifteen_seconds_until_its_timeout(seconds in prop_oneof![0_u64..=60, 0_u64..=86_400], nanoseconds in 0_u32..1_000_000_000) {
         let (timeout, step) = (Duration::new(seconds, nanoseconds), Duration::from_secs(15));
@@ -54,8 +50,6 @@ proptest! {
         prop_assert!(renewals(Some(timeout)).rev().eq(walked.iter().rev().copied()), "renewals read from the end for {timeout:?}: {walked:?}");
     }
 
-    /// Instants across nearly every year a timestamp holds, under expressions of every field a slot turns on, each beside the UTC dates it names and
-    /// the hours and minutes it names on such a date, read against a walk of the UTC calendar a day at a time from the instant and from its slot before.
     #[test]
     fn cron_slot_is_the_nearest_named_minute_of_the_utc_calendar_each_way(
         (expression, named, times) in prop::sample::select(vec![
@@ -63,7 +57,6 @@ proptest! {
             ("*/15 * * * *", |_| true, (0..24).flat_map(|hour| [0, 15, 30, 45].map(|minute| (hour, minute))).collect()),
             ("0 0 1 JAN *", |date| date.day() == 1 && date.month() == 1, vec![(0, 0)]),
             ("0 9 * * MON", |date| date.weekday() == Weekday::Monday, vec![(9, 0)]),
-            // Both day fields stated: a date either names is a slot, as POSIX `crontab` reads them
             ("0 0 15 * MON", |date| date.day() == 15 || date.weekday() == Weekday::Monday, vec![(0, 0)]),
             ("30 */2 1-15 * *", |date| date.day() <= 15, (0..24).step_by(2).map(|hour| (hour, 30)).collect()),
             ("0 0 29 2 *", |date| date.day() == 29 && date.month() == 2, vec![(0, 0)]),
@@ -135,8 +128,6 @@ fn lease_with_no_timeout_renews_every_fifteen_seconds_from_its_start() {
     assert_eq!(renewals(None).take(4).collect::<Vec<_>>(), [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(45), Duration::from_mins(1)]);
 }
 
-/// `u64::MAX` is a multiple of 15, so the most whole seconds a duration holds is a renewal, and a timeout on them stops one renewal short,
-/// where a lease with no timeout renews until the longest duration, never stopping (decisions 97 and 309).
 #[rstest]
 #[case::no_timeout(None, Duration::from_secs(u64::MAX))]
 #[case::longest_timeout(Some(Duration::MAX), Duration::from_secs(u64::MAX))]
@@ -160,7 +151,6 @@ fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeo
 #[case::leap_day_past_year_5000("0 0 29 2 *", "4999-06-01T00:00:00Z", Direction::Forward, "5004-02-29T00:00:00Z")]
 #[case::across_the_last_of_400_years_forward("0 3 * * *", "-000001-12-31T23:59:59Z", Direction::Forward, "0000-01-01T03:00:00Z")]
 #[case::across_the_first_of_400_years_backward("0 3 * * *", "2000-01-01T00:00:00Z", Direction::Backward, "1999-12-31T03:00:00Z")]
-// A leap day falls on a Saturday in 2020 and next in 2048, each leap day five weekdays past the one four years before.
 #[case::saturday_leap_day_twenty_eight_years_on("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Forward, "2048-02-29T00:00:00Z")]
 #[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, "9999-12-30T22:00:00Z")]
 #[case::first_slot_a_timestamp_holds("0 2 * * *", "-009999-01-02T01:59:59Z", Direction::Forward, "-009999-01-02T02:00:00Z")]
@@ -211,7 +201,6 @@ fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_en
     #[case(opt)] cancelled: Option<Vec<&str>>,
 ) {
     let mut got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
-    // Nothing yet, or a cancel by shutdown of each running id in any order and the shutdown last
     let ended = match got.pop() {
         None => Some(None),
         Some(Poll::Shutdown) => got

@@ -1,18 +1,3 @@
-//! Open row [160] of `docs/STANDARD.md` section 08: the supervisor driver's systemd half carries out the journey `supervisor_carries_out_a_plan.rs`
-//! runs under launchd, for a user's unit under a lingering user's manager and for a system unit. The files and jobs
-//! `zirbana_drivers::supervisor::observed` reads, the plan `zirbana_planner::supervisor::planned` gives against them, and each change
-//! `zirbana_drivers::supervisor::changed` carries out, until a plan of the same document changes nothing, with the engine's install of its own
-//! copy and its timer, and a daemon's log rotated as it writes (`docs/DESIGN.md` sections 08.2 and 08.4, decisions 235, 236, 239, 240, 384, 405,
-//! 421, 430, 431, 485, 488, and 489).
-//!
-//! The driver runs `systemctl`, `sh`, `cat`, `mkdir`, and `rm` on the computer that runs it, through `sudo -n` for a path outside the home, and
-//! this computer is a Mac. So the outer case builds this binary for static musl Linux on this Mac's architecture, with zig as the C compiler
-//! `aws-lc-sys` needs (`docs/research/crates.md` section 10.10), copies it into a privileged container of systemd per distribution, and runs the
-//! ignored cases `inside_...` of that build there as the user `zirbana-trial`, who lingers and runs any command as root with no password. Each
-//! distribution is one of trial [20], its container and image `zirbana-trial-systemd-unit-<distribution>` built from the folder beside this
-//! file, and each is removed with its image, and a base the build pulled, on every path out of the case. Inside each, beside the journey, a user's
-//! unit holds its memory and processor limits (trial [20]) and a command's arguments reach its program as written.
-
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,16 +21,12 @@ use zirbana_types::{Name, Os};
 
 use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};
 
-/// Home of the user `zirbana-trial` in every image, under which the planner reads a path as the user's.
 const HOME: &str = "/home/zirbana-trial";
 
-/// Where the build of this file sits in each container.
 const PROGRAM: &str = "/opt/zirbana-trial";
 
-/// Text a program wrote, its last line break removed.
 fn text(bytes: Vec<u8>) -> io::Result<String> { String::from_utf8(bytes).map(|text| text.trim_end_matches('\n').to_owned()).map_err(io::Error::other) }
 
-/// Observes this host, plans the daemons of these rows of a backend against it, and carries out each change, returning the plan.
 async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Linux, backend, rows)?);
     let (held, loaded) = observed(On::Here, Os::Linux, Path::new(HOME), &named, &environment, &wanted).await.map_err(io::Error::other)?;
@@ -56,7 +37,6 @@ async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
     Ok(plan)
 }
 
-/// What a program printed and how it ended, run as root through `sudo -n` where `root` holds, with no input.
 async fn ran(root: bool, argv: &[&str]) -> io::Result<Output> {
     let sudo: &[&str] = if root { &["sudo", "-n"] } else { &[] };
     let mut words = iter::chain(sudo, argv);
@@ -64,30 +44,21 @@ async fn ran(root: bool, argv: &[&str]) -> io::Result<Output> {
     tokio::process::Command::new(program).args(words).stdin(Stdio::null()).kill_on_drop(true).output().await
 }
 
-/// `systemctl` of a scope's manager with these arguments, `--user` under user scope.
 fn systemctl<'word>(scope: Scope, arguments: &[&'word str]) -> Vec<&'word str> { iter::once("systemctl").chain((scope == Scope::User).then_some("--user")).chain(arguments.iter().copied()).collect() }
 
-/// What `systemctl <verb> <unit>` of a scope's manager prints, read as the case's user, whatever its exit, since `is-enabled` and `is-active`
-/// exit other than 0 for a disabled or inactive unit.
 async fn state(scope: Scope, verb: &str, unit: &str) -> io::Result<String> { text(ran(false, &systemctl(scope, &[verb, unit])).await?.stdout) }
 
-/// Runs a shell script over a path as its owner would edit it by hand: the case's user under user scope, and root under system scope.
 async fn by_hand(scope: Scope, script: &str, path: &Path) -> io::Result<()> { succeeded(ran(scope == Scope::System, &["sh", "-c", script, "sh", &path.display().to_string()]).await?).map(drop) }
 
-/// The one daemon these rows of a backend resolve to, and the files `files` renders of it under the case's home: its unit, then its environment
-/// file, as section 08.3 rows 03 and 04 place them.
 fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap<PathBuf, Vec<u8>>)> {
     let daemon = daemon(Os::Linux, backend, rows)?;
     let rendered = files(Os::Linux, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME))?;
     Ok((daemon, rendered))
 }
 
-/// A change of a daemon's name under a scope.
 fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act, upload: None, ready: None } }
 
-/// A removal of a unit with these files and the link `enable` made of it.
 fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -> Change {
-    // `enable` links a unit under `default.target` of a user's manager and `multi-user.target` of the system's.
     let link = match scope {
         Scope::User => PathBuf::from(format!("{HOME}/.config/systemd/user/default.target.wants/{name}.service")),
         Scope::System => PathBuf::from(format!("/etc/systemd/system/multi-user.target.wants/{name}.service")),
@@ -95,7 +66,6 @@ fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -
     change(name, scope, Act::Remove(files.into_iter().chain([link]).collect()))
 }
 
-/// The variables a running unit's process holds, as `/proc/<pid>/environ` lists them, read as root.
 async fn environ(pid: u32) -> io::Result<BTreeSet<Vec<u8>>> {
     Ok(succeeded(ran(true, &["cat", &format!("/proc/{pid}/environ")]).await?)?.stdout.split(|byte| *byte == 0).filter(|variable| !variable.is_empty()).map(<[u8]>::to_vec).collect())
 }
@@ -106,9 +76,6 @@ async fn environ(pid: u32) -> io::Result<BTreeSet<Vec<u8>>> {
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 #[tokio::test]
 async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_with_its_row(#[case] stated: &str) -> io::Result<()> {
-    // Four edits a person makes: a line added to the unit, the unit written back to its own bytes, which systemd reads by the file's stat
-    // (decision 235), a variable added to the environment file, which no `NeedDaemonReload` covers, and a drop-in `systemctl edit` writes, which
-    // leaves the unit's bytes and its `NeedDaemonReload` as they were.
     const EDITS: [(&str, &str, bool); 4] = [
         ("a line added to the unit", r#"printf '# edited by hand\n' >> "$1""#, true),
         ("the unit written back to its own bytes", r#"held=$(cat "$1"; printf x) && printf '%s' "${held%x}" > "$1""#, true),
@@ -121,8 +88,6 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
     ];
     let backend = format!("zirbana-trial-{stated}");
     let name = format!("zirbana.{backend}.local.sleeper");
-    // One start of a count of one: each reload after the first load is refused at `start-limit-hit` unless the driver resets the count (DESIGN
-    // 08.2[03]), and a variable whose value holds a line break, a carriage return, quotes, `$`, and `%`, which reaches the program as written.
     let rows = json!([{ "id": "daemon:sleeper", "command": ["/usr/bin/sleep", "600"], "scope": stated, "env": { "TEXT": "x\ny\rz \"q\" \\ $HOME 100%" }, "keep": { "attempts": 1 } }]);
     let (daemon, files) = one(&backend, &rows)?;
     let (scope, service) = (daemon.scope, format!("{name}.service"));
@@ -158,8 +123,6 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
     Ok(())
 }
 
-/// A manual daemon is written unloaded and linked under no target, a person's start of it is reloaded under new bytes and linked under none, and
-/// its row's removal removes its files (decision 405 and section 08.2 row 01).
 #[rstest]
 #[case::user("user")]
 #[case::system("system")]
@@ -196,9 +159,6 @@ async fn inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_
     Ok(())
 }
 
-/// A unit a person left running with its files deleted and the manager reloaded is listed by its manager, a user's kept loaded by the link of
-/// its `enable` that now dangles, and a plan whose rows want none stops it in its own scope, removes that link, and leaves nothing listed
-/// (decision 431, open row 160).
 #[rstest]
 #[case::user("user")]
 #[case::system("system")]
@@ -224,8 +184,6 @@ async fn inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan
     Ok(())
 }
 
-/// A daemon whose row moves between scopes leaves the old scope's manager with its files and loads under the new one, and moving back after a
-/// person deleted the new scope's files still stops the job the old plan loaded there (decisions 430 and 431).
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_new_one() -> io::Result<()> {
@@ -242,7 +200,6 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
         assert_matches!(settled(Os::Linux, Scope::System, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the system's manager runs it");
         assert_eq!(applied(BACKEND, &rows("system")).await?, vec![change(NAME, Scope::System, Act::Unchanged)], "the moved unit is as wanted");
 
-        // A person deletes the system's files and reloads its manager, which runs the unit on, and the row moves back to the user.
         let paths = system.keys().map(|path| path.display().to_string()).collect::<Vec<_>>();
         succeeded(ran(true, &[["rm", "-f"].as_slice(), &paths.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await?)?;
         succeeded(ran(true, &["systemctl", "daemon-reload"]).await?)?;
@@ -256,8 +213,6 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
     })
 }
 
-/// The timer of `tend` under a user's manager: a load enables and starts the timer, which `list-timers` then lists, and leaves the service it
-/// starts unrun, a reload starts it again, and a removal disables and stops it, its files gone (decision 489, open row 176).
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service() -> io::Result<()> {
@@ -277,8 +232,6 @@ fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_
     })
 }
 
-/// `apply`'s install of the engine under a user's manager, this file's build standing for the engine: a first plan writes the copy and loads the
-/// timer, which runs that copy, a second changes nothing, and the timer's removal leaves no file of it (decision 488).
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing() -> io::Result<()> {
@@ -317,9 +270,6 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
     })
 }
 
-/// A daemon writing one numbered line every 20 milliseconds to its log under a limit of 1 KiB, which systemd opened for it with `append:`, is
-/// rotated by a sweep as it writes: the log is copied to `.1` and truncated in place, and every number it wrote is found once, in order, across
-/// the two files (decisions 236, 485, and 486).
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Result<()> {
@@ -330,7 +280,6 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Resu
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         applied(BACKEND, &rows).await?;
         for _ in 0..300 {
-            // The log is absent until the daemon's first line.
             if match fs_err::tokio::metadata(&log).await {
                 Err(absent) if absent.kind() == io::ErrorKind::NotFound => 0,
                 metadata => metadata?.len(),
@@ -356,14 +305,11 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Resu
     })
 }
 
-/// Trial [20]: `MemoryMax=` and `CPUQuota=` of the unit the driver writes hold under a lingering user's manager, read back from the unit's own
-/// `memory.max` and `cpu.max` (decision 237, section 08.3).
 #[tokio::test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 async fn inside_memory_and_processors_of_a_user_unit_hold_under_its_lingering_manager() -> io::Result<()> {
     const BACKEND: &str = "zirbana-trial-limits";
     const NAME: &str = "zirbana.zirbana-trial-limits.local.limits";
-    // 300 MiB is 300 × 1024 × 1024 = 314572800 bytes, and two processors are a quota of 200000 µs in each period of systemd's 100000 µs.
     let rows = json!([{ "id": "daemon:limits", "command": ["/usr/bin/sleep", "infinity"], "limits": { "memory": "300MiB", "cpus": 2 } }]);
     applied(BACKEND, &rows).await?;
     settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Running { pid: _ })).await?;
@@ -374,21 +320,12 @@ async fn inside_memory_and_processors_of_a_user_unit_hold_under_its_lingering_ma
     Ok(())
 }
 
-/// Each argument of a command reaches its program as written, and a program at a path holding a space, `$`, and `%` runs, from
-/// the `ExecStart=` the driver writes. An argument is written in double quotes where it holds a character outside `A-Z a-z 0-9 _ . / : @ + , = -`,
-/// with `\` and `"` escaped, a line break and a carriage return written as `\n` and `\r`, since systemd ends a line at either
-/// (`src/basic/fileio.c` of systemd 262.2), `$` and `%` doubled, and no other character escaped, since a quoted word keeps every other character
-/// (`systemd.syntax(7)`, `src/basic/extract-word.c`).
 #[tokio::test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 async fn inside_each_argument_reaches_its_program_as_written_from_a_path_holding_a_space_a_dollar_and_a_percent() -> io::Result<()> {
     const BACKEND: &str = "zirbana-trial-escapes";
     const NAME: &str = "zirbana.zirbana-trial-escapes.local.escapes";
-    // One argument per character the quoting decides: each that is escaped, each that is doubled, each a quoted word keeps as it is, an argument
-    // that is a lone `;`, which unquoted would end the command, and an empty one.
     const ARGUMENTS: [&str; 16] = ["first\nsecond", "a\rb", r"back\slash", r"trailing\", r"a\nb", r#"say "hi""#, "it's", "$HOME", "${HOME}", "100%", "%n", ";", "", "tab\there", "two words", "café"];
-    // A script that runs `printf` with each argument it was given, at a path whose space, `$`, and `%` the unit quotes and doubles, since a copy of
-    // `printf` itself runs as nothing on Ubuntu 26.04, whose `coreutils` picks its program by the name it was run as.
     const PROGRAM: &str = "/opt/zirbana trial/print $x %n";
     by_hand(Scope::System, r#"mkdir -p "${1%/*}" && printf '#!/bin/sh\nexec printf "$@"\n' > "$1" && chmod 0755 "$1""#, Path::new(PROGRAM)).await?;
     let command = [[PROGRAM, "[%s]"].as_slice(), &ARGUMENTS].concat();
@@ -403,7 +340,6 @@ async fn inside_each_argument_reaches_its_program_as_written_from_a_path_holding
     Ok(())
 }
 
-/// A container of systemd this case started from an image it built: removed with that image, and with the base the build pulled, when it drops.
 struct Host {
     name: String,
     pulled: Option<&'static str>,
@@ -413,7 +349,6 @@ impl Drop for Host {
     fn drop(&mut self) {
         let removed = docker(&["rm", "--force", "--volumes", &self.name]).and_then(succeeded);
         let unbuilt = docker(&["image", "rm", &self.name]).and_then(succeeded);
-        // A build under `BuildKit` keeps its base in the build cache alone, so a base this case pulled is an image only where Docker stores it as one.
         let unpulled = self.pulled.map_or(Ok(()), |base| if held(base)? { docker(&["image", "rm", base]).and_then(succeeded).map(drop) } else { Ok(()) });
         match (removed, unbuilt, unpulled) {
             (Ok(_), Ok(_), Ok(())) => (),
@@ -424,13 +359,8 @@ impl Drop for Host {
 
 fn docker(arguments: &[&str]) -> io::Result<Output> { Command::new("docker").args(arguments).stdin(Stdio::null()).output() }
 
-/// Whether Docker holds an image of this reference.
 fn held(reference: &str) -> io::Result<bool> { Ok(Command::new("docker").args(["image", "inspect", reference]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success()) }
 
-/// Builds the image `name` on `base` from a file of the folder beside this case, starts it as the container `name` with systemd as PID 1, waits
-/// for its boot to end, and lets the user `zirbana-trial` linger.
-///
-/// Returns the container's guard and the user's id once the user's manager runs.
 fn started(name: &str, base: &'static str, dockerfile: &str) -> io::Result<(Host, String)> {
     const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/systemd_keeps_a_unit");
     let within = |subject: &str, program: &[&str], holds: &dyn Fn(&Output) -> bool| {
@@ -440,8 +370,6 @@ fn started(name: &str, base: &'static str, dockerfile: &str) -> io::Result<(Host
     let host = Host { name: name.to_owned(), pulled: (!held(base)?).then_some(base) };
     succeeded(docker(&["build", "--quiet", "--build-arg", &format!("BASE={base}"), "--tag", name, "--file", &format!("{FOLDER}/{dockerfile}"), FOLDER])?)?;
     succeeded(docker(&["run", "--detach", "--name", name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", name])?)?;
-    // `is-system-running --wait` blocks until the boot ends and prints its state, exiting other than 0 where that is `degraded`, as a container's
-    // boot can be, and prints nothing before systemd listens on its bus.
     within("end of its boot", &["systemctl", "is-system-running", "--wait"], &|output| !output.stdout.is_empty())?;
     let uid = text(succeeded(docker(&["exec", name, "id", "-u", "zirbana-trial"])?)?.stdout)?;
     succeeded(docker(&["exec", name, "loginctl", "enable-linger", "zirbana-trial"])?)?;
