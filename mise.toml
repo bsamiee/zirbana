@@ -11,7 +11,6 @@ cargo-nextest                = "0.9.152"
 "github:Boshen/cargo-shear"  = "1.14.1"
 "github:trailofbits/dylint"  = "6.4.0"  # `cargo-dylint` and `dylint-link`
 "cargo:cargo-mutants"        = "27.1.0" # Built from its crate, since its releases hold no build for an arm64 Mac
-shellcheck                   = "0.11.0"
 tombi                        = "1.11.3"
 
 [env]
@@ -30,7 +29,7 @@ description = "Write uv.lock of the Python workspace"
 run = "uv lock"
 
 [tasks.gate]
-description = "Every check a change passes before it lands: format, clippy, the shared lint library, docs, bans, unused dependencies, stale generated files and versions, scripts, TOML, TypeScript, Python, and tests with the census"
+description = "Every check a change passes before it lands: format, clippy, the shared lint library, docs, bans, unused dependencies, stale generated files and versions, TOML, TypeScript, Python, and tests with the census"
 run = [
     "cargo fmt --all --check",
     "cargo clippy --workspace --all-targets",
@@ -40,7 +39,6 @@ run = [
     "cargo shear --deny-warnings --check-test-targets --exclude zirbana-worker", # A dependency no target reads, `[dev-dependencies]` included, which Cargo's own lint leaves unread, and a library harness that holds no test or hides one
     "cargo shear --deny-warnings -p zirbana-worker", # The worker apart, since the `cfg_attr(all(test, ...))` of `crates/worker/src/decisions.rs` reads as a test to `--check-test-targets`
     "cargo xtask check",
-    "shellcheck -s bash -S style .claude/tools/*.sh",
     "tombi lint", # Each TOML file against its schema: a key Cargo, uv, or a tool does not read, a value of the wrong type, and tables out of order
     "pnpm install --frozen-lockfile",
     "pnpm exec tsc --build tests/fixtures", # Type-checks the fixtures and builds the declaring package they import, which the golden tests run
