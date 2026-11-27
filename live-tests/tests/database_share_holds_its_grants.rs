@@ -110,7 +110,7 @@ struct Share {
 }
 
 const fn asked(share: &Share) -> Wanted<'_> {
-    Wanted { owner: &share.owner, spelling: share.spelling, extensions: &share.extensions, folder: share.folder.as_ref(), replicas: share.replicas, work: &[], senders: &[] }
+    Wanted { owner: &share.owner, spelling: share.spelling, extensions: &share.extensions, folder: share.folder.as_ref(), replicas: share.replicas, work: &[] }
 }
 
 async fn plan(instance: &Name, held: &zirbana_store::Instance, wanted: &[&Share]) -> Result<Vec<Step>, Unstarted> {

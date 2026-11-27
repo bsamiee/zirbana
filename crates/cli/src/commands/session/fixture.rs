@@ -150,7 +150,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
             let holds = if files.is_some() { Holds::Migrated } else { Holds::Login };
             let record = shared(&Record { instances: BTreeMap::from([(instance_name.clone(), server.clone())]) }, &instance_name, [(template.as_str(), holds)], UnwrapErr(SysRng));
             let kept = record.instances.get(&instance_name).ok_or_else(unkept)?;
-            let wanted = Wanted { owner: &owner, spelling: &template, extensions: &asked.extensions, folder: files.as_ref(), replicas: 1, work: &[], senders: &[] };
+            let wanted = Wanted { owner: &owner, spelling: &template, extensions: &asked.extensions, folder: files.as_ref(), replicas: 1, work: &[] };
             carried(&instance_name, kept, &planned(member, &instance_name, kept, &[wanted]).await?).await?;
             fixed(&instance_name, &server, Fixture::Template { database: &template }).await?;
         }

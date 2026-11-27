@@ -51,14 +51,14 @@ expression: members
   "zirbana-cli": {
     "dependencies": 38,
     "files": 12,
-    "lines": 2204,
-    "wide_lines": 106,
+    "lines": 2207,
+    "wide_lines": 103,
     "structs": 15,
     "enums": 10,
     "variants": 78,
     "traits": 0,
     "aliases": 0,
-    "functions": 52,
+    "functions": 54,
     "long_functions": 6,
     "long_files": 1,
     "public": 0
@@ -126,7 +126,7 @@ expression: members
   "zirbana-drivers": {
     "dependencies": 51,
     "files": 23,
-    "lines": 3946,
+    "lines": 3951,
     "wide_lines": 177,
     "structs": 25,
     "enums": 16,
@@ -156,14 +156,14 @@ expression: members
   "zirbana-live-tests": {
     "dependencies": 39,
     "files": 44,
-    "lines": 10089,
+    "lines": 10112,
     "wide_lines": 678,
     "structs": 50,
     "enums": 30,
     "variants": 217,
     "traits": 0,
     "aliases": 8,
-    "functions": 453,
+    "functions": 454,
     "long_functions": 23,
     "long_files": 5,
     "public": 1
@@ -171,14 +171,14 @@ expression: members
   "zirbana-planner": {
     "dependencies": 26,
     "files": 18,
-    "lines": 2917,
-    "wide_lines": 108,
+    "lines": 2929,
+    "wide_lines": 107,
     "structs": 37,
     "enums": 40,
     "variants": 198,
     "traits": 0,
     "aliases": 0,
-    "functions": 115,
+    "functions": 116,
     "long_functions": 5,
     "long_files": 1,
     "public": 253
@@ -201,8 +201,8 @@ expression: members
   "zirbana-resolver": {
     "dependencies": 5,
     "files": 7,
-    "lines": 684,
-    "wide_lines": 37,
+    "lines": 687,
+    "wide_lines": 36,
     "structs": 13,
     "enums": 4,
     "variants": 11,
@@ -231,14 +231,14 @@ expression: members
   "zirbana-tests": {
     "dependencies": 32,
     "files": 42,
-    "lines": 9247,
-    "wide_lines": 630,
+    "lines": 9253,
+    "wide_lines": 629,
     "structs": 10,
     "enums": 30,
     "variants": 124,
     "traits": 0,
     "aliases": 15,
-    "functions": 533,
+    "functions": 534,
     "long_functions": 3,
     "long_files": 4,
     "public": 0
@@ -261,7 +261,7 @@ expression: members
   "zirbana-worker": {
     "dependencies": 14,
     "files": 7,
-    "lines": 1382,
+    "lines": 1376,
     "wide_lines": 18,
     "structs": 19,
     "enums": 17,
@@ -271,7 +271,7 @@ expression: members
     "functions": 82,
     "long_functions": 1,
     "long_files": 0,
-    "public": 85
+    "public": 86
   },
   "zirbana-worker::tests": {
     "dependencies": 0,

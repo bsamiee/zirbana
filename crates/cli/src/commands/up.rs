@@ -22,7 +22,7 @@ use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Project, Steps, name, part, project, published};
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::share::{Wanted, mover, worked};
+use zirbana_planner::share::{Wanted, mover, senders, worked};
 use zirbana_resolver::{Instance, Keep, Resources, ShareKind, resolved, spelled};
 use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, files, ported, shared, updated};
 use zirbana_types::{Category, Generated, Name, Owner, Scope};
@@ -80,12 +80,12 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         return Err(EngineError::Unshared { owner, category: Category::Identity });
     }
     let work = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: _, queues, streams, senders } => worked(queues, streams, senders),
-        ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => (Vec::new(), Vec::new()),
+        ShareKind::Database { extensions: _, structure: _, queues, streams } => worked(queues, streams),
+        ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => Vec::new(),
     };
     let holding = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: Some(_), queues: _, streams: _, senders: _ } => Holds::Migrated,
-        ShareKind::Database { extensions: _, structure: None, queues: _, streams: _, senders: _ } | ShareKind::Prefix | ShareKind::Project => Holds::Login,
+        ShareKind::Database { extensions: _, structure: Some(_), queues: _, streams: _ } => Holds::Migrated,
+        ShareKind::Database { extensions: _, structure: None, queues: _, streams: _ } | ShareKind::Prefix | ShareKind::Project => Holds::Login,
         ShareKind::Bucket => Holds::Key,
     };
     let wanting = instances
@@ -94,8 +94,8 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             let instance = Name::try_new(zirbana_catalog::instance(*category, *member)).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
             let secrets = secrets(*category, *member).ok_or(DriverError::Unshared { member: *member })?;
             let asked = shares.iter().flat_map(|share| {
-                let (spelling, (rows, senders)) = (spelled(&share.owner, *category), work(&share.kind));
-                let logins = iter::chain((!rows.is_empty()).then(|| mover(&spelling)), senders).map(|role| (role, Holds::Login));
+                let (spelling, rows) = (spelled(&share.owner, *category), work(&share.kind));
+                let logins = iter::chain((!rows.is_empty()).then(|| mover(&spelling)), senders(&rows).into_iter().map(str::to_owned)).map(|role| (role, Holds::Login));
                 iter::once((spelling, holding(&share.kind))).chain(logins).collect::<Vec<_>>()
             });
             let asked = asked.collect();
@@ -159,19 +159,19 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         let spellings = stated.shares.iter().map(|share| spelled(&share.owner, stated.category)).collect::<Vec<_>>();
         let folders = stream::iter(&stated.shares)
             .map(async |share| match &share.kind {
-                ShareKind::Database { extensions: _, structure: Some(structure), queues: _, streams: _, senders: _ } => read(&structure.folder).await.map(Some),
-                ShareKind::Database { extensions: _, structure: None, queues: _, streams: _, senders: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => Ok(None),
+                ShareKind::Database { extensions: _, structure: Some(structure), queues: _, streams: _ } => read(&structure.folder).await.map(Some),
+                ShareKind::Database { extensions: _, structure: None, queues: _, streams: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => Ok(None),
             })
             .buffered(bound.get())
             .try_collect::<Vec<_>>()
             .await?;
         let works = stated.shares.iter().map(|share| work(&share.kind)).collect::<Vec<_>>();
-        let wanted = iter::zip(&stated.shares, iter::zip(&spellings, iter::zip(&folders, &works))).map(|(share, (spelling, (folder, (rows, senders))))| {
+        let wanted = iter::zip(&stated.shares, iter::zip(&spellings, iter::zip(&folders, &works))).map(|(share, (spelling, (folder, rows)))| {
             let extensions = match &share.kind {
-                ShareKind::Database { extensions, structure: _, queues: _, streams: _, senders: _ } => extensions,
+                ShareKind::Database { extensions, structure: _, queues: _, streams: _ } => extensions,
                 ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => &none,
             };
-            Wanted { owner: &share.owner, spelling, extensions, folder: folder.as_ref(), replicas: replicas(&share.owner), work: rows, senders }
+            Wanted { owner: &share.owner, spelling, extensions, folder: folder.as_ref(), replicas: replicas(&share.owner), work: rows }
         });
         let plan = planned(stated.placed, instance, stored, &wanted.collect::<Vec<_>>()).await?;
         carried(instance, stored, &plan).await?;

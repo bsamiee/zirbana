@@ -62,15 +62,7 @@ fn passed(ask: Ask, database: Option<Database>) -> Observed {
 
 fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     let stated = asks.iter().map(|ask| Ok((owner(ask.app)?, format!("{}_db", ask.app), names(ask.extensions), ask.folder.map(folder)))).collect::<Result<Vec<_>, Refusal>>()?;
-    let wanted = iter::zip(asks, &stated).map(|(ask, (owned, spelling, extensions, files))| Wanted {
-        owner: owned,
-        spelling,
-        extensions,
-        folder: files.as_ref(),
-        replicas: ask.replicas,
-        work: &[],
-        senders: &[],
-    });
+    let wanted = iter::zip(asks, &stated).map(|(ask, (owned, spelling, extensions, files))| Wanted { owner: owned, spelling, extensions, folder: files.as_ref(), replicas: ask.replicas, work: &[] });
     Ok(planned(&wanted.collect::<Vec<_>>(), &Server { free, shares: observed.into_iter().collect() }))
 }
 
@@ -246,17 +238,18 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
             | Step::Apply { database: _, files: _, hash: _ } => false,
         }
     }
-    let (extensions, files, sender) = (BTreeSet::new(), folder(&SAMPLE), ["media_transcoded".to_owned()]);
-    let jobs = |app: &str| [Row { name: format!("{app}_jobs"), stream: false, home: Home::Here(SignedDuration::from_hours(24)) }];
+    let (extensions, files) = (BTreeSet::new(), folder(&SAMPLE));
+    let home = Home::Here { retention: SignedDuration::from_hours(24), senders: BTreeSet::from(["media_transcoded".to_owned()]) };
+    let jobs = |app: &str| [Row { name: format!("{app}_jobs"), stream: false, home: home.clone() }];
     let (api, inbox) = (jobs("api"), jobs("inbox"));
     let [shop, portfolio, blog, api_owner, inbox_owner] = ["shop", "portfolio", "blog", "api", "inbox"].map(owner);
     let (shop, portfolio, blog, api_owner, inbox_owner) = (shop?, portfolio?, blog?, api_owner?, inbox_owner?);
     let wanted = [
-        Wanted { owner: &shop, spelling: "shop_db", extensions: &extensions, folder: None, replicas: 1, work: &[], senders: &[] },
-        Wanted { owner: &portfolio, spelling: "portfolio_db", extensions: &extensions, folder: Some(&files), replicas: 1, work: &[], senders: &[] },
-        Wanted { owner: &blog, spelling: "blog_db", extensions: &extensions, folder: None, replicas: 1, work: &[], senders: &[] },
-        Wanted { owner: &api_owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &api, senders: &sender },
-        Wanted { owner: &inbox_owner, spelling: "inbox_db", extensions: &extensions, folder: None, replicas: 1, work: &inbox, senders: &sender },
+        Wanted { owner: &shop, spelling: "shop_db", extensions: &extensions, folder: None, replicas: 1, work: &[] },
+        Wanted { owner: &portfolio, spelling: "portfolio_db", extensions: &extensions, folder: Some(&files), replicas: 1, work: &[] },
+        Wanted { owner: &blog, spelling: "blog_db", extensions: &extensions, folder: None, replicas: 1, work: &[] },
+        Wanted { owner: &api_owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &api },
+        Wanted { owner: &inbox_owner, spelling: "inbox_db", extensions: &extensions, folder: None, replicas: 1, work: &inbox },
     ];
     let observed = [
         ("shop_db", seen(&[("shop_db", Login::Retired), ("shop_db_owner", Login::Passed), ("shop_db_mover", Login::Refused)], None)),

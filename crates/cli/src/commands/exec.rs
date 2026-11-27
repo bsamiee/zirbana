@@ -39,6 +39,13 @@ use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, EngineError> {
+    const fn admitting(work: &Work) -> Option<&BTreeSet<Owner>> {
+        match &work.home {
+            Home::Here { retention: _, senders } => Some(senders),
+            Home::There(_) => None,
+        }
+    }
+    fn named<'queues>(queues: &'queues BTreeSet<Work>, name: &Owner) -> Option<&'queues Work> { queues.iter().find(|work| work.name == *name) }
     async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, EngineError>
     where W: AsyncWrite + Unpin {
         let mut buffer = Vec::with_capacity(8192);
@@ -84,25 +91,21 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
         Owner::Backend { name: _ } => false,
     };
     let reached = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: _, queues: _, streams: _, senders } => senders.iter().any(own),
+        ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => queues.iter().filter_map(admitting).flatten().any(own),
         ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => false,
     };
     let needed = instances.into_iter().filter(|instance| instance.shares.iter().any(|share| own(&share.owner) || reached(&share.kind))).collect::<Vec<_>>();
     let databases = needed.iter().flat_map(|instance| instance.shares.iter()).filter_map(|share| match &share.kind {
-        ShareKind::Database { extensions: _, structure: _, queues, streams: _, senders } => Some((&share.owner, queues, senders)),
+        ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => Some((&share.owner, queues)),
         ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
     });
     let databases = databases.collect::<Vec<_>>();
-    let here = |home: &Home| match home {
-        Home::Here(_) => true,
-        Home::There(_) => false,
-    };
     let homed = |sender: &Owner, name: &Owner| {
-        let holds = |queues: &BTreeSet<Work>, homed: bool| queues.iter().any(|work| work.name == *name && here(&work.home) == homed);
-        let sending = databases.iter().find(|(owner, queues, _)| own(owner) && holds(queues, false));
-        let (database, role) = match (sending, databases.iter().find(|(_, queues, _)| holds(queues, true))) {
-            (None, Some((database, _, senders))) if senders.contains(sender) => (*database, sender),
-            (Some((database, _, _)), _) | (None, Some((database, _, _))) => (*database, *database),
+        let sending = databases.iter().find(|(owner, queues)| own(owner) && named(queues, name).is_some_and(|work| admitting(work).is_none()));
+        let home = databases.iter().find_map(|(database, queues)| named(queues, name).and_then(admitting).map(|senders| (database, senders)));
+        let (database, role) = match (sending, home) {
+            (None, Some((database, senders))) if senders.contains(sender) => (*database, sender),
+            (Some((database, _)), _) | (None, Some((database, _))) => (*database, *database),
             (None, None) => return None,
         };
         Some((spelled(database, Category::RelationalDatabase), spelled(role, Category::RelationalDatabase), spelled(name, Category::Queue)))

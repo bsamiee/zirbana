@@ -174,8 +174,9 @@ async fn crashed(source: &PgPool, home: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-const UPLOADS: Home<'static> = Home { name: "uploads", stream: false, retention: Duration::from_hours(168) };
-const TRANSCODED: Home<'static> = Home { name: "transcoded", stream: false, retention: Duration::from_hours(168) };
+const UPLOADS: Home<'static> = Home { name: "uploads", stream: false, retention: Duration::from_hours(168), senders: &[] };
+const TRANSCODED: Home<'static> = Home { name: "transcoded", stream: false, retention: Duration::from_hours(168), senders: &[] };
+const ACTIVITY: Home<'static> = Home { name: "activity", stream: true, retention: Duration::from_hours(168), senders: &[] };
 
 async fn pair(server: &Served, case: u8) -> Result<(PgPool, PgPool), WorkerError> {
     let api = server.database(&format!("api{case}"), &[TRANSCODED], &[("uploads", "media")]).await?;
@@ -545,7 +546,7 @@ async fn store_cancels_at_a_timeout_and_a_shutdown_releases_what_runs_at_its_gra
 async fn sends_made_at_once_share_one_statement_and_a_refused_one_fails_alone() -> Result<(), Failed> {
     const GATHERED: usize = 50;
     let (ids, transactions, alone) = on("gathered", async |server| {
-        let pool = server.database("gathered", &[UPLOADS, Home { name: "activity", stream: true, retention: Duration::from_hours(168) }], &[]).await?;
+        let pool = server.database("gathered", &[UPLOADS, ACTIVITY], &[]).await?;
         let sends = Sender::new(pool.clone())?;
         let messages = (0..GATHERED).map(|index| decoded::<Message>(&format!(r#"{{"payload":{{"n":{index}}}}}"#))).collect::<Result<Vec<_>, _>>()?;
         let mut ids = BTreeSet::new();
@@ -568,22 +569,44 @@ async fn sends_made_at_once_share_one_statement_and_a_refused_one_fails_alone() 
 }
 
 #[tokio::test]
-async fn sender_role_with_no_table_grant_sends_and_emits_through_the_schema_alone() -> Result<(), Failed> {
+async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other() -> Result<(), Failed> {
     let sent = on("sender", async |server| {
-        let owner = server.database("sending", &[UPLOADS], &[("transcoded", "api")]).await?;
+        let admitting = Home { name: "uploads", stream: false, retention: Duration::from_hours(168), senders: &["sender"] };
+        let owner = server.database("sending", &[admitting, Home { name: "private", ..TRANSCODED }], &[("transcoded", "api")]).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE sender LOGIN PASSWORD '{PASSWORD}'; GRANT USAGE ON SCHEMA zirbana TO sender"))).execute(&owner).await?;
         let sender = server.pool("sender", "sending").await?;
         let sends = Sender::new(sender.clone())?;
         sends.send("uploads", decoded(r#"{"payload":{"n":1}}"#)?).await?;
-        sends.send("transcoded", decoded(r#"{"payload":{"n":2}}"#)?).await?;
         let emitted = code(sqlx::query("SELECT zirbana.emit('uploads', 'approved:1', '{}')").execute(&sender).await)?;
+        let private = code(sqlx::query("SELECT zirbana.send('private', '{}')").execute(&sender).await)?;
+        let elsewhere = code(sqlx::query("SELECT zirbana.send('transcoded', '{}')").execute(&sender).await)?;
+        let raised = code(sqlx::query("SELECT zirbana.emit('private', 'approved:1', '{}')").execute(&sender).await)?;
         let read = code(sqlx::query("SELECT count(*) FROM zirbana.job").execute(&sender).await)?;
         let held =
             sqlx::query_as::<_, (i64, i64, i64)>("SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.outbox), (SELECT count(*) FROM zirbana.event)").fetch_one(&owner).await?;
-        Ok((emitted, held, read))
+        Ok(((emitted, held, read), (private, elsewhere, raised)))
     })
     .await?;
-    assert_eq!(sent, (None, (1, 1, 1), Some("42501".to_owned())), "a sender role granted the schema alone sends and emits, reading no table of it");
+    let refused = Some("42501".to_owned());
+    assert_eq!(sent.0, (None, (1, 0, 1), refused.clone()), "a role the row of `uploads` admits sends and emits there, reading no table");
+    assert_eq!(sent.1, (refused.clone(), refused.clone(), refused), "no other queue takes its send or its emission");
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_of_compressible_messages_takes_no_more_bytes_than_work_mem_allows() -> Result<(), Failed> {
+    let taken = on("compressible", async |server| {
+        const PASS: &str = "SELECT json_array_length(t->'rows'), octet_length(t::text), pg_size_bytes(current_setting('work_mem')) \
+             FROM (SELECT zirbana.take($1::json) AS t) s";
+        let (api, media) = pair(server, 9).await?;
+        sqlx::query("SELECT count(zirbana.send('uploads', to_json(repeat('a', 100000)))) FROM generate_series(1, 200)").execute(&api).await?;
+        let homed = sqlx::query_scalar::<_, String>("SELECT zirbana.homed()::text").fetch_one(&media).await?;
+        Ok(sqlx::query_as::<_, (i32, i32, i64)>(PASS).bind(homed).fetch_one(&api).await?)
+    })
+    .await?;
+    let (rows, bytes, budget) = taken;
+    assert!((1..200).contains(&rows), "a pass of 100 KB messages of one repeated character stops before all 200, taking {rows}");
+    assert!(i64::from(bytes) <= budget + 4096, "a pass's {bytes} bytes stay within the {budget} bytes of `work_mem` and one envelope");
     Ok(())
 }
 
@@ -723,8 +746,7 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_homed_elsewhere_is_r
 
 async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, (Option<String>, usize, i32, i64)) -> Result<T, Failed>) -> Result<T, Failed> {
     on(case, async |server| {
-        let activity = Home { name: "activity", stream: true, retention: Duration::from_hours(168) };
-        let events = server.database("events", &[activity], &[]).await?;
+        let events = server.database("events", &[ACTIVITY], &[]).await?;
         let api = server.database("api", &[], &[("activity", "events")]).await?;
         sqlx::query("UPDATE zirbana.queue SET stream = true WHERE name = 'activity'").execute(&api).await?;
         sqlx::query("UPDATE zirbana.head SET width = 10").execute(&events).await?;
@@ -808,7 +830,7 @@ async fn partition_detaches_while_a_group_reads_it_refusing_no_read_and_dropping
 #[tokio::test]
 async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_not_finished() -> Result<(), Failed> {
     let swept = on("retention", async |server| {
-        let jobs = server.database("jobs", &[Home { name: "uploads", stream: false, retention: Duration::from_secs(1) }], &[]).await?;
+        let jobs = server.database("jobs", &[Home { name: "uploads", stream: false, retention: Duration::from_secs(1), senders: &[] }], &[]).await?;
         sqlx::query("SELECT zirbana.send('uploads', '{\"n\":1}'), zirbana.send('uploads', '{\"n\":2}')").execute(&jobs).await?;
         for _ in 0..2 {
             let (id, delivery) = leased(&jobs, "uploads", "1 min").await?;

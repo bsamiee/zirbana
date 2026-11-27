@@ -40,11 +40,13 @@ fn of(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id 
 #[test]
 fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> Result<(), Failure> {
     fn named(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
-    fn here(name: Owner, retention: &str) -> Result<Work, Refusal> { Ok(Work { name, home: Home::Here(retention.parse()?) }) }
+    fn here<const S: usize>(name: Owner, retention: &str, senders: [Owner; S]) -> Result<Work, Refusal> {
+        Ok(Work { name, home: Home::Here { retention: retention.parse()?, senders: senders.into() } })
+    }
     fn there(name: Owner, receiver: &str) -> Result<Work, Refusal> { Ok(Work { name, home: Home::There(Id { name: Name::try_new(receiver)? }) }) }
-    fn database<const Q: usize, const T: usize, const S: usize>(owner: Owner, queues: [Result<Work, Refusal>; Q], streams: [Result<Work, Refusal>; T], senders: [Owner; S]) -> Result<Share, Refusal> {
+    fn database<const Q: usize, const T: usize>(owner: Owner, queues: [Result<Work, Refusal>; Q], streams: [Result<Work, Refusal>; T]) -> Result<Share, Refusal> {
         let (queues, streams) = (queues.into_iter().collect::<Result<_, _>>()?, streams.into_iter().collect::<Result<_, _>>()?);
-        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, senders: senders.into() } })
+        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams } })
     }
     let text = document(&[
         (
@@ -66,13 +68,13 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
         ("notify", r#"{"invoices":{"queue":{"name":"invoices"}}}"#),
     ]);
     let want = BTreeSet::from([
-        database(of("api", "db")?, [here(named("transcoded")?, "1d"), there(named("uploads")?, "media")], [there(of("api", "events")?, "api")], [of("media", "transcoded")?])?,
-        database(of("api", "events")?, [], [here(of("api", "events")?, "5d")], [])?,
-        database(of("media", "uploads")?, [here(named("uploads")?, "3d")], [], [])?,
-        database(of("media", "jobs")?, [here(of("media", "jobs")?, "2d")], [], [])?,
-        database(of("billing", "ledger")?, [here(named("invoices")?, "7d"), there(of("billing", "imports")?, "billing")], [], [of("notify", "invoices")?])?,
-        database(of("billing", "warehouse")?, [there(named("invoices")?, "billing"), here(of("billing", "imports")?, "9d")], [], [])?,
-        database(of("shop", "db")?, [there(named("invoices")?, "billing")], [], [])?,
+        database(of("api", "db")?, [here(named("transcoded")?, "1d", [of("media", "transcoded")?]), there(named("uploads")?, "media")], [there(of("api", "events")?, "api")])?,
+        database(of("api", "events")?, [], [here(of("api", "events")?, "5d", [])])?,
+        database(of("media", "uploads")?, [here(named("uploads")?, "3d", [])], [])?,
+        database(of("media", "jobs")?, [here(of("media", "jobs")?, "2d", [])], [])?,
+        database(of("billing", "ledger")?, [here(named("invoices")?, "7d", [of("notify", "invoices")?]), there(of("billing", "imports")?, "billing")], [])?,
+        database(of("billing", "warehouse")?, [there(named("invoices")?, "billing"), here(of("billing", "imports")?, "9d", [])], [])?,
+        database(of("shop", "db")?, [there(named("invoices")?, "billing")], [])?,
     ]);
     let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;
     let got = instances.into_iter().map(|Instance { category, shares, placed }| (category, placed, shares.into_iter().collect::<BTreeSet<_>>())).collect::<Vec<_>>();

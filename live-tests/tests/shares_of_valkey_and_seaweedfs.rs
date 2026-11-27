@@ -132,7 +132,7 @@ impl Case<'_> {
 
     async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<Steps, Unstarted> {
         let (owner, none) = (Owner::App { app: "app:portfolio".parse()?, key: "share".parse()? }, BTreeSet::new());
-        let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None, replicas: 1, work: &[], senders: &[] }).collect::<Vec<_>>();
+        let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None, replicas: 1, work: &[] }).collect::<Vec<_>>();
         Ok(planned(self.member, &self.instance, held, &wanted).await?)
     }
 

@@ -12,18 +12,22 @@ const ALONE: Bound = Bound { connections: 6, temp: 1_048_576 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn transcoded<const S: usize>(hours: i64, senders: [&str; S]) -> Row {
+    Row { name: "transcoded".to_owned(), stream: false, home: Home::Here { retention: SignedDuration::from_hours(hours), senders: senders.map(str::to_owned).into() } }
+}
+
 fn rows() -> [Row; 3] {
     [
         Row { name: "api_events".to_owned(), stream: true, home: Home::There { receiver: "api".to_owned() } },
-        Row { name: "transcoded".to_owned(), stream: false, home: Home::Here(SignedDuration::from_hours(24)) },
+        transcoded(24, ["media_transcoded"]),
         Row { name: "uploads".to_owned(), stream: false, home: Home::There { receiver: "media".to_owned() } },
     ]
 }
 
 fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     const FREE: u64 = 12_884_901_889;
-    let (owner, extensions, work, senders) = (Owner::App { app: Id { name: Name::try_new("api")? }, key: "db".parse()? }, BTreeSet::new(), rows(), ["media_transcoded".to_owned()]);
-    let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, senders: &senders }];
+    let (owner, extensions, work) = (Owner::App { app: Id { name: Name::try_new("api")? }, key: "db".parse()? }, BTreeSet::new(), rows());
+    let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work }];
     Ok(planned(&wanted, &Server { free: FREE, shares }))
 }
 
@@ -54,9 +58,16 @@ fn a_fresh_database_naming_queues_takes_its_mover_its_schema_its_rows_and_its_gr
 #[case::retention_edited(
     |work: &mut Work| {
         work.rows.retain(|row| row.name != "transcoded");
-        work.rows.insert(Row { name: "transcoded".to_owned(), stream: false, home: Home::Here(SignedDuration::from_hours(48)) });
+        work.rows.insert(transcoded(48, ["media_transcoded"]));
     },
-    vec![Step::Queue { database: "api_db".to_owned(), row: Row { name: "transcoded".to_owned(), stream: false, home: Home::Here(SignedDuration::from_hours(24)) } }]
+    vec![Step::Queue { database: "api_db".to_owned(), row: transcoded(24, ["media_transcoded"]) }]
+)]
+#[case::row_admitting_no_sender(
+    |work: &mut Work| {
+        work.rows.retain(|row| row.name != "transcoded");
+        work.rows.insert(transcoded(24, []));
+    },
+    vec![Step::Queue { database: "api_db".to_owned(), row: transcoded(24, ["media_transcoded"]) }]
 )]
 #[case::use_revoked(|work: &mut Work| work.used = false, vec![Step::Use { database: "api_db".to_owned(), role: "api_db".to_owned() }])]
 #[case::sender_revoked(|work: &mut Work| work.senders.clear(), vec![Step::Send { database: "api_db".to_owned(), role: "media_transcoded".to_owned() }])]
@@ -76,16 +87,14 @@ fn a_piece_of_the_work_schema_left_out_takes_its_step_alone(#[case] edit: fn(&mu
 
 #[test]
 fn work_is_spelled_as_its_database_holds_it() -> Result<(), Refusal> {
-    let queue = zirbana_resolver::Work { name: Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "uploadQueue".parse()? }, home: zirbana_resolver::Home::Here("7d".parse()?) };
+    let sender = Owner::App { app: Id { name: Name::try_new("shop")? }, key: "uploadQueue".parse()? };
+    let home = zirbana_resolver::Home::Here { retention: "7d".parse()?, senders: BTreeSet::from([sender]) };
+    let queue = zirbana_resolver::Work { name: Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "uploadQueue".parse()? }, home };
     let stream = zirbana_resolver::Work { name: Owner::Backend { name: Name::try_new("events")? }, home: zirbana_resolver::Home::There(Id { name: Name::try_new("media")? }) };
-    let sender = Owner::App { app: Id { name: Name::try_new("shop")? }, key: "jobs".parse()? };
-    let want = (
-        vec![
-            Row { name: "portfolio_uploadqueue".to_owned(), stream: false, home: Home::Here(SignedDuration::from_hours(168)) },
-            Row { name: "events".to_owned(), stream: true, home: Home::There { receiver: "media".to_owned() } },
-        ],
-        vec!["shop_jobs".to_owned()],
-    );
-    assert_eq!(worked(&BTreeSet::from([queue]), &BTreeSet::from([stream]), &BTreeSet::from([sender])), want, "a queue of `portfolio.uploadQueue`, a stream of `events`, and a sender `shop.jobs`");
+    let want = vec![
+        Row { name: "portfolio_uploadqueue".to_owned(), stream: false, home: Home::Here { retention: SignedDuration::from_hours(168), senders: BTreeSet::from(["shop_uploadqueue".to_owned()]) } },
+        Row { name: "events".to_owned(), stream: true, home: Home::There { receiver: "media".to_owned() } },
+    ];
+    assert_eq!(worked(&BTreeSet::from([queue]), &BTreeSet::from([stream])), want, "a queue of `portfolio.uploadQueue` admitting `shop.uploadQueue`, and a stream of `events`");
     Ok(())
 }

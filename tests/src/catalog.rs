@@ -56,13 +56,15 @@ fn holding(share: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<
     let (streams, queues) = rows.into_iter().partition::<Vec<_>, _>(|(stream, _)| *stream);
     let set = |split: Vec<(bool, Work)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
     let kind = match kind {
-        ShareKind::Database { extensions, structure, queues: _, streams: _, senders } => ShareKind::Database { extensions, structure, queues: set(queues), streams: set(streams), senders },
+        ShareKind::Database { extensions, structure, queues: _, streams: _ } => ShareKind::Database { extensions, structure, queues: set(queues), streams: set(streams) },
         other @ (ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project) => other,
     };
     Ok(Share { owner, kind })
 }
 
-fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::Here("7d".parse::<Duration>()?) })) }
+fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Refusal> {
+    Ok((stream, Work { name: name?, home: Home::Here { retention: "7d".parse::<Duration>()?, senders: BTreeSet::new() } }))
+}
 
 fn sent(name: Result<Owner, Refusal>, stream: bool, receiver: &str) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::There(Id { name: Name::try_new(receiver)? }) })) }
 
@@ -392,7 +394,7 @@ fn placed(need: &Need, app: &str, key: &str, databases: bool, receives: bool) ->
 fn unworked(resources: Resources) -> Resources {
     let unworked = |Share { owner, kind }: Share| {
         let kind = match kind {
-            ShareKind::Database { extensions, structure, queues: _, streams: _, senders: _ } => ShareKind::Database { extensions, structure, .. },
+            ShareKind::Database { extensions, structure, queues: _, streams: _ } => ShareKind::Database { extensions, structure, .. },
             other @ (ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project) => other,
         };
         Share { owner, kind }

@@ -19,7 +19,7 @@ use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana_catalog::{Member, WORK, WORK_VERSION, ports};
 use zirbana_planner::PlanError;
-use zirbana_planner::share::{Bound, Database, Home, IDLE, Login, Observed, Row, Server, Step, Wanted, Work, migrator, mover, sql};
+use zirbana_planner::share::{Bound, Database, Home, IDLE, Login, Observed, Row, Server, Step, Wanted, Work, migrator, mover, senders, sql};
 use zirbana_types::{Generated, Name};
 
 use super::{Instance, TIMEOUT};
@@ -104,22 +104,25 @@ pub(super) async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>]) -> R
              ARRAY(SELECT r.rolname::text FROM pg_roles r WHERE NOT r.rolsuper AND has_database_privilege(r.oid, current_database(), 'CONNECT') \
              AND has_schema_privilege(r.oid, 'zirbana', 'USAGE') AND has_function_privilege(r.oid, to_regproc('zirbana.send'), 'EXECUTE') \
              AND has_function_privilege(r.oid, to_regproc('zirbana.emit'), 'EXECUTE'))";
-        const ROWS: &str = "SELECT name, stream, receiver, (extract(epoch FROM retention) * 1000000)::bigint FROM zirbana.queue";
+        const ROWS: &str = "SELECT name, stream, receiver, (extract(epoch FROM retention) * 1000000)::bigint, senders FROM zirbana.queue";
         let within = refused(SUPERUSER, spelling);
         let mut connection = connected(address.server, SUPERUSER, address.password, spelling).await?.map_err(&within)?;
         let idle = format!("idle_in_transaction_session_timeout={IDLE}");
         let query = sqlx::query_as::<_, (String, Option<String>, bool, bool, Option<i32>, Option<i32>, bool, bool, Vec<String>, bool, bool)>(DATABASE).bind(migrator(spelling)).bind(idle);
         let (owner, comment, public, connects, connections, temp, idled, related, extensions, defaulted, installed) = query.fetch_one(&mut connection).await.map_err(&within)?;
         let work = if installed {
-            let (version, used, senders) = sqlx::query_as::<_, (i32, bool, Vec<String>)>(USED).fetch_one(&mut connection).await.map_err(&within)?;
+            let (version, used, granted) = sqlx::query_as::<_, (i32, bool, Vec<String>)>(USED).fetch_one(&mut connection).await.map_err(&within)?;
             (version == WORK_VERSION).ok_or_else(|| DriverError::Version { database: spelling.to_owned(), installed: version })?;
-            let rows = sqlx::query_as::<_, (String, bool, Option<String>, i64)>(ROWS).fetch_all(&mut connection).await.map_err(&within)?;
-            let rows = rows.into_iter().map(|(name, stream, receiver, micros)| Row {
-                name,
-                stream,
-                home: receiver.map_or_else(|| Home::Here(SignedDuration::from_micros(micros)), |app| Home::There { receiver: app }),
+            let rows = sqlx::query_as::<_, (String, bool, Option<String>, i64, Vec<String>)>(ROWS).fetch_all(&mut connection).await.map_err(&within)?;
+            let rows = rows.into_iter().map(|(name, stream, receiver, micros, senders)| {
+                let retention = SignedDuration::from_micros(micros);
+                let home = match receiver {
+                    Some(app) => Home::There { receiver: app },
+                    None => Home::Here { retention, senders: senders.into_iter().collect() },
+                };
+                Row { name, stream, home }
             });
-            Some(Work { rows: rows.collect(), used, senders: senders.into_iter().collect() })
+            Some(Work { rows: rows.collect(), used, senders: granted.into_iter().collect() })
         } else {
             None
         };
@@ -136,12 +139,12 @@ pub(super) async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>]) -> R
     }
     let address = Address::new(instance).ok()?;
     let asked = wanted.iter().map(|share| share.spelling).collect::<BTreeSet<_>>();
-    let senders = &wanted.iter().flat_map(|share| share.senders).map(String::as_str).collect::<BTreeSet<_>>() - &asked;
+    let admitted = &wanted.iter().flat_map(|share| senders(share.work)).collect::<BTreeSet<_>>() - &asked;
     let spellings = instance.spellings(wanted);
     let movers = spellings.iter().map(|spelling| mover(spelling)).collect::<BTreeSet<_>>();
-    let databases = spellings.iter().copied().filter(|spelling| !movers.contains(*spelling) && !senders.contains(spelling)).collect::<Vec<_>>();
+    let databases = spellings.iter().copied().filter(|spelling| !movers.contains(*spelling) && !admitted.contains(spelling)).collect::<Vec<_>>();
     let owned = databases.iter().map(|&database| (database, vec![database.to_owned(), migrator(database), mover(database)]));
-    let entries = iter::chain(owned, senders.iter().map(|&sender| (sender, vec![sender.to_owned()]))).collect::<Vec<_>>();
+    let entries = iter::chain(owned, admitted.iter().map(|&sender| (sender, vec![sender.to_owned()]))).collect::<Vec<_>>();
     let names = entries.iter().flat_map(|(_, roles)| roles).map(String::as_str).collect::<Vec<_>>();
     let administered = refused(SUPERUSER, SUPERUSER);
     let mut admin = connected(address.server, SUPERUSER, address.password, SUPERUSER).await?.map_err(&administered)?;
@@ -203,8 +206,10 @@ pub(super) async fn carried(instance: &Instance<'_>, steps: &[Step]) -> Result<(
                 let grant = format("SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(role);
                 kept(role).map(|password| Session::Install { database, role, password, grant })
             }
-            Step::Queue { database, row: Row { name, stream, home: Home::Here(retention) } } => {
-                let homed = sqlx::query::<Postgres>("SELECT zirbana.home($1, $2, $3)").bind(name).bind(*stream).bind(retention.unsigned_abs());
+            Step::Queue { database, row: Row { name, stream, home: Home::Here { retention, senders } } } => {
+                const HOME: &str = "SELECT zirbana.home($1, $2, $3, $4)";
+                let senders = senders.iter().map(String::as_str).collect::<Vec<_>>();
+                let homed = sqlx::query::<Postgres>(HOME).bind(name).bind(*stream).bind(retention.unsigned_abs()).bind(senders);
                 Validated::Good(Session::Row { database, statement: homed })
             }
             Step::Queue { database, row: Row { name, stream, home: Home::There { receiver } } } => {

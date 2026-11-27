@@ -1831,7 +1831,7 @@ Schema's version is stated once, in `postgres.version` beside that script:
 - Each installer sets `zirbana.version` to it by `set_config` for the install's transaction, before the script runs
 - Script writes `zirbana.self`'s version from `current_setting('zirbana.version')`, so an installer that sets none fails the install
 
-Engines install it in every PostgreSQL database of every app that names a queue or a stream, and in each stream's database. In a program with no backend, the worker library's `install` installs it, given each home's name, whether it is a stream, and its retention.
+Engines install it in every PostgreSQL database of every app that names a queue or a stream, and in each stream's database. In a program with no backend, the worker library's `install` installs it, given each home's name, whether it is a stream, its retention, and the roles it admits.
 
 Installing a database:
 1. Engines grant the database's mover `CONNECT, CREATE`
@@ -1839,7 +1839,7 @@ Installing a database:
 3. Databases holding another version of the schema are refused by `DriverError::Version`, naming the version held
 4. Engines revoke `EXECUTE` of `PUBLIC` on the schema's functions
 5. Runtime roles of the database's name take `USAGE` and every right on the schema's tables, sequences, and functions
-6. Each database takes one `zirbana.queue` row per queue and stream its app names, through `zirbana.home` where it is the home
+6. Each database takes one `zirbana.queue` row per queue and stream its app names, through `zirbana.home` where it is the home, a home row listing each sender role it admits
 7. Rows of a queue homed elsewhere name the home's app as `receiver`, and a stream's database holds the stream's home row
 
 Relations of the schema:
@@ -1847,7 +1847,7 @@ Relations of the schema:
 | [INDEX] | [RELATION]         | [HOLDS]                                                                                    |
 | :-----: | :----------------- | :----------------------------------------------------------------------------------------- |
 |  [01]   | `zirbana.self`     | One row: schema version, database's origin id, restore window, last lift and its writers   |
-|  [02]   | `zirbana.queue`    | Per queue or stream: home or not, stream or not, receiver, retention, home's window, floor |
+|  [02]   | `zirbana.queue`    | Per queue: home or not, stream or not, receiver, retention, home's window, floor, senders  |
 |  [03]   | `zirbana.job`      | Jobs of every queue homed in the database, state `waiting`, `done`, or `dead`              |
 |  [04]   | `zirbana.outbox`   | Sends and emissions bound for another home, ordered by a sequence, with digests            |
 |  [05]   | `zirbana.received` | Receipt per admitted id: origin, digest, job, disposition, acceptance number               |
@@ -1876,6 +1876,7 @@ Errors the schema raises, each inside its caller's transaction, aborting that tr
 |  [06]   | `22004` | Wait stating no timeout                                                                                  |
 |  [07]   | `23514` | Headers that are no object of text values                                                                |
 |  [08]   | `42P01` | `zirbana.dropped` naming a table that is no log table of its stream                                      |
+|  [09]   | `42501` | Send or emission by a role with no table right of the schema and absent from the name's home row         |
 
 ### [10.4]-[ROLES]
 
@@ -1884,6 +1885,7 @@ Each grant is made per database, never by default privileges, which would grant 
 - Movers own the schema, since attaching a partition needs ownership
 - Senders holding no PostgreSQL request hold a login role spelled from their own owner text, 63 bytes at most
 - Such a sender's role takes `CONNECT` on the home, `USAGE` of schema `zirbana`, and `EXECUTE` of `zirbana.send` and `zirbana.emit` alone
+- Such a role sends and emits only to the queues whose home row lists it, and every other queue of that home refuses it
 - Receivers and senders holding a database take no role of their own, and their runtime role serves
 - Relays hold a role in each app's database that leases and completes that app's integration queues alone
 - `zirbana.send` and `zirbana.emit` run as their owner with `search_path` fixed to `pg_catalog, pg_temp`, so a role with no table right sends
@@ -1963,9 +1965,10 @@ One mover runs per environment: the worker core's own program, as a derived proc
 Each transfer takes a source's unacknowledged outbox rows bound for one home by a read holding no lock, then admits them in one transaction of the home. Admission locks the home's high-water row, looks each id's receipt up first, and makes a job, a merge, an intake entry, or an event only for an id holding none. It then inserts that id's receipt once with its disposition and the home's acceptance number, and raises the home's high-water in that transaction. Sources then mark each row acknowledged with its acceptance number. Ids met again answer `duplicate`, or `conflict` where the digest differs.
 
 Passes:
-- Each pass of the mover carries the rows whose stored size fits its session's `work_mem`, and at least one
+- Each take carries the rows whose JSON, as it returns them, fits its session's `work_mem`, and at least one
+- Intake moves, retention deletes, and the analytical read carry the rows whose stored size fits it, since their rows stay in the server
+- Stored size counts a compressed message at its compressed bytes, so a message of one repeated character stores far fewer bytes than a take returns
 - `work_mem` bounds sorts and hashes alone, and a pass builds its rows into one value, so the pass applies that bound itself
-- Takes, intake moves, retention deletes, and the analytical read are each such a pass
 - Admission raises the home's high-water once per pass
 - Each pass over a database calls `zirbana.lift()` once
 

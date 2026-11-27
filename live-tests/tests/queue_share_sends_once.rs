@@ -22,7 +22,7 @@ use zirbana_drivers::share::{Steps, carried, planned};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Project, network, part, project, published};
-use zirbana_planner::share::{Row, Step, Wanted, mover, worked};
+use zirbana_planner::share::{Row, Step, Wanted, mover, senders, worked};
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Name, Os, Refusal};
@@ -85,7 +85,6 @@ struct Database {
     share: Share,
     spelling: String,
     rows: Vec<Row>,
-    senders: Vec<String>,
 }
 
 struct Started {
@@ -106,10 +105,10 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let Resources { containers: _, daemons: _, instances } = resolved(&document, SYSTEM).map_err(Unstarted::Refused)?;
         let shares = instances.into_iter().flat_map(|Instance { category: _, shares, placed: _ }| shares);
         let databases = shares.filter_map(|share| match &share.kind {
-            ShareKind::Database { extensions: _, structure: _, queues, streams, senders } => {
-                let (rows, senders) = worked(queues, streams, senders);
+            ShareKind::Database { extensions: _, structure: _, queues, streams } => {
+                let rows = worked(queues, streams);
                 let spelling = spelled(&share.owner, Category::RelationalDatabase);
-                Some(Database { share, spelling, rows, senders })
+                Some(Database { share, spelling, rows })
             }
             ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
         });
@@ -168,7 +167,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     let databases = databases(TEXT)?;
     let asks = databases.iter().flat_map(|database| {
         let moving = (!database.rows.is_empty()).then(|| mover(&database.spelling));
-        iter::once(database.spelling.clone()).chain(moving).chain(database.senders.iter().cloned())
+        iter::once(database.spelling.clone()).chain(moving).chain(senders(&database.rows).into_iter().map(str::to_owned))
     });
     let case = begun("zirbana-trial-front-06-s9-sends", asks.collect()).await?;
     let outcome = async {
@@ -177,7 +176,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let none = BTreeSet::new();
         let wanted = databases
             .iter()
-            .map(|database| Wanted { owner: &database.share.owner, spelling: &database.spelling, extensions: &none, folder: None, replicas: 1, work: &database.rows, senders: &database.senders })
+            .map(|database| Wanted { owner: &database.share.owner, spelling: &database.spelling, extensions: &none, folder: None, replicas: 1, work: &database.rows })
             .collect::<Vec<_>>();
         let first = planned(Member::Postgres, &instance, held, &wanted).await?;
         carried(&instance, held, &first).await?;
@@ -211,6 +210,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         while let Some(message) = sqlx::query_scalar::<_, String>(lease).fetch_optional(&mut media).await? {
             messages.push(message);
         }
+        let admitted = sqlx::query_scalar::<_, Vec<String>>("SELECT senders FROM zirbana.queue WHERE name = 'uploads'").fetch_one(&mut media).await?;
         media.close().await?;
         let mut events = login(&case.record, "api_events", "api_events").await?;
         let entries = sqlx::query_scalar::<_, String>("SELECT payload::text FROM zirbana.log").fetch_all(&mut events).await?;
@@ -221,11 +221,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         for pool in [source, home, log] {
             pool.close().await;
         }
-        Ok::<_, Unstarted>((first, second, (sent, read, keyed), (moved, again, retaken, logged), messages, entries, rows))
+        Ok::<_, Unstarted>((first, second, (sent, read, keyed), (moved, again, retaken, logged), (messages, admitted), entries, rows))
     }
     .await;
     let swept = cleared(&case.docker, &case.backend).await;
-    let (first, second, notified, transfers, messages, entries, rows) = outcome?;
+    let (first, second, notified, transfers, (messages, admitted), entries, rows) = outcome?;
     swept?;
     let spellings = databases.iter().map(|database| database.spelling.as_str()).collect::<Vec<_>>();
     assert_eq!(spellings, ["api_db", "api_events", "media_inbox"], "`api`'s database, the stream's, and the received queue's own");
@@ -257,6 +257,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         "the committed send moves once, nothing moves twice, a row taken again answers `duplicate`, and the stream's entry reaches its log"
     );
     assert_eq!(messages, [r#"{"id":3}"#, r#"{"id":1}"#], "the sender's send, then the committed one visible from its admission, each once, and the rolled-back one never");
+    assert_eq!(admitted, ["notify_uploads"], "the home row of `uploads` admits the role of the one sender holding no database");
     assert_eq!(entries, [r#"{"kind":"uploaded"}"#], "the stream's one entry");
     let row = |name: &str, stream, receiver: &str| (name.to_owned(), false, stream, Some(receiver.to_owned()));
     assert_eq!(rows, [row("api_events", true, "api"), row("uploads", false, "media")], "`api_db`'s outbox rows, each naming its home's app");

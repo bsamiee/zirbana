@@ -40,7 +40,6 @@ Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store
 
 | [INDEX] | [SLICE]            | [REBUILDS]                                                                            | [READS]       |
 | :-----: | :----------------- | :------------------------------------------------------------------------------------ | :------------ |
-|  [02]   | Senders of a queue | `zirbana.send` checking its session role against each queue's resolved senders        | None          |
 |  [03]   | `codegen`, `xtask` | Description reader, each language's builders and app file writer, `write` and `check` | `audit.md` 01 |
 |  [04]   | Declaring packages | Hand-written kernel, runner, engine start, and fixture client of each language        | `audit.md` 02 |
 |  [05]   | `cli`              | Each command, the error type and host access apart from `main`                        | `audit.md` 03 |
@@ -53,11 +52,6 @@ Before each slice:
 - [09] -> A reading of its files by a pair of outside readers with each claim checked against the code, as `audit.md` holds for [03] to [05]
 - [06] -> [03] and [05], whose test files it moves
 - [07] -> [05], whose behavior each case runs
-
-Faults [02] closes in `crates/worker`, `crates/resolver`, and the PostgreSQL share procedure:
-- `zirbana.send` in `postgres.sql` checks no session role, so a send-only role at a receiver's database enqueues into its private queues
-  - Fix: `send` checks its session role against the queue's admitted senders, which needs the resolver's senders per queue
-  - Install then writes those senders into `zirbana.queue`
 
 Faults [03] closes in `crates/codegen` and `xtask`, beside those `audit.md` section 01 holds:
 - `Object<T>` and `Word<T>` of `crates/types/src/tagged.rs` stand at 2 sites of `typescript/resources.rs`, which decodes a tsconfig outside `read`
@@ -365,7 +359,6 @@ Phase [07]:
 
 Before each slice:
 - [01] -> Phase [R] slice [01], trial [05], and `phase-07-plan.md` rows [new-6] and [new-7] written
-  - DigitalOcean and AWS accounts for trials, each with a token in 1Password and Doppler: both sign-ups stopped at a check a person passes
   - `SIZES` of `crates/providers/src/digitalocean.rs` read from `GET /v2/sizes?per_page=200`, with each size's memory, CPUs, and disk and its 14 GPU sizes
 - [02] -> [01] and phase [R] slice [01]
   - Its first apply makes the state bucket `<backend>-state`, which no code makes today
@@ -580,7 +573,6 @@ Notes:
 Facts no run or source has settled, each read or tried before the slice that rests on it:
 - Phase [Q] slice [09] -> `systemctl cat docker.socket` exiting 1 where no unit is installed on a host not booted under systemd
 - Phase [Q] slice [02] -> The floor at the product's own rate on an idle rented machine, at 2,000 and 5,000 sends a second
-- Phase [Q] slice [02] -> `pg_column_size` of a pass's rows against its `json` bytes for a 100 KB message of one repeated character
 - Phase [Q] slice [04] -> Bun honoring `ref` and `unref` of the fixture client's child stdio in `test.ts`
   - `bun test` of one `await using` fixture against the built package exits within 1 s of its last test and leaves no copy
 - Phase [Q] slice [05] -> `attach` walking to the root from `apps/api.Tests/bin/Debug/net11.0`, to a worktree nested in its checkout, and to none

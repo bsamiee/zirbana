@@ -48,6 +48,7 @@ pub struct Home<'name> {
     pub name: &'name str,
     pub stream: bool,
     pub retention: Duration,
+    pub senders: &'name [&'name str],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -250,8 +251,7 @@ impl Sender {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn install(pool: &PgPool, homes: impl IntoIterator<Item = Home<'_>>) -> Result<(), WorkerError> {
-    let rows = homes.into_iter().map(|Home { name, stream, retention }| Ok((name, stream, interval(retention)?)));
-    let (names, streams, retentions) = rows.collect::<Result<(Vec<_>, Vec<_>, Vec<_>), WorkerError>>()?;
+    let rows = homes.into_iter().map(|home| Ok((home, interval(home.retention)?))).collect::<Result<Vec<_>, WorkerError>>()?;
     let mut transaction = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('zirbana.install', 0))").execute(&mut *transaction).await?;
     let present = sqlx::query_scalar::<_, bool>("SELECT to_regclass('zirbana.self') IS NOT NULL").fetch_one(&mut *transaction).await?;
@@ -262,15 +262,9 @@ pub async fn install(pool: &PgPool, homes: impl IntoIterator<Item = Home<'_>>) -
         sqlx::query("SELECT set_config('zirbana.version', $1::text, true)").bind(VERSION).execute(&mut *transaction).await?;
         sqlx::raw_sql(include_str!("postgres.sql")).execute(&mut *transaction).await?;
     }
-    sqlx::query(
-        "SELECT zirbana.home(h.name, h.stream, h.retention) \
-         FROM unnest($1::text[], $2::bool[], $3::interval[]) AS h (name, stream, retention)",
-    )
-    .bind(names)
-    .bind(streams)
-    .bind(retentions)
-    .execute(&mut *transaction)
-    .await?;
+    for (Home { name, stream, retention: _, senders }, retention) in rows {
+        sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(stream).bind(retention).bind(senders).execute(&mut *transaction).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }

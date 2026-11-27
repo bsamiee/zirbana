@@ -20,7 +20,6 @@ pub enum ShareKind {
         structure: Option<Structure>,
         queues: BTreeSet<Work> = BTreeSet::new(),
         streams: BTreeSet<Work> = BTreeSet::new(),
-        senders: BTreeSet<Owner> = BTreeSet::new(),
     },
     Bucket,
     Prefix,
@@ -35,7 +34,7 @@ pub struct Work {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Home {
-    Here(Duration),
+    Here { retention: Duration, senders: BTreeSet<Owner> },
     There(Id<{ Kind::App }>),
 }
 
@@ -130,38 +129,42 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
     let homes = &homes.collect::<BTreeMap<_, _>>();
     let sends = sends.into_iter().map(|(name, senders)| (name, senders.into_iter().filter(|sender| !databases.contains_key(sender.app)).map(|sender| sender.owner).collect::<BTreeSet<_>>()));
     let sends = &sends.collect::<BTreeMap<_, _>>();
-    let admitted = |name: &Owner| sends.get(name).cloned().unwrap_or_default();
+    let here = |name: &Owner, retention: Duration| Home::Here { retention, senders: sends.get(name).cloned().unwrap_or_default() };
     let alone = homes.iter().filter(|(_, homed)| homed.own).map(|(name, homed)| {
-        let mut work = grouped::<_, _, BTreeSet<_>>([(homed.category, [Work { name: Owner::clone(name), home: Home::Here(homed.retention) }])]);
+        let mut work = grouped::<_, _, BTreeSet<_>>([(homed.category, [Work { name: Owner::clone(name), home: here(name, homed.retention) }])]);
         let (queues, streams) = (work.remove(&Category::Queue).unwrap_or_default(), work.remove(&Category::Stream).unwrap_or_default());
-        (Category::RelationalDatabase, Share { owner: homed.home.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, senders: admitted(name) } })
+        (Category::RelationalDatabase, Share { owner: homed.home.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams } })
     });
     let postgres = databases.into_iter().flat_map(|(app, held)| {
         let listed = entries.get(app).map_or_default(Vec::as_slice);
         held.into_iter().map(move |Held { owner, extensions, structure }| {
             let reached = listed.iter().filter_map(|entry| homes.get(&entry.name).map(|homed| (entry, homed)));
             let work = reached.map(|(entry, homed)| {
-                let home = (homed.home != owner).then(|| Id::clone(homed.receiver)).map_or(Home::Here(homed.retention), Home::There);
+                let home = (homed.home != owner).then(|| Id::clone(homed.receiver)).map_or_else(|| here(&entry.name, homed.retention), Home::There);
                 (entry.category, [Work { name: entry.name.clone(), home }])
             });
             let mut work = grouped::<_, _, BTreeSet<_>>(work);
             let (queues, streams) = (work.remove(&Category::Queue).unwrap_or_default(), work.remove(&Category::Stream).unwrap_or_default());
-            let senders = queues.iter().filter(|queue| matches!(queue.home, Home::Here(_))).flat_map(|queue| admitted(&queue.name)).collect();
-            (Category::RelationalDatabase, Share { owner, kind: ShareKind::Database { extensions: extensions.clone(), structure, queues, streams, senders } })
+            (Category::RelationalDatabase, Share { owner, kind: ShareKind::Database { extensions: extensions.clone(), structure, queues, streams } })
         })
     });
     let shares = iter::chain(direct, alone).chain(postgres).collect::<BTreeSet<_>>();
     let forced = shares.iter().flat_map(|(category, Share { owner, kind })| {
-        let (extensions, senders) = match kind {
-            ShareKind::Database { extensions, structure: _, queues: _, streams: _, senders } => (Some(extensions), Some(senders)),
+        let (extensions, queues) = match kind {
+            ShareKind::Database { extensions, structure: _, queues, streams: _ } => (Some(extensions), Some(queues)),
             ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => (None, None),
         };
+        let senders = queues.into_iter().flatten().filter_map(|queue| match &queue.home {
+            Home::Here { retention: _, senders } => Some(senders),
+            Home::There(_) => None,
+        });
+        let senders = senders.flatten();
         let (stated, spelling) = (interface(*category), spelled(owner, *category));
         let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
         let uninstallable = uninstallable.map(move |extension| (owner, Field::Entry(Box::new(("extensions", extension.clone()))), By::Member("postgres")));
         let past = stated.limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (owner, Field::Name, By::Limit(limit)));
         let unspelled = stated.endings.iter().any(|ending| spelling.ends_with(ending)).then_some((owner, Field::Name, By::Spelling));
-        let roles = senders.into_iter().flatten().filter(|sender| sender.to_string().len() > MAX_IDENTIFIER_LENGTH).map(|sender| (sender, Field::Name, By::Limit(MAX_IDENTIFIER_LENGTH)));
+        let roles = senders.filter(|sender| sender.to_string().len() > MAX_IDENTIFIER_LENGTH).map(|sender| (sender, Field::Name, By::Limit(MAX_IDENTIFIER_LENGTH)));
         uninstallable.chain(past).chain(unspelled).chain(roles).map(|(subject, field, by)| Refusal::Unhonored { subject: Subject::Owner(subject.clone()), field, by })
     });
     let refused = iter::chain(unjoined, forced).collect();

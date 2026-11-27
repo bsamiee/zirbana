@@ -28,7 +28,9 @@ create table zirbana.queue (
     retention   interval not null default '7 days',
     home_window interval not null default '0',
     floor       timestamptz not null default '-infinity',
-    check (home = (receiver is null))
+    senders     text[] not null default '{}',
+    check (home = (receiver is null)),
+    check (home or senders = '{}')
 );
 
 -- --- [JOBS]
@@ -155,9 +157,9 @@ create table zirbana.reader (
 
 -- --- [DATABASE]
 
-create function zirbana.home(name text, stream boolean, retention interval) returns void language sql as $$
-    insert into zirbana.queue (name, home, stream, retention) values (home.name, true, home.stream, home.retention)
-        on conflict (name) do update set home = true, receiver = null, stream = excluded.stream, retention = excluded.retention;
+create function zirbana.home(name text, stream boolean, retention interval, senders text[]) returns void language sql as $$
+    insert into zirbana.queue (name, home, stream, retention, senders) values (home.name, true, home.stream, home.retention, home.senders)
+        on conflict (name) do update set home = true, receiver = null, stream = excluded.stream, retention = excluded.retention, senders = excluded.senders;
     insert into zirbana.head (stream) select home.name where home.stream on conflict do nothing;
 $$;
 
@@ -168,6 +170,16 @@ begin
     select * into named from zirbana.queue q where q.name = known.name;
     if not found then
         raise exception 'queue or stream % is not known in this database', known.name using errcode = 'ZW002';
+    end if;
+    return named;
+end $$;
+
+create function zirbana.admitted(name text) returns zirbana.queue language plpgsql stable as $$
+declare
+    named zirbana.queue := zirbana.known(admitted.name);
+begin
+    if not (session_user = any(named.senders) or has_table_privilege(session_user, 'zirbana.job', 'INSERT')) then
+        raise exception 'role % sends to no % %', session_user, case when named.stream then 'stream' else 'queue' end, admitted.name using errcode = '42501';
     end if;
     return named;
 end $$;
@@ -241,7 +253,7 @@ end $$;
 create function zirbana.send(name text, message json, key text default null, delay interval default null, headers jsonb default '{}') returns uuid
     language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
-    named zirbana.queue := zirbana.known(send.name);
+    named zirbana.queue := zirbana.admitted(send.name);
     made uuid := zirbana.opid();
     visible timestamptz := clock_timestamp() + coalesce(send.delay, '0');
 begin
@@ -451,7 +463,7 @@ end $$;
 
 create function zirbana.emit(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
-    named zirbana.queue := zirbana.known(emit.queue);
+    named zirbana.queue := zirbana.admitted(emit.queue);
 begin
     if named.stream then
         raise exception 'stream % takes no event', emit.queue using errcode = 'ZW003';
@@ -479,15 +491,17 @@ declare
     until timestamptz := clock_timestamp() + zirbana.horizon((select min(q.home_window) from zirbana.queue q
                                                               where q.name in (select json_array_elements_text(take.homed->'queues'))));
     sent record;
+    built json;
 begin
-    for sent in select o.position, o.id, o.queue, q.stream, o.message, o.headers, o.key, o.event, o.visible_at, o.sent_at, o.digest, pg_column_size(o.*) as size
+    for sent in select o.position, o.id, o.queue, q.stream, o.message, o.headers, o.key, o.event, o.visible_at, o.sent_at, o.digest
                 from zirbana.outbox o join zirbana.queue q on q.name = o.queue
                 where o.acked_at is null and o.queue in (select json_array_elements_text(take.homed->'queues'))
                 order by o.position loop
-        exit when spent > 0 and spent + sent.size > budget;
-        taken := taken || json_build_object('id', sent.id, 'queue', sent.queue, 'stream', sent.stream, 'message', sent.message, 'headers', sent.headers::jsonb, 'key', sent.key,
-                                            'event', sent.event, 'visible_at', sent.visible_at, 'sent_at', sent.sent_at, 'digest', sent.digest);
-        spent := spent + sent.size;
+        built := json_build_object('id', sent.id, 'queue', sent.queue, 'stream', sent.stream, 'message', sent.message, 'headers', sent.headers::jsonb, 'key', sent.key,
+                                   'event', sent.event, 'visible_at', sent.visible_at, 'sent_at', sent.sent_at, 'digest', sent.digest);
+        exit when spent > 0 and spent + octet_length(built::text) > budget;
+        taken := taken || built;
+        spent := spent + octet_length(built::text);
     end loop;
     return json_build_object('origin', (select s.origin from zirbana.self s), 'until', until, 'rows', array_to_json(taken));
 end $$;

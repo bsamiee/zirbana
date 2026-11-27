@@ -56,7 +56,6 @@ pub struct Wanted<'wanted> {
     pub folder: Option<&'wanted BTreeMap<PathBuf, Vec<u8>>>,
     pub replicas: u16,
     pub work: &'wanted [Row],
-    pub senders: &'wanted [String],
 }
 
 // --- [POSTGRESQL]
@@ -70,7 +69,7 @@ pub struct Row {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Home {
-    Here(SignedDuration),
+    Here { retention: SignedDuration, senders: BTreeSet<String> },
     There { receiver: String },
 }
 
@@ -183,18 +182,30 @@ pub fn migrator(spelling: &str) -> String { format!("{spelling}{MIGRATOR}") }
 pub fn mover(spelling: &str) -> String { format!("{spelling}{MOVER}") }
 
 #[must_use]
-pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirbana_resolver::Work>, senders: &BTreeSet<Owner>) -> (Vec<Row>, Vec<String>) {
+pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirbana_resolver::Work>) -> Vec<Row> {
     let kinds = [(queues, Category::Queue, false), (streams, Category::Stream, true)];
     let rows = kinds.into_iter().flat_map(|(listed, category, stream)| {
         listed.iter().map(move |zirbana_resolver::Work { name, home }| {
             let home = match home {
-                zirbana_resolver::Home::Here(retention) => Home::Here(*retention.as_ref()),
+                zirbana_resolver::Home::Here { retention, senders } => {
+                    let senders = senders.iter().map(|sender| spelled(sender, Category::RelationalDatabase));
+                    Home::Here { retention: *retention.as_ref(), senders: senders.collect() }
+                }
                 zirbana_resolver::Home::There(app) => Home::There { receiver: app.name.to_string() },
             };
             Row { name: spelled(name, category), stream, home }
         })
     });
-    (rows.collect(), senders.iter().map(|sender| spelled(sender, Category::RelationalDatabase)).collect())
+    rows.collect()
+}
+
+#[must_use]
+pub fn senders(rows: &[Row]) -> BTreeSet<&str> {
+    let admitted = rows.iter().filter_map(|row| match &row.home {
+        Home::Here { retention: _, senders } => Some(senders),
+        Home::There { receiver: _ } => None,
+    });
+    admitted.flatten().map(String::as_str).collect()
 }
 
 #[must_use]
@@ -221,7 +232,8 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
         .flat_map(|share| {
             let structured = share.folder.map(move |_| migrator(share.spelling));
             let moving = (!share.work.is_empty()).then(move || mover(share.spelling));
-            iter::chain([Some(share.spelling.to_owned()), structured, moving].into_iter().flatten(), share.senders.iter().cloned())
+            let admitted = senders(share.work).into_iter().map(str::to_owned);
+            iter::chain([Some(share.spelling.to_owned()), structured, moving].into_iter().flatten(), admitted)
         })
         .collect::<BTreeSet<_>>();
     let roles = asked.iter().merge_join_by(logins, |role, &(held, _)| role.cmp(&held)).filter_map(|joined| match joined {
@@ -231,7 +243,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
         EitherOrBoth::Right((role, Login::Passed | Login::Refused)) => Some(Step::Retire { role: role.clone() }),
         EitherOrBoth::Both(_, (_, Login::Passed)) | EitherOrBoth::Right((_, Login::Retired)) => None,
     });
-    let reconciled = wanted.iter().map(|&Wanted { owner, spelling, extensions, folder, replicas, work, senders }| {
+    let reconciled = wanted.iter().map(|&Wanted { owner, spelling, extensions, folder, replicas, work }| {
         let found = shares.get(spelling).and_then(|seen| seen.database.as_ref());
         let refusal = move |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by };
         let read = folder.into_iter().flatten().filter(|(path, _)| sql(path));
@@ -265,8 +277,8 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
         let unqueued = work.iter().filter(move |row| schema.is_none_or(move |kept| !kept.rows.contains(*row)));
         let queued = unqueued.map(move |row| Step::Queue { database: spelling.to_owned(), row: row.clone() });
         let used = (worked && schema.is_none_or(|kept| !kept.used)).then(move || Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });
-        let unsent = senders.iter().filter(move |role| schema.is_none_or(move |kept| !kept.senders.contains(*role)));
-        let sending = unsent.map(move |role| Step::Send { database: spelling.to_owned(), role: role.clone() });
+        let unsent = senders(work).into_iter().filter(move |role| schema.is_none_or(move |kept| !kept.senders.contains(*role)));
+        let sending = unsent.map(move |role| Step::Send { database: spelling.to_owned(), role: role.to_owned() });
         let apply = applying.map(move |stated| Step::Apply { database: spelling.to_owned(), files: applied, hash: stated });
         let steps = iter::chain(created, owned).chain(granted).chain(bounded).chain(extended).chain(installed).chain(queued).chain(used).chain(sending).chain(apply);
         (steps.collect::<Vec<_>>(), iter::chain(unrun, changed).collect::<Vec<_>>())
