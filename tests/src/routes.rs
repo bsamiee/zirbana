@@ -5,7 +5,7 @@ use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nev};
 use rstest::rstest;
 use zirbana_catalog::Member;
 use zirbana_document::{Document, DocumentError, Route, Target};
-use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, Run, placed};
+use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, Routed, Run, placed};
 use zirbana_types::{Category, Domain, HttpPath, Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Size, Start, Subject, ZoneId};
 
 use crate::document::{decode, thing};
@@ -70,32 +70,39 @@ fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Ok(Id { name:
 // --- [ROUTES]
 
 #[rstest]
-#[case::one_ported_process_under_its_zone(ZONE, r#"{"web":{"port":3000},"work":{}}"#, "", &[(None, None, None)])]
+#[case::one_ported_process_under_its_zone(ZONE, r#"{"web":{"port":3000},"work":{}}"#, "", &[(None, None, None, None)])]
 #[case::one_ported_process_and_no_zone("", r#"{"web":{"port":3000},"work":{}}"#, "", &[])]
 #[case::two_ported_processes(ZONE, r#"{"web":{"port":3000},"api":{"port":4000}}"#, "", &[])]
-#[case::stated_at_its_address_under_a_path(ZONE, r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","path":"/api"}]"#, &[(Some("search"), None, Some("/api"))])]
+#[case::stated_at_its_address_under_a_path(ZONE, r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","path":"/api"}]"#, &[(Some("search"), None, Some("/api"), None)])]
 #[case::stated_under_a_subdomain(
     ZONE,
     r#"{"web":{"port":3000}}"#,
     r#","routes":[{"target":"container:search","subdomain":"search"}]"#,
-    &[(None, None, None), (Some("search"), Some("search"), None)]
+    &[(None, None, None, None), (Some("search"), Some("search"), None, Some("search"))]
+)]
+#[case::stated_under_a_subdomain_and_a_label(
+    ZONE,
+    r#"{"web":{"port":3000}}"#,
+    r#","label":"live","routes":[{"target":"container:search","subdomain":"search"}]"#,
+    &[(None, None, None, Some("live")), (Some("search"), Some("search"), None, Some("live-search"))]
 )]
 fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_ported_process(
     #[case] zone: &str,
     #[case] processes: &str,
     #[case] stated: &str,
-    #[case] want: &[(Option<&str>, Option<&str>, Option<&str>)],
+    #[case] want: &[(Option<&str>, Option<&str>, Option<&str>, Option<&str>)],
 ) -> Outcome {
     let production = environment("production", &format!("{zone}{}{SEARCH}{stated}", machines(&["web"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
-    let expected = |(container, subdomain, path): &(Option<&str>, Option<&str>, Option<&str>)| -> Result<Route, Refusal> {
+    let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<Routed, Refusal> {
         let target = match container {
             Some(name) => Target::Container(Id { name: Name::try_new(*name)? }),
             None => Target::Process(reference("portfolio", "web")?),
         };
-        Ok(Route { target, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()?, timeout: None, zone: None })
+        let route = Route { target, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()?, timeout: None, zone: None };
+        Ok(Routed { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: host.map(Domain::try_new).transpose()?, route })
     };
-    let address = |route: &Route| (route.subdomain.clone(), route.path.clone());
+    let address = |routed: &Routed| (routed.subdomain.clone(), routed.route.path.clone());
     let mut routes = placements(&document).map_err(Failure::Resolved)?.into_iter().flat_map(|placement| placement.routes).collect::<Vec<_>>();
     routes.sort_by_cached_key(address);
     let mut wanted = want.iter().map(expected).collect::<Result<Vec<_>, _>>()?;

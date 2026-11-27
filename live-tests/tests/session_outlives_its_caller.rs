@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::reached;
-use zirbana_planner::docker::{ENGINE, SESSION};
+use zirbana_planner::docker::Label;
 use zirbana_planner::tend::listed;
 
 use crate::support::{built, home, socket};
@@ -118,9 +118,9 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
     }
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
-        let anonymous = made(&docker, NAME, &HashMap::from([(SESSION.to_owned(), label.clone()), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
-        made(&docker, OTHERS[0], &HashMap::from([(SESSION.to_owned(), format!("{label}-other")), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
-        made(&docker, OTHERS[1], &HashMap::from([(SESSION.to_owned(), label), (ENGINE.to_owned(), "0.0.1-trial".to_owned())])).await?;
+        let anonymous = made(&docker, NAME, &HashMap::from([(Label::Session.to_string(), label.clone()), (Label::Engine.to_string(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        made(&docker, OTHERS[0], &HashMap::from([(Label::Session.to_string(), format!("{label}-other")), (Label::Engine.to_string(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        made(&docker, OTHERS[1], &HashMap::from([(Label::Session.to_string(), label), (Label::Engine.to_string(), "0.0.1-trial".to_owned())])).await?;
         let before = held(&docker, NAME).await?;
         let group = attach.id().ok_or_else(|| io::Error::other("attach ended before its kill")).and_then(|id| i32::try_from(id).map_err(io::Error::other))?;
         kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("attach has no process id"))?, Signal::KILL).map_err(io::Error::from)?;
@@ -178,7 +178,7 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
             docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
         foreign.extend(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()));
     }
-    let session = Some(HashMap::from([("label".to_owned(), vec![SESSION.to_owned()])]));
+    let session = Some(HashMap::from([("label".to_owned(), vec![Label::Session.to_string()])]));
     foreign.extend(docker.list_networks(Some(ListNetworksOptions { filters: session.clone() })).await?.into_iter().filter_map(|network| network.name));
     foreign.extend(docker.list_volumes(Some(ListVolumesOptions { filters: session })).await?.volumes.into_iter().flatten().map(|volume| volume.name));
     foreign.retain(|name| name.trim_start_matches('/') != NAME);
@@ -187,7 +187,7 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     }
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
-        let anonymous = made(&docker, NAME, &HashMap::from([(SESSION.to_owned(), label), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
+        let anonymous = made(&docker, NAME, &HashMap::from([(Label::Session.to_string(), label), (Label::Engine.to_string(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
         let lock = folder.join(format!("session/{}.lock", env!("CARGO_PKG_VERSION")));
         let holder = Command::new("lsof").arg("-t").arg(&lock).output().await?;
         holder.status.success().ok_or_else(|| failed("lsof of the session's lock", &holder))?;

@@ -19,7 +19,8 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Member, machine};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, reached};
-use zirbana_planner::docker::{Change, PartError, image};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Change, image};
 use zirbana_types::{Category, Generated, Name, Refusal};
 use zirbana_worker::{
     Cron, Disposition, Home, Message, Open, Outcome, Poll, Postgres, PostgresError, Reason, Sender, Timestamp, Worker, WorkerError, install, log, reopen, retire, sweep, transfer, trim,
@@ -36,7 +37,7 @@ enum Failed {
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
-    Part(#[from] PartError),
+    Plan(#[from] PlanError),
     #[error(transparent)]
     Refusal(#[from] Refusal),
     #[error(transparent)]
@@ -122,8 +123,8 @@ async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) 
     let published = iter::once(("5432/tcp".to_owned(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))).collect();
     let body = ContainerCreateBody {
         image: Some(wanted.name.clone()),
-        cmd: Some(formed.server.command.iter().cloned().collect()),
-        env: Some(formed.server.env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
+        cmd: Some(formed.units.first().command.iter().cloned().collect()),
+        env: Some(formed.units.first().env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
         host_config: Some(HostConfig { port_bindings: Some(published), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };

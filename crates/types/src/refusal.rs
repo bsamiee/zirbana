@@ -94,8 +94,22 @@ pub enum Rule {
          1023 bytes at most"
     )]
     Program,
-    #[display("a folder to run in: a path from `/` with no `..` name, no name past 255 bytes, and 1023 bytes at most")]
+    #[display(
+        "a folder to run in: a path from `/` with no `..` name and no NUL character, ending in no whitespace, no name past 255 bytes, and 1023 bytes \
+         at most"
+    )]
     WorkingDirectory,
+    #[display("a variable name: an ASCII letter or `_`, then ASCII letters, digits, and `_`")]
+    VariableName,
+    #[display(
+        "a user name: not empty, with no control character, `:`, or `/`, no space at either end, neither `.` nor `..`, and neither digits alone nor \
+         `-` and digits"
+    )]
+    UserName,
+    #[display("text with no NUL character")]
+    Text,
+    #[display("a container's variable name: not empty, with no `=` and no NUL character")]
+    ContainerVariable,
     #[display("a folder inside its app's folder: a relative path with no `..` component")]
     Folder,
 }

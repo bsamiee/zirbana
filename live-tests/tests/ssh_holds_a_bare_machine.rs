@@ -21,7 +21,7 @@ use zirbana_drivers::docker::dialed;
 use zirbana_drivers::docker::guest::LIMA;
 use zirbana_drivers::fetch::{Packed, installed};
 use zirbana_drivers::ssh::{Ran, connected, forwarded, ran};
-use zirbana_planner::guest::file;
+use zirbana_planner::docker::guest::file;
 use zirbana_types::Host;
 
 type Failure = Box<dyn core::error::Error>;
@@ -48,8 +48,8 @@ impl Drop for Home {
 }
 
 #[derive(serde::Deserialize)]
-struct Images {
-    images: serde_json::Value,
+struct Base {
+    base: serde_json::Value,
 }
 
 #[cfg(target_os = "macos")]
@@ -58,10 +58,10 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     const PORT: u16 = 31_337;
     let home = Home(tempfile::Builder::new().prefix("zirbana-trial-ssh-").tempdir_in("/tmp")?);
     let (url, sha256) = LIMA;
-    installed(url, sha256, home.0.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
+    installed(url, sha256, &home.0.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: home.0.path() }).await?;
     let sized = zirbana_document::Docker { cpus: NonZero::new(1), memory: None, start: None };
-    let Images { images } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "")))?;
-    let guest = json!({ "vmType": "vz", "images": images, "cpus": 1, "memory": "1GiB", "mounts": [], "containerd": { "system": false, "user": false }, "networks": [{ "vzNAT": true }] });
+    let Base { base } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "")))?;
+    let guest = json!({ "vmType": "vz", "base": base, "cpus": 1, "memory": "1GiB", "mounts": [], "containerd": { "system": false, "user": false }, "networks": [{ "vzNAT": true }] });
     let yaml = home.0.path().join(format!("{GUEST}.yaml"));
     fs_err::tokio::write(&yaml, guest.to_string()).await?;
     home.limactl([OsStr::new("start"), OsStr::new("--tty=false"), OsStr::new("--name"), OsStr::new(GUEST), yaml.as_os_str()])?;

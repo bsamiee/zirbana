@@ -1,2 +1,5 @@
 [tool.uv.workspace]
 members = ["packages/python/zirbana"]
+
+[tool.tombi.files]
+exclude = ["live-tests/tests/engine_binary_arrives/uv/pyproject.toml"] # A template the trial fills, holding `{version}` where a version stands

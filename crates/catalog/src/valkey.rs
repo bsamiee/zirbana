@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use hmac_sha256::Hash;
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_types::{ExecProbe, Generated, Name, Ready};
+use zirbana_types::{ExecProbe, Generated, Name, Ready, Stop};
 
-use crate::{Machine, Server, Upload};
+use crate::{Machine, Unit, Upload};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -31,15 +31,15 @@ fn machine(settings: &[(&str, &str)], secrets: &BTreeMap<Generated, SecretString
     let arguments = iter::chain(&[("aclfile", ACL), ("dir", DATA)], settings).flat_map(|&(setting, value)| [format!("--{setting}"), value.to_owned()]);
     let default = format!("user default on #{} ~* &* +@all\n", hex::encode(Hash::hash(password.expose_secret().as_bytes())));
     Some(Machine {
-        server: Server {
+        units: NEVec::new(Unit {
             command: NEVec::from(("valkey-server".to_owned(), arguments.collect())),
             env: BTreeMap::from([("VALKEYCLI_AUTH", password.clone())]),
-            user: None,
             port: PORT,
             volume: Some(DATA),
             ready: Ready::Exec(ExecProbe { exec: nev!["valkey-cli".to_owned(), "-e".to_owned(), "ping".to_owned()], .. }),
+            stop: Stop { .. },
             uploads: vec![Upload { path: ACL, uid: 999, gid: 999, bytes: default.into_bytes().into() }],
-        },
-        pooler: None,
+            ..
+        }),
     })
 }

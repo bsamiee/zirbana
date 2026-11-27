@@ -21,7 +21,7 @@ use zirbana_document::Docker;
 use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::guest::{Unmet, carried, locked, observed};
 use zirbana_drivers::docker::{DriverError, digest, reached};
-use zirbana_planner::guest::{Guest, LISTED, file, steps};
+use zirbana_planner::docker::guest::{Guest, LISTED, file, steps};
 use zirbana_types::Size;
 
 mod answered;
@@ -172,7 +172,7 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
     for name in made {
         fs_err::tokio::create_dir_all(folder.join(name)).await?;
     }
-    let observation = observed(&folder, OsStr::new(PATH)).await?;
+    let observation = observed(home.path(), OsStr::new(PATH)).await?;
     let (mut entries, mut left) = (fs_err::tokio::read_dir(&folder).await?, Vec::new());
     while let Some(entry) = entries.next_entry().await? {
         left.push(entry.file_name());
@@ -193,7 +193,7 @@ async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_fold
     let home = TempDir::new_in("/tmp")?;
     let seen = home.path().join("seen");
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" \"${{LIMA_HOME-none}}\" \"$PATH\" > '{}'\nprintf '%s\\n' '{PRINTED}'", seen.display()))?;
-    let observation = observed(&folder, OsStr::new(PATH)).await?;
+    let observation = observed(home.path(), OsStr::new(PATH)).await?;
     let ran = fs_err::tokio::read_to_string(&seen).await?;
     assert_eq!(
         ran.lines().collect::<Vec<_>>(),
@@ -207,8 +207,8 @@ async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_fold
 #[tokio::test]
 async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
-    let folder = stood_in(home.path(), "exit 1")?;
-    let observation = observed(&folder, OsStr::new(PATH)).await;
+    stood_in(home.path(), "exit 1")?;
+    let observation = observed(home.path(), OsStr::new(PATH)).await;
     assert_matches!(
         observation,
         Err(Unmet::Ended { command, status }) if command == LISTED.join(" ") && status.code() == Some(1),
@@ -225,10 +225,10 @@ async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn cor
 async fn each_step_runs_in_turn_and_a_guest_made_reads_the_engine_s_file(#[case] needed: Guest) -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let (seen, read) = (home.path().join("seen"), home.path().join("read"));
-    let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\ncat >> '{}'", seen.display(), read.display()))?;
+    stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\ncat >> '{}'", seen.display(), read.display()))?;
     let written = file(&Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None }, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "#!/bin/sh\n");
     let planned = steps(&needed).into_iter().map(|step| step.join(" ")).collect::<Vec<_>>();
-    carried(&needed, &written, &folder, OsStr::new(PATH)).await?;
+    carried(&needed, &written, home.path(), OsStr::new(PATH)).await?;
     let read = fs_err::tokio::read_to_string(&read).await?;
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?.lines().collect::<Vec<_>>(), planned, "{needed:?}: each step of `steps` in its order");
     let want = match needed {
@@ -243,8 +243,8 @@ async fn each_step_runs_in_turn_and_a_guest_made_reads_the_engine_s_file(#[case]
 async fn a_refused_step_ends_the_rest() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let seen = home.path().join("seen");
-    let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
-    let outcome = carried(&Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, "", &folder, OsStr::new(PATH)).await;
+    stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
+    let outcome = carried(&Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, "", home.path(), OsStr::new(PATH)).await;
     assert_matches!(outcome, Err(Unmet::Ended { command, status }) if command == "stop zirbana" && status.code() == Some(3), "the stop's own exit");
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?, "stop zirbana\n", "no step after the refused one");
     Ok(())

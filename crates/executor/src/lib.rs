@@ -1,9 +1,10 @@
+use core::iter;
 use core::num::NonZero;
 
 use futures::{StreamExt as _, stream};
 use nonempty_collections::NEVec;
+use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Change, Steps};
-use zirbana_planner::guest::Guest;
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor;
 
@@ -42,8 +43,8 @@ where D: Drivers {
 }
 
 pub async fn applied<E>(changed: impl AsyncFn(Change) -> Result<(), NEVec<E>>, bound: NonZero<usize>, steps: Steps) -> Result<(), NEVec<E>> {
-    let Steps { prepared, wanted, pooled, cleared } = steps;
-    for step in [prepared, wanted, pooled, cleared] {
+    let Steps { prepared, waves, cleared } = steps;
+    for step in iter::once(prepared).chain(waves).chain([cleared]) {
         let failed = stream::iter(step).map(|change| changed(change)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).flat_map(stream::iter).collect().await;
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
     }

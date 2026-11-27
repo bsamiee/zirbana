@@ -8,7 +8,7 @@ use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, Remo
 use futures::TryStreamExt as _;
 use tokio::time::Instant;
 use zirbana_drivers::docker::{DriverError, digest, reached};
-use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
+use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 
 use crate::support::{inner, socket};
 

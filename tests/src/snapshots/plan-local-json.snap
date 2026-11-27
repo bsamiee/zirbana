@@ -1,0 +1,110 @@
+---
+source: tests/src/plan.rs
+expression: rows
+---
+{
+  "guest": "restart",
+  "restarted": [
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.cache",
+      "change": "restart"
+    },
+    {
+      "thing": "container",
+      "name": "builder",
+      "change": "restart"
+    }
+  ],
+  "engine": [
+    {
+      "thing": "engine",
+      "name": "1.4.2",
+      "change": "write"
+    },
+    {
+      "thing": "timer",
+      "name": "zirbana.tend",
+      "change": "reload"
+    }
+  ],
+  "containers": [
+    {
+      "thing": "image",
+      "name": "ghcr.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e, docker.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e",
+      "change": "pull"
+    },
+    {
+      "thing": "network",
+      "name": "zirbana.tools.local",
+      "change": "create"
+    },
+    {
+      "thing": "volume",
+      "name": "zirbana.tools.local.postgres",
+      "change": "create"
+    },
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.old",
+      "change": "remove"
+    },
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.postgres",
+      "change": "create"
+    },
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.cache",
+      "change": "recreate"
+    },
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.queue",
+      "change": "update"
+    },
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.mail",
+      "change": "unchanged"
+    },
+    {
+      "thing": "container",
+      "name": "zirbana.tools.local.postgres-pgbouncer",
+      "change": "create"
+    },
+    {
+      "thing": "network",
+      "name": "zirbana.tools.other",
+      "change": "remove"
+    }
+  ],
+  "daemons": [
+    {
+      "thing": "daemon",
+      "name": "zirbana.tools.local.sync",
+      "change": "remove"
+    },
+    {
+      "thing": "daemon",
+      "name": "zirbana.tools.local.sync",
+      "change": "load"
+    },
+    {
+      "thing": "daemon",
+      "name": "zirbana.tools.local.relay",
+      "change": "reload"
+    },
+    {
+      "thing": "daemon",
+      "name": "zirbana.tools.local.backfill",
+      "change": "write"
+    },
+    {
+      "thing": "daemon",
+      "name": "zirbana.tools.local.exporter",
+      "change": "unchanged"
+    }
+  ]
+}

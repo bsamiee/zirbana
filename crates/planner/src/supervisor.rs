@@ -1,20 +1,26 @@
-mod launchd;
-mod systemd;
-
+use core::iter;
 use core::num::{NonZero, ParseIntError};
+use core::str::Utf8Error;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
+use serde::Deserialize;
+use serde_json::Value;
 use zirbana_document::{Binary, CommandLine, Daemon, Program};
 use zirbana_resolver::Keep;
-use zirbana_types::{Name, Os, Ready, Refusal, Scope, Size, Start, Subject};
+use zirbana_types::{By, Field, Name, Os, Ready, Refusal, Rule, Scope, Size, Start, Subject, Supervisor, grouped};
 
-use crate::folder::{Own, kept};
+use crate::PlanError;
+use crate::folder::{Own, Subfolder, kept};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const OWN: &str = "zirbana.";
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
@@ -42,44 +48,13 @@ pub enum Status {
     Signalled { signal: NonZero<u8> },
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("`{command}` exited {exit} with no status of its job: {output}")]
-pub struct ParseStatusError {
-    command: String,
-    exit: i32,
-    output: String,
-}
-
-pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    let name = format!("{prefix}{}", daemon.id.name);
-    let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path of the engine's folder is no UTF-8"));
-    let log = text(kept(daemon.scope, home, Own::Log { name: &name }))?;
-    let cwd = daemon.cwd.as_ref().map_or_else(|| text(kept(daemon.scope, home, Own::Folder)), |cwd| Ok(cwd.as_ref().to_owned()))?;
-    let program = uploaded(prefix, daemon, home).map_or_else(|| Ok(daemon.command.program.as_ref().to_owned()), |(copy, _)| text(copy))?;
-    Ok(match os {
-        Os::Macos => {
-            let path = match daemon.keep.start {
-                Start::Manual => kept(daemon.scope, home, Own::Job { name: &name }),
-                Start::Boot | Start::Login => folder(os, daemon.scope, home).join(format!("{name}.plist")),
-            };
-            BTreeMap::from([(path, launchd::job(&name, &program, daemon, &log, &cwd)?)])
-        }
-        Os::Linux => {
-            let variables = kept(daemon.scope, home, Own::Environment { name: &name });
-            let after = daemon.after.iter().map(|before| format!("{prefix}{}", before.name));
-            let unit = systemd::unit(&program, daemon, after, &text(variables.clone())?, &log, &cwd)?;
-            BTreeMap::from([(folder(os, daemon.scope, home).join(format!("{name}.service")), unit.into_bytes()), (variables, systemd::environment(daemon).into_bytes())])
-        }
-    })
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Option<(PathBuf, PathBuf)> {
-    match (&daemon.command.program, &daemon.binary) {
-        (Program::Bare(file), Binary::File(source)) => Some((kept(daemon.scope, home, Own::Upload { name: &format!("{prefix}{}", daemon.id.name), file }), PathBuf::from(source))),
-        (Program::Bare(_) | Program::Absolute(_), Binary::Present) | (Program::Absolute(_), Binary::File(_)) => None,
-    }
-}
+pub fn own(word: &str) -> String { format!("{OWN}{word}") }
+
+#[must_use]
+pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }
 
 #[must_use]
 pub const fn path(os: Os) -> &'static str {
@@ -87,117 +62,6 @@ pub const fn path(os: Os) -> &'static str {
         Os::Macos => "/usr/bin:/bin:/usr/sbin:/sbin",
         Os::Linux => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
     }
-}
-
-pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
-    let (located, refused): (Vec<_>, Vec<_>) = daemons
-        .into_iter()
-        .map(|daemon| match (&daemon.command.program, &daemon.binary) {
-            (Program::Bare(program), Binary::Present) => match found.get(&(daemon.scope, program.clone())) {
-                Some(path) => Ok(Daemon { command: CommandLine { program: Program::Absolute(path.clone()), ..daemon.command }, ..daemon }),
-                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.clone()), within: Box::new(Subject::Local) }),
-            },
-            (Program::Absolute(_), Binary::Present | Binary::File(_)) | (Program::Bare(_), Binary::File(_)) => Ok(daemon),
-        })
-        .partition_result();
-    NEVec::try_from_vec(refused).map_or(Ok(located), Err)
-}
-
-#[must_use]
-pub fn disabled(printed: &str, label: &str) -> bool {
-    printed.lines().any(|line| line.trim().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
-}
-
-pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, ParseStatusError> {
-    let read = match os {
-        Os::Macos => {
-            let value = |key: &str| output.lines().find_map(|line| line.strip_prefix('\t')?.strip_prefix(key)?.strip_prefix(" = ")?.strip_suffix(';'));
-            match (exit, value(r#""PID""#).map(str::parse::<NonZero<u32>>), value(r#""LastExitStatus""#).map(str::parse::<u16>)) {
-                (113, _, _) => Some(Status::Unloaded),
-                (0, Some(Ok(pid)), _) => Some(Status::Running { pid }),
-                (0, None, Some(Ok(wait))) => {
-                    let [low, code] = wait.to_le_bytes();
-                    Some(NonZero::new(low & 0x7F).map_or(Status::Exited { code }, |signal| Status::Signalled { signal }))
-                }
-                (0, Some(Err(ParseIntError { .. })), _) | (0, None, Some(Err(ParseIntError { .. })) | None) | (i32::MIN..=-1 | 1..=112 | 114..=i32::MAX, _, _) => None,
-            }
-        }
-        Os::Linux => {
-            let value = |key: &str| output.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='));
-            match (exit, value("MainPID").map(str::parse::<u32>), value("ExecMainCode").map(str::parse::<u8>), value("ExecMainStatus").map(str::parse::<u8>)) {
-                (0, Some(Ok(pid)), Some(Ok(code)), Some(Ok(status))) => match (NonZero::new(pid), code) {
-                    (Some(pid), _) => Some(Status::Running { pid }),
-                    (None, 0) => Some(Status::Unloaded),
-                    (None, 1) => Some(Status::Exited { code: status }),
-                    (None, 2 | 3) => NonZero::new(status).map(|signal| Status::Signalled { signal }),
-                    (None, 4..=u8::MAX) => None,
-                },
-                (i32::MIN..=-1 | 1..=i32::MAX, _, _, _)
-                | (0, None | Some(Err(ParseIntError { .. })), _, _)
-                | (0, _, None | Some(Err(ParseIntError { .. })), _)
-                | (0, _, _, None | Some(Err(ParseIntError { .. }))) => None,
-            }
-        }
-    };
-    read.ok_or_else(|| ParseStatusError {
-        command: match os {
-            Os::Macos => format!("launchctl list {name}"),
-            Os::Linux => format!("systemctl show {name}.service"),
-        },
-        exit,
-        output: output.to_owned(),
-    })
-}
-
-pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], held: &BTreeMap<PathBuf, Vec<u8>>, loaded: &BTreeMap<(String, Scope), Status>) -> io::Result<Vec<Change>> {
-    let under = |word: &str| match Name::try_new(word) {
-        Ok(name) => Some(format!("{prefix}{name}")),
-        Err(Refusal::Value { rule: _, found: _ } | Refusal::Duplicate { .. } | Refusal::Unresolved { .. } | Refusal::Unhonored { .. } | Refusal::Cycle { .. }) => None,
-    };
-    let carrying = held.keys().filter_map(|path| {
-        let name = under(path.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('.')?.0)?;
-        Some(((name, if path.starts_with(home) { Scope::User } else { Scope::System }), Some(path)))
-    });
-    let listed = loaded.keys().filter_map(|(name, scope)| Some(((under(name.strip_prefix(prefix)?)?, *scope), None)));
-    let present = carrying.chain(listed).fold(BTreeMap::<(String, Scope), BTreeSet<PathBuf>>::new(), |mut present, (key, path)| {
-        present.entry(key).or_default().extend(path.cloned());
-        present
-    });
-    let mut waiting = wanted.iter().map(|daemon| Ok((format!("{prefix}{}", daemon.id.name), (daemon, files(os, prefix, daemon, home)?)))).collect::<io::Result<BTreeMap<_, _>>>()?;
-    let mut plan = present
-        .into_iter()
-        .filter_map(|((name, scope), mut paths)| {
-            let own = waiting.get(&name).filter(|(daemon, _)| daemon.scope == scope);
-            paths.retain(|path| own.is_none_or(|(_, rendered)| !rendered.contains_key(path)));
-            (own.is_none() || !paths.is_empty()).then(|| {
-                paths.extend(systemd::link(os, scope, home, &name));
-                Change { name, scope, act: Act::Remove(paths), upload: None, ready: None }
-            })
-        })
-        .collect::<Vec<_>>();
-    let cleared = plan.iter().filter(|change| waiting.get(&change.name).is_some_and(|(daemon, _)| daemon.scope == change.scope)).map(|change| change.name.clone()).collect::<BTreeSet<_>>();
-    while !waiting.is_empty() {
-        let free = waiting.iter().filter(|(_, (daemon, _))| daemon.after.iter().all(|before| waiting.values().all(|(other, _)| other.id.name != before.name)));
-        let round = free.map(|(name, _)| name.clone()).collect::<Vec<_>>();
-        let round = if round.is_empty() { waiting.keys().cloned().collect() } else { round };
-        for (name, (daemon, files)) in round.into_iter().filter_map(|name| waiting.remove_entry(&name)) {
-            let status = if cleared.contains(&name) { Status::Unloaded } else { loaded.get(&(name.clone(), daemon.scope)).copied().unwrap_or(Status::Unloaded) };
-            let differ = files.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
-            let act = match (status == Status::Unloaded, differ, daemon.keep.start == Start::Manual) {
-                (false, true, _) => Act::Reload(files),
-                (true, _, false) => Act::Load(files),
-                (true, true, true) => Act::Write(files),
-                (false, false, _) | (true, false, true) => Act::Unchanged,
-            };
-            let (upload, ready) = match &act {
-                Act::Load(_) | Act::Reload(_) => (uploaded(prefix, daemon, home), daemon.keep.ready.clone().map(Box::new)),
-                Act::Write(_) => (uploaded(prefix, daemon, home), None),
-                Act::Unchanged | Act::Remove(_) => (None, None),
-            };
-            plan.push(Change { name, scope: daemon.scope, act, upload, ready });
-        }
-    }
-    Ok(plan)
 }
 
 #[must_use]
@@ -210,20 +74,204 @@ pub fn folder(os: Os, scope: Scope, home: &Path) -> PathBuf {
     }
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A file whose limit reads as no count above zero states none, and its log stays unrotated"))]
-pub(crate) fn limit(os: Os, path: &Path, bytes: &[u8]) -> Option<Size> {
-    match (os, path.extension().and_then(OsStr::to_str)) {
-        (Os::Macos, Some("plist")) => launchd::limit(bytes),
-        (Os::Linux, Some("service")) => systemd::limit(core::str::from_utf8(bytes).ok()?),
-        (Os::Macos | Os::Linux, _) => None,
+#[must_use]
+pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Option<(PathBuf, PathBuf)> {
+    match (&daemon.command.program, &daemon.binary) {
+        (Program::Bare(file), Binary::File(source)) => Some((kept(daemon.scope, home, Own::Upload { name: &format!("{prefix}{}", daemon.id.name), file }), PathBuf::from(source))),
+        (Program::Bare(_) | Program::Absolute(_), Binary::Present) | (Program::Absolute(_), Binary::File(_)) => None,
     }
 }
 
-pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
-    core::str::from_utf8(bytes).is_ok_and(|text| match os {
-        Os::Macos => launchd::names(text, program),
-        Os::Linux => systemd::names(text, program),
+pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PlanError> {
+    let name = format!("{prefix}{}", daemon.id.name);
+    let log = text(kept(daemon.scope, home, Own::Log { name: &name }))?;
+    let cwd = match &daemon.cwd {
+        Some(cwd) => cwd.as_ref().to_owned(),
+        None => text(kept(daemon.scope, home, Own::Folder))?,
+    };
+    let program = match uploaded(prefix, daemon, home) {
+        Some((copy, _)) => program(copy)?,
+        None => daemon.command.program.clone(),
+    };
+    Ok(match os {
+        Os::Macos => {
+            let path = match daemon.keep.start {
+                Start::Manual => kept(daemon.scope, home, Own::Job { name: &name }),
+                Start::Boot | Start::Login => folder(os, daemon.scope, home).join(format!("{name}.plist")),
+            };
+            BTreeMap::from([(path, launchd::job(&name, program.as_ref(), daemon, &log, &cwd))])
+        }
+        Os::Linux => {
+            let variables = kept(daemon.scope, home, Own::Environment { name: &name });
+            let after = daemon.after.iter().map(|before| format!("{prefix}{}", before.name));
+            let unit = systemd::unit(&program, daemon, after, &text(variables.clone())?, &log, &cwd)?;
+            BTreeMap::from([(folder(os, daemon.scope, home).join(format!("{name}.service")), unit.into_bytes()), (variables, systemd::environment(daemon).into_bytes())])
+        }
     })
+}
+
+pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
+    let (located, refused): (Vec<_>, Vec<_>) = daemons
+        .into_iter()
+        .map(|daemon| match (&daemon.command.program, &daemon.binary) {
+            (Program::Bare(program), Binary::Present) => match found.get(&(daemon.scope, program.clone())).map(|answered| answered.parse::<Program>()) {
+                Some(Ok(absolute @ Program::Absolute(_))) => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
+                Some(Ok(Program::Bare(answer))) => Err(Refusal::Value { rule: Rule::Program, found: answer }),
+                Some(Err(refused)) => Err(refused),
+                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.clone()), within: Box::new(Subject::Local) }),
+            },
+            (Program::Absolute(_), Binary::Present | Binary::File(_)) | (Program::Bare(_), Binary::File(_)) => Ok(daemon),
+        })
+        .partition_result();
+    NEVec::try_from_vec(refused).map_or(Ok(located), Err)
+}
+
+pub fn status(os: Os, name: &str, exit: i32, output: &str) -> Result<Status, PlanError> {
+    let (read, command) = match os {
+        Os::Macos => {
+            #[derive(Deserialize)]
+            struct Job {
+                #[serde(rename = "\"PID\"")]
+                pid: Option<String>,
+                #[serde(rename = "\"LastExitStatus\"")]
+                wait: Option<String>,
+            }
+            let pairs = output.lines().filter_map(|line| line.strip_prefix('\t')?.strip_suffix(';')?.split_once(" = "));
+            let job = serde_path_to_error::deserialize::<_, Job>(Value::Object(pairs.map(|(key, value)| (key.to_owned(), Value::String(value.to_owned()))).collect()));
+            let job = job.map(|Job { pid, wait }| (pid.map(|pid| pid.parse::<NonZero<u32>>()), wait.map(|wait| wait.parse::<u16>().map(u16::to_le_bytes))));
+            let read = match (exit, job) {
+                (113, _) => Some(Status::Unloaded),
+                (0, Ok((Some(Ok(pid)), _))) => Some(Status::Running { pid }),
+                (0, Ok((None, Some(Ok([0 | 0x80, code]))))) => Some(Status::Exited { code }),
+                (0, Ok((None, Some(Ok([low, _]))))) => NonZero::new(low & 0x7F).filter(|signal| signal.get() < 0x7F).map(|signal| Status::Signalled { signal }),
+                (0, Ok((Some(Err(ParseIntError { .. })), _) | (None, Some(Err(ParseIntError { .. })) | None)) | Err(serde_path_to_error::Error { .. }))
+                | (i32::MIN..=-1 | 1..=112 | 114..=i32::MAX, _) => None,
+            };
+            (read, format!("launchctl list {name}"))
+        }
+        Os::Linux => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "PascalCase")]
+            struct Service {
+                #[serde(rename = "MainPID")]
+                main_pid: Option<String>,
+                exec_main_code: Option<String>,
+                exec_main_status: Option<String>,
+            }
+            let pairs = output.lines().filter_map(|line| line.split_once('='));
+            let service = serde_path_to_error::deserialize::<_, Service>(Value::Object(pairs.map(|(key, value)| (key.to_owned(), Value::String(value.to_owned()))).collect()));
+            let service = service.map(|Service { main_pid, exec_main_code, exec_main_status }| {
+                (main_pid.map(|pid| pid.parse::<u32>().map(NonZero::new)), exec_main_code.map(|code| code.parse::<u8>()), exec_main_status.map(|ended| ended.parse::<u8>()))
+            });
+            let read = match (exit, service) {
+                (0, Ok((Some(Ok(Some(pid))), Some(Ok(_)), Some(Ok(_))))) => Some(Status::Running { pid }),
+                (0, Ok((Some(Ok(None)), Some(Ok(0)), Some(Ok(_))))) => Some(Status::Unloaded),
+                (0, Ok((Some(Ok(None)), Some(Ok(1)), Some(Ok(code))))) => Some(Status::Exited { code }),
+                (0, Ok((Some(Ok(None)), Some(Ok(2 | 3)), Some(Ok(signal))))) => NonZero::new(signal).map(|signal| Status::Signalled { signal }),
+                (
+                    0,
+                    Ok(
+                        (Some(Ok(None)), Some(Ok(4..=u8::MAX)), Some(Ok(_)))
+                        | (None | Some(Err(ParseIntError { .. })), _, _)
+                        | (_, None | Some(Err(ParseIntError { .. })), _)
+                        | (_, _, None | Some(Err(ParseIntError { .. }))),
+                    )
+                    | Err(serde_path_to_error::Error { .. }),
+                )
+                | (i32::MIN..=-1 | 1..=i32::MAX, _) => None,
+            };
+            (read, format!("systemctl show {name}.service"))
+        }
+    };
+    read.ok_or_else(|| PlanError::Status { command, exit, output: output.to_owned() })
+}
+
+#[must_use]
+pub fn disabled(printed: &str, label: &str) -> bool {
+    printed.lines().any(|line| line.trim().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
+}
+
+pub fn planned(
+    os: Os,
+    prefix: &str,
+    home: &Path,
+    nofile: Option<u64>,
+    wanted: &[Daemon<Keep, Scope>],
+    held: &BTreeMap<PathBuf, Vec<u8>>,
+    loaded: &BTreeMap<(String, Scope), Status>,
+) -> Result<Vec<Change>, PlanError> {
+    let refused = wanted.iter().filter_map(|daemon| match (os, daemon.scope, daemon.limits.files, nofile) {
+        (Os::Linux, Scope::User, Some(files), Some(hard)) if u64::from(files.get()) > hard =>
+            Some(Refusal::Unhonored { subject: (&daemon.id).into(), field: Field::Files, by: By::Supervisor(Supervisor::Systemd) }),
+        (Os::Macos | Os::Linux, Scope::User | Scope::System, _, _) => None,
+    });
+    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), |refusals| Err(PlanError::Refused(refusals)))?;
+    let waiting = wanted.iter().map(|daemon| Ok((format!("{prefix}{}", daemon.id.name), (daemon, files(os, prefix, daemon, home)?)))).collect::<Result<BTreeMap<_, _>, PlanError>>()?;
+    let named = |word: &str| match Name::try_new(word) {
+        Ok(name) => Some(format!("{prefix}{name}")),
+        Err(
+            Refusal::Value { rule: _, found: _ }
+            | Refusal::Duplicate { subject: _, by: _ }
+            | Refusal::Unresolved { subject: _, names: _, within: _ }
+            | Refusal::Unhonored { subject: _, field: _, by: _ }
+            | Refusal::Cycle { daemon: _ },
+        ) => None,
+    };
+    let scoped = |path: &Path| {
+        let parent = path.parent()?;
+        [Scope::User, Scope::System].into_iter().find(|scope| parent == folder(os, *scope, home) || parent == kept(*scope, home, Own::In(Subfolder::Daemons)))
+    };
+    let carrying = held.keys().filter_map(|path| Some(((named(path.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('.')?.0)?, scoped(path)?), Some(path.clone()))));
+    let listed = loaded.keys().filter_map(|(name, scope)| Some(((named(name.strip_prefix(prefix)?)?, *scope), None)));
+    let present = grouped::<_, _, BTreeSet<PathBuf>>(carrying.chain(listed));
+    let removals = present
+        .into_iter()
+        .filter_map(|((name, scope), paths)| {
+            let own = waiting.get(&name).filter(move |(daemon, _)| daemon.scope == scope);
+            let stray = paths.into_iter().filter(move |path| own.is_none_or(move |(_, rendered)| !rendered.contains_key(path))).collect::<BTreeSet<_>>();
+            let link = systemd::link(os, scope, home, &name);
+            (own.is_none() || !stray.is_empty()).then(move || Change { name, scope, act: Act::Remove(iter::chain(stray, link).collect()), upload: None, ready: None })
+        })
+        .collect::<Vec<_>>();
+    let cleared = removals.iter().filter(|change| waiting.get(&change.name).is_some_and(move |(daemon, _)| daemon.scope == change.scope)).map(|change| change.name.as_str()).collect::<BTreeSet<_>>();
+    let start = waiting.values().map(|(daemon, _)| (&daemon.id.name, *daemon)).collect::<BTreeMap<_, _>>();
+    let layers = iter::successors(Some(start), |left| {
+        let holding = left.iter().filter(move |(_, daemon)| daemon.after.iter().any(move |before| left.contains_key(&before.name)));
+        let next = holding.map(|(name, daemon)| (*name, *daemon)).collect::<BTreeMap<_, _>>();
+        match (left.is_empty(), next.len() == left.len()) {
+            (true, _) => None,
+            (false, true) => Some(BTreeMap::new()),
+            (false, false) => Some(next),
+        }
+    });
+    let ranks = layers.enumerate().flat_map(|(rank, layer)| layer.into_keys().map(move |name| (name, rank))).collect::<BTreeMap<_, _>>();
+    let changes = waiting.into_iter().sorted_by_key(|(_, (daemon, _))| ranks.get(&daemon.id.name).copied()).map(|(name, (daemon, files))| {
+        let removed = cleared.contains(name.as_str());
+        let status = loaded.get(&(name.clone(), daemon.scope)).copied().filter(move |_| !removed).unwrap_or(Status::Unloaded);
+        let running = match status {
+            Status::Unloaded => false,
+            Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ } => true,
+        };
+        let manual = match daemon.keep.start {
+            Start::Manual => true,
+            Start::Boot | Start::Login => false,
+        };
+        let differ = files.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
+        let act = match (running, differ, manual) {
+            (true, true, _) => Act::Reload(files),
+            (false, _, false) => Act::Load(files),
+            (false, true, true) => Act::Write(files),
+            (true, false, _) | (false, false, true) => Act::Unchanged,
+        };
+        let (upload, ready) = match &act {
+            Act::Load(_) | Act::Reload(_) => (uploaded(prefix, daemon, home), daemon.keep.ready.clone().map(Box::new)),
+            Act::Write(_) => (uploaded(prefix, daemon, home), None),
+            Act::Unchanged | Act::Remove(_) => (None, None),
+        };
+        Change { name, scope: daemon.scope, act, upload, ready }
+    });
+    let changes = changes.collect::<Vec<_>>();
+    Ok(iter::chain(removals, changes).collect())
 }
 
 #[must_use]
@@ -232,25 +280,42 @@ pub fn tend(scope: Scope, home: &Path) -> String {
     own(&format!("tend.{}", hex::encode(&digest[..6])))
 }
 
-pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, PlanError> {
     let name = tend(scope, home);
-    let unicode = |path: PathBuf, what: &str| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{what} is no UTF-8")));
     let swept = match scope {
-        Scope::User => vec!["--home".to_owned(), unicode(home.to_owned(), "the home a timer sweeps")?],
+        Scope::User => vec!["--home".to_owned(), text(home.to_owned())?],
         Scope::System => vec!["--system".to_owned()],
     };
-    let copy = unicode(kept(scope, home, Own::Engine { version }), "the path of the engine's own copy")?;
+    let copy = program(kept(scope, home, Own::Engine { version }))?;
     let folder = folder(os, scope, home);
     Ok(match os {
-        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, &copy, &swept)?)]),
-        Os::Linux => systemd::timer(&copy, &swept).map(|(extension, text)| (folder.join(format!("{name}.{extension}")), text.into_bytes())).into(),
+        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, copy.as_ref(), &swept, &text(kept(scope, home, Own::Log { name: &name }))?))]),
+        Os::Linux => systemd::timer(&copy, &swept).map(|(extension, unit)| (folder.join(format!("{name}.{extension}")), unit.into_bytes())).into(),
     })
 }
 
-pub const OWN: &str = "zirbana.";
+pub(crate) fn limit(os: Os, path: &Path, bytes: &[u8]) -> Option<Size> {
+    let extension = path.extension()?;
+    match (os, core::str::from_utf8(bytes)) {
+        (Os::Macos, Ok(_) | Err(Utf8Error { .. })) if extension == "plist" => launchd::limit(bytes),
+        (Os::Linux, Ok(unit)) if extension == "service" => systemd::limit(unit),
+        (Os::Macos | Os::Linux, Ok(_) | Err(Utf8Error { .. })) => None,
+    }
+}
 
-#[must_use]
-pub fn own(word: &str) -> String { format!("{OWN}{word}") }
+pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
+    match (os, core::str::from_utf8(bytes)) {
+        (Os::Macos, Ok(job)) => launchd::names(job, program),
+        (Os::Linux, Ok(unit)) => systemd::names(unit, program),
+        (Os::Macos | Os::Linux, Err(Utf8Error { .. })) => false,
+    }
+}
 
-#[must_use]
-pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }
+fn text(path: PathBuf) -> Result<String, PlanError> { path.into_os_string().into_string().map_err(|path| PlanError::Path { path: PathBuf::from(path) }) }
+
+fn program(path: PathBuf) -> Result<Program, PlanError> { text(path)?.parse::<Program>().map_err(|refusal| PlanError::Refused(NEVec::new(refusal))) }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+mod launchd;
+mod systemd;

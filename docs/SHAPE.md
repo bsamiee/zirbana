@@ -629,7 +629,7 @@ Each category has one list of properties every member emits, ending in `TLS`:
 |  [02]   | `bucket`      | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`          |
 |  [03]   | `cache`, `kv` | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                           |
 |  [04]   | `queue`       | `STORE`, `URL`, `NAME`, `TLS`                                                        |
-|  [05]   | `stream`      | `STORE`, `URL`, `NAME`, `RETENTION`, `TLS`                                           |
+|  [05]   | `stream`      | `STORE`, `URL`, `NAME`, `APP`, `RETENTION`, `TLS`                                    |
 |  [06]   | `mail`        | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                |
 |  [07]   | `identity`    | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                             |
 |  [08]   | Process       | `HOST`, `PORT`                                                                       |

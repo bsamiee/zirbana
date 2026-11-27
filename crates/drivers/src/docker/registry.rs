@@ -18,7 +18,8 @@ use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::time;
 use zirbana_catalog::Digests;
-use zirbana_planner::docker::{Change, Image, PROJECT, Route, Untunnelled};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Change, Image, Label, Route};
 use zirbana_types::Name;
 
 use super::{Docker, DriverError, changed, daemon, gone};
@@ -39,7 +40,7 @@ pub async fn served(docker: &Docker) -> Result<SocketAddr, NEVec<DriverError>> {
         let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: None };
         let kept = Mount { target: Some("/var/lib/registry".to_owned()), source: Some(NAME.to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
         let host_config = HostConfig { port_bindings: Some(HashMap::from([(SERVED.to_owned(), Some(vec![binding]))])), mounts: Some(vec![kept]), ..HostConfig::default() };
-        let labels = Some(HashMap::from([(PROJECT.to_owned(), "registry".to_owned())]));
+        let labels = Some(HashMap::from([(Label::Project.to_string(), "registry".to_owned())]));
         let body = ContainerCreateBody { image: Some(IMAGE.to_owned()), labels, host_config: Some(host_config), ..ContainerCreateBody::default() };
         docker.create_container(Some(CreateContainerOptions { name: Some(NAME.to_owned()), ..CreateContainerOptions::default() }), body).await.map_err(DriverError::from)?;
     }
@@ -72,7 +73,7 @@ pub async fn pushed(docker: &Docker, registry: SocketAddr, image: &str, backend:
     struct Descriptor {
         digest: String,
     }
-    daemon(docker).await?.loopback.ok_or(Untunnelled)?;
+    daemon(docker).await?.loopback.ok_or(PlanError::Untunnelled)?;
     let (repository, tag) = (format!("{registry}/{backend}/{app}"), image.trim_start_matches("sha256:"));
     let named = format!("{repository}:{tag}");
     docker.tag_image(image, Some(TagImageOptions { repo: Some(repository.clone()), tag: Some(tag.to_owned()) })).await?;

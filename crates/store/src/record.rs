@@ -6,7 +6,6 @@ use std::io;
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 
-use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
 use rand::distr::{Alphanumeric, SampleString as _};
 use rand::{CryptoRng, RngExt as _};
@@ -266,15 +265,4 @@ pub fn ported<'wanted>(record: &Record, wanted: impl IntoIterator<Item = (&'want
         Ok((ported, replaced, listeners))
     })?;
     Ok((ported, replaced))
-}
-
-#[must_use]
-pub fn structure_hash<'folder>(form: &[u8], files: impl IntoIterator<Item = (&'folder str, &'folder [u8])>) -> String {
-    let pieces = iter::once(form).chain(files.into_iter().collect::<BTreeMap<_, _>>().into_iter().flat_map(|(name, bytes)| [name.as_bytes(), bytes]));
-    let digest = pieces.fold(Hash::new(), |mut digest, piece| {
-        digest.update((piece.len() as u64).to_be_bytes());
-        digest.update(piece);
-        digest
-    });
-    hex::encode(digest.finalize())
 }

@@ -1,0 +1,62 @@
+{
+    // --- [FILES] -----------------------------------------------------------------------
+
+    // --- [EXCLUSIONS]
+
+    "files.exclude": {
+        "**/.mypy_cache": true,
+        "**/.pytest_cache": true,
+        "**/.ruff_cache": true,
+        "**/.venv": true,
+        "**/__pycache__": true,
+        "**/*.tsbuildinfo": true,
+        "**/dist": true,
+        "**/node_modules": true,
+        "live-tests/tests/engine_binary_arrives/nuget/bin": true,
+        "live-tests/tests/engine_binary_arrives/nuget/obj": true,
+        "target": true
+    },
+    "files.watcherExclude": {
+        "**/.mypy_cache/**": true,
+        "**/.pytest_cache/**": true,
+        "**/.ruff_cache/**": true,
+        "**/.venv/**": true,
+        "**/__pycache__/**": true,
+        "**/dist/**": true,
+        "**/node_modules/**": true,
+        ".scratch/**": true,
+        "docs/research/**": true,
+        "live-tests/tests/engine_binary_arrives/nuget/bin/**": true,
+        "live-tests/tests/engine_binary_arrives/nuget/obj/**": true,
+        "target/**": true
+    },
+
+    // --- [SEARCH]
+
+    "search.exclude": {
+        "**/*.snap": true,
+        ".scratch": true,
+        "Cargo.lock": true,
+        "docs/research": true,
+        "packages/javascript/zirbana/src/generated": true,
+        "packages/python/zirbana/python/zirbana/_generated": true,
+        "pnpm-lock.yaml": true,
+        "uv.lock": true,
+        "zirbana.schema.json": true
+    },
+    "search.followSymlinks": false,
+
+    // --- [EXPLORER] --------------------------------------------------------------------
+
+    "explorer.fileNesting.enabled": true,
+    "explorer.fileNesting.patterns": {
+        ".gitignore": ".gitattributes",
+        "Cargo.toml": "Cargo.lock, clippy.toml, rust-toolchain.toml, rustfmt.toml",
+        "CLAUDE.md": "AGENTS.md",
+        "mise.toml": "nextest.toml",
+        "config.toml": "deny.toml",
+        "package.json": "pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
+        "pyproject.toml": "uv.lock",
+        "README.md": "LICENSE"
+    }
+}

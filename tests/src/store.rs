@@ -13,7 +13,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_store::{Holds, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared, structure_hash};
+use zirbana_store::{Holds, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared};
 use zirbana_types::{Generated, Name, Refusal, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -31,12 +31,6 @@ const THREE: &str = "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU";
 const FIVE: &str = "m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA";
 
 const SECRETS: [Generated; 4] = [Generated::Password, Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];
-
-const FORM: &[u8] = br#"{"extensions":["vector"],"structure":"db"}"#;
-
-const TABLES: (&str, &[u8]) = ("001-tables.sql", b"CREATE TABLE note (id bigint PRIMARY KEY);\n");
-
-const INDEX: (&str, &[u8]) = ("002-index.sql", b"CREATE INDEX note_id ON note (id);\n");
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -284,30 +278,6 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
     let want = replaced.then(|| Replaced { instance: postgres.clone(), port: server, was }).into_iter().collect::<BTreeSet<_>>();
     assert_eq!((now == Some(was), named), (!replaced, want), "kept {was}, held on {holder}, published {published}, asked {asking:?}: now {now:?}");
     Ok(())
-}
-
-// --- [HASH]
-
-#[test]
-fn the_hash_is_sha_256_over_the_form_and_each_file_by_name_and_bytes_in_name_order() {
-    const STRUCTURE_SHA256: &str = "b2fbe8edbddfe170493297c862d6734ee3bb799118d9e4736a74082cbac5017f";
-    assert_eq!(structure_hash(FORM, [TABLES, INDEX]), STRUCTURE_SHA256, "each piece behind its length");
-}
-
-#[test]
-fn files_given_in_another_order_hash_alike() {
-    assert_eq!(structure_hash(FORM, [INDEX, TABLES]), structure_hash(FORM, [TABLES, INDEX]), "files in name order, whatever order a folder lists them");
-}
-
-#[rstest]
-#[case::another_form(br#"{"extensions":[],"structure":"db"}"#, &[TABLES, INDEX])]
-#[case::a_file_renamed(FORM, &[TABLES, ("003-index.sql", INDEX.1)])]
-#[case::a_byte_changed(FORM, &[TABLES, ("002-index.sql", b"CREATE INDEX note_id ON note (id) ;\n")])]
-#[case::a_file_removed(FORM, &[TABLES])]
-#[case::an_empty_file_added(FORM, &[TABLES, INDEX, ("003-empty.sql", b"")])]
-#[case::bytes_moved_from_a_name_into_its_file(FORM, &[("001-tables.sq", b"lCREATE TABLE note (id bigint PRIMARY KEY);\n".as_slice()), INDEX])]
-fn any_change_of_the_form_or_the_folder_changes_the_hash(#[case] form: &[u8], #[case] files: &[(&str, &[u8])]) {
-    assert_ne!(structure_hash(form, files.iter().copied()), structure_hash(FORM, [TABLES, INDEX]), "against FORM, TABLES, and INDEX");
 }
 
 // --- [PROPERTIES]

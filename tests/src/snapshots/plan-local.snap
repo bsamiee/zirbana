@@ -1,0 +1,24 @@
+---
+source: tests/src/plan.rs
+expression: plan.to_string()
+---
+guest: restart
+container zirbana.tools.local.cache: restart
+container builder: restart
+engine 1.4.2: write
+timer zirbana.tend: reload
+image ghcr.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e, docker.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e: pull
+network zirbana.tools.local: create
+volume zirbana.tools.local.postgres: create
+container zirbana.tools.local.old: remove
+container zirbana.tools.local.postgres: create
+container zirbana.tools.local.cache: recreate
+container zirbana.tools.local.queue: update
+container zirbana.tools.local.mail: unchanged
+container zirbana.tools.local.postgres-pgbouncer: create
+network zirbana.tools.other: remove
+daemon zirbana.tools.local.sync: remove
+daemon zirbana.tools.local.sync: load
+daemon zirbana.tools.local.relay: reload
+daemon zirbana.tools.local.backfill: write
+daemon zirbana.tools.local.exporter: unchanged

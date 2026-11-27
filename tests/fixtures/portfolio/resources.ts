@@ -64,6 +64,7 @@ export interface Stream {
     readonly url: string;
     readonly name: string;
     readonly retention: string;
+    readonly app: string;
     readonly tls: boolean;
 }
 
@@ -108,7 +109,7 @@ export const resources = (): Resources => {
     const found: Resources = sealed({
         cache: sealed({ host: text("ZIRBANA_CACHE_HOST"), port: port("ZIRBANA_CACHE_PORT"), user: text("ZIRBANA_CACHE_USER"), prefix: text("ZIRBANA_CACHE_PREFIX"), tls: flag("ZIRBANA_CACHE_TLS") }, { password: text("ZIRBANA_CACHE_PASSWORD"), url: text("ZIRBANA_CACHE_URL") }),
         db: sealed({ host: text("ZIRBANA_DB_HOST"), port: port("ZIRBANA_DB_PORT"), user: text("ZIRBANA_DB_USER"), database: text("ZIRBANA_DB_DATABASE"), tls: flag("ZIRBANA_DB_TLS") }, { password: text("ZIRBANA_DB_PASSWORD"), url: text("ZIRBANA_DB_URL"), poolUrl: text("ZIRBANA_DB_POOL_URL"), readUrl: text("ZIRBANA_DB_READ_URL") }),
-        events: sealed({ store: word("ZIRBANA_EVENTS_STORE", "postgres"), name: text("ZIRBANA_EVENTS_NAME"), retention: text("ZIRBANA_EVENTS_RETENTION"), tls: flag("ZIRBANA_EVENTS_TLS") }, { url: text("ZIRBANA_EVENTS_URL") }),
+        events: sealed({ store: word("ZIRBANA_EVENTS_STORE", "postgres"), name: text("ZIRBANA_EVENTS_NAME"), retention: text("ZIRBANA_EVENTS_RETENTION"), app: text("ZIRBANA_EVENTS_APP"), tls: flag("ZIRBANA_EVENTS_TLS") }, { url: text("ZIRBANA_EVENTS_URL") }),
         files: sealed({ endpoint: text("ZIRBANA_FILES_ENDPOINT"), region: text("ZIRBANA_FILES_REGION"), bucket: text("ZIRBANA_FILES_BUCKET"), accessKeyId: text("ZIRBANA_FILES_ACCESS_KEY_ID"), tls: flag("ZIRBANA_FILES_TLS"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_FILES_SECRET_ACCESS_KEY") }),
         jobs: sealed({ store: word("ZIRBANA_JOBS_STORE", "postgres"), name: text("ZIRBANA_JOBS_NAME"), tls: flag("ZIRBANA_JOBS_TLS") }, { url: text("ZIRBANA_JOBS_URL") }),
         media: sealed({ endpoint: text("ZIRBANA_MEDIA_ENDPOINT"), region: text("ZIRBANA_MEDIA_REGION"), bucket: text("ZIRBANA_MEDIA_BUCKET"), accessKeyId: text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), tls: flag("ZIRBANA_MEDIA_TLS"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY") }),

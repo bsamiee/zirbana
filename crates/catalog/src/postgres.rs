@@ -9,9 +9,9 @@ use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess};
 use serde_with::{SetPreventDuplicates, TryFromInto, serde_as};
-use zirbana_types::{ExecProbe, ExternallyTagged, Folder, Generated, Name, Ready, Tagged, TcpProbe};
+use zirbana_types::{Duration, ExecProbe, ExternallyTagged, Folder, Generated, Name, Ready, Signal, Stop, Tagged, TcpProbe};
 
-use crate::{Built, Digests, Machine, Server, Upload};
+use crate::{Built, Digests, Machine, Unit, Upload};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -172,24 +172,24 @@ ignore_startup_parameters = extra_float_digits
 "
     );
     let userlist = format!("\"postgres\" \"{}\"\n", password.expose_secret().replace('"', "\"\""));
-    Some(Machine {
-        server: Server {
-            command: NEVec::from(("postgres".to_owned(), SETTINGS.into_iter().flat_map(|setting| ["-c", setting]).map(str::to_owned).collect())),
-            env: BTreeMap::from([("POSTGRES_PASSWORD", password.clone())]),
-            user: None,
-            port,
-            volume: Some("/var/lib/postgresql"),
-            ready: Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}")], .. }),
-            uploads: Vec::new(),
-        },
-        pooler: Some(Server {
-            command: nev!["pgbouncer".to_owned(), INI.to_owned()],
-            env: BTreeMap::new(),
-            user: Some("postgres"),
-            port: pooler,
-            volume: None,
-            ready: Ready::Tcp(TcpProbe { tcp: pooler, .. }),
-            uploads: vec![upload(INI, ini), upload(USERLIST, userlist)],
-        }),
-    })
+    let server = Unit {
+        command: NEVec::from(("postgres".to_owned(), SETTINGS.into_iter().flat_map(|setting| ["-c", setting]).map(str::to_owned).collect())),
+        env: BTreeMap::from([("POSTGRES_PASSWORD", password.clone())]),
+        port,
+        volume: Some("/var/lib/postgresql"),
+        ready: Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}")], .. }),
+        stop: Stop { within: Duration::from_secs(const { NonZero::new(60).unwrap() }), .. },
+        ..
+    };
+    let pgbouncer = Unit {
+        name: Some("pgbouncer"),
+        command: nev!["pgbouncer".to_owned(), INI.to_owned()],
+        user: Some("postgres"),
+        port: pooler,
+        ready: Ready::Tcp(TcpProbe { tcp: pooler, .. }),
+        stop: Stop { signal: Some(Signal::Int), within: Duration::from_secs(const { NonZero::new(90).unwrap() }) },
+        uploads: vec![upload(INI, ini), upload(USERLIST, userlist)],
+        ..
+    };
+    Some(Machine { units: nev![server, pgbouncer] })
 }

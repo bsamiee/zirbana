@@ -6045,7 +6045,6 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
- "bollard-stubs",
  "cargo_metadata",
  "clap",
  "clap-verbosity-flag",
@@ -6236,6 +6235,7 @@ name = "zirbana-planner"
 version = "0.0.0"
 dependencies = [
  "bollard-stubs",
+ "bytesize",
  "derive_more",
  "hex",
  "hmac-sha256",

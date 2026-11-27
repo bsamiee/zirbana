@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use futures::StreamExt as _;
-use nonempty_collections::NEVec;
+use nonempty_collections::nev;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use tokio::net::UnixStream;
@@ -18,15 +18,17 @@ use zirbana_drivers::docker::{changed, daemon, observed};
 use zirbana_drivers::postgres::read;
 use zirbana_drivers::procedure::{ShareError, carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{PartError, Project, image, name, part, project, published};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Project, name, part, project, published};
+use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::share::{Wanted, mover, worked};
 use zirbana_resolver::{Instance, Keep, Resources, ShareKind, resolved, spelled};
-use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Category, Generated, Name, Owner};
+use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, files, ported, shared, updated};
+use zirbana_types::{Category, Generated, Name, Owner, Scope};
 
 use super::apply::guested;
 use super::emit::emitted;
-use super::plan::{docker, folder, steps};
+use super::plan::{docker, steps};
 use super::session::held;
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
@@ -63,7 +65,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let wanting = instances
         .iter()
         .map(|Instance { category, shares, placed: member }| {
-            let instance = Name::try_new(zirbana_catalog::instance(*category, *member)).map_err(|refusal| PartError::Refused(NEVec::new(refusal)))?;
+            let instance = Name::try_new(zirbana_catalog::instance(*category, *member)).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
             let secrets = secrets(*category, *member).ok_or(ShareError::Unshared { member: *member })?;
             let asked = shares.iter().flat_map(|share| {
                 let (spelling, (rows, senders)) = (spelled(&share.owner, *category), work(&share.kind));
@@ -82,7 +84,8 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let (observed, _, _, volumes) = observed(&docker, backend).await?;
     let (names, publishing) = (volumes.into_iter().map(|volume| volume.name).collect::<BTreeSet<_>>(), published(&observed));
     let (tell, told) = oneshot::channel();
-    let record = updated(&folder(host), backend, move |before| {
+    let engine = kept(Scope::User, &host.home.home, Own::Folder);
+    let record = updated(&engine, backend, move |before| {
         let drawing = wanting.iter().map(|part| Part { instance: part.instance.clone(), volume: &part.volume, secrets: part.secrets }).collect::<Vec<_>>();
         let drawn = drawn(before, &drawing, &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
         let wanted = wanting.iter().flat_map(|part| ports(part.member).iter().map(|port| (&part.instance, *port)));
@@ -96,17 +99,18 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         }
     })
     .await?;
-    let replaced = told.await.map_err(|source| EngineError::Io { operation: Operation::Lock("store"), source: io::Error::other(source) })?;
+    let [_, lock] = files(&engine, backend);
+    let replaced = told.await.map_err(|source| EngineError::Io { operation: Operation::Lock(lock), source: io::Error::other(source) })?;
     let record_of = |instance: &Name| record.instances.get(instance).ok_or_else(|| EngineError::Unkept { instance: instance.clone() });
     let daemon = daemon(&docker).await?;
     let machines = iter::zip(instances, &parts)
         .map(|(Instance { category, shares: _, placed: member }, instance)| {
             let kept = record_of(instance)?;
             let formed = machine(*category, *member, instance, &kept.secrets).ok_or_else(|| EngineError::Unkept { instance: instance.clone() })?;
-            Ok::<_, EngineError>(part(&Project { name: &project(backend), session: &project(backend) }, instance, &image(*member, &daemon)?, formed, &kept.ports, containers, SYSTEM)?)
+            Ok::<_, EngineError>(part(&Project { name: &project(backend), session: &project(backend) }, instance, *member, formed, &kept.ports, containers, &daemon)?)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let steps = steps(&docker, backend, containers, &machines, bound).await?;
+    let steps = steps(&docker, &host.home.home, backend, containers, &machines, bound).await?;
     applied(async |change| Box::pin(changed(&docker, change)).await, bound, steps).await.map_err(EngineError::Docker)?;
     let replicas = |owner: &Owner| match owner {
         Owner::App { app, key: _ } => {

@@ -5,4 +5,4 @@ export function project(): "doppler.project" {
     return "doppler.project";
 }
 
-export const doppler = { project } as const;
+export const doppler: { readonly project: typeof project } = { project };

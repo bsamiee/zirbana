@@ -1,0 +1,53 @@
+---
+source: tests/src/launchd.rs
+expression: text
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>zirbana.tend.785167436a92</string>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>Aqua</string>
+		<string>Background</string>
+	</array>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>1</integer>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/dev/.zirbana/engine/1.4.2/zirbana</string>
+		<string>tend</string>
+		<string>--home</string>
+		<string>/Users/dev</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/Users/dev/.zirbana/logs/zirbana.tend.785167436a92.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/dev/.zirbana/logs/zirbana.tend.785167436a92.log</string>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict>
+			<key>Minute</key>
+			<integer>0</integer>
+		</dict>
+		<dict>
+			<key>Minute</key>
+			<integer>15</integer>
+		</dict>
+		<dict>
+			<key>Minute</key>
+			<integer>30</integer>
+		</dict>
+		<dict>
+			<key>Minute</key>
+			<integer>45</integer>
+		</dict>
+	</array>
+	<key>ZirbanaLogsMaxSize</key>
+	<integer>50000000</integer>
+</dict>
+</plist>

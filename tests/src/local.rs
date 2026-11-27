@@ -19,8 +19,8 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
         "containers":[{"id":"container:search","image":"<image>","command":["serve","--port","8080"],"env":{"MODE":"a"},"lifetime":"ephemeral",
                        "keep":{"start":"manual","restart":"never","attempts":"unlimited","ready":{"tcp":8080},"stop":{"signal":"QUIT","within":"1m"}},
                        "port":8080,"logs":{"maxSize":"20 MB","maxFiles":3}}],
-        "daemons":[{"id":"daemon:sync","command":["sync","--watch"],"binary":{"file":"./bin/sync"},"scope":"system","env":{"PATH":"/opt/bin"},"cwd":"/srv/sync",
-                    "user":"sync","limits":{"memory":"1GiB","cpus":2,"files":4096},"after":["daemon:net"],"logs":{"maxSize":"70 MB"},
+        "daemons":[{"id":"daemon:sync","command":["sync","--watch"],"binary":{"file":"./bin/sync"},"scope":"system","env":{"PATH":"/opt/bin","_LOG9":"x"},"cwd":"/srv/sync",
+                    "user":"_sync","limits":{"memory":"1GiB","cpus":2,"files":4096},"after":["daemon:net"],"logs":{"maxSize":"70 MB"},
                     "keep":{"start":"boot","restart":"always","attempts":3,"ready":"notify"}},
                    {"id":"daemon:net","command":["/usr/sbin/net"]}]}"#,
     || Ok(Local {
@@ -48,9 +48,9 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 command: CommandLine { program: Program::Bare("sync".to_owned()), arguments: vec!["--watch".to_owned()] },
                 binary: Binary::File("./bin/sync".to_owned()),
                 scope: Some(Scope::System),
-                env: BTreeMap::from([("PATH".to_owned(), "/opt/bin".to_owned())]),
+                env: BTreeMap::from([("PATH".parse()?, "/opt/bin".to_owned()), ("_LOG9".parse()?, "x".to_owned())]),
                 cwd: Some("/srv/sync".parse()?),
-                user: Some("sync".to_owned()),
+                user: Some("_sync".parse()?),
                 limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
                 after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
                 logs: Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }) },
@@ -122,6 +122,11 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::container_as_a_list(r#"{"containers":[["container:search","<image>"]]}"#, "local.containers[0]")]
 #[case::container_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"<image>","restart":"always"}]}"#, "local.containers[0].restart")]
 #[case::container_variable_twice(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE":"a","MODE":"b"}}]}"#, "local.containers[0].env")]
+#[case::container_variable_of_no_name(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"":"a"}}]}"#, "local.containers[0].env.")]
+#[case::container_variable_holding_an_equals_sign(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE=x":"a"}}]}"#, "local.containers[0].env.MODE=x")]
+#[case::container_variable_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MO\u0000DE":"a"}}]}"#, "local.containers[0].env.MO\0DE")]
+#[case::container_value_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE":"a\u0000b"}}]}"#, "local.containers[0].env.MODE")]
+#[case::container_argument_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"<image>","command":["serve","a\u0000b"]}]}"#, "local.containers[0].command[1]")]
 #[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
 #[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime.ephemeral")]
 #[case::expiring_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":["2d","activity"]}}]}"#, "local.containers[0].lifetime.expiring")]
@@ -135,6 +140,10 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::command_of_no_program(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command")]
 #[case::program_a_supervisor_refuses(r#"{"daemons":[{"id":"daemon:sync","command":["bin/sync","a"]}]}"#, "local.daemons[0].command[0]")]
 #[case::argument_that_is_no_text(r#"{"daemons":[{"id":"daemon:sync","command":["sync",5]}]}"#, "local.daemons[0].command[1]")]
+#[case::argument_holding_a_nul(r#"{"daemons":[{"id":"daemon:sync","command":["sync","a\u0000b"]}]}"#, "local.daemons[0].command[1]")]
+#[case::variable_after_a_digit(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"1LOG":"a"}}]}"#, "local.daemons[0].env.1LOG")]
+#[case::variable_holding_a_dash(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"LOG-LEVEL":"a"}}]}"#, "local.daemons[0].env.LOG-LEVEL")]
+#[case::value_holding_a_nul(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"LOG":"a\u0000b"}}]}"#, "local.daemons[0].env.LOG")]
 #[case::binary_outside_its_words(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"absent"}]}"#, "local.daemons[0].binary")]
 #[case::binary_file_as_a_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"file"}]}"#, "local.daemons[0].binary.file")]
 #[case::binary_present_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"present":null}}]}"#, "local.daemons[0].binary.present")]
@@ -145,6 +154,17 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::cwd_of_no_text(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":""}]}"#, "local.daemons[0].cwd")]
 #[case::cwd_from_a_folder_inside(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"srv/sync"}]}"#, "local.daemons[0].cwd")]
 #[case::cwd_through_a_parent(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/../sync"}]}"#, "local.daemons[0].cwd")]
+#[case::cwd_ending_in_a_space(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/sync "}]}"#, "local.daemons[0].cwd")]
+#[case::cwd_holding_a_nul(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/a\u0000b"}]}"#, "local.daemons[0].cwd")]
+#[case::user_of_no_name(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":""}]}"#, "local.daemons[0].user")]
+#[case::user_after_a_space(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":" sync"}]}"#, "local.daemons[0].user")]
+#[case::user_before_a_space(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"sync "}]}"#, "local.daemons[0].user")]
+#[case::user_holding_a_tab(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"sy\tnc"}]}"#, "local.daemons[0].user")]
+#[case::user_holding_a_colon(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"sy:nc"}]}"#, "local.daemons[0].user")]
+#[case::user_holding_a_slash(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"sy/nc"}]}"#, "local.daemons[0].user")]
+#[case::user_of_digits(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"1001"}]}"#, "local.daemons[0].user")]
+#[case::user_of_a_dash_and_digits(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"-1"}]}"#, "local.daemons[0].user")]
+#[case::user_of_two_dots(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":".."}]}"#, "local.daemons[0].user")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
 #[case::daemon_logs_by_a_name_of_no_field(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"70 MB"}}]}"#, "local.daemons[0].logs.max")]
 #[case::daemon_logs_with_a_count_of_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":3}}]}"#, "local.daemons[0].logs.maxFiles")]

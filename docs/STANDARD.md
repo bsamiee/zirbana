@@ -13,15 +13,15 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [03]   | Same run              | Calls, macros, and types refused by path, each with its replacement | `clippy.toml`                 |
 |  [04]   | `cargo dylint`        | Duplicate bodies and types, lost errors, detached tasks, blocking   | `[workspace.metadata.dylint]` |
 |  [05]   | `cargo doc`           | Broken and private intra-doc links, invalid code blocks and HTML    | `[workspace.lints.rustdoc]`   |
-|  [06]   | `cargo deny`          | Advisories, edges between crates, refused crates, licenses          | `deny.toml`                   |
+|  [06]   | `cargo deny`          | Advisories, edges between crates, refused crates, licenses          | `.cargo/deny.toml`            |
 |  [07]   | `cargo shear`         | Dependencies no target reads, `[dev-dependencies]` included         | Each crate's `Cargo.toml`     |
 |  [08]   | `cargo xtask check`   | Schema, generated builders, and manifest versions match the types   | `xtask`                       |
-|  [09]   | `tombi lint`          | TOML keys no reader reads, values of a wrong type, table order      | `tombi.toml`                  |
+|  [09]   | `tombi lint`          | TOML keys no reader reads, values of a wrong type, table order      | `[tool.tombi]`                |
 |  [10]   | `pnpm install`        | Workspace installs from its lockfile unchanged                      | `pnpm-lock.yaml`              |
 |  [11]   | `tsc --build`         | Fixtures' TypeScript definitions against the built package          | `tests/fixtures`              |
 |  [12]   | `ruff check`          | Python package and tests under default rules, generated module out  | `pyproject.toml` of `zirbana` |
 |  [13]   | `pytest`              | Python runner's documents and sites, `ty`, and Pyright              | `packages/python/zirbana`     |
-|  [14]   | `cargo +stable check` | `zirbana-worker` and its tests on stable Rust                       | `mise.toml`                   |
+|  [14]   | `cargo +stable check` | `zirbana-worker` and its tests on stable Rust                       | `.config/mise.toml`           |
 |  [15]   | `cargo insta test`    | Every test under nextest with leak and slow limits, every snapshot  | `.config/nextest.toml`        |
 |  [16]   | Metrics test          | Per-crate files, lines, wide lines, types, functions, `pub`, edges  | `tests/src/snapshots`         |
 
@@ -42,12 +42,54 @@ Checks, rules, and crates particular to this repository's Rust.
 - Engine crates build on the dated nightly of `rust-toolchain.toml`, the date Rasm's lint library builds on, which moves in Rasm first
 - Crates a consumer's app builds (`zirbana-worker`) build on newest stable Rust with no feature gate and no dependency that enables one
 - Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
+- Tool files sit where their tool reads them with no flag: `.config` for mise and nextest, `.cargo` for `cargo deny`, `[tool.tombi]` of the root `pyproject.toml`
+- `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
+- `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
 - `tests/fixtures/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
 - Text the engine renders is an `insta` snapshot under `tests/src/snapshots`, which a person accepts after reading it
 - Lines past 150 columns are a metric a change does not raise, under the formatter's one width of 200
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares
 - `single_reader` also exempts a function a `const` table names, as `Rasm/tools/dylint/items/modules.rs` states
 - Second versions of a crate fail `cargo deny`, and each older release a dependency pins is one `skip` row with its reason
+
+[REFUSED_FORMS]: Forms the lints refuse, each with the form that passes
+- `.ok()`, `.is_ok()`, `.is_err()`, `Err(_)`, or `matches!(x, Ok(_))` over a parse or decode result -> a match naming the error's type, as `Err(AddrParseError { .. })`
+- `try_from(..).unwrap_or(MAX)` for a saturating conversion -> `expect` with its reason, until the lint library exempts it
+- `map_or_else(String::new, ..)` and every empty-string default -> the absent case as its own arm
+- Text, `Vec<String>`, a `format!` error, `Box<dyn Error>`, a tuple, or an empty list standing for failure in any `Result`, test helpers included -> a typed error
+- `String` or `&str` path field in an error -> `PathBuf`
+- Text compared to decide behavior, and error or identity text compared outside an assertion macro -> the typed value, as `OsStr` for a file name
+- `matches!`, `if x == Enum::V`, or a catch-all arm over a workspace enum -> a `match` naming every variant
+- `..` over a crate struct's fields in a pattern -> each field named, `field: _` for one ignored
+- Private or `pub(crate)` item with one reader -> nested inside that reader, in the tests crate too
+- Inline `mod name { .. }` outside tests -> a file per module
+- Error type past about 100 bytes -> the large variant's fields boxed
+- Two error variants of the same fields -> one variant
+- Binding one letter off another in scope, as `named` beside `names` -> another word
+- Closure parameter reusing a function parameter's or an outer closure's name -> another word
+- Inner closure borrowing an outer closure's binding -> `move`
+- Inline generic bound -> a `where` clause, and `Self` in place of the type's own name
+- Macro renaming a trait method's parameters -> the trait's own names
+- `.into_iter().chain(..)` -> `iter::chain(a, b)`
+- `.as_slice()` for a slice pattern -> a match on `&vec`
+- `.map(f).unwrap_or_default()` -> `map_or_default(f)`, and no `.then_some(a).unwrap_or_else(b)`
+- Item declared after a statement -> items first
+- `serde_json::from_str` and `from_slice` in tests -> `serde_path_to_error::deserialize`
+- Value from a generic `parse` helper first read through a method call, which infers `!` -> its type stated where it is bound
+- Crate naming a crate its direction forbids, even for one type -> the value as plain data its caller maps
+- `map_err(|_: E| ..)` -> the source kept in the new error, and an `expect` for it names `discarded_error_source`
+- `Err(..)` arm of constant body over the `Result` itself, and a binding catch-all over a `Result` of a workspace error -> each variant named
+- `_` at a tuple position whose type is a workspace enum -> each variant named
+- Text-keyed map addressed by fixed keys, and `Value::get` or `Value["key"]` in tests -> a record decoded through `serde_path_to_error`
+- Value rendered to text and then compared or used as a map key -> the typed value
+- `Deserialize::deserialize` with no path, a `MapDeserializer` included -> `serde_path_to_error::deserialize`
+- `.iter().zip(..)` -> `iter::zip`, and `assert!(x.is_none())` -> `assert_matches!`
+- `match` over a `bool` or as an equality check -> `if`, and arms of one body merged
+- `f(nonzero.get())` -> `.map(NonZero::get).map(f)`, and `Instant - Duration` -> `checked_sub`
+- `let` or closure parameter shadowing an unrelated binding -> another word
+- `#![feature]` the crate no longer reads -> removed, as rustc's `unused_features` fails the build
+- `chunk_by`, `sorted_*`, and `join` of `itertools` need `use_alloc`, and `counts` needs `use_std`, under `default-features = false`
+- Exported object literal of shorthand properties in generated TypeScript -> an annotated export, as `tsc --build` refuses it with TS9016
 
 ## [02]-[CODE]
 

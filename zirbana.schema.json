@@ -409,6 +409,7 @@
             "array",
             "null"
           ],
+          "default": null,
           "items": {
             "type": "string"
           },
@@ -610,9 +611,13 @@
         },
         "user": {
           "description": "User it runs as, under system scope: root unless stated.",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UserName"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -2738,8 +2743,12 @@
         "tcp"
       ]
     },
+    "UserName": {
+      "description": "Name of the user a daemon runs as.",
+      "type": "string"
+    },
     "WorkingDirectory": {
-      "description": "A folder a daemon runs in: a path from `/` with no `..` name.",
+      "description": "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end.",
       "type": "string"
     },
     "Zone": {

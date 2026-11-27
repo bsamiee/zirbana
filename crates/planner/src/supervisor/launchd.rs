@@ -1,8 +1,11 @@
 use core::iter;
+use core::num::{NonZero, ParseIntError};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 
 use itertools::Itertools as _;
+use quick_xml::escape::unescape;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
@@ -13,15 +16,25 @@ use zirbana_types::{Os, Restart, Scope, Size, Stop};
 use super::path;
 use crate::tend::MINUTES;
 
-enum Value<'job> {
-    String(&'job str),
-    Integer(i128),
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const LIMIT: &str = "ZirbanaLogsMaxSize";
+
+const PROGRAM: &str = "ProgramArguments";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+enum Value<'list> {
+    String(Cow<'list, str>),
+    Integer(u64),
     Bool(bool),
     Array(Vec<Self>),
-    Dict(BTreeMap<&'job str, Self>),
+    Dict(BTreeMap<Cow<'list, str>, Self>),
 }
 
-pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> io::Result<Vec<u8>> {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> Vec<u8> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
@@ -32,112 +45,162 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
         user,
         limits: Limits { memory: _, cpus: _, files },
         after: _,
-        logs: Logs { max_size: Size(limit) },
+        logs: Logs { max_size },
         keep: Keep { start: _, restart, attempts: _, ready: _, stop: Stop { signal: _, within } },
         on: (),
     } = daemon;
-    let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles", Value::Integer(files.get().into()))])));
-    let variables = iter::once(("PATH", path(Os::Macos))).chain(env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
-    let job = [
-        ("EnvironmentVariables", Some(Value::Dict(variables.map(|(key, value)| (key, Value::String(value))).collect()))),
-        ("ExitTimeOut", Some(Value::Integer(within.seconds().into()))),
+    let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles".into(), Value::Integer(files.get().into()))])));
+    let variables = iter::once(("PATH", path(Os::Macos))).chain(env.iter().map(|(key, value)| (key.as_ref(), value.as_str())));
+    let alive = match restart {
+        Restart::Never => None,
+        Restart::OnFailure => Some(Value::Dict(BTreeMap::from([("SuccessfulExit".into(), Value::Bool(false))]))),
+        Restart::Always => Some(Value::Bool(true)),
+    };
+    let keys = [
+        ("EnvironmentVariables", Some(Value::Dict(variables.map(|(key, value)| (key.into(), Value::String(value.into()))).collect()))),
+        ("ExitTimeOut", Some(Value::Integer(within.seconds().unsigned_abs()))),
         ("HardResourceLimits", files()),
-        (
-            "KeepAlive",
-            match restart {
-                Restart::Never => None,
-                Restart::OnFailure => Some(Value::Dict(BTreeMap::from([("SuccessfulExit", Value::Bool(false))]))),
-                Restart::Always => Some(Value::Bool(true)),
-            },
-        ),
-        ("Label", Some(Value::String(name))),
-        ("LimitLoadToSessionType", Some(sessions(*scope))),
-        ("ProgramArguments", Some(Value::Array(iter::once(program).chain(arguments.iter().map(String::as_str)).map(Value::String).collect()))),
+        ("KeepAlive", alive),
         ("RunAtLoad", Some(Value::Bool(true))),
         ("SoftResourceLimits", files()),
-        ("StandardErrorPath", Some(Value::String(log))),
-        ("StandardOutPath", Some(Value::String(log))),
-        ("UserName", user.as_deref().map(Value::String)),
-        ("WorkingDirectory", Some(Value::String(cwd))),
-        (LIMIT, Some(Value::Integer(limit.get().into()))),
+        ("UserName", user.as_ref().map(|user| Value::String(user.as_ref().into()))),
+        ("WorkingDirectory", Some(Value::String(cwd.into()))),
     ];
-    plist(job.into_iter().filter_map(|(key, value)| Some((key, value?))).collect())
+    let arguments = iter::once(program).chain(arguments.iter().map(String::as_str));
+    plist(name, *scope, arguments, log, *max_size, keys.into_iter().filter_map(|(key, value)| Some((key, value?))))
 }
 
-const LIMIT: &str = "ZirbanaLogsMaxSize";
+pub(super) fn timer(name: &str, scope: Scope, program: &str, swept: &[String], log: &str) -> Vec<u8> {
+    let Logs { max_size } = Logs::default();
+    let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute".into(), Value::Integer(minute))])));
+    let keys = [("LowPriorityIO", Value::Bool(true)), ("Nice", Value::Integer(1)), ("StartCalendarInterval", Value::Array(minutes.collect()))];
+    plist(name, scope, iter::chain([program, "tend"], swept.iter().map(String::as_str)), log, max_size, keys)
+}
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A file whose limit reads as no count above zero states none, and its log stays unrotated"))]
 pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
-    let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
-    let mut opened = 0_u8;
-    let elements = iter::from_fn(|| {
-        loop {
-            match reader.read_event().ok()? {
-                Event::Start(_) if opened < 2 => opened += 1,
-                Event::Start(start) => return Some((start.name().as_ref().to_owned(), Some(reader.read_text(start.name()).ok()?))),
-                Event::Empty(empty) => return Some((empty.name().as_ref().to_owned(), None)),
-                Event::End(_) | Event::Eof => return None,
-                Event::Text(_) | Event::CData(_) | Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) | Event::GeneralRef(_) => (),
+    match read(bytes, LIMIT)? {
+        Value::Integer(count) => NonZero::new(count).map(Size),
+        Value::String(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => None,
+    }
+}
+
+pub(super) fn names(text: &str, program: &str) -> bool {
+    match &read(text.as_bytes(), PROGRAM) {
+        Some(Value::Array([Value::String(first), ..])) => first == program,
+        Some(Value::Array([Value::Integer(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_), ..] | []) | Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Dict(_)) | None => false,
+    }
+}
+
+#[expect(clippy::expect_used, reason = "`quick-xml`'s writer states each write as an `io::Result`, and a write into a `Vec<u8>` meets no I/O")]
+fn plist<'list>(
+    name: &'list str,
+    scope: Scope,
+    program: impl Iterator<Item = &'list str>,
+    log: &'list str,
+    Size(limit): Size,
+    keys: impl IntoIterator<Item = (&'static str, Value<'list>)>,
+) -> Vec<u8> {
+    fn escaped(text: &str) -> String {
+        text.chars().fold(String::with_capacity(text.len()), |mut escaped, character| {
+            match character {
+                '&' => escaped.push_str("&amp;"),
+                '<' => escaped.push_str("&lt;"),
+                '>' => escaped.push_str("&gt;"),
+                _ => escaped.push(character),
             }
-        }
-    });
-    elements.tuple_windows().find_map(|((tag, key), (kind, value))| match (tag.as_str(), key.as_deref(), kind.as_str(), value) {
-        ("key", Some(LIMIT), "integer", Some(value)) => value.parse().ok().map(Size),
-        _ => None,
-    })
-}
-
-pub(super) fn timer(name: &str, scope: Scope, program: &str, swept: &[String]) -> io::Result<Vec<u8>> {
-    let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute", Value::Integer(minute))])));
-    plist(BTreeMap::from([
-        ("Label", Value::String(name)),
-        ("LimitLoadToSessionType", sessions(scope)),
-        ("LowPriorityIO", Value::Bool(true)),
-        ("Nice", Value::Integer(1)),
-        ("ProgramArguments", Value::Array(iter::chain([program, "tend"], swept.iter().map(String::as_str)).map(Value::String).collect())),
-        ("StartCalendarInterval", Value::Array(minutes.collect())),
-    ]))
-}
-
-fn plist(job: BTreeMap<&str, Value<'_>>) -> io::Result<Vec<u8>> {
+            escaped
+        })
+    }
     fn written<W>(writer: &mut Writer<W>, value: &Value<'_>) -> io::Result<()>
     where W: io::Write {
-        let text = |text: &str| BytesText::from_escaped(escaped(text));
         match value {
-            Value::String(string) => writer.create_element("string").write_text_content(text(string))?,
+            Value::String(string) => writer.create_element("string").write_text_content(BytesText::from_escaped(escaped(string)))?,
             Value::Integer(integer) => writer.create_element("integer").write_text_content(BytesText::from_escaped(integer.to_string()))?,
             Value::Bool(flag) => writer.create_element(flag.to_string()).write_empty()?,
-            Value::Array(items) => writer.create_element("array").write_inner_content(|writer| items.iter().try_for_each(|item| written(writer, item)))?,
-            Value::Dict(entries) => writer.create_element("dict").write_inner_content(|writer| {
+            Value::Array(items) => writer.create_element("array").write_inner_content(|inner| items.iter().try_for_each(|item| written(inner, item)))?,
+            Value::Dict(entries) => writer.create_element("dict").write_inner_content(|inner| {
                 entries.iter().try_for_each(|(key, entry)| {
-                    writer.create_element("key").write_text_content(text(key))?;
-                    written(writer, entry)
+                    inner.create_element("key").write_text_content(BytesText::from_escaped(escaped(key)))?;
+                    written(inner, entry)
                 })
             })?,
         };
         Ok(())
     }
-    let mut header = Writer::new_with_indent(Vec::new(), b'\t', 1);
-    header.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-    header.write_event(Event::DocType(BytesText::from_escaped(r#"plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd""#)))?;
-    header.write_event(Event::Start(BytesStart::new("plist").with_attributes([("version", "1.0")])))?;
-    let mut writer = Writer::new_with_indent(header.into_inner(), b'\t', 1);
-    writer.write_indent()?;
-    written(&mut writer, &Value::Dict(job))?;
-    writer.write_event(Event::End(BytesEnd::new("plist")))?;
-    writer.write_indent()?;
-    Ok(writer.into_inner())
-}
-
-pub(super) fn names(text: &str, program: &str) -> bool { text.contains(&escaped(program)) }
-
-fn escaped(text: &str) -> String { text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
-
-fn sessions(scope: Scope) -> Value<'static> {
-    let types = match scope {
+    fn document(job: &Value<'_>) -> io::Result<Vec<u8>> {
+        let mut header = Writer::new_with_indent(Vec::new(), b'\t', 1);
+        header.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
+        header.write_event(Event::DocType(BytesText::from_escaped(r#"plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd""#)))?;
+        header.write_event(Event::Start(BytesStart::new("plist").with_attributes([("version", "1.0")])))?;
+        let mut writer = Writer::new_with_indent(header.into_inner(), b'\t', 1);
+        writer.write_indent()?;
+        written(&mut writer, job)?;
+        writer.write_event(Event::End(BytesEnd::new("plist")))?;
+        writer.write_indent()?;
+        Ok(writer.into_inner())
+    }
+    let sessions = match scope {
         Scope::User => ["Aqua", "Background"].as_slice(),
         Scope::System => ["System"].as_slice(),
     };
-    Value::Array(types.iter().copied().map(Value::String).collect())
+    let shared = [
+        ("Label", Value::String(name.into())),
+        ("LimitLoadToSessionType", Value::Array(sessions.iter().map(|session| Value::String((*session).into())).collect())),
+        (PROGRAM, Value::Array(program.map(|word| Value::String(word.into())).collect())),
+        ("StandardErrorPath", Value::String(log.into())),
+        ("StandardOutPath", Value::String(log.into())),
+        (LIMIT, Value::Integer(limit.get())),
+    ];
+    let job = iter::chain(shared, keys).map(|(key, value)| (Cow::Borrowed(key), value)).collect();
+    document(&Value::Dict(job)).expect("a write into memory meets no I/O")
+}
+
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A list `quick-xml` cannot read states no entry, as launchd loads no list it cannot read"))]
+fn read(bytes: &[u8], key: &str) -> Option<Value<'static>> {
+    fn content(reader: &mut Reader<&[u8]>, element: &BytesStart<'_>) -> Option<String> {
+        let text = reader.read_text(element.name()).ok()?;
+        Some(unescape(&text).ok()?.into_owned())
+    }
+    fn children(reader: &mut Reader<&[u8]>) -> Option<Vec<Value<'static>>> {
+        let items = iter::from_fn(|| {
+            loop {
+                break match reader.read_event().ok() {
+                    Some(Event::Start(start)) => Some(value(reader, &start)),
+                    Some(Event::End(_) | Event::Eof) => None,
+                    Some(Event::Empty(_)) | None => Some(None),
+                    Some(Event::Text(_) | Event::CData(_) | Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) | Event::GeneralRef(_)) => continue,
+                };
+            }
+        });
+        items.collect()
+    }
+    fn value(reader: &mut Reader<&[u8]>, element: &BytesStart<'_>) -> Option<Value<'static>> {
+        match element.name().as_ref() {
+            "plist" => children(reader)?.into_iter().exactly_one().ok(),
+            "array" => children(reader).map(Value::Array),
+            "dict" => children(reader)?
+                .into_iter()
+                .tuples::<(_, _)>()
+                .map(|pair| match pair {
+                    (Value::String(word), entry) => Some((word, entry)),
+                    (Value::Integer(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_), _) => None,
+                })
+                .collect::<Option<_>>()
+                .map(Value::Dict),
+            "true" => content(reader, element).map(|_| Value::Bool(true)),
+            "false" => content(reader, element).map(|_| Value::Bool(false)),
+            "integer" => content(reader, element).map(|text| match text.parse() {
+                Ok(integer) => Value::Integer(integer),
+                Err(ParseIntError { .. }) => Value::String(text.into()),
+            }),
+            _ => content(reader, element).map(|text| Value::String(text.into())),
+        }
+    }
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    reader.config_mut().expand_empty_elements = true;
+    match children(&mut reader)?.into_iter().exactly_one().ok()? {
+        Value::Dict(mut job) => job.remove(key),
+        Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Array(_) => None,
+    }
 }

@@ -1,4 +1,4 @@
-use core::net::Ipv4Addr;
+use core::net::{AddrParseError, IpAddr, Ipv4Addr};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::error::Report;
@@ -28,9 +28,9 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
-use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256, Unregrouped, outdated};
-use zirbana_planner::deadline::RenewalError;
-use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, Untunnelled, Wanted, network, project};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
+use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, Wanted, network, outdated, project};
 use zirbana_types::Name;
 
 use self::probe::{Unready, ready};
@@ -67,7 +67,7 @@ pub enum DriverError {
     #[error("the deadline file `{}`", file.display())]
     Record { file: PathBuf, source: io::Error },
     #[error(transparent)]
-    Renewal(#[from] RenewalError),
+    Plan(Box<PlanError>),
     #[error("could not fetch Docker's install script")]
     Fetch(#[from] Unfetched),
     #[error("{command} ended with {status}")]
@@ -77,7 +77,11 @@ pub enum DriverError {
     #[error("no daemon answers `{}`: `sudo systemctl enable --now docker.socket` starts Docker", socket.display())]
     Stopped { socket: PathBuf },
     #[error("`{}` refuses this process", socket.display())]
-    Refused { socket: PathBuf, source: Unregrouped },
+    Refused { socket: PathBuf, source: Box<PlanError> },
+    #[error("Docker holds no network `bridge` with an IPv4 gateway, the address each container names as `host.docker.internal`")]
+    Bridgeless,
+    #[error("Docker names a gateway of its network `bridge` that is no IP address")]
+    Gateway(AddrParseError),
     #[error("user id {uid} of this process names no user of `/etc/passwd`")]
     Nameless { uid: u32 },
     #[error("`{command}` ended with status {code} in a container of `{image}`: {said}")]
@@ -86,8 +90,6 @@ pub enum DriverError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Machine(Box<MachineError>),
-    #[error(transparent)]
-    Untunnelled(#[from] Untunnelled),
     #[error("BuildKit failed the build of `{name}`")]
     Built { name: String, source: Box<tonic::Status> },
     #[error(transparent)]
@@ -98,6 +100,10 @@ pub enum DriverError {
 
 impl From<MachineError> for DriverError {
     fn from(value: MachineError) -> Self { Self::Machine(Box::new(value)) }
+}
+
+impl From<PlanError> for DriverError {
+    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 impl From<Error> for DriverError {
@@ -204,7 +210,26 @@ pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
         (Ok(network), Ok(prefix @ 0..=32)) => (u32::from(network) ^ u32::from(Ipv4Addr::LOCALHOST)).checked_shr(32 - prefix).is_none_or(|differing| differing == 0),
         (_, _) => false,
     });
-    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback })
+    let guest = match &docker.reach {
+        Reach::Socket(_) => cfg_select! {
+            target_os = "macos" => true,
+            _ => false,
+        },
+        Reach::Machine(_) => false,
+    };
+    let gateway = if guest {
+        Gateway::Lima
+    } else {
+        let ipam = gone(docker.inspect_network("bridge", None).await)?.and_then(|bridge| bridge.ipam);
+        let configs = ipam.and_then(|ipam| ipam.config).into_iter().flatten();
+        let address = configs.filter_map(|config| config.gateway).find_map(|gateway| match gateway.parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) => Some(Ok(address)),
+            Ok(IpAddr::V6(_)) => None,
+            Err(source) => Some(Err(DriverError::Gateway(source))),
+        });
+        Gateway::Bridge(address.transpose()?.ok_or(DriverError::Bridgeless)?)
+    };
+    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback, gateway })
 }
 
 pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&str>) -> Result<(), DriverError> {

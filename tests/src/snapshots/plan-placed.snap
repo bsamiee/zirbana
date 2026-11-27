@@ -1,0 +1,15 @@
+---
+source: tests/src/plan.rs
+expression: plan.to_string()
+---
+container search: on box
+daemon sync: on web
+instance main: on box
+instance object-storage: at cloudflare.r2
+instance traefik: on box
+instance traefik: on web
+process portfolio.web: on box (2), web (1), running its base's entry continuously, with memory 512.0 MiB, cpus 2
+process portfolio.work: on box (1), running `node dist/work.js --queue 'mail jobs'` once, with gpus 1
+route prod-api.example.com/v1: to portfolio.web
+route prod-search.example.com: to container:search
+route prod.example.com: to portfolio.web

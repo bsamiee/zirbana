@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, observed_status};
-use zirbana_planner::access::endpoint;
+use zirbana_planner::docker::endpoint;
 use zirbana_planner::supervisor::Status;
 use zirbana_types::{Os, Scope};
 
@@ -72,9 +72,9 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     let (container, daemon) = (format!(r#"{{ id: "container:web", image: "{BASE}", command: ["sleep", "3600"] }}"#), r#"{ id: "daemon:sleeper", command: ["/bin/sleep", "600"] }"#);
     let definition = format!(r#"export default {{ schema: "{VERSION}", backend: "{BACKEND}", local: {{ containers: [{container}], daemons: [{daemon}] }} }};"#);
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
-    let (folder, path) = (home.folder(), home.0.path());
+    let path = home.0.path();
     let timer = zirbana_planner::supervisor::tend(Scope::User, path);
-    let (socket, file) = (endpoint(Os::Macos, &folder), path.join(format!("Library/LaunchAgents/{DAEMON}.plist")));
+    let (socket, file) = (endpoint(Os::Macos, path), path.join(format!("Library/LaunchAgents/{DAEMON}.plist")));
     let run = async |arguments: &[&str]| {
         let began = Instant::now();
         let output = Command::new(engine.as_std_path()).args(arguments).current_dir(root.path()).env("HOME", path).stdin(Stdio::null()).output().await?;

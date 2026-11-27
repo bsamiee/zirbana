@@ -20,7 +20,6 @@ zirbana-providers.workspace = true
 zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
-bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true

@@ -1,0 +1,28 @@
+---
+source: tests/src/plan.rs
+expression: rows
+---
+{
+  "guest": null,
+  "restarted": [],
+  "engine": [
+    {
+      "thing": "engine",
+      "name": "1.4.2",
+      "change": "unchanged"
+    },
+    {
+      "thing": "timer",
+      "name": "zirbana.tend",
+      "change": "unchanged"
+    }
+  ],
+  "containers": null,
+  "daemons": [
+    {
+      "thing": "daemon",
+      "name": "zirbana.tools.local.sync",
+      "change": "load"
+    }
+  ]
+}

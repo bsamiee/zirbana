@@ -7,7 +7,7 @@ use nonempty_collections::NEVec;
 use zirbana_drivers::docker::deadline::renewed;
 use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_drivers::tend::{cleared, held, observed, tidied};
-use zirbana_planner::access::endpoint;
+use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::tend::{renewing, swept, trimmed};
 use zirbana_types::Scope;
@@ -18,17 +18,15 @@ pub(crate) fn run(scope: Scope, home: &Path) -> Result<(), EngineError> {
     let (now, bound) = (Timestamp::now(), processors()?);
     runtime()?.block_on(async {
         let trimming = async {
-            let trim = trimmed(SYSTEM, &held(SYSTEM, scope, home).await.map_err(|failed| NEVec::new(failed.into()))?);
+            let trim = trimmed(SYSTEM, scope, home, &held(SYSTEM, scope, home).await.map_err(|failed| NEVec::new(failed.into()))?);
             tracing::info!(copies = trim.copies.len(), rotated = trim.rotated.len(), removed = trim.removed.len(), "trimming the engine's folder");
             tidied(scope, home, trim, bound).await
         };
         let sweeping = async {
-            let docker = reached(&endpoint(SYSTEM, &kept(scope, home, Own::Folder))).map_err(|failed| NEVec::new(failed.into()))?;
+            let docker = reached(&endpoint(SYSTEM, home)).map_err(|failed| NEVec::new(failed.into()))?;
             let mut observed = observed(&docker, scope, home, bound).await.map_err(NEVec::new)?;
             let outcomes = stream::iter(renewing(&observed.containers))
-                .map(async |(container, name, deadline)| {
-                    Ok::<_, DriverError>(renewed(&docker, &kept(scope, home, Own::Deadline { name }), container, deadline, now).await?.map(|record| (name.to_owned(), record)))
-                })
+                .map(async |(container, id)| Ok::<_, DriverError>(renewed(&docker, &kept(scope, home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
                 .buffer_unordered(bound.get())
                 .collect::<Vec<_>>()
                 .await;

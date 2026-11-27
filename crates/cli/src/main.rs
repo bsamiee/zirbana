@@ -28,9 +28,7 @@ use zirbana_drivers::procedure::ShareError;
 use zirbana_drivers::secrets::Unread;
 use zirbana_drivers::ssh::{MachineError, Step};
 use zirbana_drivers::supervisor::JobError;
-use zirbana_planner::access::Unregrouped;
-use zirbana_planner::docker::{HeldError, PartError};
-use zirbana_planner::guest::Unplanned;
+use zirbana_planner::PlanError;
 use zirbana_store::StoreError;
 use zirbana_types::{Category, Name, Os, Owner, Refusal, Scope};
 
@@ -153,10 +151,8 @@ enum Operation {
     Memory,
     #[display("read the process table for process {_0}, its parent, and its start")]
     Process(u32),
-    #[display("render a supervisor's file")]
-    Render,
-    #[display("lock `{_0}` of the engine's folder")]
-    Lock(&'static str),
+    #[display("lock `{}`", _0.display())]
+    Lock(PathBuf),
     #[display("run again under group `docker`")]
     Regroup,
     #[display("start a session of its own")]
@@ -209,17 +205,13 @@ enum EngineError {
     #[error("could not {operation}")]
     Decode { operation: Operation, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]
-    Unplanned(#[from] Unplanned),
+    Plan(Box<PlanError>),
     #[error(transparent)]
     Guest(#[from] Unmet),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Docker(NEVec<DriverError>),
     #[error(transparent)]
     Job(#[from] JobError),
-    #[error("{}", _0.iter().format("\n"))]
-    Held(NEVec<HeldError>),
-    #[error("could not give an expiring container its deadline")]
-    Deadline(#[from] jiff::Error),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not place the file app `{app}` reads its resources through")]
@@ -241,11 +233,7 @@ enum EngineError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
-    Part(#[from] PartError),
-    #[error(transparent)]
     Share(#[from] ShareError),
-    #[error("a file of the structure folder is named in no UTF-8")]
-    Unfolded,
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: Category },
     #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
@@ -256,6 +244,10 @@ enum EngineError {
     Unset(NEVec<Refusal>),
     #[error("the store's record of `{instance}` holds no value a container or an app reads")]
     Unkept { instance: Name },
+}
+
+impl From<PlanError> for EngineError {
+    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 impl From<DriverError> for EngineError {
@@ -273,6 +265,17 @@ impl From<EngineError> for ExitCode {
             MachineError::Refused { host: _, step: Step::Connect | Step::Forward { port: _ } } | MachineError::Command { host: _, command: _, failed: _ } | MachineError::Ssh(_) => Self::Unavailable,
             MachineError::Quote(_) => Self::Software,
         };
+        let plan = |error: &PlanError| match error {
+            PlanError::Home { home: _, bytes: _, longest: _ } | PlanError::Untunnelled => Self::Config,
+            PlanError::Listed(_) | PlanError::Status { command: _, exit: _, output: _ } => Self::Protocol,
+            PlanError::Unlisted { user: _ } | PlanError::Grouped => Self::NoPerm,
+            PlanError::Group(_) => Self::OsFile,
+            PlanError::Nul(_) | PlanError::Hash(_) => Self::Software,
+            PlanError::Held(_) => Self::CantCreat,
+            PlanError::Unbuilt { platform: _ } => Self::Unavailable,
+            PlanError::Refused(_) | PlanError::Unported { container: _, port: _ } | PlanError::Time(_) | PlanError::Instant(_) | PlanError::Path { path: _ } | PlanError::Broken { value: _ } =>
+                Self::DataErr,
+        };
         let docker = |error: &DriverError| match error {
             DriverError::Outdated { message: _ }
             | DriverError::Registry { image: _, source: _ }
@@ -282,18 +285,13 @@ impl From<EngineError> for ExitCode {
             | DriverError::Stopped { socket: _ }
             | DriverError::Connection(_)
             | DriverError::Docker(_) => Self::Unavailable,
-            DriverError::Refused { socket: _, source: Unregrouped::Unlisted { user: _ } | Unregrouped::Held } => Self::NoPerm,
-            DriverError::Refused { socket: _, source: Unregrouped::Group(_) } => Self::OsFile,
-            DriverError::Refused { socket: _, source: Unregrouped::Nul(_) } => Self::Software,
+            DriverError::Refused { socket: _, source } | DriverError::Plan(source) => plan(source),
             DriverError::Moved { image: _, digest: _ } => Self::TempFail,
-            DriverError::Unanswered { subject: _ } => Self::Protocol,
+            DriverError::Unanswered { subject: _ } | DriverError::Gateway(_) => Self::Protocol,
             DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
-            DriverError::Renewal(_)
-            | DriverError::Unreproduced { built: _, pinned: _ }
-            | DriverError::Built { name: _, source: _ }
-            | DriverError::Evaluated { image: _, command: _, code: _, said: _ } => Self::DataErr,
+            DriverError::Unreproduced { built: _, pinned: _ } | DriverError::Built { name: _, source: _ } | DriverError::Evaluated { image: _, command: _, code: _, said: _ } => Self::DataErr,
             DriverError::Nameless { uid: _ } => Self::NoUser,
-            DriverError::Untunnelled(_) => Self::Config,
+            DriverError::Bridgeless => Self::Config,
             DriverError::Machine(error) => machine(error),
         };
         match value {
@@ -319,24 +317,14 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unplaced { environment: _ }
             | EngineError::Unshared { owner: _, category: _ }
             | EngineError::Unfixed { category: _ } => Self::Unavailable,
-            EngineError::Io { operation: Operation::Render | Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ }
-            | EngineError::Deadline(_)
-            | EngineError::Encode(_) => Self::Software,
+            EngineError::Io { operation: Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ } | EngineError::Encode(_) => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } | EngineError::Stranger { app: _, held: _ } => Self::Usage,
             EngineError::Definitions([(_, false), (_, false)]) => Self::NoInput,
-            EngineError::Definitions(_)
-            | EngineError::Failed { definition: _, source: _ }
-            | EngineError::Unwritten(_)
-            | EngineError::Unplanned(Unplanned::Home { home: _, bytes: _, longest: _ })
-            | EngineError::Unset(_) => Self::Config,
-            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } | EngineError::Unkept { instance: _ } | EngineError::Unfolded => Self::DataErr,
+            EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) | EngineError::Unset(_) => Self::Config,
+            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } | EngineError::Unkept { instance: _ } => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
-            EngineError::Decode { operation: _, source: _ }
-            | EngineError::Unplanned(Unplanned::Listed(_))
-            | EngineError::Line(_)
-            | EngineError::Unserved { operation: _, answer: _ }
-            | EngineError::Unheld { label: _ }
-            | EngineError::Closed => Self::Protocol,
+            EngineError::Decode { operation: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { operation: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>
+                Self::Protocol,
             EngineError::Guest(error) => match error {
                 Unmet::Path(_) => Self::Config,
                 Unmet::Fetch(_) | Unmet::Ended { command: _, status: _ } => Self::Unavailable,
@@ -346,10 +334,10 @@ impl From<EngineError> for ExitCode {
             EngineError::Job(error) => match error {
                 JobError::Run { command: _, source } | JobError::File(source) => source.into(),
                 JobError::Failed { command: _, output: _ } | JobError::Unready { name: _, within: _, source: _ } => Self::Unavailable,
-                JobError::Status(_) => Self::Protocol,
+                JobError::Status(source) => plan(&source),
                 JobError::Machine(error) => machine(&error),
             },
-            EngineError::Held(_) => Self::CantCreat,
+            EngineError::Plan(error) => plan(&error),
             EngineError::Secrets(error) => match error {
                 Unread::Token { project: _, config: _ } => Self::Config,
                 Unread::Refused { project: _, config: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reason: _ } => Self::NoPerm,
@@ -382,11 +370,6 @@ impl From<EngineError> for ExitCode {
                 StoreError::Io(source) => source.into(),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
-            EngineError::Part(error) => match error {
-                PartError::Refused(_) | PartError::Unported { container: _, port: _ } => Self::DataErr,
-                PartError::Unbuilt { platform: _ } => Self::Unavailable,
-                PartError::Hash(_) => Self::Software,
-            },
             EngineError::Share(error) => match error {
                 ShareError::Options => Self::Config,
                 ShareError::Unkept { name: _ }

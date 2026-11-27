@@ -19,7 +19,8 @@ use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{HeldError, PartError, Project, network, part, project, published};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Project, network, part, project, published};
 use zirbana_planner::share::{Row, Step, Wanted, mover, worked};
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
@@ -30,14 +31,12 @@ use zirbana_worker::{Disposition, transfer};
 enum Unstarted {
     #[error("apply failed: {0:?}")]
     Applied(NEVec<DriverError>),
-    #[error("a wanted name is held outside the project: {0:?}")]
-    Held(NEVec<HeldError>),
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
     Document(#[from] zirbana_document::DocumentError),
     #[error(transparent)]
-    Part(#[from] PartError),
+    Plan(#[from] PlanError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -55,11 +54,6 @@ enum Unstarted {
     #[error(transparent)]
     Io(#[from] io::Error),
 }
-
-const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
 
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
@@ -102,6 +96,10 @@ struct Started {
 async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -> Result<(), Box<dyn Error>> {
     const BOUND: NonZero<u32> = NonZero::new(100).unwrap();
     fn databases(text: &str) -> Result<Vec<Database>, Unstarted> {
+        const SYSTEM: Os = cfg_select! {
+            target_os = "macos" => Os::Macos,
+            _ => Os::Linux,
+        };
         let document = zirbana_document::decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes())?;
         let Resources { containers: _, daemons: _, instances } = resolved(&document, SYSTEM).map_err(Unstarted::Refused)?;
         let shares = instances.into_iter().flat_map(|Instance { category: _, shares, placed: _ }| shares);
@@ -130,17 +128,16 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let record = updated(store.path(), &backend, move |record| {
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
+            let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
+            let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             let asked = asks.iter().map(|spelling| (spelling.as_str(), Holds::Login));
             Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, asked, UnwrapErr(SysRng)))
         })
         .await?;
         let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = machine(category, member, &instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
-        let image = zirbana_planner::docker::image(member, &daemon(&docker).await?)?;
-        let part = part(&Project { name: &project(&backend), session: &project(&backend) }, &instance, &image, formed, &kept.ports, &[], SYSTEM)?;
-        let steps = zirbana_planner::docker::planned(&project(&backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
+        let part = part(&Project { name: &project(&backend), session: &project(&backend) }, &instance, member, formed, &kept.ports, &[], &daemon(&docker).await?)?;
+        let steps = zirbana_planner::docker::planned(&project(&backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
         Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, CHANGES, steps)).await.map_err(Unstarted::Applied)?;
         Ok(Started { docker, backend, record, _store: store })
     }

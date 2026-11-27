@@ -1,13 +1,14 @@
 use semver::Version;
 
-use crate::access::RELEASE;
+use crate::docker::access::RELEASE;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Held {
-    pub docker: Option<String>,
-    pub root: bool,
-    pub grouped: bool,
-    pub git: bool,
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    Root,
+    Grouped,
+    Ungrouped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,11 +18,27 @@ pub enum Step {
     Git,
 }
 
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub docker: Option<String>,
+    pub login: Login,
+    pub git: bool,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 #[must_use]
 pub fn baseline(held: &Held) -> Vec<Step> {
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A release `semver` reads no version of is installed over, as an older one is"))]
-    let older = |release: &str| Version::parse(release).ok().zip(Version::parse(RELEASE).ok()).is_none_or(|(found, pinned)| found < pinned);
-    let docker = held.docker.as_deref().is_none_or(older).then_some(Step::Docker);
-    let group = (!held.root && !held.grouped).then_some(Step::Group);
-    [docker, group, (!held.git).then_some(Step::Git)].into_iter().flatten().collect()
+    let docker = match held.docker.as_deref().map(Version::parse) {
+        None | Some(Err(semver::Error { .. })) => Some(Step::Docker),
+        Some(Ok(found)) => found.cmp_precedence(&RELEASE).is_lt().then_some(Step::Docker),
+    };
+    let group = match held.login {
+        Login::Ungrouped => Some(Step::Group),
+        Login::Root | Login::Grouped => None,
+    };
+    let git = (!held.git).then_some(Step::Git);
+    [docker, group, git].into_iter().flatten().collect()
 }

@@ -74,7 +74,7 @@ try {
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-const PORTFOLIO: [(&str, &str); 51] = [
+const PORTFOLIO: [(&str, &str); 52] = [
     ("ZIRBANA_API_URL", "https://api.example.com"),
     ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
     ("ZIRBANA_CACHE_PASSWORD", "hush-cache"),
@@ -92,6 +92,7 @@ const PORTFOLIO: [(&str, &str); 51] = [
     ("ZIRBANA_DB_TLS", "false"),
     ("ZIRBANA_DB_URL", "postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db"),
     ("ZIRBANA_DB_USER", "portfolio_db"),
+    ("ZIRBANA_EVENTS_APP", "portfolio"),
     ("ZIRBANA_EVENTS_NAME", "portfolio.events"),
     ("ZIRBANA_EVENTS_RETENTION", "3d"),
     ("ZIRBANA_EVENTS_STORE", "postgres"),
@@ -180,7 +181,7 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::R
     let want = [
         r#"{"cache":{"host":"127.0.0.1","port":6380,"user":"portfolio.cache","prefix":"portfolio.cache:","tls":false,"password":"<hidden>","url":"<hidden>"},"#,
         r#""db":{"host":"127.0.0.1","port":5432,"user":"portfolio_db","database":"portfolio_db","tls":false,"password":"<hidden>","url":"<hidden>","poolUrl":"<hidden>","#,
-        r#""readUrl":"<hidden>"},"events":{"store":"postgres","name":"portfolio.events","retention":"3d","tls":false,"url":"<hidden>"},"#,
+        r#""readUrl":"<hidden>"},"events":{"store":"postgres","name":"portfolio.events","retention":"3d","app":"portfolio","tls":false,"url":"<hidden>"},"#,
         r#""files":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-files","accessKeyId":"fk","tls":false,"forcePathStyle":true,"#,
         r#""requestChecksumCalculation":"WHEN_REQUIRED","secretAccessKey":"<hidden>"},"jobs":{"store":"postgres","name":"portfolio_jobs","tls":false,"url":"<hidden>"},"#,
         r#""media":{"endpoint":"http://127.0.0.1:8333","region":"us-east-1","bucket":"portfolio-media","accessKeyId":"mk","tls":true,"forcePathStyle":true,"#,
@@ -422,8 +423,9 @@ mod backend;
 
 fn lookup<'values>(values: &'values [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'values { |name| values.iter().find(|(property, _)| *property == name).map(|(_, value)| (*value).to_owned()) }
 
-const VALUES: [(&str, &str); 19] = [
+const VALUES: [(&str, &str); 20] = [
     ("ACCESS_KEY_ID", "fk"),
+    ("APP", "portfolio"),
     ("BUCKET", "portfolio-files"),
     ("DATABASE", "portfolio"),
     ("ENDPOINT", "http://127.0.0.1:8333"),
@@ -467,7 +469,8 @@ fn rust_record_read_from_a_lookup_holds_each_value_by_its_property() -> Result<(
 
 #[test]
 fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<(), backend::Unset> {
-    let stream = [("STORE", "postgres"), ("URL", "postgresql://portfolio_events:hush-events@127.0.0.1:5432/stream"), ("NAME", "portfolio.events"), ("RETENTION", "3d"), ("TLS", "false")];
+    let stream =
+        [("STORE", "postgres"), ("URL", "postgresql://portfolio_events:hush-events@127.0.0.1:5432/stream"), ("NAME", "portfolio.events"), ("RETENTION", "3d"), ("APP", "portfolio"), ("TLS", "false")];
     let resources = backend::Resources {
         cache: backend::Cache::read(lookup(&VALUES))?,
         db: backend::RelationalDatabase::read(lookup(&VALUES))?,
@@ -484,7 +487,7 @@ fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<
     let want = [
         r#"Resources { cache: Cache { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", tls: true, .. }, "#,
         r#"db: RelationalDatabase { host: "127.0.0.1", port: 5432, user: "portfolio_db", database: "portfolio", tls: true, .. }, "#,
-        r#"events: Stream { store: Postgres, name: "portfolio.events", retention: "3d", tls: false, .. }, "#,
+        r#"events: Stream { store: Postgres, name: "portfolio.events", retention: "3d", app: "portfolio", tls: false, .. }, "#,
         r#"files: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", tls: true, force_path_style: true, .. }, "#,
         r#"jobs: Queue { store: Postgres, name: "portfolio_jobs", tls: true, .. }, "#,
         r#"media: ObjectStorage { endpoint: "http://127.0.0.1:8333", region: "us-east-1", bucket: "portfolio-files", access_key_id: "fk", tls: true, force_path_style: true, .. }, "#,
@@ -570,6 +573,7 @@ fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
         "ZIRBANA_EVENTS_URL",
         "ZIRBANA_EVENTS_NAME",
         "ZIRBANA_EVENTS_RETENTION",
+        "ZIRBANA_EVENTS_APP",
         "ZIRBANA_EVENTS_TLS",
         "ZIRBANA_FILES_ENDPOINT",
         "ZIRBANA_FILES_REGION",
@@ -682,7 +686,7 @@ fn python_printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -
     let want = [
         "Resources(cache=Cache(host='127.0.0.1', port=6380, user='portfolio.cache', prefix='portfolio.cache:', tls=False), ",
         "db=RelationalDatabase(host='127.0.0.1', port=5432, user='portfolio_db', database='portfolio_db', tls=False), ",
-        "events=Stream(store='postgres', name='portfolio.events', retention='3d', tls=False), ",
+        "events=Stream(store='postgres', name='portfolio.events', retention='3d', app='portfolio', tls=False), ",
         "files=ObjectStorage(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-files', access_key_id='fk', tls=False), ",
         "jobs=Queue(store='postgres', name='portfolio_jobs', tls=False), ",
         "media=ObjectStorage(endpoint='http://127.0.0.1:8333', region='us-east-1', bucket='portfolio-media', access_key_id='mk', tls=True), ",

@@ -1,18 +1,27 @@
+use core::num::ParseIntError;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
-use jiff::Timestamp;
-use zirbana_types::{Lifetime, Os, Size};
+use jiff::{SignedDuration, Timestamp};
+use serde::Deserialize as _;
+use serde::de::value::{self, StrDeserializer};
+use zirbana_types::{Lifetime, Os, Renew, Scope, Size};
 
-use crate::deadline::Record;
-use crate::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION};
-use crate::supervisor::{limit, names};
+use crate::docker::deadline::Record;
+use crate::docker::{Label, PROBE};
+use crate::folder::{Own, kept};
+use crate::supervisor::{OWN, folder, limit, names};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const MINUTES: u8 = 15;
 
-#[must_use]
-pub fn listed() -> [String; 3] { [format!("{LIFETIME}={}", Lifetime::EXPIRING), SESSION.to_owned(), format!("{PROJECT}={PROBE}")] }
+pub const ROTATED: u8 = 4;
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+// --- [SWEEP]
 
 #[derive(Debug, Default)]
 pub struct Observed {
@@ -31,38 +40,7 @@ pub struct Sweep {
     pub deadlines: BTreeSet<String>,
 }
 
-#[must_use]
-pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
-    let Observed { containers, networks, volumes, deadlines, answered } = observed;
-    let dead = |labels| labelled(labels, SESSION).is_some() && labelled(labels, ENGINE).is_some_and(|engine| !answered.contains(engine));
-    let expiring = |container: &ContainerSummary| labelled(container.labels.as_ref(), LIFETIME) == Some(Lifetime::EXPIRING);
-    let previous = now.as_second() - i64::from(MINUTES) * 60;
-    let removed = containers.iter().filter(|container| {
-        let label = |key| labelled(container.labels.as_ref(), key);
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A deadline label that reads as no instant is past"))]
-        let deadline = || name(container).and_then(|name| deadlines.get(name)).map(|record| record.deadline).or_else(|| label(DEADLINE)?.parse().ok());
-        (expiring(container) && deadline().is_none_or(|deadline| deadline < now))
-            || dead(container.labels.as_ref())
-            || (label(PROJECT) == Some(PROBE) && container.created.is_some_and(|created| created < previous))
-    });
-    let holding = containers.iter().filter(|container| expiring(container)).filter_map(name).collect::<BTreeSet<_>>();
-    Sweep {
-        containers: removed.filter_map(|container| container.id.clone()).collect(),
-        networks: networks.iter().filter(|network| dead(network.labels.as_ref())).filter_map(|network| network.id.clone()).collect(),
-        volumes: volumes.iter().filter(|volume| dead(Some(&volume.labels))).map(|volume| volume.name.clone()).collect(),
-        deadlines: deadlines.keys().filter(|file| !holding.contains(file.as_str())).cloned().collect(),
-    }
-}
-
-pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&ContainerSummary, &str, Timestamp)> {
-    containers.iter().filter_map(|container| {
-        let label = |key| labelled(container.labels.as_ref(), key);
-        let deadline = label(DEADLINE).filter(|_| label(RENEW).is_some() && label(LIFETIME) == Some(Lifetime::EXPIRING))?;
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A deadline label that reads as no instant gives no deadline to record"))]
-        let deadline = deadline.parse().ok()?;
-        Some((container, name(container)?, deadline))
-    })
-}
+// --- [TRIM]
 
 #[derive(Debug, Default)]
 pub struct Held {
@@ -78,24 +56,78 @@ pub struct Trim {
     pub removed: BTreeSet<String>,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SWEEP]
+
 #[must_use]
-pub fn trimmed(os: Os, held: &Held) -> Trim {
-    fn daemon(file: &str) -> Option<(&str, bool)> {
-        let (name, live) = match file.rsplit_once(".log")? {
-            (name, "") => (name, true),
-            (name, ".1" | ".2" | ".3" | ".4") => (name, false),
-            (_, _) => return None,
+pub fn listed() -> [String; 3] { [format!("{}={}", Label::Lifetime, Lifetime::EXPIRING), Label::Session.to_string(), format!("{}={PROBE}", Label::Project)] }
+
+pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&ContainerSummary, &str)> {
+    containers.iter().filter_map(|container| {
+        let label = |key| labelled(container.labels.as_ref(), key);
+        let renew = Renew::deserialize(StrDeserializer::<value::Error>::new(label(Label::Renew)?));
+        match (container.id.as_deref(), label(Label::Lifetime) == Some(Lifetime::EXPIRING), renew, label(Label::Time)) {
+            (Some(id), true, Ok(Renew::Activity), Some(_)) => Some((container, id)),
+            (None, _, Ok(Renew::Activity), _) | (_, false, Ok(Renew::Activity), _) | (_, _, Ok(Renew::Activity), None) | (_, _, Err(value::Error { .. }), _) => None,
+        }
+    })
+}
+
+#[must_use]
+pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
+    let Observed { containers, networks, volumes, deadlines, answered } = observed;
+    let dead = |labels| labelled(labels, Label::Session).is_some() && labelled(labels, Label::Engine).is_some_and(|engine| !answered.contains(engine));
+    let previous = now.as_second() - SignedDuration::from_mins(MINUTES.into()).as_secs();
+    let judged = containers.iter().filter_map(|container| {
+        let id = container.id.as_deref()?;
+        let label = |key| labelled(container.labels.as_ref(), key);
+        let expiring = label(Label::Lifetime) == Some(Lifetime::EXPIRING);
+        let deadline = match (deadlines.get(id), label(Label::Deadline).map(str::parse::<Timestamp>)) {
+            (Some(record), _) => Some(record.deadline),
+            (None, Some(Ok(deadline))) => Some(deadline),
+            (None, Some(Err(jiff::Error { .. })) | None) => None,
         };
-        name.starts_with("zirbana.").then_some((name, live))
+        let expired = expiring && deadline.is_none_or(|instant| instant < now);
+        let stale = label(Label::Project) == Some(PROBE) && container.created.is_some_and(|created| created < previous);
+        Some((id, expiring, expired || stale || dead(container.labels.as_ref())))
+    });
+    let (removed, staying): (Vec<_>, Vec<_>) = judged.partition(|(_, _, gone)| *gone);
+    let holding = staying.into_iter().filter_map(|(id, expiring, _)| expiring.then_some(id)).collect::<BTreeSet<_>>();
+    Sweep {
+        containers: removed.into_iter().map(|(id, _, _)| id.to_owned()).collect(),
+        networks: networks.iter().filter(|network| dead(network.labels.as_ref())).filter_map(|network| network.id.clone()).collect(),
+        volumes: volumes.iter().filter(|volume| dead(Some(&volume.labels))).map(|volume| volume.name.clone()).collect(),
+        deadlines: deadlines.keys().filter(|id| !holding.contains(id.as_str())).cloned().collect(),
+    }
+}
+
+fn labelled(labels: Option<&HashMap<String, String>>, label: Label) -> Option<&str> { labels?.get(&label.to_string()).map(String::as_str) }
+
+// --- [TRIM]
+
+#[must_use]
+pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held) -> Trim {
+    fn daemon(file: &str) -> Option<(&str, bool)> {
+        let (name, copy) = file.rsplit_once(".log")?;
+        let rotated = match copy.strip_prefix('.').map(|digits| (digits.as_bytes().first().copied(), digits.parse::<u8>())) {
+            Some((Some(b'1'..=b'9'), Ok(number))) => number <= ROTATED,
+            Some((Some(_) | None, Ok(_) | Err(ParseIntError { .. }))) | None => false,
+        };
+        (name.starts_with(OWN) && (copy.is_empty() || rotated)).then_some((name, copy.is_empty()))
     }
     let Held { copies, jobs, logs } = held;
-    let carried = jobs.iter().filter_map(|(path, bytes)| Some((path.file_stem()?.to_str()?, limit(os, path, bytes))));
-    let carried = carried.fold(BTreeMap::<&str, Option<Size>>::new(), |mut carried, (name, limit)| {
+    let supervisor = folder(os, scope, home);
+    let filed = jobs.iter().filter_map(|(path, bytes)| {
+        let name = path.file_stem()?.to_str()?;
+        (path.parent() == Some(supervisor.as_path()) || *path == kept(scope, home, Own::Job { name })).then(|| (name, limit(os, path, bytes)))
+    });
+    let carried = filed.fold(BTreeMap::<&str, Option<Size>>::new(), |mut carried, (name, limit)| {
         let stated = carried.entry(name).or_default();
         *stated = stated.or(limit);
         carried
     });
-    let named = |copy: &PathBuf| copy.to_str().is_none_or(|copy| jobs.values().any(|bytes| names(os, bytes, copy)));
+    let named = |copy: &PathBuf| copy.to_str().is_none_or(|program| jobs.values().any(|bytes| names(os, bytes, program)));
     Trim {
         copies: copies.iter().filter(|(_, copy)| !named(copy)).map(|(version, _)| version.clone()).collect(),
         rotated: logs
@@ -108,7 +140,3 @@ pub fn trimmed(os: Os, held: &Held) -> Trim {
         removed: logs.keys().filter(|file| daemon(file).is_some_and(|(name, _)| !carried.contains_key(name))).cloned().collect(),
     }
 }
-
-fn labelled<'held>(labels: Option<&'held HashMap<String, String>>, key: &str) -> Option<&'held str> { labels?.get(key).map(String::as_str) }
-
-fn name(container: &ContainerSummary) -> Option<&str> { container.names.as_deref()?.first().map(|name| name.trim_start_matches('/')) }

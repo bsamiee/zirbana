@@ -8,7 +8,7 @@ use rustix::process::{Gid, getegid, getgroups, getuid};
 use tempfile::NamedTempFile;
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use zirbana_planner::access::{self, SCRIPT, SCRIPT_SHA256, installing, regrouped};
+use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256, installing, login, regrouped};
 
 use super::DriverError;
 use crate::fetch::fetched;
@@ -17,14 +17,15 @@ pub async fn accessed(socket: &Path, arguments: impl IntoIterator<Item: AsRef<Os
     let user = async || {
         let uid = getuid().as_raw();
         let passwd = fs_err::tokio::read_to_string("/etc/passwd").await?;
-        access::user(&passwd, uid).map(str::to_owned).ok_or(DriverError::Nameless { uid })
+        login(&passwd, uid).ok_or(DriverError::Nameless { uid })
     };
     let connected = match UnixStream::connect(socket).await {
         Err(absent) if absent.kind() == ErrorKind::NotFound => {
             let (user, script) = (user().await?, NamedTempFile::new()?);
             fetched(SCRIPT, SCRIPT_SHA256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(script.reopen()?, script.path()))).await?;
-            for words in installing(script.path(), &user, io::stdin().is_terminal()) {
-                let mut step = Command::new("sudo");
+            for command in installing(script.path(), &user, io::stdin().is_terminal()) {
+                let (program, words) = command.split_first();
+                let mut step = Command::new(program);
                 let status = step.args(words).status().await?;
                 status.success().ok_or_else(|| DriverError::Ended { command: format!("{:?}", step.as_std()), status })?;
             }
@@ -38,7 +39,7 @@ pub async fn accessed(socket: &Path, arguments: impl IntoIterator<Item: AsRef<Os
             let (user, groups) = (user().await?, fs_err::tokio::read_to_string("/etc/group").await?);
             let held = iter::once(getegid()).chain(getgroups().map_err(io::Error::from)?).map(Gid::as_raw).collect::<Vec<_>>();
             let invocation = iter::once(env::current_exe()?.into_os_string()).chain(arguments.into_iter().map(|word| word.as_ref().to_owned()));
-            let [program, words @ ..] = regrouped(&groups, &user, &held, invocation).map_err(|source| DriverError::Refused { socket: socket.to_owned(), source })?;
+            let [program, words @ ..] = regrouped(&groups, &user, &held, invocation).map_err(|source| DriverError::Refused { socket: socket.to_owned(), source: Box::new(source) })?;
             let mut again = process::Command::new(program);
             again.args(words);
             Ok(Some(again))

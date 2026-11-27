@@ -66,7 +66,8 @@ fn here() -> io::Result<Here> {
 
 fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Result<(Loaded, String, Output)> {
     let label = format!("zirbana.{BACKEND}.local.{}", daemon.id.name);
-    let rendered = files(Os::Macos, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), daemon, here.own.path())?;
+    let rendered =
+        files(Os::Macos, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), daemon, here.own.path()).map_err(io::Error::other)?;
     let bytes = rendered.into_values().next().ok_or(io::ErrorKind::NotFound)?;
     let folder = kept(daemon.scope, here.own.path(), Own::Folder);
     let (root, target, file) = match domain {

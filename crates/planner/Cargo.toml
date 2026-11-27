@@ -11,10 +11,11 @@ doctest = false # No doc comment holds an example to run
 
 [dependencies]
 bollard-stubs.workspace = true
+bytesize.workspace = true
 derive_more.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
-itertools.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 quick-xml.workspace = true

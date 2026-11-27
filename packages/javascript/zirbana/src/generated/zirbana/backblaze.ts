@@ -14,4 +14,4 @@ export function b2(bucket: string): {
     return _kernel.written({ "backblaze.b2": { bucket: bucket } });
 }
 
-export const backblaze = { b2 } as const;
+export const backblaze: { readonly b2: typeof b2 } = { b2 };

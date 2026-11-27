@@ -9,7 +9,7 @@ import zirbana._generated.doppler as doppler
 import zirbana._generated.tailscale as tailscale
 import zirbana._kernel as _kernel
 
-__all__ = ["App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "ContainerLogs", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "Http", "HttpProbe", "Identity", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Move", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Receive", "ReceiveQueue", "Renew", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestReceive", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Steady", "Stop", "Stream", "Structure", "TcpProbe", "WorkingDirectory", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "identity", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "receive", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
+__all__ = ["App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "ContainerLogs", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "Http", "HttpProbe", "Identity", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Move", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Receive", "ReceiveQueue", "Renew", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestReceive", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Steady", "Stop", "Stream", "Structure", "TcpProbe", "UserName", "WorkingDirectory", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "identity", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "receive", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -177,7 +177,7 @@ class Daemon(TypedDict):
     """Its output."""
     scope: NotRequired[Scope | None]
     """Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine."""
-    user: NotRequired[str | None]
+    user: NotRequired[UserName | None]
     """User it runs as, under system scope: root unless stated."""
 
 type Days = str
@@ -651,8 +651,11 @@ class TcpProbe(TypedDict):
     within: NotRequired[Duration | None]
     """How long a start may take to accept: 60 seconds unless stated."""
 
+type UserName = str
+"""Name of the user a daemon runs as."""
+
 type WorkingDirectory = str
-"""A folder a daemon runs in: a path from `/` with no `..` name."""
+"""A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end."""
 
 class AppProcesses(App):
     processes: ReadOnly[Mapping[str, Process]]
@@ -748,7 +751,7 @@ def container(name: str, /, *, command: Sequence[str] | None = None, env: Mappin
     """
     return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container")), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime, "logs": logs, "port": port})
 
-def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None = None, user: str | None = None) -> Daemon:
+def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None = None, user: UserName | None = None) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
 
     Args:

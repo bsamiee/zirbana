@@ -37,9 +37,9 @@ pub enum Unfetched {
 }
 
 #[derive(Debug)]
-pub enum Packed {
+pub enum Packed<'root> {
     Bare,
-    Whole(&'static str),
+    Whole { member: &'static str, root: &'root Path },
 }
 
 pub(crate) fn client() -> io::Result<Client<HttpsConnector<HttpConnector>, String>> {
@@ -66,24 +66,23 @@ pub async fn fetched(url: &'static str, sha256: &'static str, file: &mut (impl A
     if found == sha256 { Ok(()) } else { Err(Unfetched::Mismatch { url, pinned: sha256, found }) }
 }
 
-pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, into: &'static str, packed: Packed) -> Result<(), Unfetched> {
-    let program = folder.join(into);
+pub async fn installed(url: &'static str, sha256: &'static str, program: &Path, packed: Packed<'_>) -> Result<(), Unfetched> {
     let receipt = program.with_added_extension("sha256");
     let received = match fs_err::tokio::read(&receipt).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
         read => read?,
     };
-    if received == sha256.as_bytes() && fs_err::tokio::try_exists(&program).await? {
+    if received == sha256.as_bytes() && fs_err::tokio::try_exists(program).await? {
         return Ok(());
     }
-    let place = program.parent().unwrap_or(folder);
+    let place = program.parent().unwrap_or(program);
     fs_err::tokio::create_dir_all(place).await?;
     let file = NamedTempFile::new_in(place)?;
     fetched(url, sha256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(file.reopen()?, file.path()))).await?;
     let held = match packed {
         Packed::Bare => file,
-        Packed::Whole(member) => {
-            let (place, folder) = (place.to_owned(), folder.to_owned());
+        Packed::Whole { member, root } => {
+            let (place, folder) = (place.to_owned(), root.to_owned());
             task::spawn_blocking(move || {
                 let (mut archive, mut held) = (Archive::new(GzDecoder::new(file.reopen()?)), NamedTempFile::new_in(place)?);
                 let found = archive.entries()?.try_fold(false, |found, entry| {
@@ -100,7 +99,7 @@ pub async fn installed(url: &'static str, sha256: &'static str, folder: &Path, i
         }
     };
     held.as_file().set_permissions(Permissions::from_mode(0o755))?;
-    held.persist(&program).map_err(|error| error.error)?;
+    held.persist(program).map_err(|error| error.error)?;
     let stamped = NamedTempFile::new_in(place)?;
     fs_err::tokio::write(stamped.path(), sha256).await?;
     stamped.persist(&receipt).map_err(|error| error.error)?;

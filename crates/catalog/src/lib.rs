@@ -1,11 +1,11 @@
-#![feature(default_field_values, normalize_lexically)]
+#![feature(const_cmp, const_trait_impl, default_field_values, normalize_lexically)]
 
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::NESlice;
+use nonempty_collections::{NESlice, NEVec};
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
-use zirbana_types::{Category, Command, Generated, MIGRATOR, Name, Ready};
+use zirbana_types::{Category, Command, Generated, MIGRATOR, MOVER, Name, Ready, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,6 +39,7 @@ pub enum Property {
     Store,
     Name,
     Retention,
+    App,
     ReadUrl,
     Tls,
     From,
@@ -93,20 +94,21 @@ pub struct Digests<D = &'static str> {
 }
 
 #[derive(Debug)]
-pub struct Machine<S = Server> {
-    pub server: S,
-    pub pooler: Option<S>,
+pub struct Machine<U = Unit> {
+    pub units: NEVec<U>,
 }
 
 #[derive(Debug)]
-pub struct Server {
+pub struct Unit {
+    pub name: Option<&'static str> = None,
     pub command: Command,
-    pub env: BTreeMap<&'static str, SecretString>,
-    pub user: Option<&'static str>,
+    pub env: BTreeMap<&'static str, SecretString> = BTreeMap::new(),
+    pub user: Option<&'static str> = None,
     pub port: NonZero<u16>,
-    pub volume: Option<&'static str>,
+    pub volume: Option<&'static str> = None,
     pub ready: Ready,
-    pub uploads: Vec<Upload>,
+    pub stop: Stop,
+    pub uploads: Vec<Upload> = Vec::new(),
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +144,7 @@ pub const fn secret(property: Property) -> bool {
         | Property::Store
         | Property::Name
         | Property::Retention
+        | Property::App
         | Property::Tls
         | Property::From
         | Property::Issuer
@@ -157,19 +160,19 @@ pub const fn secret(property: Property) -> bool {
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
     use Property::{
-        AccessKeyId, Audience, Bucket, Database, DiscoveryUrl, Endpoint, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region, Retention, SecretAccessKey, Store, Tls,
-        Url, User,
+        AccessKeyId, App, Audience, Bucket, Database, DiscoveryUrl, Endpoint, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region, Retention, SecretAccessKey, Store,
+        Tls, Url, User,
     };
     const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls];
     const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls];
     const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url, Tls];
     let relational = (Category::RelationalDatabase, Member::Postgres);
     match category {
-        Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - MIGRATOR.len()), properties: DATABASE, .. },
+        Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - MIGRATOR.len().max(MOVER.len())), properties: DATABASE, .. },
         Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), dot: '-', endings: &["-s3alias"], properties: BUCKET },
         Category::Cache | Category::KeyValue => Interface { instance: (category, Member::Valkey), properties: CACHE, .. },
         Category::Queue => Interface { instance: relational, properties: &[Store, Url, Name, Tls], .. },
-        Category::Stream => Interface { instance: relational, properties: &[Store, Url, Name, Retention, Tls], .. },
+        Category::Stream => Interface { instance: relational, properties: &[Store, Url, Name, Retention, App, Tls], .. },
         Category::Mail => Interface { instance: relational, properties: &[Store, Url, Name, From, Tls], .. },
         Category::Identity => Interface { instance: (category, Member::Zitadel), properties: &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls], .. },
         Category::ReverseProxy => Interface { instance: (category, Member::Traefik), properties: &[], .. },

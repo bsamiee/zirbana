@@ -1,0 +1,46 @@
+---
+source: tests/src/guest.rs
+expression: text
+---
+{
+  "base": "template:_images/debian-13",
+  "containerd": {
+    "system": false,
+    "user": false
+  },
+  "cpus": 2,
+  "hostResolver": {
+    "hosts": {
+      "host.docker.internal": "host.lima.internal"
+    }
+  },
+  "memory": "2147483648",
+  "param": {
+    "release": "29.10.1"
+  },
+  "portForwards": [
+    {
+      "guestSocket": "/var/run/docker.sock",
+      "hostSocket": "{{.Dir}}/sock/docker.sock"
+    }
+  ],
+  "provision": [
+    {
+      "content": "#!/bin/sh\necho \"install $1 $2\"\n",
+      "mode": "data",
+      "path": "/usr/local/lib/zirbana/install.sh",
+      "permissions": "755"
+    },
+    {
+      "mode": "system",
+      "script": "#!/bin/sh\nset -eu\ncase \"$(dpkg-query -W -f '${Version}' docker-ce 2>/dev/null || true)\" in 5:\"$PARAM_release\"-*) exit 0 ;; esac\nsh /usr/local/lib/zirbana/install.sh --version \"$PARAM_release\"\n"
+    },
+    {
+      "expression": ".Socket.SocketUser=\"{{.User}}\"",
+      "format": "ini",
+      "mode": "yq",
+      "path": "/etc/systemd/system/docker.socket.d/override.conf"
+    }
+  ],
+  "vmType": "vz"
+}

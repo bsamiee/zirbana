@@ -59,6 +59,7 @@ class Stream:
     url: str = field(repr=False)
     name: str
     retention: str
+    app: str
     tls: bool
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -114,7 +115,7 @@ def resources() -> Resources:
     found = Resources(
         cache=Cache(host=text("ZIRBANA_CACHE_HOST"), port=port("ZIRBANA_CACHE_PORT"), user=text("ZIRBANA_CACHE_USER"), password=text("ZIRBANA_CACHE_PASSWORD"), prefix=text("ZIRBANA_CACHE_PREFIX"), url=text("ZIRBANA_CACHE_URL"), tls=flag("ZIRBANA_CACHE_TLS")),
         db=RelationalDatabase(host=text("ZIRBANA_DB_HOST"), port=port("ZIRBANA_DB_PORT"), user=text("ZIRBANA_DB_USER"), password=text("ZIRBANA_DB_PASSWORD"), database=text("ZIRBANA_DB_DATABASE"), url=text("ZIRBANA_DB_URL"), pool_url=text("ZIRBANA_DB_POOL_URL"), read_url=text("ZIRBANA_DB_READ_URL"), tls=flag("ZIRBANA_DB_TLS")),
-        events=Stream(store=word("ZIRBANA_EVENTS_STORE", "postgres"), url=text("ZIRBANA_EVENTS_URL"), name=text("ZIRBANA_EVENTS_NAME"), retention=text("ZIRBANA_EVENTS_RETENTION"), tls=flag("ZIRBANA_EVENTS_TLS")),
+        events=Stream(store=word("ZIRBANA_EVENTS_STORE", "postgres"), url=text("ZIRBANA_EVENTS_URL"), name=text("ZIRBANA_EVENTS_NAME"), retention=text("ZIRBANA_EVENTS_RETENTION"), app=text("ZIRBANA_EVENTS_APP"), tls=flag("ZIRBANA_EVENTS_TLS")),
         files=ObjectStorage(endpoint=text("ZIRBANA_FILES_ENDPOINT"), region=text("ZIRBANA_FILES_REGION"), bucket=text("ZIRBANA_FILES_BUCKET"), access_key_id=text("ZIRBANA_FILES_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_FILES_SECRET_ACCESS_KEY"), tls=flag("ZIRBANA_FILES_TLS")),
         jobs=Queue(store=word("ZIRBANA_JOBS_STORE", "postgres"), url=text("ZIRBANA_JOBS_URL"), name=text("ZIRBANA_JOBS_NAME"), tls=flag("ZIRBANA_JOBS_TLS")),
         media=ObjectStorage(endpoint=text("ZIRBANA_MEDIA_ENDPOINT"), region=text("ZIRBANA_MEDIA_REGION"), bucket=text("ZIRBANA_MEDIA_BUCKET"), access_key_id=text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), secret_access_key=text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY"), tls=flag("ZIRBANA_MEDIA_TLS")),

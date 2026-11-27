@@ -63,6 +63,7 @@ pub enum Part {
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const MIGRATOR: &str = "_owner";
+pub const MOVER: &str = "_mover";
 
 const NAME: &str = "(?!.{64})[a-z](?:-?[a-z0-9])*";
 

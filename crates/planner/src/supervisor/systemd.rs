@@ -1,17 +1,34 @@
-use core::iter;
+use core::num::{NonZero, ParseIntError};
+use core::{iter, mem};
 use std::collections::BTreeMap;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools as _;
-use zirbana_document::{CommandLine, Daemon, Limits, Logs};
+use zirbana_document::{CommandLine, Daemon, Limits, Logs, Program};
 use zirbana_resolver::Keep;
 use zirbana_types::{Attempts, Os, Ready, Restart, Scope, Size, Start, Stop};
 
 use super::{folder, path};
+use crate::PlanError;
 use crate::tend::MINUTES;
 
-pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = String>, environment: &str, log: &str, cwd: &str) -> io::Result<String> {
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Position {
+    Program,
+    Argument,
+    Variable,
+}
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const SECTION: &str = "X-Zirbana";
+const KEY: &str = "LogsMaxSize";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn unit(program: &Program, daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = String>, variables: &str, log: &str, cwd: &str) -> Result<String, PlanError> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
@@ -22,68 +39,82 @@ pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iter
         user,
         limits: Limits { memory, cpus, files },
         after: _,
-        logs: Logs { max_size: Size(limit) },
+        logs: Logs { max_size: Size(rotated) },
         keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within } },
         on: (),
     } = daemon;
+    let directive = |value: &str| (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| PlanError::Broken { value: value.to_owned() });
+    let (variables, log, cwd, user) = (directive(variables)?, directive(log)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
+    let line = iter::chain([word(program.as_ref(), Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).format(" ");
     let ordered = after.flat_map(|before| [format!("After={before}.service"), format!("Wants={before}.service")]);
-    let limited = match attempts {
+    let attempted = match attempts {
         Attempts::Unlimited => "StartLimitIntervalSec=0".to_owned(),
         Attempts::Count(count) => format!("StartLimitBurst={count}\nStartLimitIntervalSec=infinity"),
     };
-    let raw = |text: &str| if text.contains(['\n', '\r']) { Err(io::Error::new(io::ErrorKind::InvalidInput, "a line break ends a line of a unit")) } else { Ok(text.replace('%', "%%")) };
-    let line = iter::once(word(program, false)).chain(arguments.iter().map(|argument| word(argument, true)));
+    let kind = match ready {
+        Some(Ready::Notify) => format!("Type=notify\nTimeoutStartSec={}", Ready::within().seconds()),
+        Some(Ready::Http(_) | Ready::Tcp(_) | Ready::Exec(_)) | None => "Type=exec".to_owned(),
+    };
+    let restarted = match restart {
+        Restart::Never => "Restart=no".to_owned(),
+        Restart::OnFailure | Restart::Always => format!("Restart={restart}"),
+    };
     let service = [
-        Some(match ready {
-            Some(Ready::Notify) => format!("Type=notify\nTimeoutStartSec={}", Ready::within().seconds()),
-            Some(Ready::Http(_) | Ready::Tcp(_) | Ready::Exec(_)) | None => "Type=exec".to_owned(),
-        }),
-        Some(format!("ExecStart={}", line.format(" "))),
-        Some(format!("EnvironmentFile={}", raw(environment)?)),
-        Some(format!("WorkingDirectory={}", raw(cwd)?)),
-        user.as_deref().map(raw).transpose()?.map(|user| format!("User={user}")),
+        Some(kind),
+        Some(format!("ExecStart=:{line}")),
+        Some(format!("EnvironmentFile={variables}")),
+        Some(format!("WorkingDirectory={cwd}")),
+        user.map(|user| format!("User={user}")),
         memory.map(|Size(bytes)| format!("MemoryMax={bytes}")),
         cpus.map(|cpus| format!("CPUQuota={}%", u32::from(cpus.get()) * 100)),
         files.map(|files| format!("LimitNOFILE={files}")),
-        Some(format!("StandardOutput=append:{0}\nStandardError=append:{0}", raw(log)?)),
-        Some(match restart {
-            Restart::Never => "Restart=no".to_owned(),
-            Restart::OnFailure | Restart::Always => format!("Restart={restart}"),
-        }),
+        Some(format!("StandardOutput=append:{log}\nStandardError=append:{log}")),
+        Some(restarted),
         Some("RestartSec=100ms\nRestartSteps=10\nRestartMaxDelaySec=1min".to_owned()),
         signal.map(|signal| format!("KillSignal=SIG{signal}")),
         Some(format!("TimeoutStopSec={}", within.seconds())),
     ];
     let installed = match start {
-        Start::Manual => String::new(),
-        Start::Boot | Start::Login => format!("\n[Install]\nWantedBy={}\n", target(*scope)),
+        Start::Manual => None,
+        Start::Boot | Start::Login => Some(format!("[Install]\nWantedBy={}\n", target(*scope))),
     };
-    let (unit, service) = (ordered.chain([limited]).format("\n"), service.into_iter().flatten().format("\n"));
-    Ok(format!("[Unit]\n{unit}\n\n[Service]\n{service}\n{installed}\n[{SECTION}]\n{KEY}={limit}\n"))
+    let sections = [
+        Some(format!("[Unit]\n{}\n", iter::chain(ordered, [attempted]).format("\n"))),
+        Some(format!("[Service]\n{}\n", service.into_iter().flatten().format("\n"))),
+        installed,
+        Some(format!("[{SECTION}]\n{KEY}={rotated}\n")),
+    ];
+    Ok(sections.into_iter().flatten().join("\n"))
 }
 
-const SECTION: &str = "X-Zirbana";
-const KEY: &str = "LogsMaxSize";
-
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A file whose limit reads as no count above zero states none, and its log stays unrotated"))]
-pub(super) fn limit(text: &str) -> Option<Size> {
-    let lines = text.lines().map(str::trim).scan(false, |within, line| match line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
-        Some(section) => {
-            *within = section == SECTION;
-            Some(None)
+pub(super) fn limit(unit: &str) -> Option<Size> {
+    const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+    let physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
+    let logical = physical.scan(String::new(), |pending, line| {
+        pending.push_str(line);
+        let joining = continued(pending);
+        if joining {
+            pending.replace_range(pending.len() - 1.., " ");
         }
-        None => Some(within.then_some(line)),
+        Some((!joining).then(|| mem::take(pending)))
     });
-    lines.flatten().filter_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == KEY)).last()?.1.trim().parse().ok().map(Size)
+    let (_, stated) = logical.flatten().fold((false, None), |(within, stated), joined| {
+        let line = joined.trim_matches(WHITESPACE);
+        match (line.strip_prefix('[').and_then(|header| header.strip_suffix(']')), line.split_once('=')) {
+            (Some(section), _) => (section == SECTION, stated),
+            (None, Some((key, value))) if within && key.trim_end_matches(WHITESPACE) == KEY => (within, Some(value.trim_start_matches(WHITESPACE).to_owned())),
+            (None, Some(_) | None) => (within, stated),
+        }
+    });
+    match stated.map(|text| text.parse::<NonZero<u64>>()) {
+        Some(Ok(bytes)) => Some(Size(bytes)),
+        Some(Err(ParseIntError { .. })) | None => None,
+    }
 }
 
 pub(super) fn environment(daemon: &Daemon<Keep, Scope>) -> String {
-    let variables = iter::once(("PATH", path(Os::Linux))).chain(daemon.env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
-    let variables = variables.collect::<BTreeMap<_, _>>();
-    variables.into_iter().fold(String::new(), |mut file, (key, value)| {
-        file.extend([key, "=", &quoted(value), "\n"]);
-        file
-    })
+    let variables = iter::chain([("PATH", path(Os::Linux))], daemon.env.iter().map(|(key, value)| (key.as_ref(), value.as_str()))).collect::<BTreeMap<_, _>>();
+    variables.into_iter().format_with("", |(key, value), line| line(&format_args!("{key}={}\n", word(value, Position::Variable)))).to_string()
 }
 
 pub(super) fn link(os: Os, scope: Scope, home: &Path, name: &str) -> Option<PathBuf> {
@@ -93,15 +124,17 @@ pub(super) fn link(os: Os, scope: Scope, home: &Path, name: &str) -> Option<Path
     }
 }
 
-pub(super) fn timer(program: &str, swept: &[String]) -> [(&'static str, String); 2] {
-    let line = iter::once(word(program, false)).chain(["tend".to_owned()]).chain(swept.iter().map(|argument| word(argument, true))).format(" ");
+pub(super) fn timer(program: &Program, swept: &[String]) -> [(&'static str, String); 2] {
+    let line = iter::chain([word(program.as_ref(), Position::Program), "tend".to_owned()], swept.iter().map(|argument| word(argument, Position::Argument))).format(" ");
     [
         ("timer", format!("[Timer]\nOnCalendar=*:0/{MINUTES}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")),
-        ("service", format!("[Service]\nType=oneshot\nExecStart={line}\nNice=1\nIOSchedulingClass=idle\n")),
+        ("service", format!("[Service]\nType=oneshot\nExecStart=:{line}\nNice=1\nIOSchedulingClass=idle\n")),
     ]
 }
 
-pub(super) fn names(text: &str, program: &str) -> bool { text.contains(&word(program, false)) }
+pub(super) fn names(unit: &str, program: &str) -> bool { unit.contains(&word(program, Position::Program)) }
+
+fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|byte| *byte == b'\\').count().is_multiple_of(2) }
 
 const fn target(scope: Scope) -> &'static str {
     match scope {
@@ -110,11 +143,19 @@ const fn target(scope: Scope) -> &'static str {
     }
 }
 
-fn word(text: &str, argument: bool) -> String {
-    let quoted = if text.is_empty() { r#""""#.to_owned() } else { quoted(text).replace('\n', r"\n").replace('\r', r"\r").replace('%', "%%") };
-    if argument { quoted.replace('$', "$$") } else { quoted }
-}
-
-fn quoted(text: &str) -> String {
-    if text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=-".contains(&byte)) { text.to_owned() } else { format!(r#""{}""#, text.replace('\\', r"\\").replace('"', r#"\""#)) }
+fn word(text: &str, position: Position) -> String {
+    let escaped = text.chars().format_with("", |character, write| match (position, character) {
+        (Position::Program | Position::Argument | Position::Variable, '\\') => write(&r"\\"),
+        (Position::Program | Position::Argument | Position::Variable, '"') => write(&r#"\""#),
+        (Position::Argument, '\n') => write(&r"\n"),
+        (Position::Argument, '\r') => write(&r"\r"),
+        (Position::Program | Position::Argument, '%') => write(&"%%"),
+        (Position::Program | Position::Argument | Position::Variable, other) => write(&other),
+    });
+    let safe = text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=-".contains(&byte));
+    match (position, text.is_empty(), safe) {
+        (Position::Argument, true, _) => r#""""#.to_owned(),
+        (Position::Program | Position::Variable, true, _) | (Position::Program | Position::Argument | Position::Variable, false, true) => text.to_owned(),
+        (Position::Program | Position::Argument | Position::Variable, false, false) => format!(r#""{escaped}""#),
+    }
 }

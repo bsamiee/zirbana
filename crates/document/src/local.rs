@@ -3,10 +3,12 @@ use core::str::FromStr;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::de::{Error as _, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
-use serde_with::{DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_with::de::DeserializeAsWrap;
+use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
 use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Rule, Scope, Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -60,9 +62,10 @@ pub struct Container<K = Keep, O = ()> {
     pub image: String,
     #[schemars(description = "Arguments that replace its image's command, run through its image's entrypoint.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
+    #[serde_as(deserialize_as = "Option<Text>")]
     pub command: Option<Command> = None,
     #[schemars(description = "Each variable its image reads, with its value.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<Variable, Text>")]
     #[serde(default)]
     pub env: BTreeMap<String, String> = BTreeMap::new(),
     #[schemars(description = "When it stops existing: stable unless stated.")]
@@ -115,13 +118,13 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub scope: S,
     #[schemars(description = "Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
-    pub env: BTreeMap<String, String> = BTreeMap::new(),
+    pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
     #[schemars(description = "Folder it runs in: its scope's engine folder unless stated.")]
     pub cwd: Option<WorkingDirectory> = None,
     #[schemars(description = "User it runs as, under system scope: root unless stated.")]
-    pub user: Option<String> = None,
+    pub user: Option<UserName> = None,
     #[schemars(description = "Resources it may hold.")]
     #[serde(default)]
     pub limits: Limits = Limits { .. },
@@ -157,7 +160,8 @@ impl<'de> Visitor<'de> for Line {
     fn visit_seq<A>(self, mut seq: A) -> Result<CommandLine, A::Error>
     where A: SeqAccess<'de> {
         let program = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
-        Ok(CommandLine { program, arguments: iter::from_fn(|| seq.next_element().transpose()).try_collect()? })
+        let mut arguments = iter::from_fn(|| seq.next_element::<DeserializeAsWrap<String, Text>>().transpose()).map(|argument| argument.map(DeserializeAsWrap::into_inner));
+        Ok(CommandLine { program, arguments: arguments.try_collect()? })
     }
 }
 
@@ -198,19 +202,56 @@ impl AsRef<str> for Program {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
-#[schemars(description = "A folder a daemon runs in: a path from `/` with no `..` name.")]
+#[schemars(description = "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end.")]
 pub struct WorkingDirectory(String);
 
 impl FromStr for WorkingDirectory {
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let kept = rooted(s) && !s.split('/').any(|name| matches!(name, ".."));
+        let kept = rooted(s) && held(s) && !s.ends_with([' ', '\t', '\n', '\r']) && !s.split('/').any(|name| matches!(name, ".."));
         kept.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: s.to_owned() })
     }
 }
 
 impl AsRef<str> for WorkingDirectory {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema)]
+#[schemars(description = "Name of a variable a daemon reads: an ASCII letter or `_`, then ASCII letters, digits, and `_`.")]
+#[serde(transparent)]
+pub struct VariableName(String);
+
+impl FromStr for VariableName {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let named = matches!(s.as_bytes(), [first, rest @ ..] if (first.is_ascii_alphabetic() || *first == b'_') && rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'));
+        named.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: s.to_owned() })
+    }
+}
+
+impl AsRef<str> for VariableName {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
+#[schemars(description = "Name of the user a daemon runs as.")]
+pub struct UserName(String);
+
+impl FromStr for UserName {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let numeric = s.strip_prefix('-').unwrap_or(s).bytes().all(|byte| byte.is_ascii_digit());
+        let marked = s.contains(|character: char| character.is_ascii_control() || matches!(character, ':' | '/'));
+        let kept = !numeric && !marked && !matches!(s, "." | "..") && !s.starts_with(' ') && !s.ends_with(' ');
+        kept.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::UserName, found: s.to_owned() })
+    }
+}
+
+impl AsRef<str> for UserName {
     fn as_ref(&self) -> &str { &self.0 }
 }
 
@@ -250,6 +291,38 @@ impl Logs {
     const SIZE: Size = Size(NonZero::new(50_000_000).unwrap());
 }
 
+// --- [DECODERS] ------------------------------------------------------------------------
+
+struct Text;
+
+impl<'de> DeserializeAs<'de, String> for Text {
+    fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
+    where D: Deserializer<'de> {
+        let text = String::deserialize(deserializer)?;
+        if held(&text) { Ok(text) } else { Err(D::Error::custom(Refusal::Value { rule: Rule::Text, found: text })) }
+    }
+}
+
+impl<'de> DeserializeAs<'de, Command> for Text {
+    fn deserialize_as<D>(deserializer: D) -> Result<Command, D::Error>
+    where D: Deserializer<'de> {
+        let words = <Vec<Self> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
+        NEVec::try_from_vec(words).ok_or_else(|| D::Error::invalid_length(0, &"a command of one word at least"))
+    }
+}
+
+struct Variable;
+
+impl<'de> DeserializeAs<'de, String> for Variable {
+    fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
+    where D: Deserializer<'de> {
+        let name = String::deserialize(deserializer)?;
+        if !name.is_empty() && !name.contains('=') && held(&name) { Ok(name) } else { Err(D::Error::custom(Refusal::Value { rule: Rule::ContainerVariable, found: name })) }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn rooted(path: &str) -> bool { path.starts_with('/') && path.len() <= 1023 && path.split('/').all(|name| name.len() <= 255) }
+
+fn held(text: &str) -> bool { !text.contains('\0') }

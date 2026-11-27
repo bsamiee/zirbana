@@ -24,18 +24,17 @@ use tokio::time::{self, Instant};
 use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, HeldError, Image, PartError, Project, Steps, Wanted, network, part, planned, project, published};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Change, Image, Project, Steps, Wanted, network, part, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
-use zirbana_types::{Category, Generated, Name, Os};
+use zirbana_types::{Category, Generated, Name};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
     #[error("apply failed: {0:?}")]
     Applied(NEVec<DriverError>),
-    #[error("a wanted name is held outside the project: {0:?}")]
-    Held(NEVec<HeldError>),
     #[error(transparent)]
-    Part(#[from] PartError),
+    Plan(#[from] PlanError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -85,10 +84,6 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
     const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
 
     async fn plan(case: &Case<'_>) -> Result<(Record, Machine<Wanted>, Steps), Unstarted> {
-        const SYSTEM: Os = cfg_select! {
-            target_os = "macos" => Os::Macos,
-            _ => Os::Linux,
-        };
         let Case { docker, folder, backend, instance, category, member } = case;
         let (held, networks, listed, volumes) = observed(docker, backend).await?;
         let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
@@ -98,21 +93,20 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
         let record = updated(folder, backend, move |record| {
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
+            let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
+            let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             Ok(ported(&drawn, ports, &publishing)?.0)
         })
         .await?;
         let kept = record.instances.get(instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = machine(category, member, instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
-        let image = zirbana_planner::docker::image(member, &daemon(docker).await?)?;
-        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, &image, formed, &kept.ports, &[], SYSTEM)?;
-        let steps = planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
+        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, member, formed, &kept.ports, &[], &daemon(docker).await?)?;
+        let steps = planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
         Ok((record, part, steps))
     }
 
     fn acts(steps: &Steps) -> Vec<String> {
-        let Steps { prepared, wanted, pooled, cleared } = steps;
+        let Steps { prepared, waves, cleared } = steps;
         let act = |change: &Change| match change {
             Change::Pull(Image { name: _, digest: _, routes: _ }) => None,
             Change::CreateNetwork(network) => Some(format!("create network {}", network.name)),
@@ -124,7 +118,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
             Change::Unchanged { name } => Some(format!("unchanged {name}")),
             Change::Remove { name } => Some(format!("remove {name}")),
         };
-        iter::chain(prepared, wanted).chain(pooled).chain(cleared).filter_map(act).collect()
+        iter::chain(prepared, waves.iter().flatten()).chain(cleared).filter_map(act).collect()
     }
 
     async fn ended(case: &Case<'_>, record: &Record) -> Result<(), Unstarted> {
@@ -271,7 +265,7 @@ async fn postgresql_keeps_its_data_and_pgbouncer_reads_its_files_at_kept_ports_t
             attach_stderr: Some(true),
             ..CreateExecOptions::default()
         };
-        let exec = under.docker.create_exec(&part.server.name, options).await?;
+        let exec = under.docker.create_exec(&part.units.first().name, options).await?;
         let said = match under.docker.start_exec(&exec.id, None).await? {
             StartExecResults::Attached { output, input: _ } => output.map_ok(|frame| String::from_utf8_lossy(&frame.into_bytes()).into_owned()).try_collect::<String>().await?,
             StartExecResults::Detached => String::new(),

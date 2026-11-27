@@ -1,17 +1,19 @@
 use core::error::Error;
 use core::{iter, slice};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Stdio;
 
-use bollard::models::{ContainerCreateBody, ContainerUpdateBody, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerUpdateBody, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, decoded};
-use zirbana_drivers::docker::{Docker, DriverError, observed, reached};
-use zirbana_planner::docker::{Change, HeldError, Holder, Image, Route, Steps, Wanted, network, planned, project, wanted};
+use zirbana_drivers::docker::{Docker, DriverError, daemon, observed, reached};
+use zirbana_planner::docker::{Change, Image, Route, Steps, Wanted, network, planned, project, wanted};
+use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
@@ -21,7 +23,7 @@ const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9
 
 const DIGEST: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
-type Planned = Result<Steps, NEVec<HeldError>>;
+type Planned = Result<Steps, NEVec<Held>>;
 
 #[derive(Debug, thiserror::Error)]
 enum Unplanned {
@@ -32,7 +34,7 @@ enum Unplanned {
     #[error("{0} containers where the document declares one")]
     Containers(usize),
     #[error(transparent)]
-    Wanted(#[from] serde_json::Error),
+    Plan(#[from] PlanError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
@@ -47,7 +49,7 @@ async fn cli(arguments: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8(output.stdout).map_err(io::Error::other)?.trim_end().to_owned())
 }
 
-fn search(case: &str) -> Result<(Name, Wanted), Unplanned> {
+async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted), Unplanned> {
     let document =
         format!(r#"{{"schema":"{}","backend":"zirbana-trial-{case}","local":{{"containers":[{{"id":"container:search","image":"{BASE}","command":["sleep","3600"]}}]}}}}"#, env!("CARGO_PKG_VERSION"));
     let document = decoded(document.as_bytes())?;
@@ -57,12 +59,17 @@ fn search(case: &str) -> Result<(Name, Wanted), Unplanned> {
     };
     let resources = resolved(&document, system).map_err(Unplanned::Resolved)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
-    Ok((document.backend.clone(), wanted(&project(&document.backend), &container, ContainerCreateBody::default(), system, DIGEST, None)?))
+    let gateway = daemon(docker).await?.gateway;
+    Ok((document.backend.clone(), wanted(&project(&document.backend), &container, gateway, DIGEST, Timestamp::now(), &[], &BTreeMap::new())?))
 }
 
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
     let (containers, networks, listed, volumes) = observed(docker, backend).await?;
-    Ok(planned(&project(backend), slice::from_ref(search), &[], &containers, &networks, &listed, &volumes))
+    let planned = planned(&project(backend), slice::from_ref(search), &[], &containers, &networks, &listed, &volumes);
+    if let Err(PlanError::Held(held)) = planned {
+        return Ok(Err(held));
+    }
+    Ok(Ok(planned?))
 }
 
 async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
@@ -73,7 +80,8 @@ async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(),
 }
 
 async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
-    let (docker, (backend, search)) = (reached(&socket().await?)?, search(case)?);
+    let docker = reached(&socket().await?)?;
+    let (backend, search) = search(&docker, case).await?;
     let name = network(&project(&backend)).name;
     let planned = async {
         created(&docker, &backend, &search).await?;
@@ -111,7 +119,7 @@ async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2])
     .await
 }
 
-fn kept(case: &str) -> Steps { Steps { wanted: vec![Change::Unchanged { name: format!("zirbana.zirbana-trial-{case}.local.search") }], ..Steps::default() } }
+fn kept(case: &str) -> Steps { Steps { waves: vec![vec![Change::Unchanged { name: format!("zirbana.zirbana-trial-{case}.local.search") }]], ..Steps::default() } }
 
 #[tokio::test]
 async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), Box<dyn Error>> {
@@ -119,7 +127,7 @@ async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), 
     assert_eq!(before, Ok(kept("hand-update")), "the container as the engine creates it is planned unchanged");
     let policy = RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: Some(0) };
     let update = Change::Update { name: "zirbana.zirbana-trial-hand-update.local.search".to_owned(), body: ContainerUpdateBody { restart_policy: Some(policy), ..ContainerUpdateBody::default() } };
-    assert_eq!(after, Ok(Steps { wanted: vec![update], ..Steps::default() }), "`docker update --restart no` is planned as an update back to `unless-stopped`");
+    assert_eq!(after, Ok(Steps { waves: vec![vec![update]], ..Steps::default() }), "`docker update --restart no` is planned as an update back to `unless-stopped`");
     Ok(())
 }
 
@@ -127,10 +135,11 @@ async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), 
 async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<dyn Error>> {
     let (_, [before, after]) = around("hand-limit", async |search| cli(&["update", "--memory", "64m", "--memory-swap", "64m", &search.name]).await).await?;
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
-    let ((_, search), pull) = (search("hand-limit")?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
+    let ((_, search), pull) =
+        (search(&reached(&socket().await?)?, "hand-limit").await?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
     assert_eq!(
         after,
-        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
+        Ok(Steps { prepared: vec![pull], waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }),
         "a limit Docker holds and no row wants, which no update clears, is planned as a recreate"
     );
     Ok(())
@@ -140,10 +149,11 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
 async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_as_a_recreate() -> Result<(), Box<dyn Error>> {
     let (_, [before, after]) = recreated("hand-owned", &["zirbana.project", "zirbana.name"]).await?;
     assert_eq!(before, Ok(kept("hand-owned")), "the container as the engine creates it is planned unchanged");
-    let ((_, search), pull) = (search("hand-owned")?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
+    let ((_, search), pull) =
+        (search(&reached(&socket().await?)?, "hand-owned").await?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
     assert_eq!(
         after,
-        Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
+        Ok(Steps { prepared: vec![pull], waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }),
         "a container made again by hand lacks the config-hash label, so the wanted body is created again"
     );
     Ok(())
@@ -165,28 +175,30 @@ async fn container_made_again_by_hand_under_every_label_is_planned_as_unchanged(
 async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
     let (id, [before, after]) = recreated("hand-bare", &[]).await?;
     assert_eq!(before, Ok(kept("hand-bare")), "the container as the engine creates it is planned unchanged");
-    let held = HeldError { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), holder: Holder::Container(Some(id.get(..12).unwrap_or(&id).to_owned())) };
+    let held = Held { name: "zirbana.zirbana-trial-hand-bare.local.search".to_owned(), holder: Holder::Container(Some(id.get(..12).unwrap_or(&id).to_owned())) };
     assert_eq!(after, Err(nev![held]), "a wanted name held by a container with no project label fails `plan`, naming that container, and the engine removes and renames nothing it did not make");
     Ok(())
 }
 
 #[tokio::test]
 async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
-    let (docker, (backend, search)) = (reached(&socket().await?)?, search("hand-network")?);
+    let docker = reached(&socket().await?)?;
+    let (backend, search) = search(&docker, "hand-network").await?;
     let name = network(&project(&backend)).name;
     let id = cli(&["network", "create", &name]).await?;
     let planned = plan(&docker, &backend, &search).await;
     let removed = cli(&["network", "rm", &name]).await;
     let planned = planned?;
     removed?;
-    let held = HeldError { name, holder: Holder::Network(Some(id.get(..12).unwrap_or(&id).to_owned())) };
+    let held = Held { name, holder: Holder::Network(Some(id.get(..12).unwrap_or(&id).to_owned())) };
     assert_eq!(planned, Err(nev![held]), "a network of the project's name with no project label fails `plan`, where Docker refuses its create with 409");
     Ok(())
 }
 
 #[tokio::test]
 async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Error>> {
-    let (docker, (backend, search)) = (reached(&socket().await?)?, search("ulimits")?);
+    let docker = reached(&socket().await?)?;
+    let (backend, search) = search(&docker, "ulimits").await?;
     let planned = inner(&docker, "zirbana-trial-ulimits", "docker:29.10.0-dind", &["--default-ulimit", "nofile=1024:2048"], async |inner| {
         created(inner, &backend, &search).await?;
         let ulimits = inner.inspect_container(&search.name, None).await?.host_config.and_then(|host| host.ulimits);

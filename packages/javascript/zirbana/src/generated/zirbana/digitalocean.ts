@@ -15,4 +15,4 @@ export function server(options: {
     return _kernel.written({ "digitalocean.server": { ...options } });
 }
 
-export const digitalocean = { server } as const;
+export const digitalocean: { readonly server: typeof server } = { server };

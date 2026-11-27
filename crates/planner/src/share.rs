@@ -4,14 +4,41 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
-use itertools::{Either, Itertools as _};
+use itertools::{Either, EitherOrBoth, Itertools as _};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use zirbana_types::{By, Category, Field, MIGRATOR, Owner, Refusal, Subject};
+use zirbana_resolver::spelled;
+use zirbana_types::{By, Category, Field, MIGRATOR, MOVER, Owner, Refusal, Subject};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [POSTGRESQL]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    Passed,
+    Refused,
+    Retired,
+}
+
+// --- [VALKEY]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum User {
+    Current,
+    Stale,
+    Off,
+}
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const IDLE: &str = "1min";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+// --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Wanted<'wanted> {
@@ -23,6 +50,8 @@ pub struct Wanted<'wanted> {
     pub work: &'wanted [Row],
     pub senders: &'wanted [String],
 }
+
+// --- [POSTGRESQL]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Row {
@@ -47,13 +76,6 @@ pub struct Server {
 pub struct Observed {
     pub roles: BTreeMap<String, Login>,
     pub database: Option<Database>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Login {
-    Passed,
-    Refused,
-    Retired,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,117 +121,7 @@ pub enum Step {
     Apply { database: String, files: Vec<(PathBuf, Vec<u8>)>, hash: String },
 }
 
-#[must_use]
-pub fn migrator(spelling: &str) -> String { format!("{spelling}{MIGRATOR}") }
-
-#[must_use]
-pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirbana_resolver::Work>, senders: &BTreeSet<Owner>) -> (Vec<Row>, Vec<String>) {
-    let rows = [(queues, Category::Queue), (streams, Category::Stream)].into_iter().flat_map(|(work, category)| {
-        work.iter().map(move |zirbana_resolver::Work { name, home }| {
-            let home = match home {
-                zirbana_resolver::Home::Here(retention) => Home::Here(*retention.as_ref()),
-                zirbana_resolver::Home::There(app) => Home::There { receiver: app.name.to_string() },
-            };
-            Row { name: zirbana_resolver::spelled(name, category), stream: category == Category::Stream, home }
-        })
-    });
-    (rows.collect(), senders.iter().map(|sender| zirbana_resolver::spelled(sender, Category::RelationalDatabase)).collect())
-}
-
-#[must_use]
-pub fn mover(spelling: &str) -> String { format!("{spelling}_mover") }
-
-pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NEVec<Refusal>> {
-    let (Server { free, shares }, nothing) = (observed, Observed::default());
-    let limit = |replicas: u16| i32::from(replicas) * 4 + 2;
-    let connections = wanted.iter().map(|share| u64::from(limit(share.replicas).unsigned_abs())).sum::<u64>();
-    let temp = free.saturating_sub(1).checked_div(2048 * connections).and_then(u64::checked_ilog2).map_or(0, |power| 1 << power.min(30));
-    let retired = |(role, login): (&String, &Login)| match login {
-        Login::Passed | Login::Refused => Some(Step::Retire { role: role.clone() }),
-        Login::Retired => None,
-    };
-    let (steps, refused) = wanted
-        .iter()
-        .map(|&Wanted { owner, spelling, extensions, folder, replicas, work, senders }| {
-            let (seen, migrator, mover) = (shares.get(spelling).unwrap_or(&nothing), migrator(spelling), mover(spelling));
-            let bound = Bound { connections: limit(replicas), temp };
-            let refusal = |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by };
-            let sql = folder.into_iter().flatten().filter(|(path, _)| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")));
-            let (applied, unrun) = sql.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(path, bytes)| match (path.extension() == Some(OsStr::new("sql")), path.parent() == Some(Path::new(""))) {
-                (true, true) => Either::Left((path.clone(), bytes.clone())),
-                (true, false) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Nested)),
-                (false, _) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Cased)),
-            });
-            let pieces = applied.iter().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()]);
-            let hash = folder.map(|_| {
-                let digest = pieces.fold(Hash::new(), |mut digest, piece| {
-                    digest.update((piece.len() as u64).to_be_bytes());
-                    digest.update(piece);
-                    digest
-                });
-                hex::encode(digest.finalize())
-            });
-            let wants = if folder.is_some() { migrator.as_str() } else { spelling };
-            let fresh = |held: &Database| held.comment.is_none() && !held.related;
-            let (apply, changed) = match (&hash, &seen.database) {
-                (_, None) => (hash.is_some(), false),
-                (Some(hash), Some(held)) if held.comment.as_ref() == Some(hash) => (false, false),
-                (Some(_), Some(held)) => (fresh(held), !fresh(held)),
-                (None, Some(held)) => (false, held.comment.is_some()),
-            };
-            let grant = Step::Grant { database: spelling.to_owned(), owner: wants.to_owned() };
-            let database = seen.database.as_ref().map_or_else(
-                || vec![Step::CreateDatabase { name: spelling.to_owned(), owner: wants.to_owned() }, grant.clone()],
-                |held| {
-                    let own = (fresh(held) && held.owner != wants).then(|| Step::Own { database: spelling.to_owned(), owner: wants.to_owned() });
-                    iter::chain(own, (held.public || (folder.is_some() && !held.granted)).then(|| grant.clone())).collect()
-                },
-            );
-            let worked = !work.is_empty();
-            let roles = [Some(spelling.to_owned()), folder.map(|_| migrator.clone()), worked.then(|| mover.clone())].into_iter().flatten().chain(senders.iter().cloned()).collect::<BTreeSet<_>>();
-            let roles = roles.into_iter().filter_map(|role| match shares.values().find_map(|held| held.roles.get(&role)) {
-                None => Some(Step::CreateRole { role }),
-                Some(Login::Passed) => None,
-                Some(Login::Refused) => Some(Step::ResetPassword { role }),
-                Some(Login::Retired) => Some(Step::EnableLogin { role }),
-            });
-            let stray = seen.roles.get_key_value(&migrator).filter(|_| folder.is_none()).and_then(retired);
-            let unmoved = seen.roles.get_key_value(&mover).filter(|_| work.is_empty()).and_then(retired);
-            let held = seen.database.as_ref();
-            let bounded = (held.and_then(|held| held.bound) != Some(bound)).then(|| Step::Bound { database: spelling.to_owned(), bound });
-            let created =
-                extensions.iter().filter(|name| held.is_none_or(|held| !held.extensions.contains(*name))).map(|name| Step::CreateExtension { database: spelling.to_owned(), name: name.clone() });
-            let schema = held.and_then(|held| held.work.as_ref()).filter(|_| worked);
-            let installed = (worked && schema.is_none()).then(|| Step::Install { database: spelling.to_owned(), mover });
-            let rows = work.iter().filter(|row| schema.is_none_or(|schema| !schema.rows.contains(*row))).map(|row| Step::Queue { database: spelling.to_owned(), row: row.clone() });
-            let used = (worked && schema.is_none_or(|schema| !schema.used)).then(|| Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });
-            let sending = senders.iter().filter(|role| schema.is_none_or(|schema| !schema.senders.contains(*role))).map(|role| Step::Send { database: spelling.to_owned(), role: role.clone() });
-            let folded = hash.filter(|_| apply).map(|hash| Step::Apply { database: spelling.to_owned(), files: applied.clone(), hash });
-            let refused = iter::chain(unrun, changed.then(|| refusal(Field::Option("structure"), By::Changed))).collect::<Vec<_>>();
-            let steps = roles.chain(stray).chain(unmoved).chain(database).chain(bounded).chain(created).chain(installed).chain(rows).chain(used).chain(sending).chain(folded);
-            (steps.collect::<Vec<_>>(), refused)
-        })
-        .unzip::<_, _, Vec<_>, Vec<_>>();
-    let roled = |spelling: &str| {
-        wanted.iter().any(|share| share.spelling == spelling || (!share.work.is_empty() && mover(share.spelling) == spelling) || share.senders.iter().any(|sender| sender == spelling))
-    };
-    let unasked = shares.iter().filter(|(spelling, _)| !roled(spelling));
-    let steps = steps.into_iter().flatten().chain(unasked.flat_map(|(_, seen)| seen.roles.iter().filter_map(retired))).collect();
-    NEVec::try_from_vec(refused.into_iter().flatten().collect()).map_or(Ok(steps), Err)
-}
-
-#[must_use]
-pub fn rules(user: &str, password: &SecretString) -> Vec<String> {
-    let hash = format!("#{}", hex::encode(Hash::hash(password.expose_secret().as_bytes())));
-    iter::chain(["on".to_owned(), hash, format!("~{user}:*"), format!("&{user}:*")], ["+@all", "-@admin", "-@dangerous", "+info"].map(str::to_owned)).collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum User {
-    Current,
-    Stale,
-    Off,
-}
+// --- [VALKEY]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acl {
@@ -218,24 +130,7 @@ pub enum Acl {
     Save,
 }
 
-#[must_use]
-pub fn users(wanted: &[&str], observed: &BTreeMap<String, User>) -> Vec<Acl> {
-    let set = wanted.iter().filter(|user| observed.get(**user) != Some(&User::Current)).map(|user| Acl::Set { user: (*user).to_owned() });
-    let unasked = observed.iter().filter(|(user, _)| !wanted.contains(&user.as_str()));
-    let off = unasked.filter_map(|(user, state)| match state {
-        User::Current | User::Stale => Some(Acl::Off { user: user.clone() }),
-        User::Off => None,
-    });
-    let changed = set.chain(off).collect::<Vec<_>>();
-    let save = (!changed.is_empty()).then_some(Acl::Save);
-    iter::chain(changed, save).collect()
-}
-
-#[must_use]
-pub fn policy(bucket: &str) -> Value {
-    let actions = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"];
-    json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")] }] })
-}
+// --- [SEAWEEDFS]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Kept<'kept> {
@@ -265,32 +160,162 @@ pub enum Call {
     Retire { user: String, key: String },
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [POSTGRESQL]
+
+#[must_use]
+pub fn migrator(spelling: &str) -> String { format!("{spelling}{MIGRATOR}") }
+
+#[must_use]
+pub fn mover(spelling: &str) -> String { format!("{spelling}{MOVER}") }
+
+#[must_use]
+pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirbana_resolver::Work>, senders: &BTreeSet<Owner>) -> (Vec<Row>, Vec<String>) {
+    let kinds = [(queues, Category::Queue, false), (streams, Category::Stream, true)];
+    let rows = kinds.into_iter().flat_map(|(listed, category, stream)| {
+        listed.iter().map(move |zirbana_resolver::Work { name, home }| {
+            let home = match home {
+                zirbana_resolver::Home::Here(retention) => Home::Here(*retention.as_ref()),
+                zirbana_resolver::Home::There(app) => Home::There { receiver: app.name.to_string() },
+            };
+            Row { name: spelled(name, category), stream, home }
+        })
+    });
+    (rows.collect(), senders.iter().map(|sender| spelled(sender, Category::RelationalDatabase)).collect())
+}
+
+#[must_use]
+pub fn structure_hash<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) -> String {
+    let digest = pieces.into_iter().fold(Hash::new(), |mut digest, piece| {
+        digest.update((piece.len() as u64).to_be_bytes());
+        digest.update(piece);
+        digest
+    });
+    hex::encode(digest.finalize())
+}
+
+pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NEVec<Refusal>> {
+    let Server { free, shares } = observed;
+    let limit = |replicas: u16| i32::from(replicas) * 4 + 2;
+    let connections = wanted.iter().map(|share| u64::from(limit(share.replicas).unsigned_abs())).sum::<u64>();
+    let temp = free.saturating_sub(1).checked_div(2048 * connections).and_then(u64::checked_ilog2).map_or(0, |power| 1 << power.min(30));
+    let logins = shares.values().flat_map(|seen| &seen.roles).collect::<BTreeMap<_, _>>();
+    let asked = wanted
+        .iter()
+        .flat_map(|share| {
+            let structured = share.folder.map(move |_| migrator(share.spelling));
+            let moving = (!share.work.is_empty()).then(move || mover(share.spelling));
+            iter::chain([Some(share.spelling.to_owned()), structured, moving].into_iter().flatten(), share.senders.iter().cloned())
+        })
+        .collect::<BTreeSet<_>>();
+    let roles = asked.iter().merge_join_by(logins, |role, &(held, _)| role.cmp(&held)).filter_map(|joined| match joined {
+        EitherOrBoth::Left(role) => Some(Step::CreateRole { role: role.clone() }),
+        EitherOrBoth::Both(role, (_, Login::Refused)) => Some(Step::ResetPassword { role: role.clone() }),
+        EitherOrBoth::Both(role, (_, Login::Retired)) => Some(Step::EnableLogin { role: role.clone() }),
+        EitherOrBoth::Right((role, Login::Passed | Login::Refused)) => Some(Step::Retire { role: role.clone() }),
+        EitherOrBoth::Both(_, (_, Login::Passed)) | EitherOrBoth::Right((_, Login::Retired)) => None,
+    });
+    let reconciled = wanted.iter().map(|&Wanted { owner, spelling, extensions, folder, replicas, work, senders }| {
+        let found = shares.get(spelling).and_then(|seen| seen.database.as_ref());
+        let refusal = move |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by };
+        let sql = folder.into_iter().flatten().filter(|(path, _)| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")));
+        let (applied, unrun) = sql.partition_map::<Vec<_>, Vec<_>, _, _, _>(move |(path, bytes)| match (path.extension() == Some(OsStr::new("sql")), path.parent() == Some(Path::new(""))) {
+            (true, true) => Either::Left((path.clone(), bytes.clone())),
+            (true, false) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Nested)),
+            (false, _) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Cased)),
+        });
+        let pieces = applied.iter().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()]);
+        let hash = folder.map(move |_| structure_hash(pieces));
+        let fresh = found.is_some_and(|held| held.comment.is_none() && !held.related);
+        let (applying, changed) = match (hash, found) {
+            (stated, None) => (stated, None),
+            (Some(stated), Some(held)) if held.comment.as_ref() == Some(&stated) => (None, None),
+            (Some(stated), Some(_)) if fresh => (Some(stated), None),
+            (None, Some(held)) if held.comment.is_none() => (None, None),
+            (Some(_) | None, Some(_)) => (None, Some(refusal(Field::Option("structure"), By::Changed))),
+        };
+        let migrating = folder.map(|_| migrator(spelling));
+        let owning = migrating.as_deref().unwrap_or(spelling);
+        let bound = Bound { connections: limit(replicas), temp };
+        let created = found.is_none().then(move || Step::CreateDatabase { name: spelling.to_owned(), owner: owning.to_owned() });
+        let owned = found.filter(move |held| fresh && held.owner != owning).map(move |_| Step::Own { database: spelling.to_owned(), owner: owning.to_owned() });
+        let granted = found.is_none_or(move |held| held.public || (folder.is_some() && !held.granted)).then(move || Step::Grant { database: spelling.to_owned(), owner: owning.to_owned() });
+        let bounded = (found.and_then(|held| held.bound) != Some(bound)).then(move || Step::Bound { database: spelling.to_owned(), bound });
+        let missing = extensions.iter().filter(move |name| found.is_none_or(move |held| !held.extensions.contains(*name)));
+        let extended = missing.map(move |name| Step::CreateExtension { database: spelling.to_owned(), name: name.clone() });
+        let worked = !work.is_empty();
+        let schema = found.and_then(|held| held.work.as_ref()).filter(move |_| worked);
+        let installed = (worked && schema.is_none()).then(move || Step::Install { database: spelling.to_owned(), mover: mover(spelling) });
+        let unqueued = work.iter().filter(move |row| schema.is_none_or(move |kept| !kept.rows.contains(*row)));
+        let queued = unqueued.map(move |row| Step::Queue { database: spelling.to_owned(), row: row.clone() });
+        let used = (worked && schema.is_none_or(|kept| !kept.used)).then(move || Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });
+        let unsent = senders.iter().filter(move |role| schema.is_none_or(move |kept| !kept.senders.contains(*role)));
+        let sending = unsent.map(move |role| Step::Send { database: spelling.to_owned(), role: role.clone() });
+        let apply = applying.map(move |stated| Step::Apply { database: spelling.to_owned(), files: applied, hash: stated });
+        let steps = iter::chain(created, owned).chain(granted).chain(bounded).chain(extended).chain(installed).chain(queued).chain(used).chain(sending).chain(apply);
+        (steps.collect::<Vec<_>>(), iter::chain(unrun, changed).collect::<Vec<_>>())
+    });
+    let (steps, refused) = reconciled.unzip::<_, _, Vec<_>, Vec<_>>();
+    let steps = roles.chain(steps.into_iter().flatten()).collect();
+    NEVec::try_from_vec(refused.into_iter().flatten().collect()).map_or(Ok(steps), Err)
+}
+
+// --- [VALKEY]
+
+#[must_use]
+pub fn rules(user: &str, password: &SecretString) -> Vec<String> {
+    let hash = format!("#{}", hex::encode(Hash::hash(password.expose_secret().as_bytes())));
+    iter::chain(["on".to_owned(), hash, format!("~{user}:*"), format!("&{user}:*")], ["+@all", "-@admin", "-@dangerous", "+info"].map(str::to_owned)).collect()
+}
+
+#[must_use]
+pub fn users(wanted: &[&str], observed: &BTreeMap<String, User>) -> Vec<Acl> {
+    let asked = wanted.iter().copied().collect::<BTreeSet<_>>();
+    let changed = asked.into_iter().merge_join_by(observed, |user, &(held, _)| (*user).cmp(held.as_str())).filter_map(|joined| match joined {
+        EitherOrBoth::Left(user) | EitherOrBoth::Both(user, (_, User::Stale | User::Off)) => Some(Acl::Set { user: user.to_owned() }),
+        EitherOrBoth::Right((user, User::Current | User::Stale)) => Some(Acl::Off { user: user.clone() }),
+        EitherOrBoth::Both(_, (_, User::Current)) | EitherOrBoth::Right((_, User::Off)) => None,
+    });
+    let changed = changed.collect::<Vec<_>>();
+    let save = (!changed.is_empty()).then_some(Acl::Save);
+    iter::chain(changed, save).collect()
+}
+
+// --- [SEAWEEDFS]
+
+#[must_use]
+pub fn policy(bucket: &str) -> Value {
+    let actions = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"];
+    json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")] }] })
+}
+
 #[must_use]
 pub fn calls(wanted: &[Kept<'_>], observed: &BTreeMap<String, Objects>) -> Vec<Call> {
-    let nothing = Objects::default();
     let retired = |user: &str, identity: &Identity, kept: Option<&str>| {
-        let active = identity.keys.iter().filter(move |(key, active)| **active && Some(key.as_str()) != kept);
-        active.map(|(key, _)| Call::Retire { user: user.to_owned(), key: key.clone() }).collect::<Vec<_>>()
+        let active = identity.keys.iter().filter(move |&(key, on)| *on && Some(key.as_str()) != kept);
+        active.map(move |(key, _)| Call::Retire { user: user.to_owned(), key: key.clone() }).collect::<Vec<_>>()
     };
-    let asked = wanted.iter().flat_map(|&Kept { spelling, key }| {
-        let seen = observed.get(spelling).unwrap_or(&nothing);
-        let user = || spelling.to_owned();
-        let bucket = (!seen.bucket).then(|| Call::CreateBucket { bucket: user() });
-        let identity = match &seen.user {
-            None => vec![Call::CreateUser { user: user() }, Call::CreateAccessKey { user: user() }, Call::PutUserPolicy { user: user() }],
-            Some(identity) => {
-                let made = match identity.keys.get(key) {
-                    None => Some(Call::CreateAccessKey { user: user() }),
-                    Some(false) => Some(Call::Enable { user: user(), key: key.to_owned() }),
-                    Some(true) => None,
-                };
-                let policed = (identity.policy.as_ref() != Some(&policy(spelling))).then(|| Call::PutUserPolicy { user: user() });
-                iter::chain(made, policed).chain(retired(spelling, identity, Some(key))).collect()
-            }
+    let made = |user: &str, key: &str, seen: &Objects| {
+        let identity = seen.user.as_ref();
+        let bucket = (!seen.bucket).then(move || Call::CreateBucket { bucket: user.to_owned() });
+        let created = identity.is_none().then(move || [Call::CreateUser { user: user.to_owned() }, Call::CreateAccessKey { user: user.to_owned() }, Call::PutUserPolicy { user: user.to_owned() }]);
+        let keyed = match identity.map(move |held| held.keys.get(key)) {
+            Some(None) => Some(Call::CreateAccessKey { user: user.to_owned() }),
+            Some(Some(false)) => Some(Call::Enable { user: user.to_owned(), key: key.to_owned() }),
+            Some(Some(true)) | None => None,
         };
-        iter::chain(bucket, identity)
+        let policed = identity.filter(move |held| held.policy.as_ref() != Some(&policy(user))).map(move |_| Call::PutUserPolicy { user: user.to_owned() });
+        let others = identity.into_iter().flat_map(move |held| retired(user, held, Some(key)));
+        iter::chain(bucket, created.into_iter().flatten()).chain(keyed).chain(policed).chain(others).collect::<Vec<_>>()
+    };
+    let asked = wanted.iter().map(|share| (share.spelling, share.key)).collect::<BTreeMap<_, _>>();
+    let nothing = Objects::default();
+    let joined = asked.into_iter().merge_join_by(observed, |&(spelling, _), &(held, _)| spelling.cmp(held.as_str()));
+    let changes = joined.flat_map(|pair| match pair {
+        EitherOrBoth::Left((spelling, key)) => made(spelling, key, &nothing),
+        EitherOrBoth::Both((spelling, key), (_, seen)) => made(spelling, key, seen),
+        EitherOrBoth::Right((spelling, seen)) => seen.user.iter().flat_map(move |held| retired(spelling.as_str(), held, None)).collect(),
     });
-    let unasked = observed.iter().filter(|(spelling, _)| !wanted.iter().any(|share| share.spelling == spelling.as_str()));
-    let unasked = unasked.flat_map(|(spelling, seen)| seen.user.iter().flat_map(|identity| retired(spelling, identity, None)));
-    asked.chain(unasked).collect()
+    changes.collect()
 }

@@ -21,10 +21,11 @@ use zirbana_drivers::fetch::{Packed, Unfetched, installed as fetched};
 use zirbana_drivers::machine::{converged, held};
 use zirbana_drivers::ssh::{Machine, MachineError, Ran, connected, ran};
 use zirbana_drivers::supervisor::{JobError, On, changed, contents, found, observed, observed_status, placed, same, timed};
-use zirbana_planner::access::RELEASE;
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::access::RELEASE;
+use zirbana_planner::docker::guest::file;
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::guest::file;
-use zirbana_planner::machine::{Step, baseline};
+use zirbana_planner::machine::{Login, Step, baseline};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, path, planned, prefixed, tend, timer};
 use zirbana_types::{Host, Name, Os, Refusal, Scope, Size};
@@ -68,7 +69,13 @@ enum Untried {
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
+    Plan(Box<PlanError>),
+    #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl From<PlanError> for Untried {
+    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 async fn printed(machine: &Machine, command: &str) -> Result<String, Untried> {
@@ -141,14 +148,7 @@ impl Drop for Stand {
 
 #[derive(Debug, serde::Deserialize)]
 struct Guest {
-    images: Vec<Image>,
-}
-
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-struct Image {
-    location: String,
-    arch: String,
-    digest: String,
+    base: String,
 }
 
 #[cfg(target_os = "macos")]
@@ -158,13 +158,13 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
     let (url, sha256) = LIMA;
-    fetched(url, sha256, stand.0.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
+    fetched(url, sha256, &stand.0.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: stand.0.path() }).await?;
     let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
     let guest = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "");
-    let Guest { images } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&guest))?;
+    let Guest { base } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&guest))?;
     let stand_in = json!({
         "vmType": "vz",
-        "images": images,
+        "base": base,
         "cpus": 2,
         "memory": "2GiB",
         "disk": "20GiB",
@@ -187,21 +187,21 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
 
     let root = reach("root").await?;
     let bare = held(&root).await?;
-    assert_eq!((bare.docker.as_deref(), bare.root, bare.grouped), (None, true, false), "the stand-in holds no Docker, and root logs in");
+    assert_eq!((bare.docker.as_deref(), bare.login), (None, Login::Root), "the stand-in holds no Docker, and root logs in");
     let steps = baseline(&bare);
     assert_eq!(steps.first(), Some(&Step::Docker), "Docker first, and root joins no group");
     assert!(!steps.contains(&Step::Group), "root reaches Docker's socket with no group: {steps:?}");
     let root = converged(root, &steps).await?;
     logged("baseline converged as root")?;
     let now = held(&root).await?;
-    assert_eq!((now.docker.as_deref(), now.git), (Some(RELEASE), true), "Docker at the pin and Git found");
+    assert_eq!((now.docker.clone(), now.git), (Some(RELEASE.to_string()), true), "Docker at the pin and Git found");
     assert_eq!(baseline(&now), vec![], "a second plan of the baseline as root has nothing to do");
 
     let machine = reach(&user).await?;
     assert_eq!(baseline(&held(&machine).await?), vec![Step::Group], "the user joins `docker` where root's converge left nothing else");
     let machine = converged(machine, &[Step::Group]).await?;
     let version = dialed(&machine)?.version().await?;
-    assert_eq!(version.version.as_deref(), Some(RELEASE), "the new connection holds the group, and reaches Docker as the user");
+    assert_eq!(version.version, Some(RELEASE.to_string()), "the new connection holds the group, and reaches Docker as the user");
 
     installed_and_edited(&machine, Path::new(engine.as_std_path())).await?;
     let (timer, folder) = (tend(Scope::System, Path::new(ROOT)), kept(Scope::System, Path::new(ROOT), Own::Folder));
@@ -226,7 +226,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         let programs = found(on, path(Os::Linux), &stated).await?;
         let wanted = located(stated, &programs).map_err(Untried::Refused)?;
         let (held, loaded) = observed(on, Os::Linux, &home, &named, &local, &wanted).await?;
-        let plan = planned(Os::Linux, &prefixed(&named, &local), &home, &wanted, &held, &loaded)?;
+        let plan = planned(Os::Linux, &prefixed(&named, &local), &home, None, &wanted, &held, &loaded)?;
         for change in &plan {
             changed(on, Os::Linux, &home, change).await?;
         }
@@ -250,7 +250,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         assert_matches!(observed_status(on, Os::Linux, scope, daemon).await?, Status::Running { pid: _ }, "{daemon} runs");
     }
     let unit = printed(&machine, &format!("cat /etc/systemd/system/{web}.service")).await?;
-    assert!(unit.contains("ExecStart=/usr/bin/python3 -m http.server --bind ::1 8765"), "the program as the machine holds it from `/`: {unit}");
+    assert!(unit.contains("ExecStart=:/usr/bin/python3 -m http.server --bind ::1 8765"), "the program as the machine holds it from `/`: {unit}");
     assert_eq!(applied(&rows).await?, plan(["Unchanged", "Unchanged"]), "a second plan changes nothing");
     printed(&machine, &format!("printf '# edited by hand\\n' | sudo -n tee -a /etc/systemd/system/{web}.service > /dev/null")).await?;
     assert_eq!(applied(&rows).await?, plan(["Unchanged", "Reload"]), "a hand edit of a daemon's unit is seen and reloaded");

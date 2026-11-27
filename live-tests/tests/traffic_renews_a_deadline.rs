@@ -1,18 +1,20 @@
 use core::error::Error;
 use core::num::NonZero;
+use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use std::process::Stdio;
 
-use bollard::models::ContainerCreateBody;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, decoded};
 use zirbana_drivers::docker::deadline::renewed;
-use zirbana_drivers::docker::{DriverError, changed, digest, observed, reached};
+use zirbana_drivers::docker::{DriverError, changed, daemon, digest, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::deadline::Record;
-use zirbana_planner::docker::{HeldError, carried, planned, project, wanted};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::deadline::Record;
+use zirbana_planner::docker::{planned, project, wanted};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal, Scope};
@@ -26,11 +28,9 @@ enum Unrenewed {
     #[error("the resolver refused the document: {0:?}")]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Wanted(#[from] serde_json::Error),
-    #[error(transparent)]
     Time(#[from] jiff::Error),
-    #[error("a container outside the project holds a wanted name: {0:?}")]
-    Held(NEVec<HeldError>),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
     #[error("apply failed: {0:?}")]
     Applied(NEVec<DriverError>),
     #[error(transparent)]
@@ -57,7 +57,6 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         String::from_utf8(output.stdout).map_err(io::Error::other)
     };
     let (docker, home) = (reached(&socket().await?)?, tempfile::tempdir()?);
-    let file = kept(Scope::User, home.path(), Own::Deadline { name: NAME });
     let created = Timestamp::from_second(Timestamp::now().as_second())?;
     let local = |env: &str| {
         let container = format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"env":{{{env}}},"lifetime":{{"expiring":{{"time":"1h","renew":"activity"}}}}}}"#);
@@ -68,14 +67,11 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
             target_os = "macos" => Os::Macos,
             _ => Os::Linux,
         };
-        let (held, networks, listed, volumes) = observed(&docker, &document.backend).await?;
+        let ((held, networks, listed, volumes), gateway) = (observed(&docker, &document.backend).await?, daemon(&docker).await?.gateway);
         let pulled = digest(&docker, BASE).await?;
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
-        let wanted = containers
-            .iter()
-            .map(|container| Ok(wanted(&project(&document.backend), container, ContainerCreateBody::default(), system, &pulled, carried(&document.backend, container, &held, now)?)?))
-            .collect::<Result<Vec<_>, Unrenewed>>()?;
-        let steps = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unrenewed::Held)?;
+        let wanted = containers.iter().map(|container| Ok(wanted(&project(&document.backend), container, gateway, &pulled, now, &held, &BTreeMap::new())?)).collect::<Result<Vec<_>, Unrenewed>>()?;
+        let steps = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes)?;
         applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
     };
     let labelled = async || {
@@ -85,7 +81,7 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
     let pinged = async |count: &str, size: &str| {
         cli(&["run", "--rm", "--name", "zirbana-trial-renew-ping", "--network", "zirbana.zirbana-trial-renew.local", BASE, "ping", "-c", count, "-s", size, "-i", "0.2", "search"]).await
     };
-    let recorded = async || Ok::<Record, Unrenewed>(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&fs_err::tokio::read(&file).await?))?);
+    let recorded = async |file: &Path| Ok::<Record, Unrenewed>(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&fs_err::tokio::read(file).await?))?);
     let cleared = async || {
         let label = "label=zirbana.project=zirbana-trial-renew.local";
         let filters = [label, "name=^/zirbana\\.zirbana-trial-renew\\.local\\.", "name=^/zirbana-trial-renew-ping$"];
@@ -113,13 +109,14 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let relabelled = labelled().await?;
         let (_, _, listed, _) = observed(&docker, &local("")?.backend).await?;
         let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|name| name == &format!("/{NAME}"))).ok_or(Unrenewed::Unlisted)?;
-        let first = renewed(&docker, &file, &container, relabelled, created.checked_add(20.minutes())?).await?;
+        let file = kept(Scope::User, home.path(), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
+        let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await?;
         pinged("24", "1400").await?;
-        let past = renewed(&docker, &file, &container, relabelled, created.checked_add(30.minutes())?).await?;
-        let past_file = recorded().await?;
+        let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await?;
+        let past_file = recorded(&file).await?;
         pinged("1", "56").await?;
-        let below = renewed(&docker, &file, &container, relabelled, created.checked_add(40.minutes())?).await?;
-        Ok::<_, Unrenewed>((made, relabelled, first, past, past_file, below, recorded().await?))
+        let below = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await?;
+        Ok::<_, Unrenewed>((made, relabelled, first, past, past_file, below, recorded(&file).await?))
     })
     .await;
     let removed = cleared().await;

@@ -449,7 +449,7 @@ zirbana
 │   ├── planner         # units, ordering, wanted against live: bodies, hashes, units, share steps, sessions
 │   ├── executor        # apply: orders and bounds a plan's changes through its Drivers trait
 │   ├── drivers         # docker, machine, supervisor, vendor, network, ssh, git, secrets, cluster, shares, fetch
-│   ├── catalog         # a module per category, a file per member until its second form, bases, pins
+│   ├── catalog         # a file per member until its second form, bases, pins
 │   ├── providers       # a file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: record, OpenTofu state, history, locks
 │   ├── codegen         # builders of each declaring package, and the file each app reads
@@ -466,9 +466,10 @@ zirbana
 ├── xtask               # write and check: schema, generated source, versions
 ├── docs
 ├── zirbana.schema.json # generated, committed, checked
-├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml  deny.toml  tombi.toml  .cargo/config.toml
-├── .config/nextest.toml  .gitattributes  LICENSE  README.md
-├── mise.toml           # runtimes, tools, and tasks
+├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml
+├── .cargo              # config.toml, deny.toml
+├── .config             # nextest.toml, and mise.toml: runtimes, tools, and tasks
+├── .vscode/settings.json  .gitattributes  LICENSE  README.md
 ├── package.json  pnpm-workspace.yaml  pnpm-lock.yaml
 └── pyproject.toml  uv.lock
 ```
@@ -485,7 +486,7 @@ Crates, what each holds, and whose name and boundary it follows:
 |  [04]   | `planner`   | Units, ordering, wanted against live                            | Omicron's reconfigurator planning, `polars-plan`        |
 |  [05]   | `executor`  | Order and bound of a plan's changes, its `Drivers` trait        | Omicron's reconfigurator execution, `polars-mem-engine` |
 |  [06]   | `drivers`   | Driver modules with their programs, share steps, `fetch`        | Vector `sinks`, `restate-metadata-providers`, diesel    |
-|  [07]   | `catalog`   | Category modules, member files, `bases`, pins                   | Biome and oxc rules, testcontainers-modules             |
+|  [07]   | `catalog`   | Member files, `bases`, pins                                     | Biome and oxc rules, testcontainers-modules             |
 |  [08]   | `providers` | File per vendor, with its provider's version and lock hashes    | `restate-metadata-providers`, nixpacks `providers`      |
 |  [09]   | `store`     | Everything stored                                               | `restate-metadata-store`, `uv-state`, Omicron `ledger`  |
 |  [10]   | `codegen`   | Builder generator, and app file writers per language            | `uniffi_bindgen`, `typeshare-core`                      |
@@ -501,12 +502,12 @@ Names:
 - `packages` is the ordinary folder for language packages (Biome, Rolldown, Rspack, Temporal's TypeScript SDK), and `javascript` is Turso's folder name
 
 Catalog and providers:
-- Catalog members are one file (`relational_database/postgres.rs`) until a second form, then a folder with one file per form named by the value that selects it
+- Catalog members are one file at the crate's root (`catalog/src/postgres.rs`) until a second form, then a folder with one file per form named by the value that selects it
 - Form files are `machine`, `cluster`, or a vendor's name
 - `Postgres`, a request's options, and `Structure` sit in the member's file, and `Request::Postgres` of `document` names that type
 - Products filling more than one category keep what their members share (pin, image) in one module, as `catalog/src/valkey.rs` serves `cache` and `key_value`
 - Vector keeps `kafka.rs` beside `sources/kafka` and `sinks/kafka` the same way
-- Category modules take the catalog's category names, `queue` and `stream` being categories of their own
+- Categories are values of `Category` in `types`, `queue` and `stream` among them, and no module stands for one
 - Each base (`node`, `python`, `dotnet`, `rust`, `files`) owns its option types in `catalog/src/bases.rs`, and a base with a Dockerfile generator is a module of `bases`
 - Each member's pin is a typed constant of its file in `catalog/src`, read at compile time, and the PostgreSQL image's Dockerfile sits beside its file
 - Vendor option types sit in `providers/src/<vendor>.rs`, each with a Rust name like `cloudflare::Zone` and a schema name like `CloudflareZone`
@@ -524,8 +525,8 @@ Workspace and tasks:
 - Root manifest is virtual, with `resolver = "3"`, `[workspace.package]`, and each internal crate in `[workspace.dependencies]`
 - `default-members` leaves out `live-tests` and each binding crate, and a root `cargo check` needs no Python
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
-- `mise.toml` holds Node, pnpm, Python, uv, .NET, zig as the C compiler of each musl build, and the Cargo tools the gate runs
-- `mise.toml` pins no OpenTofu: tests use the engine's fetched copy
+- `.config/mise.toml` holds Node, pnpm, Python, uv, .NET, zig as the C compiler of each musl build, and the Cargo tools the gate runs
+- `.config/mise.toml` pins no OpenTofu: tests use the engine's fetched copy
 - Toolchain files pin this repository's own tools, and no consumer meets either
 - `cargo xtask` does the work that needs the Rust types: `write` writes the schema, generated source, and versions, and `check` fails each one stale or orphaned
 - Biome runs `xtask` crates for codegen, and Restate's `xtask` writes its config schema and docs
@@ -595,7 +596,7 @@ Rules of the repository's form:
 | [INDEX] | [RULE]                                                                               | [PREVENTS]                                  |
 | :-----: | :----------------------------------------------------------------------------------- | :------------------------------------------ |
 |  [01]   | Crates exist for a direction of use, and modules for everything else                 | Dozens of crates with no boundary to defend |
-|  [02]   | File per vendor, base, and command, folder per category and driver, file per member  | Files that grow with every addition         |
+|  [02]   | File per vendor, base, member, and command, folder per driver                        | Files that grow with every addition         |
 |  [03]   | New members and vendors edit their own files and one list, owning their option types | Engine code changed for each new part       |
 |  [04]   | `resolver` is pure, and only a driver reaches a real system                          | Rules testable only against a machine       |
 |  [05]   | No worker crate uses an engine crate, and no engine crate uses a worker crate        | Workers coupled to infrastructure           |

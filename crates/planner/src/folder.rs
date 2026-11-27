@@ -2,18 +2,50 @@ use std::path::{Path, PathBuf};
 
 use zirbana_types::Scope;
 
+use crate::docker::guest::NAME;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum Subfolder {
+    Engine,
+    Daemons,
+    Logs,
+    Deadlines,
+    Session,
+    Fixture,
+    Readings,
+    Lima,
+    Bin,
+    Lib,
+}
+
+// --- [MODELS] --------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy)]
 pub enum Own<'name> {
     Folder,
-    Log { name: &'name str },
+    In(Subfolder),
+    Engine { version: &'name str },
     Environment { name: &'name str },
     Job { name: &'name str },
     Uploads { name: &'name str },
     Upload { name: &'name str, file: &'name str },
-    Engine { version: &'name str },
-    Deadline { name: &'name str },
+    Log { name: &'name str },
+    SessionLog,
+    Deadline { id: &'name str },
     Session { version: &'name str },
+    SessionLock { version: &'name str },
+    FixtureLock { instance: &'name str },
+    Reading { key: &'name str },
+    Guest,
+    GuestLock,
+    Limactl,
+    Install,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
@@ -21,15 +53,25 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Scope::User => home.join(".zirbana"),
         Scope::System => PathBuf::from("/var/lib/zirbana"),
     };
+    let joined = |subfolder: Subfolder| folder.join(subfolder.to_string());
     match own {
         Own::Folder => folder,
-        Own::Log { name } => folder.join(format!("logs/{name}.log")),
-        Own::Environment { name } => folder.join(format!("daemons/{name}.env")),
-        Own::Job { name } => folder.join(format!("daemons/{name}.plist")),
-        Own::Uploads { name } => folder.join(format!("daemons/{name}")),
-        Own::Upload { name, file } => folder.join(format!("daemons/{name}/{file}")),
-        Own::Engine { version } => folder.join(format!("engine/{version}/zirbana")),
-        Own::Deadline { name } => folder.join(format!("deadlines/{name}")),
-        Own::Session { version } => folder.join(format!("session/{version}.sock")),
+        Own::In(subfolder) => joined(subfolder),
+        Own::Engine { version } => joined(Subfolder::Engine).join(version).join("zirbana"),
+        Own::Environment { name } => joined(Subfolder::Daemons).join(format!("{name}.env")),
+        Own::Job { name } => joined(Subfolder::Daemons).join(format!("{name}.plist")),
+        Own::Uploads { name } => joined(Subfolder::Daemons).join(name),
+        Own::Upload { name, file } => joined(Subfolder::Daemons).join(name).join(file),
+        Own::Log { name } => joined(Subfolder::Logs).join(format!("{name}.log")),
+        Own::SessionLog => joined(Subfolder::Logs).join("session.log"),
+        Own::Deadline { id } => joined(Subfolder::Deadlines).join(id),
+        Own::Session { version } => joined(Subfolder::Session).join(format!("{version}.sock")),
+        Own::SessionLock { version } => joined(Subfolder::Session).join(format!("{version}.lock")),
+        Own::FixtureLock { instance } => joined(Subfolder::Fixture).join(format!("{instance}.lock")),
+        Own::Reading { key } => joined(Subfolder::Readings).join(key),
+        Own::Guest => joined(Subfolder::Lima).join(NAME),
+        Own::GuestLock => joined(Subfolder::Lima).join("start.lock"),
+        Own::Limactl => joined(Subfolder::Bin).join("limactl"),
+        Own::Install => joined(Subfolder::Lib).join("install.sh"),
     }
 }

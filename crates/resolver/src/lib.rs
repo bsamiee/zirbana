@@ -60,7 +60,7 @@ mod shares;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use instances::{Form, Instance, Placed};
-pub use placement::{Placement, placed};
+pub use placement::{Placement, Routed, placed};
 pub use processes::Run;
 pub use secrets::secrets;
 pub use shares::{Home, Share, ShareKind, Work, spelled};

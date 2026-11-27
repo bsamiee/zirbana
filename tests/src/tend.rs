@@ -1,402 +1,276 @@
-use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
-use zirbana_planner::deadline::Record;
-use zirbana_planner::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
-use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::supervisor::{files, prefixed, timer};
-use zirbana_planner::tend::{Held, Observed, Sweep, Trim, listed, renewing, swept, trimmed};
+use zirbana_document::DocumentError;
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::deadline::Record;
+use zirbana_planner::docker::{Label, PROBE};
+use zirbana_planner::supervisor::{files, prefixed, tend, timer};
+use zirbana_planner::tend::{Held, Observed, Sweep, Trim, renewing, swept, trimmed};
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Lifetime, Name, Os, Scope};
+use zirbana_types::{Lifetime, Name, Os, Refusal, Scope};
 
 use crate::document::decode;
 
-const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const PREVIOUS: i64 = 1_795_520_700;
+type Outcome = Result<(), Failure>;
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
 
 const YEAR_AGO: i64 = 1_763_985_600;
 
-fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> { pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect() }
+const LIMIT: &str = "\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>1048576</integer>\n";
 
-fn container(id: &str, name: &str, pairs: &[(&str, &str)], created: i64) -> ContainerSummary {
-    ContainerSummary { id: Some(id.to_owned()), names: Some(vec![format!("/{name}")]), labels: Some(labels(pairs)), created: Some(created), ..ContainerSummary::default() }
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Document(#[from] DocumentError),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    #[error(transparent)]
+    Time(#[from] jiff::Error),
 }
 
-fn expiring(deadline: &str) -> ContainerSummary {
-    container("expiring", "zirbana.tools.local.search", &[(PROJECT, "tools.local"), ("zirbana.name", "container:search"), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, deadline)], YEAR_AGO)
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FIXTURES]
+
+fn labels(pairs: &[(Label, &str)]) -> HashMap<String, String> { pairs.iter().map(|(label, value)| (label.to_string(), (*value).to_owned())).collect() }
+
+fn container(id: &str, pairs: &[(Label, &str)], created: Option<i64>) -> ContainerSummary {
+    ContainerSummary { id: Some(id.to_owned()), names: Some(vec![format!("/zirbana.tools.local.{id}")]), labels: Some(labels(pairs)), created, ..ContainerSummary::default() }
 }
-
-fn deadline_file(name: &str, second: i64) -> BTreeMap<String, Record> { BTreeMap::from([(name.to_owned(), Record { deadline: Timestamp::constant(second, 0), received: 4096 })]) }
-
-const HELD: [(&str, &str); 2] = [(SESSION, "tools.local"), (ENGINE, "1.4.2")];
-
-fn session_objects() -> Observed {
-    Observed {
-        containers: vec![container("fixture", "zirbana.session.postgres", &HELD, YEAR_AGO)],
-        networks: vec![Network { id: Some("network-fixture".to_owned()), name: Some("zirbana.session.tools".to_owned()), labels: Some(labels(&HELD)), ..Network::default() }],
-        volumes: vec![Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(&HELD), ..Volume::default() }],
-        ..Observed::default()
-    }
-}
-
-fn probe(created: i64) -> ContainerSummary { container("probe", "zirbana-probe-search", &[(PROJECT, PROBE)], created) }
 
 fn set(items: &[&str]) -> BTreeSet<String> { items.iter().map(|item| (*item).to_owned()).collect() }
 
-fn removing(containers: &[&str]) -> Sweep { Sweep { containers: set(containers), ..Sweep::default() } }
-
-// --- [EXPIRY]
-
-#[rstest]
-#[case::label_past_and_no_file(Observed { containers: vec![expiring("2026-11-24T11:59:59Z")], ..Observed::default() }, removing(&["expiring"]))]
-#[case::label_at_now_and_no_file(Observed { containers: vec![expiring("2026-11-24T12:00:00Z")], ..Observed::default() }, Sweep::default())]
-#[case::label_ahead_and_no_file(Observed { containers: vec![expiring("2026-11-26T12:00:00Z")], ..Observed::default() }, Sweep::default())]
-#[case::label_past_and_file_ahead(
-    Observed { containers: vec![expiring("2026-11-24T11:00:00Z")], deadlines: deadline_file("zirbana.tools.local.search", 1_795_525_200), ..Observed::default() },
-    Sweep::default()
-)]
-#[case::label_ahead_and_file_past(
-    Observed { containers: vec![expiring("2026-11-26T12:00:00Z")], deadlines: deadline_file("zirbana.tools.local.search", 1_795_521_599), ..Observed::default() },
-    removing(&["expiring"])
-)]
-#[case::file_ahead_and_no_label(
-    Observed {
-        containers: vec![container("expiring", "zirbana.tools.local.search", &[(PROJECT, "tools.local"), (LIFETIME, Lifetime::EXPIRING)], YEAR_AGO)],
-        deadlines: deadline_file("zirbana.tools.local.search", 1_795_525_200),
-        ..Observed::default()
-    },
-    Sweep::default()
-)]
-#[case::label_past_and_a_file_of_another_name(
-    Observed { containers: vec![expiring("2026-11-24T11:00:00Z")], deadlines: deadline_file("zirbana.tools.local.other", 1_795_525_200), ..Observed::default() },
-    Sweep { containers: set(&["expiring"]), deadlines: set(&["zirbana.tools.local.other"]), ..Sweep::default() }
-)]
-#[case::nameless_with_its_label_ahead(Observed { containers: vec![ContainerSummary { names: None, ..expiring("2026-11-26T12:00:00Z") }], ..Observed::default() }, Sweep::default())]
-#[case::nameless_with_its_label_past(Observed { containers: vec![ContainerSummary { names: None, ..expiring("2026-11-24T11:00:00Z") }], ..Observed::default() }, removing(&["expiring"]))]
-#[case::no_label_and_no_file(
-    Observed {
-        containers: vec![container("expiring", "zirbana.tools.local.search", &[(PROJECT, "tools.local"), (LIFETIME, Lifetime::EXPIRING)], YEAR_AGO)],
-        ..Observed::default()
-    },
-    removing(&["expiring"])
-)]
-#[case::label_unreadable_and_no_file(Observed { containers: vec![expiring("soon")], ..Observed::default() }, removing(&["expiring"]))]
-#[case::stable_with_a_past_deadline_label(
-    Observed {
-        containers: vec![container("stable", "zirbana.tools.local.search", &[(LIFETIME, "stable"), (DEADLINE, "2026-11-24T11:00:00Z")], YEAR_AGO)],
-        ..Observed::default()
-    },
-    Sweep::default()
-)]
-#[case::expiring_sandbox(
-    Observed {
-        containers: vec![container("sandbox", "zirbana.sandbox.redis", &[(PROJECT, "sandbox"), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, "2026-11-24T11:00:00Z")], YEAR_AGO)],
-        ..Observed::default()
-    },
-    removing(&["sandbox"])
-)]
-fn expiring_container_past_the_deadline_in_force_is_removed(#[case] observed: Observed, #[case] want: Sweep) {
-    assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, observed {observed:?}");
-}
-
-#[test]
-fn expiring_container_past_its_deadline_within_one_second_is_removed() {
-    let observed = Observed { containers: vec![expiring("2026-11-24T12:00:00.25Z")], ..Observed::default() };
-    assert_eq!(swept(&observed, Timestamp::constant(1_795_521_600, 500_000_000)), removing(&["expiring"]), "now 2026-11-24T12:00:00.5Z");
-}
-
-// --- [SESSIONS]
-
-fn session_labelled(pairs: &[(&str, &str)]) -> Observed {
-    Observed {
-        containers: vec![container("fixture", "zirbana.session.postgres", pairs, YEAR_AGO)],
-        networks: vec![Network { id: Some("network-fixture".to_owned()), labels: Some(labels(pairs)), ..Network::default() }],
-        volumes: vec![Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(pairs), ..Volume::default() }],
-        ..Observed::default()
-    }
-}
-
-fn of_the_session() -> Sweep { Sweep { containers: set(&["fixture"]), networks: set(&["network-fixture"]), volumes: set(&["zirbana.session.postgres"]), ..Sweep::default() } }
-
-#[rstest]
-#[case::socket_unanswered(session_objects(), of_the_session())]
-#[case::socket_answered(Observed { answered: set(&["1.4.2"]), ..session_objects() }, Sweep::default())]
-#[case::socket_of_another_version_answered(Observed { answered: set(&["1.5.0"]), ..session_objects() }, of_the_session())]
-#[case::engine_named_with_no_session_label(session_labelled(&[(PROJECT, "tools.local"), (ENGINE, "1.4.2")]), Sweep::default())]
-#[case::session_naming_no_engine(session_labelled(&[(SESSION, "tools.local")]), Sweep::default())]
-#[case::two_engines_by_the_socket_of_each(
-    Observed {
-        containers: vec![
-            container("old-engine", "zirbana.session.a", &[(SESSION, "tools.local"), (ENGINE, "1.4.2")], YEAR_AGO),
-            container("new-engine", "zirbana.session.b", &[(SESSION, "tools.local"), (ENGINE, "1.5.0")], YEAR_AGO),
-        ],
-        answered: set(&["1.5.0"]),
-        ..Observed::default()
-    },
-    removing(&["old-engine"])
-)]
-fn object_of_a_session_whose_socket_does_not_answer_is_removed(#[case] observed: Observed, #[case] want: Sweep) {
-    assert_eq!(swept(&observed, NOW), want, "observed {observed:?}");
-}
-
-// --- [PROBES]
-
-#[rstest]
-#[case::created_a_second_before_the_previous_sweep(Some(PREVIOUS - 1), removing(&["probe"]))]
-#[case::created_at_the_previous_sweep(Some(PREVIOUS), Sweep::default())]
-#[case::created_a_second_after_the_previous_sweep(Some(PREVIOUS + 1), Sweep::default())]
-#[case::created_unknown(None, Sweep::default())]
-fn probe_helper_older_than_one_sweep_is_removed(#[case] created: Option<i64>, #[case] want: Sweep) {
-    let observed = Observed { containers: vec![ContainerSummary { created, ..probe(0) }], ..Observed::default() };
-    assert_eq!(swept(&observed, NOW), want, "created {created:?}, now 2026-11-24T12:00:00Z");
-}
-
-// --- [DEADLINE_FILES]
-
-#[rstest]
-#[case::of_a_listed_expiring_container(vec![expiring("2026-11-26T12:00:00Z")], deadline_file("zirbana.tools.local.search", 1_795_694_400), Sweep::default())]
-#[case::of_no_listed_container(vec![], deadline_file("zirbana.tools.local.search", 1_795_694_400), Sweep { deadlines: set(&["zirbana.tools.local.search"]), ..Sweep::default() })]
-#[case::of_a_listed_container_that_is_not_expiring(
-    vec![container("fixture", "zirbana.tools.local.search", &HELD, YEAR_AGO)],
-    deadline_file("zirbana.tools.local.search", 1_795_694_400),
-    Sweep { deadlines: set(&["zirbana.tools.local.search"]), ..Sweep::default() }
-)]
-#[case::of_a_container_this_sweep_removes(vec![expiring("2026-11-24T11:00:00Z")], deadline_file("zirbana.tools.local.search", 1_795_521_599), removing(&["expiring"]))]
-fn deadline_file_no_listed_expiring_container_holds_is_removed(#[case] containers: Vec<ContainerSummary>, #[case] deadlines: BTreeMap<String, Record>, #[case] want: Sweep) {
-    let observed = Observed { containers, deadlines, answered: set(&["1.4.2"]), ..Observed::default() };
-    assert_eq!(swept(&observed, NOW), want, "observed {observed:?}");
-}
-
-// --- [WHOLE]
-
-#[test]
-fn sweep_removes_each_kind_at_once_and_leaves_every_other_object() {
-    let observed = Observed {
-        containers: vec![
-            expiring("2026-11-24T11:00:00Z"),
-            container("fixture", "zirbana.session.postgres", &HELD, YEAR_AGO),
-            probe(YEAR_AGO),
-            container("stable", "zirbana.tools.local.web", &[(PROJECT, "tools.local"), (LIFETIME, "stable")], YEAR_AGO),
-            container("running-probe", "zirbana-probe-web", &[(PROJECT, PROBE)], PREVIOUS + 60),
-            container("live-fixture", "zirbana.session.valkey", &[(SESSION, "tools.local"), (ENGINE, "1.5.0")], YEAR_AGO),
-            container("unlabelled", "redis", &[], YEAR_AGO),
-        ],
-        networks: vec![
-            Network { id: Some("network-fixture".to_owned()), labels: Some(labels(&HELD)), ..Network::default() },
-            Network { id: Some("network-project".to_owned()), labels: Some(labels(&[(PROJECT, "tools.local")])), ..Network::default() },
-        ],
-        volumes: vec![
-            Volume { name: "zirbana.session.postgres".to_owned(), labels: labels(&HELD), ..Volume::default() },
-            Volume { name: "zirbana.tools.local.main".to_owned(), labels: labels(&[(PROJECT, "tools.local"), ("zirbana.name", "instance:main")]), ..Volume::default() },
-        ],
-        deadlines: [deadline_file("zirbana.tools.local.search", 1_795_521_599), deadline_file("zirbana.tools.local.gone", 1_795_694_400)].into_iter().flatten().collect(),
-        answered: set(&["1.5.0"]),
-    };
-    let want =
-        Sweep { containers: set(&["expiring", "fixture", "probe"]), networks: set(&["network-fixture"]), volumes: set(&["zirbana.session.postgres"]), deadlines: set(&["zirbana.tools.local.gone"]) };
-    assert_eq!(swept(&observed, NOW), want, "one object of each removal beside one that stays");
-}
-
-#[test]
-fn sweep_of_nothing_removes_nothing() {
-    assert_eq!(swept(&Observed::default(), NOW), Sweep::default(), "no object listed");
-}
-
-#[test]
-fn sweep_lists_docker_by_each_label_it_removes_by() {
-    assert_eq!(listed(), ["zirbana.lifetime=expiring", "zirbana.session", "zirbana.project=probe"], "expiring containers, session objects, and probe helpers");
-}
-
-// --- [RENEWAL]
-
-fn renewable(id: &str, pairs: &[(&str, &str)]) -> ContainerSummary {
-    let base = [(PROJECT, "tools.local"), (LIFETIME, Lifetime::EXPIRING)];
-    container(id, &format!("zirbana.tools.local.{id}"), &[base.as_slice(), pairs].concat(), YEAR_AGO)
-}
-
-fn renewed_by_traffic(deadline: &str) -> [(&str, &str); 3] { [(RENEW, "activity"), (TIME, "1h"), (DEADLINE, deadline)] }
-
-const HOUR_BEFORE: i64 = 1_795_518_000;
-
-#[rstest]
-#[case::renewed_by_activity(vec![renewable("search", &renewed_by_traffic("2026-11-24T11:00:00Z"))], &[("search", Timestamp::constant(HOUR_BEFORE, 0))])]
-#[case::deadline_within_a_second(vec![renewable("search", &renewed_by_traffic("2026-11-24T11:00:00.5Z"))], &[("search", Timestamp::constant(HOUR_BEFORE, 500_000_000))])]
-#[case::no_renew_stated(vec![renewable("search", &[(DEADLINE, "2026-11-24T11:00:00Z")])], &[])]
-#[case::deadline_unreadable(vec![renewable("search", &renewed_by_traffic("soon"))], &[])]
-#[case::deadline_absent(vec![renewable("search", &[(RENEW, "activity"), (TIME, "1h")])], &[])]
-#[case::stable(vec![container("stable", "zirbana.tools.local.web", &[(LIFETIME, "stable"), (RENEW, "activity"), (DEADLINE, "2026-11-24T11:00:00Z")], YEAR_AGO)], &[])]
-#[case::nameless(vec![ContainerSummary { names: None, ..renewable("search", &renewed_by_traffic("2026-11-24T11:00:00Z")) }], &[])]
-#[case::each_of_a_listing(
-    vec![
-        renewable("search", &renewed_by_traffic("2026-11-24T11:00:00Z")),
-        ContainerSummary { names: None, ..renewable("nameless", &renewed_by_traffic("2026-11-24T11:00:00Z")) },
-        renewable("idle", &[(DEADLINE, "2026-11-24T11:00:00Z")]),
-        renewable("web", &renewed_by_traffic("2026-11-24T12:30:00Z")),
-    ],
-    &[("search", Timestamp::constant(HOUR_BEFORE, 0)), ("web", Timestamp::constant(HOUR_BEFORE + 5_400, 0))]
-)]
-fn container_renewed_by_activity_is_renewed_from_its_label(#[case] containers: Vec<ContainerSummary>, #[case] want: &[(&str, Timestamp)]) {
-    let renewed = renewing(&containers).map(|(container, name, deadline)| (container.id.clone(), name.to_owned(), deadline)).collect::<Vec<_>>();
-    let want = want.iter().map(|(id, deadline)| (Some((*id).to_owned()), format!("zirbana.tools.local.{id}"), *deadline)).collect::<Vec<_>>();
-    assert_eq!(renewed, want, "listed {containers:?}");
-}
-
-// --- [ROTATION]
-
-const AGENTS: &str = "/Users/dev/Library/LaunchAgents";
-const DAEMONS: &str = "/Users/dev/.zirbana/daemons";
-const UNITS: &str = "/home/dev/.config/systemd/user";
+fn sized(logs: &[(&str, u64)]) -> BTreeMap<String, u64> { logs.iter().map(|(file, length)| ((*file).to_owned(), *length)).collect() }
 
 fn plist(entries: &str) -> Vec<u8> {
     let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n";
     format!("{head}<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>zirbana.tools.local.sync</string>\n{entries}</dict>\n</plist>\n").into_bytes()
 }
 
-fn job(folder: &str, name: &str, bytes: Vec<u8>) -> BTreeMap<PathBuf, Vec<u8>> { BTreeMap::from([(PathBuf::from(folder).join(name), bytes)]) }
+fn unit(sections: &str) -> Vec<u8> { format!("[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=/opt/sync/sync\n{sections}").into_bytes() }
 
-fn sync_log(length: u64) -> BTreeMap<String, u64> { BTreeMap::from([("zirbana.tools.local.sync.log".to_owned(), length), ("zirbana.tools.local.sync.log.1".to_owned(), 1 << 30)]) }
+// --- [SWEEP]
 
-fn rotating() -> Trim { Trim { rotated: set(&["zirbana.tools.local.sync"]), ..Trim::default() } }
-
-const MAC_LIMIT: &str = "\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>1048576</integer>\n";
-const UNIT_HEAD: &str = "[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=/opt/sync/sync\n";
-
-#[rstest]
-#[case::past_its_property_list_limit(Os::Macos, job(AGENTS, "zirbana.tools.local.sync.plist", plist(MAC_LIMIT)), 1_048_577, rotating())]
-#[case::at_its_property_list_limit(Os::Macos, job(AGENTS, "zirbana.tools.local.sync.plist", plist(MAC_LIMIT)), 1_048_576, Trim::default())]
-#[case::past_the_limit_of_a_manual_daemon(Os::Macos, job(DAEMONS, "zirbana.tools.local.sync.plist", plist(MAC_LIMIT)), 1_048_577, rotating())]
-#[case::a_variable_named_as_the_limit(
-    Os::Macos,
-    job(AGENTS, "zirbana.tools.local.sync.plist", plist("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>ZirbanaLogsMaxSize</key>\n\t\t<integer>1</integer>\n\t</dict>\n")),
-    1_048_577,
-    Trim::default()
-)]
-#[case::a_limit_written_as_text(Os::Macos, job(AGENTS, "zirbana.tools.local.sync.plist", plist("\t<key>ZirbanaLogsMaxSize</key>\n\t<string>1</string>\n")), 1_048_577, Trim::default())]
-#[case::a_property_list_with_no_limit(Os::Macos, job(AGENTS, "zirbana.tools.local.sync.plist", plist("")), 1 << 40, Trim::default())]
-#[case::past_its_unit_limit(Os::Linux, job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}\n[X-Zirbana]\nLogsMaxSize=1048576\n").into_bytes()), 1_048_577, rotating())]
-#[case::at_its_unit_limit(Os::Linux, job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}\n[X-Zirbana]\nLogsMaxSize=1048576\n").into_bytes()), 1_048_576, Trim::default())]
-#[case::the_key_in_another_section(
-    Os::Linux,
-    job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}LogsMaxSize=1\n\n[X-Zirbana]\n\n[X-Other]\nLogsMaxSize=1\n").into_bytes()),
-    1_048_577,
-    Trim::default()
-)]
-#[case::a_variable_of_the_environment_file(
-    Os::Linux,
-    job("/home/dev/.zirbana/daemons", "zirbana.tools.local.sync.env", b"NOTE=\"a\n[X-Zirbana]\nLogsMaxSize=1\n\"\n".to_vec()),
-    1_048_577,
-    Trim::default()
-)]
-#[case::the_section_named_twice(
-    Os::Linux,
-    job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}\n[X-Zirbana]\nOther=1\n\n[X-Other]\nLogsMaxSize=1\n\n[X-Zirbana]\nLogsMaxSize=1048576\n").into_bytes()),
-    1_048_577,
-    rotating()
-)]
-#[case::the_key_assigned_twice(
-    Os::Linux,
-    job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}\n[X-Zirbana]\nLogsMaxSize=1\nLogsMaxSize=1048576\n").into_bytes()),
-    1_048_576,
-    Trim::default()
-)]
-#[case::a_property_list_limit_of_zero(Os::Macos, job(AGENTS, "zirbana.tools.local.sync.plist", plist("\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>0</integer>\n")), 2, Trim::default())]
-#[case::a_unit_limit_of_zero(Os::Linux, job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}\n[X-Zirbana]\nLogsMaxSize=0\n").into_bytes()), 2, Trim::default())]
-fn log_past_the_limit_its_supervisor_file_holds_is_rotated(#[case] os: Os, #[case] jobs: BTreeMap<PathBuf, Vec<u8>>, #[case] length: u64, #[case] want: Trim) {
-    let held = Held { jobs, logs: sync_log(length), ..Held::default() };
-    assert_eq!(trimmed(os, &held), want, "a log of {length} bytes on {os:?} beside {:?}", held.jobs.keys().collect::<Vec<_>>());
-}
-
-#[rstest]
-fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Result<(), Box<dyn Error>> {
-    let (os, home) = host;
-    let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(|refusals| refusals.first().clone())?;
-    let prefix = prefixed(&document.backend, &Name::try_new("local")?);
-    let jobs = daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
-    let at = trimmed(os, &Held { jobs: jobs.clone(), logs: sync_log(1_048_576), ..Held::default() });
-    let past = trimmed(os, &Held { jobs, logs: sync_log(1_048_577), ..Held::default() });
-    assert_eq!((at, past), (Trim::default(), rotating()), "on {os:?}: `logs: {{ maxSize: '1MiB' }}` at 1048576 bytes and one past");
-    Ok(())
-}
-
-// --- [LOG_REMOVAL]
-
-fn logs(names: &[&str]) -> BTreeMap<String, u64> { names.iter().map(|name| ((*name).to_owned(), 1)).collect() }
-
-#[rstest]
-#[case::a_daemon_no_file_names(
-    Os::Macos,
-    BTreeMap::new(),
-    &["zirbana.tools.local.old.log", "zirbana.tools.local.old.log.1", "zirbana.tools.local.old.log.3", "zirbana.tools.local.old.log.4"],
-    &["zirbana.tools.local.old.log", "zirbana.tools.local.old.log.1", "zirbana.tools.local.old.log.3", "zirbana.tools.local.old.log.4"]
-)]
-#[case::a_rotated_file_alone(Os::Macos, BTreeMap::new(), &["zirbana.tools.local.old.log.2"], &["zirbana.tools.local.old.log.2"])]
-#[case::files_that_are_no_daemons(
-    Os::Macos,
-    BTreeMap::new(),
-    &["zirbana.tools.local.old.log.5", "zirbana.tools.local.old.log.0", "zirbana.tools.local.old.log.01", "session.log", "notes.txt", "zirbana.log", "zirbana-other.log"],
-    &[]
-)]
-#[case::a_daemon_its_property_list_names(Os::Macos, job(AGENTS, "zirbana.tools.local.sync.plist", plist(MAC_LIMIT)), &["zirbana.tools.local.sync.log", "zirbana.tools.local.sync.log.4"], &[])]
-#[case::a_manual_daemon_its_property_list_names(Os::Macos, job(DAEMONS, "zirbana.tools.local.sync.plist", plist("")), &["zirbana.tools.local.sync.log"], &[])]
-#[case::a_name_its_job_only_begins_with(
-    Os::Macos,
-    job(AGENTS, "zirbana.tools.local.sync.plist", plist(MAC_LIMIT)),
-    &["zirbana.tools.local.sync-old.log", "zirbana.tools.local.syn.log"],
-    &["zirbana.tools.local.sync-old.log", "zirbana.tools.local.syn.log"]
-)]
-#[case::a_daemon_its_unit_names(Os::Linux, job(UNITS, "zirbana.tools.local.sync.service", UNIT_HEAD.as_bytes().to_vec()), &["zirbana.tools.local.sync.log"], &[])]
-#[case::a_daemon_its_environment_file_names(Os::Linux, job("/home/dev/.zirbana/daemons", "zirbana.tools.local.sync.env", b"PATH=/usr/bin\n".to_vec()), &["zirbana.tools.local.sync.log"], &[])]
-fn logs_of_a_daemon_no_supervisor_file_names_are_removed(#[case] os: Os, #[case] jobs: BTreeMap<PathBuf, Vec<u8>>, #[case] held: &[&str], #[case] removed: &[&str]) {
-    let trim = trimmed(os, &Held { jobs, logs: logs(held), ..Held::default() });
-    assert_eq!(trim, Trim { removed: set(removed), ..Trim::default() }, "on {os:?}: logs {held:?}");
-}
-
-// --- [OWN_COPIES]
-
-fn copies(versions: &[&str]) -> BTreeMap<String, PathBuf> { versions.iter().map(|version| ((*version).to_owned(), PathBuf::from(format!("/Users/dev/.zirbana/engine/{version}/zirbana")))).collect() }
-
-fn timer_naming(version: &str) -> BTreeMap<PathBuf, Vec<u8>> {
-    let entries = format!("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Users/dev/.zirbana/engine/{version}/zirbana</string>\n\t\t<string>tend</string>\n\t</array>\n");
-    job(AGENTS, "zirbana.tend.plist", plist(&entries))
-}
-
-#[rstest]
-#[case::one_copy_no_job_names(&["1.4.2", "1.5.0"], timer_naming("1.5.0"), &["1.4.2"])]
-#[case::every_copy_named(&["1.5.0"], timer_naming("1.5.0"), &[])]
-#[case::no_job_left(&["1.5.0"], BTreeMap::new(), &["1.5.0"])]
-#[case::named_with_no_copy(&[], timer_naming("1.5.0"), &[])]
-fn own_copy_no_job_names_is_removed(#[case] versions: &[&str], #[case] jobs: BTreeMap<PathBuf, Vec<u8>>, #[case] removed: &[&str]) {
-    let held = Held { copies: copies(versions), jobs, logs: BTreeMap::new() };
-    assert_eq!(trimmed(Os::Macos, &held), Trim { copies: set(removed), ..Trim::default() }, "copies {versions:?}");
-}
-
-#[rstest]
-#[case::plain_home_on_a_mac(Os::Macos, "/Users/dev")]
-#[case::home_holding_markup_on_a_mac(Os::Macos, "/Users/a&b<c>")]
-#[case::plain_home_on_linux(Os::Linux, "/home/dev")]
-#[case::home_needing_quotes_on_linux(Os::Linux, "/home/d $v%1 \"x\"")]
-fn own_copy_the_timer_runs_stays(#[case] os: Os, #[case] home: &str) -> Result<(), Box<dyn Error>> {
-    let home = Path::new(home);
-    let copies = ["1.4.2", "1.5.0"].map(|version| (version.to_owned(), kept(Scope::User, home, Own::Engine { version })));
-    let held = Held { copies: copies.into(), jobs: timer(os, Scope::User, home, "1.5.0")?, logs: BTreeMap::new() };
-    assert_eq!(trimmed(os, &held), Trim { copies: set(&["1.4.2"]), ..Trim::default() }, "the copy the timer runs stays, on {os:?} under {}", home.display());
+#[test]
+fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying_one_holds() -> Outcome {
+    let expiring = |id: &str, deadline: &str| container(id, &[(Label::Lifetime, Lifetime::EXPIRING), (Label::Deadline, deadline)], Some(YEAR_AGO));
+    let record = |deadline: &str| -> Result<Record, jiff::Error> { Ok(Record { deadline: deadline.parse()?, received: 4096 }) };
+    let observed = Observed {
+        containers: vec![
+            expiring("past-by-a-nanosecond", "2026-11-24T11:59:59.999999999Z"),
+            expiring("at-now", "2026-11-24T12:00:00Z"),
+            expiring("file-ahead", "2026-11-24T11:00:00Z"),
+            expiring("file-past", "2026-11-25T12:00:00Z"),
+            expiring("filed-by-name", "2026-11-24T11:00:00Z"),
+            expiring("unreadable", "soon"),
+            container("unlabelled", &[(Label::Lifetime, Lifetime::EXPIRING)], Some(YEAR_AGO)),
+            container("stable", &[(Label::Lifetime, "stable"), (Label::Deadline, "2026-11-24T11:00:00Z")], Some(YEAR_AGO)),
+        ],
+        deadlines: BTreeMap::from([
+            ("file-ahead".to_owned(), record("2026-11-24T13:00:00Z")?),
+            ("file-past".to_owned(), record("2026-11-24T11:59:59Z")?),
+            ("zirbana.tools.local.filed-by-name".to_owned(), record("2026-11-24T13:00:00Z")?),
+            ("stable".to_owned(), record("2026-11-24T13:00:00Z")?),
+            ("gone".to_owned(), record("2026-11-24T13:00:00Z")?),
+        ]),
+        ..Observed::default()
+    };
+    let want = Sweep {
+        containers: set(&["past-by-a-nanosecond", "file-past", "filed-by-name", "unreadable", "unlabelled"]),
+        deadlines: set(&["file-past", "zirbana.tools.local.filed-by-name", "stable", "gone"]),
+        ..Sweep::default()
+    };
+    assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, files keyed by container ID, observed {observed:?}");
     Ok(())
 }
 
 #[test]
-fn trim_rotates_removes_and_keeps_each_file_at_once() {
-    let jobs = [timer_naming("1.5.0"), job(AGENTS, "zirbana.tools.local.sync.plist", plist(MAC_LIMIT)), job(DAEMONS, "zirbana.tools.local.idle.plist", plist(MAC_LIMIT))];
-    let held = Held {
-        copies: copies(&["1.4.2", "1.5.0"]),
-        jobs: jobs.into_iter().flatten().collect(),
-        logs: [sync_log(1_048_577), logs(&["zirbana.tools.local.idle.log", "zirbana.tools.local.old.log", "zirbana.tools.local.old.log.3", "session.log"])].into_iter().flatten().collect(),
+fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() {
+    let held = |engine: &str| labels(&[(Label::Session, "tools.local"), (Label::Engine, engine)]);
+    let network = |id: &str, marks: HashMap<String, String>| Network { id: Some(id.to_owned()), labels: Some(marks), ..Network::default() };
+    let volume = |name: &str, marks: HashMap<String, String>| Volume { name: name.to_owned(), labels: marks, ..Volume::default() };
+    let unowned = labels(&[(Label::Session, "tools.local")]);
+    let observed = Observed {
+        containers: vec![
+            container("unanswered", &[(Label::Session, "tools.local"), (Label::Engine, "1.4.2")], Some(YEAR_AGO)),
+            container("answered", &[(Label::Session, "tools.local"), (Label::Engine, "1.5.0")], Some(YEAR_AGO)),
+            container("unowned", &[(Label::Session, "tools.local")], Some(YEAR_AGO)),
+        ],
+        networks: vec![network("unanswered", held("1.4.2")), network("answered", held("1.5.0")), network("unowned", unowned.clone())],
+        volumes: vec![volume("unanswered", held("1.4.2")), volume("answered", held("1.5.0")), volume("unowned", unowned)],
+        answered: set(&["1.5.0"]),
+        ..Observed::default()
     };
-    let want = Trim { copies: set(&["1.4.2"]), rotated: set(&["zirbana.tools.local.sync"]), removed: set(&["zirbana.tools.local.old.log", "zirbana.tools.local.old.log.3"]) };
-    assert_eq!(trimmed(Os::Macos, &held), want, "an unnamed copy, a log past its limit, one within it, an unnamed daemon's logs, and the session's");
+    let want = Sweep { containers: set(&["unanswered"]), networks: set(&["unanswered"]), volumes: set(&["unanswered"]), ..Sweep::default() };
+    assert_eq!(swept(&observed, NOW), want, "the socket of 1.5.0 answers and that of 1.4.2 does not");
+}
+
+#[test]
+fn probe_helper_created_before_the_previous_sweep_goes() {
+    const PREVIOUS: i64 = 1_795_520_700;
+    let observed = Observed {
+        containers: vec![
+            container("before", &[(Label::Project, PROBE)], Some(PREVIOUS - 1)),
+            container("at", &[(Label::Project, PROBE)], Some(PREVIOUS)),
+            container("undated", &[(Label::Project, PROBE)], None),
+        ],
+        ..Observed::default()
+    };
+    assert_eq!(swept(&observed, NOW), Sweep { containers: set(&["before"]), ..Sweep::default() }, "now 2026-11-24T12:00:00Z, the previous sweep 15 minutes earlier");
+}
+
+// --- [RENEWAL]
+
+#[test]
+fn renewal_reads_the_traffic_of_each_expiring_container_renewed_by_activity_with_a_time() {
+    let expiring = |id: &str, pairs: &[(Label, &str)]| container(id, &[[(Label::Lifetime, Lifetime::EXPIRING), (Label::Deadline, "2026-11-24T11:00:00Z")].as_slice(), pairs].concat(), Some(YEAR_AGO));
+    let containers = [
+        expiring("renewed", &[(Label::Renew, "activity"), (Label::Time, "1h")]),
+        expiring("untimed", &[(Label::Renew, "activity")]),
+        expiring("renewed-by-none", &[(Label::Renew, "none"), (Label::Time, "1h")]),
+        expiring("unrenewed", &[(Label::Time, "1h")]),
+        container("stable", &[(Label::Lifetime, "stable"), (Label::Renew, "activity"), (Label::Time, "1h")], Some(YEAR_AGO)),
+    ];
+    let read = renewing(&containers).map(|(_, id)| id).collect::<Vec<_>>();
+    assert_eq!(read, ["renewed"], "by the ID of each, listed {containers:?}");
+}
+
+// --- [TRIM]
+
+#[test]
+fn log_past_the_limit_of_its_property_list_is_rotated() {
+    let held = Held {
+        jobs: BTreeMap::from([
+            (PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.past.plist"), plist(LIMIT)),
+            (PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.at.plist"), plist(LIMIT)),
+            (PathBuf::from("/Users/dev/.zirbana/daemons/zirbana.tools.local.manual.plist"), plist(LIMIT)),
+            (
+                PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.variable.plist"),
+                plist("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>ZirbanaLogsMaxSize</key>\n\t\t<integer>1</integer>\n\t</dict>\n"),
+            ),
+        ]),
+        logs: sized(&[
+            ("zirbana.tools.local.past.log", 1_048_577),
+            ("zirbana.tools.local.at.log", 1_048_576),
+            ("zirbana.tools.local.manual.log", 1_048_577),
+            ("zirbana.tools.local.variable.log", 1_048_577),
+        ]),
+        ..Held::default()
+    };
+    let want = Trim { rotated: set(&["zirbana.tools.local.past", "zirbana.tools.local.manual"]), ..Trim::default() };
+    assert_eq!(trimmed(Os::Macos, Scope::User, Path::new("/Users/dev"), &held), want, "a limit of 1048576 bytes in an agent's list and a manual job's, held {held:?}");
+}
+
+#[test]
+fn log_past_the_limit_of_its_unit_is_rotated() {
+    let folder = Path::new("/home/dev/.config/systemd/user");
+    let held = Held {
+        jobs: BTreeMap::from([
+            (folder.join("zirbana.tools.local.past.service"), unit("\n[X-Zirbana]\nLogsMaxSize=1048576\n")),
+            (folder.join("zirbana.tools.local.at.service"), unit("\n[X-Zirbana]\nLogsMaxSize=1048576\n")),
+            (folder.join("zirbana.tools.local.repeated.service"), unit("\n[X-Zirbana]\nOther=1\n\n[X-Other]\nLogsMaxSize=1\n\n[X-Zirbana]\nLogsMaxSize=1048576\n")),
+            (folder.join("zirbana.tools.local.zeroed.service"), unit("\n[X-Zirbana]\nLogsMaxSize=1048576\nLogsMaxSize=0\n")),
+        ]),
+        logs: sized(&[
+            ("zirbana.tools.local.past.log", 1_048_577),
+            ("zirbana.tools.local.at.log", 1_048_576),
+            ("zirbana.tools.local.repeated.log", 1_048_577),
+            ("zirbana.tools.local.zeroed.log", 1_048_577),
+        ]),
+        ..Held::default()
+    };
+    let want = Trim { rotated: set(&["zirbana.tools.local.past", "zirbana.tools.local.repeated"]), ..Trim::default() };
+    assert_eq!(trimmed(Os::Linux, Scope::User, Path::new("/home/dev"), &held), want, "the last `LogsMaxSize` of every `[X-Zirbana]` section, held {held:?}");
+}
+
+#[rstest]
+fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Outcome {
+    let (os, home) = host;
+    let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(PlanError::Refused)?;
+    let prefix = prefixed(&document.backend, &Name::try_new("local")?);
+    let rendered = daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())).collect::<Result<Vec<_>, _>>()?;
+    let jobs = rendered.into_iter().flatten().collect::<BTreeMap<_, _>>();
+    let at = trimmed(os, Scope::User, home.as_ref(), &Held { jobs: jobs.clone(), logs: sized(&[("zirbana.tools.local.sync.log", 1_048_576)]), ..Held::default() });
+    let past = trimmed(os, Scope::User, home.as_ref(), &Held { jobs, logs: sized(&[("zirbana.tools.local.sync.log", 1_048_577)]), ..Held::default() });
+    let rotating = Trim { rotated: set(&["zirbana.tools.local.sync"]), ..Trim::default() };
+    assert_eq!((at, past), (Trim::default(), rotating), "on {os:?}: `logs: {{ maxSize: '1MiB' }}` at 1048576 bytes and one past");
+    Ok(())
+}
+
+#[test]
+fn logs_of_a_daemon_no_property_list_names_are_removed() {
+    let held = Held {
+        jobs: BTreeMap::from([
+            (PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist"), plist(LIMIT)),
+            (PathBuf::from("/Users/dev/.zirbana/daemons/zirbana.tools.local.manual.plist"), plist("")),
+        ]),
+        logs: sized(&[
+            ("zirbana.tools.local.sync.log", 1),
+            ("zirbana.tools.local.sync.log.4", 1),
+            ("zirbana.tools.local.manual.log", 1),
+            ("zirbana.tools.local.sync-old.log", 1),
+            ("zirbana.tools.local.old.log", 1),
+            ("zirbana.tools.local.old.log.1", 1),
+            ("zirbana.tools.local.old.log.4", 1),
+            ("zirbana.tools.local.gone.log.2", 1),
+            ("zirbana.tools.local.old.log.5", 1),
+            ("zirbana.tools.local.old.log.0", 1),
+            ("zirbana.tools.local.old.log.01", 1),
+            ("session.log", 1),
+            ("zirbana.log", 1),
+            ("zirbana-other.log", 1),
+        ]),
+        ..Held::default()
+    };
+    let removed = set(&["zirbana.tools.local.sync-old.log", "zirbana.tools.local.old.log", "zirbana.tools.local.old.log.1", "zirbana.tools.local.old.log.4", "zirbana.tools.local.gone.log.2"]);
+    assert_eq!(trimmed(Os::Macos, Scope::User, Path::new("/Users/dev"), &held), Trim { removed, ..Trim::default() }, "an agent's and a manual job's logs stay, held {held:?}");
+}
+
+#[test]
+fn logs_of_a_daemon_no_unit_names_are_removed_whatever_its_variables_file() {
+    let held = Held {
+        jobs: BTreeMap::from([
+            (PathBuf::from("/home/dev/.config/systemd/user/zirbana.tools.local.sync.service"), unit("")),
+            (PathBuf::from("/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env"), b"PATH=/usr/bin\n".to_vec()),
+            (PathBuf::from("/home/dev/.zirbana/daemons/zirbana.tools.local.orphan.env"), b"PATH=/usr/bin\n".to_vec()),
+        ]),
+        logs: sized(&[("zirbana.tools.local.sync.log", 1), ("zirbana.tools.local.orphan.log", 1), ("zirbana.tools.local.orphan.log.3", 1)]),
+        ..Held::default()
+    };
+    let removed = set(&["zirbana.tools.local.orphan.log", "zirbana.tools.local.orphan.log.3"]);
+    assert_eq!(trimmed(Os::Linux, Scope::User, Path::new("/home/dev"), &held), Trim { removed, ..Trim::default() }, "a variables file alone names no daemon, held {held:?}");
+}
+
+#[rstest]
+#[case::home_holding_markup_on_a_mac(Os::Macos, "/Users/a&b<c>")]
+#[case::home_needing_quotes_on_linux(Os::Linux, "/home/d $v%1")]
+fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] home: &str) -> Outcome {
+    let home = Path::new(home);
+    let copies = ["1.4.2", "1.5.0"].map(|version| (version.to_owned(), home.join(format!(".zirbana/engine/{version}/zirbana"))));
+    let held = Held { copies: copies.into(), jobs: timer(os, Scope::User, home, "1.5.0")?, logs: BTreeMap::new() };
+    assert_eq!(trimmed(os, Scope::User, home, &held), Trim { copies: set(&["1.4.2"]), ..Trim::default() }, "on {os:?} under {}", home.display());
+    Ok(())
+}
+
+#[test]
+fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names_it() -> Outcome {
+    let home = Path::new("/Users/dev");
+    let name = tend(Scope::User, home);
+    let held = Held { jobs: timer(Os::Macos, Scope::User, home, "1.5.0")?, logs: sized(&[(format!("{name}.log").as_str(), 50_000_001), (format!("{name}.log.1").as_str(), 1)]), ..Held::default() };
+    assert_eq!(trimmed(Os::Macos, Scope::User, home, &held), Trim { rotated: BTreeSet::from([name]), ..Trim::default() }, "a timer's log one byte past the 50 MB a daemon's logs default to");
+    Ok(())
 }

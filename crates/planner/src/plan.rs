@@ -4,40 +4,21 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use bytesize::ByteSize;
 use itertools::Itertools as _;
+use nonempty_collections::NEVec;
+use secrecy::SecretString;
 use serde::{Serialize, Serializer};
-use zirbana_resolver::{Form, Placed, Placement, Resources, Run};
-use zirbana_types::Scope;
+use shlex::{QuoteError, Quoter};
+use zirbana_document::Target;
+use zirbana_resolver::{Form, Placed, Placement, Resources, Routed, Run};
+use zirbana_types::{Command, ProcessReference, Refusal, Restart, Scope, Secret, Size, Subject};
 
+use crate::docker::guest::Guest;
 use crate::docker::{self, Steps};
-use crate::guest::Guest;
 use crate::supervisor;
 
-#[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "A command builds one plan and moves it once, so no collection or copy pays for the larger variant")]
-pub enum Plan {
-    Local { guest: Option<Guest>, restarted: Vec<String>, install: Install, containers: Option<Steps>, daemons: Vec<supervisor::Change> },
-    Placed(Placement),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Install {
-    pub version: String,
-    pub differs: bool,
-    pub timer: supervisor::Change,
-}
-
-#[must_use]
-pub fn installed(version: &str, differs: bool, scope: Scope, name: String, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: Option<bool>) -> Install {
-    let differ = timer.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
-    let act = match (loaded, differ) {
-        (Some(false), _) => supervisor::Act::Load(timer),
-        (Some(true), true) => supervisor::Act::Reload(timer),
-        (None, true) => supervisor::Act::Write(timer),
-        (Some(true) | None, false) => supervisor::Act::Unchanged,
-    };
-    Install { version: version.to_owned(), differs, timer: supervisor::Change { name, scope, act, upload: None, ready: None } }
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +33,7 @@ enum Thing {
     Daemon,
     Instance,
     Process,
+    Route,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
@@ -83,109 +65,27 @@ impl From<&supervisor::Act> for Act {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
-enum Said<'plan> {
-    #[display("{_0}")]
-    Change(Act),
-    #[display("on {_0}")]
-    On(&'plan str),
-    #[serde(rename = "on")]
-    #[display("on {}", _0.iter().format_with(", ", |(machine, replicas), line| line(&format_args!("{machine} ({replicas})"))))]
-    Spread(BTreeMap<&'plan str, NonZero<usize>>),
-    #[display("at {_0}")]
-    At(String),
+#[display(rename_all = "lowercase")]
+enum Runs {
+    Once,
+    Continuously,
 }
 
-#[derive(Debug, Serialize)]
-struct Row<'plan> {
-    thing: Thing,
-    name: Cow<'plan, str>,
-    #[serde(flatten)]
-    said: Said<'plan>,
-}
+// --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum Rows<'plan> {
-    Local { guest: Option<Act>, restarted: Vec<Row<'plan>>, engine: [Row<'plan>; 2], containers: Option<Vec<Row<'plan>>>, daemons: Vec<Row<'plan>> },
-    Placed { placed: Vec<Row<'plan>> },
-}
-
-impl Plan {
-    fn rows<'plan>(&'plan self) -> Rows<'plan> {
-        let row = |thing, name: &'plan str, said| Row { thing, name: Cow::Borrowed(name), said };
-        match self {
-            Self::Local { guest, restarted, install: Install { version, differs, timer }, containers, daemons } => {
-                let copied = if *differs { Act::Write } else { Act::Unchanged };
-                let engine = [row(Thing::Engine, version, Said::Change(copied)), row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))];
-                let guest = guest.as_ref().map(|guest| match guest {
-                    Guest::Made { running: _, edits: Some(_) } => Act::Restart,
-                    Guest::Made { running: true, edits: None } => Act::Unchanged,
-                    Guest::Make | Guest::Made { running: false, edits: None } => Act::Start,
-                });
-                let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
-                let containers = containers.as_ref().map(|Steps { prepared, wanted, pooled, cleared }| {
-                    let changed = |change: &'plan docker::Change| match change {
-                        docker::Change::Pull(image) => (Thing::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Act::Pull),
-                        docker::Change::CreateNetwork(network) => (Thing::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
-                        docker::Change::RemoveNetwork { name } => (Thing::Network, Cow::Borrowed(name.as_str()), Act::Remove),
-                        docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, Cow::Borrowed(name.as_str()), Act::Create),
-                        docker::Change::Create(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
-                        docker::Change::Recreate(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
-                        docker::Change::Update { name, body: _ } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Update),
-                        docker::Change::Unchanged { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
-                        docker::Change::Remove { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Remove),
-                    };
-                    iter::chain(prepared, wanted).chain(pooled).chain(cleared).map(changed).map(|(thing, name, act)| Row { thing, name, said: Said::Change(act) }).collect()
-                });
-                let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into())));
-                Rows::Local { guest, restarted, engine, containers, daemons: daemons.collect() }
-            }
-            Self::Placed(Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }) => {
-                let containers = containers.iter().map(|container| row(Thing::Container, container.id.name.as_ref(), Said::On(container.on.name.as_ref())));
-                let daemons = daemons.iter().map(|daemon| row(Thing::Daemon, daemon.id.name.as_ref(), Said::On(daemon.on.name.as_ref())));
-                let instances = instances.iter().map(|instance| {
-                    let Placed { id, form, major: _, r#move: _ } = &instance.placed;
-                    let name = match (id, form) {
-                        (Some(id), Form::Machine { member: _, on: _, keep: _ } | Form::Vendor(_)) => Cow::Borrowed(id.name.as_ref()),
-                        (None, Form::Machine { member, on: _, keep: _ }) => Cow::Owned(zirbana_catalog::instance(instance.category, *member)),
-                        (None, Form::Vendor(_)) => Cow::Owned(instance.category.to_string()),
-                    };
-                    let said = match form {
-                        Form::Machine { member: _, on, keep: _ } => Said::On(on.name.as_ref()),
-                        Form::Vendor(vendor) => Said::At(vendor.to_string()),
-                    };
-                    Row { thing: Thing::Instance, name, said }
-                });
-                let processes = processes.iter().map(|Run { process, entry: _, memory: _, cpus: _, gpus: _, on, keep: _ }| Row {
-                    thing: Thing::Process,
-                    name: Cow::Owned(format!("{}.{}", process.app.name, process.process)),
-                    said: Said::Spread(on.iter().map(|(machine, replicas)| (machine.name.as_ref(), *replicas)).collect()),
-                });
-                let mut placed = containers.chain(daemons).chain(instances).chain(processes).collect::<Vec<_>>();
-                placed.sort_by(|one, other| (one.thing, &one.name, &one.said).cmp(&(other.thing, &other.name, &other.said)));
-                Rows::Placed { placed }
-            }
-        }
-    }
+#[derive(Debug)]
+pub enum Plan {
+    Local(Local),
+    Placed(Placement),
 }
 
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let line = |out: &mut fmt::Formatter<'_>, Row { thing, name, said }: &Row<'_>| writeln!(out, "{thing} {name}: {said}");
-        match self.rows() {
-            Rows::Local { guest, restarted, engine, containers, daemons } => {
-                if let Some(change) = guest {
-                    writeln!(f, "guest: {change}")?;
-                }
-                iter::chain(&restarted, &engine).try_for_each(|row| line(f, row))?;
-                if containers.is_none() {
-                    writeln!(f, "containers: planned once Docker answers")?;
-                }
-                containers.iter().flatten().chain(&daemons).try_for_each(|row| line(f, row))
-            }
-            Rows::Placed { placed } => placed.iter().try_for_each(|row| line(f, row)),
+        match self {
+            Self::Local(local) => fmt::Display::fmt(&rows(local), f),
+            Self::Placed(placement) => fmt::Display::fmt(&placed(placement), f),
         }
     }
 }
@@ -193,6 +93,210 @@ impl fmt::Display for Plan {
 impl Serialize for Plan {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        self.rows().serialize(serializer)
+        match self {
+            Self::Local(local) => rows(local).serialize(serializer),
+            Self::Placed(placement) => placed(placement).serialize(serializer),
+        }
     }
+}
+
+#[derive(Debug)]
+pub struct Local<C = Option<Steps>> {
+    pub guest: Option<Guest>,
+    pub restarted: Vec<String>,
+    pub install: Install,
+    pub containers: C,
+    pub daemons: Vec<supervisor::Change>,
+}
+
+impl<C> fmt::Display for Local<C>
+where for<'local> &'local C: Into<Option<&'local Steps>>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(&rows(self), f) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Install {
+    pub version: String,
+    pub differs: bool,
+    pub timer: supervisor::Change,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Row<'plan> {
+    thing: Thing,
+    name: Cow<'plan, str>,
+    #[serde(flatten)]
+    said: Said<'plan>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+enum Said<'plan> {
+    #[display("{_0}")]
+    Change(Act),
+    #[display("on {_0}")]
+    On(&'plan str),
+    #[display("at {_0}")]
+    At(String),
+    #[display("to {_0}")]
+    To(Cow<'plan, str>),
+    #[serde(untagged)]
+    #[display("{_0}")]
+    Copies(Copies<'plan>),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Copies<'plan> {
+    on: BTreeMap<&'plan str, NonZero<usize>>,
+    entry: Option<&'plan Command>,
+    runs: Runs,
+    memory: Option<NonZero<u64>>,
+    cpus: Option<NonZero<u16>>,
+    gpus: Option<NonZero<u16>>,
+}
+
+impl fmt::Display for Copies<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { on, entry, runs, memory, cpus, gpus } = self;
+        write!(f, "on {}", on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{machine} ({copies})"))))?;
+        match entry {
+            Some(words) => {
+                #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error_source, reason = "A quoter that allows NUL joins every word, so its one failure never reaches `fmt`"))]
+                let line = Quoter::new().allow_nul(true).join(words.iter().map(String::as_str)).map_err(|_: QuoteError| fmt::Error)?;
+                write!(f, ", running `{line}` {runs}")?;
+            }
+            None => write!(f, ", running its base's entry {runs}")?,
+        }
+        let needs = [memory.map(|bytes| format!("memory {}", ByteSize(bytes.get()))), cpus.map(|count| format!("cpus {count}")), gpus.map(|count| format!("gpus {count}"))];
+        let needs = needs.into_iter().flatten().collect::<Vec<_>>();
+        match &needs {
+            [] => Ok(()),
+            [_, ..] => write!(f, ", with {}", needs.iter().format(", ")),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Rows<'plan> {
+    Local { guest: Option<Act>, restarted: Vec<Row<'plan>>, engine: [Row<'plan>; 2], containers: Option<Vec<Row<'plan>>>, daemons: Vec<Row<'plan>> },
+    Placed { placed: Vec<Row<'plan>>, routes: Vec<Row<'plan>> },
+}
+
+impl fmt::Display for Rows<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let line = |out: &mut fmt::Formatter<'_>, Row { thing, name, said }: &Row<'_>| writeln!(out, "{thing} {name}: {said}");
+        match self {
+            Self::Local { guest, restarted, engine, containers, daemons } => {
+                if let Some(change) = guest {
+                    writeln!(f, "guest: {change}")?;
+                }
+                iter::chain(restarted, engine).try_for_each(|row| line(f, row))?;
+                match containers {
+                    Some(stepped) => stepped.iter().try_for_each(|row| line(f, row))?,
+                    None => writeln!(f, "containers: planned once Docker answers")?,
+                }
+                daemons.iter().try_for_each(|row| line(f, row))
+            }
+            Self::Placed { placed, routes } => iter::chain(placed, routes).try_for_each(|row| line(f, row)),
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn installed(version: &str, differs: bool, scope: Scope, name: String, timer: BTreeMap<PathBuf, Vec<u8>>, held: &BTreeMap<PathBuf, Vec<u8>>, loaded: Option<bool>) -> Install {
+    let differ = timer.iter().any(|(path, bytes)| held.get(path) != Some(bytes));
+    let act = match (loaded, differ) {
+        (Some(false), _) => supervisor::Act::Load(timer),
+        (Some(true), true) => supervisor::Act::Reload(timer),
+        (None, true) => supervisor::Act::Write(timer),
+        (Some(true) | None, false) => supervisor::Act::Unchanged,
+    };
+    Install { version: version.to_owned(), differs, timer: supervisor::Change { name, scope, act, upload: None, ready: None } }
+}
+
+pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeMap<String, SecretString>, within: &Subject) -> Result<(), NEVec<Refusal>> {
+    let holds = |secret: &Secret| match secret {
+        Secret::Named(name) => held.contains_key(name),
+        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(|name| held.contains_key(*name))),
+    };
+    let refused = wanted.into_iter().filter(|(secret, _)| !holds(secret));
+    let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret), within: Box::new(within.clone()) });
+    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)
+}
+
+fn rows<'local, C>(local: &'local Local<C>) -> Rows<'local>
+where for<'any> &'any C: Into<Option<&'any Steps>> {
+    let Local { guest, restarted, install: Install { version, differs, timer }, containers, daemons } = local;
+    let row = |thing, name: &'local str, said| Row { thing, name: Cow::Borrowed(name), said };
+    let copied = if *differs { Act::Write } else { Act::Unchanged };
+    let engine = [row(Thing::Engine, version, Said::Change(copied)), row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))];
+    let guest = guest.as_ref().map(|guest| match guest {
+        Guest::Made { running: _, edits: Some(_) } => Act::Restart,
+        Guest::Made { running: true, edits: None } => Act::Unchanged,
+        Guest::Make | Guest::Made { running: false, edits: None } => Act::Start,
+    });
+    let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
+    let changed = |change: &'local docker::Change| {
+        let (thing, name, act) = match change {
+            docker::Change::Pull(image) => (Thing::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Act::Pull),
+            docker::Change::CreateNetwork(network) => (Thing::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
+            docker::Change::RemoveNetwork { name } => (Thing::Network, Cow::Borrowed(name.as_str()), Act::Remove),
+            docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, Cow::Borrowed(name.as_str()), Act::Create),
+            docker::Change::Create(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
+            docker::Change::Recreate(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
+            docker::Change::Update { name, body: _ } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Update),
+            docker::Change::Unchanged { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
+            docker::Change::Remove { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Remove),
+        };
+        Row { thing, name, said: Said::Change(act) }
+    };
+    let stepped: Option<&'local Steps> = containers.into();
+    let planned = stepped.map(|Steps { prepared, waves, cleared }| iter::chain(prepared, waves.iter().flatten()).chain(cleared).map(changed).collect());
+    let daemons = daemons.iter().map(|supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into()))).collect();
+    Rows::Local { guest, restarted, engine, containers: planned, daemons }
+}
+
+fn placed(placement: &Placement) -> Rows<'_> {
+    let Placement { resources: Resources { containers, daemons, instances }, processes, routes } = placement;
+    let dotted = |ProcessReference { app, process }: &ProcessReference| format!("{}.{process}", app.name);
+    let containers = containers.iter().map(|container| (Thing::Container, Cow::Borrowed(container.id.name.as_ref()), Said::On(container.on.name.as_ref())));
+    let daemons = daemons.iter().map(|daemon| (Thing::Daemon, Cow::Borrowed(daemon.id.name.as_ref()), Said::On(daemon.on.name.as_ref())));
+    let instances = instances.iter().map(|instance| {
+        let Placed { id, form, major: _, r#move: _ } = &instance.placed;
+        let name = match (id, form) {
+            (Some(id), Form::Machine { member: _, on: _, keep: _ } | Form::Vendor(_)) => Cow::Borrowed(id.name.as_ref()),
+            (None, Form::Machine { member, on: _, keep: _ }) => Cow::Owned(zirbana_catalog::instance(instance.category, *member)),
+            (None, Form::Vendor(_)) => Cow::Owned(instance.category.to_string()),
+        };
+        let said = match form {
+            Form::Machine { member: _, on, keep: _ } => Said::On(on.name.as_ref()),
+            Form::Vendor(vendor) => Said::At(vendor.to_string()),
+        };
+        (Thing::Instance, name, said)
+    });
+    let processes = processes.iter().map(|Run { process, entry, memory, cpus, gpus, on, keep }| {
+        let runs = match keep.restart {
+            Restart::Never => Runs::Once,
+            Restart::OnFailure | Restart::Always => Runs::Continuously,
+        };
+        let on = on.iter().map(|(machine, copies)| (machine.name.as_ref(), *copies)).collect();
+        let copies = Copies { on, entry: entry.as_ref(), runs, memory: memory.map(|Size(bytes)| bytes), cpus: *cpus, gpus: *gpus };
+        (Thing::Process, Cow::Owned(dotted(process)), Said::Copies(copies))
+    });
+    let routes = routes.iter().map(|Routed { zone, subdomain, route }| {
+        let prefix = subdomain.iter().format_with("", |labels, write| write(&format_args!("{labels}.")));
+        let address = format!("{prefix}{}{}", zone.domain, route.path.iter().format_with("", |path, write| write(&path.as_ref())));
+        let to = match &route.target {
+            Target::Process(process) => Cow::Owned(dotted(process)),
+            Target::Container(container) => Cow::Owned(container.to_string()),
+            Target::Identity => Cow::Borrowed("identity"),
+        };
+        Row { thing: Thing::Route, name: Cow::Owned(address), said: Said::To(to) }
+    });
+    let placed = containers.chain(daemons).chain(instances).chain(processes).map(|(thing, name, said)| Row { thing, name, said });
+    Rows::Placed { placed: placed.sorted_unstable().collect(), routes: routes.sorted_unstable().collect() }
 }

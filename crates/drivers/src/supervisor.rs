@@ -29,8 +29,9 @@ use tokio::process::Command;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use zirbana_document::{Binary, Daemon, Program};
-use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, disabled, folder, path, prefixed, status, uploaded};
+use zirbana_planner::PlanError;
+use zirbana_planner::folder::{Own, Subfolder, kept};
+use zirbana_planner::supervisor::{Act, Change, Status, disabled, folder, path, prefixed, status, uploaded};
 use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Scope, Stop, TcpProbe};
 
 use crate::ssh::{self, Machine, MachineError, Ran};
@@ -44,11 +45,15 @@ pub enum JobError {
     #[error("`{command}` exited {}: {}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))]
     Failed { command: String, output: Output },
     #[error(transparent)]
-    Status(#[from] ParseStatusError),
+    Status(Box<PlanError>),
     #[error(transparent)]
     Machine(#[from] MachineError),
     #[error("daemon `{name}` did not pass its probe within {within} s")]
     Unready { name: String, within: i64, source: Missed },
+}
+
+impl From<PlanError> for JobError {
+    fn from(value: PlanError) -> Self { Self::Status(Box::new(value)) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -151,7 +156,7 @@ pub async fn observed<K>(
 ) -> Result<(BTreeMap<PathBuf, Vec<u8>>, BTreeMap<(String, Scope), Status>), JobError> {
     let prefix = prefixed(backend, environment);
     let mut held = BTreeMap::new();
-    for place in [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os, scope, home), kept(scope, home, Own::Folder).join("daemons")]) {
+    for place in [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os, scope, home), kept(scope, home, Own::In(Subfolder::Daemons))]) {
         held.append(&mut named(on, &place, &prefix).await?);
     }
     let mut loaded = BTreeMap::new();
@@ -305,7 +310,7 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
         }
         if let Some(files) = files {
             placed(On::Here, root, upload.as_ref()).await?;
-            written(On::Here, root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
+            written(On::Here, root, &kept(*scope, home, Own::In(Subfolder::Logs)), files).await?;
         }
         if let (Some(file), Act::Load(_) | Act::Reload(_)) = (job, act) {
             if file.starts_with(folder(Os::Macos, *scope, home))
@@ -348,7 +353,7 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
         };
         if let Act::Load(files) | Act::Reload(files) | Act::Write(files) = act {
             placed(on, root, upload.as_ref()).await?;
-            written(on, root, &kept(*scope, home, Own::Folder).join("logs"), files).await?;
+            written(on, root, &kept(*scope, home, Own::In(Subfolder::Logs)), files).await?;
         }
         for arguments in steps {
             let (command, output) = ran(on, systemctl(on, *scope).args(*arguments), None).await?;

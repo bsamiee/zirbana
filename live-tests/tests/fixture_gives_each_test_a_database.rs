@@ -21,8 +21,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::removal::removed;
 use zirbana_drivers::docker::{DriverError, reached};
-use zirbana_planner::access::endpoint;
-use zirbana_planner::docker::SESSION;
+use zirbana_planner::docker::{Label, endpoint};
 use zirbana_types::Os;
 
 use crate::support::{built, home, socket};
@@ -171,12 +170,12 @@ async fn listening(folder: &Path) -> Result<bool, Untried> {
 }
 
 async fn listed(docker: &Docker, label: Option<&str>) -> Result<Vec<(String, Option<String>)>, Untried> {
-    let filter = label.map_or_else(|| ("name".to_owned(), vec!["zirbana.fixture.".to_owned()]), |label| ("label".to_owned(), vec![format!("{SESSION}={label}")]));
+    let filter = label.map_or_else(|| ("name".to_owned(), vec!["zirbana.fixture.".to_owned()]), |label| ("label".to_owned(), vec![format!("{}={label}", Label::Session)]));
     let listed = docker.list_containers(Some(ListContainersOptions { all: true, filters: Some([filter].into()), ..ListContainersOptions::default() })).await?;
     let mut names = listed
         .into_iter()
         .flat_map(|container| {
-            let held = container.labels.and_then(|labels| labels.get(SESSION).cloned());
+            let held = container.labels.and_then(|labels| labels.get(&Label::Session.to_string()).cloned());
             container.names.unwrap_or_default().into_iter().map(move |name| (name.trim_start_matches('/').to_owned(), held.clone()))
         })
         .collect::<Vec<_>>();
@@ -189,7 +188,7 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
     const STRUCTURE: &str = "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));\n";
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
-    let docker = reached(&endpoint(SYSTEM, &folder))?;
+    let docker = reached(&endpoint(SYSTEM, home.path()))?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
     fs_err::tokio::write(app.path().join("sql/1.sql"), STRUCTURE).await?;
@@ -269,7 +268,7 @@ await lines.next();
     };
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
-    let docker = reached(&endpoint(SYSTEM, &folder))?;
+    let docker = reached(&endpoint(SYSTEM, home.path()))?;
     let project = tempfile::tempdir()?;
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/javascript/zirbana");
     let installed = project.path().join("node_modules/zirbana");

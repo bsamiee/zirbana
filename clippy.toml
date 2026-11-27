@@ -186,8 +186,6 @@ disallowed-methods          = [
     { path = "futures_util::future::try_join5", replacement = "futures_util::future::join5", reason = "Drops other results on first error" },
     { path = "futures_util::future::try_join_all", replacement = "futures_util::future::join_all", reason = "Drops other results on first error" },
     { path = "futures_util::stream::TryStreamExt::try_for_each_concurrent", reason = "Drops other results on first error, use `StreamExt::for_each_concurrent`" },
-    { path = "futures_util::stream::TryStreamExt::try_buffer_unordered", reason = "Drops other results on first error, use `StreamExt::buffer_unordered`" },
-    { path = "futures_util::stream::TryStreamExt::try_buffered", reason = "Drops other results on first error, use `StreamExt::buffered`" },
     { path = "futures_util::future::ready", replacement = "core::future::ready", reason = "`core` owns the operation" },
     { path = "futures_util::future::ok", reason = "`core` owns the operation, use `core::future::ready(Ok(..))`" },
     { path = "futures_util::future::err", reason = "`core` owns the operation, use `core::future::ready(Err(..))`" },

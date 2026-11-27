@@ -55,7 +55,7 @@ public sealed record Resources(
         Resources found = new(
             new(Text("ZIRBANA_CACHE_HOST"), Port("ZIRBANA_CACHE_PORT"), Text("ZIRBANA_CACHE_USER"), Text("ZIRBANA_CACHE_PASSWORD"), Text("ZIRBANA_CACHE_PREFIX"), Text("ZIRBANA_CACHE_URL"), Flag("ZIRBANA_CACHE_TLS")),
             new(Text("ZIRBANA_DB_HOST"), Port("ZIRBANA_DB_PORT"), Text("ZIRBANA_DB_USER"), Text("ZIRBANA_DB_PASSWORD"), Text("ZIRBANA_DB_DATABASE"), Text("ZIRBANA_DB_URL"), Text("ZIRBANA_DB_POOL_URL"), Text("ZIRBANA_DB_READ_URL"), Flag("ZIRBANA_DB_TLS")),
-            new(Word("ZIRBANA_EVENTS_STORE", "postgres"), Text("ZIRBANA_EVENTS_URL"), Text("ZIRBANA_EVENTS_NAME"), Text("ZIRBANA_EVENTS_RETENTION"), Flag("ZIRBANA_EVENTS_TLS")),
+            new(Word("ZIRBANA_EVENTS_STORE", "postgres"), Text("ZIRBANA_EVENTS_URL"), Text("ZIRBANA_EVENTS_NAME"), Text("ZIRBANA_EVENTS_RETENTION"), Text("ZIRBANA_EVENTS_APP"), Flag("ZIRBANA_EVENTS_TLS")),
             new(Text("ZIRBANA_FILES_ENDPOINT"), Text("ZIRBANA_FILES_REGION"), Text("ZIRBANA_FILES_BUCKET"), Text("ZIRBANA_FILES_ACCESS_KEY_ID"), Text("ZIRBANA_FILES_SECRET_ACCESS_KEY"), Flag("ZIRBANA_FILES_TLS")),
             new(Word("ZIRBANA_JOBS_STORE", "postgres"), Text("ZIRBANA_JOBS_URL"), Text("ZIRBANA_JOBS_NAME"), Flag("ZIRBANA_JOBS_TLS")),
             new(Text("ZIRBANA_MEDIA_ENDPOINT"), Text("ZIRBANA_MEDIA_REGION"), Text("ZIRBANA_MEDIA_BUCKET"), Text("ZIRBANA_MEDIA_ACCESS_KEY_ID"), Text("ZIRBANA_MEDIA_SECRET_ACCESS_KEY"), Flag("ZIRBANA_MEDIA_TLS")),
@@ -152,7 +152,7 @@ public sealed record Resources(
         }
     }
 
-    public sealed record StreamValues(string Store, string Url, string Name, string Retention, bool Tls)
+    public sealed record StreamValues(string Store, string Url, string Name, string Retention, string App, bool Tls)
     {
         public string ConnectionString => Keywords(Url, Tls);
 
@@ -160,7 +160,7 @@ public sealed record Resources(
 
         private bool PrintMembers(global::System.Text.StringBuilder builder)
         {
-            builder.Append($"Store = {Store}, Name = {Name}, Retention = {Retention}, Tls = {Tls}");
+            builder.Append($"Store = {Store}, Name = {Name}, Retention = {Retention}, App = {App}, Tls = {Tls}");
             return true;
         }
     }

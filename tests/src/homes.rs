@@ -1,10 +1,12 @@
+use core::iter;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_catalog::Member;
+use zirbana_catalog::{Member, Structure};
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
-use zirbana_types::{By, Category, Field, Id, Name, Os, Owner, Refusal, Subject};
+use zirbana_types::{By, Category, Field, Folder, Id, Name, Os, Owner, Refusal, Rule, Subject};
 
 use crate::document::{assert_refusals, checked};
 
@@ -115,5 +117,55 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
         refused.iter().map(|(app, key, limit)| Ok(Refusal::Unhonored { subject: Subject::Owner(of(app, key)?), field: Field::Name, by: By::Limit(*limit) })).collect::<Result<Vec<_>, Refusal>>()?;
     let apps = apps.iter().map(|(name, needs)| (name.as_str(), needs.as_str())).collect::<Vec<_>>();
     assert_refusals(&document(&apps), planned, &want, "a queue's or stream's own database past 57, or a sender's role past 63, refused by its owner");
+    Ok(())
+}
+
+// --- [STRUCTURES]
+
+#[rstest]
+#[case::node_package(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"structure":"./sql"}"#, &[], Some("./apps/portfolio/sql"), &[])]
+#[case::python_project_under_the_fields_form(
+    r#"{"python":{"folder":"./services/billing"}}"#,
+    r#"{"structure":{"folder":"./db/schema","allow":["<hazard>"]}}"#,
+    &[],
+    Some("./services/billing/db/schema"),
+    &["<hazard>"]
+)]
+#[case::rust_crate(r#"{"rust":{"folder":"./crates/api"}}"#, r#"{"structure":"./migrations"}"#, &[], Some("./crates/api/migrations"), &[])]
+#[case::dotnet_project_from_the_definitions_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#"{"structure":"./apps/api/sql"}"#, &[], Some("./apps/api/sql"), &[])]
+#[case::image_from_the_definitions_folder(
+    r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
+    r#"{"structure":"./db/legacy"}"#,
+    &[],
+    Some("./db/legacy"),
+    &[]
+)]
+#[case::no_structure_beside_its_extensions(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"extensions":["vector"]}"#, &["vector"], None, &[])]
+fn structure_folder_is_read_from_its_apps_folder_or_from_the_definitions_where_its_source_names_none(
+    #[case] source: &str,
+    #[case] postgres: &str,
+    #[case] extensions: &[&str],
+    #[case] folder: Option<&str>,
+    #[case] allow: &[&str],
+) -> Result<(), Failure> {
+    let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{postgres}}}}}}}]}}"#);
+    let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().map(|hazard| (*hazard).to_owned()).collect() });
+    let want = Share { owner: of("portfolio", "db")?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect(), structure, .. } };
+    let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;
+    assert_eq!(instances.into_iter().flat_map(|Instance { category: _, shares, placed: _ }| shares).collect::<Vec<_>>(), vec![want], "{text}");
+    Ok(())
+}
+
+#[rstest]
+#[case::folder_alone(r#"{"structure":"./sql"}"#, &[])]
+#[case::beside_an_extension_the_image_lacks(r#"{"extensions":["pg_cron"],"structure":"./sql"}"#, &["pg_cron"])]
+fn structure_folder_leaving_its_apps_folder_is_refused_beside_every_other_refusal_of_its_database(#[case] postgres: &str, #[case] uncreated: &[&str]) -> Result<(), Refusal> {
+    let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"../outside"}}}},"needs":{{"db":{{"postgres":{postgres}}}}}}}]}}"#);
+    let escaped = Refusal::Value { rule: Rule::Folder, found: "../outside/./sql".to_owned() };
+    let uncreated = uncreated.iter().map(|extension| {
+        Ok(Refusal::Unhonored { subject: Subject::Owner(of("portfolio", "db")?), field: Field::Entry(Box::new(("extensions", (*extension).to_owned()))), by: By::Member("postgres") })
+    });
+    let want = iter::once(Ok(escaped)).chain(uncreated).collect::<Result<Vec<_>, Refusal>>()?;
+    assert_refusals(&text, planned, &want, "a folder its app's folder takes outside itself, named as joined, and the database kept for its other refusals");
     Ok(())
 }

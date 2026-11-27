@@ -21,9 +21,9 @@ use tokio::time::Instant;
 use zirbana_drivers::docker::guest::LIMA;
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::fetch::{Packed, fetched, installed};
-use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
+use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
+use zirbana_planner::docker::guest::file;
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::guest::file;
 use zirbana_planner::supervisor::{Status, files, prefixed, status};
 use zirbana_types::{Name, Os, Scope, Size};
 
@@ -71,7 +71,7 @@ impl Home {
         let script = NamedTempFile::new_in(self.0.path())?;
         runtime
             .block_on(async {
-                installed(url, sha256, &self.folder(), "bin/limactl", Packed::Whole("./bin/limactl")).await?;
+                installed(url, sha256, &kept(Scope::User, self.0.path(), Own::Limactl), Packed::Whole { member: "./bin/limactl", root: &self.folder() }).await?;
                 fetched(SCRIPT, SCRIPT_SHA256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(script.reopen()?, script.path()))).await
             })
             .map_err(io::Error::other)?;
@@ -125,7 +125,7 @@ impl Agent {
         let variables = BTreeMap::from([("LIMA_HOME", home.folder().join("lima").display().to_string()), ("PATH", PATH.to_owned())]);
         let daemon = daemon(Os::Macos, GUEST, &json!([{ "id": "daemon:lima", "command": command, "env": variables, "scope": "user", "keep": keep }]))?;
         let prefix = prefixed(&Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
-        let rendered = files(Os::Macos, &prefix, &daemon, home.0.path())?;
+        let rendered = files(Os::Macos, &prefix, &daemon, home.0.path()).map_err(io::Error::other)?;
         fs_err::write(&self.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?)?;
         printed(Command::new("launchctl").args([OsStr::new("bootstrap"), OsStr::new(&self.domain), self.file.as_os_str()])).map(drop)
     }
@@ -210,7 +210,7 @@ fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Re
     let info = info.map_err(io::Error::other)?;
     logged(began, &format!("the guest's Docker reads {} processors and {} bytes", info.ncpu.unwrap_or_default(), info.mem_total.unwrap_or_default()))?;
     assert_eq!(sizes(&home.listed()?), ("Running".to_owned(), 1, 1_610_612_736), "the restarted guest at the size its edited file states");
-    assert_eq!((at.version.as_deref(), info.ncpu), (Some(RELEASE), Some(1)), "the edited release raised in place by the next boot's provision, on one processor");
+    assert_eq!((at.version, info.ncpu), (Some(RELEASE.to_string()), Some(1)), "the edited release raised in place by the next boot's provision, on one processor");
     assert_eq!((volume.map_err(io::Error::other)?.name, image.map_err(io::Error::other)?.id.is_some()), (KEPT.to_owned(), true), "the volume and the image made before the change are there after it");
     Ok(())
 }

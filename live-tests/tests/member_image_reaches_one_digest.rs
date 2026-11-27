@@ -20,7 +20,7 @@ use tokio::time::{self, Instant};
 use zirbana_catalog::{Built, Digests, Member, Pin, pin};
 use zirbana_drivers::docker::solve::solved;
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, digest, reached};
-use zirbana_planner::docker::{Change, Daemon, Image, Route, Store, image};
+use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, image};
 
 const REPOSITORY: &str = "zirbana-trial-image-postgres";
 
@@ -172,8 +172,8 @@ async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_crea
     let host = if cfg!(target_arch = "aarch64") { "linux/arm64" } else { "linux/amd64" };
     assert_eq!(
         daemon,
-        Daemon { platform: host.to_owned(), store: Store::Containerd, loopback: true },
-        "Colima's Docker 29 runs this computer's platform on the containerd image store, pulling plain HTTP from loopback"
+        Daemon { platform: host.to_owned(), store: Store::Containerd, loopback: true, gateway: Gateway::Lima },
+        "Colima's Docker 29 runs this computer's platform on the containerd image store, pulling plain HTTP from loopback, its containers naming the Mac through Lima"
     );
     assert_eq!(held, Some(wanted.digest.clone()), "where neither repository answers, the build of the catalog's Dockerfile holds the image at its pinned digest");
     assert_eq!(created, (Some(wanted.name.clone()), Some(wanted.name)), "a container created by `sha256:<digest>` names that digest as its image");

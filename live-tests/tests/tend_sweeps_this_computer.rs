@@ -19,12 +19,12 @@ use tokio::time::{self, Instant};
 use zirbana_document::decoded;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, changed, contents, placed, same, timed};
-use zirbana_planner::access::endpoint;
-use zirbana_planner::deadline::Record;
-use zirbana_planner::docker::{DEADLINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
-use zirbana_planner::folder::{Own, kept};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::deadline::Record;
+use zirbana_planner::docker::{Label, PROBE, endpoint};
+use zirbana_planner::folder::{Own, Subfolder, kept};
 use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, status, tend, timer};
+use zirbana_planner::supervisor::{Act, Change, Status, status, tend, timer};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Lifetime, Name, Os, Scope};
@@ -46,6 +46,8 @@ enum Untried {
     Time(#[from] jiff::Error),
     #[error(transparent)]
     Job(#[from] zirbana_drivers::supervisor::JobError),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
     #[error("Docker holds objects a sweep reads that are not this case's, which `tend` would judge: {0:?}")]
     Foreign(Vec<String>),
 }
@@ -65,7 +67,7 @@ impl Drop for Jobs {
 async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_written_and_leaves_the_rest() -> Result<(), Untried> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    fn expiring(deadline: &str) -> Vec<(&str, &str)> { vec![(PROJECT, LABEL), (LIFETIME, Lifetime::EXPIRING), (DEADLINE, deadline)] }
+    fn expiring(deadline: &str) -> Vec<(Label, &str)> { vec![(Label::Project, LABEL), (Label::Lifetime, Lifetime::EXPIRING), (Label::Deadline, deadline)] }
     let entries = async |folder: &PathBuf| {
         let (mut read, mut found) = (fs_err::tokio::read_dir(folder).await?, Vec::new());
         while let Some(entry) = read.next_entry().await? {
@@ -106,7 +108,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
         foreign.extend(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()));
     }
-    let session = Some(HashMap::from([("label".to_owned(), vec![SESSION.to_owned()])]));
+    let session = Some(HashMap::from([("label".to_owned(), vec![Label::Session.to_string()])]));
     foreign.extend(docker.list_networks(Some(ListNetworksOptions { filters: session.clone() })).await?.into_iter().filter_map(|network| network.name));
     foreign.extend(docker.list_volumes(Some(ListVolumesOptions { filters: session })).await?.volumes.into_iter().flatten().map(|volume| volume.name));
     if !foreign.is_empty() {
@@ -116,7 +118,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     let home = tempfile::tempdir()?;
     let path = home.path();
     let (copy, other) = (kept(Scope::User, path, Own::Engine { version: VERSION }), kept(Scope::User, path, Own::Engine { version: "0.0.1-trial" }));
-    let endpoint = endpoint(Os::Macos, &kept(Scope::User, path, Own::Folder));
+    let endpoint = endpoint(Os::Macos, path);
     let logs = kept(Scope::User, path, Own::Log { name: WRITER }).parent().map(PathBuf::from).ok_or_else(|| io::Error::other("a log with no folder"))?;
     for file in [&other, &endpoint, &logs.join("session.log")] {
         fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a path with no folder"))?).await?;
@@ -128,24 +130,27 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     }
     let now = Timestamp::now();
     let (past, ahead) = (now.checked_sub(1.hour())?.to_string(), now.checked_add(1.hour())?.to_string());
-    let renewed = kept(Scope::User, path, Own::Deadline { name: &names[1] });
-    fs_err::tokio::create_dir_all(renewed.parent().ok_or_else(|| io::Error::other("a deadline with no folder"))?).await?;
-    for file in [renewed.clone(), renewed.with_file_name(format!("{LABEL}-gone"))] {
-        fs_err::tokio::write(file, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, received: 0 })?).await?;
-    }
-    fs_err::tokio::write(renewed.with_file_name(".tmpstray"), b"half a record").await?;
+    let deadlines = kept(Scope::User, path, Own::In(Subfolder::Deadlines));
+    fs_err::tokio::create_dir_all(&deadlines).await?;
     fs_err::tokio::write(other.parent().and_then(|version| version.parent()).ok_or_else(|| io::Error::other("a copy with no folder"))?.join(".DS_Store"), b"").await?;
-    let active = [expiring(&ahead), vec![(RENEW, "activity"), (TIME, "1h")]].concat();
-    let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![(LIFETIME, "stable"), (DEADLINE, &past)], vec![(PROJECT, PROBE)], vec![], active];
+    let active = [expiring(&ahead), vec![(Label::Renew, "activity"), (Label::Time, "1h")]].concat();
+    let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![(Label::Lifetime, "stable"), (Label::Deadline, &past)], vec![(Label::Project, PROBE)], vec![], active];
     let uid = rustix::process::getuid().as_raw();
     let jobs = Jobs { domain: format!("{}/{uid}", if fs_err::tokio::metadata("/dev/console").await?.uid() == uid { "gui" } else { "user" }) };
     let run = Box::pin(async {
         docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+        let mut ids = Vec::new();
         for (name, pairs) in iter::zip(&names, &labels) {
-            let labelled = pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect();
+            let labelled = pairs.iter().map(|(key, value)| (key.to_string(), (*value).to_owned())).collect();
             let body = ContainerCreateBody { image: Some(BASE.to_owned()), cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]), labels: Some(labelled), ..ContainerCreateBody::default() };
-            docker.create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
+            ids.push(docker.create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?.id);
         }
+        let unread = || io::Error::other("Docker gave no ID of a created container");
+        let (renewed, renewing) = (ids.get(1).ok_or_else(unread)?.clone(), ids.get(6).ok_or_else(unread)?.clone());
+        for file in [kept(Scope::User, path, Own::Deadline { id: &renewed }), kept(Scope::User, path, Own::Deadline { id: &format!("{LABEL}-gone") })] {
+            fs_err::tokio::write(file, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, received: 0 })?).await?;
+        }
+        fs_err::tokio::write(deadlines.join(".tmpstray"), b"half a record").await?;
         docker.start_container(&names[6], None).await?;
         let files = timer(Os::Macos, Scope::User, path, VERSION)?;
         let install = async || {
@@ -192,13 +197,12 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
         let ended = loop {
             let listing = Command::new("launchctl").args(["list", LABEL]).output().await?;
-            let read = status(Os::Macos, LABEL, listing.status.code().unwrap_or(-1), &String::from_utf8_lossy(&listing.stdout));
+            let read = status(Os::Macos, LABEL, listing.status.code().unwrap_or(-1), &String::from_utf8_lossy(&listing.stdout))?;
             let gone = !held(&names[0]).await?;
             match read {
-                Ok(read @ (Status::Exited { .. } | Status::Signalled { .. })) if gone || read != (Status::Exited { code: 0 }) => break Some(read),
-                Ok(Status::Unloaded | Status::Running { .. } | Status::Exited { .. } | Status::Signalled { .. }) | Err(ParseStatusError { .. }) if kicked.elapsed() > Duration::from_secs(60) =>
-                    break None,
-                Ok(Status::Unloaded | Status::Running { .. } | Status::Exited { .. } | Status::Signalled { .. }) | Err(ParseStatusError { .. }) => time::sleep(Duration::from_millis(500)).await,
+                Status::Exited { .. } | Status::Signalled { .. } if gone || read != (Status::Exited { code: 0 }) => break Some(read),
+                Status::Unloaded | Status::Running { .. } | Status::Exited { .. } | Status::Signalled { .. } if kicked.elapsed() > Duration::from_secs(60) => break None,
+                Status::Unloaded | Status::Running { .. } | Status::Exited { .. } | Status::Signalled { .. } => time::sleep(Duration::from_millis(500)).await,
             }
         };
         time::sleep(Duration::from_millis(500)).await;
@@ -207,14 +211,16 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         for name in &names {
             left.push(held(name).await?);
         }
-        let deadlines = entries(&renewed.with_file_name("")).await?;
+        let mut owned = [renewing, renewed];
+        owned.sort();
+        let swept = (entries(&deadlines).await?, owned);
         let written = [fs_err::tokio::read(log.with_added_extension("1")).await?, fs_err::tokio::read(&log).await?];
         let other = other.parent().ok_or_else(|| io::Error::other("a copy with no folder"))?;
-        Ok::<_, Untried>((first, second, ended, left, deadlines, written, entries(&logs).await?, same(On::Here, engine.as_std_path(), &copy).await?, fs_err::tokio::try_exists(other).await?))
+        Ok::<_, Untried>((first, second, ended, left, swept, written, entries(&logs).await?, same(On::Here, engine.as_std_path(), &copy).await?, fs_err::tokio::try_exists(other).await?))
     })
     .await;
     let removed = cleared().await;
-    let (first, second, ended, left, deadlines, [rotated, live], kept_logs, copy_kept, other_kept) = run?;
+    let (first, second, ended, left, (recorded, owned), [rotated, live], kept_logs, copy_kept, other_kept) = run?;
     drop(jobs);
     removed?;
     drop(home);
@@ -222,7 +228,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     assert_matches!((&first.timer.act, &second.timer.act), (Act::Load(_), Act::Load(_)), "an unloaded timer is loaded, its files absent or written");
     assert_eq!(ended, Some(Status::Exited { code: 0 }), "the job of the timer's bytes ran `zirbana tend` to a clean exit");
     assert_eq!(left, [false, true, true, true, true, true, true], "expired, renewed by its file, ahead, stable, a fresh probe, no label, active");
-    assert_eq!(deadlines, [names[6].clone(), names[1].clone()], "a first sweep records the active container's file, the renewed one's stays, and the file of no container goes");
+    assert_eq!(recorded, owned, "a first sweep records the active container's file by its ID, the renewed one's stays, and the file of no container goes");
     assert!(copy_kept, "the copy the timer's file names stays, holding this engine");
     assert!(!other_kept, "the copy no job names goes");
     assert_eq!(

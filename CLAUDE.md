@@ -28,7 +28,7 @@ Zirbana is a software development kit for the whole backend and infrastructure o
 |  [03]   | `docs/ARCHITECTURE.md` | Engine, crates, packages, and trials                    |
 |  [04]   | `docs/DESIGN.md`       | Design of each subject                                  |
 |  [05]   | `docs/STANDARD.md`     | Gate, rules particular to this repository, crate ledger |
-|  [06]   | `docs/PLAN.md`         | Phases, what each owes, and what is open in landed work |
+|  [06]   | `docs/PLAN.md`         | Phases, the current one, and what each owes             |
 
 [TOOL_ROUTING]:
 - ALWAYS load the coding skill of each language a change writes or reviews

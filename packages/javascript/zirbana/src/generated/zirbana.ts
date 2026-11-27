@@ -134,7 +134,7 @@ export type Daemon = {
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
     /** User it runs as, under system scope: root unless stated. */
-    readonly user?: string;
+    readonly user?: UserName;
 };
 
 /** A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it. */
@@ -580,7 +580,10 @@ export type TcpProbe = {
     readonly within?: Duration;
 };
 
-/** A folder a daemon runs in: a path from `/` with no `..` name. */
+/** Name of the user a daemon runs as. */
+export type UserName = string;
+
+/** A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end. */
 export type WorkingDirectory = string;
 
 /**
@@ -765,7 +768,7 @@ export function daemon(name: string, options: {
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
     /** User it runs as, under system scope: root unless stated. */
-    readonly user?: string;
+    readonly user?: UserName;
 }): Daemon {
     const { after: _0, ..._options } = options;
     return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon"), ...(_0 !== undefined && { after: _0.map((value) => _kernel.thing(value, ["daemon", "id", []], "daemon", "after")) }) });

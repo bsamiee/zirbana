@@ -14,7 +14,7 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{EXTENSIONS, Machine, Member, Server, machine};
+use zirbana_catalog::{EXTENSIONS, Machine, Member, Unit, machine};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
 use zirbana_types::{Category, Generated, Name, Ready};
@@ -67,7 +67,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             Err(error) => Err(error),
         }
     };
-    let started = async |name: &str, container: &Server| {
+    let started = async |name: &str, container: &Unit| {
         let body = ContainerCreateBody {
             image: Some(wanted.name.clone()),
             cmd: Some(container.command.iter().cloned().collect()),
@@ -106,12 +106,12 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.create_network(NetworkCreateRequest { name: server.clone(), ..NetworkCreateRequest::default() }).await?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
-        let Machine { server: database, pooler: pool } =
-            machine(Category::RelationalDatabase, Member::Postgres, &instance, &secrets).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
-        started(&server, &database).await?;
+        let Machine { units } = machine(Category::RelationalDatabase, Member::Postgres, &instance, &secrets).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
+        let (database, pool) = (units.first(), units.get(1));
+        started(&server, database).await?;
         settled(&database.ready).await?;
         if let Some(pool) = pool.filter(|_| fronted) {
-            started(&pooler, &pool).await?;
+            started(&pooler, pool).await?;
             settled(&pool.ready).await?;
         }
         run(&docker, &server, &pooler).await

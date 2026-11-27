@@ -5,6 +5,8 @@ use std::time::Instant;
 
 use hmac_sha256::Hash;
 
+// --- [MODELS] --------------------------------------------------------------------------
+
 #[derive(Debug)]
 pub struct Counts {
     labels: BTreeMap<String, Hold>,
@@ -12,16 +14,9 @@ pub struct Counts {
     free: Instant,
 }
 
-#[derive(Debug)]
-enum Hold {
-    Open(NonZero<usize>),
-    Closed(Instant),
-}
-
-#[must_use]
-pub fn label(pid: u32, start: u64, group: u32) -> String { hex::encode(Hash::hash(format!("{pid}:{start}:{group}").as_bytes())) }
-
 impl Counts {
+    // --- [HOLDS]
+
     #[must_use]
     pub const fn new(started: Instant) -> Self { Self { labels: BTreeMap::new(), removing: BTreeSet::new(), free: started } }
 
@@ -45,6 +40,8 @@ impl Counts {
         self
     }
 
+    // --- [REMOVALS]
+
     #[must_use]
     pub fn due(mut self, now: Instant) -> (Self, BTreeSet<String>) {
         let due = self.labels.extract_if(.., |label, hold| waits(&self.removing, (label, hold)).is_some_and(|at| at <= now));
@@ -64,18 +61,35 @@ impl Counts {
         self
     }
 
+    // --- [WAITS]
+
     #[must_use]
     pub fn next(&self) -> Option<Instant> { self.quiet().or_else(|| self.labels.iter().filter_map(|entry| waits(&self.removing, entry)).min()) }
 
     #[must_use]
     pub fn idle(&self, now: Instant) -> bool { self.quiet().is_some_and(|at| at <= now) }
 
-    fn quiet(&self) -> Option<Instant> { (self.labels.is_empty() && self.removing.is_empty()).then(|| self.free + Duration::from_mins(1)) }
+    fn quiet(&self) -> Option<Instant> {
+        const IDLE: Duration = Duration::from_mins(1);
+        (self.labels.is_empty() && self.removing.is_empty()).then(|| self.free + IDLE)
+    }
 }
 
+#[derive(Debug)]
+enum Hold {
+    Open(NonZero<usize>),
+    Closed(Instant),
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn label(pid: u32, start: u64, group: u32) -> String { hex::encode(Hash::hash(format!("{pid}:{start}:{group}").as_bytes())) }
+
 fn waits(removing: &BTreeSet<String>, (label, hold): (&String, &Hold)) -> Option<Instant> {
+    const DUE: Duration = Duration::from_secs(10);
     match hold {
-        Hold::Closed(at) if !removing.contains(label) => Some(*at + Duration::from_secs(10)),
+        Hold::Closed(at) if !removing.contains(label) => Some(*at + DUE),
         Hold::Closed(_) | Hold::Open(_) => None,
     }
 }

@@ -42,7 +42,7 @@ pub fn modules(description: &Value) -> Result<Vec<(PathBuf, String)>, CodegenErr
                 $(for builder in builders join ($['\n']) => $(function(&read, module, builder)))
                 $(if let Some(vendor) = vendor =>
                     $['\n']
-                    export const $vendor = { $(for builder in builders join (, ) => $(builder.name)) } as const;
+                    export const $vendor: { $(for builder in builders join (; ) => readonly $(builder.name): typeof $(builder.name)) } = { $(for builder in builders join (, ) => $(builder.name)) };
                 )
             };
             tokens

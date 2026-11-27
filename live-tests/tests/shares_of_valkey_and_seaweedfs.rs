@@ -26,19 +26,18 @@ use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{HeldError, PartError, Project, network, part, project, published};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Project, network, part, project, published};
 use zirbana_planner::share::{Acl, Call, Wanted};
 use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Category, Generated, Name, Os, Owner, Refusal};
+use zirbana_types::{Category, Generated, Name, Owner, Refusal};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
     #[error("apply failed: {0:?}")]
     Applied(NEVec<DriverError>),
-    #[error("a wanted name is held outside the project: {0:?}")]
-    Held(NEVec<HeldError>),
     #[error(transparent)]
-    Part(#[from] PartError),
+    Plan(#[from] PlanError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -105,10 +104,6 @@ struct Case<'case> {
 impl Case<'_> {
     async fn started(&self, asks: &[(&str, Holds)]) -> Result<Instance, Unstarted> {
         const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
-        const SYSTEM: Os = cfg_select! {
-            target_os = "macos" => Os::Macos,
-            _ => Os::Linux,
-        };
         let Self { docker, folder, backend, instance, category, member } = self;
         let (held, networks, listed, volumes) = observed(docker, backend).await?;
         let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
@@ -118,17 +113,16 @@ impl Case<'_> {
         let record = updated(folder, backend, move |record| {
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
+            let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
+            let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             let asking = asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds));
             Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, asking, UnwrapErr(SysRng)))
         })
         .await?;
         let kept = record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = machine(category, member, instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
-        let image = zirbana_planner::docker::image(member, &daemon(docker).await?)?;
-        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, &image, formed, &kept.ports, &[], SYSTEM)?;
-        let steps = zirbana_planner::docker::planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes).map_err(Unstarted::Held)?;
+        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, member, formed, &kept.ports, &[], &daemon(docker).await?)?;
+        let steps = zirbana_planner::docker::planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
         Box::pin(applied(async |change| Box::pin(changed(docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Applied)?;
         Ok(kept)
     }

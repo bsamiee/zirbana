@@ -8,4 +8,4 @@ export function tailnet(): "tailscale.tailnet" {
     return "tailscale.tailnet";
 }
 
-export const tailscale = { tailnet } as const;
+export const tailscale: { readonly tailnet: typeof tailnet } = { tailnet };

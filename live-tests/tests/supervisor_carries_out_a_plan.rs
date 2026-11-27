@@ -31,14 +31,15 @@ impl Drop for Home {
 fn home(label: &'static str) -> io::Result<Home> { Ok(Home { folder: tempfile::Builder::new().prefix("zirbana-trial-supervisor-").tempdir()?, label }) }
 
 fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
-    let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon(Os::Macos, backend, rows)?, home)?;
+    let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon(Os::Macos, backend, rows)?, home)
+        .map_err(io::Error::other)?;
     Ok((rendered.keys().next().cloned().ok_or(io::ErrorKind::NotFound)?, rendered))
 }
 
 async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Macos, backend, rows)?);
     let (held, loaded) = observed(On::Here, Os::Macos, home, &named, &environment, &wanted).await.map_err(io::Error::other)?;
-    let plan = planned(Os::Macos, &prefixed(&named, &environment), home, &wanted, &held, &loaded)?;
+    let plan = planned(Os::Macos, &prefixed(&named, &environment), home, None, &wanted, &held, &loaded).map_err(io::Error::other)?;
     for change in &plan {
         changed(On::Here, Os::Macos, home, change).await.map_err(io::Error::other)?;
     }

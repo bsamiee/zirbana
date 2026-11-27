@@ -1,11 +1,11 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::NonEmptyArrayExt as _;
+use nonempty_collections::{NEVec, NonEmptyArrayExt as _};
 use secrecy::SecretString;
-use zirbana_types::{Generated, Http, HttpPath, HttpProbe, Name, Ready};
+use zirbana_types::{Generated, Http, HttpPath, HttpProbe, Name, Ready, Stop};
 
-use crate::{Machine, Server};
+use crate::{Machine, Unit};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -34,15 +34,14 @@ pub(crate) fn machine(_: &Name, secrets: &BTreeMap<Generated, SecretString>) -> 
     #[expect(clippy::expect_used, reason = "`/healthz` opens with `/` and holds no whitespace or control character, all `HttpPath` refuses")]
     let healthz = HttpPath::try_new("/healthz").expect("a path");
     Some(Machine {
-        server: Server {
+        units: NEVec::new(Unit {
             command: command.map(str::to_owned).into_nonempty_vec(),
             env: env.into_iter().map(|(variable, secret)| Some((variable, secrets.get(&secret)?.clone()))).collect::<Option<_>>()?,
-            user: None,
             port: PORT,
             volume: Some("/data"),
             ready: Ready::Http(HttpProbe { http: Http { port: Some(PORT), path: healthz }, .. }),
-            uploads: Vec::new(),
-        },
-        pooler: None,
+            stop: Stop { .. },
+            ..
+        }),
     })
 }

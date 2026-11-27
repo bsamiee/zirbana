@@ -73,6 +73,7 @@ pub(crate) fn valued(need: &Need) -> impl Iterator<Item = Valued<'_>> {
             | Property::Prefix
             | Property::Name
             | Property::Retention
+            | Property::App
             | Property::ReadUrl
             | Property::From
             | Property::Issuer

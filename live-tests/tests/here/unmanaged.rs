@@ -49,7 +49,10 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let manual = daemon(Os::Linux, "zirbana-trial-path", &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?;
     let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
     let timed = tend(Scope::User, path);
-    let writes = [(timed.as_str(), timer(Os::Linux, Scope::User, path, "1.4.2")?), ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path)?)];
+    let writes = [
+        (timed.as_str(), timer(Os::Linux, Scope::User, path, "1.4.2").map_err(io::Error::other)?),
+        ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path).map_err(io::Error::other)?),
+    ];
     for (name, files) in &writes {
         changed(On::Here, Os::Linux, path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None }).await.map_err(io::Error::other)?;
     }

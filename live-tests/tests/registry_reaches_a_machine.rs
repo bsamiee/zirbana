@@ -18,7 +18,8 @@ use zirbana_drivers::docker::solve::{self, App};
 use zirbana_drivers::docker::{Docker, changed, daemon, dialed, reached};
 use zirbana_drivers::git::{self, snapshot};
 use zirbana_drivers::ssh::forwarded;
-use zirbana_planner::docker::{Change, Untunnelled, tunnelled};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Change, tunnelled};
 use zirbana_types::Name;
 
 use crate::bases_build_an_app::ran;
@@ -126,6 +127,6 @@ async fn a_docker_listing_insecure_registries_without_loopback_is_refused_where_
     let (backend, app) = (Name::try_new(BACKEND)?, Name::try_new("proof")?);
     let [unset, listed] = [unset, listing].map(|read| tunnelled(&backend, &app, 43901, &digests, &read).map(drop));
     assert_matches!(unset, Ok(()), "a Docker with no `insecure-registries` pulls plain HTTP from loopback");
-    assert_matches!(listed, Err(Untunnelled), "a Docker listing another registry alone pulls over TLS from loopback, and its machine is refused");
+    assert_matches!(listed, Err(PlanError::Untunnelled), "a Docker listing another registry alone pulls over TLS from loopback, and its machine is refused");
     Ok(())
 }

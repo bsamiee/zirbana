@@ -1,61 +1,49 @@
+use core::num::ParseIntError;
 use core::{assert_matches, iter};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use rstest::rstest;
-use zirbana_planner::access::{Unregrouped, endpoint, installing, outdated, regrouped, user};
-use zirbana_types::Os;
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::access::{Login, installing, login, regrouped};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 const GROUPS: &str = "root:x:0:\nsudo:x:27:zirbana-trial\ndocker-users:x:990:zirbana\ndocker:x:989:ann,zirbana-trial,bob\nzirbana-trial:x:1000:\n";
 
-#[rstest]
-#[case::macos(Os::Macos, "/Users/zirbana-trial/.zirbana/lima/zirbana/sock/docker.sock")]
-#[case::linux(Os::Linux, "/var/run/docker.sock")]
-fn the_endpoint_is_the_engine_s_guest_s_forward_on_a_mac_and_the_system_daemon_on_linux(#[case] os: Os, #[case] socket: PathBuf) {
-    assert_eq!(endpoint(os, Path::new("/Users/zirbana-trial/.zirbana")), socket, "the socket of {os:?} for the engine's folder /Users/zirbana-trial/.zirbana");
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[test]
+fn a_user_id_names_the_login_whose_third_field_it_is_and_not_one_whose_group_it_is() {
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\n";
+    assert_eq!(login(passwd, 1000), Some(Login { name: "zirbana-trial".to_owned(), uid: 1000 }), "`ann` holds 1000 as its group id, passwd(5)'s fourth field");
 }
 
 #[rstest]
-#[case::older_daemon(400, "client version 1.53 is too new. Maximum supported API version is 1.48", true)]
-#[case::another_refusal(400, "invalid filter 'zirbana-trial'", false)]
-#[case::too_new_of_another_subject(400, "request body version 1.53 is too new", false)]
-#[case::client_version_past_the_start(400, "error: client version 1.53 is too new", false)]
-#[case::too_old(400, "client version 1.53 is too old. Minimum supported API version is 1.54", false)]
-#[case::status_below(399, "client version 1.53 is too new. Maximum supported API version is 1.48", false)]
-#[case::status_above(401, "client version 1.53 is too new. Maximum supported API version is 1.48", false)]
-fn only_a_400_calling_the_client_version_too_new_is_an_older_daemon_s_refusal(#[case] status: u16, #[case] message: &str, #[case] older: bool) {
-    assert_eq!(outdated(status, message), older, "status {status} with {message:?}, moby `daemon/server/middleware/version.go`");
-}
-
-#[rstest]
-#[case::a_user(1000, Some("zirbana-trial"))]
-#[case::root(0, Some("root"))]
-#[case::an_id_held_as_a_group_alone(1001, None)]
-fn a_user_id_names_the_user_whose_third_field_it_is(#[case] uid: u32, #[case] name: Option<&str>) {
-    const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\nbob:x:1003:1001::/home/bob:/bin/sh\n";
-    assert_eq!(user(PASSWD, uid), name, "user id {uid}");
-}
-
-#[rstest]
-#[case::with_a_terminal(true, &[])]
-#[case::without_one(false, &["-n"])]
-fn the_script_runs_at_the_pinned_release_and_the_user_joins_docker_each_under_sudo(#[case] terminal: bool, #[case] prompt: &[&str]) {
-    let want = [[prompt, &["sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.1"]].concat(), [prompt, &["usermod", "-aG", "docker", "zirbana-trial"]].concat()];
-    assert_eq!(
-        installing(Path::new("/tmp/zirbana-trial/install.sh"), "zirbana-trial", terminal),
-        want.map(|step| step.into_iter().map(OsStr::new).collect::<Vec<_>>()),
-        "the two steps with a terminal: {terminal}"
-    );
+#[case::root_without_a_terminal("root", 0, false, vec![vec!["sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.1"]])]
+#[case::a_user_at_a_terminal("zirbana-trial", 1000, true, vec![
+    vec!["sudo", "sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.1"],
+    vec!["sudo", "usermod", "-aG", "docker", "zirbana-trial"],
+])]
+#[case::a_user_without_a_terminal("zirbana-trial", 1000, false, vec![
+    vec!["sudo", "-n", "sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.1"],
+    vec!["sudo", "-n", "usermod", "-aG", "docker", "zirbana-trial"],
+])]
+fn the_script_runs_at_the_pinned_release_and_a_login_other_than_id_0_joins_docker_under_sudo(#[case] name: &str, #[case] uid: u32, #[case] terminal: bool, #[case] steps: Vec<Vec<&str>>) {
+    let ran = installing(Path::new("/tmp/zirbana-trial/install.sh"), &Login { name: name.to_owned(), uid }, terminal);
+    let want = steps.iter().map(|step| step.iter().map(OsString::from).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert_eq!(ran.into_iter().map(Vec::from).collect::<Vec<_>>(), want, "{name} of id {uid} with a terminal: {terminal}");
 }
 
 #[test]
 fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_whole() -> io::Result<()> {
-    let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xff\x01\x7f"];
+    let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
     let invocation = iter::chain([b"printf".as_slice(), b"%s\\0"], words).map(OsStr::from_bytes);
-    let [sg, group, command, line] = regrouped(GROUPS, "zirbana-trial", &[1000, 27], invocation).map_err(io::Error::other)?;
+    let trial = Login { name: "zirbana-trial".to_owned(), uid: 1000 };
+    let [sg, group, command, line] = regrouped(GROUPS, &trial, &[1000, 27], invocation).map_err(io::Error::other)?;
     assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "`sg docker -c` and one line");
     let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
     let want = words.iter().flat_map(|word| [*word, b"\0"]).flatten().copied().collect::<Vec<_>>();
@@ -64,22 +52,19 @@ fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_wor
 }
 
 #[test]
-fn a_word_holding_a_nul_byte_is_refused() {
-    let again = regrouped(GROUPS, "zirbana-trial", &[1000], ["zirbana", "a\0b"]);
-    assert_matches!(again, Err(Unregrouped::Nul(_)), "no word of a shell holds a NUL byte");
-}
-
-#[rstest]
-#[case::holding_the_group_once_run_again("zirbana-trial", &[1000, 27, 989], "it refuses this process, which holds group `docker`")]
-#[case::unlisted("carol", &[1000], "group `docker` does not list user `carol`: `sudo usermod -aG docker carol` adds it")]
-#[case::listed_in_another_group_alone("zirbana", &[1000], "group `docker` does not list user `zirbana`: `sudo usermod -aG docker zirbana` adds it")]
-fn a_process_that_would_be_refused_again_is_never_run_again(#[case] user: &str, #[case] held: &[u32], #[case] refusal: &str) {
-    let again = regrouped(GROUPS, user, held, ["/usr/local/bin/zirbana", "apply"]);
-    assert_eq!(again.err().map(|refused| refused.to_string()).as_deref(), Some(refusal), "user {user} holding {held:?}");
+fn a_process_already_holding_docker_s_id_is_refused_and_never_run_again() {
+    let again = regrouped(GROUPS, &Login { name: "zirbana-trial".to_owned(), uid: 1000 }, &[1000, 27, 989], ["/usr/local/bin/zirbana", "apply"]);
+    assert_matches!(again, Err(PlanError::Grouped), "group `docker` is 989 in `/etc/group`, and the process holds 989");
 }
 
 #[test]
-fn a_group_id_that_is_no_number_is_refused() {
-    let again = regrouped("docker:x:9x9:zirbana-trial\n", "zirbana-trial", &[1000], ["zirbana"]);
-    assert_matches!(again, Err(Unregrouped::Group(_)), "`/etc/group` naming group `docker` by `9x9`");
+fn a_user_listed_only_in_a_group_whose_name_starts_with_docker_is_unlisted() {
+    let again = regrouped(GROUPS, &Login { name: "zirbana".to_owned(), uid: 1001 }, &[1001], ["/usr/local/bin/zirbana", "apply"]);
+    assert_matches!(again, Err(PlanError::Unlisted { user }) if user == "zirbana", "`docker-users` lists `zirbana`, and `docker` does not");
+}
+
+#[test]
+fn a_docker_group_id_that_is_no_number_is_refused() {
+    let again = regrouped("docker:x:9x9:zirbana-trial\n", &Login { name: "zirbana-trial".to_owned(), uid: 1000 }, &[1000], ["zirbana"]);
+    assert_matches!(again, Err(PlanError::Group(ParseIntError { .. })), "`/etc/group` naming group `docker` by `9x9`");
 }

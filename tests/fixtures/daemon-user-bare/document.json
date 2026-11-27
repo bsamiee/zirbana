@@ -1,7 +1,0 @@
-{
-    "schema": "<version>",
-    "backend": "tools",
-    "local": {
-        "daemons": [{ "id": "daemon:sync", "command": ["/opt/sync/sync", "--watch"] }]
-    }
-}

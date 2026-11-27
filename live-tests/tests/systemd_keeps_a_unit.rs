@@ -30,7 +30,7 @@ fn text(bytes: Vec<u8>) -> io::Result<String> { String::from_utf8(bytes).map(|te
 async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Linux, backend, rows)?);
     let (held, loaded) = observed(On::Here, Os::Linux, Path::new(HOME), &named, &environment, &wanted).await.map_err(io::Error::other)?;
-    let plan = planned(Os::Linux, &prefixed(&named, &environment), Path::new(HOME), &wanted, &held, &loaded)?;
+    let plan = planned(Os::Linux, &prefixed(&named, &environment), Path::new(HOME), None, &wanted, &held, &loaded).map_err(io::Error::other)?;
     for change in &plan {
         changed(On::Here, Os::Linux, Path::new(HOME), change).await.map_err(io::Error::other)?;
     }
@@ -52,7 +52,8 @@ async fn by_hand(scope: Scope, script: &str, path: &Path) -> io::Result<()> { su
 
 fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap<PathBuf, Vec<u8>>)> {
     let daemon = daemon(Os::Linux, backend, rows)?;
-    let rendered = files(Os::Linux, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME))?;
+    let rendered =
+        files(Os::Linux, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME)).map_err(io::Error::other)?;
     Ok((daemon, rendered))
 }
 
@@ -216,7 +217,7 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service() -> io::Result<()> {
-    let (name, files) = (tend(Scope::User, Path::new(HOME)), timer(Os::Linux, Scope::User, Path::new(HOME), env!("CARGO_PKG_VERSION"))?);
+    let (name, files) = (tend(Scope::User, Path::new(HOME)), timer(Os::Linux, Scope::User, Path::new(HOME), env!("CARGO_PKG_VERSION")).map_err(io::Error::other)?);
     let (unit, service) = (format!("{name}.timer"), format!("{name}.service"));
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let states = async || io::Result::Ok([state(Scope::User, "is-enabled", &unit).await?, state(Scope::User, "is-active", &unit).await?, state(Scope::User, "is-active", &service).await?]);
@@ -238,7 +239,7 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let (engine, home) = (env::current_exe()?, Path::new(HOME));
     let copy = kept(Scope::User, home, Own::Engine { version: VERSION });
-    let files = timer(Os::Linux, Scope::User, home, VERSION)?;
+    let files = timer(Os::Linux, Scope::User, home, VERSION).map_err(io::Error::other)?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let install = async || {
             let held = contents(On::Here, files.keys().map(PathBuf::as_path)).await.map_err(io::Error::other)?;
@@ -289,7 +290,7 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_loses_no_line() -> io::Resu
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let trim = trimmed(Os::Linux, &tend::held(Os::Linux, Scope::User, Path::new(HOME)).await?);
+        let trim = trimmed(Os::Linux, Scope::User, Path::new(HOME), &tend::held(Os::Linux, Scope::User, Path::new(HOME)).await?);
         assert_eq!(trim, Trim { rotated: BTreeSet::from([NAME.to_owned()]), ..Trim::default() }, "the unit's limit rotates its log past 1 KiB");
         tidied(Scope::User, Path::new(HOME), trim, core::num::NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
         tokio::time::sleep(Duration::from_millis(500)).await;

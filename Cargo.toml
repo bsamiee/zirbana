@@ -52,7 +52,7 @@ secrecy = { version = "0.10.3", default-features = false } # A kept password or 
 serde               = { version = "1.0.229", default-features = false, features = ["derive", "std"] } # Wire encode and decode of every document shape
 serde_json          = { version = "1.0.154", default-features = false, features = ["std"] }           # JSON, the one form a document takes
 serde_path_to_error = { version = "0.1.20", default-features = false }                                # The field path of each decode failure
-schemars            = { version = "1.2.3", default-features = false, features = ["derive"] }          # JSON Schema of the document shapes, with the `extend` annotations a generator reads
+schemars            = { version = "1.2.3", default-features = false }                                # JSON Schema of the document shapes, with the `extend` annotations a generator reads
 serde_with          = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] } # Field conversions: each map of a document refuses a repeated key, where serde keeps the last
 jsonc-parser        = { version = "0.34.0", default-features = false, features = ["serde"] }           # A `tsconfig.json` with its comments and trailing commas, which `serde_json` refuses, decoded into the options that place an app's file
 

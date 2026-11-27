@@ -6,7 +6,7 @@ use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, List
 use futures::{StreamExt as _, stream};
 use nonempty_collections::NEVec;
 use tokio::time;
-use zirbana_planner::docker::{ENGINE, SESSION};
+use zirbana_planner::docker::Label;
 
 use super::{Docker, DriverError, gone};
 
@@ -16,7 +16,7 @@ pub async fn removed(docker: &Docker, label: &str) -> Result<(), NEVec<DriverErr
         let failed = stream::iter(listed.map_err(DriverError::from)?).then(async |object| Ok::<_, DriverError>(gone(removal(object?).await)?)).filter_map(async |removed| removed.err());
         NEVec::try_from_vec(failed.collect().await).map_or(Ok(()), Err)
     }
-    let filters = Some(HashMap::from([("label".to_owned(), vec![format!("{SESSION}={label}"), format!("{ENGINE}={}", env!("CARGO_PKG_VERSION"))])]));
+    let filters = Some(HashMap::from([("label".to_owned(), vec![format!("{}={label}", Label::Session), format!("{}={}", Label::Engine, env!("CARGO_PKG_VERSION"))])]));
     let unanswered = |id: Option<String>, subject: String| id.ok_or(DriverError::Unanswered { subject });
     let once = async || {
         let forced = Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });

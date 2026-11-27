@@ -1,19 +1,21 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Stdio;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, RestartPolicyNameEnum};
+use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use bollard::query_parameters::{RemoveImageOptions, WaitContainerOptions};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, decoded};
-use zirbana_drivers::docker::{Docker, DriverError, changed, digest, observed, reached};
+use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, digest, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, HeldError, Image, Route, Steps, planned, project, wanted};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Change, Image, Route, Steps, planned, project, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::{Os, Refusal};
 
@@ -30,9 +32,7 @@ enum Unapplied {
     #[error("the resolver refused the document: {0:?}")]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Wanted(#[from] serde_json::Error),
-    #[error("a container outside the project holds a wanted name: {0:?}")]
-    Held(NEVec<HeldError>),
+    Plan(#[from] PlanError),
     #[error("apply failed: {0:?}")]
     Applied(NEVec<DriverError>),
     #[error("the first plan pulls no image")]
@@ -61,11 +61,11 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
         _ => Os::Linux,
     };
     let containers = resolved(document, system).map_err(Unapplied::Resolved)?.containers;
+    let ((held, networks, listed, volumes), gateway, now) = (observed(docker, &document.backend).await?, daemon(docker).await?.gateway, Timestamp::now());
     let wanted = stream::iter(containers)
-        .then(async |container| Ok::<_, Unapplied>(wanted(&project(&document.backend), &container, ContainerCreateBody::default(), system, &digest(docker, &container.image).await?, None)?))
+        .then(async |container| Ok::<_, Unapplied>(wanted(&project(&document.backend), &container, gateway, &digest(docker, &container.image).await?, now, &held, &BTreeMap::new())?))
         .try_collect::<Vec<_>>()
         .await?;
-    let (held, networks, listed, volumes) = observed(docker, &document.backend).await?;
     let sorted = |mut step: Vec<Change>| {
         step.sort_by_cached_key(|change| match change {
             Change::CreateNetwork(created) => created.name.clone(),
@@ -79,8 +79,8 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
         });
         step
     };
-    let Steps { prepared, wanted: kept, pooled, cleared } = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes).map_err(Unapplied::Held)?;
-    Ok(Steps { prepared: sorted(prepared), wanted: sorted(kept), pooled: sorted(pooled), cleared: sorted(cleared) })
+    let Steps { prepared, waves, cleared } = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes)?;
+    Ok(Steps { prepared: sorted(prepared), waves: waves.into_iter().map(sorted).collect(), cleared: sorted(cleared) })
 }
 
 async fn cleared(case: &str) -> io::Result<()> {
@@ -124,7 +124,7 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     );
     let (first, second, last) = (local(CASE, &first)?, local(CASE, &second)?, local(CASE, "")?);
     let name = |container: &str| format!("zirbana.zirbana-trial-{CASE}.local.{container}");
-    let unchanged = |containers: &[&str]| Steps { wanted: containers.iter().map(|container| Change::Unchanged { name: name(container) }).collect(), ..Steps::default() };
+    let unchanged = |containers: &[&str]| Steps { waves: vec![containers.iter().map(|container| Change::Unchanged { name: name(container) }).collect()], ..Steps::default() };
     let inspected = async |container: &str| docker.inspect_container(&name(container), None).await;
     let apply = async |document: &Document| applied(|change| changed(&docker, change), BOUND, plan(&docker, document).await?).await.map_err(Unapplied::Applied);
     let run = Box::pin(async {

@@ -35,4 +35,4 @@ export function zone(name: string): {
     return _kernel.written({ "cloudflare.zone": { id: _kernel.named("zone", name, "zone") } });
 }
 
-export const cloudflare = { r2, zone } as const;
+export const cloudflare: { readonly r2: typeof r2; readonly zone: typeof zone } = { r2, zone };

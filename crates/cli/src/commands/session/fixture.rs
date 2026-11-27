@@ -1,9 +1,10 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::nev;
 use rand::distr::{Alphanumeric, SampleString as _};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -15,14 +16,15 @@ use zirbana_drivers::docker::{Docker, changed, daemon, inspected};
 use zirbana_drivers::postgres::{Address, Fixture, fixed, numbered, read, templated};
 use zirbana_drivers::procedure::{ShareError, carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::docker::{Change, ENGINE, PartError, Project, SESSION, image, name, network, part};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::{Change, Label, Project, name, network, part};
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::share::Wanted;
-use zirbana_planner::variables::outputs;
-use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, structure_hash};
+use zirbana_planner::share::{Wanted, structure_hash};
+use zirbana_planner::variables::{Connection, outputs};
+use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared};
 use zirbana_types::{Category, Generated, Name, Owner, Scope};
 
-use crate::{EngineError, Operation, SYSTEM};
+use crate::{EngineError, Operation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,11 +66,10 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
         Request::Queue(_) | Request::Receive(_) => return unfixed(Category::Queue),
     };
     let (category, member) = interface(Category::RelationalDatabase).instance;
-    let refused = |refusal| EngineError::from(PartError::Refused(NEVec::new(refusal)));
+    let refused = |refusal| EngineError::from(PlanError::Refused(nev![refusal]));
     let instance_name = Name::try_new(zirbana_catalog::instance(category, member)).map_err(refused)?;
     let files = asked.structure.as_ref().map(|structure| read(&structure.folder)).transpose()?;
-    let named = files.iter().flatten().map(|(path, bytes)| Some((path.to_str()?, bytes.as_slice()))).collect::<Option<Vec<_>>>().ok_or(EngineError::Unfolded)?;
-    let hash = structure_hash(form.as_bytes(), named.iter().copied());
+    let hash = structure_hash(iter::once(form.as_bytes()).chain(files.iter().flatten().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()])));
     let template = format!("t_{}", hash.chars().take(16).collect::<String>());
     let own = (instance == Instance::Own).then(|| format!("fixture.{label}.{handle}"));
     let project = own.clone().unwrap_or_else(|| format!("fixture.{label}"));
@@ -79,7 +80,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
         let marker = SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32));
         let words = secrets(category, member).unwrap_or_default().iter().map(|word| (*word, marker.clone())).collect::<BTreeMap<_, _>>();
         let sample = machine(category, member, &instance_name, &words).ok_or_else(unkept)?;
-        let variable = sample.server.env.into_iter().find_map(|(variable, value)| (value.expose_secret() == marker.expose_secret()).then_some(variable)).ok_or_else(unkept)?;
+        let variable = sample.units.first().env.iter().find_map(|(variable, value)| (value.expose_secret() == marker.expose_secret()).then_some(variable)).ok_or_else(unkept)?;
         let mut env = held.config.as_ref().and_then(|config| config.env.clone()).into_iter().flatten();
         let password = env.find_map(|pair| Some(pair.strip_prefix(variable)?.strip_prefix('=')?.to_owned())).ok_or_else(unkept)?;
         let bindings = [&held, &pooler].into_iter().flat_map(|held| held.host_config.iter().flat_map(|host| host.port_bindings.iter().flatten()));
@@ -90,28 +91,29 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
     let made = async || -> Result<Server, EngineError> {
         let words = secrets(category, member).ok_or(ShareError::Unshared { member })?;
         let drawn = drawn(&Record::default(), &[Part { instance: instance_name.clone(), volume: "", secrets: words }], &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
-        let (drawn, _) =
-            ported(&drawn, ports(member).iter().map(|port| (&instance_name, *port)), &BTreeSet::new()).map_err(|source| EngineError::Io { operation: Operation::Lock("store"), source })?;
+        let (drawn, _) = ported(&drawn, ports(member).iter().map(|port| (&instance_name, *port)), &BTreeSet::new())?;
         let kept = drawn.instances.get(&instance_name).ok_or_else(unkept)?;
         let mut formed = machine(category, member, &instance_name, &kept.secrets).ok_or_else(unkept)?;
-        formed.server.volume = None;
-        formed.server.command.extend(["fsync=off", "synchronous_commit=off", "full_page_writes=off"].into_iter().flat_map(|setting| ["-c".to_owned(), setting.to_owned()]));
-        let part = part(&Project { name: &project, session: label }, &instance_name, &image(member, &daemon(docker).await?)?, formed, &kept.ports, &[], SYSTEM)?;
-        let mut steps = zirbana_planner::docker::planned(&project, &[], &[part], &[], &[], &[], &[]).map_err(EngineError::Held)?;
+        let server = formed.units.first_mut();
+        server.volume = None;
+        server.command.extend(["fsync=off", "synchronous_commit=off", "full_page_writes=off"].into_iter().flat_map(|setting| ["-c".to_owned(), setting.to_owned()]));
+        let part = part(&Project { name: &project, session: label }, &instance_name, member, formed, &kept.ports, &[], &daemon(docker).await?)?;
+        let mut steps = zirbana_planner::docker::planned(&project, &[], &[part], &[], &[], &[], &[])?;
         for change in &mut steps.prepared {
             if let Change::CreateNetwork(created) = change {
-                let labels = created.labels.take().into_iter().flatten().chain([(SESSION.to_owned(), label.to_owned()), (ENGINE.to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
+                let labels = created.labels.take().into_iter().flatten().chain([(Label::Session.to_string(), label.to_owned()), (Label::Engine.to_string(), env!("CARGO_PKG_VERSION").to_owned())]);
                 created.labels = Some(labels.collect());
             }
         }
         applied(async |change| Box::pin(changed(docker, change)).await, const { NonZero::new(2).unwrap() }, steps).await.map_err(EngineError::Docker)?;
         Ok(Server { ports: kept.ports.clone(), password: kept.secrets.get(&Generated::Password).cloned().ok_or_else(unkept)? })
     };
-    let lock = kept(Scope::User, home, Own::Folder).join(format!("fixture/{instance_name}.lock"));
-    let locking = |source| EngineError::Io { operation: Operation::Lock("fixture"), source };
+    let lock = kept(Scope::User, home, Own::FixtureLock { instance: instance_name.as_ref() });
+    let locking = |source| EngineError::Io { operation: Operation::Lock(lock.clone()), source };
+    let opened = lock.clone();
     let locked = tokio::task::spawn_blocking(move || -> Result<fs_err::File, io::Error> {
-        fs_err::create_dir_all(lock.parent().unwrap_or(&lock))?;
-        let file = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&lock)?;
+        fs_err::create_dir_all(opened.parent().unwrap_or(&opened))?;
+        let file = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&opened)?;
         file.file().lock()?;
         Ok(file)
     });
@@ -142,7 +144,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
     let copy = format!("{template}_{number}");
     let password = SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32));
     fixed(&address, Fixture::Copy { database: &copy, template: &template, password: &password }).await?;
-    let values = outputs(category, member, &copy, &server.ports, &BTreeMap::from([(Generated::Password, password)])).ok_or_else(unkept)?;
+    let values = outputs(Connection::Database { spelling: &copy, password: &password }, member, &server.ports).ok_or_else(unkept)?;
     Ok((Held { copy, server, own }, values))
 }
 
@@ -152,7 +154,7 @@ pub(super) async fn released(docker: &Docker, held: Held) -> Result<(), EngineEr
         None => fixed(&server.address()?, Fixture::Drop { database: &copy }).await?,
         Some(project) => {
             let instance = zirbana_catalog::instance(Category::RelationalDatabase, Member::Postgres);
-            let named = name(&project, &Name::try_new(instance).map_err(|refusal| PartError::Refused(NEVec::new(refusal)))?);
+            let named = name(&project, &Name::try_new(instance).map_err(|refusal| PlanError::Refused(nev![refusal]))?);
             for change in [Change::Remove { name: format!("{named}-pgbouncer") }, Change::Remove { name: named }, Change::RemoveNetwork { name: network(&project).name }] {
                 Box::pin(changed(docker, change)).await.map_err(EngineError::Docker)?;
             }

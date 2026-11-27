@@ -272,6 +272,8 @@ pub struct Stream {
     pub name: String,
     /// Property `RETENTION`.
     pub retention: String,
+    /// Property `APP`.
+    pub app: String,
     /// Property `TLS`.
     pub tls: bool,
 }
@@ -294,6 +296,7 @@ impl Stream {
             url: read.text(prefix, "URL"),
             name: read.text(prefix, "NAME"),
             retention: read.text(prefix, "RETENTION"),
+            app: read.text(prefix, "APP"),
             tls: read.flag(prefix, "TLS"),
         }
     }
@@ -301,7 +304,7 @@ impl Stream {
 
 impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("retention", &self.retention).field("tls", &self.tls).finish_non_exhaustive()
+        f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("retention", &self.retention).field("app", &self.app).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 

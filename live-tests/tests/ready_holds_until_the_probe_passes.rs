@@ -1,18 +1,20 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
+use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
 use tokio::time;
 use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::probe::{Unready, ready};
-use zirbana_drivers::docker::{Docker, DriverError, reached};
+use zirbana_drivers::docker::{Docker, DriverError, daemon, reached};
+use zirbana_planner::PlanError;
 use zirbana_planner::docker::{network, project, wanted};
 use zirbana_resolver::resolved;
 use zirbana_types::Os;
@@ -42,7 +44,7 @@ enum Ungated {
     #[error(transparent)]
     Document(#[from] DocumentError),
     #[error(transparent)]
-    Wanted(#[from] serde_json::Error),
+    Plan(#[from] PlanError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
@@ -60,7 +62,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let wanted = wanted(&project(&document.backend), &container, ContainerCreateBody::default(), Os::Linux, "unread", None)?;
+    let wanted = wanted(&project(&document.backend), &container, daemon(docker).await?.gateway, "unread", Timestamp::now(), &[], &BTreeMap::new())?;
     if let Some(pin) = wanted.helper.as_ref().and_then(|helper| helper.image.clone()) {
         docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
@@ -122,17 +124,18 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         | DriverError::Registry { image: _, source: _ }
         | DriverError::Unanswered { subject: _ }
         | DriverError::Record { file: _, source: _ }
-        | DriverError::Renewal(_)
+        | DriverError::Plan(_)
         | DriverError::Fetch(_)
         | DriverError::Ended { command: _, status: _ }
         | DriverError::Unreached { socket: _, source: _ }
         | DriverError::Stopped { socket: _ }
         | DriverError::Refused { socket: _, source: _ }
+        | DriverError::Bridgeless
+        | DriverError::Gateway(_)
         | DriverError::Nameless { uid: _ }
         | DriverError::Evaluated { image: _, command: _, code: _, said: _ }
         | DriverError::Io(_)
         | DriverError::Machine(_)
-        | DriverError::Untunnelled(_)
         | DriverError::Built { name: _, source: _ }
         | DriverError::Connection(_)
         | DriverError::Docker(_)) => Err(error.into()),

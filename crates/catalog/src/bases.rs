@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{MapPreventDuplicates, serde_as};
 use shlex::QuoteError;
-use zirbana_types::{Command, Key, Object};
+use zirbana_types::{Command, Key};
 
 use self::closure::within;
 use self::recipe::{copied, recipe, repo};
@@ -19,23 +19,22 @@ const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A project folder on a named base, which the engine builds by its package manager's own recipe.")]
 #[serde(rename_all = "lowercase")]
 pub enum Base {
     #[schemars(description = "A package folder of a pnpm workspace.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } }))]
-    Node(#[serde_as(deserialize_as = "Object<Package>")] Package),
+    Node(Package),
     #[schemars(description = "A project folder of a uv workspace.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "python", "module": "zirbana", "positional": ["folder"] } }))]
-    Python(#[serde_as(deserialize_as = "Object<Package>")] Package),
+    Python(Package),
     #[schemars(description = "A .NET project file.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "dotnet", "module": "zirbana", "positional": ["project"] } }))]
-    Dotnet(#[serde_as(deserialize_as = "Object<Dotnet>")] Dotnet),
+    Dotnet(Dotnet),
     #[schemars(description = "A crate folder of a Cargo workspace.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "rust", "module": "zirbana", "positional": ["folder"] } }))]
-    Rust(#[serde_as(deserialize_as = "Object<Crate>")] Crate),
+    Rust(Crate),
 }
 
 #[serde_as]

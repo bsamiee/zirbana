@@ -20,7 +20,7 @@ use tokio::time;
 use zirbana_document::{Daemon, decoded};
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::supervisor::{On, observed_status};
-use zirbana_planner::access::endpoint;
+use zirbana_planner::docker::endpoint;
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Os, Scope};
@@ -40,7 +40,7 @@ pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
         target_os = "macos" => Os::Macos,
         _ => Os::Linux,
     };
-    let endpoint = endpoint(system, &folder);
+    let endpoint = endpoint(system, home.path());
     if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
         fs_err::tokio::create_dir_all(parent).await?;
         fs_err::tokio::symlink(socket, &endpoint).await?;

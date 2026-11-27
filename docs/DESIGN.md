@@ -1385,7 +1385,7 @@ Bounds:
 - Each runtime role takes `ALTER ROLE … IN DATABASE … SET idle_in_transaction_session_timeout = '1min'`
 - `transaction_timeout` would end a long read's session, so the bound is on idle transactions alone
 - Each runtime role takes a `temp_file_limit` in its database, since `temp_file_limit` holds per process
-- `temp_file_limit` is the largest power of two in kB, at most 2^30, whose product with the limits' sum fits half the free volume
+- `temp_file_limit` is the largest power of two in kB, at most 2^30, whose product with the limits' sum stays under half the free volume
 - Free volume is read at apply by `stat --file-system` of `$PGDATA` inside the server
 - Capacity is `max_connections` less `superuser_reserved_connections` and `reserved_connections`, read by `SHOW` at apply
 - Engine's own roles take their limits off the capacity first: the migrator during apply, and the mover's role in each database
@@ -2647,7 +2647,7 @@ Each process is one service of a proxy over every replica, by container address:
 - Routes take no health path and no access policy, since a process's `ready` holds its health path once
 - Stated routes at a derived route's zone and subdomain replace it, whatever their path
 - `port` of a container means what a process's does: a route to it and a `ready` probe naming no port use it
-- `plan` prints each route, stated or derived, as `route <zone>[/<subdomain>][<path>]: to <app>.<process>`, in JSON under `routes`
+- `plan` prints each route, stated or derived, by the host it answers at, as `route <host><path>: to <target>`, in JSON under `routes`
 
 Hosts follow one rule for users and for vendors:
 - Hosts users see are routes: `route(identity, { subdomain })` names an environment's directory, `auth` where it states none
@@ -2890,6 +2890,7 @@ Each call waits for the head of its answer, and `bollard` bounds the transport's
 On a Linux computer with no Docker the engine installs it, as Kamal, Coolify, Dokploy, and Uncloud install it:
 - Docker's install script is fetched at commit `8ad27bd` of `docker/docker-install` with its SHA-256 checked
 - It runs as `sudo sh install.sh --version 29.10.1`, the pinned Engine release, then `sudo usermod -aG docker <user>`, asking for sudo once
+- Root logins run the script with no `sudo` and no `usermod`
 - Pin of the script alone installs whatever release the script names, so the script runs with `--version`
 - Docker's package repository stays, so a later system upgrade raises Docker, since a hold keeps an old release
 - Login of id 0 joins no group
@@ -2920,21 +2921,21 @@ Lima alone runs the Mac's guest `zirbana`, with no `docker` client on the Mac an
 
 Engine's guest file states:
 
-| [INDEX] | [FIELD]         | [VALUE]                                                                                         |
-| :-----: | :-------------- | :---------------------------------------------------------------------------------------------- |
-|  [01]   | `vmType`        | `vz`                                                                                            |
-|  [02]   | `images`        | Debian 13 `genericcloud` for `x86_64` and `aarch64`, each at the digest Lima's template states  |
-|  [03]   | `cpus`          | `cpus` of `docker`, else every processor of the Mac                                             |
-|  [04]   | `memory`        | `memory` of `docker`, else half the Mac's, in bytes rounded down to a whole MiB, 1 MiB at least |
-|  [05]   | Disk            | Lima's 100 GiB                                                                                  |
-|  [06]   | Mounts          | None                                                                                            |
-|  [07]   | `containerd`    | Off for system and user                                                                         |
-|  [08]   | `param.release` | `29.10.1`, the pinned Docker Engine release                                                     |
-|  [09]   | `provision`     | Install script as `data` at `/usr/local/lib/zirbana/install.sh`, and a `system` script          |
-|  [10]   | `docker.socket` | `SocketUser` of the guest's user, by a `yq` provision                                           |
-|  [11]   | `portForwards`  | `/var/run/docker.sock` to `{{.Dir}}/sock/docker.sock` of the guest's folder                     |
-|  [12]   | `hostResolver`  | `host.docker.internal` as `host.lima.internal`                                                  |
-|  [13]   | Rosetta         | Off, with no handler for an amd64 program                                                       |
+| [INDEX] | [FIELD]         | [VALUE]                                                                                                                              |
+| :-----: | :-------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `vmType`        | `vz`                                                                                                                                 |
+|  [02]   | `base`          | Lima's own `template:_images/debian-13`: Debian 13 `genericcloud` for both architectures at its digests, and its SSH-delay provision |
+|  [03]   | `cpus`          | `cpus` of `docker`, else every processor of the Mac                                                                                  |
+|  [04]   | `memory`        | `memory` of `docker`, else half the Mac's, in bytes rounded down to a whole MiB, 1 MiB at least                                      |
+|  [05]   | Disk            | Lima's 100 GiB                                                                                                                       |
+|  [06]   | Mounts          | None                                                                                                                                 |
+|  [07]   | `containerd`    | Off for system and user                                                                                                              |
+|  [08]   | `param.release` | `29.10.1`, the pinned Docker Engine release                                                                                          |
+|  [09]   | `provision`     | Install script as `data` at `/usr/local/lib/zirbana/install.sh`, and a `system` script                                               |
+|  [10]   | `docker.socket` | `SocketUser` of the guest's user, by a `yq` provision                                                                                |
+|  [11]   | `portForwards`  | `/var/run/docker.sock` to `{{.Dir}}/sock/docker.sock` of the guest's folder                                                          |
+|  [12]   | `hostResolver`  | `host.docker.internal` as `host.lima.internal`                                                                                       |
+|  [13]   | Rosetta         | Off, with no handler for an amd64 program                                                                                            |
 
 - `system` script runs on each boot, exits where `dpkg-query` reports `docker-ce` at `5:<release>-*`, and else runs the install script
 - That install raises Docker in place with its volumes and images, and every release Docker's repository holds for Debian 13 serves the engine's API
@@ -3036,7 +3037,7 @@ Container's create body:
 - Docker reports a stated swap as sent
 - Field no writer states and no default of this product fills is absent, an empty variable map among them
 - Docker reads an absent `Env` and `"Env":[]` alike, and a bare container's hash then holds no key its body does not send
-- On Linux `ExtraHosts` holds `host.docker.internal:host-gateway`
+- On Linux `ExtraHosts` holds `host.docker.internal` at the default bridge's IPv4 gateway, one address family
 - Create's warnings go to the engine's stderr and fail nothing
 
 Each container sets its own log driver, `json-file` with `max-size` and `max-file` from its log limits, `tag` `{{.Name}}`, and `labels` `zirbana.project,zirbana.name`, alike in the guest, on a Linux computer's daemon, and on a machine. Engine writes nothing into a daemon's `daemon.json`, since a Linux computer's daemon settings belong to its owner and one setting per container reads alike on every endpoint.
@@ -3094,10 +3095,10 @@ Changes `plan` names beside each container's:
 
 ### [17.9]-[APPLY]
 
-One `apply` carries the plan out in four stages, each running its changes at once up to its parallel bound, the computer's processor count unless stated:
+One `apply` carries the plan out in stages, each running its changes at once up to its parallel bound, the computer's processor count unless stated:
 1. Pulls, the project's network, part volumes, and removals of containers no row wants
-2. Creates, recreates, and updates of declared containers and part servers
-3. Same for each part's pooler
+2. Creates, recreates, and updates of declared containers and each part's first unit
+3. Same for each part's next unit, one stage per unit, each once the units before it are ready
 4. Removals of networks no container joins
 
 Removed container frees its name before a create takes it, and a volume exists before its container.
@@ -3286,7 +3287,7 @@ Lifetime belongs to an instance, never to a category, so one catalog member serv
 Expiry sits in labels and one marked file per container, which `tend` sweeps on each host:
 - Policy and first deadline are labels, which Docker fixes for a container's life
 - Those labels are `zirbana.lifetime`, `zirbana.renew`, `zirbana.time`, and `zirbana.deadline`
-- Renewed deadline is the file `deadlines/<container name>` of the engine's folder on its host, `{ "deadline": <RFC 3339>, "received": <bytes> }`
+- Renewed deadline is the file `deadlines/<container ID>` of the engine's folder on its host, `{ "deadline": <RFC 3339>, "received": <bytes> }`
 - That file holds the deadline and the bytes received when a sweep last wrote it, and is written by rename
 - Deadline file outranks its label, and a lost file falls back to the label, so a loss fails toward removal
 - Sweep removes each expiring container past its deadline, and one with no readable deadline label and no deadline file, its deadline taken as past
@@ -3316,19 +3317,21 @@ Daemons are programs a host's own supervisor runs directly: launchd on a Mac, sy
 
 Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` under system scope, on a Mac and on Linux alike. macOS holds `/var/lib` for root, and Lima's home and the session socket sit inside the folder, so one folder holds every file the engine owns:
 
-| [INDEX] | [PATH]                                  | [HOLDS]                                                       |
-| :-----: | :-------------------------------------- | :------------------------------------------------------------ |
-|  [01]   | `engine/<version>/zirbana`              | Engine's own copy, which every own job runs                   |
-|  [02]   | `daemons/<name>.env`                    | Variables of a systemd daemon, mode 0600                      |
-|  [03]   | `daemons/<name>.plist`                  | Property list of a launchd daemon whose `start` is `'manual'` |
-|  [04]   | `daemons/<name>/<file>`                 | Uploaded `binary` of a daemon, mode 0755                      |
-|  [05]   | `logs/<name>.log`, `.1` to `.4`         | Output of a job, and its rotated copies                       |
-|  [06]   | `logs/session.log`                      | Report of the session process                                 |
-|  [07]   | `deadlines/<container name>`            | Renewed deadline of an expiring container                     |
-|  [08]   | `session/<version>.sock`, `.lock`       | Socket and lock of the session process                        |
-|  [09]   | `fixture/<instance>.lock`               | Lock under which a test run's fixture server is made          |
-|  [10]   | `store/<backend>.json`, `.lock`         | Store record of the file form, and its lock                   |
-|  [11]   | `lima/`, guest `zirbana`, `bin/limactl` | Lima's home and program on a Mac                              |
+| [INDEX] | [PATH]                                  | [HOLDS]                                                           |
+| :-----: | :-------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | `engine/<version>/zirbana`              | Engine's own copy, which every own job runs                       |
+|  [02]   | `daemons/<name>.env`                    | Variables of a systemd daemon, mode 0600                          |
+|  [03]   | `daemons/<name>.plist`                  | Property list of a launchd daemon whose `start` is `'manual'`     |
+|  [04]   | `daemons/<name>/<file>`                 | Uploaded `binary` of a daemon, mode 0755                          |
+|  [05]   | `logs/<name>.log`, `.1` to `.4`         | Output of a job, and its rotated copies                           |
+|  [06]   | `logs/session.log`                      | Report of the session process                                     |
+|  [07]   | `deadlines/<container ID>`              | Renewed deadline of an expiring container                         |
+|  [08]   | `session/<version>.sock`, `.lock`       | Socket and lock of the session process                            |
+|  [09]   | `fixture/<instance>.lock`               | Lock under which a test run's fixture server is made              |
+|  [10]   | `store/<backend>.json`, `.lock`         | Store record of the file form, and its lock                       |
+|  [11]   | `lima/`, guest `zirbana`, `bin/limactl` | Lima's home and program on a Mac                                  |
+|  [12]   | `lib/install.sh`                        | Docker's pinned install script, which the guest's file provisions |
+|  [13]   | `readings/<key>`                        | Reading of a base's closure, under the key of its files and image |
 
 Lima's home sets a limit on the user's home:
 - Planning refuses a Mac home whose resolved path passes 55 bytes, where a command acts on the guest
@@ -3439,13 +3442,13 @@ Text in a unit is quoted by where systemd reads it:
 |  [02]   | Line break or carriage return in a program or argument | `\n` and `\r`                         |
 |  [03]   | Line break or carriage return in a variable value      | Raw inside its double quotes          |
 |  [04]   | Empty argument, empty value                            | `""`, and a bare empty value          |
-|  [05]   | Argument after the program                             | `$` as `$$` and `%` as `%%`           |
-|  [06]   | Program                                                | `%` as `%%` and `$` once              |
-|  [07]   | Path or user directive                                 | `%` doubled, and a line break refused |
+|  [05]   | Program or argument                                    | `%` as `%%`, and `$` as written       |
+|  [06]   | Path or user directive                                 | `%` doubled, and a line break refused |
 
 - Safe set is `A-Z a-z 0-9 _ . / : @ + , = -`
 - systemd ends a unit's line at a line break and at a carriage return, and keeps both raw inside a double-quoted value
-- systemd expands `$` and `%` in a command line alone, and runs the program's path with specifiers expanded and no variables
+- Each `ExecStart=` opens with `:`, systemd's own switch against variable substitution, so a `$` reaches the program as written, as under launchd
+- systemd still expands `%` in a command line, and reads the `:` ahead of a quoted program
 - systemd expands specifiers in a path directive and a user directive
 
 ### [19.4]-[CHANGES]
@@ -3546,6 +3549,7 @@ Its files:
 - `<name>` is `zirbana.tend.` and the first twelve hex digits of the SHA-256 of the engine folder's path
 - Engine folders of one user each hold a timer of their own, where one label per user would make each reload the other's
 - Its program is the engine's own copy, `engine/<version>/zirbana tend`, and its service is `Type=oneshot` with no `[Install]`
+- On a Mac its output goes to `logs/<name>.log` through both output keys, and its list states the default log limit, so a sweep rotates its own log
 - Sweeps every 15 minutes keep a one-hour lifetime from running for 2 hours, as an hourly sweep would let it
 - Apple's own periodic sweep `com.apple.newsyslog` states `LowPriorityIO` and `Nice` beside its `StartCalendarInterval`
 
@@ -3579,10 +3583,10 @@ It then reads Docker at the engine's endpoint:
 - Containers go by force with their anonymous volumes, then networks, then volumes
 - Every failure of both halves is reported, and the run exits with the first one's status
 
-After its removals a sweep removes each file of `deadlines/` whose name no container it listed as expiring holds:
-- File of a container this sweep removes goes at the next sweep, once no listing holds it
+After its removals a sweep removes each file of `deadlines/` whose container ID no expiring container it keeps holds:
+- File of a container this sweep removes goes in the same sweep
 - File earlier than its container's label stays in force, since a recreate writes the deadline then in force as its label
-- Stale file would hand a later container of that name an old deadline
+- A file is named by its container's ID, so a later container of the same name never takes an old deadline
 
 ## [20]-[LOCAL_DEVELOPMENT]
 
@@ -3672,7 +3676,8 @@ Before a create the store checks each kept port no container of the project publ
 - Guest's forwarder leaves one warning in `ha.stderr.log` as the only trace of a held port, and retries no forward
 
 Reaching this computer from a container:
-- Engine adds `host.docker.internal:host-gateway` to every container of `local` on Linux
+- Engine adds `host.docker.internal` at the default bridge's IPv4 gateway to every container of `local` on Linux
+- Docker's `host-gateway` also names the bridge's IPv6 gateway where the bridge has one, and a client trying it first fails against an app bound on IPv4
 - On a Mac the guest's file maps `host.docker.internal` to `host.lima.internal` through `hostResolver.hosts`, as Lima's `docker-rootful` template does
 - Docker's `host-gateway` inside a Lima guest names the guest itself, so on a Mac the name comes from Lima's resolver
 - App run by `exec` that a container reaches binds `0.0.0.0` on Linux, where a loopback bind is reached from no container
@@ -4756,8 +4761,9 @@ A plan of `local` prints each change as its act: `start`, `restart`, `unchanged`
 
 A plan of a named environment prints where each thing runs as placement places it, sorted by thing and then name:
 - A process names each machine with its replica count, as `on box (2), web (1)` and in JSON `"on": {"box": 2, "web": 1}`
+- A process also prints what it runs where it states an `entry`, `once` where it runs to completion, and each of `memory`, `cpus`, and `gpus` it states
 - Every other thing names its one machine, `on web` and `"on": "web"`, or its vendor, `at <vendor>` and `"at": "<vendor>"`
-- Each route, stated or derived, prints as `route <zone>[/<subdomain>][<path>]: to <app>.<process>`, and in JSON under `routes`
+- Each route, stated or derived, prints by its host, as `route search.example.com/api: to portfolio.web`, and in JSON under `routes`
 - JSON holds those rows under `placed`
 
 ### [26.3]-[APPLY]

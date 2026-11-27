@@ -17,7 +17,7 @@ hmac-sha256.workspace = true
 jsonc-parser.workspace = true
 nodejs-semver.workspace = true
 nonempty-collections.workspace = true
-schemars.workspace = true
+schemars = { workspace = true, features = ["derive"] }
 secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true

@@ -32,8 +32,8 @@ use tokio::time::{self, Instant};
 use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
 use zirbana_drivers::docker::removal::removed;
 use zirbana_drivers::docker::{Docker, DriverError, reached};
-use zirbana_planner::access::endpoint;
-use zirbana_planner::folder::{Own, kept};
+use zirbana_planner::docker::endpoint;
+use zirbana_planner::folder::{Own, Subfolder, kept};
 use zirbana_planner::session::{Counts, label};
 use zirbana_types::{ExternallyTagged, Scope, read};
 
@@ -94,7 +94,7 @@ enum Told {
     Closed(Vec<String>),
 }
 
-fn located(home: &Path) -> (PathBuf, PathBuf) { (kept(Scope::User, home, Own::Folder), kept(Scope::User, home, Own::Session { version: env!("CARGO_PKG_VERSION") })) }
+fn located(home: &Path) -> PathBuf { kept(Scope::User, home, Own::Session { version: env!("CARGO_PKG_VERSION") }) }
 
 fn codec() -> LinesCodec {
     const LIMIT: usize = 1 << 20;
@@ -103,8 +103,7 @@ fn codec() -> LinesCodec {
 
 pub(crate) fn serve(home: &Path) -> Result<(), EngineError> {
     rustix::process::setsid().map_err(|errno| EngineError::Io { operation: Operation::Detach, source: errno.into() })?;
-    let (folder, socket) = located(home);
-    let lock = socket.with_extension("lock");
+    let (socket, lock) = (located(home), kept(Scope::User, home, Own::SessionLock { version: env!("CARGO_PKG_VERSION") }));
     let reported = |payload: ResponsePayload<'_, &str>| {
         let mut stdout = io::stdout().lock();
         crate::unread(writeln!(stdout, "{}", Response::new(payload, Id::Null)).and_then(|()| stdout.flush())).map_err(|source| EngineError::Io { operation: Operation::Print("its start"), source })
@@ -116,10 +115,12 @@ pub(crate) fn serve(home: &Path) -> Result<(), EngineError> {
             error
         }
     };
-    let held = fs_err::create_dir_all(folder.join("session")).and_then(|()| fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&lock)).map_err(|source| failed(source.into()))?;
+    let held = fs_err::create_dir_all(kept(Scope::User, home, Own::In(Subfolder::Session)))
+        .and_then(|()| fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&lock))
+        .map_err(|source| failed(source.into()))?;
     held.try_lock().map_err(|refused| match refused {
         TryLockError::WouldBlock => EngineError::Locked { lock },
-        TryLockError::Error(source) => failed(EngineError::Io { operation: Operation::Lock(concat!("session/", env!("CARGO_PKG_VERSION"), ".lock")), source }),
+        TryLockError::Error(source) => failed(EngineError::Io { operation: Operation::Lock(lock.clone()), source }),
     })?;
     let runtime = runtime().map_err(failed)?;
     let listening: Result<_, EngineError> = try {
@@ -133,7 +134,7 @@ pub(crate) fn serve(home: &Path) -> Result<(), EngineError> {
             UnixListener::bind(&socket)
         }
         .map_err(|source| EngineError::Io { operation: Operation::Listen(socket.clone()), source })?;
-        (listener, reached(&endpoint(SYSTEM, &folder)).map_err(|source| EngineError::from(DriverError::from(source)))?)
+        (listener, reached(&endpoint(SYSTEM, home)).map_err(|source| EngineError::from(DriverError::from(source)))?)
     };
     let (listener, docker) = listening.map_err(failed)?;
     reported(ResponsePayload::success("listening"))?;
@@ -240,7 +241,7 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
 }
 
 pub(crate) async fn held(home: &Path, label: &str) -> Result<(Framed<UnixStream, LinesCodec>, String), EngineError> {
-    let (folder, socket) = located(home);
+    let socket = located(home);
     let reaching = |source| EngineError::Io { operation: Operation::Connect(socket.clone()), source };
     let decoded =
         for<'line> |line: &'line str, operation: Operation| -> Result<Response<'line, String>, EngineError> { read(line.as_bytes()).map_err(|source| EngineError::Decode { operation, source }) };
@@ -251,8 +252,8 @@ pub(crate) async fn held(home: &Path, label: &str) -> Result<(Framed<UnixStream,
                 Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) && Instant::now() < deadline => (),
                 connected => break connected.map_err(reaching),
             }
-            fs_err::tokio::create_dir_all(folder.join("logs")).await?;
-            let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(folder.join("logs/session.log")).await?.into_std().await.into_file();
+            fs_err::tokio::create_dir_all(kept(Scope::User, home, Own::In(Subfolder::Logs))).await?;
+            let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(Scope::User, home, Own::SessionLog)).await?.into_std().await.into_file();
             let mut serve =
                 Command::new(env::current_exe().map_err(starting)?).args(["session", "serve", "--home"]).arg(home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(log).spawn().map_err(starting)?;
             let (mut line, output) = (String::new(), serve.stdout.take().ok_or_else(|| starting(ErrorKind::BrokenPipe.into()))?);
@@ -304,7 +305,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let runtime = runtime()?;
     let outcome = runtime.block_on(async {
         let (mut framed, hold) = held(home, &mine).await?;
-        let docker = reached(&endpoint(SYSTEM, &located(home).0)).map_err(|source| EngineError::from(DriverError::from(source)))?;
+        let docker = reached(&endpoint(SYSTEM, home)).map_err(|source| EngineError::from(DriverError::from(source)))?;
         let mut stdout = tokio::io::stdout();
         let mut written = async |line: String| {
             crate::unread(try {

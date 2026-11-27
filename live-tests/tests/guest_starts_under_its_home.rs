@@ -17,8 +17,10 @@ use zirbana_document::Docker;
 use zirbana_drivers::docker::guest::{LIMA, Unmet, carried, locked, observed, prepared};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::fetch::{Packed, Unfetched, installed};
-use zirbana_planner::access::{RELEASE, endpoint};
-use zirbana_planner::guest::{Guest, Unplanned, file, guest};
+use zirbana_planner::PlanError;
+use zirbana_planner::docker::access::RELEASE;
+use zirbana_planner::docker::endpoint;
+use zirbana_planner::docker::guest::{Guest, file, guest};
 use zirbana_types::{Os, Size};
 
 use crate::support::awaited;
@@ -32,7 +34,7 @@ enum Unseen {
     #[error(transparent)]
     Fetch(#[from] Unfetched),
     #[error(transparent)]
-    Planned(#[from] Unplanned),
+    Planned(#[from] PlanError),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
@@ -48,7 +50,7 @@ async fn an_archive_of_another_hash_leaves_nothing_in_the_folder() -> Result<(),
     const PINNED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     let (url, sha256) = LIMA;
     let folder = TempDir::new_in("/tmp")?;
-    let fetch = installed(url, PINNED, folder.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await;
+    let fetch = installed(url, PINNED, &folder.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: folder.path() }).await;
     assert_matches!(fetch, Err(Unfetched::Mismatch { url: _, pinned: PINNED, found }) if found == sha256, "the SHA-256 of Lima's `SHA256SUMS`, against a pin it differs from");
     let mut left = fs_err::tokio::read_dir(folder.path().join("bin")).await?;
     assert_matches!(left.next_entry().await?.map(|entry| entry.file_name()), None, "nothing unpacked, and no partial file or receipt kept");
@@ -61,7 +63,7 @@ async fn a_program_at_its_pin_is_fetched_again_once_its_pin_changes() -> Result<
     const CHANGED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     let (url, pin) = LIMA;
     let folder = TempDir::new_in("/tmp")?;
-    let install = async |from, sha256| installed(from, sha256, folder.path(), "bin/limactl", Packed::Whole("./bin/limactl")).await;
+    let install = async |from, sha256| installed(from, sha256, &folder.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: folder.path() }).await;
     install(url, pin).await?;
     let (unchanged, changed) = (install(NOWHERE, pin).await, install(NOWHERE, CHANGED).await);
     let program = tokio::process::Command::new(folder.path().join("bin/limactl")).arg("--version").stdin(Stdio::null()).output().await?;
@@ -121,15 +123,15 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
         read.or_else(|error| if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) { Ok(String::new()) } else { Err(error) })
     };
     let (small, smaller) = (sized(2, 2 << 30), sized(1, 3 << 29));
-    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observed(&folder, path))?.as_deref(), true)?);
-    let carry = |needed: &Guest, docker: &Docker, script: &str| runtime.block_on(carried(needed, &file(docker, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), &folder, path));
+    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observed(home.0.path(), path))?.as_deref(), true)?);
+    let carry = |needed: &Guest, docker: &Docker, script: &str| runtime.block_on(carried(needed, &file(docker, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), home.0.path(), path));
     let printed = |arguments: &[&str]| home.ran(arguments).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
     let listed = || printed(&["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]);
     let run = |words: &[&str]| home.limactl(iter::chain(["shell", "--workdir", "/", "zirbana", "docker", "run", "--rm"], words.iter().copied()));
-    let _lock = runtime.block_on(locked(&folder))?;
+    let _lock = runtime.block_on(locked(home.0.path()))?;
 
     assert_eq!(planned(&small)?, Some(Guest::Make), "no guest was made under a new home");
-    let script = runtime.block_on(prepared(&folder))?;
+    let script = runtime.block_on(prepared(home.0.path()))?;
     writeln!(log, "fetched in {:.1} s", began.elapsed().as_secs_f64())?;
     let version = String::from_utf8(home.ran(["--version"])?.stdout).map_err(io::Error::other)?;
     assert_eq!(
@@ -140,10 +142,10 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
 
     carry(&Guest::Make, &small, &script)?;
     writeln!(log, "made at 2 processors and 2 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
-    let docker = reached(&endpoint(Os::Macos, &folder))?;
+    let docker = reached(&endpoint(Os::Macos, home.0.path()))?;
     assert_eq!(
         (planned(&small)?, listed()?, runtime.block_on(docker.version())?.version),
-        (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_owned())),
+        (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_string())),
         "a guest at its stated size runs on, and its Docker at the pinned release"
     );
     let (system, mounts) =
@@ -189,7 +191,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     );
     carry(&restart, &smaller, &script)?;
     writeln!(log, "restarted at 1 processor and 1.5 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
-    let kept = runtime.block_on(reached(&endpoint(Os::Macos, &folder))?.inspect_volume("zirbana-trial-guest-kept"))?;
+    let kept = runtime.block_on(reached(&endpoint(Os::Macos, home.0.path()))?.inspect_volume("zirbana-trial-guest-kept"))?;
     assert_eq!(
         (planned(&smaller)?, listed()?, kept.name),
         (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned(), "zirbana-trial-guest-kept".to_owned()),

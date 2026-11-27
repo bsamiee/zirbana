@@ -9,7 +9,8 @@ use tempfile::TempDir;
 use tokio::runtime::Builder;
 use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::reached;
-use zirbana_planner::access::{RELEASE, endpoint};
+use zirbana_planner::docker::access::RELEASE;
+use zirbana_planner::docker::endpoint;
 use zirbana_types::Os;
 
 use crate::support::{musl, succeeded};

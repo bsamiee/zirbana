@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_executor::{Drivers, applied, carried, guested};
+use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Change, Steps};
-use zirbana_planner::guest::Guest;
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
 use zirbana_types::Scope;
@@ -49,7 +49,7 @@ async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) 
 #[case::empty_step(const { NonZero::new(2).unwrap() }, &[], 0)]
 #[tokio::test]
 async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[case] bound: NonZero<usize>, #[case] names: &[&str], #[case] peak: usize) {
-    let steps = Steps { prepared: removals(names), wanted: removals(names), pooled: removals(names), cleared: removals(names) };
+    let steps = Steps { prepared: removals(names), waves: vec![removals(names), removals(names)], cleared: removals(names) };
     let Applied { failures, ended, peak: most, marks: _ } = applying(bound, steps, &[]).await;
     let mut each = [names; 4].concat().into_iter().map(str::to_owned).collect::<Vec<_>>();
     each.sort_unstable();
@@ -58,8 +58,8 @@ async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[ca
 
 #[tokio::test]
 async fn each_step_starts_once_the_one_before_it_ends() {
-    let order @ [prepared, wanted, pooled, cleared] = [["pull", "orphan"].as_slice(), &["search", "cache"], &["pooler"], &["bridge"]];
-    let steps = Steps { prepared: removals(prepared), wanted: removals(wanted), pooled: removals(pooled), cleared: removals(cleared) };
+    let order @ [prepared, first, second, cleared] = [["pull", "orphan"].as_slice(), &["search", "cache"], &["pooler"], &["bridge"]];
+    let steps = Steps { prepared: removals(prepared), waves: vec![removals(first), removals(second)], cleared: removals(cleared) };
     let Applied { failures, ended: _, peak: _, marks } = applying(const { NonZero::new(4).unwrap() }, steps, &[]).await;
     let step = marks.iter().map(|name| order.iter().position(|names| names.contains(&name.as_str()))).collect::<Vec<_>>();
     assert_eq!((failures, step), (Vec::<String>::new(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3].map(Some).to_vec()), "no failure, and the step of each mark");
@@ -68,35 +68,35 @@ async fn each_step_starts_once_the_one_before_it_ends() {
 #[rstest]
 #[case::first_step_one_at_a_time(
     const { NonZero::new(1).unwrap() },
-    Steps { prepared: removals(&["pull", "network", "orphan"]), wanted: removals(&["search"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["pull", "network", "orphan"]), waves: vec![removals(&["search"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
     &[("pull", "pull"), ("orphan", "orphan")],
     &["orphan", "pull"],
     &["network", "orphan", "pull"]
 )]
 #[case::first_step_at_once(
     const { NonZero::new(3).unwrap() },
-    Steps { prepared: removals(&["pull", "network", "orphan"]), wanted: removals(&["search"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["pull", "network", "orphan"]), waves: vec![removals(&["search"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
     &[("pull", "pull"), ("orphan", "orphan")],
     &["orphan", "pull"],
     &["network", "orphan", "pull"]
 )]
 #[case::second_step(
     const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["network"]), wanted: removals(&["search", "cache"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["network"]), waves: vec![removals(&["search", "cache"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
     &[("cache", "cache")],
     &["cache"],
     &["cache", "network", "search"]
 )]
 #[case::last_step_after_an_empty_one(
     const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["network"]), wanted: vec![], pooled: vec![], cleared: removals(&["old", "bridge"]) },
+    Steps { prepared: removals(&["network"]), waves: vec![vec![], vec![]], cleared: removals(&["old", "bridge"]) },
     &[("old", "old")],
     &["old"],
     &["bridge", "network", "old"]
 )]
 #[case::change_failing_twice(
     const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["probe", "network"]), wanted: removals(&["search"]), pooled: removals(&["pooler"]), cleared: removals(&["bridge"]) },
+    Steps { prepared: removals(&["probe", "network"]), waves: vec![removals(&["search"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
     &[("probe", "probe"), ("probe", "helper")],
     &["helper", "probe"],
     &["network", "probe"]
@@ -182,7 +182,7 @@ async fn plan_of_local_carries_out_its_copy_its_timer_its_containers_and_its_dae
 ) {
     let drivers = Marked { marks: RefCell::new(Vec::new()), failing };
     let install = Install { version: "1.4.2".to_owned(), differs, timer: job("zirbana.tend.43e915c1557a") };
-    let steps = Steps { prepared: removals(&["pull"]), wanted: removals(&["search"]), pooled: vec![], cleared: vec![] };
+    let steps = Steps { prepared: removals(&["pull"]), waves: vec![removals(&["search"]), vec![]], cleared: vec![] };
     let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, steps, &[job("zirbana.tools.local.db"), job("zirbana.tools.local.api")]).await;
     let want = (failed.map_or(Ok(()), |name| Err(Failed(vec![name.to_owned()]))), want.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>());
     assert_eq!((outcome, drivers.marks.into_inner()), want, "copy differing: {differs}, failing: {failing:?}");
