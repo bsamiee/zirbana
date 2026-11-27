@@ -203,7 +203,7 @@ fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home
         ],
     )?;
     let path = PathBuf::from("/Users/ops/Library/LaunchAgents/zirbana.search-tools.home.indexer.plist");
-    assert_eq!(texts(&document, Os::Macos, "indexer", "home", "/Users/ops")?, vec![(path, want)], "DESIGN 08.4[01], 08.3[03], [236]: search-tools, home, indexer, /Users/ops");
+    assert_eq!(texts(&document, Os::Macos, "indexer", "home", "/Users/ops")?, vec![(path, want)], "search-tools, home, indexer, /Users/ops");
     Ok(())
 }
 
@@ -281,7 +281,7 @@ fn daemon_after_others_orders_and_wants_each_unit(#[case] after: &str, #[case] o
     ))?;
     let want = edited(LINUX_BARE, &[("[Unit]\n", format!("[Unit]\n{ordered}").as_str())])?;
     let [service, _] = unit_of(&document)?;
-    assert_eq!(sections(&service), sections(&want), "DESIGN 08.3[08], [382]: unit of a daemon after {after}");
+    assert_eq!(sections(&service), sections(&want), "unit of a daemon after {after}");
     Ok(())
 }
 
@@ -305,8 +305,8 @@ fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Res
     )?;
     let paths = ["/home/ops%1/.config/systemd/user/zirbana.search-tools.home.exporter.service", "/home/ops%1/.zirbana/daemons/zirbana.search-tools.home.exporter.env"].map(PathBuf::from);
     let [(unit, service), (variables, environment)] = <[_; 2]>::try_from(texts(&document, Os::Linux, "exporter", "home", "/home/ops%1")?).map_err(|files| Failure::Count(files.len()))?;
-    assert_eq!([unit, variables], paths, "DESIGN 08.3[03], [239]: the unit and its environment file of search-tools, home, exporter under /home/ops%1");
-    assert_eq!(sections(&service), sections(&want), "DESIGN 08.4[01], [236], [239], [384]: search-tools, home, exporter, /home/ops%1");
+    assert_eq!([unit, variables], paths, "the unit and its environment file of search-tools, home, exporter under /home/ops%1");
+    assert_eq!(sections(&service), sections(&want), "search-tools, home, exporter, /home/ops%1");
     assert_eq!(environment, LINUX_BARE_ENVIRONMENT, "environment file of search-tools, home, exporter");
     Ok(())
 }
@@ -413,7 +413,7 @@ const EXITED: &str = concat!(
 #[case::not_loaded_beside_a_printed_job("zirbana.test.absent", 113, RUNNING, Status::Unloaded)]
 #[case::running_as_the_last_process_id("zirbana.test.fresh", 0, "{\n\t\"PID\" = 4294967295;\n};\n", Status::Running { pid: const { NonZero::new(u32::MAX).unwrap() } })]
 fn launchctl_list_decodes_into_the_status_of_its_job(#[case] label: &str, #[case] exit: i32, #[case] output: &str, #[case] want: Status) -> Result<(), Failure> {
-    assert_eq!(status(Os::Macos, label, exit, output)?, want, "DESIGN [233], `launchctl list {label}`, exit {exit}, output: {output}");
+    assert_eq!(status(Os::Macos, label, exit, output)?, want, "`launchctl list {label}`, exit {exit}, output: {output}");
     Ok(())
 }
 
@@ -437,7 +437,7 @@ fn launchctl_list_decodes_into_the_status_of_its_job(#[case] label: &str, #[case
 fn launchctl_list_of_another_exit_or_no_status_fails_naming_its_label_exit_and_output(#[case] exit: i32, #[case] output: &str) {
     let label = "zirbana.tools.local.sync";
     let want = format!("`launchctl list {label}` exited {exit} with no status of its job: {output}");
-    assert_matches!(status(Os::Macos, label, exit, output), Err(refused) if refused.to_string() == want, "DESIGN [233]: {want}");
+    assert_matches!(status(Os::Macos, label, exit, output), Err(refused) if refused.to_string() == want, "{want}");
 }
 
 #[test]
@@ -479,7 +479,7 @@ fn shown(pid: u32, code: u8, status: u8) -> String { format!("MainPID={pid}\nExe
 #[case::keys_in_another_order("NeedDaemonReload=yes\nExecMainStatus=0\nExecMainCode=0\nMainPID=77\n".to_owned(), Status::Running { pid: const { NonZero::new(77).unwrap() } })]
 #[case::dumped(shown(0, 3, 6), Status::Signalled { signal: const { NonZero::new(6).unwrap() } })]
 fn systemctl_show_of_each_state_reads_as_its_status(#[case] output: String, #[case] want: Status) -> Result<(), Failure> {
-    assert_eq!(status(Os::Linux, "zirbana.tools.local.sync", 0, &output)?, want, "DESIGN [421]: output {output}");
+    assert_eq!(status(Os::Linux, "zirbana.tools.local.sync", 0, &output)?, want, "output {output}");
     Ok(())
 }
 
@@ -502,7 +502,7 @@ fn systemctl_show_of_each_state_reads_as_its_status(#[case] output: String, #[ca
 #[case::another_exit(1, shown(0, 0, 0))]
 fn systemctl_show_of_another_code_exit_or_text_fails_naming_its_command(#[case] exit: i32, #[case] output: String) {
     let want = format!("`systemctl show zirbana.tools.local.sync.service` exited {exit} with no status of its job: {output}");
-    assert_matches!(status(Os::Linux, "zirbana.tools.local.sync", exit, &output), Err(refused) if refused.to_string() == want, "DESIGN [421]: {want}");
+    assert_matches!(status(Os::Linux, "zirbana.tools.local.sync", exit, &output), Err(refused) if refused.to_string() == want, "{want}");
 }
 
 // --- [PROGRAM]
@@ -537,7 +537,7 @@ fn unfound(name: &str, program: &str) -> Result<Refusal, Failure> {
 )]
 fn program_is_written_from_the_root_of_its_host(#[case] daemons: &str, #[case] programs: &[(Scope, &str, &str)], #[case] want: &[&str]) -> Result<(), Failure> {
     let want = want.iter().map(|program| CommandLine { program: Program::Absolute((*program).to_owned()), arguments: vec!["600".to_owned()] }).collect();
-    assert_eq!(commands_located(&local(daemons)?, programs)?, Ok(want), "DESIGN [232], [441]: {daemons}, found {programs:?}");
+    assert_eq!(commands_located(&local(daemons)?, programs)?, Ok(want), "{daemons}, found {programs:?}");
     Ok(())
 }
 
@@ -550,9 +550,9 @@ fn unqualified_program_its_host_lacks_is_refused(#[case] programs: &[(Scope, &st
     let document = local(r#"{"id":"daemon:sync","command":["syncd","--watch"]},{"id":"daemon:net","command":["netd"]}"#)?;
     let want = refused.iter().map(|(daemon, program)| unfound(daemon, program)).collect::<Result<Vec<_>, _>>()?;
     let got = commands_located(&document, programs)?.err().map(Vec::from);
-    assert_eq!(got, Some(want), "DESIGN [419]: found {programs:?}");
+    assert_eq!(got, Some(want), "found {programs:?}");
     let printed = got.as_deref().and_then(<[_]>::first).map(ToString::to_string);
-    assert_eq!(printed.as_deref(), Some("`daemon:sync` names program `syncd`, which `local` does not hold"), "DESIGN [419]: the first refusal as printed");
+    assert_eq!(printed.as_deref(), Some("`daemon:sync` names program `syncd`, which `local` does not hold"), "the first refusal as printed");
     Ok(())
 }
 
@@ -568,7 +568,7 @@ fn program_of_an_uploaded_binary_is_its_file_in_the_engine_s_folder(#[case] syst
         Os::Macos => MAC_BARE,
         Os::Linux => LINUX_BARE,
     };
-    assert_eq!(String::from_utf8(service)?, edited(golden, &[(stated, uploaded)])?, "DESIGN [232], [239] on {system:?}: `binary: {{ file: './bin/syncd' }}`");
+    assert_eq!(String::from_utf8(service)?, edited(golden, &[(stated, uploaded)])?, "the uploaded file in the engine's folder on {system:?}: `binary: {{ file: './bin/syncd' }}`");
     Ok(())
 }
 
@@ -607,7 +607,7 @@ const OVERRIDES: &str = concat!(
 #[case::past_a_disabled_label("zirbana.zirbana-trial-supervisor.local.idler.old", false)]
 #[case::ending_a_disabled_label("local.idler", false)]
 fn override_database_reads_a_label_as_disabled_alone(#[case] label: &str, #[case] want: bool) {
-    assert_eq!(disabled(OVERRIDES, label), want, "section 08.2 row 01: `launchctl print-disabled` of {label}");
+    assert_eq!(disabled(OVERRIDES, label), want, "`launchctl print-disabled` of {label}");
 }
 
 // --- [PLAN]
@@ -805,7 +805,7 @@ fn daemon_under_system_scope_is_planned_in_the_system_folders(#[case] system: Os
 )]
 fn held_file_of_its_own_prefix_no_row_wants_is_removed_and_every_other_is_left(#[case] system: Os, #[case] files: &[&str], #[case] want: Vec<Change>) -> Result<(), Failure> {
     let files = files.iter().map(|path| (*path, b"<held>".as_slice())).collect::<Vec<_>>();
-    assert_eq!(plan(system, &[], &held(&files), &[])?, want, "DESIGN 08.4[02], [240]: held {files:?}");
+    assert_eq!(plan(system, &[], &held(&files), &[])?, want, "held {files:?}");
     Ok(())
 }
 
@@ -830,7 +830,7 @@ fn loaded_name_outside_the_prefix_is_no_removal(#[case] listed: &[(&str, Scope)]
     let daemon = daemon_of(&sync("")?, Os::Macos, "sync")?;
     let wanted = rendered(Os::Macos, &daemon)?;
     let want = vec![Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None, ready: None }];
-    assert_eq!(plan(Os::Macos, &[(daemon, RUNNING_JOB)], &wanted, listed)?, want, "DESIGN [240], [431]: listed {listed:?}");
+    assert_eq!(plan(Os::Macos, &[(daemon, RUNNING_JOB)], &wanted, listed)?, want, "listed {listed:?}");
     Ok(())
 }
 
@@ -981,7 +981,7 @@ fn load_and_reload_carry_the_probe_of_their_daemon(#[case] file: Held, #[case] s
 #[case::deadline_under_system_scope(Scope::System, LINUX_HOME, Own::Deadline { name: "zirbana.tools.home.search" }, "/var/lib/zirbana/deadlines/zirbana.tools.home.search")]
 #[case::session_socket_under_user_scope(Scope::User, MAC_HOME, Own::Session { version: "1.4.2" }, "/Users/dev/.zirbana/session/1.4.2.sock")]
 fn engine_keeps_each_of_its_files_under_its_own_folder(#[case] scope: Scope, #[case] home: &str, #[case] own: Own<'_>, #[case] want: PathBuf) {
-    assert_eq!(kept(scope, Path::new(home), own), want, "DESIGN [205], [226], [236], [239], [241], [242]: {own:?} under {scope:?} of {home}");
+    assert_eq!(kept(scope, Path::new(home), own), want, "{own:?} under {scope:?} of {home}");
 }
 
 // --- [TIMER]
@@ -1034,7 +1034,7 @@ fn tend_on_a_mac_is_a_calendar_agent_running_the_own_copy(#[case] scope: Scope, 
     );
     let files = timer(Os::Macos, scope, Path::new(MAC_HOME), "1.4.2")?;
     let want = held(&[(path, edited(TEND_AGENT, edits)?.as_bytes())]);
-    assert_eq!(files, want, "DESIGN 08.5, [241], [250], [251]: engine 1.4.2 under {scope:?} of {MAC_HOME}");
+    assert_eq!(files, want, "engine 1.4.2 under {scope:?} of {MAC_HOME}");
     Ok(())
 }
 
@@ -1064,6 +1064,6 @@ fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope
     let files = timer(Os::Linux, scope, Path::new(home), "1.4.2")?.into_iter().map(|(path, bytes)| Ok((path, sections(&String::from_utf8(bytes)?)))).collect::<Result<Vec<_>, Failure>>()?;
     let timer = sections("[Timer]\nOnCalendar=*:0/15\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n");
     let want = [("service", sections(service)), ("timer", timer)].map(|(extension, lines)| (Path::new(folder).join(format!("{name}.{extension}")), lines));
-    assert_eq!(files, want, "DESIGN 08.5, [250], 08.4[07], [241]: engine 1.4.2 under {home}");
+    assert_eq!(files, want, "engine 1.4.2 under {home}");
     Ok(())
 }

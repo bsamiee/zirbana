@@ -5,7 +5,7 @@ from typing import Literal
 __all__ = ["Network", "tailnet"]
 
 type Network = Literal["tailscale.tailnet"]
-"""The private network every machine of the backend and its CI join (decision 621)."""
+"""The private network every machine of the backend and its CI join."""
 
 def tailnet() -> Literal["tailscale.tailnet"]:
     """The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates."""

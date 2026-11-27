@@ -35,7 +35,7 @@ pub enum Zone {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "The private network every machine of the backend and its CI join (decision 621).")]
+#[schemars(description = "The private network every machine of the backend and its CI join.")]
 pub enum Network {
     #[schemars(description = "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.")]
     #[serde(rename = "tailscale.tailnet")]

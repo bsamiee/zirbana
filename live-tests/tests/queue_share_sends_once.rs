@@ -225,7 +225,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     let (first, second, notified, transfers, messages, entries, rows) = outcome?;
     swept?;
     let spellings = databases.iter().map(|database| database.spelling.as_str()).collect::<Vec<_>>();
-    assert_eq!(spellings, ["api_db", "api_events", "media_inbox"], "decisions 559 and 572: `api`'s database, the stream's, and the received queue's own");
+    assert_eq!(spellings, ["api_db", "api_events", "media_inbox"], "`api`'s database, the stream's, and the received queue's own");
     let steps = |plan: &Plan| match plan {
         Plan::Databases(steps) => steps
             .iter()
@@ -245,17 +245,17 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
             .count(),
         Plan::Users(_) | Plan::Buckets(_) => usize::MAX,
     };
-    assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Plan::Databases(Vec::new())), "decision 560: the work schema planned whole, and a second plan takes nothing");
-    assert_eq!(notified, (None, Some("42501".to_owned()), Some("42501".to_owned())), "decision 283: a sender's role calls `send` and reaches no table and no other function, not even a pure one");
+    assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Plan::Databases(Vec::new())), "the work schema planned whole, and a second plan takes nothing");
+    assert_eq!(notified, (None, Some("42501".to_owned()), Some("42501".to_owned())), "a sender's role calls `send` and reaches no table and no other function, not even a pure one");
     let (moved, again, retaken, logged) = transfers;
     assert_eq!(
         (moved, again, retaken, logged),
         ((vec![Disposition::Job], vec![Disposition::Job]), Vec::new(), vec![Disposition::Duplicate], 1),
-        "decisions 324, 561, and 562: the committed send moves once, nothing moves twice, a row taken again answers `duplicate`, and the stream's entry reaches its log"
+        "the committed send moves once, nothing moves twice, a row taken again answers `duplicate`, and the stream's entry reaches its log"
     );
-    assert_eq!(messages, [r#"{"id":1}"#, r#"{"id":3}"#], "decision 324: the committed send and the sender's arrive once each, and the rolled-back one never");
-    assert_eq!(entries, [r#"{"kind":"uploaded"}"#], "decision 572: the stream's one entry");
+    assert_eq!(messages, [r#"{"id":1}"#, r#"{"id":3}"#], "the committed send and the sender's arrive once each, and the rolled-back one never");
+    assert_eq!(entries, [r#"{"kind":"uploaded"}"#], "the stream's one entry");
     let row = |name: &str, stream, receiver: &str| (name.to_owned(), false, stream, Some(receiver.to_owned()));
-    assert_eq!(rows, [row("api_events", true, "api"), row("uploads", false, "media")], "decision 560: `api_db`'s outbox rows, each naming its home's app");
+    assert_eq!(rows, [row("api_events", true, "api"), row("uploads", false, "media")], "`api_db`'s outbox rows, each naming its home's app");
     Ok(())
 }

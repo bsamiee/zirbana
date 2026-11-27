@@ -275,7 +275,7 @@ fn pulled(reference: &str) -> Image {
 pub fn carried(backend: &Name, container: &Container<Keep>, observed: &[ContainerInspectResponse], now: Timestamp) -> Result<Option<Timestamp>, jiff::Error> {
     let Lifetime::Expiring { time, renew: _ } = &container.lifetime else { return Ok(None) };
     let name = name(&project(backend), &container.id.name);
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a held deadline that reads as no instant is another writer's, and the recreate takes a create's"))]
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A held deadline that reads as no instant is another writer's, and the recreate takes a create's"))]
     let held = observed.iter().find(|held| named(held) == Some(name.as_str())).and_then(|held| label(held, DEADLINE)?.parse().ok());
     held.map_or_else(|| now.checked_add(*time.as_ref()), Ok).map(Some)
 }

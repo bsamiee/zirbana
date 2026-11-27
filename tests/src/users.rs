@@ -98,7 +98,7 @@ fn a_bucket_shares_policy_reaches_its_own_bucket_alone() {
             "Resource": ["arn:aws:s3:::portfolio-files", "arn:aws:s3:::portfolio-files/*"],
         }],
     });
-    assert_eq!(policy("portfolio-files"), want, "decision 281: `portfolio-files` and its objects alone");
+    assert_eq!(policy("portfolio-files"), want, "`portfolio-files` and its objects alone");
 }
 
 #[rstest]
@@ -160,7 +160,7 @@ fn bucket_shares_wanted_and_retired_plan_together() {
         ("portfolio-files", vec![]),
         ("old-files", vec![retire("old-files", OTHER)]),
     ];
-    assert!(want.iter().all(|(share, expected)| mine(share) == *expected) && got.len() == 8, "each share's calls in decision 281's order: {got:?}");
+    assert!(want.iter().all(|(share, expected)| mine(share) == *expected) && got.len() == 8, "each share's calls, the bucket before its identity: {got:?}");
 }
 
 // --- [STORE]
@@ -180,9 +180,13 @@ fn a_bucket_share_keeps_its_key_by_its_two_words_beside_a_logins_password() -> R
     };
     let drawn = names(&once);
     let words = drawn.iter().map(|(spelling, name, _)| (spelling.as_str(), name.as_str())).collect::<Vec<_>>();
-    assert_eq!(words, [("portfolio-files", "access-key-id"), ("portfolio-files", "secret-access-key"), ("portfolio_cache", "portfolio_cache")], "decision 537's words");
-    assert!(drawn.iter().all(|(_, _, text)| text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())), "decision 286's form: {drawn:?}");
-    assert_eq!(names(&twice), drawn, "decision 463: each held secret kept");
+    assert_eq!(
+        words,
+        [("portfolio-files", "access-key-id"), ("portfolio-files", "secret-access-key"), ("portfolio_cache", "portfolio_cache")],
+        "a key under `access-key-id` and `secret-access-key`, and a login's password under its role"
+    );
+    assert!(drawn.iter().all(|(_, _, text)| text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())), "32 characters of digits and letters: {drawn:?}");
+    assert_eq!(names(&twice), drawn, "each held secret kept");
     Ok(())
 }
 
@@ -239,7 +243,7 @@ proptest! {
                 Call::PutUserPolicy { user: _ } => 4,
                 Call::Retire { user: _, key: _ } => 5,
             };
-            prop_assert!(mine.is_sorted_by_key(rank), "`{}` in decision 281's order: {:?}", spelling, mine);
+            prop_assert!(mine.is_sorted_by_key(rank), "`{}` in the order bucket, user, key, enable, policy, retire: {:?}", spelling, mine);
         }
         let mut after = observed;
         for call in &first {

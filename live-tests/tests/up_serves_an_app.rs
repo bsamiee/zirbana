@@ -155,21 +155,21 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     let started = held.keys().cloned().collect::<Vec<_>>();
     let project = format!("zirbana.{BACKEND}.local");
     let parts = ["postgres", "postgres-pgbouncer", "seaweedfs", "valkey-cache", "valkey-key-value"].map(|part| format!("{project}.{part}"));
-    assert_eq!(started, parts, "decisions 109, 269, and 288: one part per category and member, PgBouncer beside PostgreSQL");
-    assert!(labels.iter().all(|label| label.as_deref() == Some(&*format!("{BACKEND}.local"))), "decision 361: each part holds `<backend>.local`: {labels:?}");
+    assert_eq!(started, parts, "one part per category and member, PgBouncer beside PostgreSQL");
+    assert!(labels.iter().all(|label| label.as_deref() == Some(&*format!("{BACKEND}.local"))), "each part holds `<backend>.local`: {labels:?}");
     let named = ["postgres", "seaweedfs", "valkey-cache", "valkey-key-value"].map(|part| printed.iter().any(|line| line.starts_with(&format!("part {part}: 127.0.0.1:"))));
-    assert_eq!((named, printed.last().map(String::as_str)), ([true; 4], Some("file ./portfolio/zirbana/resources.ts")), "decision 474: each part and the app's file: {printed:?}");
+    assert_eq!((named, printed.last().map(String::as_str)), ([true; 4], Some("file ./portfolio/zirbana/resources.ts")), "each part and the app's file: {printed:?}");
     let (status, database, pooled, cache, sessions, put, got) = reached;
     let role = "portfolio_db".to_owned();
     assert_eq!(
         (status, database, pooled, cache.as_str(), sessions.as_str(), put, got),
         (Some(0), (role.clone(), role.clone(), 2 * 4 + 2), (role,), "yes", "yes", StatusCode::OK, (StatusCode::OK, "kept".to_owned())),
-        "decisions 287 and 331: the app's values reach each share from this computer, its database directly and through PgBouncer, and decision 566: its role's limit of its process's two replicas"
+        "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of its process's two replicas"
     );
     let ids = |listed: &BTreeMap<String, ContainerSummary>| listed.values().map(|summary| summary.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(&beside), ids(&held), "decision 336: an `exec` beside `up` joins its parts and starts no second");
-    assert_eq!((ended, left), (Some(0), 0), "decision 362: `up` ends on `INT`, and its parts end after its hold closes");
-    assert!(removed >= Duration::from_secs(8), "decision 362: the parts end 10 seconds after the hold closes, not at once: {removed:?}");
-    assert_eq!(kept.len(), 4, "decision 362: each part's volume is kept: {kept:?}");
+    assert_eq!(ids(&beside), ids(&held), "an `exec` beside `up` joins its parts and starts no second");
+    assert_eq!((ended, left), (Some(0), 0), "`up` ends on `INT`, and its parts end after its hold closes");
+    assert!(removed >= Duration::from_secs(8), "the parts end 10 seconds after the hold closes, not at once: {removed:?}");
+    assert_eq!(kept.len(), 4, "each part's volume is kept: {kept:?}");
     Ok(())
 }

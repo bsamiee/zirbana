@@ -234,16 +234,16 @@ async fn cache_users_hold_their_prefix_are_saved_retired_and_set_again() -> Resu
     let swept = cleared(&docker, &backend, true).await;
     let (first, second, reached, probes, restart, hand, lifecycle) = outcome?;
     swept?;
-    assert_eq!((first, second), (users(&["portfolio_cache", "shop_cache"], &[]), Plan::Users(Vec::new())), "decisions 262 and 461: two users made and saved, then nothing");
+    assert_eq!((first, second), (users(&["portfolio_cache", "shop_cache"], &[]), Plan::Users(Vec::new())), "two users made and saved, then nothing");
     let refused = Some("NOPERM".to_owned());
-    assert_eq!(reached, [None, None, None, refused.clone(), refused.clone(), refused], "decision 279: its prefix, its channels, and `INFO`, and no other key, admin, or dangerous command");
-    assert_eq!(probes, (Some(1), Some(0)), "trial 33: `valkey-cli -e ping` exits 1 under a wrong password and 0 under the default user's");
-    assert_eq!(restart, (true, Plan::Users(Vec::new())), "decision 262: Docker's restart keeps each saved user");
-    assert_eq!(hand, (users(&["portfolio_cache"], &[]), false), "decision 279: a hand-added password is stale, and `reset` drops it");
+    assert_eq!(reached, [None, None, None, refused.clone(), refused.clone(), refused], "its prefix, its channels, and `INFO`, and no other key, admin, or dangerous command");
+    assert_eq!(probes, (Some(1), Some(0)), "`valkey-cli -e ping` exits 1 under a wrong password and 0 under the default user's");
+    assert_eq!(restart, (true, Plan::Users(Vec::new())), "Docker's restart keeps each saved user");
+    assert_eq!(hand, (users(&["portfolio_cache"], &[]), false), "a hand-added password is stale, and `reset` drops it");
     assert_eq!(
         lifecycle,
         (users(&[], &["portfolio_cache"]), false, Some("kept".to_owned()), users(&["portfolio_cache"], &[]), true),
-        "decisions 278 and 461: retired with its keys kept, and asked again logging in with its record's password"
+        "retired with its keys kept, and asked again logging in with its record's password"
     );
     Ok(())
 }
@@ -276,8 +276,8 @@ async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_
     let (first, restarted, lost, remade, recreated) = outcome?;
     swept?;
     let made = users(&["portfolio_sessions"], &[]);
-    assert_eq!((first, restarted), (made.clone(), Some("held".to_owned())), "decision 484: a kept data's user and its key across its instance's restart");
-    assert_eq!((lost, remade, recreated), (false, made, Some("held".to_owned())), "decision 493: a recreate loses the saved user, which the next plan makes again over kept keys");
+    assert_eq!((first, restarted), (made.clone(), Some("held".to_owned())), "a kept data's user and its key across its instance's restart");
+    assert_eq!((lost, remade, recreated), (false, made, Some("held".to_owned())), "a recreate loses the saved user, which the next plan makes again over kept keys");
     Ok(())
 }
 
@@ -330,19 +330,15 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
     let made = shares.iter().flat_map(|share| {
         [Call::CreateBucket { bucket: share.clone() }, Call::CreateUser { user: share.clone() }, Call::CreateAccessKey { user: share.clone() }, Call::PutUserPolicy { user: share.clone() }]
     });
-    assert_eq!(unsigned, StatusCode::FORBIDDEN, "trial 34: an unsigned request is refused");
-    assert_eq!((first, second), (Plan::Buckets(made.collect()), Plan::Buckets(Vec::new())), "decisions 281 and 545: each bucket before its identity, then nothing");
+    assert_eq!(unsigned, StatusCode::FORBIDDEN, "an unsigned request is refused");
+    assert_eq!((first, second), (Plan::Buckets(made.collect()), Plan::Buckets(Vec::new())), "each bucket before its identity, then nothing");
     let (own, (read, body), other, deleted, created) = reach;
     let denied = StatusCode::FORBIDDEN;
-    assert_eq!((own, read, body.as_str(), other, deleted, created), (StatusCode::OK, StatusCode::OK, "kept", denied, denied, denied), "decision 281: its own bucket's objects alone");
+    assert_eq!((own, read, body.as_str(), other, deleted, created), (StatusCode::OK, StatusCode::OK, "kept", denied, denied, denied), "its own bucket's objects alone");
     let (retire, retired, (kept_status, kept_body), back, enabled) = lifecycle;
     let (user, key) = ("portfolio-files".to_owned(), identifier);
     let calls = (Plan::Buckets(vec![Call::Retire { user: user.clone(), key: key.clone() }]), Plan::Buckets(vec![Call::Enable { user, key }]));
-    assert_eq!((retire, back), calls, "decision 545: its record's key retired, then enabled again");
-    assert_eq!(
-        (retired, kept_status, kept_body.as_str(), enabled),
-        (denied, StatusCode::OK, "kept", StatusCode::OK),
-        "decisions 278 and 545: an inactive key refused, its objects kept, and enabled again"
-    );
+    assert_eq!((retire, back), calls, "its record's key retired, then enabled again");
+    assert_eq!((retired, kept_status, kept_body.as_str(), enabled), (denied, StatusCode::OK, "kept", StatusCode::OK), "an inactive key refused, its objects kept, and enabled again");
     Ok(())
 }

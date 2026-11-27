@@ -5,5 +5,5 @@ from typing import Literal
 __all__ = ["project"]
 
 def project() -> Literal["doppler.project"]:
-    """A Doppler project named for the backend, for the secret store, whose config each environment's name names (decisions 191 and 622)."""
+    """A Doppler project named for the backend, for the secret store, whose config each environment's name names."""
     return "doppler.project"

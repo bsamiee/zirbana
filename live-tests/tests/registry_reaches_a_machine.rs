@@ -108,7 +108,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     let (id, [registry, again], [digests, repushed], present, said) = outcome?;
     assert_eq!(again, registry, "a registry running at the pin's image is served again at its address");
     assert_eq!(repushed, digests, "a second push of one image answers the digests of the first");
-    assert_eq!(digests.manifest, id, "section 09.2: a push from the containerd image store keeps the manifest whose digest names the built image");
+    assert_eq!(digests.manifest, id, "a push from the containerd image store keeps the manifest whose digest names the built image");
     assert!(!present, "the machine held no image of the digest its store names the app's image by before the pull, which moved each layer");
     assert_eq!(said, proof, "the container of the image the machine pulled from this computer's loopback read the file drawn for the run");
     Ok(())

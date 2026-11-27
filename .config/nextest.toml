@@ -20,7 +20,7 @@ default-filter = "package(zirbana-live-tests)" # Every live trial, or the one `-
 
 [[profile.live.overrides]]
 filter         = "binary_id(zirbana-live-tests::engine_binary_arrives)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # Trial [01] took 415 to 441 s with each engine and the C of `aws-lc-sys` built from nothing under a load average near 110, where it took 120 to 133 s before the engine named `drivers`, and twenty minutes leave room to pull the Linux image's layers
+slow-timeout   = { period = "120s", terminate-after = 10 } # The case took 415 to 441 s with each engine and the C of `aws-lc-sys` built from nothing under a load average near 110, where it took 120 to 133 s before the engine named `drivers`, and twenty minutes leave room to pull the Linux image's layers
 success-output = "immediate" # The trial writes each manager's install and start times and each packed file's size beside its registry's limit, the measurements it reports
 
 [[profile.live.overrides]]
@@ -37,7 +37,7 @@ test-group     = "lima"
 [[profile.live.overrides]]
 filter         = "test(/^bases_build_an_app::/) | test(/^image_builds_over_grpc::/)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # Each case's solve resolves its base's images and builds an app from nothing, the .NET SDK's restore and self-contained publish the longest
-success-output = "immediate"                               # The case of trial [23] writes the bytes each fetch took through the forward
+success-output = "immediate"                               # The case of a changed file writes the bytes each fetch took through the forward
 test-group     = "image"                                   # One build at a time, and the case of a base its daemon lacks overlaps no build that reads one
 
 [[profile.live.overrides]]
@@ -96,7 +96,7 @@ success-output = "immediate" # The plan's case writes each plan's status, stdout
 
 [[profile.live.overrides]]
 filter         = "test(/^snapshot_equals_git::a_snapshot_limited_by_pathspecs/)"
-success-output = "immediate" # Trial 31 writes the time of a snapshot limited by pathspecs and of a whole one over 20,000 files
+success-output = "immediate" # The case writes the time of a snapshot limited by pathspecs and of a whole one over 20,000 files
 
 [[profile.live.overrides]]
 filter         = "test(/^ssh_holds_a_bare_machine::/)"
@@ -114,6 +114,6 @@ filter         = "test(/^ssh_reaches_docker_on_a_machine::/)"
 success-output = "immediate" # The cases write the times of a connection, an exec channel, and a ping over `dial-stdio`
 
 [test-groups]
-image = { max-threads = 1 } # The cases of trials [12] and [38] build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's of slices S8 and S9 among them
-sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of trial [03] hold their runner's one label, and the parts of slice S6 hold a session label no session process holds, so none of them overlaps another
+image = { max-threads = 1 } # The cases of the PostgreSQL image's extensions and of its digest build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's among them
+sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of a session outliving its caller hold their runner's one label, and the parts `up` starts hold a session label no session process holds, so none of them overlaps another
 lima  = { max-threads = 1 } # Each case runs a Lima guest, and the cases of the trial of Lima alone each run one of 2 GiB and time it, so none of them overlaps another

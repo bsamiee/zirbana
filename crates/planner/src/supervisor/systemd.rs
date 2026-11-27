@@ -68,7 +68,7 @@ pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iter
 const SECTION: &str = "X-Zirbana";
 const KEY: &str = "LogsMaxSize";
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A file whose limit reads as no count above zero states none, and its log stays unrotated"))]
 pub(super) fn limit(text: &str) -> Option<Size> {
     let lines = text.lines().map(str::trim).scan(false, |within, line| match line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
         Some(section) => {

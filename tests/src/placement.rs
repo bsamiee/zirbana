@@ -202,7 +202,7 @@ fn fleet_golden_is_refused_for_its_cluster() -> Outcome {
 #[case::daemon("", r#","daemons":[{"id":"daemon:sync","command":["sync"]}]"#, || thing(Kind::Daemon, "sync"))]
 #[case::instance("", r#","instances":[{"part":"cache","id":"instance:sessions"}]"#, || thing(Kind::Instance, "sessions"))]
 fn thing_no_row_places_over_several_machines_is_refused_by_name(#[case] apps: &str, #[case] fields: &str, #[case] subject: fn() -> Result<Subject, Refusal>) -> Outcome {
-    assert_planned_refuses(&document("", apps, &format!("{TWO}{fields}")), &[unhonored(subject()?, Field::Place, By::Several)], "decision 623");
+    assert_planned_refuses(&document("", apps, &format!("{TWO}{fields}")), &[unhonored(subject()?, Field::Place, By::Several)], "a thing no row places over several machines, refused by name");
     Ok(())
 }
 
@@ -229,7 +229,7 @@ fn place_row_of_copies_of_a_thing_other_than_a_process_is_refused_by_name(#[case
 #[case::instance("", r#","instances":[{"part":"cache","id":"instance:sessions"}]"#, || Ok(vec![thing(Kind::Instance, "sessions")?]))]
 fn thing_an_environment_of_no_machine_would_place_is_refused_by_name(#[case] apps: &str, #[case] fields: &str, #[case] subjects: fn() -> Result<Vec<Subject>, Refusal>) -> Outcome {
     let want = subjects()?.into_iter().map(|subject| unhonored(subject, Field::Machines, By::NoMachine)).collect::<Vec<_>>();
-    assert_planned_refuses(&document("", apps, fields), &want, "decision 166");
+    assert_planned_refuses(&document("", apps, fields), &want, "each thing an environment of no machine would place, refused by name");
     Ok(())
 }
 
@@ -239,7 +239,7 @@ fn derived_instance_of_no_machine_is_refused_by_its_requests_and_a_vendors_needs
     let text = document("", &apps, "");
     let db = request("portfolio", "db")?;
     let want = [unhonored(db, Field::Machines, By::NoMachine), unhonored(Subject::Process(process("portfolio", "work")?), Field::Machines, By::NoMachine)];
-    assert_planned_refuses(&text, &want, "decision 166");
+    assert_planned_refuses(&text, &want, "the database request and the process of no machine, refused by name, and the bucket a vendor serves left alone");
     Ok(())
 }
 
@@ -294,7 +294,7 @@ fn routed_process_on_two_machines_runs_a_replica_on_each() -> Outcome {
     let rows = r#","place":[{"thing":{"app":"app:portfolio","process":"web"},"on":["machine:web","machine:box"],"replicas":2}]"#;
     let text = document(ZONE, &portfolio(r#","processes":{"web":{"port":3000}}"#), &format!("{TWO}{rows}"));
     let runs = planned(&text)?.map(|placed| placed.into_values().flat_map(|placement| placement.processes).map(|run| run.on).collect::<Vec<_>>());
-    assert_eq!(runs, Ok(vec![spread(&[("box", 1), ("web", 1)])?]), "decision 635: no refusal of a routed process on two machines");
+    assert_eq!(runs, Ok(vec![spread(&[("box", 1), ("web", 1)])?]), "no refusal of a routed process on two machines");
     Ok(())
 }
 
@@ -570,7 +570,7 @@ fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
         ),
         (Category::KeyValue, vec![Share { owner: owner("sessions")?, kind: ShareKind::Prefix }], on_web(Member::Valkey)?),
     ];
-    assert_eq!(held, Ok(want), "decisions 568 and 572: Valkey for the `kv()`, PostgreSQL for the `stream()`");
+    assert_eq!(held, Ok(want), "Valkey for the `kv()`, PostgreSQL for the `stream()`");
     Ok(())
 }
 
@@ -587,7 +587,7 @@ fn second_instance_holds_the_share_of_the_app_it_serves() -> Outcome {
         Instance { category: Category::RelationalDatabase, shares: vec![database("portfolio")?], placed: Placed { id: None, form: on_web()? } },
         Instance { category: Category::RelationalDatabase, shares: vec![database("resize")?], placed: Placed { id: Some(Id { name: Name::try_new("own")? }), form: on_web()? } },
     ];
-    assert_eq!(placed, Ok(want), "decisions 153 and 154");
+    assert_eq!(placed, Ok(want), "the derived instance holds `portfolio`'s share, and `own` the share of the app it serves");
     Ok(())
 }
 
@@ -598,7 +598,7 @@ fn instance_serving_a_named_queue_is_refused() -> Outcome {
         &portfolio(r#","needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#),
         &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:main"}},{{"part":"postgres","id":"instance:jobs","serves":[{{"queue":{{"name":"uploads"}}}}]}}]"#),
     );
-    assert_planned_refuses(&text, &[unhonored(thing(Kind::Instance, "jobs")?, Field::Serves, By::Homed)], "decisions 153 and 559");
+    assert_planned_refuses(&text, &[unhonored(thing(Kind::Instance, "jobs")?, Field::Serves, By::Homed)], "an instance serving a named queue, refused by its `serves`");
     Ok(())
 }
 
@@ -629,7 +629,7 @@ fn share_two_instances_take_alike_is_refused_by_both() -> Outcome {
     let text = passing(r#"{"part":"postgres","id":"instance:one","serves":["app:portfolio"]},{"part":"postgres","id":"instance:two","serves":["app:portfolio"]}"#);
     let db = Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? };
     let both = nebts![thing(Kind::Instance, "one")?, thing(Kind::Instance, "two")?];
-    assert_planned_refuses(&text, &[Refusal::Duplicate { subject: Subject::Owner(db), by: both }], "decision 153");
+    assert_planned_refuses(&text, &[Refusal::Duplicate { subject: Subject::Owner(db), by: both }], "one share two instances take alike, refused by both");
     Ok(())
 }
 
@@ -687,6 +687,6 @@ fn cluster_is_refused_beside_its_requests_and_its_daemons() -> Outcome {
         unhonored(db, Field::Extension("timescaledb".to_owned()), By::Postgres),
         unhonored(thing(Kind::Daemon, "sync")?, Field::Start, By::Supervisor(Supervisor::Systemd)),
     ];
-    assert_planned_refuses(&text, &want, "decisions 37 and 156");
+    assert_planned_refuses(&text, &want, "`cluster` scheduling refused beside an extension its form lacks and a daemon its supervisor cannot start");
     Ok(())
 }

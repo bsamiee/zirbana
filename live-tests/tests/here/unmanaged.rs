@@ -39,7 +39,7 @@ async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Resu
     let searched = found(On::Here, &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?).await.map_err(io::Error::other);
     fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o755)).await?;
     let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd").display().to_string()), ((Scope::System, "syncd".to_owned()), at("others/syncd").display().to_string())]);
-    assert_eq!(searched?, want, "DESIGN [232], [419]: `PATH` {folders}");
+    assert_eq!(searched?, want, "`PATH` {folders}");
     Ok(())
 }
 
@@ -62,7 +62,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let units = [(format!("{timed}.service"), 0o644), (format!("{timed}.timer"), 0o644), ("zirbana.zirbana-trial-path.local.sync.service".to_owned(), 0o644)];
     let want = iter::chain(units.map(|(file, mode)| (path.join(".config/systemd/user").join(file), mode)), [(path.join(".zirbana/daemons/zirbana.zirbana-trial-path.local.sync.env"), 0o600)]);
     let written = tokio::task::spawn_blocking(listed.clone()).await.map_err(io::Error::from)??;
-    assert_eq!(written, want.collect(), "decision 239: each file at its mode, the `logs` folder made, and no staged file left");
+    assert_eq!(written, want.collect(), "each file at its mode, the `logs` folder made, and no staged file left");
     for (file, bytes) in writes.iter().flat_map(|(_, files)| files) {
         assert_eq!(&fs_err::tokio::read(file).await?, bytes, "the written bytes of {}", file.display());
     }

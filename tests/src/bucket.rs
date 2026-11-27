@@ -35,7 +35,7 @@ fn each_unit_keeps_its_state_credentials_and_lock_under_its_backend_and_its_hist
         (&tools, Unit::App(Name::try_new("api")?), Kept::History(applied), "tools/history/app/api/20261125T093007Z.age"),
     ];
     let named = rows.each_ref().map(|(backend, unit, kept, _)| object(backend, unit, *kept));
-    assert_eq!(named, rows.map(|(_, _, _, want)| want.to_owned()), "gaps 04.1 03 and 10: a unit's objects under `<backend>/<unit>/`, its history under `<backend>/history/<unit>/`");
+    assert_eq!(named, rows.map(|(_, _, _, want)| want.to_owned()), "a unit's objects under `<backend>/<unit>/`, its history under `<backend>/history/<unit>/`");
     Ok(())
 }
 
@@ -53,7 +53,7 @@ fn a_history_lists_in_the_order_its_runs_applied() -> Result<(), Failure> {
 #[test]
 fn a_lock_names_the_run_that_holds_it_as_json() -> Result<(), Failure> {
     let holder = ann()?;
-    assert_eq!(serde_json::to_string(&holder)?, LOCK.trim_end(), "gap 04.1 04: user, host, engine version, command, and start, and no expiry");
+    assert_eq!(serde_json::to_string(&holder)?, LOCK.trim_end(), "user, host, engine version, command, and start, and no expiry");
     assert_eq!(zirbana_types::read::<Holder>(LOCK.as_bytes())?, holder, "the lock read back by the run it refuses");
     Ok(())
 }
@@ -71,7 +71,7 @@ fn a_held_lock_is_refused_naming_its_unit_and_its_holder() -> Result<(), Failure
     assert_eq!(
         held.to_string(),
         "`environment/production` of backend `tools` is held since 2026-11-25T09:30:07Z by ann on ann-mac.local, running `zirbana apply production` on engine 0.7.0",
-        "gap 04.1 04: the second run names the first"
+        "the second run names the first"
     );
     Ok(())
 }
@@ -79,5 +79,5 @@ fn a_held_lock_is_refused_naming_its_unit_and_its_holder() -> Result<(), Failure
 #[test]
 fn a_bucket_that_answers_a_conditional_write_with_neither_200_nor_412_is_refused_by_name() {
     let refused = StoreError::Unlocking { bucket: "tools-state".into(), status: StatusCode::NOT_IMPLEMENTED };
-    assert_eq!(refused.to_string(), "`tools-state` answered 501 Not Implemented to a write under `If-None-Match: *`, so it holds no lock of a unit", "decision 548");
+    assert_eq!(refused.to_string(), "`tools-state` answered 501 Not Implemented to a write under `If-None-Match: *`, so it holds no lock of a unit", "the bucket and the status it answered");
 }

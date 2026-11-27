@@ -90,7 +90,7 @@ fn serve_answers_each_line_of_one_connection_as_json_rpc_two() -> io::Result<()>
     let socket = session(home.path(), "sock");
     fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
     drop(UnixListener::bind(&socket)?);
-    assert!(fs_err::exists(&socket)?, "dropping a listener leaves its socket file (decision 245)");
+    assert!(fs_err::exists(&socket)?, "dropping a listener leaves its socket file");
     let (mut serve, connection) = served(home.path())?;
     connection.set_read_timeout(Some(Duration::from_secs(5)))?;
     let (written, want): (Vec<_>, Vec<_>) = [
@@ -139,7 +139,7 @@ fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
     first.wait()?;
     let second = second?;
     let stderr = String::from_utf8_lossy(&second.stderr);
-    assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "decision 245: a second `serve` exits: {stderr}");
+    assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "a second `serve` exits: {stderr}");
     assert!(stderr.contains(&session(home.path(), "lock").display().to_string()), "stderr names the lock the first holds: {stderr}");
     Ok(())
 }
@@ -168,7 +168,7 @@ fn attach_holds_its_runners_label_until_its_input_closes() -> io::Result<()> {
     assert_eq!(
         (answer?, holding?, ExitCode::try_from(ended.status)),
         (Answer { result: Some(runner()?), ..held(0) }, true, Ok(ExitCode::Ok)),
-        "decision 246: the answer `attach` prints holds the label of this test's runner, and `attach` ends once its input closes: {}",
+        "the answer `attach` prints holds the label of this test's runner, and `attach` ends once its input closes: {}",
         String::from_utf8_lossy(&ended.stderr)
     );
     Ok(())
@@ -351,6 +351,6 @@ fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() ->
     let mut answers = ended.stdout.lines().skip(1).map(|answer| decoded::<Refused>(&answer?).map(|Refused { id, error: Fault { code } }| (id, code))).collect::<io::Result<Vec<_>>>()?;
     answers.sort_unstable();
     let expected = vec![(None, -32700), (Some(1), -32601), (Some(2), -32602), (Some(3), -32602), (Some(4), -32603), (Some(5), -32603), (Some(6), -32602)];
-    assert_eq!((answers, ExitCode::try_from(ended.status)), (expected, Ok(ExitCode::Ok)), "decision 475: {}", String::from_utf8_lossy(&ended.stderr));
+    assert_eq!((answers, ExitCode::try_from(ended.status)), (expected, Ok(ExitCode::Ok)), "{}", String::from_utf8_lossy(&ended.stderr));
     Ok(())
 }

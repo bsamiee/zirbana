@@ -36,7 +36,7 @@ fn read(output: &Output) -> (Option<i32>, String, String) { (output.status.code(
 fn exec_exits_with_its_commands_status(#[case] script: &str, #[case] status: i32) -> io::Result<()> {
     let root = folder()?;
     let (code, _, stderr) = read(&exec(root.path(), "web", script, Some("sk_test"))?);
-    assert_eq!(code, Some(status), "decision 473: its command's status, 128 and the signal's number where a signal ended it: {stderr}");
+    assert_eq!(code, Some(status), "its command's status, 128 and the signal's number where a signal ended it: {stderr}");
     Ok(())
 }
 
@@ -48,7 +48,7 @@ fn exec_sets_its_apps_settings_and_opentelemetrys_variables_and_keeps_its_caller
     assert_eq!(
         (code, stdout.as_str()),
         (Some(0), "info|sk_test|web|http/protobuf|env,host,os,process"),
-        "SHAPE 05.1 and decisions 335 and 580: the plain setting's value, the secret from the caller, the app's name, and the node app's detectors: {stderr}"
+        "the plain setting's value, the secret from the caller, the app's name, and the node app's detectors: {stderr}"
     );
     Ok(())
 }
@@ -61,7 +61,7 @@ fn exec_refuses_a_secret_its_callers_environment_lacks_by_name_and_runs_nothing(
     assert_eq!(
         (code, stdout.as_str(), stderr.contains("`ZIRBANA_STRIPE_KEY`"), fs_err::exists(&ran)?),
         (Some(status(ExitCode::Config)), "", true, false),
-        "decision 335: a missing secret refused by its variable, and no command started: {stderr}"
+        "a missing secret refused by its variable, and no command started: {stderr}"
     );
     Ok(())
 }
@@ -70,7 +70,7 @@ fn exec_refuses_a_secret_its_callers_environment_lacks_by_name_and_runs_nothing(
 fn exec_of_an_app_the_definition_lacks_names_each_app_it_holds() -> io::Result<()> {
     let root = folder()?;
     let (code, _, stderr) = read(&exec(root.path(), "ghost", "exit 0", Some("sk_test"))?);
-    assert_eq!((code, stderr.contains("`ghost`") && stderr.contains("`web`")), (Some(status(ExitCode::Usage)), true), "decision 473: `exec` takes an app of the definition: {stderr}");
+    assert_eq!((code, stderr.contains("`ghost`") && stderr.contains("`web`")), (Some(status(ExitCode::Usage)), true), "`exec` takes an app of the definition: {stderr}");
     Ok(())
 }
 
@@ -84,7 +84,7 @@ fn exec_gives_each_output_stream_a_raw_terminal_of_its_own_in_the_engines_proces
     assert_eq!(
         (code, lines.first().copied(), stderr.as_str(), groups.len(), groups.iter().all(|group| Some(group) == groups.first())),
         (Some(0), Some("terminals\n"), "apart\n", 2, true),
-        "decision 594: both streams terminals kept apart, a newline unchanged as output processing is off, and decision 473: one process group"
+        "both streams terminals kept apart, a newline unchanged as output processing is off, and one process group"
     );
     Ok(())
 }

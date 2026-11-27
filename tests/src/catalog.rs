@@ -142,12 +142,12 @@ fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest(
     let Pin::Built(Built { repositories, base, epoch: _, platforms, dockerfile }) = pin(Member::Postgres)? else { return Err("PostgreSQL's pin names its project's image".into()) };
     let digested = |digest: &str| digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
     let shapes = platforms.iter().map(|(platform, Digests { manifest, config })| (*platform, digested(manifest), digested(config), manifest != config)).collect::<Vec<_>>();
-    assert_eq!(repositories, nev!["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "decisions 482 and 509: GHCR, then Docker Hub");
-    assert_eq!(major(Member::Postgres)?.get(), 19, "DESIGN 06.7: the major its tag names");
-    assert_eq!(shapes, [("linux/amd64", true, true, true), ("linux/arm64", true, true, true)], "decision 201: both architectures, each by two digests that differ");
+    assert_eq!(repositories, nev!["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "GHCR, then Docker Hub");
+    assert_eq!(major(Member::Postgres)?.get(), 19, "the major its tag names");
+    assert_eq!(shapes, [("linux/amd64", true, true, true), ("linux/arm64", true, true, true)], "both architectures, each by two digests that differ");
     let library = "public.ecr.aws/docker/library/postgres:19@";
-    assert!(base.starts_with(library) && digested(base.trim_start_matches(library)), "decisions 443 and 524: built on the `19` tag by digest from ECR Public: {base}");
-    assert!(dockerfile.contains("FROM ${BASE}"), "decision 443: the catalog's Dockerfile, built on the pin's base");
+    assert!(base.starts_with(library) && digested(base.trim_start_matches(library)), "built on the `19` tag by digest from ECR Public: {base}");
+    assert!(dockerfile.contains("FROM ${BASE}"), "the catalog's Dockerfile, built on the pin's base");
     Ok(())
 }
 
@@ -446,7 +446,7 @@ proptest! {
     fn every_request_is_kept_within_the_limit_of_its_owners_text_and_refused_past_it(
         need in need(),
         name in "[a-z]([a-z0-9-]{0,61}[a-z0-9])?".prop_filter("a name of its rule", |name| !name.contains("--") && name != "pg"),
-        key in "[A-Za-z][A-Za-z0-9]{0,79}".prop_filter("a key every language's file spells (decision 104)", |key| Key::try_new(key.as_str()).is_ok()),
+        key in "[A-Za-z][A-Za-z0-9]{0,79}".prop_filter("a key every language's file spells", |key| Key::try_new(key.as_str()).is_ok()),
     ) {
         let limit = match &need {
             Need::Postgres(_) | Need::Stream | Need::Queue | Need::Shared(_) => Some(57),

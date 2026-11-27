@@ -6,7 +6,7 @@ use std::time::Instant;
 use rstest::rstest;
 use zirbana_planner::session::{Counts, label};
 
-#[expect(clippy::disallowed_methods, reason = "The planner takes each instant from its caller (decision 438), and these tests run no runtime")]
+#[expect(clippy::disallowed_methods, reason = "The planner takes each instant from its caller, and these tests run no runtime")]
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 const RUNNER: &str = "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c";
@@ -27,7 +27,7 @@ fn removing() -> Counts { Counts::new(after(0)).held(RUNNER).closed(RUNNER, afte
 #[case::a_reused_process_id(4242, 1_764_000_001, 4242, "c2a8d0d03b0eaf4078ea4f93e0e9c5238c47bea7cbf67ea8807f982ede439af5")]
 #[case::largest_of_each(u32::MAX, u64::MAX, u32::MAX, "ce705dd18fd286a68e9400ba1eb1c9bcc001021cc8decbf8438c186d15101b54")]
 fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[case] pid: u32, #[case] start: u64, #[case] group: u32, #[case] want: &str) {
-    assert_eq!(label(pid, start, group), want, "DESIGN [246] and [534]: `{pid}:{start}:{group}`");
+    assert_eq!(label(pid, start, group), want, "`{pid}:{start}:{group}`");
 }
 
 // --- [DUE]
@@ -90,7 +90,7 @@ fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal(#[cas
 fn labels_due_follow_the_count_of_each_its_last_close_and_its_removal(#[case] counts: Counts, #[case] read: Instant, #[case] want: &[&str]) {
     let (counts, due) = counts.due(read);
     let want = want.iter().map(|label| (*label).to_owned()).collect::<BTreeSet<_>>();
-    assert_eq!(due, want, "DESIGN [247], [436]: read {:?} after the start, counts then {counts:?}", read.duration_since(*STARTED));
+    assert_eq!(due, want, "read {:?} after the start, counts then {counts:?}", read.duration_since(*STARTED));
 }
 
 // --- [REMOVING]
@@ -102,7 +102,7 @@ fn labels_due_follow_the_count_of_each_its_last_close_and_its_removal(#[case] co
 #[case::another_labels_removal_runs(removing(), TOOLS, false)]
 #[case::closed_and_not_yet_due(Counts::new(after(0)).held(RUNNER).closed(RUNNER, after(1_000)), RUNNER, false)]
 fn hold_of_a_label_whose_removal_runs_waits_for_its_end(#[case] counts: Counts, #[case] label: &str, #[case] want: bool) {
-    assert_eq!(counts.removing(label), want, "DESIGN [437]: label {label}, counts {counts:?}");
+    assert_eq!(counts.removing(label), want, "label {label}, counts {counts:?}");
 }
 
 // --- [NEXT]
@@ -129,7 +129,7 @@ fn hold_of_a_label_whose_removal_runs_waits_for_its_end(#[case] counts: Counts, 
     Some(after(22_000))
 )]
 fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] counts: Counts, #[case] want: Option<Instant>) {
-    assert_eq!(counts.next(), want, "DESIGN [439]: counts {counts:?}, from the start {:?}", want.map(|at| at.duration_since(*STARTED)));
+    assert_eq!(counts.next(), want, "counts {counts:?}, from the start {:?}", want.map(|at| at.duration_since(*STARTED)));
 }
 
 // --- [IDLE]
@@ -157,5 +157,5 @@ fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] cou
     false
 )]
 fn process_is_idle_a_minute_after_it_holds_no_label_and_runs_no_removal(#[case] counts: Counts, #[case] read: Instant, #[case] want: bool) {
-    assert_eq!(counts.idle(read), want, "DESIGN [247]: read {:?} after the start, counts {counts:?}", read.duration_since(*STARTED));
+    assert_eq!(counts.idle(read), want, "read {:?} after the start, counts {counts:?}", read.duration_since(*STARTED));
 }

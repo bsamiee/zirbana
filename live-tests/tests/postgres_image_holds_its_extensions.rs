@@ -133,7 +133,7 @@ async fn the_image_offers_the_extensions_the_catalog_lists() -> Result<(), Error
     assert_eq!(
         (&offered - &listed, &listed - &offered),
         (BTreeSet::new(), BTreeSet::new()),
-        "decision 443: the image offers each name `postgres.extensions` lists and no other, read as (offered and unlisted, listed and not offered)"
+        "the image offers each name `postgres.extensions` lists and no other, read as (offered and unlisted, listed and not offered)"
     );
     Ok(())
 }
@@ -147,7 +147,7 @@ async fn every_listed_extension_is_created_in_one_database() -> Result<(), Error
         psql(docker, server, "extensions", &["select extname from pg_extension"]).await
     })
     .await?;
-    assert_eq!(created.lines().collect::<BTreeSet<_>>(), EXTENSIONS.lines().collect::<BTreeSet<_>>(), "decision 323: one database holds every extension `postgres.extensions` lists");
+    assert_eq!(created.lines().collect::<BTreeSet<_>>(), EXTENSIONS.lines().collect::<BTreeSet<_>>(), "one database holds every extension `postgres.extensions` lists");
     Ok(())
 }
 
@@ -161,6 +161,6 @@ async fn pgbouncer_takes_a_client_to_the_server() -> Result<(), Error> {
         }
     })
     .await?;
-    assert_eq!(answered, "5432\n", "decisions 269 and 494: a client of `PgBouncer` at 6432, by the catalog's command and files, reaches the server at 5432 with the password");
+    assert_eq!(answered, "5432\n", "a client of `PgBouncer` at 6432, by the catalog's command and files, reaches the server at 5432 with the password");
     Ok(())
 }

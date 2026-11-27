@@ -37,7 +37,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
         }),
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/local/document.json"))?, want, "the first sketch of `SHAPE.md` section 03.4");
+    assert_eq!(golden(include_str!("../fixtures/local/document.json"))?, want, "each field of `local`, as written");
     Ok(())
 }
 
@@ -76,7 +76,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
         }),
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/keep/document.json"))?, want, "the rows of the second sketch of `SHAPE.md` section 03.4, under `local`");
+    assert_eq!(golden(include_str!("../fixtures/keep/document.json"))?, want, "each `keep` row under `local`, as written");
     Ok(())
 }
 
@@ -193,7 +193,7 @@ fn probe_stating_no_time_waits_sixty_seconds(#[case] keep: &str) -> Result<(), D
         Ready::Http(HttpProbe { http: _, within }) | Ready::Tcp(TcpProbe { tcp: _, within }) | Ready::Exec(ExecProbe { exec: _, within }) => Some(*within.as_ref()),
         Ready::Notify => None,
     });
-    assert_eq!(within, Some(SignedDuration::from_mins(1)), "decision 222: a probe with no `within` waits 60 seconds, keep: {keep}");
+    assert_eq!(within, Some(SignedDuration::from_mins(1)), "a probe with no `within` waits 60 seconds, keep: {keep}");
     Ok(())
 }
 
@@ -332,7 +332,7 @@ fn daemon_command_decodes_into_its_program_and_its_arguments(#[case] command: &s
 #[case::path_from_its_own_folder("./sync")]
 #[case::program_of_no_text("")]
 fn program_neither_a_name_nor_a_path_from_the_root_is_refused(#[case] text: &str) {
-    assert_eq!(text.parse::<Program>(), Err(Refusal::Value { rule: Rule::Program, found: text.to_owned() }), "DESIGN [441]: program {text:?}");
+    assert_eq!(text.parse::<Program>(), Err(Refusal::Value { rule: Rule::Program, found: text.to_owned() }), "program {text:?}");
 }
 
 #[rstest]
@@ -358,7 +358,7 @@ fn one_identity_declared_three_times_is_refused_once() -> Result<(), Refusal> {
 fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &str, #[case] restart: Restart) -> Result<(), Refusal> {
     let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{{"restart":"{word}"}}}}]}}"#);
     let want = Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart(restart), by: By::Ephemeral };
-    assert_refusals(&with_local(&fields), checked, &[want], "DESIGN [112]: an ephemeral container never restarts");
+    assert_refusals(&with_local(&fields), checked, &[want], "an ephemeral container never restarts");
     Ok(())
 }
 
@@ -401,7 +401,7 @@ fn daemon_that_starts_after_itself_through_after_is_refused(#[case] daemons: &st
 fn bare_program_other_than_its_uploaded_files_name_is_refused(#[case] command: &str, #[case] program: &str) -> Result<(), Refusal> {
     let fields = format!(r#"{{"daemons":[{{"id":"daemon:exporter","command":{command},"binary":{{"file":"./bin/exporter"}}}}]}}"#);
     let want = Refusal::Unhonored { subject: thing(Kind::Daemon, "exporter")?, field: Field::Program(program.to_owned()), by: By::Upload };
-    assert_refusals(&with_local(&fields), checked, &[want], "DESIGN [383] and 08.3 row 01: an uploaded file keeps its name, which a bare program must equal");
+    assert_refusals(&with_local(&fields), checked, &[want], "an uploaded file keeps its name, which a bare program must equal");
     Ok(())
 }
 

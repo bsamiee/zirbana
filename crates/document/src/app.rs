@@ -109,7 +109,7 @@ pub enum Request {
     #[schemars(extend("x-zirbana" = { "builder": { "name": "receive", "module": "zirbana", "positional": ["queue"] } }))]
     Receive(Receive),
     #[schemars(description = "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a \
-        sign-in client where it\nstates one (decision 626).")]
+        sign-in client where it\nstates one.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "identity", "module": "zirbana", "positional": [] } }))]
     Identity(Identity),
 }
@@ -122,8 +122,7 @@ fn worded(schema: &mut Schema) {
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision \
-    626).")]
+#[schemars(description = "The roles an app holds at its environment's directory beside a resource server's, each stated by its field.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Identity {
     #[schemars(description = "Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and \
@@ -137,24 +136,23 @@ pub struct Identity {
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that \
-    cannot honor it\n(decision 464).")]
+    cannot honor it.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Objects {
-    #[schemars(description = "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated \
-        (decision 465).")]
+    #[schemars(description = "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.")]
     pub public: bool = false,
     #[schemars(description = "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless \
-        stated (decision 466).")]
+        stated.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub cors: Option<NEVec<Origin>> = None,
-    #[schemars(description = "Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467).")]
+    #[schemars(description = "Time in whole days after which an object, and a noncurrent version, expires: never unless stated.")]
     pub expire: Option<Days> = None,
-    #[schemars(description = "Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).")]
+    #[schemars(description = "Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated.")]
     pub versions: bool = false,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541).")]
+#[schemars(description = "How long a stream keeps an entry no group read, each send trimming by it.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Stream {
     #[schemars(description = "How long an entry no group read is kept: 7 days unless stated.")]
@@ -172,7 +170,7 @@ pub struct Queue {
     #[schemars(description = "How long finished and dead work is kept: 7 days unless stated.")]
     pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
     #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
-        request's value and prints as\nits key (decision 559): a private queue's alone, since a named queue's receiver states its own.")]
+        request's value and prints as\nits key: a private queue's alone, since a named queue's receiver states its own.")]
     #[schemars(with = "Option<String>", extend("x-zirbana" = { "key": "needs" }))]
     pub database: Option<Key> = None,
 }
@@ -200,7 +198,7 @@ impl<'de> Deserialize<'de> for Queue {
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work \
-    commits in\n(decision 559).")]
+    commits in.")]
 #[serde(deny_unknown_fields)]
 pub struct Receive {
     #[schemars(description = "The queue, as `needs` prints its value.")]
@@ -208,7 +206,7 @@ pub struct Receive {
     #[schemars(schema_with = "valued")]
     pub queue: Named,
     #[schemars(description = "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that \
-        request's value and prints as\nits key (decision 559).")]
+        request's value and prints as\nits key.")]
     #[schemars(with = "Option<String>", extend("x-zirbana" = { "key": "needs" }))]
     pub database: Option<Key> = None,
 }
@@ -251,8 +249,7 @@ pub enum Setting {
 
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits \
-    (decision 629).")]
+#[schemars(description = "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits.")]
 #[serde(deny_unknown_fields)]
 pub struct Process {
     #[schemars(description = "Arguments it runs, the first a program or a file of app code inside the built app.")]
@@ -278,7 +275,7 @@ pub struct Process {
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "How an app process is kept, as its writer departs from no probe and a stop's own defaults.\n\nIt states when a copy \
-    counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).")]
+    counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Steady {
     #[schemars(description = "When a started copy counts as ready, where none makes it ready once started.")]

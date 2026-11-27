@@ -247,7 +247,7 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
     },
     "3a838d02e625e7d0a2163400bc108b7cb79cb938bdb36c05236afef19d505330"
 )]
-#[case::trial_of_the_byte_half(
+#[case::postgres_body_of_ports_mounts_and_unicode(
     {
         let bound = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
         let mount = Mount { target: Some("/var/lib/postgresql".to_owned()), source: Some("zirbana.b.local.main".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
@@ -277,7 +277,7 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
 #[case::largest_safe_integer(ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_991), ..ContainerCreateBody::default() }, "d8edf5f6a4d3d968993e492f2cfe0433784f8bd27859c2b2d508a2a9abe16392")]
 #[case::two_to_the_fifty_third(ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_992), ..ContainerCreateBody::default() }, "15591d683df663c61fadd11eb03575353a4303d1c3ee1a4835874774ae6772ee")]
 fn create_body_hashes_to_the_digest_of_its_rfc8785_bytes(#[case] body: ContainerCreateBody, #[case] digest: &str) -> Result<(), Failure> {
-    assert_eq!(config_hash(&body)?, digest, "DESIGN [214] and [215]: body {body:?}");
+    assert_eq!(config_hash(&body)?, digest, "body {body:?}");
     Ok(())
 }
 
@@ -286,7 +286,7 @@ fn create_body_hashes_to_the_digest_of_its_rfc8785_bytes(#[case] body: Container
 #[case::below(-9_007_199_254_740_993)]
 fn hash_refuses_an_integer_past_two_to_the_fifty_third_that_a_double_changes(#[case] stop_timeout: i64) {
     let body = ContainerCreateBody { stop_timeout: Some(stop_timeout), ..ContainerCreateBody::default() };
-    assert_eq!(config_hash(&body).map_err(|error| error.classify()), Err(Category::Data), "DESIGN [214]: body {body:?}");
+    assert_eq!(config_hash(&body).map_err(|error| error.classify()), Err(Category::Data), "body {body:?}");
 }
 
 // --- [HASH_COVERS]
@@ -457,15 +457,15 @@ fn full_container_reaches_docker_as_it_states() -> Result<(), Failure> {
 #[test]
 fn backend_names_each_container_its_project_label_its_network_and_its_plan() -> Result<(), Failure> {
     let shop = wanted_of(&document("shop", r#"{"id":"container:search","image":"<image>"}"#)?, Os::Linux, DIGEST, None)?;
-    assert_eq!(shop.name, "zirbana.shop.local.search", "DESIGN [213]");
-    assert_eq!(label(&shop.body, "zirbana.project"), Some("shop.local"), "DESIGN [212]");
-    assert_eq!(shop.body.networking_config, Some(aliased("zirbana.shop.local", "search")), "DESIGN [213]: its alias on its backend's network");
-    assert_eq!(host(&shop.body).network_mode.as_deref(), Some("zirbana.shop.local"), "DESIGN [213]: `NetworkMode` names its backend's network");
+    assert_eq!(shop.name, "zirbana.shop.local.search", "`zirbana.<backend>.<environment>.<container>`");
+    assert_eq!(label(&shop.body, "zirbana.project"), Some("shop.local"), "its backend and environment");
+    assert_eq!(shop.body.networking_config, Some(aliased("zirbana.shop.local", "search")), "its alias on its backend's network");
+    assert_eq!(host(&shop.body).network_mode.as_deref(), Some("zirbana.shop.local"), "`NetworkMode` names its backend's network");
     let observed = [holding(&shop), stranger(Some("shop.local"), "zirbana.shop.local.old"), stranger(Some("tools.local"), "zirbana.tools.local.old")];
     let networks = [listed(Some("shop.local"), "zirbana.shop.local"), listed_network()];
     let want =
         Steps { prepared: vec![Change::Remove { name: "zirbana.shop.local.old".to_owned() }], wanted: vec![Change::Unchanged { name: "zirbana.shop.local.search".to_owned() }], ..Steps::default() };
-    assert_eq!(planned(&project(&Name::try_new("shop")?), slice::from_ref(&shop), &[], &observed, &networks, &[], &[]), Ok(want), "DESIGN [219]: `shop` plans `shop.local` and leaves `tools.local`");
+    assert_eq!(planned(&project(&Name::try_new("shop")?), slice::from_ref(&shop), &[], &observed, &networks, &[], &[]), Ok(want), "`shop` plans `shop.local` and leaves `tools.local`");
     Ok(())
 }
 
@@ -504,16 +504,16 @@ fn restart_and_attempts_reach_docker_as_its_restart_policy_and_leave_the_config_
 #[case::ephemeral(r#","lifetime":"ephemeral""#, "ephemeral")]
 fn every_container_carries_its_lifetime_and_a_stated_renewal_as_labels(#[case] fields: &str, #[case] lifetime: &str, #[case(opt)] renew: Option<&str>) -> Result<(), Failure> {
     let wanted = search(fields, Os::Linux)?;
-    assert_eq!(label(&wanted.body, "zirbana.lifetime"), Some(lifetime), "DESIGN [380]: the lifetime's word, fields: {fields}");
-    assert_eq!(label(&wanted.body, "zirbana.renew"), renew, "DESIGN [212] and [380]: fields: {fields}");
+    assert_eq!(label(&wanted.body, "zirbana.lifetime"), Some(lifetime), "the lifetime's word, fields: {fields}");
+    assert_eq!(label(&wanted.body, "zirbana.renew"), renew, "fields: {fields}");
     Ok(())
 }
 
 #[test]
 fn ephemeral_container_is_removed_at_its_stop_and_never_restarted() -> Result<(), Failure> {
     let host = host(&search(r#","lifetime":"ephemeral""#, Os::Linux)?.body);
-    assert_eq!(host.auto_remove, Some(true), "DESIGN 11: Docker's `AutoRemove`");
-    assert_eq!(host.restart_policy, Some(policy(RestartPolicyNameEnum::NO, 0)), "DESIGN [112], 08.2[02], and [392]: `'never'` is `no`, the one policy `AutoRemove` admits");
+    assert_eq!(host.auto_remove, Some(true), "Docker's `AutoRemove`");
+    assert_eq!(host.restart_policy, Some(policy(RestartPolicyNameEnum::NO, 0)), "`'never'` is `no`, the one policy `AutoRemove` admits");
     Ok(())
 }
 
@@ -574,7 +574,7 @@ fn network_of_local_is_a_bridge_labelled_by_its_project_alone(#[case] backend: N
 #[test]
 fn container_docker_lacks_is_created() -> Result<(), Failure> {
     let search = search("", Os::Linux)?;
-    assert_eq!(steps(slice::from_ref(&search), &[], &[listed_network()])?, created(&search), "DESIGN [217] and [218]: a wanted container with no observed one, and the image it runs");
+    assert_eq!(steps(slice::from_ref(&search), &[], &[listed_network()])?, created(&search), "a wanted container with no observed one, and the image it runs");
     Ok(())
 }
 
@@ -775,7 +775,7 @@ fn every_wanted_name_held_outside_its_project_is_named_whichever_name_of_its_hol
     let refused = planned(&project(&Name::try_new("tools")?), &wanted, &[], &[], &[], &listed, &[]);
     assert_eq!(refused, Err(want), "`search` and `cache` held, `indexer` listed");
     let words = "the name `zirbana.tools.local.search` is held by the container `ab23456789ab`, which the engine did not make: remove or rename it, and run again";
-    assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "DESIGN [435]: the name, its holder, and what a person does");
+    assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "the name, its holder, and what a person does");
     Ok(())
 }
 
@@ -787,7 +787,7 @@ fn wanted_name_held_by_an_object_docker_gives_no_id_still_fails_the_plan() -> Re
     let want = nev![HeldError { name: SEARCH.to_owned(), holder: Holder::Container(None) }, HeldError { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(None) }];
     assert_eq!(refused, Err(want), "`search` and the network held by objects with no id");
     let words = "the name `zirbana.tools.local.search` is held by a container Docker gives no id, which the engine did not make: remove or rename it, and run again";
-    assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "DESIGN [435]: the name and what a person does");
+    assert_eq!(refused.err().map(|held| held.first().to_string()).as_deref(), Some(words), "the name and what a person does");
     Ok(())
 }
 
@@ -851,7 +851,7 @@ fn container_starts_once_created_where_its_start_is_boot(#[case] fields: &str, #
 #[case::at_a_year_start(EXPIRING, NEW_YEAR, "2027-01-01T00:00:00Z")]
 #[case::renewed_by_activity(r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":"activity"}}}"#, NOV_26, "2026-11-26T10:00:00Z")]
 fn expiring_container_carries_its_deadline_as_an_rfc3339_label_in_utc(#[case] stated: &str, #[case] deadline: Timestamp, #[case] want: &str) -> Result<(), Failure> {
-    assert_eq!(label(&dated(stated, Some(deadline))?.body, "zirbana.deadline"), Some(want), "DESIGN [212], [226]: container {stated}, deadline {}", deadline.as_second());
+    assert_eq!(label(&dated(stated, Some(deadline))?.body, "zirbana.deadline"), Some(want), "container {stated}, deadline {}", deadline.as_second());
     Ok(())
 }
 
@@ -860,22 +860,22 @@ fn expiring_container_carries_its_deadline_as_an_rfc3339_label_in_utc(#[case] st
 #[case::not_renewed(r#"{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"1h 30m"}}}"#, None)]
 fn renewed_container_carries_its_time_as_a_label(#[case] stated: &str, #[case] want: Option<&str>) -> Result<(), Failure> {
     let wanted = dated(stated, Some(NOV_26))?;
-    assert_eq!(label(&wanted.body, "zirbana.time"), want, "DESIGN [212]: container {stated}");
+    assert_eq!(label(&wanted.body, "zirbana.time"), want, "container {stated}");
     Ok(())
 }
 
 #[test]
 fn deadline_sits_in_a_label_outside_the_create_body_and_its_config_hash() -> Result<(), Failure> {
     let (first, second) = (dated(EXPIRING, Some(NOV_26))?, dated(EXPIRING, Some(NEW_YEAR))?);
-    assert_eq!([&first, &second].map(|wanted| label(&wanted.body, "zirbana.config-hash")), [Some(BARE_LINUX_HASH); 2], "DESIGN [214]");
-    assert_eq!(ContainerCreateBody { labels: None, ..first.body }, ContainerCreateBody { labels: None, ..second.body }, "DESIGN [214]: every field but labels");
+    assert_eq!([&first, &second].map(|wanted| label(&wanted.body, "zirbana.config-hash")), [Some(BARE_LINUX_HASH); 2], "one config hash for both deadlines");
+    assert_eq!(ContainerCreateBody { labels: None, ..first.body }, ContainerCreateBody { labels: None, ..second.body }, "every field but labels");
     Ok(())
 }
 
 #[test]
 fn held_container_whose_deadline_label_alone_differs_is_left_as_it_is() -> Result<(), Failure> {
     let (held, wanted) = (holding(&dated(EXPIRING, Some(NOV_26))?), dated(EXPIRING, Some(NEW_YEAR))?);
-    assert_eq!(steps(&[wanted], &[held], &[listed_network()])?, kept(), "DESIGN [218]");
+    assert_eq!(steps(&[wanted], &[held], &[listed_network()])?, kept(), "a deadline label alone changes nothing");
     Ok(())
 }
 
@@ -886,7 +886,7 @@ fn held_container_whose_time_changed_is_recreated_where_renew_is_stated(#[case] 
     let stated = |time: &str| format!(r#"{{"id":"container:search","image":"<image>","lifetime":{{"expiring":{{"time":"{time}"{renew}}}}}}}"#);
     let held = holding(&dated(&stated("1d"), Some(NOV_26))?);
     let deadline = carried_of(&stated("2d"), slice::from_ref(&held), "2026-11-25T12:00:00Z".parse()?)?;
-    assert_eq!(deadline, Some(NOV_26), "DESIGN [226]: the held deadline carried, renew `{renew}`");
+    assert_eq!(deadline, Some(NOV_26), "the held deadline carried, renew `{renew}`");
     let wanted = dated(&stated("2d"), deadline)?;
     assert_eq!(steps(slice::from_ref(&wanted), &[held], &[listed_network()])?, planned(&wanted), "time 1d held, 2d wanted, renew `{renew}`");
     Ok(())
@@ -942,7 +942,7 @@ fn deadline_a_container_carries_is_its_held_label_or_its_creation_plus_its_time(
 fn deadline_past_the_last_instant_fails() -> Result<(), Failure> {
     let now = Timestamp::MAX.checked_sub(1.hour())?;
     let refused = carried(&Name::try_new("tools")?, &resolved_of(&document("tools", EXPIRING)?, Os::Linux)?, &[], now);
-    assert!(refused.as_ref().is_err_and(jiff::Error::is_range), "DESIGN [226]: jiff refuses two days after {now} as out of its range: {refused:?}");
+    assert!(refused.as_ref().is_err_and(jiff::Error::is_range), "jiff refuses two days after {now} as out of its range: {refused:?}");
     Ok(())
 }
 
@@ -951,8 +951,8 @@ fn recreate_of_an_expiring_container_carries_the_deadline_of_the_one_it_replaces
     let held = holding(&dated(EXPIRING, Some(NOV_26))?);
     let changed = r#"{"id":"container:search","image":"<image>","command":["search","--serve"],"lifetime":{"expiring":{"time":"2d"}}}"#;
     let recreated = dated(changed, carried_of(changed, slice::from_ref(&held), "2026-11-25T12:00:00Z".parse()?)?)?;
-    assert_eq!(label(&recreated.body, "zirbana.deadline"), Some("2026-11-26T10:00:00Z"), "DESIGN [226]: a command changed on 2026-11-25 at noon");
-    assert_eq!(steps(slice::from_ref(&recreated), &[held], &[listed_network()])?, remade(&recreated), "DESIGN [218]: the command changed");
+    assert_eq!(label(&recreated.body, "zirbana.deadline"), Some("2026-11-26T10:00:00Z"), "a command changed on 2026-11-25 at noon");
+    assert_eq!(steps(slice::from_ref(&recreated), &[held], &[listed_network()])?, remade(&recreated), "the command changed");
     Ok(())
 }
 

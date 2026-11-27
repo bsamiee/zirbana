@@ -207,6 +207,6 @@ async fn a_second_writer_of_a_held_lock_is_refused(#[case] vendor: Vendor, #[cas
     cleaned?;
     let took = format!("`{}` answered under `{prefix}` in {:.1} s\n", store.0.name(), began.elapsed().as_secs_f64());
     tokio::io::stdout().write_all(took.as_bytes()).await?;
-    assert_eq!(got, want, "R2 evaluates `If-None-Match` and `If-Match` atomically and answers 412 (`plan-07-bucket` row 37), B2 answers 501 to either (`plan-07-vendors` row 4)");
+    assert_eq!(got, want, "R2 evaluates `If-None-Match` and `If-Match` atomically and answers 412, and B2 answers 501 to either");
     Ok(())
 }

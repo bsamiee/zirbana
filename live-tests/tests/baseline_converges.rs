@@ -91,18 +91,18 @@ async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Un
         Ok(changed(on, Os::Linux, home, &planned.timer).await?)
     };
     let first = install().await?;
-    assert_eq!(first, Install { version: VERSION.to_owned(), differs: true, timer: change(&name, Act::Load(wanted.clone())) }, "decision 488: a first plan writes the copy and loads the timer");
+    assert_eq!(first, Install { version: VERSION.to_owned(), differs: true, timer: change(&name, Act::Load(wanted.clone())) }, "a first plan writes the copy and loads the timer");
     installing(&first).await?;
-    assert_eq!(printed(machine, &format!("stat -c '%a %U' {}", copy.display())).await?, "755 root", "decision 488: the copy is written at mode 0755, owned by root");
+    assert_eq!(printed(machine, &format!("stat -c '%a %U' {}", copy.display())).await?, "755 root", "the copy is written at mode 0755, owned by root");
     let states = [printed(machine, &format!("systemctl is-enabled {name}.timer")).await?, printed(machine, &format!("systemctl is-active {name}.timer")).await?];
-    assert_eq!(states, ["enabled", "active"], "decision 489: the timer is enabled and started");
+    assert_eq!(states, ["enabled", "active"], "the timer is enabled and started");
     assert_eq!(install().await?, Install { version: VERSION.to_owned(), differs: false, timer: change(&name, Act::Unchanged) }, "a second plan changes nothing");
 
     let service = folder(Os::Linux, Scope::System, home).join(format!("{name}.service"));
     printed(machine, &format!("sudo -n sed -i 's/^Nice=1$/Nice=5/' {}", service.display())).await?;
-    assert_eq!(install().await?.timer, change(&name, Act::Reload(wanted.clone())), "trial 21: a hand edit of the timer's unit is seen by the next plan");
+    assert_eq!(install().await?.timer, change(&name, Act::Reload(wanted.clone())), "a hand edit of the timer's unit is seen by the next plan");
     installing(&install().await?).await?;
-    assert_eq!(printed(machine, &format!("systemctl show --property=Nice --value {name}.service")).await?, "1", "decision 514: the reload takes the engine's bytes again");
+    assert_eq!(printed(machine, &format!("systemctl show --property=Nice --value {name}.service")).await?, "1", "the reload takes the engine's bytes again");
     assert_eq!(install().await?.timer, change(&name, Act::Unchanged), "after the reload nothing is left to change");
     Ok(())
 }
@@ -189,19 +189,19 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let bare = held(&root).await?;
     assert_eq!((bare.docker.as_deref(), bare.root, bare.grouped), (None, true, false), "the stand-in holds no Docker, and root logs in");
     let steps = baseline(&bare);
-    assert_eq!(steps.first(), Some(&Step::Docker), "DESIGN 07.1: Docker first, and root joins no group");
+    assert_eq!(steps.first(), Some(&Step::Docker), "Docker first, and root joins no group");
     assert!(!steps.contains(&Step::Group), "root reaches Docker's socket with no group: {steps:?}");
     let root = converged(root, &steps).await?;
     logged("baseline converged as root")?;
     let now = held(&root).await?;
-    assert_eq!((now.docker.as_deref(), now.git), (Some(RELEASE), true), "decision 203: Docker at the pin and Git found");
+    assert_eq!((now.docker.as_deref(), now.git), (Some(RELEASE), true), "Docker at the pin and Git found");
     assert_eq!(baseline(&now), vec![], "a second plan of the baseline as root has nothing to do");
 
     let machine = reach(&user).await?;
-    assert_eq!(baseline(&held(&machine).await?), vec![Step::Group], "DESIGN 07.1: the user joins `docker` where root's converge left nothing else");
+    assert_eq!(baseline(&held(&machine).await?), vec![Step::Group], "the user joins `docker` where root's converge left nothing else");
     let machine = converged(machine, &[Step::Group]).await?;
     let version = dialed(&machine)?.version().await?;
-    assert_eq!(version.version.as_deref(), Some(RELEASE), "DESIGN 07.1: the new connection holds the group, and reaches Docker as the user");
+    assert_eq!(version.version.as_deref(), Some(RELEASE), "the new connection holds the group, and reaches Docker as the user");
 
     installed_and_edited(&machine, Path::new(engine.as_std_path())).await?;
     let (timer, folder) = (tend(Scope::System, Path::new(ROOT)), kept(Scope::System, Path::new(ROOT), Own::Folder));
@@ -215,7 +215,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         orphan.display(),
         kept(Scope::System, Path::new(ROOT), Own::Engine { version: VERSION }).display()
     );
-    assert_eq!(printed(&machine, &left).await?.lines().collect::<Vec<_>>(), ["absent", "absent", "held"], "decisions 241, 486: what no unit names goes, the copy the timer runs stays");
+    assert_eq!(printed(&machine, &left).await?.lines().collect::<Vec<_>>(), ["absent", "absent", "held"], "what no unit names goes, the copy the timer runs stays");
     logged("the system timer's sweep ran")?;
 
     let (on, home) = (On::Machine(&machine), PathBuf::from(printed(&machine, "printf %s \"$HOME\"").await?));
@@ -250,11 +250,11 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         assert_matches!(observed_status(on, Os::Linux, scope, daemon).await?, Status::Running { pid: _ }, "{daemon} runs");
     }
     let unit = printed(&machine, &format!("cat /etc/systemd/system/{web}.service")).await?;
-    assert!(unit.contains("ExecStart=/usr/bin/python3 -m http.server --bind ::1 8765"), "decision 232: the program as the machine holds it from `/`: {unit}");
+    assert!(unit.contains("ExecStart=/usr/bin/python3 -m http.server --bind ::1 8765"), "the program as the machine holds it from `/`: {unit}");
     assert_eq!(applied(&rows).await?, plan(["Unchanged", "Unchanged"]), "a second plan changes nothing");
     printed(&machine, &format!("printf '# edited by hand\\n' | sudo -n tee -a /etc/systemd/system/{web}.service > /dev/null")).await?;
-    assert_eq!(applied(&rows).await?, plan(["Unchanged", "Reload"]), "trial 21: a hand edit of a daemon's unit is seen and reloaded");
-    assert_eq!(applied(&json!([])).await?, plan(["Remove", "Remove"]), "decision 240: units no row wants are removed");
+    assert_eq!(applied(&rows).await?, plan(["Unchanged", "Reload"]), "a hand edit of a daemon's unit is seen and reloaded");
+    assert_eq!(applied(&json!([])).await?, plan(["Remove", "Remove"]), "units no row wants are removed");
     assert_eq!(printed(&machine, &format!("ls /etc/systemd/system {}/.config/systemd/user | grep -c '^zirbana.{backend}' || true", home.display())).await?, "0", "their files are gone");
     Ok(())
 }

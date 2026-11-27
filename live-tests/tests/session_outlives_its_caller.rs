@@ -157,11 +157,11 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
     let measured = format!("objects gone {} after the kill, the session process exited {} after it, its log: ", shown(gone), shown(exited));
     assert_eq!(before, [true; 3], "the container, network, and volume held the label before the kill");
     assert_eq!(status.signal(), Some(9), "`attach` ended by the group's SIGKILL");
-    assert!(gone.is_some_and(|gone| (Duration::from_secs(10)..=Duration::from_secs(15)).contains(&gone)), "decisions 247 and 248: {measured}{log}");
-    assert!(exited.is_some_and(|exited| (Duration::from_secs(70)..=Duration::from_secs(90)).contains(&exited)), "decision 247: {measured}{log}");
-    assert_eq!(kept, [[true; 3]; 2], "decision 248: the objects of another label and of another engine's version stay");
-    assert!(unmounted, "decision 248: the container went with its anonymous volume");
-    assert!(!listening, "open row 159: the idle session process removed its socket file before it exited, so a later `attach` starts its own");
+    assert!(gone.is_some_and(|gone| (Duration::from_secs(10)..=Duration::from_secs(15)).contains(&gone)), "{measured}{log}");
+    assert!(exited.is_some_and(|exited| (Duration::from_secs(70)..=Duration::from_secs(90)).contains(&exited)), "{measured}{log}");
+    assert_eq!(kept, [[true; 3]; 2], "the objects of another label and of another engine's version stay");
+    assert!(unmounted, "the container went with its anonymous volume");
+    assert!(!listening, "the idle session process removed its socket file before it exited, so a later `attach` starts its own");
     Ok(())
 }
 
@@ -213,9 +213,9 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     let removed = cleared(&docker, NAME).await;
     let (left, tended, after, unmounted) = run?;
     removed?;
-    assert!(unmounted, "decision 252: `tend` removed the container with its anonymous volume");
+    assert!(unmounted, "`tend` removed the container with its anonymous volume");
     assert_eq!(left, [true; 3], "the killed session process removed nothing of the label it held");
     assert!(tended.status.success(), "`zirbana tend` ended with {}: {}", tended.status, String::from_utf8_lossy(&tended.stderr));
-    assert_eq!(after, [false; 3], "decision 252: `tend` removed the container, network, and volume whose engine's socket refused a connect");
+    assert_eq!(after, [false; 3], "`tend` removed the container, network, and volume whose engine's socket refused a connect");
     Ok(())
 }

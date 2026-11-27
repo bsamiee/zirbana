@@ -373,7 +373,7 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
 
 #[rstest]
 #[case::arm64(Platform::LinuxArm64, "linux/arm64")]
-#[ignore = "x64 needs an amd64 handler, which the guest registers none of (decision 516), and .NET fails under QEMU"]
+#[ignore = "x64 needs an amd64 handler, which the guest registers none of, and .NET fails under QEMU"]
 #[case::x64(Platform::LinuxX64, "linux/amd64")]
 fn through_each_package_manager_with_no_install_script_under_each_registry_size_limit_on_linux(#[case] platform: Platform, #[case] docker: &str) -> io::Result<()> {
     let (trial, tag) = (packed(platform)?, format!("zirbana-trial-linux-{}", docker.trim_start_matches("linux/")));

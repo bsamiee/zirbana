@@ -50,7 +50,7 @@ pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero
     let sockets = entries(&place.join("session")).await?.into_iter().filter_map(|(name, path, _)| Some((name.strip_suffix(".sock")?.to_owned(), path)));
     let answered = stream::iter(sockets)
         .map(async |(version, path)| {
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 252: a socket that refuses a connect or gives no answer within one second is a dead session's"))]
+            #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A socket that refuses a connect or gives no answer within one second is a dead session's"))]
             let answered = matches!(tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await, Ok(Ok(_)));
             answered.then_some(version)
         })

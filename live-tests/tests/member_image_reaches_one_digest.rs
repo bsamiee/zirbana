@@ -138,12 +138,12 @@ async fn two_builds_from_nothing_reach_the_pins_digests_of_their_platform(#[case
     }
     let (first, (media, config), second) = outcome?;
     let Digests { manifest, config: pinned_config } = pinned.platforms.get(platform).copied().ok_or_else(|| io::Error::other(format!("the pin names no image of {platform}")))?;
-    assert_eq!(first, manifest, "decision 482: a build from nothing on the pin's base under its epoch reaches its manifest digest of {platform}");
-    assert_eq!(second, first, "decision 482: a second build from nothing under the same inputs reaches the first build's digest");
+    assert_eq!(first, manifest, "a build from nothing on the pin's base under its epoch reaches its manifest digest of {platform}");
+    assert_eq!(second, first, "a second build from nothing under the same inputs reaches the first build's digest");
     assert_eq!(
         (media.as_deref(), config.as_deref()),
         (Some("application/vnd.oci.image.manifest.v1+json"), Some(pinned_config)),
-        "decision 482: one OCI manifest, whose config is the pin's config digest of {platform}"
+        "one OCI manifest, whose config is the pin's config digest of {platform}"
     );
     Ok(())
 }
@@ -174,8 +174,8 @@ async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_crea
         Daemon { platform: host.to_owned(), store: Store::Containerd, loopback: true },
         "Colima's Docker 29 runs this computer's platform on the containerd image store, pulling plain HTTP from loopback"
     );
-    assert_eq!(held, Some(wanted.digest.clone()), "decision 482: where neither repository answers, the build of the catalog's Dockerfile holds the image at its pinned digest");
-    assert_eq!(created, (Some(wanted.name.clone()), Some(wanted.name)), "decisions 214 and 482: a container created by `sha256:<digest>` names that digest as its image");
+    assert_eq!(held, Some(wanted.digest.clone()), "where neither repository answers, the build of the catalog's Dockerfile holds the image at its pinned digest");
+    assert_eq!(created, (Some(wanted.name.clone()), Some(wanted.name)), "a container created by `sha256:<digest>` names that digest as its image");
     Ok(())
 }
 
@@ -192,13 +192,13 @@ async fn a_build_that_reaches_another_digest_is_refused_naming_both() -> Result<
     unpulled(&docker, tag).await?;
     let failures = refused.err().ok_or_else(|| io::Error::other("a build at another epoch passed"))?.into_iter().collect::<Vec<_>>();
     let [DriverError::Unreproduced { built, pinned }] = &failures else {
-        return Err(io::Error::other(format!("decision 482: {} failures in place of one naming both digests", failures.len())).into());
+        return Err(io::Error::other(format!("{} failures in place of one naming both digests", failures.len())).into());
     };
-    assert_eq!((pinned, built == pinned), (&wanted.digest, false), "decision 482: the build at another epoch reaches another digest than the pinned one");
+    assert_eq!((pinned, built == pinned), (&wanted.digest, false), "the build at another epoch reaches another digest than the pinned one");
     assert_eq!(
         failures.first().map(ToString::to_string),
         Some(format!("the build reached {built}, where the catalog's pin names {}", wanted.digest)),
-        "decision 482: the refusal names the built digest and the pinned one"
+        "the refusal names the built digest and the pinned one"
     );
     Ok(())
 }
@@ -246,9 +246,9 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
     let ((index_one, index_two), held, two) = outcome?;
     swept?;
     unnetworked?;
-    assert_eq!(index_two, index_one, "decision 482: one index, pushed unchanged to two registries, holds one digest in both");
-    assert_eq!(id, wanted.digest, "decision 482: the image pushed is the pin's");
-    assert_eq!(held, [format!("{two}/{REPOSITORY}@{id}")], "decision 482: the pull passes the stopped registry and holds the image from the second at the pin's digest");
+    assert_eq!(index_two, index_one, "one index, pushed unchanged to two registries, holds one digest in both");
+    assert_eq!(id, wanted.digest, "the image pushed is the pin's");
+    assert_eq!(held, [format!("{two}/{REPOSITORY}@{id}")], "the pull passes the stopped registry and holds the image from the second at the pin's digest");
     Ok(())
 }
 
@@ -309,8 +309,8 @@ async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_an
     assert_eq!(store.0, Some(0), "Docker 29.10.0 runs its older store: {}", store.1);
     assert!(store.1.starts_with("overlay2 ") && !store.1.contains("driver-type"), "Docker 29.10.0 under `--storage-driver=overlay2` holds images in the graph driver: {}", store.1);
     assert_eq!(pull.0, Some(0), "the older store pulls the platform manifest's digest from the registry: {}", pull.1);
-    assert_eq!(named, (Some(0), format!("{}\n", graph.name)), "decision 482: the older store names the image it pulled by the pin's config digest, where the containerd store names it {id}");
-    assert_eq!(by_manifest, (Some(1), format!("Error response from daemon: No such image: {id}\n")), "decision 482: the older store finds no image by `sha256:<platform manifest digest>`");
-    assert_eq!(by_config.0, Some(0), "decision 482: the older store creates a container by the pin's `sha256:<config digest>`: {}", by_config.1);
+    assert_eq!(named, (Some(0), format!("{}\n", graph.name)), "the older store names the image it pulled by the pin's config digest, where the containerd store names it {id}");
+    assert_eq!(by_manifest, (Some(1), format!("Error response from daemon: No such image: {id}\n")), "the older store finds no image by `sha256:<platform manifest digest>`");
+    assert_eq!(by_config.0, Some(0), "the older store creates a container by the pin's `sha256:<config digest>`: {}", by_config.1);
     Ok(())
 }

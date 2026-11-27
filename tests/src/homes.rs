@@ -80,7 +80,7 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
     ];
     want.sort();
     let got = planned(&text)?.map_err(Failure::Planned)?;
-    assert_eq!(shares(got), Ok(want), "decisions 559, 560, 564, and 572");
+    assert_eq!(shares(got), Ok(want), "each database holds the work it homes and the work it sends, and names each queue it receives");
     Ok(())
 }
 
@@ -119,6 +119,6 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
     let want =
         refused.iter().map(|(app, key, limit)| Ok(Refusal::Unhonored { subject: Subject::Owner(of(app, key)?), field: Field::Name, by: By::Limit(*limit) })).collect::<Result<Vec<_>, Refusal>>()?;
     let apps = apps.iter().map(|(name, needs)| (name.as_str(), needs.as_str())).collect::<Vec<_>>();
-    assert_refusals(&document(&apps), planned, &want, "decisions 273, 283, 327, and 559");
+    assert_refusals(&document(&apps), planned, &want, "a database or role name past its limit, refused by its owner");
     Ok(())
 }

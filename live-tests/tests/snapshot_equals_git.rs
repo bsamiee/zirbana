@@ -213,8 +213,8 @@ async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] chan
     let (before, want) = (index(&folder).await?, oracle(&folder, pathspecs).await?);
     let head = git(&folder, &["rev-parse", "HEAD"]).await?;
     let taken = snapshot(folder.clone(), pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await?;
-    assert_eq!(taken.tree.to_string(), want, "decision 354: the tree of `git add -A -- {pathspecs:?}` from a copied index");
-    assert_eq!(index(&folder).await?, before, "DESIGN 09.1: the user's index is untouched");
+    assert_eq!(taken.tree.to_string(), want, "the tree of `git add -A -- {pathspecs:?}` from a copied index");
+    assert_eq!(index(&folder).await?, before, "the user's index is untouched");
     assert_ne!(want, git(&folder, &["rev-parse", "HEAD:"]).await?, "the case changed what a build reads");
     let named = git(&folder, &["rev-parse", &format!("{SNAPSHOTS}{want}")]).await?;
     let parent = git(&folder, &["rev-parse", &format!("{named}^")]).await?;
@@ -223,7 +223,7 @@ async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] chan
     assert_eq!(
         (named, parent, tree, author),
         (taken.commit.to_string(), head, want, "Trial <trial@example.com>".to_owned()),
-        "decision 358: the ref names a commit of the tree whose parent is HEAD and whose author is this computer's"
+        "the ref names a commit of the tree whose parent is HEAD and whose author is this computer's"
     );
     Ok(())
 }
@@ -254,7 +254,7 @@ async fn a_snapshot_states_head_and_each_path_it_takes_from_the_index_or_the_dis
             git(home.path(), &["log", "-1", "--format=%ct", "HEAD"]).await?,
             [("apps/web/index.js", 31), ("apps/web/new.js", 10), ("apps/web/package.json", 30), ("root.txt", 15)].map(|(path, size)| (path.to_owned(), Entered::Blob { size })).to_vec()
         ),
-        "DESIGN 09.1: a build's epoch is HEAD's committer time, and `plan` states HEAD and each file a build reads from the index or the disk with its size, the disk's over the index's, and \
+        "a build's epoch is HEAD's committer time, and `plan` states HEAD and each file a build reads from the index or the disk with its size, the disk's over the index's, and \
          no ignored file or change of the disk outside the paths"
     );
     Ok(())
@@ -275,7 +275,7 @@ async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] move
     assert_eq!(
         taken.entered.iter().map(|(path, entered)| (path.to_string(), *entered)).collect::<Vec<_>>(),
         [("apps/sub".to_owned(), Entered::Commit { id: checked_out.parse()? })],
-        "DESIGN 09.1: `plan` states a submodule a build takes at another commit by that commit, whose object the superproject does not hold"
+        "`plan` states a submodule a build takes at another commit by that commit, whose object the superproject does not hold"
     );
     Ok(())
 }
@@ -303,7 +303,7 @@ async fn a_clean_tree_names_head() -> Result<(), Failure> {
     let taken = snapshot(home.path().to_owned(), vec!["apps".to_owned()]).await?;
     let (head, tree) = (git(home.path(), &["rev-parse", "HEAD"]).await?, git(home.path(), &["rev-parse", "HEAD:"]).await?);
     let named = git(home.path(), &["rev-parse", &format!("{SNAPSHOTS}{tree}")]).await?;
-    assert_eq!((taken.tree.to_string(), taken.commit.to_string(), named), (tree, head.clone(), head), "DESIGN 09.1: a clean tree's ref points at HEAD, and a file outside every path is never read");
+    assert_eq!((taken.tree.to_string(), taken.commit.to_string(), named), (tree, head.clone(), head), "a clean tree's ref points at HEAD, and a file outside every path is never read");
     Ok(())
 }
 
@@ -328,7 +328,7 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
     git(home.path(), &["clone", "-q", "--no-local", "--depth", "1", "origin.git", "ci"]).await?;
     let clean = snapshot(ci.clone(), Vec::new()).await?;
     assert_eq!(git(&ci, &["rev-parse", "--is-shallow-repository"]).await?, "true", "the CI clone is shallow");
-    assert_eq!(work.tree, clean.tree, "trial 27: uncommitted work on a laptop and that work committed in a shallow clone give one tree id");
+    assert_eq!(work.tree, clean.tree, "uncommitted work on a laptop and that work committed in a shallow clone give one tree id");
     assert_eq!(clean.commit.to_string(), git(&ci, &["rev-parse", "HEAD"]).await?, "a clean clone's snapshot is its HEAD");
     Ok(())
 }
@@ -350,17 +350,17 @@ async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_f
     let limited = snapshot(home.path().to_owned(), PATHS.map(str::to_owned).to_vec()).await?;
     let (limited_time, started) = (started.elapsed(), Instant::now());
     let full = snapshot(home.path().to_owned(), Vec::new()).await?;
-    let took = format!("trial 31 over {FILES} files: limited to {} in {:.3} s, whole in {:.3} s\n", PATHS.join(", "), limited_time.as_secs_f64(), started.elapsed().as_secs_f64());
+    let took = format!("a snapshot over {FILES} files: limited to {} in {:.3} s, whole in {:.3} s\n", PATHS.join(", "), limited_time.as_secs_f64(), started.elapsed().as_secs_f64());
     tokio::io::stdout().write_all(took.as_bytes()).await?;
     for path in PATHS {
         let (one, other) = (git(home.path(), &["rev-parse", &format!("{}:{path}", limited.tree)]).await?, git(home.path(), &["rev-parse", &format!("{}:{path}", full.tree)]).await?);
-        assert_eq!(one, other, "trial 31: `{path}` holds one id in the limited and the whole snapshot");
+        assert_eq!(one, other, "`{path}` holds one id in the limited and the whole snapshot");
     }
     let outside = git(home.path(), &["ls-tree", "--name-only", &limited.tree.to_string(), "notes"]).await?;
     assert_eq!(
         (outside.as_str(), git(home.path(), &["ls-tree", "--name-only", &full.tree.to_string(), "notes"]).await?.as_str()),
         ("", "notes"),
-        "DESIGN 09.1: a file outside every app's paths enters the whole snapshot alone"
+        "a file outside every app's paths enters the whole snapshot alone"
     );
     Ok(())
 }
@@ -408,7 +408,7 @@ async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl Asy
     committed(&folder).await?;
     changed(&folder).await?;
     let refused = snapshot(folder.clone(), vec!["apps".to_owned()]).await;
-    assert_matches!(refused, Err(Unsnapped::Refused { path, reason: refusal }) if path == named && refusal == reason, "DESIGN 09.1: `{named}` is refused as {reason:?}");
+    assert_matches!(refused, Err(Unsnapped::Refused { path, reason: refusal }) if path == named && refusal == reason, "`{named}` is refused as {reason:?}");
     Ok(())
 }
 
@@ -453,7 +453,7 @@ async fn one_repository_keeps_one_port_across_commands_and_two_at_once_share_it(
     assert_eq!(
         (again.port, beside.port, listed),
         (first, first, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
-        "decision 578: a later command serves the repository on its first port, and a second command at once serves it there beside it"
+        "a later command serves the repository on its first port, and a second command at once serves it there beside it"
     );
     Ok(())
 }

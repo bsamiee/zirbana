@@ -66,24 +66,24 @@ async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its
     let path = home.folder.path();
     let rows = json!([{ "id": "daemon:sleeper", "command": ["/bin/sleep", "600"] }]);
     let (file, files) = one(path, BACKEND, &rows)?;
-    assert_eq!(file, path.join(format!("Library/LaunchAgents/{LABEL}.plist")), "DESIGN 08.3[03]: a login daemon's list sits in the user's agents");
+    assert_eq!(file, path.join(format!("Library/LaunchAgents/{LABEL}.plist")), "a login daemon's list sits in the user's agents");
     assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files.clone()))], "a first plan loads the job");
     let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
-    assert_eq!(fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777, 0o600, "decision 239: the property list is written at mode 0600");
+    assert_eq!(fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777, 0o600, "the property list is written at mode 0600");
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a second plan of the same document changes nothing");
 
     fs_err::tokio::write(&file, b"<edited by hand>").await?;
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "decision 235: a hand edit is seen by its bytes and reloaded");
+    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "a hand edit is seen by its bytes and reloaded");
     let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
     assert_ne!(reloaded, running, "the reloaded job runs as a process of its own");
     assert_eq!(fs_err::tokio::read(&file).await?, files.get(&file).cloned().unwrap_or_default(), "the reload wrote the wanted bytes back");
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "the reloaded job is as wanted");
-    assert_eq!(overridden(LABEL).await?, None, "open row [161]: neither the load nor the reload of a label never disabled writes an entry of the database");
+    assert_eq!(overridden(LABEL).await?, None, "neither the load nor the reload of a label never disabled writes an entry of the database");
 
     let removal = change(LABEL, Act::Remove(files.keys().cloned().collect()));
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![removal], "decision 240: a job no row wants is removed with its file");
+    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![removal], "a job no row wants is removed with its file");
     assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
     assert!(!fs_err::tokio::try_exists(&file).await?, "the removed job's file is gone");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
@@ -98,7 +98,7 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     let path = home.folder.path();
     let rows = json!([{ "id": "daemon:idler", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]);
     let (file, files) = one(path, BACKEND, &rows)?;
-    assert_eq!(file, path.join(format!(".zirbana/daemons/{LABEL}.plist")), "DESIGN 08.2[01]: a manual daemon's list sits where no domain loads it");
+    assert_eq!(file, path.join(format!(".zirbana/daemons/{LABEL}.plist")), "a manual daemon's list sits where no domain loads it");
     let domain = domain().await?;
     assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
 
@@ -115,10 +115,10 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     assert!(started.success(), "a person starts the manual job from its list: {started}");
     let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
     fs_err::tokio::write(&file, b"<edited by hand>").await?;
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "decision 405: a started manual job is reloaded");
+    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Reload(files.clone()))], "a started manual job is reloaded");
     let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
     assert_ne!(reloaded, running, "the reloaded manual job runs as a process of its own");
-    assert_eq!(overridden(LABEL).await?, None, "decision 405: neither the write nor the reload enables or disables the manual job");
+    assert_eq!(overridden(LABEL).await?, None, "neither the write nor the reload enables or disables the manual job");
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove(files.keys().cloned().collect()))], "its row's removal removes its file");
     assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");
@@ -138,8 +138,8 @@ async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files))], "a first plan loads the job");
     assert_matches!(settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded job runs");
     fs_err::tokio::remove_file(&file).await?;
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "decision 431: a listed job no file holds is removed");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "decision 431: the removal boots out its job");
+    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "a listed job no file holds is removed");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removal boots out its job");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
 }
@@ -164,7 +164,7 @@ async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_remov
     assert_eq!(
         (fs_err::tokio::read(&copy).await?, fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777),
         (b"#!/bin/sh\nexec /bin/sleep 600\n".to_vec(), 0o755),
-        "decision 241: the copy holds the source's bytes at mode 0755"
+        "the copy holds the source's bytes at mode 0755"
     );
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a copy that holds its source's bytes changes nothing");
 
@@ -176,6 +176,6 @@ async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_remov
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove(files.keys().cloned().collect()))], "its row's removal removes its job");
     assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
-    assert!(!fs_err::tokio::try_exists(&folder).await?, "decision 241: the removal takes its folder of uploads with it");
+    assert!(!fs_err::tokio::try_exists(&folder).await?, "the removal takes its folder of uploads with it");
     Ok(())
 }

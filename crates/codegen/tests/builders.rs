@@ -609,7 +609,7 @@ fn builder_of_a_word_and_a_record_of_one_tag_takes_options_after_its_one_argumen
             }),
             refused.to_vec()
         ),
-        "decisions [182] and [340]: the word with no argument and no option, the record holding the name, the options, or both, typed as that record where an \
+        "the word with no argument and no option, the record holding the name, the options, or both, typed as that record where an \
          option is passed alone, and in Python each overload with its form's doc, and of the wrong calls, the argument as an option, an option by position, and an option of another type, each refused"
     );
     Ok(())
@@ -678,7 +678,7 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_tags_prints_that_word
             ]),
             refused.to_vec()
         ),
-        "decision [173]: each request builder passed uncalled, printed as the word its form is tagged by, an optional one left out where absent, and a vendor's \
+        "each request builder passed uncalled, printed as the word its form is tagged by, an optional one left out where absent, and a vendor's \
          builder taking the root's builders, and of the wrong calls, a builder of a word the field does not hold, the word as text, and the builder called, each refused"
     );
     Ok(())
@@ -737,7 +737,7 @@ fn list_takes_an_app_and_a_named_request_by_value_and_prints_each_as_its_own_fie
     assert_eq!(
         ran(runner, &description, calls, wrong)?,
         (json!([{ "serves": ["app:resize", { "queue": { "name": "uploads", "retention": "7d" } }] }, { "serves": [{ "queue": { "name": "thumbs" } }] }, {}]), refused.to_vec()),
-        "decision [153]: an app printed as its identity and a named queue as `needs` prints it, each passed by value, and of the wrong calls, \
+        "an app printed as its identity and a named queue as `needs` prints it, each passed by value, and of the wrong calls, \
          a request of another form and an app's identity as text, each refused"
     );
     Ok(())
@@ -1200,7 +1200,7 @@ fn names_follow_each_languages_spelling_while_keys_keep_their_own(#[case] runner
             ]),
             Vec::new()
         ),
-        "SHAPE.md section 07.1: each builder and parameter named as its language names one, in Python snake case with an underscore after a keyword and a key \
+        "each builder and parameter named as its language names one, in Python snake case with an underscore after a keyword and a key \
          no name spells taken as a name Python spells, by position or as a keyword, and each key printed as written"
     );
     Ok(())
@@ -1282,7 +1282,7 @@ fn builder_prints_the_key_of_the_one_setting_holding_each_value_of_a_map_below_i
             ]),
             refused.to_vec()
         ),
-        "decision [195]: the key of the one setting holding the same object, the value as passed where two keys, none, or only an equal object hold it, each \
+        "the key of the one setting holding the same object, the value as passed where two keys, none, or only an equal object hold it, each \
          app keying its own copy of one source, and a source a writer states whole typed to hold a key or a value, and of the wrong calls, a setting's key as text, where its value is wanted, refused"
     );
     Ok(())
@@ -1344,7 +1344,7 @@ fn builder_prints_the_key_of_the_one_value_of_its_map_a_field_below_another_valu
             ]),
             refused.to_vec()
         ),
-        "decision [559]: a field below a value of the map of its key role holds the key of the one value that is the same object, and the value as passed where no \
+        "a field below a value of the map of its key role holds the key of the one value that is the same object, and the value as passed where no \
          key holds it, which the document refuses at its path, and of the wrong calls, a key as text, where the value is wanted, refused"
     );
     Ok(())
@@ -1417,7 +1417,7 @@ fn builder_whose_own_record_holds_the_keyed_field_prints_its_keys_and_a_builder_
             ]),
             Vec::new()
         ),
-        "decision [195]: the nearest builder whose record holds `settings` prints the key, and the value as passed where none of its own holds it, whatever the app above holds"
+        "the nearest builder whose record holds `settings` prints the key, and the value as passed where none of its own holds it, whatever the app above holds"
     );
     Ok(())
 }
@@ -1556,8 +1556,8 @@ fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prin
             ]),
             refused.to_vec()
         ),
-        "decision [150]: the app printed with no reference, each place and route printing the reference of its row and leaving out one not passed, as SHAPE.md section 03.5 draws \
-         `place(portfolio.processes.work, box)`, one row passed to two apps carrying each app's, a container beside it printed as its identity, a row of a \
+        "the app printed with no reference, each place and route printing the reference of its row and leaving out one not passed, as \
+         `place(portfolio.processes.work, box)` draws it, one row passed to two apps carrying each app's, a container beside it printed as its identity, a row of a \
          second map passed without the first, and in Python a \
          row no app returned refused at the call, naming builder and field, and of the wrong calls, \
           a process of an app stating none refused, and in TypeScript a process its app does not declare and a row no app returned"
@@ -1660,7 +1660,7 @@ fn step_refuses_at_the_call_a_value_no_builder_of_its_kind_returned_naming_build
     assert_eq!(
         ran(runner, &description, calls, "")?,
         (Value::Array(printed), Vec::new()),
-        "SHAPE.md section 07.1: text, a record no builder returned, and a thing of another kind where a host is wanted, and text where a builder is taken \
+        "text, a record no builder returned, and a thing of another kind where a host is wanted, and text where a builder is taken \
          uncalled, each refused at the call naming its builder and field, beside a host a builder returned, printed as its identity"
     );
     Ok(())

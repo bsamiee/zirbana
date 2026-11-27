@@ -41,13 +41,13 @@ fn bare() -> Result<App, Refusal> { Ok(App { name: Name::try_new("portfolio")?, 
 
 #[test]
 fn portfolio_file_types_each_need_and_setting_and_hides_each_secret() -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(written(&portfolio()?)?, include_str!("../fixtures/portfolio/resources.ts"), "decisions [293], [297], [376], [496], [500] to [502], every category and both settings");
+    assert_eq!(written(&portfolio()?)?, include_str!("../fixtures/portfolio/resources.ts"), "every category and both settings");
     Ok(())
 }
 
 #[test]
 fn secret_setting_alone_is_sealed_over_no_open_field_with_no_port_or_word_read() -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(written(&billing()?)?, include_str!("../fixtures/resources-secret.ts"), "decisions [496] and [500]: no helper the record reads none of");
+    assert_eq!(written(&billing()?)?, include_str!("../fixtures/resources-secret.ts"), "no helper the record reads none of");
     Ok(())
 }
 
@@ -156,21 +156,21 @@ const FLAG_NEITHER_TRUE_NOR_FALSE: Refused = (
 #[case::flag_neither_true_nor_false(FLAG_NEITHER_TRUE_NOR_FALSE)]
 fn file_fails_once_naming_every_variable_unset_or_malformed(#[case] (changes, refused): Refused) -> io::Result<()> {
     let want = format!("app portfolio cannot read its resources: {}: start it with `zirbana exec portfolio -- <command>`", refused.replace(['<', '>'], "\""));
-    assert_eq!(ran("portfolio/resources.ts", &changed(changes), "found")?, want, "decision [297]: a port is a whole number from 1 to 65535, written as one");
+    assert_eq!(ran("portfolio/resources.ts", &changed(changes), "found")?, want, "a port is a whole number from 1 to 65535, written as one");
     Ok(())
 }
 
 #[test]
 fn file_reads_a_port_as_a_number_at_each_call() -> io::Result<()> {
     let read = r#"(process.env.ZIRBANA_CACHE_PORT = "1", `${typeof found.cache.port} ${found.cache.port} ${resources().cache.port}`)"#;
-    assert_eq!(ran("portfolio/resources.ts", &PORTFOLIO, read)?, "number 6380 1", "decision [297]: read from the variables as they stand at each call");
+    assert_eq!(ran("portfolio/resources.ts", &PORTFOLIO, read)?, "number 6380 1", "read from the variables as they stand at each call");
     Ok(())
 }
 
 #[test]
 fn file_reads_tls_as_a_boolean() -> io::Result<()> {
     let read = "`${typeof found.media.tls} ${found.media.tls} ${found.db.tls}`";
-    assert_eq!(ran("portfolio/resources.ts", &PORTFOLIO, read)?, "boolean true false", "decision [628]: `true` and `false` alone, read as a boolean");
+    assert_eq!(ran("portfolio/resources.ts", &PORTFOLIO, read)?, "boolean true false", "`true` and `false` alone, read as a boolean");
     Ok(())
 }
 
@@ -189,14 +189,14 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -> io::R
         r#""uploads":{"store":"postgres","name":"uploads","tls":false,"url":"<hidden>"},"apiUrl":"https://api.example.com","logLevel":"warn","stripeKey":"<hidden>"} "#,
         "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db hush-files sk_test_hush",
     ];
-    assert_eq!(found, want.concat(), "decisions [500] and [628]: each password, URL, secret key, and secret setting, and no other value");
+    assert_eq!(found, want.concat(), "each password, URL, secret key, and secret setting, and no other value");
     Ok(())
 }
 
 #[test]
 fn record_printed_by_inspect_shows_each_secret_as_a_getter() -> io::Result<()> {
     let printed = ran("portfolio/resources.ts", &PORTFOLIO, "inspect(found, { depth: null })")?;
-    assert!(!printed.contains("hush"), "decision [500]: Node's default text form of a record shows no secret: {printed}");
+    assert!(!printed.contains("hush"), "Node's default text form of a record shows no secret: {printed}");
     assert!(printed.contains("password: [Getter]") && printed.contains("bucket: 'portfolio-files'"), "the record printed whole: {printed}");
     Ok(())
 }
@@ -205,7 +205,7 @@ fn record_printed_by_inspect_shows_each_secret_as_a_getter() -> io::Result<()> {
 fn queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
     let variables = PORTFOLIO.map(|(name, value)| (name, if name == "ZIRBANA_JOBS_STORE" { "valkey" } else { value }));
     let want = r#"app portfolio cannot read its resources: ZIRBANA_JOBS_STORE holds "valkey", not "postgres": start it with `zirbana exec portfolio -- <command>`"#;
-    assert_eq!(ran("portfolio/resources.ts", &variables, "found")?, want, "decision [376]: the member its share sits on, alone");
+    assert_eq!(ran("portfolio/resources.ts", &variables, "found")?, want, "the member its share sits on, alone");
     Ok(())
 }
 
@@ -293,7 +293,7 @@ fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
     "/repo/apps/portfolio/src"
 )]
 fn file_sits_in_the_deepest_root_of_every_config(#[case] files: &[(&str, &str)], #[case] folder: &str) -> Result<(), CodegenError> {
-    assert_eq!(placed(files)?, Path::new(folder).join("zirbana/resources.ts"), "decision [344], open row [119], each folder as `tsc --showConfig` of TypeScript 7.1 gives it");
+    assert_eq!(placed(files)?, Path::new(folder).join("zirbana/resources.ts"), "each folder as `tsc --showConfig` of TypeScript 7.1 gives it");
     Ok(())
 }
 
@@ -303,7 +303,7 @@ fn folder_written_through_another_is_read_as_its_normal_form() -> Result<(), Cod
     let placed = path(Path::new("/repo/x/../apps/portfolio"), ["tsconfig.json"], |file| {
         (file == config).then(|| r#"{ "compilerOptions": { "rootDir": "./src" } }"#.to_owned()).ok_or_else(|| io::ErrorKind::NotFound.into())
     })?;
-    assert_eq!(placed, Path::new("/repo/apps/portfolio/src/zirbana/resources.ts"), "decision [344]: a folder holds a root by its components, as `tsc` resolves each path");
+    assert_eq!(placed, Path::new("/repo/apps/portfolio/src/zirbana/resources.ts"), "a folder holds a root by its components, as `tsc` resolves each path");
     Ok(())
 }
 
@@ -372,7 +372,7 @@ fn configs_extending_each_other_are_refused_at_the_first_read_twice() {
 #[case::secret_setting_alone(billing(), "Billing", include_str!("../fixtures/resources-secret.g.cs"))]
 #[case::no_need_or_setting(bare(), "Portfolio", include_str!("../fixtures/app/Zirbana.g.cs"))]
 fn csharp_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] namespace: &str, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(csharp::written(&app?, namespace)?, golden, "decisions [295], [297], [376], [498], and [500] to [502], in namespace `{namespace}`");
+    assert_eq!(csharp::written(&app?, namespace)?, golden, "in namespace `{namespace}`");
     Ok(())
 }
 
@@ -387,7 +387,7 @@ fn csharp_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[ca
 #[case::letter_outside_ascii("é-api", "é_api")]
 fn csharp_file_sits_beside_its_project_in_the_namespace_dotnet_new_writes(#[case] name: &str, #[case] namespace: &str) {
     let placed = csharp::placed(&Path::new("apps/api").join(format!("{name}.csproj")));
-    assert_eq!(placed, Some((PathBuf::from("apps/api/zirbana/Zirbana.g.cs"), namespace.to_owned())), "decisions [295] and [346], project `{name}.csproj`");
+    assert_eq!(placed, Some((PathBuf::from("apps/api/zirbana/Zirbana.g.cs"), namespace.to_owned())), "project `{name}.csproj`");
 }
 
 #[rstest]
@@ -398,7 +398,7 @@ fn csharp_file_sits_beside_its_project_in_the_namespace_dotnet_new_writes(#[case
 #[case::parent_folder("apps/..")]
 #[case::extension_alone("apps/.csproj")]
 fn csharp_file_has_no_place_beside_a_project_of_another_language_or_none(#[case] project: &str) {
-    assert_eq!(csharp::placed(Path::new(project)), None, "decision [346]: the SDK's glob of `*.cs` compiles in a C# project alone");
+    assert_eq!(csharp::placed(Path::new(project)), None, "the SDK's glob of `*.cs` compiles in a C# project alone");
 }
 
 // --- [RUST]
@@ -407,7 +407,7 @@ fn csharp_file_has_no_place_beside_a_project_of_another_language_or_none(#[case]
 #[case::every_category_and_setting(portfolio(), include_str!("../fixtures/portfolio/backend/mod.rs"))]
 #[case::no_need_or_setting(bare(), include_str!("../fixtures/app/backend/mod.rs"))]
 fn rust_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(zirbana_codegen::rust::written(&app?)?, golden, "decisions [296], [297], [376], [495], and [499] to [503]");
+    assert_eq!(zirbana_codegen::rust::written(&app?)?, golden, "the Rust file of each app");
     Ok(())
 }
 
@@ -459,9 +459,9 @@ fn rust_record_read_from_a_lookup_holds_each_value_by_its_property() -> Result<(
         "postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db",
         true,
     );
-    assert_eq!(read, want, "decisions [503] and [628]: each value by its property's name, each secret as the plain text it is (decision [500])");
+    assert_eq!(read, want, "each value by its property's name, each secret as the plain text it is");
     let files = backend::ObjectStorage::read(lookup(&VALUES))?;
-    assert!(files.force_path_style, "decision [502]: path-style addressing, a literal of the file");
+    assert!(files.force_path_style, "path-style addressing, a literal of the file");
     Ok(())
 }
 
@@ -491,7 +491,7 @@ fn rust_record_printed_by_debug_shows_no_password_url_key_or_secret() -> Result<
         r#"sessions: KeyValue { host: "127.0.0.1", port: 5432, user: "portfolio_db", prefix: "portfolio.cache:", tls: true, .. }, "#,
         r#"uploads: Queue { store: Postgres, name: "portfolio_jobs", tls: true, .. }, api_url: "https://api.example.com", log_level: "warn", .. }"#,
     ];
-    assert_eq!(format!("{resources:?}"), want.concat(), "decision [500]: each record's own `Debug`, ending in `..` where it hides a field");
+    assert_eq!(format!("{resources:?}"), want.concat(), "each record's own `Debug`, ending in `..` where it hides a field");
     Ok(())
 }
 
@@ -507,7 +507,7 @@ fn rust_record_read_refuses_a_port_unset_or_malformed(#[case] port: Option<&str>
     let values = [("HOST", "127.0.0.1"), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380"), ("TLS", "false")];
     let values = core::iter::chain(values, port.map(|port| ("PORT", port))).collect::<Vec<_>>();
     let want = format!("app portfolio cannot read its resources: {fault}: start it with `zirbana exec portfolio -- <command>`");
-    assert_matches!(backend::Cache::read(lookup(&values)), Err(unset) if unset.to_string() == want, "decision [297], `PORT` {port:?}");
+    assert_matches!(backend::Cache::read(lookup(&values)), Err(unset) if unset.to_string() == want, "`PORT` {port:?}");
 }
 
 #[rstest]
@@ -515,7 +515,7 @@ fn rust_record_read_refuses_a_port_unset_or_malformed(#[case] port: Option<&str>
 #[case::highest("65535", 65535)]
 fn rust_record_read_takes_a_port_at_each_end_of_its_range(#[case] port: &str, #[case] want: u16) -> Result<(), backend::Unset> {
     let values = [("HOST", "127.0.0.1"), ("PORT", port), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380"), ("TLS", "false")];
-    assert_eq!(backend::KeyValue::read(lookup(&values))?.port.get(), want, "decision [297]: 1 to 65535 inclusive");
+    assert_eq!(backend::KeyValue::read(lookup(&values))?.port.get(), want, "1 to 65535 inclusive");
     Ok(())
 }
 
@@ -528,7 +528,7 @@ fn rust_record_read_refuses_a_tls_neither_true_nor_false(#[case] tls: Option<&st
     let values = [("STORE", "postgres"), ("URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"), ("NAME", "portfolio_jobs")];
     let values = core::iter::chain(values, tls.map(|tls| ("TLS", tls))).collect::<Vec<_>>();
     let want = format!("app portfolio cannot read its resources: {fault}: start it with `zirbana exec portfolio -- <command>`");
-    assert_matches!(backend::Queue::read(lookup(&values)), Err(unset) if unset.to_string() == want, "decision [628], `TLS` {tls:?}");
+    assert_matches!(backend::Queue::read(lookup(&values)), Err(unset) if unset.to_string() == want, "`TLS` {tls:?}");
 }
 
 #[rstest]
@@ -536,7 +536,7 @@ fn rust_record_read_refuses_a_tls_neither_true_nor_false(#[case] tls: Option<&st
 #[case::off("false", false)]
 fn rust_record_read_takes_tls_as_a_bool(#[case] tls: &str, #[case] want: bool) -> Result<(), backend::Unset> {
     let values = [("STORE", "postgres"), ("URL", "postgresql://j:hush-jobs@127.0.0.1:5432/queue"), ("NAME", "portfolio_jobs"), ("TLS", tls)];
-    assert_eq!(backend::Queue::read(lookup(&values))?.tls, want, "decision [628]");
+    assert_eq!(backend::Queue::read(lookup(&values))?.tls, want, "`true` and `false`, read as a `bool`");
     Ok(())
 }
 
@@ -544,7 +544,7 @@ fn rust_record_read_takes_tls_as_a_bool(#[case] tls: &str, #[case] want: bool) -
 fn rust_queue_whose_store_is_another_member_is_refused_with_each_value_unset() {
     let read = backend::Queue::read(lookup(&[("STORE", "valkey")]));
     let want = r#"app portfolio cannot read its resources: STORE holds "valkey", not "postgres", URL is not set, NAME is not set, TLS is not set: start it with `zirbana exec portfolio -- <command>`"#;
-    assert_matches!(read, Err(unset) if format!("{unset:?}") == want, "decisions [297] and [376], printed by `Debug` as `main` prints it (decision [499])");
+    assert_matches!(read, Err(unset) if format!("{unset:?}") == want, "printed by `Debug` as `main` prints it");
 }
 
 #[test]
@@ -603,7 +603,7 @@ fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
         "ZIRBANA_STRIPE_KEY",
     ];
     let want = format!("app portfolio cannot read its resources: {} is not set: start it with `zirbana exec portfolio -- <command>`", named.join(" is not set, "));
-    assert_matches!(backend::resources(), Err(unset) if unset.to_string() == want, "decision [297]: every variable of the app, read at the call, in one failure");
+    assert_matches!(backend::resources(), Err(unset) if unset.to_string() == want, "every variable of the app, read at the call, in one failure");
 }
 
 // --- [PYTHON]
@@ -613,7 +613,7 @@ fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
 #[case::secret_setting_alone(billing(), include_str!("../fixtures/resources-secret.py"))]
 #[case::no_need_or_setting(bare(), include_str!("../fixtures/app/resources.py"))]
 fn python_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(python::resources::written(&app?)?, golden, "decisions [297], [376], [497], and [500] to [503]");
+    assert_eq!(python::resources::written(&app?)?, golden, "the Python file of each app");
     Ok(())
 }
 
@@ -644,7 +644,7 @@ except LookupError as error:
 #[case::flag_neither_true_nor_false(FLAG_NEITHER_TRUE_NOR_FALSE)]
 fn python_file_fails_once_naming_every_variable_unset_or_malformed(#[case] (changes, refused): Refused) -> io::Result<()> {
     let want = format!("app portfolio cannot read its resources: {}: start it with `zirbana exec portfolio -- <command>`", refused.replace(['<', '>'], "'"));
-    assert_eq!(evaluated("portfolio/resources.py", &changed(changes), "file.resources()")?, want, "decision [297]: every variable unset or malformed, in one failure");
+    assert_eq!(evaluated("portfolio/resources.py", &changed(changes), "file.resources()")?, want, "every variable unset or malformed, in one failure");
     Ok(())
 }
 
@@ -657,21 +657,21 @@ fn python_file_fails_once_naming_every_variable_unset_or_malformed(#[case] (chan
 fn python_port_written_as_no_whole_number_from_1_to_65535_is_refused(#[case] port: &str) -> io::Result<()> {
     let want = format!("app portfolio cannot read its resources: ZIRBANA_CACHE_PORT holds '{port}', not a port from 1 to 65535: start it with `zirbana exec portfolio -- <command>`");
     let read = evaluated("portfolio/resources.py", &changed(&[("ZIRBANA_CACHE_PORT", Some(port))]), "file.resources()")?;
-    assert_eq!(read, want, "decision [297]: a port is a whole number from 1 to 65535, written as one");
+    assert_eq!(read, want, "a port is a whole number from 1 to 65535, written as one");
     Ok(())
 }
 
 #[test]
 fn python_file_reads_a_port_as_an_int_at_each_call() -> io::Result<()> {
     let read = "(lambda found: ' '.join((type(found.cache.port).__name__, str(found.cache.port), (os.environ.update(ZIRBANA_CACHE_PORT='1'), str(file.resources().cache.port))[1])))(file.resources())";
-    assert_eq!(evaluated("portfolio/resources.py", &PORTFOLIO, read)?, "int 6380 1", "decision [297]: read from the variables as they stand at each call");
+    assert_eq!(evaluated("portfolio/resources.py", &PORTFOLIO, read)?, "int 6380 1", "read from the variables as they stand at each call");
     Ok(())
 }
 
 #[test]
 fn python_file_reads_tls_as_a_bool() -> io::Result<()> {
     let read = "(lambda found: ' '.join((type(found.media.tls).__name__, str(found.media.tls), str(found.db.tls))))(file.resources())";
-    assert_eq!(evaluated("portfolio/resources.py", &PORTFOLIO, read)?, "bool True False", "decision [628]: `true` and `false` alone, read as a `bool`");
+    assert_eq!(evaluated("portfolio/resources.py", &PORTFOLIO, read)?, "bool True False", "`true` and `false` alone, read as a `bool`");
     Ok(())
 }
 
@@ -690,7 +690,7 @@ fn python_printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -
         "api_url='https://api.example.com', log_level='warn') ",
         "postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db hush-files sk_test_hush",
     ];
-    assert_eq!(found, want.concat(), "decisions [500] and [628]: each password, URL, secret key, and secret setting, and no other value, left out of `repr`");
+    assert_eq!(found, want.concat(), "each password, URL, secret key, and secret setting, and no other value, left out of `repr`");
     Ok(())
 }
 
@@ -698,7 +698,7 @@ fn python_printed_record_hides_each_secret_that_app_code_reads_as_plain_text() -
 fn python_queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
     let variables = PORTFOLIO.map(|(name, value)| (name, if name == "ZIRBANA_JOBS_STORE" { "valkey" } else { value }));
     let want = "app portfolio cannot read its resources: ZIRBANA_JOBS_STORE holds 'valkey', not 'postgres': start it with `zirbana exec portfolio -- <command>`";
-    assert_eq!(evaluated("portfolio/resources.py", &variables, "file.resources()")?, want, "decision [376]: the member its share sits on, alone");
+    assert_eq!(evaluated("portfolio/resources.py", &variables, "file.resources()")?, want, "the member its share sits on, alone");
     Ok(())
 }
 
@@ -717,7 +717,7 @@ fn python_queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
 fn python_fixture_holds_each_share_request_and_the_record_class_it_builds(#[case] golden: &str, #[case] want: Value) -> Result<(), Box<dyn core::error::Error>> {
     let read = "json.dumps({entry.name: [json.loads(getattr(file.fixtures, entry.name).request), getattr(file.fixtures, entry.name).record.__name__] for entry in dataclasses.fields(file.fixtures)})";
     let found: Value = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&evaluated(golden, &[], read)?))?;
-    assert_eq!(found, want, "decisions [497] and [503]: each share's request in its document form, beside the class of its category's record");
+    assert_eq!(found, want, "each share's request in its document form, beside the class of its category's record");
     Ok(())
 }
 
@@ -799,7 +799,7 @@ fn packaged(files: &[(&str, &str)], packages: &[&str]) -> Result<PathBuf, Codege
     "/repo/apps/api/python/geo"
 )]
 fn python_file_sits_inside_the_package_its_build_backend_builds(#[case] pyproject: &str, #[case] packages: &[&str], #[case] package: &str) -> Result<(), CodegenError> {
-    assert_eq!(packaged(&[("/repo/apps/api/pyproject.toml", pyproject)], packages)?, Path::new(package).join("zirbana/__init__.py"), "decision [344], open row [94]");
+    assert_eq!(packaged(&[("/repo/apps/api/pyproject.toml", pyproject)], packages)?, Path::new(package).join("zirbana/__init__.py"), "the package its build backend builds");
     Ok(())
 }
 

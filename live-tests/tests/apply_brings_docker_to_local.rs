@@ -160,27 +160,23 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let (read, pulled, (made_search, made_cache, made_temp), first_plan, (second_plan, search, cache, mut names), last_plan, containers, networks) = run?;
     removed?;
     unpulled?;
-    assert!(pulled.iter().any(|held| held.ends_with(&format!("@{read}"))), "DESIGN [217]: {TAG} pulled at {read}, the digest `plan` read, where Docker holds {pulled:?}");
+    assert!(pulled.iter().any(|held| held.ends_with(&format!("@{read}"))), "{TAG} pulled at {read}, the digest `plan` read, where Docker holds {pulled:?}");
     assert_eq!(first_plan, unchanged(&["cache", "old", "search", "temp"]), "a plan after the first apply has nothing to do");
     let made = [&made_search, &made_cache, &made_temp].map(running);
-    assert_eq!(made, [Some(true), Some(false), Some(false)], "DESIGN [405] and [406]: `'boot'` is started once created, and `'manual'` and ephemeral left stopped");
-    assert_eq!(made_temp.host_config.and_then(|host| host.auto_remove), Some(true), "DESIGN [406]: an ephemeral container is removed at its stop");
+    assert_eq!(made, [Some(true), Some(false), Some(false)], "`'boot'` is started once created, and `'manual'` and ephemeral left stopped");
+    assert_eq!(made_temp.host_config.and_then(|host| host.auto_remove), Some(true), "an ephemeral container is removed at its stop");
     assert_eq!(second_plan, unchanged(&["cache", "search"]), "a plan after the second apply has nothing to do");
     names.sort();
-    assert_eq!(
-        names,
-        [format!("/{}", name("cache")), format!("/{}", name("search"))],
-        "DESIGN [213] and [219]: `old` and the running `temp` are removed, and the recreate leaves no container beside `search`"
-    );
-    assert!(search.id != made_search.id, "DESIGN [213]: `search` is a new container, where it holds the id {:?}", search.id);
-    assert_eq!(cache.id, made_cache.id, "DESIGN [218]: `cache` is updated in place, the container the first apply made");
+    assert_eq!(names, [format!("/{}", name("cache")), format!("/{}", name("search"))], "`old` and the running `temp` are removed, and the recreate leaves no container beside `search`");
+    assert!(search.id != made_search.id, "`search` is a new container, where it holds the id {:?}", search.id);
+    assert_eq!(cache.id, made_cache.id, "`cache` is updated in place, the container the first apply made");
     let env = search.config.and_then(|config| config.env).unwrap_or_default();
-    assert!(env.contains(&"EXTRA=1".to_owned()), "DESIGN [213]: the recreated `search` runs its new variable, where it holds {env:?}");
-    assert_eq!(search.state.and_then(|state| state.running), Some(true), "DESIGN [213] and [405]: the recreated `search` is started under its name");
+    assert!(env.contains(&"EXTRA=1".to_owned()), "the recreated `search` runs its new variable, where it holds {env:?}");
+    assert_eq!(search.state.and_then(|state| state.running), Some(true), "the recreated `search` is started under its name");
     let policy = cache.host_config.and_then(|host| host.restart_policy).and_then(|policy| policy.name);
-    assert_eq!(policy, Some(RestartPolicyNameEnum::NO), "DESIGN [218]: `cache` is updated in place to `restart: 'never'`");
+    assert_eq!(policy, Some(RestartPolicyNameEnum::NO), "`cache` is updated in place to `restart: 'never'`");
     assert_eq!(last_plan, Steps::default(), "a plan after the last apply has nothing to do");
-    assert_eq!((containers, networks), (0, 0), "DESIGN [219] and [380]: a document holding no container leaves no container and no network of its project");
+    assert_eq!((containers, networks), (0, 0), "a document holding no container leaves no container and no network of its project");
     Ok(())
 }
 
@@ -200,8 +196,8 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
     removed?;
     let failures = applied.err().ok_or("apply passed a container whose `ready` fails")?;
     let words = format!("`{name}` is not ready by its `keep.ready`: Docker reported it no `healthy` within its `within`");
-    assert_eq!(failures.iter().map(ToString::to_string).collect::<Vec<_>>(), [words], "DESIGN [411]: a gate that fails names the thing and `keep.ready`");
-    assert_eq!(runs, Some(true), "DESIGN [411]: the container whose gate failed is left as it is, running");
+    assert_eq!(failures.iter().map(ToString::to_string).collect::<Vec<_>>(), [words], "a gate that fails names the thing and `keep.ready`");
+    assert_eq!(runs, Some(true), "the container whose gate failed is left as it is, running");
     Ok(())
 }
 
@@ -214,11 +210,7 @@ async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_an
         .err()
         .ok_or("a pull Docker holds at no such digest passed")?;
     let words = format!("`{BASE}` is no longer at {moved}, the digest `plan` read for it");
-    assert_eq!(
-        failures.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        [words],
-        "DESIGN [401]: the pulled digest is checked against the plan's, and its failure names the image and the plan's digest"
-    );
+    assert_eq!(failures.iter().map(ToString::to_string).collect::<Vec<_>>(), [words], "the pulled digest is checked against the plan's, and its failure names the image and the plan's digest");
     Ok(())
 }
 

@@ -5,7 +5,7 @@ pub const CREDENTIAL: &[&[&str]] = &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_AC
 
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A server DigitalOcean rents, a Droplet, by its plan and its region.\n\nEach is a known name of DigitalOcean's lists or \
-    any text, held as written for DigitalOcean to refuse at planning (decisions 183, 184, and 185).")]
+    any text, held as written for DigitalOcean to refuse at planning.")]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DigitaloceanServer")]
 pub struct Server {

@@ -32,14 +32,13 @@ pub struct Document {
     #[schemars(description = "Name of the backend, which marks everything made for it.")]
     #[schemars(with = "String")]
     pub backend: Name,
-    #[schemars(description = "The private network every machine and CI join, which a backend with machines states with its first machine (decision \
-        621).")]
+    #[schemars(description = "The private network every machine and CI join, which a backend with machines states with its first machine.")]
     #[serde_as(deserialize_as = "Option<Word<Network>>")]
     #[serde(default)]
     pub network: Option<Network> = None,
     #[schemars(description = "Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states \
         one that differs:\nits object storage form holds stored state and each environment's first backup target, and a backend with machines \
-        states one (decision 620).")]
+        states one.")]
     #[serde_as(deserialize_as = "Vec<Word<Form>>")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),

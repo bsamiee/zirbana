@@ -53,7 +53,7 @@ fn app_of_identity_and_source_alone_decodes_as_written() -> Result<(), Box<dyn c
         }],
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/app/document.json"))?, want, "rule [08] of `SHAPE.md` section 02: identity and source alone");
+    assert_eq!(golden(include_str!("../fixtures/app/document.json"))?, want, "identity and source alone");
     Ok(())
 }
 
@@ -114,7 +114,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
         }],
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/portfolio/document.json"))?, want, "the sketch of `SHAPE.md` section 03.3, every field stated");
+    assert_eq!(golden(include_str!("../fixtures/portfolio/document.json"))?, want, "every field of an app stated");
     Ok(())
 }
 
@@ -134,7 +134,7 @@ fn queues_with_and_without_a_retention_decode_as_written() -> Result<(), Box<dyn
     assert_eq!(
         golden(include_str!("../fixtures/queue-retention/document.json"))?,
         want,
-        "decision [340]: `queue('uploads', {{ retention }})` and `queue({{ retention }})` beside `queue()`, received as `receive(uploads)` and `receive(queue('thumbs'))`"
+        "`queue('uploads', {{ retention }})` and `queue({{ retention }})` beside `queue()`, received as `receive(uploads)` and `receive(queue('thumbs'))`"
     );
     Ok(())
 }
@@ -169,7 +169,7 @@ fn app_of_every_other_source_with_every_field_decodes_as_written() -> Result<(),
         ],
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/sources/document.json"))?, want, "the source values of `SHAPE.md` section 03.3, in the forms of decision [103]");
+    assert_eq!(golden(include_str!("../fixtures/sources/document.json"))?, want, "each source value in its form");
     Ok(())
 }
 
@@ -230,16 +230,14 @@ fn reference_outside_the_rule_is_refused_as_written(#[case] reference: &str) {
 #[case::settings(r#""settings":{"logLevel":{"setting":"info"},"logLevel":"secret"}"#, "apps[0].settings")]
 #[case::processes(r#""processes":{"web":{"port":3000},"web":{}}"#, "apps[0].processes")]
 fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] map: &str, #[case] path: &str) {
-    assert_refused_at(&portfolio(map), golden, path, "decision: a map refuses a repeated key, where serde keeps the last");
+    assert_refused_at(&portfolio(map), golden, path, "a map refuses a repeated key, where serde keeps the last");
 }
 
 #[rstest]
 #[case::of_node(r#"{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","API_URL":"siteUrl"}}}"#, "apps[0].source.node.env")]
 #[case::of_dotnet(r#"{"dotnet":{"project":"./apps/api/Api.csproj","env":{"API_URL":"apiUrl","API_URL":"siteUrl"}}}"#, "apps[0].source.dotnet.env")]
 #[case::of_rust(r#"{"rust":{"folder":"./apps/tiler","env":{"API_URL":"apiUrl","API_URL":"siteUrl"}}}"#, "apps[0].source.rust.env")]
-fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str, #[case] path: &str) {
-    assert_refused_at(source, stated_sources, path, "decision: `env` refuses a repeated variable");
-}
+fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str, #[case] path: &str) { assert_refused_at(source, stated_sources, path, "`env` refuses a repeated variable"); }
 
 #[rstest]
 #[case::postgres_stating_nothing(r#"{"postgres":{}}"#, Request::Postgres(Postgres { extensions: Vec::new(), structure: None }))]
@@ -273,7 +271,7 @@ fn stated_request_decodes_as_written(#[case] request: &str, #[case] want: Reques
 #[case::address_of_six_in_brackets_without_port("http://[2001:db8::1]")]
 #[case::scheme_of_an_extension("chrome-extension://abcdef")]
 fn origin_by_the_rule_is_kept_as_written(#[case] origin: &str) -> Result<(), Refusal> {
-    assert_eq!(origin.parse::<Origin>()?.as_ref(), origin, "decision [466]: `*`, or a scheme, `://`, and a host with an optional port");
+    assert_eq!(origin.parse::<Origin>()?.as_ref(), origin, "`*`, or a scheme, `://`, and a host with an optional port");
     Ok(())
 }
 
@@ -289,7 +287,7 @@ fn origin_by_the_rule_is_kept_as_written(#[case] origin: &str) -> Result<(), Ref
 #[case::scheme_from_a_digit("1http://example.com")]
 #[case::no_host("https://")]
 fn origin_outside_the_rule_is_refused_as_written(#[case] origin: &str) {
-    assert_eq!(origin.parse::<Origin>().map(|_| ()), Err(Refusal::Value { rule: Rule::Origin, found: origin.to_owned() }), "decision [466]: {origin:?}");
+    assert_eq!(origin.parse::<Origin>().map(|_| ()), Err(Refusal::Value { rule: Rule::Origin, found: origin.to_owned() }), "{origin:?}");
 }
 
 #[rstest]
@@ -299,7 +297,7 @@ fn origin_outside_the_rule_is_refused_as_written(#[case] origin: &str) {
 #[case::a_day_ago((-1).days(), "1d ago")]
 #[case::months(1.month(), "1mo")]
 fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Span, #[case] canonical: &str) {
-    assert_eq!(Days::try_from(span), Err(Refusal::Value { rule: Rule::Days, found: canonical.to_owned() }), "decision [467]: {canonical}");
+    assert_eq!(Days::try_from(span), Err(Refusal::Value { rule: Rule::Days, found: canonical.to_owned() }), "{canonical}");
 }
 
 #[rstest]
@@ -327,7 +325,7 @@ fn stated_process_decodes_as_written(#[case] process: &str, #[case] want: Proces
 #[test]
 fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn core::error::Error>> {
     let names = golden(&portfolio(r#""processes":{"work-2":{}}"#))?.apps.into_iter().flat_map(|app| app.processes.into_keys()).collect::<Vec<_>>();
-    assert_eq!(names, vec![Name::try_new("work-2")?], "decision [104]: a key of `processes` is a name");
+    assert_eq!(names, vec![Name::try_new("work-2")?], "a key of `processes` is a name");
     Ok(())
 }
 
@@ -351,7 +349,7 @@ fn process_named_under_the_name_rule_is_kept_by_its_name() -> Result<(), Box<dyn
 #[case::helper_of_its_connection_strings("keywords")]
 fn text_no_key_holds_is_refused_as_a_key(#[case] key: &str) {
     let refused = Refusal::Value { rule: Rule::Key, found: key.to_owned() };
-    assert_eq!(Key::try_new(key).map(|_| ()), Err(refused), "decision [104]: a key opens with a letter, and decision [500]: one every language's file of an app spells");
+    assert_eq!(Key::try_new(key).map(|_| ()), Err(refused), "a key opens with a letter, and one every language's file of an app spells");
 }
 
 #[rstest]
@@ -360,7 +358,7 @@ fn text_no_key_holds_is_refused_as_a_key(#[case] key: &str) {
 #[case::plural_of_a_keyword("types")]
 #[case::soft_keyword_of_python("case")]
 fn key_every_language_spells_is_kept(#[case] key: &str) -> Result<(), Refusal> {
-    assert_eq!(Key::try_new(key)?.as_ref(), key, "decision [104]");
+    assert_eq!(Key::try_new(key)?.as_ref(), key, "a key every language's file spells is kept as written");
     Ok(())
 }
 
@@ -459,7 +457,7 @@ fn identity_requests_decode_as_written() -> Result<(), Box<dyn core::error::Erro
         Request::Identity(Identity { callback: None, native: None }),
         Request::Identity(Identity { callback: Some(HttpPath::try_new("/callback")?), native: None }),
     ];
-    assert_eq!(needs, want, "decision [626]: each role by its field");
+    assert_eq!(needs, want, "each role by its field");
     Ok(())
 }
 
@@ -472,7 +470,7 @@ fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] 
     let stated = document.apps.iter().find(|stated| stated.id.name.as_ref() == app).ok_or("the app of the case")?;
     let given = given(stated).flat_map(|(_, _, _, variables)| variables.into_iter().map(|(_, variable)| variable)).collect::<BTreeSet<_>>();
     let want = properties.iter().map(|property| format!("ZIRBANA_AUTH_{property}")).collect::<BTreeSet<_>>();
-    assert_eq!(given, want, "decisions [626] and [628]: {app}");
+    assert_eq!(given, want, "{app}");
     Ok(())
 }
 
@@ -490,7 +488,7 @@ fn second_key_of_a_value_with_forms_is_refused_by_what_the_value_expects() {
     let refused = &golden(&document(r#"[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"},"python":{"folder":"./apps/portfolio"}}}]"#));
     assert!(
         matches!(refused, Err(DocumentError::Shape(error)) if error.path().to_string() == "apps[0].source" && error.inner().to_string().starts_with("invalid length 2, expected a source:")),
-        "decision [101]: one key holds a form's fields, where serde_json names a second a trailing comma: {refused:?}"
+        "one key holds a form's fields, where serde_json names a second a trailing comma: {refused:?}"
     );
 }
 
@@ -536,7 +534,7 @@ fn one_named_queue_sent_by_one_app_and_received_by_another_is_kept_under_each_ke
     let received = Request::Receive(Receive { queue: Named { name, retention: week }, database: None });
     let want = vec![BTreeMap::from([(Key::try_new("uploads")?, sent)]), BTreeMap::from([(Key::try_new(second)?, received)])];
     let got = golden(&text)?.apps.into_iter().map(|app| app.needs).collect::<Vec<_>>();
-    assert_eq!(got, want, "`SHAPE.md` section 03.3 and decision 559: one named value, sent by one app and received by another: {text}");
+    assert_eq!(got, want, "one named value, sent by one app and received by another: {text}");
     Ok(())
 }
 
@@ -558,7 +556,7 @@ fn one_named_queue_stated_with_two_retentions_is_refused_by_each_key_that_states
     let key = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? })) };
     let by = nebts![key("portfolio", "uploads")?, key("resize", "inbox")?, key("docs", "outbox")?];
     let want = Refusal::Duplicate { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), by };
-    assert_refusals(&text, checked, &[want], "`SHAPE.md` section 03.3: one name declared twice with different options fails at check");
+    assert_refusals(&text, checked, &[want], "one name declared twice with different options fails at check");
     Ok(())
 }
 
@@ -640,7 +638,7 @@ fn keys_of_one_app_equal_but_for_case_are_refused_by_the_first_of_them(#[case] n
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
     let [one, two] = keys;
     let want = Refusal::Duplicate { subject: owner(first)?, by: nebts![owner(one)?, owner(two)?] };
-    assert_refusals(&text, checked, &[want], "decisions [271] and [272]: their shares would take one spelling, so both keys are named");
+    assert_refusals(&text, checked, &[want], "their shares would take one spelling, so both keys are named");
     Ok(())
 }
 
@@ -650,7 +648,7 @@ fn keys_of_one_app_equal_but_for_case_are_refused_by_the_first_of_them(#[case] n
 fn key_under_both_needs_and_settings_is_refused_by_app_and_key(#[case] needs: &str, #[case] settings: &str, #[case] key: &str) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
     let want = Refusal::Duplicate { subject: owner(key)?, by: nebts![Subject::Thing { kind: Kind::App, name: Name::try_new("portfolio")? }] };
-    assert_refusals(&text, checked, &[want], "decision: one accessor field holds a need or a setting, never both");
+    assert_refusals(&text, checked, &[want], "one accessor field holds a need or a setting, never both");
     Ok(())
 }
 
@@ -662,7 +660,7 @@ fn two_keys_of_one_category_are_refused_for_each_variable_they_share() -> Result
     let cased = Refusal::Duplicate { subject: owner("Jobs")?, by: nebts![owner("Jobs")?, owner("jobs")?] };
     let want = [refused("ZIRBANA_JOBS_STORE")?, refused("ZIRBANA_JOBS_URL")?, refused("ZIRBANA_JOBS_NAME")?, refused("ZIRBANA_JOBS_TLS")?, cased];
     let text = portfolio(r#""needs":{"jobs":"queue","Jobs":"queue"}"#);
-    assert_refusals(&text, checked, &want, "decisions [564] and [628]: a queue gives `STORE`, `URL`, `NAME`, and `TLS`, and decision [272] refuses the two keys, in any order");
+    assert_refusals(&text, checked, &want, "a queue gives `STORE`, `URL`, `NAME`, and `TLS`, and the two keys are refused, in any order");
     Ok(())
 }
 
@@ -682,7 +680,7 @@ fn variable_naming_no_setting_of_its_app_is_refused(#[case] source: &str, #[valu
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{settings}}}]"#));
     let (app, name) = (Id { name: Name::try_new("portfolio")? }, Name::try_new("portfolio")?);
     let want = Refusal::Unresolved { subject: Subject::Variable { app, name: "API_URL".to_owned() }, names: owner("apiUrl")?, within: Box::new(Subject::Thing { kind: Kind::App, name }) };
-    assert_refusals(&text, checked, &[want], "`SHAPE.md` section 03.3: `env` names a setting of that app");
+    assert_refusals(&text, checked, &[want], "`env` names a setting of that app");
     Ok(())
 }
 
@@ -693,7 +691,7 @@ fn variable_naming_a_secret_of_its_app_is_refused(#[case] source: &str) -> Resul
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{source},"settings":{{"apiUrl":"secret"}}}}]"#));
     let subject = Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: "API_URL".to_owned() };
     let want = Refusal::Unhonored { subject, field: Field::Env(Key::try_new("apiUrl")?), by: By::Secret };
-    assert_refusals(&text, checked, &[want], "`SHAPE.md` section 03.3: what a build bakes in is public, so `env` names no secret");
+    assert_refusals(&text, checked, &[want], "what a build bakes in is public, so `env` names no secret");
     Ok(())
 }
 

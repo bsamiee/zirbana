@@ -91,11 +91,11 @@ fn a_sweep_whose_docker_does_not_answer_still_rotates_and_removes_logs_and_copie
     let rotated = writer_logs.iter().map(|file| fs_err::read_to_string(logs.join(file))).collect::<io::Result<Vec<_>>>()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.is_empty(), stderr.lines().count()), (Ok(ExitCode::Unavailable), true, 1), "Docker's failure alone: {stderr}");
-    assert_eq!(rotated, ["after\n", "0123456789\n", "one\n", "two\n", "three\n"], "decision 236: copied to `.1` and truncated in place under the open handle, `.1` to `.3` moved up");
-    assert_eq!(fs_err::read_to_string(logs.join("zirbana.zirbana-trial-cli.local.manual.log"))?, "12345678", "decision 485: a log at its limit stays as it is");
+    assert_eq!(rotated, ["after\n", "0123456789\n", "one\n", "two\n", "three\n"], "copied to `.1` and truncated in place under the open handle, `.1` to `.3` moved up");
+    assert_eq!(fs_err::read_to_string(logs.join("zirbana.zirbana-trial-cli.local.manual.log"))?, "12345678", "a log at its limit stays as it is");
     let left = iter::chain(["session.log", "zirbana.zirbana-trial-cli.local.manual.log"].map(str::to_owned), writer_logs).map(OsString::from).collect::<Vec<_>>();
-    assert_eq!(listed(&logs)?, left, "decision 486: the unnamed daemon's logs go, every other file stays");
-    assert_eq!(listed(&engine)?, [".staged", "1.5.0"].map(OsString::from), "decision 241: the copy no job names goes, and a staged folder is no copy");
+    assert_eq!(listed(&logs)?, left, "the unnamed daemon's logs go, every other file stays");
+    assert_eq!(listed(&engine)?, [".staged", "1.5.0"].map(OsString::from), "the copy no job names goes, and a staged folder is no copy");
     Ok(())
 }
 

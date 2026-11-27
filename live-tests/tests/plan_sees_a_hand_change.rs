@@ -119,7 +119,7 @@ async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), 
     assert_eq!(before, Ok(kept("hand-update")), "the container as the engine creates it is planned unchanged");
     let policy = RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: Some(0) };
     let update = Change::Update { name: "zirbana.zirbana-trial-hand-update.local.search".to_owned(), body: ContainerUpdateBody { restart_policy: Some(policy), ..ContainerUpdateBody::default() } };
-    assert_eq!(after, Ok(Steps { wanted: vec![update], ..Steps::default() }), "`docker update --restart no` is planned as an update back to `unless-stopped` (DESIGN 08.2[02] and [218])");
+    assert_eq!(after, Ok(Steps { wanted: vec![update], ..Steps::default() }), "`docker update --restart no` is planned as an update back to `unless-stopped`");
     Ok(())
 }
 
@@ -131,7 +131,7 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
     assert_eq!(
         after,
         Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
-        "DESIGN [218]: a limit Docker holds and no row wants, which no update clears, is planned as a recreate"
+        "a limit Docker holds and no row wants, which no update clears, is planned as a recreate"
     );
     Ok(())
 }
@@ -144,7 +144,7 @@ async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_a
     assert_eq!(
         after,
         Ok(Steps { prepared: vec![pull], wanted: vec![Change::Recreate(search)], ..Steps::default() }),
-        "a container made again by hand lacks the config-hash label, so the wanted body is created again (DESIGN [213] and [218])"
+        "a container made again by hand lacks the config-hash label, so the wanted body is created again"
     );
     Ok(())
 }
@@ -180,7 +180,7 @@ async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holde
     let planned = planned?;
     removed?;
     let held = HeldError { name, holder: Holder::Network(Some(id.get(..12).unwrap_or(&id).to_owned())) };
-    assert_eq!(planned, Err(nev![held]), "DESIGN [435]: a network of the project's name with no project label fails `plan`, where Docker refuses its create with 409");
+    assert_eq!(planned, Err(nev![held]), "a network of the project's name with no project label fails `plan`, where Docker refuses its create with 409");
     Ok(())
 }
 
@@ -194,8 +194,8 @@ async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Erro
     });
     let (ulimits, planned) = planned.await??;
     let held = ResourcesUlimits { name: Some("nofile".to_owned()), soft: Some(1024), hard: Some(2048) };
-    assert_eq!(ulimits, Some(vec![held]), "Docker 29.10.0 reports its default ulimits on a container created with none (moby `daemon/inspect.go:89-90`)");
-    assert_eq!(planned, Ok(kept("ulimits")), "DESIGN [214] and [434]: a resource Docker fixes at create sits in the hash, so what a daemon fills in recreates nothing");
+    assert_eq!(ulimits, Some(vec![held]), "Docker 29.10.0 reports its default ulimits on a container created with none");
+    assert_eq!(planned, Ok(kept("ulimits")), "a resource Docker fixes at create sits in the hash, so what a daemon fills in recreates nothing");
     Ok(())
 }
 
@@ -214,7 +214,7 @@ async fn container_log_is_json_file_and_each_line_carries_its_name_and_labels() 
     let (details, text) = line.split_once(' ').ok_or_else(|| io::Error::other(format!("no details in {line}")))?;
     let details = details.split(',').collect::<BTreeSet<_>>();
     let want = BTreeSet::from(["tag=zirbana.zirbana-trial-hand-log.local.search", "zirbana.name=container%3Asearch", "zirbana.project=zirbana-trial-hand-log.local"]);
-    assert_eq!((driver, details, text), ("json-file 50000000 5", want, "seq=1"), "decision 581: `json-file` at 50 MB and five files, each line tagged with its name and labelled");
+    assert_eq!((driver, details, text), ("json-file 50000000 5", want, "seq=1"), "`json-file` at 50 MB and five files, each line tagged with its name and labelled");
     assert_eq!([before, after], [Ok(kept("hand-log")), Ok(kept("hand-log"))], "a line written changes no plan");
     Ok(())
 }

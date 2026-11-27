@@ -216,7 +216,7 @@ pub enum Part {
     Kv,
     #[schemars(description = "A stream.")]
     Stream,
-    #[schemars(description = "The environment's directory, which signs its users in (decision 626).")]
+    #[schemars(description = "The environment's directory, which signs its users in.")]
     Identity,
 }
 

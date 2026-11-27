@@ -21,7 +21,7 @@ export type App = {
 /** How many starts a supervisor tries: a count, or no limit. */
 export type Attempts = "unlimited" | number;
 
-/** A bucket of B2 a person named, held as written for Backblaze to refuse (decision 389). */
+/** A bucket of B2 a person named, held as written for Backblaze to refuse. */
 export type BackblazeB2 = {
     /** Name of the bucket. */
     readonly bucket: string;
@@ -57,13 +57,13 @@ export type Capacity = {
     readonly "digitalocean.server": DigitaloceanServer;
 };
 
-/** A bucket of R2 a person named, held as written for Cloudflare to refuse (decision 389). */
+/** A bucket of R2 a person named, held as written for Cloudflare to refuse. */
 export type CloudflareR2 = {
     /** Name of the bucket. */
     readonly bucket: string;
 };
 
-/** A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369). */
+/** A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does. */
 export type CloudflareZone = {
     /** Identity of this zone: `zone:` and its domain. */
     readonly id: `zone:${string}`;
@@ -127,13 +127,13 @@ export type Daemon = {
     readonly user?: string;
 };
 
-/** A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467). */
+/** A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it. */
 export type Days = string;
 
 /**
  * A server DigitalOcean rents, a Droplet, by its plan and its region.
  *
- * Each is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning (decisions 183, 184, and 185).
+ * Each is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning.
  */
 export type DigitaloceanServer = {
     /** Region of the server, which DigitalOcean picks where it is left out. */
@@ -165,12 +165,12 @@ export type Document = {
     readonly environments?: ReadonlyArray<Environment>;
     /**
      * Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
-     * its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+     * its object storage form holds stored state and each environment's first backup target, and a backend with machines states one.
      */
     readonly forms?: ReadonlyArray<Form>;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
-    /** The private network every machine and CI join, which a backend with machines states with its first machine (decision 621). */
+    /** The private network every machine and CI join, which a backend with machines states with its first machine. */
     readonly network?: Network;
     /** Release that printed this document. */
     readonly schema: string;
@@ -205,19 +205,19 @@ export type Environment = {
     readonly containers?: ReadonlyArray<Container>;
     /** Programs a host's supervisor runs here. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620). */
+    /** Each category, and each slot of the backend, whose form here differs from the backend's `forms`. */
     readonly forms?: ReadonlyArray<Form>;
     /** Identity of this environment: `environment:` and the name its writer chose, which is never `local`. */
     readonly id: `environment:${string}`;
     /** Instances that need their own values, where the requests of the apps derive the rest. */
     readonly instances?: ReadonlyArray<Instance>;
-    /** Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625). */
+    /** Prefix of each of its names, so it shares a zone and a list of routes with another environment. */
     readonly label?: string;
     /** Machines this environment can place things on, each of which sits in this environment alone. */
     readonly machines?: ReadonlyArray<Machine>;
     /** Each category served by a member other than its default. */
     readonly members?: ReadonlyArray<Member>;
-    /** Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623). */
+    /** Where a process, a container, a daemon, or an instance runs, and how many copies. */
     readonly place?: ReadonlyArray<Place>;
     /** Host names and paths that reach a process or a container, beside the routes the resolver derives. */
     readonly routes?: ReadonlyArray<Route>;
@@ -225,7 +225,7 @@ export type Environment = {
     readonly scheduling?: Scheduling;
     /** Values of an app's settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
-    /** Zone its routes answer under, where a route names no zone of its own (decision 627). */
+    /** Zone its routes answer under, where a route names no zone of its own. */
     readonly zone?: Zone;
 };
 
@@ -262,7 +262,7 @@ export type HttpProbe = {
     readonly within?: Duration;
 };
 
-/** The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision 626). */
+/** The roles an app holds at its environment's directory beside a resource server's, each stated by its field. */
 export type Identity = {
     /**
      * Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a
@@ -283,9 +283,9 @@ export type Image = {
 export type Instance = {
     /** Identity of this instance: `instance:` and the name its writer chose, its part no part of it. */
     readonly id: `instance:${string}`;
-    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638). */
+    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it. */
     readonly major?: number;
-    /** Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624). */
+    /** Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives. */
     readonly move?: Move;
     /** Part it runs, by the word of its request's builder. */
     readonly part: Part;
@@ -358,21 +358,18 @@ export type Machine = {
 /** A member of the catalog that serves its category in place of the category's default. */
 export type Member = "rustfs";
 
-/** How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624). */
+/** How a stateful instance moves to another machine or form, from the closed set a writer states one from. */
 export type Move = "physical" | "logical" | "copy" | "import";
 
-/**
- * How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
- * (decision 464).
- */
+/** How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it. */
 export type Objects = {
-    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466). */
+    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated. */
     readonly cors?: readonly [string, ...ReadonlyArray<string>];
-    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467). */
+    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated. */
     readonly expire?: Days;
-    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465). */
+    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated. */
     readonly public?: boolean;
-    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468). */
+    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated. */
     readonly versions?: boolean;
 };
 
@@ -395,7 +392,7 @@ export type Package = {
  */
 export type Part = "postgres" | "bucket" | "cache" | "kv" | "stream" | "identity";
 
-/** Where a thing of an environment runs, and how many copies run (decision 623). */
+/** Where a thing of an environment runs, and how many copies run. */
 export type Place = {
     /**
      * Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine
@@ -416,7 +413,7 @@ export type Postgres = {
     readonly structure?: string | Structure;
 };
 
-/** A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits (decision 629). */
+/** A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits. */
 export type Process = {
     /** Processors one copy needs, and may use: no limit unless stated. */
     readonly cpus?: number;
@@ -446,7 +443,7 @@ export type ProcessReference = {
 export type Queue = {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database?: string | Request;
     /** Name of the queue, under which the backend owns it. */
@@ -458,14 +455,11 @@ export type Queue = {
 /** When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
 export type Ready = "notify" | HttpProbe | TcpProbe | ExecProbe;
 
-/**
- * A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in
- * (decision 559).
- */
+/** A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in. */
 export type Receive = {
     /**
      * The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559).
+     * its key.
      */
     readonly database?: string | Request;
     /** The queue, as `needs` prints its value. */
@@ -555,7 +549,7 @@ export type Start = "boot" | "login" | "manual";
 /**
  * How an app process is kept, as its writer departs from no probe and a stop's own defaults.
  *
- * It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).
+ * It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.
  */
 export type Steady = {
     /** When a started copy counts as ready, where none makes it ready once started. */
@@ -572,7 +566,7 @@ export type Stop = {
     readonly within?: Duration;
 };
 
-/** How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541). */
+/** How long a stream keeps an entry no group read, each send trimming by it. */
 export type Stream = {
     /** How long an entry no group read is kept: 7 days unless stated. */
     readonly retention?: Duration;
@@ -792,12 +786,12 @@ export function backend(backend: string, options: {
     readonly environments?: ReadonlyArray<Environment>;
     /**
      * Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
-     * its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+     * its object storage form holds stored state and each environment's first backup target, and a backend with machines states one.
      */
     readonly forms?: ReadonlyArray<Form>;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
-    /** The private network every machine and CI join, which a backend with machines states with its first machine (decision 621). */
+    /** The private network every machine and CI join, which a backend with machines states with its first machine. */
     readonly network?: Network;
 } = {}): Document {
     return _kernel.written({ ...options, backend: backend, schema: _kernel.version });
@@ -817,17 +811,17 @@ export function environment(name: string, options: {
     readonly containers?: ReadonlyArray<Container>;
     /** Programs a host's supervisor runs here. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620). */
+    /** Each category, and each slot of the backend, whose form here differs from the backend's `forms`. */
     readonly forms?: ReadonlyArray<Form>;
     /** Instances that need their own values, where the requests of the apps derive the rest. */
     readonly instances?: ReadonlyArray<Instance>;
-    /** Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625). */
+    /** Prefix of each of its names, so it shares a zone and a list of routes with another environment. */
     readonly label?: string;
     /** Machines this environment can place things on, each of which sits in this environment alone. */
     readonly machines?: ReadonlyArray<Machine>;
     /** Each category served by a member other than its default. */
     readonly members?: ReadonlyArray<Member>;
-    /** Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623). */
+    /** Where a process, a container, a daemon, or an instance runs, and how many copies. */
     readonly place?: ReadonlyArray<Place>;
     /** Host names and paths that reach a process or a container, beside the routes the resolver derives. */
     readonly routes?: ReadonlyArray<Route>;
@@ -835,7 +829,7 @@ export function environment(name: string, options: {
     readonly scheduling?: Scheduling;
     /** Values of an app's settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
-    /** Zone its routes answer under, where a route names no zone of its own (decision 627). */
+    /** Zone its routes answer under, where a route names no zone of its own. */
     readonly zone?: Zone;
 } = {}): Environment {
     const { apps: _0, ..._options } = options;
@@ -849,9 +843,9 @@ export function environment(name: string, options: {
  * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
  */
 export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, name: string, options: {
-    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638). */
+    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it. */
     readonly major?: number;
-    /** Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624). */
+    /** Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives. */
     readonly move?: Move;
     /** Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated. */
     readonly serves?: readonly [{
@@ -911,7 +905,7 @@ export function rustfs(): "rustfs" {
 }
 
 /**
- * Where a thing of an environment runs, and how many copies run (decision 623).
+ * Where a thing of an environment runs, and how many copies run.
  *
  * @param thing What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
  */
@@ -942,13 +936,13 @@ export function postgres(options: {
 
 /** A bucket of object storage, with how its objects are served and kept. */
 export function bucket(options: {
-    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466). */
+    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated. */
     readonly cors?: readonly [string, ...ReadonlyArray<string>];
-    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467). */
+    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated. */
     readonly expire?: Days;
-    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465). */
+    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated. */
     readonly public?: boolean;
-    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468). */
+    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated. */
     readonly versions?: boolean;
 } = {}): {
     readonly bucket: Objects;
@@ -986,7 +980,7 @@ export function queue(): "queue";
 export function queue(name: string, options?: {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -997,7 +991,7 @@ export function queue(name: string, options?: {
 export function queue(options: {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -1008,7 +1002,7 @@ export function queue(options: {
 export function queue(options: {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -1019,7 +1013,7 @@ export function queue(options: {
 export function queue(options: {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -1030,7 +1024,7 @@ export function queue(options: {
 export function queue(name?: string | {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -1038,7 +1032,7 @@ export function queue(name?: string | {
 }, options: {
     /**
      * The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+     * its key: a private queue's alone, since a named queue's receiver states its own.
      */
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
@@ -1060,7 +1054,7 @@ export function receive(queue: {
 }, options: {
     /**
      * The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-     * its key (decision 559).
+     * its key.
      */
     readonly database?: Request;
 } = {}): {
@@ -1071,7 +1065,7 @@ export function receive(queue: {
 
 /**
  * The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it
- * states one (decision 626).
+ * states one.
  */
 export function identity(options: {
     /**

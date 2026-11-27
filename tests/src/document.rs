@@ -146,7 +146,7 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
 )]
 #[case::cycle(|| Ok(Refusal::Cycle { daemon: Id { name: Name::try_new("sync")? } }), "`daemon:sync` starts after itself, through `after`")]
 fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: String) -> Result<(), Refusal> {
-    assert_eq!(refusal()?.to_string(), want, "decision [387]: each relation names its subjects, and a value what it is not");
+    assert_eq!(refusal()?.to_string(), want, "each relation names its subjects, and a value what it is not");
     Ok(())
 }
 

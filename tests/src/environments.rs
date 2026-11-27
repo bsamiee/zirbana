@@ -89,7 +89,7 @@ fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Re
 #[test]
 fn environment_of_identity_alone_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let environment = environment(include_str!("../fixtures/environment-bare/document.json"))?;
-    assert_eq!(environment, Environment { id: environment_named("production")?, .. }, "decisions [99], [141], [156], [166], and [373]: `environment:` and its name, no default written, and no row");
+    assert_eq!(environment, Environment { id: environment_named("production")?, .. }, "`environment:` and its name, no default written, and no row");
     Ok(())
 }
 
@@ -99,7 +99,7 @@ fn owned_machine_of_host_alone_decodes_as_written() -> Result<(), Box<dyn core::
     assert_eq!(
         environment,
         Environment { id: environment_named("home")?, machines: vec![owned("box", "203.0.113.7", None)?], .. },
-        "decisions [148] and [186]: identity and capacity, `user` absent where the resolver applies its own"
+        "identity and capacity, `user` absent where the resolver applies its own"
     );
     Ok(())
 }
@@ -166,7 +166,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
         ..
     };
     let environment = environment(include_str!("../fixtures/environment-production/document.json"))?;
-    assert_eq!(environment, want, "decisions [141] to [177], [196], [373], [374], [386], [623] to [625], and [627]");
+    assert_eq!(environment, want, "every field of a production environment, as written");
     Ok(())
 }
 
@@ -196,7 +196,7 @@ fn fleet_under_a_cluster_decodes_as_written() -> Result<(), Box<dyn core::error:
         ..
     };
     let fleet = environment(include_str!("../fixtures/environment-fleet/document.json"))?;
-    assert_eq!(fleet, want, "decisions [147], [154], [173], [373], [623], and [637]: no `servers`, each thing placed by its row, a binary present on its host when unstated");
+    assert_eq!(fleet, want, "no `servers`, each thing placed by its row, a binary present on its host when unstated");
     Ok(())
 }
 
@@ -207,7 +207,7 @@ fn fleet_under_a_cluster_decodes_as_written() -> Result<(), Box<dyn core::error:
 #[case::highest(65_535)]
 fn instance_major_decodes_as_written(#[case] major: u16) -> Result<(), Failure> {
     let majors = stated(&format!(r#""instances":[{{"part":"postgres","id":"instance:main","major":{major}}}]"#))?.instances.into_iter().map(|instance| instance.major).collect::<Vec<_>>();
-    assert_eq!(majors, vec![NonZero::new(major)], "decision [174]: a whole number from 1 to 65535: {major}");
+    assert_eq!(majors, vec![NonZero::new(major)], "a whole number from 1 to 65535: {major}");
     Ok(())
 }
 
@@ -217,7 +217,7 @@ fn instance_major_decodes_as_written(#[case] major: u16) -> Result<(), Failure> 
 #[case::identity("identity", Part::Identity)]
 fn instance_part_decodes_from_its_request_word(#[case] word: &str, #[case] want: Part) -> Result<(), Failure> {
     let parts = stated(&format!(r#""instances":[{{"part":"{word}","id":"instance:main"}}]"#))?.instances.into_iter().map(|instance| instance.part).collect::<Vec<_>>();
-    assert_eq!(parts, vec![want], "decisions [173] and [371]: the request builder's word, {word}");
+    assert_eq!(parts, vec![want], "the request builder's word, {word}");
     Ok(())
 }
 
@@ -235,7 +235,7 @@ fn instance_part_decodes_from_its_request_word(#[case] word: &str, #[case] want:
 fn place_row_decodes_as_written(#[case] row: &str, #[case] want: fn() -> Result<Place, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let held = r#""machines":[@web],"instances":[{"part":"postgres","id":"instance:main"}],"daemons":[{"id":"daemon:exporter","command":["exporter"]}]"#;
     let place = stated(&format!(r#"{held},"place":[{row}]"#))?.place;
-    assert_eq!(place, vec![want()?], "decision [623]: {row}");
+    assert_eq!(place, vec![want()?], "{row}");
     Ok(())
 }
 
@@ -244,18 +244,14 @@ fn place_row_decodes_as_written(#[case] row: &str, #[case] want: fn() -> Result<
 #[case::local_after_a_word("nonlocal")]
 fn environment_whose_name_holds_local_decodes_as_written(#[case] name: &str) -> Result<(), Box<dyn core::error::Error>> {
     let ids = golden(&document(&format!(r#"[{{"id":"environment:{name}"}}]"#)))?.environments.into_iter().map(|environment| environment.id).collect::<Vec<_>>();
-    assert_eq!(ids, vec![environment_named(name)?], "decision [145]: the name `local` alone is refused");
+    assert_eq!(ids, vec![environment_named(name)?], "the name `local` alone is refused");
     Ok(())
 }
 
 #[test]
 fn environment_named_local_is_refused_by_the_identity_rule() {
     let id = "environment:local";
-    assert_eq!(
-        id.parse::<Id<{ Kind::Environment }>>(),
-        Err(Refusal::Value { rule: Rule::Identity(Kind::Environment), found: id.to_owned() }),
-        "decision [145]: an identity rule that leaves out `local`"
-    );
+    assert_eq!(id.parse::<Id<{ Kind::Environment }>>(), Err(Refusal::Value { rule: Rule::Identity(Kind::Environment), found: id.to_owned() }), "an identity rule that leaves out `local`");
 }
 
 #[rstest]
@@ -263,7 +259,7 @@ fn environment_named_local_is_refused_by_the_identity_rule() {
 #[case::second_label_of_sixty_three(&format!("example.{}", "a".repeat(63)))]
 #[case::two_hundred_fifty_three_in_all(&format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)))]
 fn domain_within_the_rule_is_kept_unchanged(#[case] domain: &str) -> Result<(), Refusal> {
-    assert_eq!(Domain::try_new(domain)?.as_ref(), domain, "decision [142]: labels of 1 to 63 characters, 253 in all");
+    assert_eq!(Domain::try_new(domain)?.as_ref(), domain, "labels of 1 to 63 characters, 253 in all");
     Ok(())
 }
 
@@ -278,7 +274,7 @@ fn domain_within_the_rule_is_kept_unchanged(#[case] domain: &str) -> Result<(), 
 #[case::trailing_dot("shop.example.")]
 #[case::leading_dot(".shop.example")]
 fn domain_outside_the_rule_is_refused_as_written(#[case] domain: &str) {
-    assert_eq!(Domain::try_new(domain).map(|_| ()), Err(Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }), "decision [142]: domain {domain:?}");
+    assert_eq!(Domain::try_new(domain).map(|_| ()), Err(Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }), "domain {domain:?}");
 }
 
 #[rstest]
@@ -286,7 +282,7 @@ fn domain_outside_the_rule_is_refused_as_written(#[case] domain: &str) {
 #[case::host_name_of_four_numbers_no_address_holds("999.7.8.9")]
 #[case::two_hundred_fifty_three_in_all(&format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)))]
 fn host_within_the_rule_is_kept_unchanged(#[case] host: &str) -> Result<(), Refusal> {
-    assert_eq!(Host::try_new(host)?.as_ref(), host, "decision [186]: an IP address or a host name by the domain label rule");
+    assert_eq!(Host::try_new(host)?.as_ref(), host, "an IP address or a host name by the domain label rule");
     Ok(())
 }
 
@@ -297,7 +293,7 @@ fn host_within_the_rule_is_kept_unchanged(#[case] host: &str) -> Result<(), Refu
 #[case::ipv6_with_a_zone_index("fe80::1%eth0")]
 #[case::ipv6_of_two_gaps("2001:db8:::1")]
 fn host_outside_the_rule_is_refused_as_written(#[case] host: &str) {
-    assert_eq!(Host::try_new(host).map(|_| ()), Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }), "decision [186]: host {host:?}");
+    assert_eq!(Host::try_new(host).map(|_| ()), Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }), "host {host:?}");
 }
 
 #[rstest]
@@ -305,7 +301,7 @@ fn host_outside_the_rule_is_refused_as_written(#[case] host: &str) {
 #[case::empty("")]
 #[case::space("/my shop")]
 fn route_path_outside_the_rule_is_refused_as_written(#[case] path: &str) {
-    assert_eq!(HttpPath::try_new(path).map(|_| ()), Err(Refusal::Value { rule: Rule::Path, found: path.to_owned() }), "decision [176]: `/`, then no whitespace and no control character: {path:?}");
+    assert_eq!(HttpPath::try_new(path).map(|_| ()), Err(Refusal::Value { rule: Rule::Path, found: path.to_owned() }), "`/`, then no whitespace and no control character: {path:?}");
 }
 
 // --- [REFUSED]
@@ -316,7 +312,7 @@ fn route_path_outside_the_rule_is_refused_as_written(#[case] path: &str) {
 #[case::environment_as_a_list(r#"[["environment:production",null,null,[],null,[],[],null,[],null,[],[],[],[],[]]]"#, "environments[0]")]
 #[case::identity_of_another_kind(r#"[{"id":"machine:production"}]"#, "environments[0].id")]
 #[case::second_environment_at_its_index(r#"[{"id":"environment:production"},{"id":"environment:staging","label":"Staging"}]"#, "environments[1].label")]
-fn refused_environment_is_named_by_its_path(#[case] environments: &str, #[case] path: &str) { assert_refused_at(&document(environments), golden, path, "decisions [141] and [145]"); }
+fn refused_environment_is_named_by_its_path(#[case] environments: &str, #[case] path: &str) { assert_refused_at(&document(environments), golden, path, "a refused environment, named by its path"); }
 
 #[rstest]
 #[case::field_an_environment_does_not_hold(r#""region":"nyc3""#, "environments[0].region")]
@@ -329,14 +325,14 @@ fn refused_environment_is_named_by_its_path(#[case] environments: &str, #[case] 
 #[case::label_outside_the_name_rule(r#""label":"Live""#, "environments[0].label")]
 #[case::label_of_two_hyphens(r#""label":"pr--7""#, "environments[0].label")]
 fn refused_environment_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
-    assert_refused_at(&document(&production(fields)), golden, path, "decisions [147], [156], [167], [373], [623], [625], [631], and [637]");
+    assert_refused_at(&document(&production(fields)), golden, path, "a refused field of an environment, named by its path");
 }
 
 #[rstest]
 #[case::identity_alone(r#"[{"id":"environment:production","zone":"zone:example.com"}]"#, "environments[0].zone")]
 #[case::form_of_no_vendor(r#"[{"id":"environment:production","zone":{"example.zone":{"id":"zone:example.com"}}}]"#, "environments[0].zone")]
 #[case::domain_refused(r#"[{"id":"environment:production","zone":{"cloudflare.zone":{"id":"zone:Example.com"}}}]"#, "environments[0].zone.cloudflare.zone.id")]
-fn refused_zone_is_named_by_its_path(#[case] environments: &str, #[case] path: &str) { assert_refused_at(&document(environments), golden, path, "decision [627]"); }
+fn refused_zone_is_named_by_its_path(#[case] environments: &str, #[case] path: &str) { assert_refused_at(&document(environments), golden, path, "a refused zone, named by its path"); }
 
 #[rstest]
 #[case::as_a_list(r#"["machine:web",{"ssh":{"host":"203.0.113.7"}}]"#, "")]
@@ -348,7 +344,7 @@ fn refused_zone_is_named_by_its_path(#[case] environments: &str, #[case] path: &
 #[case::ssh_as_a_list(r#"{"id":"machine:web","capacity":{"ssh":["203.0.113.7",null]}}"#, ".capacity.ssh")]
 #[case::ssh_with_a_port(r#"{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","port":22}}}"#, ".capacity.ssh.port")]
 fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
-    assert_refused_at(&document(&production(&format!(r#""machines":[{row}]"#))), golden, &format!("environments[0].machines[0]{path}"), "decisions [148] and [186]");
+    assert_refused_at(&document(&production(&format!(r#""machines":[{row}]"#))), golden, &format!("environments[0].machines[0]{path}"), "a refused machine, named by its path");
 }
 
 #[rstest]
@@ -372,7 +368,7 @@ fn refused_machine_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::move_outside_its_words(r#"{"part":"postgres","id":"instance:main","move":"dump"}"#, ".move")]
 fn refused_instance_is_named_by_its_path(#[case] instance: &str, #[case] path: &str) {
     let text = document(&production(&format!(r#""machines":[@web],"instances":[{instance}]"#)));
-    assert_refused_at(&text, golden, &format!("environments[0].instances[0]{path}"), "decisions [143], [153], [171], [174], [371], and [373]");
+    assert_refused_at(&text, golden, &format!("environments[0].instances[0]{path}"), "a refused instance, named by its path");
 }
 
 #[rstest]
@@ -391,7 +387,7 @@ fn refused_instance_is_named_by_its_path(#[case] instance: &str, #[case] path: &
 #[case::on_of_no_form(r#"{"thing":"bucket","on":"seaweedfs"}"#, ".on")]
 #[case::replicas_zero(r#"{"thing":"container:search","replicas":0}"#, ".replicas")]
 fn refused_place_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
-    assert_refused_at(&document(&production(&format!(r#""machines":[@web],"place":[{row}]"#))), golden, &format!("environments[0].place[0]{path}"), "decisions [146] and [623]");
+    assert_refused_at(&document(&production(&format!(r#""machines":[@web],"place":[{row}]"#))), golden, &format!("environments[0].place[0]{path}"), "a refused place row, named by its path");
 }
 
 #[rstest]
@@ -404,7 +400,7 @@ fn refused_place_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str)
 #[case::host_in_place_of_subdomain(r#"{"target":{"app":"app:portfolio","process":"web"},"host":"www"}"#, ".host")]
 #[case::timeout_of_no_unit(r#"{"target":{"app":"app:portfolio","process":"web"},"timeout":"30"}"#, ".timeout")]
 fn refused_route_is_named_by_its_path(#[case] route: &str, #[case] path: &str) {
-    assert_refused_at(&document(&production(&format!(r#""routes":[{route}]"#))), golden, &format!("environments[0].routes[0]{path}"), "decisions [151], [176], and [374]");
+    assert_refused_at(&document(&production(&format!(r#""routes":[{route}]"#))), golden, &format!("environments[0].routes[0]{path}"), "a refused route, named by its path");
 }
 
 #[rstest]
@@ -413,7 +409,7 @@ fn refused_route_is_named_by_its_path(#[case] route: &str, #[case] path: &str) {
 #[case::key_repeated(r#"{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}"#, ".values")]
 #[case::row_with_an_identity(r#"{"id":"set:portfolio","app":"app:portfolio","values":{"logLevel":"warn"}}"#, ".id")]
 fn refused_set_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
-    assert_refused_at(&document(&production(&format!(r#""settings":[{row}]"#))), golden, &format!("environments[0].settings[0]{path}"), "decisions [146] and [152]");
+    assert_refused_at(&document(&production(&format!(r#""settings":[{row}]"#))), golden, &format!("environments[0].settings[0]{path}"), "a refused set row, named by its path");
 }
 
 #[rstest]
@@ -423,7 +419,7 @@ fn refused_set_row_is_named_by_its_path(#[case] row: &str, #[case] path: &str) {
 #[case::container_on_a_machine(r#""containers":[{"id":"container:search","image":"<image>","on":"machine:web"}]"#, "environments[0].containers[0].on")]
 #[case::daemon_on_a_machine(r#""daemons":[{"id":"daemon:exporter","command":["exporter"],"on":"machine:web"}]"#, "environments[0].daemons[0].on")]
 fn refused_container_or_daemon_of_an_environment_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
-    assert_refused_at(&document(&production(fields)), golden, path, "decisions [154], [196], and [623]");
+    assert_refused_at(&document(&production(fields)), golden, path, "a refused container or daemon, named by its path");
 }
 
 // --- [RULES]
@@ -462,7 +458,7 @@ fn refused_container_or_daemon_of_an_environment_is_named_by_its_path(#[case] fi
 fn one_identity_declared_twice_in_its_scope_is_refused_once_by_that_scope(#[case] environments: &str, #[case] kind: Kind, #[case] name: &str, #[case(opt)] scope: Option<&str>) -> Result<(), Refusal> {
     let by = scope.map_or(Ok(Subject::Backend), |scope| thing(Kind::Environment, scope))?;
     let want = Refusal::Duplicate { subject: thing(kind, name)?, by: nebts![by] };
-    assert_refusals(&document(environments), checked, &[want], "decisions [141], [143], [144], and [158]: unique in its environment, or in the backend where none is named");
+    assert_refusals(&document(environments), checked, &[want], "unique in its environment, or in the backend where none is named");
     Ok(())
 }
 
@@ -470,13 +466,13 @@ fn one_identity_declared_twice_in_its_scope_is_refused_once_by_that_scope(#[case
 #[case::container(r#"{"containers":[{"id":"container:search","image":"<image>","on":"machine:web"}]}"#, "local.containers[0].on")]
 #[case::daemon(r#"{"daemons":[{"id":"daemon:exporter","command":["exporter"],"on":"machine:web"}]}"#, "local.daemons[0].on")]
 fn thing_of_local_placed_on_a_machine_is_refused_at_its_on(#[case] local: &str, #[case] path: &str) {
-    assert_refused_at(&backend(Some(ROOT), Some(local), r#"[{"id":"environment:production","machines":[@web]}]"#), golden, path, "decisions [154] and [623]: no `on` in `local`");
+    assert_refused_at(&backend(Some(ROOT), Some(local), r#"[{"id":"environment:production","machines":[@web]}]"#), golden, path, "no `on` in `local`");
 }
 
 #[test]
 fn app_named_twice_in_apps_is_refused_once() -> Result<(), Refusal> {
     let want = unresolved(in_production()?, thing(Kind::App, "shop")?, Subject::Backend);
-    assert_refusals(&document(&production(r#""apps":["app:shop","app:shop"]"#)), checked, &[want], "decision [160]: one relation, refused once");
+    assert_refusals(&document(&production(r#""apps":["app:shop","app:shop"]"#)), checked, &[want], "one relation, refused once");
     Ok(())
 }
 
@@ -491,7 +487,7 @@ fn app_named_twice_in_apps_is_refused_once() -> Result<(), Refusal> {
 #[case::part(r#""place":[{"thing":"postgres","on":"machine:far"}]"#, Thing::Part(Part::Postgres))]
 fn place_row_naming_a_machine_outside_its_environment_is_refused_by_its_row(#[case] fields: &str, #[case] placing: Thing) -> Result<(), Refusal> {
     let want = unresolved(row(placing), thing(Kind::Machine, "far")?, in_production()?);
-    assert_refusals(&document(&production(&format!(r#""machines":[@web],{fields}"#))), checked, &[want], "decisions [147] and [623]");
+    assert_refusals(&document(&production(&format!(r#""machines":[@web],{fields}"#))), checked, &[want], "a place row naming a machine outside its environment, refused by that row");
     Ok(())
 }
 
@@ -499,7 +495,7 @@ fn place_row_naming_a_machine_outside_its_environment_is_refused_by_its_row(#[ca
 fn machine_named_twice_by_one_row_outside_its_environment_is_refused_once() -> Result<(), Refusal> {
     let fields = r#""machines":[@web],"containers":[{"id":"container:search","image":"<image>"}],"place":[{"thing":"container:search","on":["machine:far","machine:far"]}]"#;
     let want = unresolved(row(Thing::Container(Id { name: Name::try_new("search")? })), thing(Kind::Machine, "far")?, in_production()?);
-    assert_refusals(&document(&production(fields)), checked, &[want], "decision [623]: one relation, refused once");
+    assert_refusals(&document(&production(fields)), checked, &[want], "one relation, refused once");
     Ok(())
 }
 
@@ -509,7 +505,7 @@ fn machine_named_twice_by_one_row_outside_its_environment_is_refused_once() -> R
 #[case::instance(r#"{"thing":"instance:main"}"#, Thing::Instance(Id { name: Name::try_new("main")? }), thing(Kind::Instance, "main"))]
 fn place_row_of_a_thing_its_environment_lacks_is_refused_by_its_row(#[case] placed: &str, #[case] placing: Thing, #[case] names: Result<Subject, Refusal>) -> Result<(), Refusal> {
     let want = unresolved(row(placing), names?, in_production()?);
-    assert_refusals(&document(&production(&format!(r#""place":[{placed}]"#))), checked, &[want], "decision [623]: a container, a daemon, or an instance of its environment");
+    assert_refusals(&document(&production(&format!(r#""place":[{placed}]"#))), checked, &[want], "a container, a daemon, or an instance of its environment");
     Ok(())
 }
 
@@ -522,7 +518,7 @@ fn place_row_of_a_thing_its_environment_lacks_is_refused_by_its_row(#[case] plac
 fn place_row_at_a_form_outside_its_things_category_is_refused_by_its_row(#[case] placed: &str, #[case] placing: fn() -> Result<Thing, Refusal>, #[case] form: Form) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>"}}],"instances":[{{"part":"cache","id":"instance:sessions"}}],"place":[{placed}]"#);
     let want = Refusal::Unhonored { subject: row(placing()?), field: Field::On, by: By::Form(form) };
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decision [623]: a form outside the thing's category is refused at check");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "a form outside the thing's category is refused at check");
     Ok(())
 }
 
@@ -530,7 +526,7 @@ fn place_row_at_a_form_outside_its_things_category_is_refused_by_its_row(#[case]
 fn thing_placed_by_two_rows_is_refused_once_by_its_environment() -> Result<(), Refusal> {
     let fields = r#""machines":[@web,@box],"place":[{"thing":"postgres","on":"machine:web"},{"thing":"bucket"},{"thing":"postgres","on":"machine:box"}]"#;
     let want = Refusal::Duplicate { subject: row(Thing::Part(Part::Postgres)), by: nebts![in_production()?] };
-    assert_refusals(&document(&production(fields)), checked, &[want], "decision [623]: one row states where a thing runs");
+    assert_refusals(&document(&production(fields)), checked, &[want], "one row states where a thing runs");
     Ok(())
 }
 
@@ -541,7 +537,7 @@ fn thing_placed_by_two_rows_is_refused_once_by_its_environment() -> Result<(), R
 #[case::twice_in_serves(r#""instances":[{"part":"postgres","id":"instance:jobs","serves":["app:shop","app:portfolio","app:shop"]}]"#, Kind::Instance, "jobs")]
 fn app_the_backend_does_not_declare_is_refused_once_by_what_names_it(#[case] fields: &str, #[case] kind: Kind, #[case] name: &str) -> Result<(), Refusal> {
     let want = unresolved(thing(kind, name)?, thing(Kind::App, "shop")?, Subject::Backend);
-    assert_refusals(&document(&production(fields)), checked, &[want], "decision [160]: listed after an app the backend declares");
+    assert_refusals(&document(&production(fields)), checked, &[want], "listed after an app the backend declares");
     Ok(())
 }
 
@@ -549,7 +545,7 @@ fn app_the_backend_does_not_declare_is_refused_once_by_what_names_it(#[case] fie
 fn set_row_of_an_app_the_backend_does_not_declare_is_refused_by_that_row() -> Result<(), Refusal> {
     let fields = r#""settings":[{"app":"app:shop","values":{"logLevel":"warn"}}]"#;
     let want = unresolved(Subject::from(Row::Set { app: app("shop")? }), thing(Kind::App, "shop")?, Subject::Backend);
-    assert_refusals(&document(&production(fields)), checked, &[want], "decision [160]: the app alone, since no key of an undeclared app is known");
+    assert_refusals(&document(&production(fields)), checked, &[want], "the app alone, since no key of an undeclared app is known");
     Ok(())
 }
 
@@ -559,7 +555,7 @@ fn set_row_of_an_app_the_backend_does_not_declare_is_refused_by_that_row() -> Re
 fn named_queue_no_app_requests_is_refused_once_by_its_instance(#[case] serves: &str) -> Result<(), Refusal> {
     let fields = format!(r#""instances":[{{"part":"postgres","id":"instance:jobs","serves":{serves}}}]"#);
     let want = unresolved(thing(Kind::Instance, "jobs")?, Subject::Owner(Owner::Backend { name: Name::try_new("thumbs")? }), Subject::Backend);
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decision [160]: once however often `serves` names it");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "once however often `serves` names it");
     Ok(())
 }
 
@@ -570,7 +566,7 @@ fn rows_of_an_app_apps_leaves_out_are_refused_each_by_its_row() -> Result<(), Re
         unresolved(thing(Kind::Instance, "jobs")?, thing(Kind::App, "portfolio")?, in_production()?),
         unresolved(Subject::from(Row::Set { app: app("portfolio")? }), thing(Kind::App, "portfolio")?, in_production()?),
     ];
-    assert_refusals(&document(&production(fields)), checked, &want, "decision [160]: a `serves` entry and a set row, in any order");
+    assert_refusals(&document(&production(fields)), checked, &want, "a `serves` entry and a set row, in any order");
     Ok(())
 }
 
@@ -578,7 +574,7 @@ fn rows_of_an_app_apps_leaves_out_are_refused_each_by_its_row() -> Result<(), Re
 fn place_row_of_an_app_the_backend_does_not_declare_is_refused_by_its_fields() -> Result<(), Refusal> {
     let fields = r#""machines":[@web],"place":[{"thing":{"app":"app:shop","process":"work"},"on":"machine:web"}]"#;
     let want = unresolved(row(Thing::Process(process("shop", "work")?)), thing(Kind::App, "shop")?, Subject::Backend);
-    assert_refusals(&document(&production(fields)), checked, &[want], "decisions [146], [160], and [623]");
+    assert_refusals(&document(&production(fields)), checked, &[want], "a place row of an undeclared app, refused by its fields");
     Ok(())
 }
 
@@ -588,7 +584,7 @@ fn place_row_of_an_app_the_backend_does_not_declare_is_refused_by_its_fields() -
 fn place_row_of_a_process_its_app_does_not_declare_is_refused_by_its_row(#[case] app_name: &str, #[case] name: &str) -> Result<(), Refusal> {
     let fields = format!(r#""machines":[@web],"place":[{{"thing":{{"app":"app:portfolio","process":"work"}}}},{{"thing":{{"app":"app:{app_name}","process":"{name}"}}}}]"#);
     let want = unresolved(row(Thing::Process(process(app_name, name)?)), Subject::Process(process(app_name, name)?), thing(Kind::App, app_name)?);
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decisions [146], [160], [372], and [623]: past a row of a declared process");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "past a row of a declared process");
     Ok(())
 }
 
@@ -596,7 +592,7 @@ fn place_row_of_a_process_its_app_does_not_declare_is_refused_by_its_row(#[case]
 fn place_row_of_an_app_apps_leaves_out_is_refused_by_its_row() -> Result<(), Refusal> {
     let fields = r#""machines":[@web],"apps":["app:docs"],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":"machine:web"}]"#;
     let want = unresolved(row(Thing::Process(portfolio("work")?)), thing(Kind::App, "portfolio")?, in_production()?);
-    assert_refusals(&document(&production(fields)), checked, &[want], "decisions [160] and [623]");
+    assert_refusals(&document(&production(fields)), checked, &[want], "a place row of an app `apps` leaves out, refused by that row");
     Ok(())
 }
 
@@ -605,7 +601,7 @@ fn place_row_of_an_app_apps_leaves_out_is_refused_by_its_row() -> Result<(), Ref
 #[case::past_a_route_of_its_own_zone(r#"[{"id":"environment:production","routes":[{"target":{"app":"app:portfolio","process":"web"},"zone":@org},{"target":"identity"}]}]"#)]
 fn routes_of_an_environment_of_no_zone_are_refused_once_by_it(#[case] environments: &str) -> Result<(), Refusal> {
     let want = Refusal::Unhonored { subject: in_production()?, field: Field::Routes, by: By::NoZone };
-    assert_refusals(&document(environments), checked, &[want], "decision [627]: a route answers under its environment's zone or its own");
+    assert_refusals(&document(environments), checked, &[want], "a route answers under its environment's zone or its own");
     Ok(())
 }
 
@@ -615,7 +611,7 @@ fn routes_of_an_environment_of_no_zone_are_refused_once_by_it(#[case] environmen
 fn route_to_a_process_its_app_does_not_declare_is_refused_by_its_address(#[case] app_name: &str, #[case] name: &str) -> Result<(), Refusal> {
     let fields = format!(r#""routes":[{{"target":{{"app":"app:{app_name}","process":"{name}"}}}}]"#);
     let want = unresolved(address("example.com", None, None)?, Subject::Process(process(app_name, name)?), thing(Kind::App, app_name)?);
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decisions [161] and [372]");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "a route to a process its app does not declare, refused by its address");
     Ok(())
 }
 
@@ -623,7 +619,7 @@ fn route_to_a_process_its_app_does_not_declare_is_refused_by_its_address(#[case]
 fn route_to_a_process_of_an_app_apps_leaves_out_is_refused_by_its_address() -> Result<(), Refusal> {
     let fields = r#""apps":["app:docs"],"routes":[{"target":{"app":"app:portfolio","process":"web"}}]"#;
     let want = unresolved(address("example.com", None, None)?, thing(Kind::App, "portfolio")?, in_production()?);
-    assert_refusals(&document(&production(fields)), checked, &[want], "decision [161]");
+    assert_refusals(&document(&production(fields)), checked, &[want], "a route to a process of an app `apps` leaves out, refused by its address");
     Ok(())
 }
 
@@ -640,7 +636,7 @@ fn route_to_a_process_of_an_app_apps_leaves_out_is_refused_by_its_address() -> R
 )]
 fn route_to_a_container_its_environment_lacks_is_refused_by_its_address(#[case] local: Option<&str>, #[case] environments: &str) -> Result<(), Refusal> {
     let want = unresolved(address("example.com", None, None)?, thing(Kind::Container, "search")?, in_production()?);
-    assert_refusals(&backend(Some(ROOT), local, environments), checked, &[want], "decisions [144], [161], and [177]: a route's container sits in its environment");
+    assert_refusals(&backend(Some(ROOT), local, environments), checked, &[want], "a route's container sits in its environment");
     Ok(())
 }
 
@@ -650,7 +646,7 @@ fn route_to_a_container_its_environment_lacks_is_refused_by_its_address(#[case] 
 fn route_to_a_target_of_no_port_is_refused_by_its_address(#[case] route: &str, #[case(opt)] subdomain: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>"}}],"routes":[{route}]"#);
     let want = Refusal::Unhonored { subject: address("example.com", subdomain, path)?, field: Field::Target, by: By::Port };
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decisions [161] and [196]");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "a route to a target of no port, refused by its address");
     Ok(())
 }
 
@@ -666,7 +662,7 @@ fn route_to_a_target_of_no_port_is_refused_by_its_address(#[case] route: &str, #
 fn routes_of_one_name_and_path_are_refused_once_by_their_environment(#[case] routes: &str, #[case(opt)] subdomain: Option<&str>, #[case(opt)] path: Option<&str>) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>","port":7700}}],"routes":{routes}"#);
     let want = Refusal::Duplicate { subject: address("example.com", subdomain, path)?, by: nebts![in_production()?] };
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decisions [161], [625], and [627]");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "routes of one name and path, refused once by their environment");
     Ok(())
 }
 
@@ -694,7 +690,7 @@ fn routes_of_one_name_and_path_are_refused_once_by_their_environment(#[case] rou
 fn one_name_routed_from_several_environments_is_refused_once_by_each(#[case] environments: &str, #[case] subdomain: Option<&str>, #[case] by: NEVec<&str>) -> Result<(), Refusal> {
     let by = by.into_nonempty_iter().map(|name| thing(Kind::Environment, name)).collect::<Result<_, _>>()?;
     let want = Refusal::Duplicate { subject: address("example.com", subdomain, None)?, by };
-    assert_refusals(&document(environments), checked, &[want], "decisions [161] and [625]: one DNS record whatever the paths, by zone and name");
+    assert_refusals(&document(environments), checked, &[want], "one DNS record whatever the paths, by zone and name");
     Ok(())
 }
 
@@ -702,7 +698,7 @@ fn one_name_routed_from_several_environments_is_refused_once_by_each(#[case] env
 fn labelled_environment_shares_a_zone_and_its_routes_with_another() {
     let routes = r#"[{"target":{"app":"app:portfolio","process":"web"}},{"target":{"app":"app:portfolio","process":"web"},"subdomain":"api"},{"target":"identity"}]"#;
     let environments = format!(r#"[{{"id":"environment:production","zone":@com,"routes":{routes}}},{{"id":"environment:staging","zone":@com,"label":"staging","routes":{routes}}}]"#);
-    assert_refusals(&document(&environments), checked, &[], "decision [625]: two environments, one route list");
+    assert_refusals(&document(&environments), checked, &[], "two environments, one route list");
 }
 
 #[test]
@@ -710,7 +706,7 @@ fn labelled_name_past_a_label_of_sixty_three_is_refused_as_written() {
     let subdomain = "a".repeat(60);
     let fields = format!(r#""label":"live","routes":[{{"target":{{"app":"app:portfolio","process":"web"}},"subdomain":"{subdomain}"}}]"#);
     let want = Refusal::Value { rule: Rule::Domain, found: format!("live-{subdomain}") };
-    assert_refusals(&document(&production(&fields)), checked, &[want], "decision [625]: `<label>-<subdomain>` is one label of 63 characters at most");
+    assert_refusals(&document(&production(&fields)), checked, &[want], "`<label>-<subdomain>` is one label of 63 characters at most");
 }
 
 #[rstest]
@@ -719,7 +715,7 @@ fn labelled_name_past_a_label_of_sixty_three_is_refused_as_written() {
 fn set_row_naming_a_key_its_app_does_not_set_is_refused_by_that_row(#[case] row: &str, #[case] name: &str, #[case] key: &str) -> Result<(), Refusal> {
     let owner = Subject::Owner(Owner::App { app: app(name)?, key: Key::try_new(key)? });
     let want = unresolved(Subject::from(Row::Set { app: app(name)? }), owner, thing(Kind::App, name)?);
-    assert_refusals(&document(&production(&format!(r#""settings":[{row}]"#))), checked, &[want], "decision [152]: a key the app lacks");
+    assert_refusals(&document(&production(&format!(r#""settings":[{row}]"#))), checked, &[want], "a key the app lacks");
     Ok(())
 }
 
@@ -727,7 +723,7 @@ fn set_row_naming_a_key_its_app_does_not_set_is_refused_by_that_row(#[case] row:
 fn set_row_naming_a_secret_is_refused_by_that_row() -> Result<(), Refusal> {
     let fields = r#""settings":[{"app":"app:portfolio","values":{"stripeKey":"sk_live"}}]"#;
     let want = Refusal::Unhonored { subject: Subject::from(Row::Set { app: app("portfolio")? }), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret };
-    assert_refusals(&document(&production(fields)), checked, &[want], "decision [152]: a `secret()` key, never written in code");
+    assert_refusals(&document(&production(fields)), checked, &[want], "a `secret()` key, never written in code");
     Ok(())
 }
 
@@ -735,7 +731,7 @@ fn set_row_naming_a_secret_is_refused_by_that_row() -> Result<(), Refusal> {
 #[case::twice_the_first_of_no_value(r#"[{"app":"app:portfolio","values":{}},{"app":"app:portfolio","values":{"logLevel":"error"}}]"#)]
 fn second_set_row_of_one_app_is_refused_once_by_its_environment(#[case] settings: &str) -> Result<(), Refusal> {
     let want = Refusal::Duplicate { subject: Subject::from(Row::Set { app: app("portfolio")? }), by: nebts![in_production()?] };
-    assert_refusals(&document(&production(&format!(r#""settings":{settings}"#))), checked, &[want], "decisions [152] and [373]: one row per app, a row of no value counting");
+    assert_refusals(&document(&production(&format!(r#""settings":{settings}"#))), checked, &[want], "one row per app, a row of no value counting");
     Ok(())
 }
 
@@ -743,7 +739,7 @@ fn second_set_row_of_one_app_is_refused_once_by_its_environment(#[case] settings
 fn environment_with_machines_and_no_network_or_store_is_refused_by_its_identity() -> Result<(), Refusal> {
     let environments = r#"[{"id":"environment:preview"},{"id":"environment:production","machines":[@web]}]"#;
     let want = [Refusal::Unhonored { subject: in_production()?, field: Field::Machines, by: By::NoNetwork }, Refusal::Unhonored { subject: in_production()?, field: Field::Machines, by: By::NoStore }];
-    assert_refusals(&backend(None, None, environments), checked, &want, "decisions [620] and [621]: a tailnet and an object storage form, past an environment of none, in any order");
+    assert_refusals(&backend(None, None, environments), checked, &want, "a tailnet and an object storage form, past an environment of none, in any order");
     Ok(())
 }
 
@@ -752,7 +748,7 @@ fn environment_with_machines_and_no_network_or_store_is_refused_by_its_identity(
 #[case::secret_store_alone(r#""network":"tailscale.tailnet","forms":["doppler.project"]"#, By::NoStore)]
 fn environment_with_machines_short_of_one_slot_is_refused_by_it(#[case] root: &str, #[case] by: By) -> Result<(), Refusal> {
     let want = Refusal::Unhonored { subject: in_production()?, field: Field::Machines, by };
-    assert_refusals(&backend(Some(root), None, &production(r#""machines":[@web,@box]"#)), checked, &[want], "decisions [620] and [621]");
+    assert_refusals(&backend(Some(root), None, &production(r#""machines":[@web,@box]"#)), checked, &[want], "an environment with machines, refused for the slot its backend lacks");
     Ok(())
 }
 
@@ -761,7 +757,7 @@ fn environment_with_machines_short_of_one_slot_is_refused_by_it(#[case] root: &s
 #[case::one_secret_store_twice(r#""network":"tailscale.tailnet","forms":["cloudflare.r2","doppler.project","doppler.project"]"#)]
 fn backend_forms_two_of_one_category_are_refused_once_by_the_backend(#[case] root: &str) {
     let want = Refusal::Unhonored { subject: Subject::Backend, field: Field::Forms, by: By::Twice };
-    assert_refusals(&backend(Some(root), None, "[]"), checked, &[want], "decisions [164] and [620]");
+    assert_refusals(&backend(Some(root), None, "[]"), checked, &[want], "two forms of one category, refused once by the backend");
 }
 
 #[rstest]
@@ -770,7 +766,7 @@ fn backend_forms_two_of_one_category_are_refused_once_by_the_backend(#[case] roo
 #[case::no_machine_and_no_root(None, r#""machines":[]"#)]
 #[case::environment_forms_of_their_own(None, r#""forms":["cloudflare.r2","doppler.project"]"#)]
 fn environment_whose_backend_holds_what_its_machines_need_is_kept(#[case] root: Option<&str>, #[case] fields: &str) {
-    assert_refusals(&backend(root, None, &production(fields)), checked, &[], "decisions [166], [620], and [621]");
+    assert_refusals(&backend(root, None, &production(fields)), checked, &[], "no refusal where the backend holds what its machines need");
 }
 
 #[rstest]
@@ -781,7 +777,7 @@ fn environment_whose_backend_holds_what_its_machines_need_is_kept(#[case] root: 
 )]
 fn daemon_after_a_daemon_of_another_environment_is_refused_by_both(#[case(opt)] local: Option<&str>, #[case] environments: &str) -> Result<(), Refusal> {
     let want = unresolved(thing(Kind::Daemon, "sync")?, thing(Kind::Daemon, "net")?, in_production()?);
-    assert_refusals(&backend(Some(ROOT), local, environments), checked, &[want], "decision [144]: `after` names a daemon of its own environment");
+    assert_refusals(&backend(Some(ROOT), local, environments), checked, &[want], "`after` names a daemon of its own environment");
     Ok(())
 }
 
@@ -791,7 +787,7 @@ fn daemons_of_an_environment_around_a_ring_of_five_are_refused_each_beside_an_un
         {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"],"after":["daemon:e"]},{"id":"daemon:e","command":["e"],"after":["daemon:a"]}]"#;
     let mut want = ["a", "b", "c", "d", "e"].into_iter().map(|name| Name::try_new(name).map(|name| Refusal::Cycle { daemon: Id { name } })).collect::<Result<Vec<_>, _>>()?;
     want.push(unresolved(thing(Kind::Daemon, "a")?, thing(Kind::Daemon, "vpn")?, in_production()?));
-    assert_refusals(&document(&production(fields)), checked, &want, "`DESIGN.md` section 08.3, in a named environment, each daemon on the ring and the one it lacks, in any order");
+    assert_refusals(&document(&production(fields)), checked, &want, "in a named environment, each daemon on the ring and the one it lacks, in any order");
     Ok(())
 }
 
@@ -916,7 +912,7 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), R
 #[case::host(|| Ok(Refusal::Value { rule: Rule::Host, found: "box:22".to_owned() }), "`box:22` is not a host: an IP address, or labels as a domain holds them")]
 #[case::path(|| Ok(Refusal::Value { rule: Rule::Path, found: "shop".to_owned() }), "`shop` is not a path: `/`, then no whitespace and no control character")]
 fn each_refusal_of_an_environment_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: &str) -> Result<(), Refusal> {
-    assert_eq!(refusal()?.to_string(), want, "decision [387]: each relation names its subjects, and a row the fields that make it");
+    assert_eq!(refusal()?.to_string(), want, "each relation names its subjects, and a row the fields that make it");
     Ok(())
 }
 

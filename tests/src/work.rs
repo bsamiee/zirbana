@@ -59,7 +59,7 @@ fn fresh_database_naming_queues_takes_its_mover_its_schema_its_rows_and_its_gran
     ]);
     want.extend(rows().into_iter().map(|row| Step::Queue { database: database.clone(), row }));
     want.extend(["use", "send"].into_iter().filter_map(step));
-    assert_eq!(plan(BTreeMap::new())?, Ok(want), "decisions 283, 560, and 562 over nothing observed");
+    assert_eq!(plan(BTreeMap::new())?, Ok(want), "the roles, the database, its bound, the schema, its rows, and its grants, over nothing observed");
     assert_eq!(mover("api_db"), "api_db_mover", "the mover's role of `api_db`");
     Ok(())
 }

@@ -67,8 +67,8 @@ async fn a_program_at_its_pin_is_fetched_again_once_its_pin_changes() -> Result<
     let program = tokio::process::Command::new(folder.path().join("bin/limactl")).arg("--version").stdin(Stdio::null()).output().await?;
     fs_err::tokio::remove_file(folder.path().join("bin/limactl")).await?;
     let removed = install(NOWHERE, pin).await;
-    assert_matches!(unchanged, Ok(()), "decision 413: the program present is at its pin, so nothing is asked of {NOWHERE}");
-    assert_matches!(changed, Err(Unfetched::Request(_)), "decision 413: a program of another pin is fetched again, here from {NOWHERE}");
+    assert_matches!(unchanged, Ok(()), "the program present is at its pin, so nothing is asked of {NOWHERE}");
+    assert_matches!(changed, Err(Unfetched::Request(_)), "a program of another pin is fetched again, here from {NOWHERE}");
     assert_eq!(program.stdout, b"limactl version 2.3.0\n", "the program fetched first stays where a fetch fails");
     assert_matches!(removed, Err(Unfetched::Request(_)), "a program removed beside its receipt is fetched again, here from {NOWHERE}");
     Ok(())
@@ -128,7 +128,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     let run = |words: &[&str]| home.limactl(iter::chain(["shell", "--workdir", "/", "zirbana", "docker", "run", "--rm"], words.iter().copied()));
     let _lock = runtime.block_on(locked(&folder))?;
 
-    assert_eq!(planned(&small)?, Some(Guest::Make), "decision 208: no guest was made under a new home");
+    assert_eq!(planned(&small)?, Some(Guest::Make), "no guest was made under a new home");
     let script = runtime.block_on(prepared(&folder))?;
     writeln!(log, "fetched in {:.1} s", began.elapsed().as_secs_f64())?;
     let version = String::from_utf8(home.ran(["--version"])?.stdout).map_err(io::Error::other)?;
@@ -144,11 +144,11 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     assert_eq!(
         (planned(&small)?, listed()?, runtime.block_on(docker.version())?.version),
         (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_owned())),
-        "decision 210: a guest at its stated size runs on, and decision 416: its Docker at the pinned release"
+        "a guest at its stated size runs on, and its Docker at the pinned release"
     );
     let (system, mounts) =
         (printed(&["shell", "--workdir", "/", "zirbana", "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?, printed(&["list", "--format", "{{len .Config.Mounts}}", "zirbana"])?);
-    assert_eq!((system.as_str(), mounts.as_str()), ("Debian GNU/Linux 13 (trixie)", "0"), "decision 207: Debian 13, with no folder of the Mac mounted, as `--mount none` gives under Colima");
+    assert_eq!((system.as_str(), mounts.as_str()), ("Debian GNU/Linux 13 (trixie)", "0"), "Debian 13, with no folder of the Mac mounted, as `--mount none` gives under Colima");
 
     let (native, foreign) = (run(&[IMAGE, "uname", "-m"]).output()?, run(&["--platform", "linux/amd64", IMAGE, "uname", "-m"]).output()?);
     let handlers = printed(&["shell", "--workdir", "/", "zirbana", "ls", "/proc/sys/fs/binfmt_misc"])?;
@@ -157,7 +157,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     assert_eq!(
         (native.status.success(), foreign.status.success(), said.contains("exec format error"), handlers.contains("rosetta") || handlers.contains("qemu")),
         (true, false, true, false),
-        "decision 516: an amd64 image's program refused by the kernel on a guest with no emulator"
+        "an amd64 image's program refused by the kernel on a guest with no emulator"
     );
 
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -171,7 +171,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
         }
     }
     let asked = asking.wait_with_output()?;
-    assert_eq!((asked.status.code(), String::from_utf8_lossy(&asked.stdout).as_ref()), (Some(0), MARKER), "decision 256: a container reaches the Mac's listener at `host.docker.internal`");
+    assert_eq!((asked.status.code(), String::from_utf8_lossy(&asked.stdout).as_ref()), (Some(0), MARKER), "a container reaches the Mac's listener at `host.docker.internal`");
 
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
     let served = format!("mkdir /www && echo '{MARKER}' > /www/index.html && exec httpd -f -p 80 -h /www");
@@ -182,14 +182,18 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     runtime.block_on(docker.create_volume(VolumeCreateRequest { name: Some("zirbana-trial-guest-kept".to_owned()), ..VolumeCreateRequest::default() }))?;
 
     let restart = planned(&smaller)?.ok_or_else(|| io::Error::other("no guest planned"))?;
-    assert_eq!(restart, Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()]) }, "decision 210");
+    assert_eq!(
+        restart,
+        Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()]) },
+        "a smaller stated size restarts the running guest with its edits"
+    );
     carry(&restart, &smaller, &script)?;
     writeln!(log, "restarted at 1 processor and 1.5 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
     let kept = runtime.block_on(reached(&endpoint(Os::Macos, &folder))?.inspect_volume("zirbana-trial-guest-kept"))?;
     assert_eq!(
         (planned(&smaller)?, listed()?, kept.name),
         (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned(), "zirbana-trial-guest-kept".to_owned()),
-        "decision 210: the restarted guest at its stated size, and its volume kept"
+        "the restarted guest at its stated size, and its volume kept"
     );
 
     home.ran(["stop", "zirbana"])?;

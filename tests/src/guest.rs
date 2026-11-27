@@ -103,7 +103,7 @@ fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each
             "digest": "sha512:5d3ecec46fd29605db4084388a1e2eb82fd19a80202898f962840ea73793261de721e505e3877c829ae86c37fdd2f6c205b0b3b1337a89d0d4b98d9081adc0c2",
         },
     ]);
-    assert_eq!(file.images, images, "DESIGN [207]: Debian 13 at its digest per architecture");
+    assert_eq!(file.images, images, "Debian 13 at its digest per architecture");
     assert_eq!(
         (file.vm_type.as_str(), &file.containerd, &file.param, &file.port_forwards, &file.host_resolver),
         (
@@ -113,7 +113,7 @@ fn file_names_debian_13_at_its_digest_the_pinned_release_its_provisions_and_each
             &json!([{ "guestSocket": "/var/run/docker.sock", "hostSocket": "{{.Dir}}/sock/docker.sock" }]),
             &json!({ "hosts": { "host.docker.internal": "host.lima.internal" } })
         ),
-        "DESIGN [203], [207], [256], [396]"
+        "the `vz` machine, no containerd of Lima's own, the pinned Docker release, its socket forwarded, and `host.docker.internal` mapped"
     );
     let data = Provision {
         mode: "data".to_owned(),
@@ -252,7 +252,7 @@ fn agent_runs_plain_starts_of_the_guest_kept_alive_under_lima_s_home() -> io::Re
     assert_eq!(
         (path.as_path(), fragments.map(|fragment| text.contains(fragment)), text.contains("--foreground"), text.contains("ProcessType")),
         (Path::new("/Users/dev/Library/LaunchAgents/zirbana.lima.plist"), [true; 7], false, false),
-        "DESIGN [209]:\n{text}"
+        "\n{text}"
     );
     Ok(())
 }

@@ -605,7 +605,7 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     let output = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
     let within = root.path().join("apps/shop/src/zirbana");
-    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "the folder ignores itself");
     let file = fs_err::read_to_string(within.join("resources.ts"))?;
     let named = [
         "ZIRBANA_DB_HOST",
@@ -621,8 +621,8 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
         "ZIRBANA_STRIPE_KEY",
     ];
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
-    assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
-    assert!(file.contains(r#"{"postgres":{"extensions":["vector"]}}"#), "decision 471: the request of `db` in its document form, which a fixture takes, in {file}");
+    assert_eq!(absent, Vec::<&str>::new(), "each variable the app's code reads, in {file}");
+    assert!(file.contains(r#"{"postgres":{"extensions":["vector"]}}"#), "the request of `db` in its document form, which a fixture takes, in {file}");
     fs_err::write(root.path().join("probe"), "")?;
     let mode = |path: &Path| fs_err::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777);
     assert_eq!(mode(&within.join("resources.ts"))?, mode(&root.path().join("probe"))?, "the file reads for every user a file `fs::write` makes reads for");
@@ -665,7 +665,7 @@ fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_fil
     let output = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
     let within = root.path().join("apps/api/zirbana");
-    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "the folder ignores itself");
     let file = fs_err::read_to_string(within.join("Zirbana.g.cs"))?;
     let named = [
         "ZIRBANA_DB_HOST",
@@ -681,9 +681,9 @@ fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_fil
         "ZIRBANA_STRIPE_KEY",
     ];
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
-    assert_eq!(absent, Vec::<&str>::new(), "SHAPE 05.1: each variable the app's code reads, in {file}");
-    assert!(file.contains("\nnamespace Api;\n"), "decision 295: the namespace its project file names, in {file}");
-    assert!(file.contains(r#"public const string Db = "{\"postgres\":{\"extensions\":[\"vector\"]}}";"#), "decision 471: the request of `db` in its document form, in {file}");
+    assert_eq!(absent, Vec::<&str>::new(), "each variable the app's code reads, in {file}");
+    assert!(file.contains("\nnamespace Api;\n"), "the namespace its project file names, in {file}");
+    assert!(file.contains(r#"public const string Db = "{\"postgres\":{\"extensions\":[\"vector\"]}}";"#), "the request of `db` in its document form, in {file}");
     let written = fs_err::metadata(within.join("Zirbana.g.cs"))?.modified()?;
     let again = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(again.status), Ok(ExitCode::Ok), "a second emit: {}", String::from_utf8_lossy(&again.stderr));
@@ -723,7 +723,7 @@ fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[ca
     let output = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
     let within = root.path().join(imported).join("ingest/zirbana");
-    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "the folder ignores itself");
     let variables = [
         ("ZIRBANA_DB_HOST", "127.0.0.1"),
         ("ZIRBANA_DB_PORT", "5432"),
@@ -748,7 +748,7 @@ fn definition_run_writes_the_file_its_python_app_imports_inside_its_package(#[ca
         "jobs=Queue(store='postgres', name='ingest_jobs', tls=True), log_level='info') ",
         "postgresql://ingest_db:hush-db@127.0.0.1:6432/ingest_db sk_test_hush {\"postgres\":{\"extensions\":[\"vector\"]}}\n",
     );
-    assert_eq!((String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)), (want.into(), "".into()), "decisions 497 and 500: `from <package>.zirbana import resources`");
+    assert_eq!((String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)), (want.into(), "".into()), "`from <package>.zirbana import resources`");
     Ok(())
 }
 
@@ -817,7 +817,7 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
     let output = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
     let within = root.path().join("apps/tiler/src/backend");
-    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "SHAPE 05.1: the folder ignores itself");
+    assert_eq!(fs_err::read_to_string(within.join(".gitignore"))?, "*\n", "the folder ignores itself");
     let module = fs_err::read_to_string(within.join("mod.rs"))?;
     let cargo = |folder: &Path, arguments: &[&str]| {
         let mut command = Command::new("rustup");
@@ -832,13 +832,13 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
     laid(app.path(), iter::once(("Cargo.toml", manifest.as_str())).chain(files).chain([("src/backend/mod.rs", module.as_str())]))?;
     for checked in [&["fmt", "--check"][..], &["clippy", "--all-targets", "--offline", "--quiet"], &["test", "--offline", "--quiet"]] {
         let built = cargo(app.path(), checked).output()?;
-        assert!(built.status.success(), "decision 499: `cargo {}` of the app: {}{}", checked.join(" "), String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+        assert!(built.status.success(), "`cargo {}` of the app: {}{}", checked.join(" "), String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
     }
     let ran = cargo(app.path(), &["run", "--offline", "--quiet"]).env("ZIRBANA_LOG_LEVEL", OsStr::from_bytes(b"in\xFFfo")).output()?;
     let unset = ["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL", "READ_URL", "TLS"].map(|property| format!("ZIRBANA_DB_{property} is not set")).join(", ");
     let malformed = "ZIRBANA_LOG_LEVEL holds \"in\u{FFFD}fo\", not UTF-8 text";
     let want = format!("Error: app tiler cannot read its resources: {unset}, {malformed}, ZIRBANA_STRIPE_KEY is not set: start it with `zirbana exec tiler -- <command>`\n");
-    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(1), want), "decisions 297 and 499: `main` prints `Unset` as its sentence");
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(1), want), "`main` prints `Unset` as its sentence");
     Ok(())
 }
 
@@ -856,7 +856,7 @@ fn rust_module_sits_beside_the_root_its_package_reads_it_from(#[case] bin: Optio
     let output = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
     let written = fs_err::read_to_string(root.path().join("apps/tiler").join(module))?;
-    assert!(written.starts_with("// Generated by zirbana from the declaration of app `tiler`"), "decision 347: the module at `{module}`: {written}");
+    assert!(written.starts_with("// Generated by zirbana from the declaration of app `tiler`"), "the module at `{module}`: {written}");
     Ok(())
 }
 

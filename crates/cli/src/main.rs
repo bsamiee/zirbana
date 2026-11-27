@@ -70,8 +70,7 @@ enum Command {
         json: bool,
         #[command(flatten)]
         host: Host,
-        #[arg(help = "The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone (gap 04.2 \
-            02)", long_help = None)]
+        #[arg(help = "The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone", long_help = None)]
         #[arg(long, env = "DOPPLER_TOKEN", hide = true)]
         doppler_token: Option<String>,
     },
@@ -112,16 +111,15 @@ enum Command {
 }
 
 #[derive(Debug, clap::Args)]
-#[command(about = "The home whose `.zirbana` folder is the engine's folder of user scope (decision 205), its spelling's `//`, `.`, and trailing \
-    `/` dropped, so one folder takes one name of its timer (decision 488)", long_about = None)]
+#[command(about = "The home whose `.zirbana` folder is the engine's folder of user scope, its spelling's `//`, `.`, and trailing \
+    `/` dropped, so one folder takes one name of its timer", long_about = None)]
 struct Home {
     #[arg(long, env = "HOME", hide = true, value_parser = normal())]
     home: PathBuf,
 }
 
 #[derive(Debug, clap::Args)]
-#[command(about = "The engine's folder one sweep reads: the user's under its home, or the system's, `/var/lib/zirbana`, which names no home \
-    (decisions 205 and 251)", long_about = None)]
+#[command(about = "The engine's folder one sweep reads: the user's under its home, or the system's, `/var/lib/zirbana`, which names no home", long_about = None)]
 struct Swept {
     #[arg(help = "Sweeps the system's folder in place of the user's, as a machine's timer runs it as root", long_help = None)]
     #[arg(long)]

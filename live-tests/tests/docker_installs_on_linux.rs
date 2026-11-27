@@ -71,6 +71,6 @@ fn docker_installs_on_a_fresh_linux_guest() -> io::Result<()> {
         "one run that installs Docker {RELEASE} and joins the group, and one under `sg docker -c` with the same words that reaches it\n{stdout}\n{stderr}"
     );
     let kept = guest.limactl(["shell", "--workdir", "/", GUEST, "test", "-s", "/etc/apt/sources.list.d/docker.list"])?.status;
-    assert!(kept.success(), "decision 203: Docker's repository stays, where `test -s` of its list exited {kept}");
+    assert!(kept.success(), "Docker's repository stays, where `test -s` of its list exited {kept}");
     Ok(())
 }

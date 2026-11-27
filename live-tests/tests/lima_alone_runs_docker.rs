@@ -199,7 +199,7 @@ fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Re
     assert_eq!(
         (refused.status.success(), said.contains("is not a multiple of 1 megabyte"), sizes(&home.listed()?)),
         (false, true, ("Stopped".to_owned(), 2, (2 << 30) + 1)),
-        "decision 426's rounding to whole MiB stays: 2 GiB and one byte is refused, and the guest stays stopped at what its file states, where Lima said\n{said}"
+        "Lima still refuses a size of no whole MiB: 2 GiB and one byte is refused, and the guest stays stopped at what its file states, where Lima said\n{said}"
     );
 
     home.ran(["edit", "--tty=false", "--set", ".cpus = 1", "--set", ".memory = \"1610612736\"", "--set", &format!(".param.release = \"{RELEASE}\""), GUEST])?;
@@ -244,7 +244,7 @@ fn two_starts_at_once_leave_one_host_agent_and_one_start_that_does_not_end_well(
     assert_eq!((running.host_agent.is_some(), String::from_utf8_lossy(&agents.stdout).lines().count()), (true, 1), "Lima's pid file of the host agent keeps one guest of one name");
     assert!(
         exits.iter().any(|exit| exit.is_none_or(|status| !status.success())),
-        "decision 415 stays: Lima holds no lock a second start waits on, so one start fails or is still waiting, where they ended {}",
+        "Lima still holds no lock a second start waits on, so one start fails or is still waiting, where they ended {}",
         shown.join(" and ")
     );
     Ok(())
@@ -277,7 +277,7 @@ fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
     let reloaded = awaited(120, || home.listed(), |listed| listed.status == "Running")?;
     home.answered(&runtime, 60)?;
     logged(began, "reloaded at 1 processor and 1.5 GiB")?;
-    assert_eq!((reloaded.cpus, reloaded.memory), (1, 1_610_612_736), "decision 440: the reloaded agent's guest at its edited size");
+    assert_eq!((reloaded.cpus, reloaded.memory), (1, 1_610_612_736), "the reloaded agent's guest at its edited size");
 
     let (before, killing) = (home.booted()?, Instant::now());
     printed(Command::new("launchctl").args(["kill", "SIGKILL", &agent.job()]))?;

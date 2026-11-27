@@ -47,7 +47,7 @@ fn the_script_runs_at_the_pinned_release_and_the_user_joins_docker_each_under_su
     assert_eq!(
         installing(Path::new("/tmp/zirbana-trial/install.sh"), "zirbana-trial", terminal),
         want.map(|step| step.into_iter().map(OsStr::new).collect::<Vec<_>>()),
-        "decisions 203 and 418, the two steps with a terminal: {terminal}"
+        "the two steps with a terminal: {terminal}"
     );
 }
 
@@ -56,7 +56,7 @@ fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_wor
     let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xff\x01\x7f"];
     let invocation = iter::chain([b"printf".as_slice(), b"%s\\0"], words).map(OsStr::from_bytes);
     let [sg, group, command, line] = regrouped(GROUPS, "zirbana-trial", &[1000, 27], invocation).map_err(io::Error::other)?;
-    assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "decision 204: `sg docker -c` and one line");
+    assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "`sg docker -c` and one line");
     let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
     let want = words.iter().flat_map(|word| [*word, b"\0"]).flatten().copied().collect::<Vec<_>>();
     assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {line:?}`");

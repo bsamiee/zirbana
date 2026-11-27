@@ -39,7 +39,7 @@ pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
     let previous = now.as_second() - i64::from(MINUTES) * 60;
     let removed = containers.iter().filter(|container| {
         let label = |key| labelled(container.labels.as_ref(), key);
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a deadline label that reads as no instant is past"))]
+        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A deadline label that reads as no instant is past"))]
         let deadline = || name(container).and_then(|name| deadlines.get(name)).map(|record| record.deadline).or_else(|| label(DEADLINE)?.parse().ok());
         (expiring(container) && deadline().is_none_or(|deadline| deadline < now))
             || dead(container.labels.as_ref())
@@ -58,7 +58,7 @@ pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&Conta
     containers.iter().filter_map(|container| {
         let label = |key| labelled(container.labels.as_ref(), key);
         let deadline = label(DEADLINE).filter(|_| label(RENEW).is_some() && label(LIFETIME) == Some(Lifetime::EXPIRING))?;
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 432: a deadline label that reads as no instant gives no deadline to record"))]
+        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A deadline label that reads as no instant gives no deadline to record"))]
         let deadline = deadline.parse().ok()?;
         Some((container, name(container)?, deadline))
     })

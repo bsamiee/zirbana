@@ -23,7 +23,7 @@
       }
     },
     "forms": {
-      "description": "Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:\nits object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).",
+      "description": "Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:\nits object storage form holds stored state and each environment's first backup target, and a backend with machines states one.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Form"
@@ -41,7 +41,7 @@
       ]
     },
     "network": {
-      "description": "The private network every machine and CI join, which a backend with machines states with its first machine (decision 621).",
+      "description": "The private network every machine and CI join, which a backend with machines states with its first machine.",
       "anyOf": [
         {
           "$ref": "#/$defs/Network"
@@ -144,7 +144,7 @@
       ]
     },
     "BackblazeB2": {
-      "description": "A bucket of B2 a person named, held as written for Backblaze to refuse (decision 389).",
+      "description": "A bucket of B2 a person named, held as written for Backblaze to refuse.",
       "type": "object",
       "properties": {
         "bucket": {
@@ -377,7 +377,7 @@
       ]
     },
     "CloudflareR2": {
-      "description": "A bucket of R2 a person named, held as written for Cloudflare to refuse (decision 389).",
+      "description": "A bucket of R2 a person named, held as written for Cloudflare to refuse.",
       "type": "object",
       "properties": {
         "bucket": {
@@ -391,7 +391,7 @@
       ]
     },
     "CloudflareZone": {
-      "description": "A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369).",
+      "description": "A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does.",
       "type": "object",
       "properties": {
         "id": {
@@ -612,11 +612,11 @@
       }
     },
     "Days": {
-      "description": "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467).",
+      "description": "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.",
       "type": "string"
     },
     "DigitaloceanServer": {
-      "description": "A server DigitalOcean rents, a Droplet, by its plan and its region.\n\nEach is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning (decisions 183, 184, and 185).",
+      "description": "A server DigitalOcean rents, a Droplet, by its plan and its region.\n\nEach is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning.",
       "type": "object",
       "properties": {
         "region": {
@@ -1103,7 +1103,7 @@
           }
         },
         "forms": {
-          "description": "Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620).",
+          "description": "Each category, and each slot of the backend, whose form here differs from the backend's `forms`.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Form"
@@ -1122,7 +1122,7 @@
           }
         },
         "label": {
-          "description": "Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625).",
+          "description": "Prefix of each of its names, so it shares a zone and a list of routes with another environment.",
           "type": [
             "string",
             "null"
@@ -1143,7 +1143,7 @@
           }
         },
         "place": {
-          "description": "Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623).",
+          "description": "Where a process, a container, a daemon, or an instance runs, and how many copies.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Place"
@@ -1175,7 +1175,7 @@
           }
         },
         "zone": {
-          "description": "Zone its routes answer under, where a route names no zone of its own (decision 627).",
+          "description": "Zone its routes answer under, where a route names no zone of its own.",
           "anyOf": [
             {
               "$ref": "#/$defs/Zone"
@@ -1275,7 +1275,7 @@
           }
         },
         {
-          "description": "A Doppler project named for the backend, for the secret store, whose config each environment's name names (decisions 191 and 622).",
+          "description": "A Doppler project named for the backend, for the secret store, whose config each environment's name names.",
           "type": "string",
           "const": "doppler.project",
           "x-zirbana": {
@@ -1353,7 +1353,7 @@
       }
     },
     "Identity": {
-      "description": "The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision 626).",
+      "description": "The roles an app holds at its environment's directory beside a resource server's, each stated by its field.",
       "type": "object",
       "properties": {
         "callback": {
@@ -1402,7 +1402,7 @@
           "x-zirbana": "identity"
         },
         "major": {
-          "description": "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638).",
+          "description": "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it.",
           "type": [
             "integer",
             "null"
@@ -1412,7 +1412,7 @@
           "minimum": 1
         },
         "move": {
-          "description": "Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624).",
+          "description": "Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives.",
           "anyOf": [
             {
               "$ref": "#/$defs/Move"
@@ -1717,7 +1717,7 @@
       ]
     },
     "Move": {
-      "description": "How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624).",
+      "description": "How a stateful instance moves to another machine or form, from the closed set a writer states one from.",
       "oneOf": [
         {
           "description": "A physical standby of the source, promoted.",
@@ -1742,7 +1742,7 @@
       ]
     },
     "Network": {
-      "description": "The private network every machine of the backend and its CI join (decision 621).",
+      "description": "The private network every machine of the backend and its CI join.",
       "oneOf": [
         {
           "description": "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.",
@@ -1759,11 +1759,11 @@
       ]
     },
     "Objects": {
-      "description": "How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it\n(decision 464).",
+      "description": "How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it.",
       "type": "object",
       "properties": {
         "cors": {
-          "description": "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466).",
+          "description": "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated.",
           "type": [
             "array",
             "null"
@@ -1774,7 +1774,7 @@
           "minItems": 1
         },
         "expire": {
-          "description": "Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467).",
+          "description": "Time in whole days after which an object, and a noncurrent version, expires: never unless stated.",
           "anyOf": [
             {
               "$ref": "#/$defs/Days"
@@ -1785,12 +1785,12 @@
           ]
         },
         "public": {
-          "description": "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465).",
+          "description": "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.",
           "type": "boolean",
           "default": false
         },
         "versions": {
-          "description": "Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).",
+          "description": "Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated.",
           "type": "boolean",
           "default": false
         }
@@ -1869,14 +1869,14 @@
           "const": "stream"
         },
         {
-          "description": "The environment's directory, which signs its users in (decision 626).",
+          "description": "The environment's directory, which signs its users in.",
           "type": "string",
           "const": "identity"
         }
       ]
     },
     "Place": {
-      "description": "Where a thing of an environment runs, and how many copies run (decision 623).",
+      "description": "Where a thing of an environment runs, and how many copies run.",
       "type": "object",
       "properties": {
         "on": {
@@ -1979,7 +1979,7 @@
       "additionalProperties": false
     },
     "Process": {
-      "description": "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits (decision 629).",
+      "description": "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits.",
       "type": "object",
       "properties": {
         "cpus": {
@@ -2070,7 +2070,7 @@
       "type": "object",
       "properties": {
         "database": {
-          "description": "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key (decision 559): a private queue's alone, since a named queue's receiver states its own.",
+          "description": "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key: a private queue's alone, since a named queue's receiver states its own.",
           "type": [
             "string",
             "null"
@@ -2113,11 +2113,11 @@
       ]
     },
     "Receive": {
-      "description": "A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in\n(decision 559).",
+      "description": "A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in.",
       "type": "object",
       "properties": {
         "database": {
-          "description": "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key (decision 559).",
+          "description": "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key.",
           "type": [
             "string",
             "null"
@@ -2287,7 +2287,7 @@
           }
         },
         {
-          "description": "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it\nstates one (decision 626).",
+          "description": "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it\nstates one.",
           "type": "object",
           "properties": {
             "identity": {
@@ -2621,7 +2621,7 @@
       ]
     },
     "Steady": {
-      "description": "How an app process is kept, as its writer departs from no probe and a stop's own defaults.\n\nIt states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).",
+      "description": "How an app process is kept, as its writer departs from no probe and a stop's own defaults.\n\nIt states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.",
       "type": "object",
       "properties": {
         "ready": {
@@ -2665,7 +2665,7 @@
       "additionalProperties": false
     },
     "Stream": {
-      "description": "How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541).",
+      "description": "How long a stream keeps an entry no group read, each send trimming by it.",
       "type": "object",
       "properties": {
         "retention": {

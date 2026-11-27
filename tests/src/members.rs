@@ -81,7 +81,7 @@ const PING: &str = r#"{"exec":["valkey-cli","-e","ping"]}"#;
     &[],
     false
 )]
-fn each_form_runs_the_server_its_decisions_state(
+fn each_form_runs_its_server(
     #[case] (category, member): (Category, Member),
     #[case] port: u16,
     #[case] volume: &str,
@@ -126,7 +126,7 @@ fn category_and_member_with_no_instance_form_have_no_containers_and_read_no_secr
 // --- [COMMANDS]
 
 #[test]
-fn postgres_runs_its_images_server_with_the_settings_of_decision_268_alone() -> Outcome {
+fn postgres_runs_its_images_server_preloading_its_libraries_and_explaining_plans_past_a_second() -> Outcome {
     let server = machine_of(Category::RelationalDatabase, Member::Postgres, PASSWORD)?.server;
     let words = argv(&server);
     let want = BTreeSet::from([("-c", "shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch"), ("-c", "auto_explain.log_min_duration=1s")]);
@@ -146,7 +146,7 @@ fn valkey_runs_the_settings_of_its_category(#[case] category: Category, #[case] 
 }
 
 #[test]
-fn seaweedfs_runs_one_node_with_the_flags_of_decision_265_alone() -> Outcome {
+fn seaweedfs_runs_one_node_serving_s3_on_8333_with_nine_flags_alone() -> Outcome {
     let server = machine_of(Category::ObjectStorage, Member::Seaweedfs, PASSWORD)?.server;
     let words = argv(&server);
     let want = BTreeSet::from([
@@ -168,7 +168,7 @@ fn seaweedfs_runs_one_node_with_the_flags_of_decision_265_alone() -> Outcome {
 // --- [PGBOUNCER]
 
 #[test]
-fn pgbouncer_runs_as_postgres_on_6432_over_its_two_files_of_decision_494() -> Outcome {
+fn pgbouncer_runs_as_postgres_on_6432_over_its_two_files() -> Outcome {
     const POSTGRES: (u32, u32) = (999, 999);
     const INI: &str = "[databases]
 * = host=main port=5432
@@ -184,7 +184,7 @@ ignore_startup_parameters = extra_float_digits
     const AUTH: &str = "\"postgres\" \"k3Rq8ZtV1mXc7NpW2yLb9HdF4sGj6Ua0\"\n";
     let pooler = machine_of(Category::RelationalDatabase, Member::Postgres, PASSWORD)?.pooler.ok_or(Failure::Unpooled)?;
     assert_eq!((pooler.user, pooler.port.get(), pooler.volume, variables(&pooler)), (Some("postgres"), 6432, None, BTreeMap::new()), "user, port, volume, variables");
-    assert_eq!(Some(&pooler.ready), stated(r#"{"tcp":6432}"#)?.as_ref(), "decision 269's `{{ tcp: 6432 }}`");
+    assert_eq!(Some(&pooler.ready), stated(r#"{"tcp":6432}"#)?.as_ref(), "ready once 6432 takes a TCP connection");
     assert_eq!(argv(&pooler), ["pgbouncer", "/etc/pgbouncer/pgbouncer.ini"], "the command reads the uploaded file");
     assert_eq!(files(&pooler)?, BTreeSet::from([("/etc/pgbouncer/pgbouncer.ini", POSTGRES, INI), ("/etc/pgbouncer/userlist.txt", POSTGRES, AUTH)]));
     Ok(())

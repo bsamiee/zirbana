@@ -37,8 +37,7 @@ impl Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision \
-    467).")]
+#[schemars(description = "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.")]
 #[serde(try_from = "Span")]
 #[schemars(with = "String")]
 pub struct Days(pub NonZero<u64>);

@@ -86,7 +86,7 @@ struct Values {
     host: String,
     port: String,
     user: String,
-    #[expect(dead_code, reason = "Decision 503: a fixture answers every property, which its URLs hold")]
+    #[expect(dead_code, reason = "A fixture answers every property, which its URLs hold")]
     password: String,
     database: String,
     url: String,
@@ -229,19 +229,19 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
     let (joined, one, two, servers, counts, pooled, template, owned, unowned, released, gone, after) = run?;
     cleared.map_err(Untried::Removed)?;
     let server = format!("zirbana.fixture.{label}.postgres");
-    assert_eq!(joined, label, "decisions 246 and 534: two attach of one runner and group hold one label");
-    assert_ne!(one.values.database, two.values.database, "decision 289: each test takes a copy of its own");
-    assert_eq!((one.values.user.as_str(), one.values.host.as_str()), (one.values.database.as_str(), "127.0.0.1"), "decision 289: each copy's owner is its own role");
-    assert_eq!(servers, [server.clone(), format!("{server}-pgbouncer")], "decision 476: one server and its pooler serve the run");
-    assert_eq!(counts, [1, 0], "decisions 289 and 338: each copy holds the template's structure and its own rows");
-    assert_matches!(pooled, (Ok(1), Ok(1)), "decisions 269 and 628: a copy's login passes through `PgBouncer` and as its read-only URL");
-    assert_eq!(one.values.tls, "false", "decision 628: a fixture on this computer takes no TLS");
-    assert_eq!(template, (true, false), "decision 289: the template is marked `IS_TEMPLATE true ALLOW_CONNECTIONS false`");
-    assert_matches!(owned, (4, Ok(1), true), "decision 56: `own` starts a server of its own");
-    assert_eq!(unowned, servers, "decision 475: `release` of `own` removes its server");
-    assert_matches!(released, (Err(sqlx::Error::Database(_)), 0), "decisions 278 and 289: `release` drops its copy `WITH (FORCE)`");
-    assert!(gone.is_empty() && after <= Duration::from_secs(20), "decisions 247 and 248: a killed run leaves nothing, {after:?} after its kill: {gone:?}");
-    assert!(!idle?, "decision 247: the session process ends idle");
+    assert_eq!(joined, label, "two attach of one runner and group hold one label");
+    assert_ne!(one.values.database, two.values.database, "each test takes a copy of its own");
+    assert_eq!((one.values.user.as_str(), one.values.host.as_str()), (one.values.database.as_str(), "127.0.0.1"), "each copy's owner is its own role");
+    assert_eq!(servers, [server.clone(), format!("{server}-pgbouncer")], "one server and its pooler serve the run");
+    assert_eq!(counts, [1, 0], "each copy holds the template's structure and its own rows");
+    assert_matches!(pooled, (Ok(1), Ok(1)), "a copy's login passes through `PgBouncer` and as its read-only URL");
+    assert_eq!(one.values.tls, "false", "a fixture on this computer takes no TLS");
+    assert_eq!(template, (true, false), "the template is marked `IS_TEMPLATE true ALLOW_CONNECTIONS false`");
+    assert_matches!(owned, (4, Ok(1), true), "`own` starts a server of its own");
+    assert_eq!(unowned, servers, "`release` of `own` removes its server");
+    assert_matches!(released, (Err(sqlx::Error::Database(_)), 0), "`release` drops its copy `WITH (FORCE)`");
+    assert!(gone.is_empty() && after <= Duration::from_secs(20), "a killed run leaves nothing, {after:?} after its kill: {gone:?}");
+    assert!(!idle?, "the session process ends idle");
     Ok(())
 }
 
@@ -315,10 +315,10 @@ await lines.next();
     drop(home);
     let (given, during, said, after, status) = run?;
     cleared?;
-    assert!(given.database.starts_with("t_") && given.port > 0, "decision 503: the fixture answers an object its interface accepts, its port a number: {given:?}");
-    assert_matches!(during, Ok(1), "decision 503: the fixture's URL logs in");
-    assert_eq!((said.as_deref(), status.success()), (Some("released"), true), "decision 475: the test ends its scope and exits 0");
-    assert_matches!(after, Err(sqlx::Error::Database(_)), "decision 475: the end of an `await using` scope releases the fixture");
-    assert!(!idle?, "decision 247: the session process ends idle");
+    assert!(given.database.starts_with("t_") && given.port > 0, "the fixture answers an object its interface accepts, its port a number: {given:?}");
+    assert_matches!(during, Ok(1), "the fixture's URL logs in");
+    assert_eq!((said.as_deref(), status.success()), (Some("released"), true), "the test ends its scope and exits 0");
+    assert_matches!(after, Err(sqlx::Error::Database(_)), "the end of an `await using` scope releases the fixture");
+    assert!(!idle?, "the session process ends idle");
     Ok(())
 }

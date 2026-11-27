@@ -51,7 +51,7 @@ impl Drop for Home {
 }
 
 #[tokio::test]
-#[ignore = "its apply loads a job in the owner's own launchd domain, and its expected plans predate decision 488's rows, until a pass over this case runs it (open row [195])"]
+#[ignore = "its apply loads a job in the owner's own launchd domain, and its expected plans lack the rows of the engine's copy and its timer"]
 async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_nothing() -> io::Result<()> {
     const BACKEND: &str = "zirbana-trial-local";
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
@@ -102,19 +102,15 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     assert_eq!(
         first_plan,
         (Some(0), format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\ncontainers: planned once Docker answers\ndaemon {DAEMON}: load\n"), String::new()),
-        "decisions 208, 424, 425, and 488: a first plan starts the guest, installs the engine's copy and its timer, plans its containers once it runs, and loads the daemon"
+        "a first plan starts the guest, installs the engine's copy and its timer, plans its containers once it runs, and loads the daemon"
     );
     assert_eq!(planned_nothing, (false, false), "a plan starts no guest and writes no daemon's file");
     let applied = format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\nimage {BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
-    assert_eq!(
-        (first_apply.0, first_apply.1),
-        (Some(0), applied),
-        "decisions 399, 400, and 488: the guest, the engine's copy and its timer, then the pull, the network, the container, and the daemon"
-    );
-    assert_eq!(running, Some(true), "decision 405: a container whose `start` is `'boot'` runs once applied");
+    assert_eq!((first_apply.0, first_apply.1), (Some(0), applied), "the guest, the engine's copy and its timer, then the pull, the network, the container, and the daemon");
+    assert_eq!(running, Some(true), "a container whose `start` is `'boot'` runs once applied");
     assert!(matches!(loaded, Status::Running { pid: _ }), "the loaded daemon runs its program, where its status is {loaded:?}");
     let nothing = format!("guest: unchanged\nengine {VERSION}: unchanged\ntimer {timer}: unchanged\ncontainer {CONTAINER}: unchanged\ndaemon {DAEMON}: unchanged\n");
-    assert_eq!(second_plan, (Some(0), nothing.clone(), String::new()), "decision 425: a plan after the apply has nothing to do and exits 0");
+    assert_eq!(second_plan, (Some(0), nothing.clone(), String::new()), "a plan after the apply has nothing to do and exits 0");
     let (status, printed, stderr) = as_json;
     let rows = serde_path_to_error::deserialize::<_, serde_json::Value>(&mut serde_json::Deserializer::from_str(&printed)).map_err(io::Error::other)?;
     assert_eq!(
@@ -130,11 +126,11 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
             }),
             String::new()
         ),
-        "decision 424: the same plan as JSON under `--json`"
+        "the same plan as JSON under `--json`"
     );
     assert_eq!(second_apply, (Some(0), nothing, String::new()), "a second apply of the same definition is a plan with nothing to do, and logs no warning");
     let permissions = fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777;
-    assert_eq!(permissions, 0o600, "decision 239: the daemon's property list is its user's alone");
+    assert_eq!(permissions, 0o600, "the daemon's property list is its user's alone");
     assert_eq!((kept, still), (made, Some(true)), "the second apply leaves the container the first made, running");
     assert_eq!(unchanged, loaded, "the second apply leaves the daemon's job running as the same process");
     Ok(())

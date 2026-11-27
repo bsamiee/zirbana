@@ -10,7 +10,7 @@ version = "0.0.0"
 edition = "2024"
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
-# One row per crate the workspace uses, `docs/STANDARD.md` section 03 naming the concern each owns.
+# One row per crate the workspace uses.
 # Rows state `default-features = false` and each feature every member reads, and a member adds on its own row a feature it alone reads.
 
 [workspace.dependencies]
@@ -114,7 +114,7 @@ redis = { version = "2.0.0-rc.4", default-features = false, features = ["acl", "
 
 # --- [POSTGRESQL]
 
-jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] } # `timestamptz` as jiff's `Timestamp` in a worker's leases and slots (decision 532)
+jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] } # `timestamptz` as jiff's `Timestamp` in a worker's leases and slots
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] } # PostgreSQL sessions of a share procedure at a part's loopback ports, each statement written by the server's `format`
 
 # --- [HTTP]
@@ -126,7 +126,7 @@ http-body-util = { version = "0.1.5", default-features = false }                
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "native-tokio", "aws-lc-rs"] } # HTTPS of each fetch over rustls with aws-lc-rs and this computer's roots, TLS 1.3 alone
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] } # SigV4 presigning of each bucket call a `hyper` client sends, its signed headers the request carries, with no client or XML of its own
 base64   = { version = "0.22.1", default-features = false, features = ["alloc"] }    # `Content-MD5` of an IAM or option call's body as S3 reads it, at `bollard`'s release, where `rusty-s3`'s own takes a second `base64`
-md-5     = { version = "0.11.0", default-features = false }                        # MD5 of that body, which SeaweedFS checks after the signature that names it (decision 544)
+md-5     = { version = "0.11.0", default-features = false }                        # MD5 of that body, which SeaweedFS checks after the signature that names it
 url      = { version = "2.5.9", default-features = false, features = ["std"] }     # The endpoint `rusty-s3` signs each call over
 serde_urlencoded = { version = "0.7.1", default-features = false } # Query text of a value `bollard-stubs` types no field for, written as `bollard` writes every query
 
@@ -192,10 +192,10 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] } # Wo
 insta  = { version = "1.49.0", default-features = false, features = ["json"] } # The census as a committed snapshot, where golden documents are JSON a person wrote
 proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
-tempfile = { version = "3.27.0", default-features = false } # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into (decision 517)
+tempfile = { version = "3.27.0", default-features = false } # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into
 
 # --- [PATCHES] --------------------------------------------------------------------------
-# `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish (decision 532).
+# `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish.
 
 [patch.crates-io]
 sqlx          = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }

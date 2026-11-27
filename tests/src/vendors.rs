@@ -49,7 +49,7 @@ fn vendor_values_of_their_required_fields_alone_decode_as_written() -> Result<()
         }],
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/vendors-bare/document.json"))?, want, "`SHAPE.md` sections 03.1 and 03.2, required fields alone");
+    assert_eq!(golden(include_str!("../fixtures/vendors-bare/document.json"))?, want, "required fields alone");
     Ok(())
 }
 
@@ -71,7 +71,7 @@ fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core
         }],
         ..
     };
-    assert_eq!(golden(include_str!("../fixtures/vendors-full/document.json"))?, want, "`SHAPE.md` sections 03.1 and 03.2, every field");
+    assert_eq!(golden(include_str!("../fixtures/vendors-full/document.json"))?, want, "every field");
     Ok(())
 }
 
@@ -80,7 +80,7 @@ fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core
 #[test]
 fn backend_stating_no_network_and_no_form_decodes_with_none() -> Result<(), DocumentError> {
     let document = golden(r#"{"schema":"<version>","backend":"studio"}"#)?;
-    assert_eq!((document.network, document.forms), (None, Vec::new()), "`SHAPE.md` section 03.1: a backend with `local` alone states neither");
+    assert_eq!((document.network, document.forms), (None, Vec::new()), "a backend with `local` alone states neither");
     Ok(())
 }
 
@@ -92,7 +92,7 @@ fn backend_stating_no_network_and_no_form_decodes_with_none() -> Result<(), Docu
 #[case::forms(&in_environment("forms", "[]"), &with_environment(ENVIRONMENT))]
 #[case::members(&in_environment("members", "[]"), &with_environment(ENVIRONMENT))]
 fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str) -> Result<(), DocumentError> {
-    assert_eq!(golden(empty)?, golden(absent)?, "decision [373]: an empty list equals one left out where both mean none: {empty}");
+    assert_eq!(golden(empty)?, golden(absent)?, "an empty list equals one left out where both mean none: {empty}");
     Ok(())
 }
 
@@ -100,7 +100,7 @@ fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str)
 fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() -> Result<(), DocumentError> {
     let decoded = golden(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#))?;
     let forms = decoded.environments.into_iter().map(|environment| environment.forms).collect::<Vec<_>>();
-    assert_eq!(forms, [vec![Form::Backblaze, Form::Cloudflare]], "decision [164]: decode holds both forms of one category, which the resolver refuses");
+    assert_eq!(forms, [vec![Form::Backblaze, Form::Cloudflare]], "decode holds both forms of one category, which the resolver refuses");
     Ok(())
 }
 
@@ -110,7 +110,7 @@ fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() -> Result<(), D
 #[case::last_label_of_63_characters(&format!("zone:example.{}", "a".repeat(63)))]
 #[case::domain_of_253_characters(&format!("zone:{}", ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(61)].join(".")))]
 fn zone_under_the_domain_rule_is_kept_as_written(#[case] zone: &str) -> Result<(), Refusal> {
-    assert_eq!(zone.parse::<ZoneId>()?.to_string(), zone, "decisions [142] and [369]: zone: {zone:?}");
+    assert_eq!(zone.parse::<ZoneId>()?.to_string(), zone, "zone: {zone:?}");
     Ok(())
 }
 
@@ -123,10 +123,10 @@ fn plan_and_region_complete_from_digitaloceans_lists_beside_any_text() {
         Some((words.split(" | ").map(|word| word.trim_matches('"')).collect::<BTreeSet<_>>(), open))
     };
     let (sizes, open) = known("size").unzip();
-    assert!(sizes.is_some_and(|sizes| sizes.contains("s-2vcpu-4gb")), "decisions [183] and [184]: size completes `s-2vcpu-4gb`");
-    assert_eq!(open, Some("(string & {});"), "decision [183]: size takes any text beside its known names");
+    assert!(sizes.is_some_and(|sizes| sizes.contains("s-2vcpu-4gb")), "size completes `s-2vcpu-4gb`");
+    assert_eq!(open, Some("(string & {});"), "size takes any text beside its known names");
     let regions = ["nyc1", "nyc2", "nyc3", "ams3", "sfo2", "sfo3", "sgp1", "lon1", "fra1", "tor1", "blr1", "syd1", "atl1", "ric1", "mkc1", "mem1"];
-    assert_eq!(known("region"), Some((regions.into(), "(string & {});")), "decisions [183] and [184]: region completes each open region and takes any text");
+    assert_eq!(known("region"), Some((regions.into(), "(string & {});")), "region completes each open region and takes any text");
 }
 
 // --- [REFUSED]
@@ -153,7 +153,7 @@ fn plan_and_region_complete_from_digitaloceans_lists_beside_any_text() {
 #[case::first_label_of_64_characters(&format!("zone:{}.example", "a".repeat(64)))]
 #[case::domain_of_254_characters(&format!("zone:{}", ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62)].join(".")))]
 fn zone_outside_the_domain_rule_is_refused_as_written(#[case] zone: &str) {
-    assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone.to_owned() }), "decision [142]: zone: {zone:?}");
+    assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone.to_owned() }), "zone: {zone:?}");
 }
 
 #[rstest]
@@ -165,9 +165,7 @@ fn zone_outside_the_domain_rule_is_refused_as_written(#[case] zone: &str) {
 #[case::project_holding_its_name(r#""forms":[{"doppler.project":{"name":"studio"}}]"#, &["forms", "[0]"])]
 #[case::tailnet_as_a_form(r#""forms":["tailscale.tailnet"]"#, &["forms", "[0]"])]
 #[case::second_form_at_its_index(r#""forms":["cloudflare.r2","project"]"#, &["forms", "[1]"])]
-fn refused_root_is_named_by_its_path(#[case] fields: &str, #[case] path: &[&str]) {
-    assert_refused_at(&backend(fields), path.iter().copied(), "decisions [620], [621], and [622], `SHAPE.md` section 03.1");
-}
+fn refused_root_is_named_by_its_path(#[case] fields: &str, #[case] path: &[&str]) { assert_refused_at(&backend(fields), path.iter().copied(), "a refused field of the backend, named by its path"); }
 
 #[rstest]
 #[case::zones_as_a_list(r#"[{"cloudflare.zone":{"id":"zone:example.com"}}]"#)]
@@ -187,7 +185,7 @@ fn refused_root_is_named_by_its_path(#[case] fields: &str, #[case] path: &[&str]
 #[case::zone_naming_its_domain_apart(r#"{"cloudflare.zone":{"domain":"example.com"}}"#, &["cloudflare.zone", "domain"])]
 #[case::zone_naming_its_account(r#"{"cloudflare.zone":{"id":"zone:example.com","account":null}}"#, &["cloudflare.zone", "account"])]
 fn refused_zone_is_named_by_its_path(#[case] zone: &str, #[case(default)] inside: &[&str]) {
-    assert_refused_at(&in_environment("zone", zone), iter::chain(["environments", "[0]", "zone"], inside.iter().copied()), "decisions [142], [187], [197], [374], and [627]");
+    assert_refused_at(&in_environment("zone", zone), iter::chain(["environments", "[0]", "zone"], inside.iter().copied()), "a refused zone, named by its path");
 }
 
 #[rstest]
@@ -198,7 +196,7 @@ fn refused_zone_is_named_by_its_path(#[case] zone: &str, #[case(default)] inside
 #[case::tag_of_its_vendor_alone(r#""tailscale""#)]
 #[case::tag_capitalized(r#""Tailscale.tailnet""#)]
 #[case::flag("true")]
-fn refused_network_is_named_by_its_slot(#[case] network: &str) { assert_refused_at(&backend(&format!(r#""network":{network}"#)), ["network"], "decisions [101], [138], [190], [197], and [621]"); }
+fn refused_network_is_named_by_its_slot(#[case] network: &str) { assert_refused_at(&backend(&format!(r#""network":{network}"#)), ["network"], "a refused network, named by its slot"); }
 
 #[rstest]
 #[case::backblaze_as_its_text(r#""backblaze.b2""#, &["backblaze.b2"])]
@@ -220,7 +218,7 @@ fn refused_network_is_named_by_its_slot(#[case] network: &str) { assert_refused_
 #[case::no_form("{}")]
 fn refused_backup_is_named_by_its_path(#[case] bucket: &str, #[case(default)] inside: &[&str]) {
     let path = iter::chain(["environments", "[0]", "backup"], inside.iter().copied());
-    assert_refused_at(&in_environment("backup", bucket), path, "decisions [188] and [197]: a bucket is required, and one the engine makes holds no other field");
+    assert_refused_at(&in_environment("backup", bucket), path, "a bucket is required, and one the engine makes holds no other field");
 }
 
 #[rstest]
@@ -243,7 +241,7 @@ fn refused_backup_is_named_by_its_path(#[case] bucket: &str, #[case(default)] in
 #[case::plan_as_the_apis_slug(r#"{"digitalocean.server":{"slug":"<plan>"}}"#, &["digitalocean.server", "slug"])]
 fn refused_capacity_is_named_by_its_path(#[case] capacity: &str, #[case(default)] inside: &[&str]) {
     let path = iter::chain(["environments", "[0]", "machines", "[0]", "capacity"], inside.iter().copied());
-    assert_refused_at(&in_capacity(capacity), path, "decisions [185] and [197]: a required `size`, an optional `region`, and no other field");
+    assert_refused_at(&in_capacity(capacity), path, "a required `size`, an optional `region`, and no other field");
 }
 
 #[rstest]
@@ -264,7 +262,7 @@ fn refused_capacity_is_named_by_its_path(#[case] capacity: &str, #[case(default)
 #[case::members_as_one_member("members", r#""rustfs""#)]
 #[case::members_as_null("members", "null")]
 fn refused_form_or_member_is_named_by_its_path(#[case] field: &str, #[case] value: &str, #[case(default)] inside: &[&str]) {
-    assert_refused_at(&in_environment(field, value), iter::chain(["environments", "[0]", field], inside.iter().copied()), "decisions [101], [138], [173], [188], and [197]");
+    assert_refused_at(&in_environment(field, value), iter::chain(["environments", "[0]", field], inside.iter().copied()), "a refused form or member, named by its path");
 }
 
 #[rstest]
@@ -279,9 +277,7 @@ fn refused_form_or_member_is_named_by_its_path(#[case] field: &str, #[case] valu
 #[case::form_as_a_member(&in_environment("members", r#"["cloudflare.r2"]"#), &["environments", "[0]", "members", "[0]"])]
 #[case::project_as_a_backup(&in_environment("backup", r#""doppler.project""#), &["environments", "[0]", "backup"])]
 #[case::tailnet_as_a_backup(&in_environment("backup", r#""tailscale.tailnet""#), &["environments", "[0]", "backup"])]
-fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] path: &[&str]) {
-    assert_refused_at(document, path.iter().copied(), "decision [126]: each slot is a closed set of its forms");
-}
+fn value_of_another_slot_is_refused_at_its_slot(#[case] document: &str, #[case] path: &[&str]) { assert_refused_at(document, path.iter().copied(), "each slot is a closed set of its forms"); }
 
 // --- [PROPERTIES]
 
@@ -296,14 +292,14 @@ fn text_is_held_as_written_for_its_vendor_to_refuse(#[case] text: &str) -> Resul
         Ok::<_, DocumentError>(environments.into_iter().flat_map(|environment| environment.machines).map(|machine| machine.capacity).collect::<Vec<_>>())
     };
     let size = Capacity::Digitalocean(digitalocean::Server { size: text.to_owned(), region: None });
-    assert_eq!(capacities(&format!(r#"{{"digitalocean.server":{{"size":{written}}}}}"#))?, [size], "decision [183]: size");
+    assert_eq!(capacities(&format!(r#"{{"digitalocean.server":{{"size":{written}}}}}"#))?, [size], "size");
     let region = Capacity::Digitalocean(digitalocean::Server { size: "<plan>".to_owned(), region: Some(text.to_owned()) });
-    assert_eq!(capacities(&format!(r#"{{"digitalocean.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "decision [183]: region");
+    assert_eq!(capacities(&format!(r#"{{"digitalocean.server":{{"size":"<plan>","region":{written}}}}}"#))?, [region], "region");
     let backup = |bucket: &str| Ok::<_, DocumentError>(golden(&in_environment("backup", bucket))?.environments.into_iter().filter_map(|environment| environment.backup).collect::<Vec<_>>());
     let b2 = Bucket::Backblaze(backblaze::B2 { bucket: text.to_owned() });
-    assert_eq!(backup(&format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?, [b2], "decision [389]: B2");
+    assert_eq!(backup(&format!(r#"{{"backblaze.b2":{{"bucket":{written}}}}}"#))?, [b2], "B2");
     let r2 = Bucket::Cloudflare(cloudflare::R2 { bucket: text.to_owned() });
-    assert_eq!(backup(&format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#))?, [r2], "decision [389]: R2");
+    assert_eq!(backup(&format!(r#"{{"cloudflare.r2":{{"bucket":{written}}}}}"#))?, [r2], "R2");
     Ok(())
 }
 

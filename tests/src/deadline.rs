@@ -43,11 +43,11 @@ fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(
     let record = Record { deadline: Timestamp::MAX.checked_sub(SignedDuration::from_secs(10))?, received: 0 };
     let (traffic, last) = (stats(Some(&[("zirbana.tools.local", Some(16_385), 0)])), Timestamp::MAX.checked_sub(SignedDuration::from_secs(2))?);
     let want = Record { deadline: Timestamp::MAX, received: 16_385 };
-    assert_eq!(renewal(Some(&record), LABEL, &summary("2s"), &traffic, last)?, Some(want), "DESIGN [227]: 2 seconds after {last}");
+    assert_eq!(renewal(Some(&record), LABEL, &summary("2s"), &traffic, last)?, Some(want), "2 seconds after {last}");
     assert_matches!(
         renewal(Some(&record), LABEL, &summary("2s"), &traffic, last.checked_add(SignedDuration::from_nanos(1))?),
         Err(RenewalError::Jiff(_)),
-        "DESIGN [227]: a nanosecond later is past the last instant"
+        "a nanosecond later is past the last instant"
     );
     Ok(())
 }
@@ -55,7 +55,7 @@ fn renewal_reaches_the_last_instant_and_fails_a_nanosecond_past_it() -> Result<(
 #[test]
 fn deadline_file_holds_the_deadline_and_the_bytes_received() -> Result<(), Failure> {
     let (file, want) = (r#"{"deadline":"2026-11-26T10:00:00Z","received":1000}"#, Record { deadline: LABEL, received: 1000 });
-    assert_eq!((read::<Record>(file.as_bytes())?, serde_json::to_string(&want)?), (want, file.to_owned()), "DESIGN [226], the plan's 04.7[02]");
+    assert_eq!((read::<Record>(file.as_bytes())?, serde_json::to_string(&want)?), (want, file.to_owned()), "the deadline and the bytes received, read and written as one JSON object");
     Ok(())
 }
 
@@ -70,7 +70,7 @@ fn deadline_file_holds_the_deadline_and_the_bytes_received() -> Result<(), Failu
 #[case::a_byte_fewer(Some(&[("zirbana.tools.local", Some(999), 50)][..]), Some(("2026-11-24T10:00:00Z", 999)))]
 fn traffic_renews_a_deadline_when_the_bytes_received_pass_the_floor(#[case] networks: Option<&[(&str, Option<u64>, u64)]>, #[case] want: Option<(&str, u64)>) -> Result<(), Failure> {
     let want = want.map(|(deadline, received)| deadline.parse().map(|deadline| Record { deadline, received })).transpose()?;
-    assert_eq!(renewal(Some(&RECORD), LABEL, &summary("1h"), &stats(networks), NOW)?, want, "DESIGN [227], [228]: networks {networks:?}");
+    assert_eq!(renewal(Some(&RECORD), LABEL, &summary("1h"), &stats(networks), NOW)?, want, "networks {networks:?}");
     Ok(())
 }
 
@@ -79,7 +79,7 @@ fn traffic_renews_a_deadline_when_the_bytes_received_pass_the_floor(#[case] netw
 #[case::two_counters_past_the_top(&[("zirbana.tools.local", Some(u64::MAX), 0), ("bridge", Some(1), 0)][..], u64::MAX)]
 fn first_sweep_records_the_labels_deadline_and_renews_nothing(#[case] networks: &[(&str, Option<u64>, u64)], #[case] received: u64) -> Result<(), Failure> {
     let want = Record { deadline: LABEL, received };
-    assert_eq!(renewal(None, LABEL, &summary("1h"), &stats(Some(networks)), NOW)?, Some(want), "DESIGN [228]: {networks:?}");
+    assert_eq!(renewal(None, LABEL, &summary("1h"), &stats(Some(networks)), NOW)?, Some(want), "{networks:?}");
     Ok(())
 }
 
@@ -98,7 +98,7 @@ fn renewal_fails_on_a_time_label_of_no_time_above_zero() {
 fn container_with_no_time_label_records_nothing() -> Result<(), Failure> {
     let container = ContainerSummary { labels: Some(HashMap::from([("zirbana.lifetime".to_owned(), "expiring".to_owned())])), ..ContainerSummary::default() };
     let traffic = stats(Some(&[("zirbana.tools.local", Some(99_999), 50)]));
-    assert_eq!((renewal(None, LABEL, &container, &traffic, NOW)?, renewal(Some(&RECORD), LABEL, &container, &traffic, NOW)?), (None, None), "DESIGN [228]");
+    assert_eq!((renewal(None, LABEL, &container, &traffic, NOW)?, renewal(Some(&RECORD), LABEL, &container, &traffic, NOW)?), (None, None), "no `zirbana.time` label, so no record");
     Ok(())
 }
 

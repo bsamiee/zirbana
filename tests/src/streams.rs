@@ -84,7 +84,7 @@ fn refused_stream_is_named_by_its_path(#[case] needs: &str, #[case] path: &str) 
 fn a_streams_retention_is_a_variable_of_its_key(#[case] needs: &str, #[case] settings: &str, #[case] refused: Option<(&str, [&str; 2])>) -> Result<(), Refusal> {
     let text = portfolio(&format!(r#""needs":{needs},"settings":{settings}"#));
     let want = refused.map(|(variable, keys)| shared(variable, keys)).transpose()?;
-    assert_refusals(&text, checked, want.as_slice(), "decisions [333] and [564]: a stream's `RETENTION`, which no queue gives");
+    assert_refusals(&text, checked, want.as_slice(), "a stream's `RETENTION`, which no queue gives");
     Ok(())
 }
 

@@ -44,6 +44,6 @@ run = [
     "pnpm exec tsc --build tests/fixtures", # Type-checks the fixtures and builds the declaring package they import, which the golden tests run
     "uv run --directory packages/python/zirbana ruff check",
     "uv run --directory packages/python/zirbana pytest", # Runs each fixture's Python definition against its golden document, and ty over the package and every definition
-    "RUSTFLAGS= cargo +stable check -p zirbana-worker --tests --config 'build.fingerprint=\"mtime\"'", # Decision 504: a consumer's app builds the worker on stable Rust; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, --tests leaves out the library's empty harness, and the fingerprint setting silences stable's warnings on the unstable key, where stable still names the nightly `resolver.feature-unification` it ignores
+    "RUSTFLAGS= cargo +stable check -p zirbana-worker --tests --config 'build.fingerprint=\"mtime\"'", # A consumer's app builds the worker on stable Rust; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, --tests leaves out the library's empty harness, and the fingerprint setting silences stable's warnings on the unstable key, where stable still names the nightly `resolver.feature-unification` it ignores
     "cargo insta test --workspace --test-runner nextest --check --unreferenced reject --disable-nextest-doctest", # A changed, pending, or orphaned snapshot fails, and `--check` holds `INSTA_UPDATE` at `no`; doctests stay out, as under nextest alone
 ]

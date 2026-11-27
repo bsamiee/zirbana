@@ -126,15 +126,15 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
     let (made, relabelled, first, past, past_file, below, below_file) = run?;
     removed?;
     let deadline = created.checked_add(1.hour())?;
-    assert_eq!(made, deadline, "DESIGN [226]: the label of a create is the instant of the plan plus the stated hour");
-    assert_eq!(relabelled, made, "DESIGN [226]: a recreate for a changed config keeps the deadline then in force");
+    assert_eq!(made, deadline, "the label of a create is the instant of the plan plus the stated hour");
+    assert_eq!(relabelled, made, "a recreate for a changed config keeps the deadline then in force");
     let first = first.ok_or("a first sweep recorded nothing")?;
-    assert_eq!(first.deadline, deadline, "DESIGN [228]: a first sweep records the label's deadline and renews nothing");
+    assert_eq!(first.deadline, deadline, "a first sweep records the label's deadline and renews nothing");
     let past = past.ok_or("pings past 16 KiB renewed nothing")?;
     assert!(past.received - first.received > 16 * 1024, "24 pings of 1400 bytes are past 16 KiB: {} bytes after {}", past.received, first.received);
-    assert_eq!(past.deadline, created.checked_add(90.minutes())?, "DESIGN [227], [228]: renewed to the sweep's instant plus the stated hour");
-    assert_eq!(past_file, past, "DESIGN [226]: the renewal is the deadline file's record");
-    assert_eq!(below, None, "DESIGN [228]: one ping below 16 KiB past the record renews nothing");
-    assert_eq!(below_file, past, "DESIGN [228]: a sweep that renews nothing leaves the deadline file as it was");
+    assert_eq!(past.deadline, created.checked_add(90.minutes())?, "renewed to the sweep's instant plus the stated hour");
+    assert_eq!(past_file, past, "the renewal is the deadline file's record");
+    assert_eq!(below, None, "one ping below 16 KiB past the record renews nothing");
+    assert_eq!(below_file, past, "a sweep that renews nothing leaves the deadline file as it was");
     Ok(())
 }

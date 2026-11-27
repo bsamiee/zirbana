@@ -125,7 +125,7 @@ fn assert_drawn(instance: &Instance, slots: &[Generated], context: &str) {
     let texts = instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret())).collect::<BTreeMap<_, _>>();
     assert_eq!(texts.keys().copied().collect::<Vec<_>>(), slots, "{context}: a secret of each word its member names, and no other");
     let unformed = texts.iter().filter(|(secret, text)| !follows(text, **secret)).collect::<Vec<_>>();
-    assert!(unformed.is_empty(), "{context}: not drawn as decision 286 draws them: {unformed:?}");
+    assert!(unformed.is_empty(), "{context}: not 32 characters of digits and letters of both cases: {unformed:?}");
     assert_eq!(texts.values().collect::<BTreeSet<_>>().len(), slots.len(), "{context}: each secret drawn apart: {texts:?}");
     assert!(instance.ports.is_empty() && instance.shares.is_empty(), "{context}: no port before a first start and no share: {:?}", plain(instance));
 }
@@ -134,7 +134,7 @@ fn assert_drawn(instance: &Instance, slots: &[Generated], context: &str) {
 #[case::user_scope("/Users/ann/.zirbana", "tools", "/Users/ann/.zirbana/store/tools.json", "/Users/ann/.zirbana/store/tools.lock")]
 #[case::hyphenated_backend("/home/ann/.zirbana", "shop-api", "/home/ann/.zirbana/store/shop-api.json", "/home/ann/.zirbana/store/shop-api.lock")]
 fn a_backend_s_record_and_its_lock_sit_in_store_of_the_engine_s_folder(#[case] folder: &str, #[case] backend: &str, #[case] file: &str, #[case] lock: &str) -> Result<(), Refusal> {
-    assert_eq!(files(Path::new(folder), &Name::try_new(backend)?), [file, lock].map(PathBuf::from), "decision 455, under {folder}");
+    assert_eq!(files(Path::new(folder), &Name::try_new(backend)?), [file, lock].map(PathBuf::from), "under {folder}");
     Ok(())
 }
 
@@ -151,10 +151,10 @@ fn a_record_is_written_whole_by_rename_at_mode_0600_and_the_next_command_reads_i
     assert_eq!(
         [plains(&missing), plains(&written), plains(&read(&bytes)?), plains(&again)],
         [BTreeMap::new(), want.clone(), want.clone(), want],
-        "decision 455: a missing file read as the empty record, then the record written returned, on the disk, and read by the next command"
+        "a missing file read as the empty record, then the record written returned, on the disk, and read by the next command"
     );
-    assert_eq!(before.permissions().mode() & 0o777, 0o600, "decision 366");
-    assert_ne!(before.ino(), fs_err::metadata(&file)?.ino(), "decision 455: written by rename, a new file in place of the old");
+    assert_eq!(before.permissions().mode() & 0o777, 0o600, "the record is its user's alone");
+    assert_ne!(before.ino(), fs_err::metadata(&file)?.ino(), "written by rename, a new file in place of the old");
     assert_eq!(listed, BTreeSet::from([file, lock]), "the record and its lock alone, with no staged file left");
     Ok(())
 }
@@ -167,7 +167,7 @@ fn a_record_the_engine_cannot_read_is_refused_naming_its_file_and_is_left_as_it_
     fs_err::create_dir_all(folder.path().join("store"))?;
     fs_err::write(&file, CUT)?;
     let refused = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())));
-    assert_matches!(&refused, Err(StoreError::Unread { file: named, source: _ }) if *named == file, "decision 455: a record the engine would drop on its next write");
+    assert_matches!(&refused, Err(StoreError::Unread { file: named, source: _ }) if *named == file, "a record the engine would drop on its next write");
     assert_eq!(fs_err::read(&file)?, CUT, "a refused record left as it was");
     Ok(())
 }
@@ -178,8 +178,8 @@ fn a_change_its_command_refuses_writes_no_record() -> Result<(), Failure> {
     let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: volume("postgres") }];
     let refused = runtime.block_on(updated(folder.path(), &backend, move |_| Err(StoreError::Lost(lost))));
     let [file, _] = files(folder.path(), &backend);
-    assert_matches!(refused, Err(StoreError::Lost(_)), "decision 456: the change's refusal is the command's");
-    assert!(!fs_err::exists(&file)?, "decision 455: a refused change writes no record");
+    assert_matches!(refused, Err(StoreError::Lost(_)), "the change's refusal is the command's");
+    assert!(!fs_err::exists(&file)?, "a refused change writes no record");
     Ok(())
 }
 
@@ -196,7 +196,7 @@ fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result
     }))?;
     let (ended, waiting) = second.try_recv().map_err(io::Error::other)?;
     let read = runtime.block_on(waiting).map_err(io::Error::from)??;
-    assert_eq!((ended, plains(&read)), (false, plains(&full()?)), "decision 455: the second command still waited {HELD:?} into the first's hold, then read its record");
+    assert_eq!((ended, plains(&read)), (false, plains(&full()?)), "the second command still waited {HELD:?} into the first's hold, then read its record");
     Ok(())
 }
 
@@ -204,7 +204,7 @@ fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result
 #[case::full(FULL, full)]
 #[case::unstarted(UNSTARTED, unstarted)]
 fn a_golden_record_reads_as_its_value(#[case] golden: &str, #[case] value: fn() -> Result<Record, Refusal>) -> Result<(), Failure> {
-    assert_eq!(plains(&read(golden.as_bytes())?), plains(&value()?), "decision 455: each instance's passwords, keys, and ports, and each share's credential");
+    assert_eq!(plains(&read(golden.as_bytes())?), plains(&value()?), "each instance's passwords, keys, and ports, and each share's credential");
     Ok(())
 }
 
@@ -223,7 +223,7 @@ fn a_record_printed_is_alike_whatever_secrets_it_holds() -> Result<(), Failure> 
 
 #[test]
 fn the_full_record_is_written_as_the_full_golden_record() -> Result<(), Failure> {
-    assert_eq!(serde_json::to_value(full()?)?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(FULL))?, "decision 455, compared as JSON");
+    assert_eq!(serde_json::to_value(full()?)?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(FULL))?, "compared as JSON");
     Ok(())
 }
 
@@ -257,7 +257,7 @@ fn an_instance_the_record_lacks_takes_a_secret_of_each_word_its_member_names_in_
     let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: slots }];
     let after = drawn_of(&Record::default(), &wanted, &[])?;
     assert_eq!(after.instances.len(), 1, "the one wanted instance: {after:?}");
-    assert_drawn(found(&after, "postgres")?, slots, "decision 286, from an empty record");
+    assert_drawn(found(&after, "postgres")?, slots, "from an empty record");
     Ok(())
 }
 
@@ -265,7 +265,7 @@ fn an_instance_the_record_lacks_takes_a_secret_of_each_word_its_member_names_in_
 fn an_instance_the_record_holds_keeps_its_secrets_ports_and_shares_while_its_volume_holds_its_data() -> Result<(), Failure> {
     let held = full()?;
     let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
-    assert_eq!(plains(&drawn_of(&held, &wanted, &[&volume("postgres")])?), plains(&held), "decisions 286 and 360: nothing drawn again");
+    assert_eq!(plains(&drawn_of(&held, &wanted, &[&volume("postgres")])?), plains(&held), "nothing drawn again");
     Ok(())
 }
 
@@ -277,8 +277,8 @@ fn an_instance_held_and_one_lacked_keep_and_draw_in_one_command() -> Result<(), 
         Part { instance: Name::try_new("valkey-cache")?, volume: &volume("valkey-cache"), secrets: PASSWORD },
     ];
     let after = drawn_of(&held, &wanted, &[&volume("postgres")])?;
-    assert_eq!(plain(found(&after, "postgres")?), plain(found(&held, "postgres")?), "decision 286: the held instance as it was");
-    assert_drawn(found(&after, "valkey-cache")?, PASSWORD, "decision 286, beside a held one");
+    assert_eq!(plain(found(&after, "postgres")?), plain(found(&held, "postgres")?), "the held instance as it was");
+    assert_drawn(found(&after, "valkey-cache")?, PASSWORD, "beside a held one");
     assert_eq!(after.instances.len(), 2, "the two wanted instances: {after:?}");
     Ok(())
 }
@@ -302,7 +302,7 @@ fn a_held_instance_takes_each_secret_its_part_now_reads_and_keeps_every_other() 
         (BTreeMap::from([(Generated::AccessKeyId, TWO.to_owned()), (Generated::SecretAccessKey, THREE.to_owned())]), BTreeMap::from([(8333, 49156)])),
         "the two held, unchanged"
     );
-    assert!(drawn.as_deref().is_some_and(|text| follows(text, Generated::KeyEncryptionKey)), "decision 286, the lacked one drawn: {drawn:?}");
+    assert!(drawn.as_deref().is_some_and(|text| follows(text, Generated::KeyEncryptionKey)), "the lacked one drawn: {drawn:?}");
     Ok(())
 }
 
@@ -311,7 +311,11 @@ fn a_held_instance_lacking_a_secret_while_its_volume_holds_data_is_lost() -> Res
     let held = record([("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE)], &[(8333, 49156)], &[]))])?;
     let parts = [Part { instance: Name::try_new("seaweedfs")?, volume: &volume("seaweedfs"), secrets: SEAWEEDFS }];
     let got = drawn(&held, &parts, &BTreeSet::from([volume("seaweedfs")]), StdRng::seed_from_u64(456));
-    assert_eq!(got.map(|_| ()).map_err(Vec::from), Err(vec![Lost { instance: Name::try_new("seaweedfs")?, volume: volume("seaweedfs") }]), "decision 456");
+    assert_eq!(
+        got.map(|_| ()).map_err(Vec::from),
+        Err(vec![Lost { instance: Name::try_new("seaweedfs")?, volume: volume("seaweedfs") }]),
+        "the instance and the volume that may hold data under the lacked secret"
+    );
     Ok(())
 }
 
@@ -319,7 +323,7 @@ fn a_held_instance_lacking_a_secret_while_its_volume_holds_data_is_lost() -> Res
 fn a_volume_of_another_backend_s_part_of_the_same_name_holds_no_password_of_this_one() -> Result<(), Failure> {
     let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
     let after = drawn_of(&Record::default(), &wanted, &["zirbana.shop.local.postgres"])?;
-    assert_drawn(found(&after, "postgres")?, PASSWORD, "decision 456 names this part's volume");
+    assert_drawn(found(&after, "postgres")?, PASSWORD, "another backend's volume is no volume of this part");
     Ok(())
 }
 
@@ -334,8 +338,8 @@ fn a_record_lost_while_its_volume_holds_the_password_is_refused_naming_each_inst
     let want = lost.iter().map(|name| Ok(Lost { instance: Name::try_new(*name)?, volume: volume(name) })).collect::<Result<Vec<_>, Refusal>>()?;
     let (mut random, mut control) = (StdRng::seed_from_u64(456), StdRng::seed_from_u64(456));
     let got = drawn(&Record::default(), &parts, &observed, &mut random);
-    assert_matches!(&got, Err(refused) if refused.len().get() == want.len() && want.iter().all(|refusal| refused.contains(refusal)), "decision 456, volumes {observed:?}, want {want:?}");
-    assert_eq!(random.random::<u64>(), control.random::<u64>(), "decision 456: nothing drawn from the random source");
+    assert_matches!(&got, Err(refused) if refused.len().get() == want.len() && want.iter().all(|refusal| refused.contains(refusal)), "volumes {observed:?}, want {want:?}");
+    assert_eq!(random.random::<u64>(), control.random::<u64>(), "nothing drawn from the random source");
     Ok(())
 }
 
@@ -346,7 +350,7 @@ fn a_lost_secret_is_told_naming_each_instance_and_its_volume() -> Result<(), Ref
     let want = "the store lacks a secret `postgres` reads, and its volume `data-one` may hold data written under it
 the store lacks a secret `seaweedfs` reads, and its volume `data-two` may hold data written under it
 ";
-    assert_eq!(told, want, "decision 456");
+    assert_eq!(told, want, "one line for each instance and its volume");
     Ok(())
 }
 
@@ -355,7 +359,7 @@ fn a_record_holding_other_instances_but_not_this_one_is_lost_alike() -> Result<(
     let held = record([("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE), (Generated::KeyEncryptionKey, KEK)], &[(8333, 49156)], &[]))])?;
     let parts = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
     let got = drawn(&held, &parts, &BTreeSet::from([volume("postgres"), volume("seaweedfs")]), StdRng::seed_from_u64(456));
-    assert_eq!(got.map(|_| ()).map_err(Vec::from), Err(vec![Lost { instance: Name::try_new("postgres")?, volume: volume("postgres") }]), "decision 456, a record that lost one entry");
+    assert_eq!(got.map(|_| ()).map_err(Vec::from), Err(vec![Lost { instance: Name::try_new("postgres")?, volume: volume("postgres") }]), "a record that lost one entry");
     Ok(())
 }
 
@@ -381,9 +385,9 @@ fn drawn_secrets_hold_digits_and_letters_of_both_cases() -> Result<(), Failure> 
         iter::zip(&names, &volumes).map(|(name, volume_name)| Ok(Part { instance: Name::try_new(name.as_str())?, volume: volume_name, secrets: PASSWORD })).collect::<Result<Vec<_>, Refusal>>()?;
     let drawn = drawn_of(&Record::default(), &parts, &[])?;
     let characters = drawn.instances.values().flat_map(|instance| instance.secrets.values().map(ExposeSecret::expose_secret)).collect::<String>();
-    assert_eq!(characters.len(), 40 * 32, "decision 286: 32 characters for each of 40 instances");
+    assert_eq!(characters.len(), 40 * 32, "32 characters for each of 40 instances");
     let classes = [u8::is_ascii_digit, u8::is_ascii_uppercase, u8::is_ascii_lowercase].map(|class| characters.bytes().any(|byte| class(&byte)));
-    assert_eq!(classes, [true; 3], "decision 286, 1280 characters of 62: digits, upper case, and lower case each drawn: {characters}");
+    assert_eq!(classes, [true; 3], "1280 characters of 62: digits, upper case, and lower case each drawn: {characters}");
     Ok(())
 }
 
@@ -452,12 +456,12 @@ fn a_container_port_named_twice_takes_one_port_and_replaces_none(#[case] kept: b
 #[test]
 fn the_hash_is_sha_256_over_the_form_and_each_file_by_name_and_bytes_in_name_order() {
     const STRUCTURE_SHA256: &str = "b2fbe8edbddfe170493297c862d6734ee3bb799118d9e4736a74082cbac5017f";
-    assert_eq!(structure_hash(FORM, [TABLES, INDEX]), STRUCTURE_SHA256, "decision 363, each piece behind its length");
+    assert_eq!(structure_hash(FORM, [TABLES, INDEX]), STRUCTURE_SHA256, "each piece behind its length");
 }
 
 #[test]
 fn files_given_in_another_order_hash_alike() {
-    assert_eq!(structure_hash(FORM, [INDEX, TABLES]), structure_hash(FORM, [TABLES, INDEX]), "decision 363: files in name order, whatever order a folder lists them");
+    assert_eq!(structure_hash(FORM, [INDEX, TABLES]), structure_hash(FORM, [TABLES, INDEX]), "files in name order, whatever order a folder lists them");
 }
 
 #[rstest]
@@ -468,7 +472,7 @@ fn files_given_in_another_order_hash_alike() {
 #[case::an_empty_file_added(FORM, &[TABLES, INDEX, ("003-empty.sql", b"")])]
 #[case::bytes_moved_from_a_name_into_its_file(FORM, &[("001-tables.sq", b"lCREATE TABLE note (id bigint PRIMARY KEY);\n".as_slice()), INDEX])]
 fn any_change_of_the_form_or_the_folder_changes_the_hash(#[case] form: &[u8], #[case] files: &[(&str, &[u8])]) {
-    assert_ne!(structure_hash(form, files.iter().copied()), structure_hash(FORM, [TABLES, INDEX]), "decision 363, against FORM, TABLES, and INDEX");
+    assert_ne!(structure_hash(form, files.iter().copied()), structure_hash(FORM, [TABLES, INDEX]), "against FORM, TABLES, and INDEX");
 }
 
 const SECRETS: [Generated; 4] = [Generated::Password, Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];

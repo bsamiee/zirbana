@@ -220,7 +220,7 @@ fn a_structure_folder_an_apps_folder_takes_outside_is_refused() -> Result<(), Fa
 #[case::from_here("./sql")]
 #[case::folders_down_through_here("db/./schema/v1")]
 fn a_folder_inside_its_apps_folder_is_kept(#[case] folder: &str) -> Result<(), Refusal> {
-    assert_eq!(Folder::try_from(PathBuf::from(folder))?.as_os_str(), folder, "decision 549: {folder}");
+    assert_eq!(Folder::try_from(PathBuf::from(folder))?.as_os_str(), folder, "{folder}");
     Ok(())
 }
 
@@ -230,7 +230,7 @@ fn a_folder_inside_its_apps_folder_is_kept(#[case] folder: &str) -> Result<(), R
 #[case::parent_alone("..")]
 #[case::through_a_parent_inside("sql/../schema")]
 fn a_folder_outside_its_apps_folder_is_refused_as_written(#[case] folder: &str) {
-    assert_eq!(Folder::try_from(PathBuf::from(folder)), Err(Refusal::Value { rule: Rule::Folder, found: folder.to_owned() }), "decision 549: {folder}");
+    assert_eq!(Folder::try_from(PathBuf::from(folder)), Err(Refusal::Value { rule: Rule::Folder, found: folder.to_owned() }), "{folder}");
 }
 
 #[test]
@@ -760,7 +760,7 @@ fn a_share_keeps_each_held_password_and_draws_each_lacked(
     let lost = kept.iter().filter(|(spelling, role, text)| shares.get(*spelling).and_then(|roles| roles.get(*role)).map(String::as_str) != Some(*text)).collect::<Vec<_>>();
     assert!(lost.is_empty(), "each held password kept: {lost:?}");
     let fresh = drawn.iter().map(|(spelling, role)| shares.get(*spelling).and_then(|roles| roles.get(*role))).collect::<Vec<_>>();
-    assert!(fresh.iter().all(|text| text.is_some_and(|text| drawn_form(text))), "each lacked password drawn as decision 286 draws it: {fresh:?}");
+    assert!(fresh.iter().all(|text| text.is_some_and(|text| drawn_form(text))), "each lacked password drawn as 32 characters of digits and letters: {fresh:?}");
     let every = shares.values().flat_map(BTreeMap::values).cloned().chain([ONE, FIVE].map(str::to_owned)).collect::<BTreeSet<_>>();
     assert_eq!(every.len(), shares.values().map(BTreeMap::len).sum::<usize>() + 2, "each password its own: {shares:?}");
     Ok(())
@@ -793,7 +793,7 @@ proptest! {
             let kept = stated.iter().flat_map(|(runtime, migrator)| [(spelling.clone(), runtime.clone()), (format!("{spelling}_owner"), migrator.clone())]);
             let kept = kept.filter(|(role, _)| texts.contains_key(role)).collect::<BTreeMap<_, _>>();
             prop_assert!(kept.iter().all(|(role, text)| texts.get(role) == Some(text)), "`{}` keeps each held password: {:?}", spelling, texts);
-            prop_assert!(texts.iter().all(|(role, text)| kept.contains_key(role) || drawn_form(text)), "`{}` draws each lacked one as decision 286 does: {:?}", spelling, texts);
+            prop_assert!(texts.iter().all(|(role, text)| kept.contains_key(role) || drawn_form(text)), "`{}` draws each lacked one as 32 characters of digits and letters: {:?}", spelling, texts);
             every.extend(texts.into_values());
         }
         prop_assert_eq!(every.len(), 2 + wants.values().map(|(structured, _)| if *structured { 2 } else { 1 }).sum::<usize>(), "no two passwords alike");

@@ -43,9 +43,9 @@ fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> BTreeSet<(String, String)>
 // --- [SPELLINGS]
 
 #[rstest]
-#[case::database_of_the_decisions_example(|| private("portfolio", "uploadQueue"), Category::RelationalDatabase, "portfolio_uploadqueue")]
+#[case::database_under_a_key_holding_upper_case(|| private("portfolio", "uploadQueue"), Category::RelationalDatabase, "portfolio_uploadqueue")]
 #[case::private_queue(|| private("portfolio", "uploadQueue"), Category::Queue, "portfolio_uploadqueue")]
-#[case::bucket_of_the_decisions_example(|| private("portfolio", "files"), Category::ObjectStorage, "portfolio-files")]
+#[case::bucket_under_a_key_of_lower_case(|| private("portfolio", "files"), Category::ObjectStorage, "portfolio-files")]
 #[case::bucket_of_an_app_holding_a_hyphen_under_a_key_holding_upper_case_and_a_digit(|| private("photo-desk", "Files2"), Category::ObjectStorage, "photo-desk-files2")]
 #[case::shortest_bucket(|| private("a", "b"), Category::ObjectStorage, "a-b")]
 #[case::cache_of_an_app_holding_a_hyphen(|| private("photo-desk", "sessionCache"), Category::Cache, "photo-desk_sessioncache")]
@@ -163,7 +163,7 @@ fn spelling_its_member_takes_is_kept(#[case] name: &str, #[case] needs: &str, #[
 #[test]
 fn database_creating_every_extension_the_members_image_holds_is_kept() -> Result<(), Box<dyn Error>> {
     let listed = include_str!("../../crates/catalog/src/postgres.extensions").lines().collect::<BTreeSet<_>>();
-    assert_eq!((listed.len(), listed.contains("pgmq"), listed.contains("pg_partman")), (54, false, true), "trial 12's 55 names, pgmq gone and pg_partman kept");
+    assert_eq!((listed.len(), listed.contains("pgmq"), listed.contains("pg_partman")), (54, false, true), "54 names, pgmq gone and pg_partman kept");
     let text = document(&[app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{}}}}}}}"#, serde_json::to_string(&listed)?))]);
     let created = planned(&text, Os::Linux)?.map(|Resources { containers: _, daemons: _, instances }| {
         instances
@@ -256,9 +256,9 @@ proptest! {
 
     #[test]
     fn every_request_is_refused_by_its_spelling_exactly_where_its_member_refuses_it(
-        name in prop_oneof!["[a-z]{1,3}", "[a-z]{1,3}-s3alia[s]?", "[a-z]-[s3]{1,2}alias"].prop_filter("app `pg` is refused at check (decision 365)", |name| name != "pg"),
+        name in prop_oneof!["[a-z]{1,3}", "[a-z]{1,3}-s3alia[s]?", "[a-z]-[s3]{1,2}alias"].prop_filter("app `pg` is refused at check", |name| name != "pg"),
         key in prop_oneof!["[sS]3[aA]lias", "[sS]3[aA]lia", "[a-z]{1,4}", "[sS]3[aA]lias[a-z]"]
-            .prop_filter("a key every language's file spells (decision 104)", |key| Key::try_new(key.as_str()).is_ok()),
+            .prop_filter("a key every language's file spells", |key| Key::try_new(key.as_str()).is_ok()),
         need in select(&[Need::Bucket, Need::Queue, Need::Database, Need::Cache, Need::Kv, Need::Stream][..]),
     ) {
         let (needs, instance) = match need {
@@ -285,6 +285,6 @@ proptest! {
 )]
 #[case::spelling_its_member_refuses(|| Ok(refused(private("x", "s3alias")?, Field::Name, By::Spelling)), "`x.s3alias` holds a name, which its member refuses as a spelling")]
 fn refusal_by_the_members_image_or_spelling_prints_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: &str) -> Result<(), Refusal> {
-    assert_eq!(refusal()?.to_string(), want, "decision 387: each relation names its subjects");
+    assert_eq!(refusal()?.to_string(), want, "each relation names its subjects");
     Ok(())
 }

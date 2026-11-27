@@ -147,7 +147,7 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
 
-    assert_matches!(&check, Err(StoreError::Unlocking { bucket, status: StatusCode::NOT_IMPLEMENTED }) if *bucket == name, "decision 548: refused at the first plan by name");
+    assert_matches!(&check, Err(StoreError::Unlocking { bucket, status: StatusCode::NOT_IMPLEMENTED }) if *bucket == name, "refused at the first plan by name");
     assert_matches!(&lock, Err(StoreError::Unlocking { bucket, status: StatusCode::NOT_IMPLEMENTED }) if *bucket == name, "no lock is taken on a bucket that holds none");
     assert_eq!(left, Vec::<String>::new(), "a refused write leaves nothing");
     Ok(())

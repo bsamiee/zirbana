@@ -33,7 +33,7 @@ fn guest_line_names_what_the_guest_needs_before_the_engine_s_lines(#[case] guest
     let plan = Plan::Local { guest: guest.clone(), restarted: Vec::new(), install: installed_as_written(), containers: Some(Steps::default()), daemons: Vec::new() };
     let text = act.map_or_else(|| UNCHANGED.to_owned(), |act| format!("guest: {act}\n{UNCHANGED}"));
     let rows = json!({ "engine": unchanged_rows(), "restarted": [], "guest": act, "containers": [], "daemons": [] });
-    assert_eq!((plan.to_string(), serde_json::to_value(&plan)?), (text, rows), "decision 424: {guest:?} as text and as JSON");
+    assert_eq!((plan.to_string(), serde_json::to_value(&plan)?), (text, rows), "{guest:?} as text and as JSON");
     Ok(())
 }
 
@@ -94,7 +94,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
         "daemon zirbana.tools.local.backfill: write\n",
         "daemon zirbana.tools.local.exporter: unchanged\n",
     );
-    assert_eq!(plan.to_string(), text, "decisions 399, 400, 405, 457, 460, and 482: a computer with no guest prints no guest's line, and every change in the order of its steps");
+    assert_eq!(plan.to_string(), text, "a computer with no guest prints no guest's line, and every change in the order of its steps");
     let row = |thing: &str, name: &str, change: &str| json!({ "thing": thing, "name": name, "change": change });
     let rows = json!({
         "engine": unchanged_rows(),
@@ -121,7 +121,7 @@ fn each_change_prints_its_thing_its_name_and_what_it_does_in_the_order_apply_tak
             row("daemon", "zirbana.tools.local.exporter", "unchanged"),
         ],
     });
-    assert_eq!(serde_json::to_value(&plan)?, rows, "decision 424: the same rows as JSON");
+    assert_eq!(serde_json::to_value(&plan)?, rows, "the same rows as JSON");
     Ok(())
 }
 
@@ -174,7 +174,7 @@ fn engine_installs_its_copy_where_it_differs_and_its_timer_where_its_files_diffe
     assert_eq!(
         install,
         Install { version: "1.4.2".to_owned(), differs, timer: change("zirbana.tend", Scope::User, act) },
-        "decision 488: copy differs {differs}, timer loaded {loaded:?}, held {:?}",
+        "copy differs {differs}, timer loaded {loaded:?}, held {:?}",
         held.keys().collect::<Vec<_>>()
     );
 }
@@ -186,7 +186,11 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
     let install = Install { version: "1.4.2".to_owned(), differs, timer: change("zirbana.tend", Scope::User, act) };
     let plan = Plan::Local { guest: None, restarted: Vec::new(), install, containers: Some(Steps::default()), daemons: Vec::new() };
     let engine = json!([{ "thing": "engine", "name": "1.4.2", "change": copy }, { "thing": "timer", "name": "zirbana.tend", "change": timer }]);
-    assert_eq!((plan.to_string(), serde_json::to_value(&plan)?), (text.to_owned(), json!({ "engine": engine, "restarted": [], "guest": null, "containers": [], "daemons": [] })), "decision 488");
+    assert_eq!(
+        (plan.to_string(), serde_json::to_value(&plan)?),
+        (text.to_owned(), json!({ "engine": engine, "restarted": [], "guest": null, "containers": [], "daemons": [] })),
+        "the engine's copy and its timer, as text and as JSON"
+    );
     Ok(())
 }
 
@@ -222,7 +226,7 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         "process portfolio.web: on web (1)\n",
         "process portfolio.work: on box (2), web (1)\n",
     );
-    assert_eq!(plan.to_string(), text, "decision 490: each thing on its machine, the bucket at its vendor's form, the proxy where the route lands, each process's replicas");
+    assert_eq!(plan.to_string(), text, "each thing on its machine, the bucket at its vendor's form, the proxy where the route lands, each process's replicas");
     let rows = json!({ "placed": [
         { "thing": "container", "name": "search", "on": "box" },
         { "thing": "daemon", "name": "sync", "on": "web" },
@@ -233,7 +237,7 @@ fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core
         { "thing": "process", "name": "portfolio.web", "on": { "web": 1 } },
         { "thing": "process", "name": "portfolio.work", "on": { "box": 2, "web": 1 } },
     ] });
-    assert_eq!(serde_json::to_value(&plan)?, rows, "decision 424: the same rows as JSON");
+    assert_eq!(serde_json::to_value(&plan)?, rows, "the same rows as JSON");
     Ok(())
 }
 
@@ -245,9 +249,13 @@ fn a_planned_restart_of_a_running_guest_names_each_container_it_stops_before_the
     assert_eq!(
         plan.to_string(),
         format!("guest: restart\ncontainer zirbana.tools.local.cache: restart\ncontainer builder: restart\n{UNCHANGED}"),
-        "decision 515: each running container the restart stops, of any project, named under the guest's line"
+        "each running container the restart stops, of any project, named under the guest's line"
     );
     let rows = json!([{ "thing": "container", "name": "zirbana.tools.local.cache", "change": "restart" }, { "thing": "container", "name": "builder", "change": "restart" }]);
-    assert_eq!(serde_json::to_value(&plan)?, json!({ "engine": unchanged_rows(), "restarted": rows, "guest": "restart", "containers": [], "daemons": [] }), "decision 515");
+    assert_eq!(
+        serde_json::to_value(&plan)?,
+        json!({ "engine": unchanged_rows(), "restarted": rows, "guest": "restart", "containers": [], "daemons": [] }),
+        "each container the restart stops, as JSON rows"
+    );
     Ok(())
 }

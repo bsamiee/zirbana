@@ -218,22 +218,22 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     drop(jobs);
     removed?;
     drop(home);
-    assert_eq!((first.differs, second.differs), (true, false), "DESIGN [488]: the plan writes a copy where none is, and none once it holds this engine");
-    assert_matches!((&first.timer.act, &second.timer.act), (Act::Load(_), Act::Load(_)), "DESIGN [488]: an unloaded timer is loaded, its files absent or written");
-    assert_eq!(ended, Some(Status::Exited { code: 0 }), "DESIGN 08.5: the job of the timer's bytes ran `zirbana tend` to a clean exit");
-    assert_eq!(left, [false, true, true, true, true, true, true], "DESIGN [252], 11, [226]: expired, renewed by its file, ahead, stable, a fresh probe, no label, active");
-    assert_eq!(deadlines, [names[6].clone(), names[1].clone()], "DESIGN [228], [487]: a first sweep records the active container's file, the renewed one's stays, and the file of no container goes");
-    assert!(copy_kept, "DESIGN [241], [488]: the copy the timer's file names stays, holding this engine");
-    assert!(!other_kept, "DESIGN [241]: the copy no job names goes");
+    assert_eq!((first.differs, second.differs), (true, false), "the plan writes a copy where none is, and none once it holds this engine");
+    assert_matches!((&first.timer.act, &second.timer.act), (Act::Load(_), Act::Load(_)), "an unloaded timer is loaded, its files absent or written");
+    assert_eq!(ended, Some(Status::Exited { code: 0 }), "the job of the timer's bytes ran `zirbana tend` to a clean exit");
+    assert_eq!(left, [false, true, true, true, true, true, true], "expired, renewed by its file, ahead, stable, a fresh probe, no label, active");
+    assert_eq!(deadlines, [names[6].clone(), names[1].clone()], "a first sweep records the active container's file, the renewed one's stays, and the file of no container goes");
+    assert!(copy_kept, "the copy the timer's file names stays, holding this engine");
+    assert!(!other_kept, "the copy no job names goes");
     assert_eq!(
         kept_logs,
         ["session.log", "zirbana.zirbana-trial-tend.local.writer.log", "zirbana.zirbana-trial-tend.local.writer.log.1"],
-        "DESIGN [486]: the logs of a daemon no file names go, the session's stays, and the writer's log rotated once"
+        "the logs of a daemon no file names go, the session's stays, and the writer's log rotated once"
     );
     let numbers = [&rotated, &live].map(|bytes| String::from_utf8_lossy(bytes).lines().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>());
     let [Ok(before), Ok(after)] = numbers else { return Err(io::Error::other(format!("a line that is no number, a byte of a hole among them: {numbers:?}")).into()) };
     let whole = iter::chain(&before, &after).copied().collect::<Vec<_>>();
-    assert!(rotated.len() > 1024 && !after.is_empty(), "DESIGN [236]: `.1` holds the log past its limit, {} bytes, and the live file what came after, {} lines", rotated.len(), after.len());
-    assert_eq!(whole, (1_u64..).take(whole.len()).collect::<Vec<_>>(), "DESIGN [236]: every line the daemon wrote is found once, in order, across `.1` and the live file");
+    assert!(rotated.len() > 1024 && !after.is_empty(), "`.1` holds the log past its limit, {} bytes, and the live file what came after, {} lines", rotated.len(), after.len());
+    assert_eq!(whole, (1_u64..).take(whole.len()).collect::<Vec<_>>(), "every line the daemon wrote is found once, in order, across `.1` and the live file");
     Ok(())
 }

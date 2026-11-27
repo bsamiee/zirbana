@@ -102,13 +102,13 @@ fn removing(containers: &[&str]) -> Sweep { Sweep { containers: set(containers),
     removing(&["sandbox"])
 )]
 fn expiring_container_past_the_deadline_in_force_is_removed(#[case] observed: Observed, #[case] want: Sweep) {
-    assert_eq!(swept(&observed, NOW), want, "DESIGN [252], [487], 11: now 2026-11-24T12:00:00Z, observed {observed:?}");
+    assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, observed {observed:?}");
 }
 
 #[test]
 fn expiring_container_past_its_deadline_within_one_second_is_removed() {
     let observed = Observed { containers: vec![expiring("2026-11-24T12:00:00.25Z")], ..Observed::default() };
-    assert_eq!(swept(&observed, Timestamp::constant(1_795_521_600, 500_000_000)), removing(&["expiring"]), "DESIGN [252]: now 2026-11-24T12:00:00.5Z");
+    assert_eq!(swept(&observed, Timestamp::constant(1_795_521_600, 500_000_000)), removing(&["expiring"]), "now 2026-11-24T12:00:00.5Z");
 }
 
 // --- [SESSIONS]
@@ -142,7 +142,7 @@ fn of_the_session() -> Sweep { Sweep { containers: set(&["fixture"]), networks: 
     removing(&["old-engine"])
 )]
 fn object_of_a_session_whose_socket_does_not_answer_is_removed(#[case] observed: Observed, #[case] want: Sweep) {
-    assert_eq!(swept(&observed, NOW), want, "DESIGN [248], [252], [487]: observed {observed:?}");
+    assert_eq!(swept(&observed, NOW), want, "observed {observed:?}");
 }
 
 // --- [PROBES]
@@ -154,7 +154,7 @@ fn object_of_a_session_whose_socket_does_not_answer_is_removed(#[case] observed:
 #[case::created_unknown(None, Sweep::default())]
 fn probe_helper_older_than_one_sweep_is_removed(#[case] created: Option<i64>, #[case] want: Sweep) {
     let observed = Observed { containers: vec![ContainerSummary { created, ..probe(0) }], ..Observed::default() };
-    assert_eq!(swept(&observed, NOW), want, "DESIGN [223], [252], the plan's 04.9[02]: created {created:?}, now 2026-11-24T12:00:00Z");
+    assert_eq!(swept(&observed, NOW), want, "created {created:?}, now 2026-11-24T12:00:00Z");
 }
 
 // --- [DEADLINE_FILES]
@@ -170,7 +170,7 @@ fn probe_helper_older_than_one_sweep_is_removed(#[case] created: Option<i64>, #[
 #[case::of_a_container_this_sweep_removes(vec![expiring("2026-11-24T11:00:00Z")], deadline_file("zirbana.tools.local.search", 1_795_521_599), removing(&["expiring"]))]
 fn deadline_file_no_listed_expiring_container_holds_is_removed(#[case] containers: Vec<ContainerSummary>, #[case] deadlines: BTreeMap<String, Record>, #[case] want: Sweep) {
     let observed = Observed { containers, deadlines, answered: set(&["1.4.2"]), ..Observed::default() };
-    assert_eq!(swept(&observed, NOW), want, "DESIGN [487]: observed {observed:?}");
+    assert_eq!(swept(&observed, NOW), want, "observed {observed:?}");
 }
 
 // --- [WHOLE]
@@ -200,7 +200,7 @@ fn sweep_removes_each_kind_at_once_and_leaves_every_other_object() {
     };
     let want =
         Sweep { containers: set(&["expiring", "fixture", "probe"]), networks: set(&["network-fixture"]), volumes: set(&["zirbana.session.postgres"]), deadlines: set(&["zirbana.tools.local.gone"]) };
-    assert_eq!(swept(&observed, NOW), want, "DESIGN [252], [487]: one object of each removal beside one that stays");
+    assert_eq!(swept(&observed, NOW), want, "one object of each removal beside one that stays");
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn sweep_of_nothing_removes_nothing() {
 
 #[test]
 fn sweep_lists_docker_by_each_label_it_removes_by() {
-    assert_eq!(listed(), ["zirbana.lifetime=expiring", "zirbana.session", "zirbana.project=probe"], "DESIGN [212], [223], [229], [252]");
+    assert_eq!(listed(), ["zirbana.lifetime=expiring", "zirbana.session", "zirbana.project=probe"], "expiring containers, session objects, and probe helpers");
 }
 
 // --- [RENEWAL]
@@ -244,7 +244,7 @@ const HOUR_BEFORE: i64 = 1_795_518_000;
 fn container_renewed_by_activity_is_renewed_from_its_label(#[case] containers: Vec<ContainerSummary>, #[case] want: &[(&str, Timestamp)]) {
     let renewed = renewing(&containers).map(|(container, name, deadline)| (container.id.clone(), name.to_owned(), deadline)).collect::<Vec<_>>();
     let want = want.iter().map(|(id, deadline)| (Some((*id).to_owned()), format!("zirbana.tools.local.{id}"), *deadline)).collect::<Vec<_>>();
-    assert_eq!(renewed, want, "DESIGN [212], [228], [432]: listed {containers:?}");
+    assert_eq!(renewed, want, "listed {containers:?}");
 }
 
 // --- [ROTATION]
@@ -309,7 +309,7 @@ const UNIT_HEAD: &str = "[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nType=exec
 #[case::a_unit_limit_of_zero(Os::Linux, job(UNITS, "zirbana.tools.local.sync.service", format!("{UNIT_HEAD}\n[X-Zirbana]\nLogsMaxSize=0\n").into_bytes()), 2, Trim::default())]
 fn log_past_the_limit_its_supervisor_file_holds_is_rotated(#[case] os: Os, #[case] jobs: BTreeMap<PathBuf, Vec<u8>>, #[case] length: u64, #[case] want: Trim) {
     let held = Held { jobs, logs: sync_log(length), ..Held::default() };
-    assert_eq!(trimmed(os, &held), want, "DESIGN [236], [485]: a log of {length} bytes on {os:?} beside {:?}", held.jobs.keys().collect::<Vec<_>>());
+    assert_eq!(trimmed(os, &held), want, "a log of {length} bytes on {os:?} beside {:?}", held.jobs.keys().collect::<Vec<_>>());
 }
 
 #[rstest]
@@ -321,7 +321,7 @@ fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "
     let jobs = daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
     let at = trimmed(os, &Held { jobs: jobs.clone(), logs: sync_log(1_048_576), ..Held::default() });
     let past = trimmed(os, &Held { jobs, logs: sync_log(1_048_577), ..Held::default() });
-    assert_eq!((at, past), (Trim::default(), rotating()), "DESIGN [485] on {os:?}: `logs: {{ maxSize: '1MiB' }}` at 1048576 bytes and one past");
+    assert_eq!((at, past), (Trim::default(), rotating()), "on {os:?}: `logs: {{ maxSize: '1MiB' }}` at 1048576 bytes and one past");
     Ok(())
 }
 
@@ -355,7 +355,7 @@ fn logs(names: &[&str]) -> BTreeMap<String, u64> { names.iter().map(|name| ((*na
 #[case::a_daemon_its_environment_file_names(Os::Linux, job("/home/dev/.zirbana/daemons", "zirbana.tools.local.sync.env", b"PATH=/usr/bin\n".to_vec()), &["zirbana.tools.local.sync.log"], &[])]
 fn logs_of_a_daemon_no_supervisor_file_names_are_removed(#[case] os: Os, #[case] jobs: BTreeMap<PathBuf, Vec<u8>>, #[case] held: &[&str], #[case] removed: &[&str]) {
     let trim = trimmed(os, &Held { jobs, logs: logs(held), ..Held::default() });
-    assert_eq!(trim, Trim { removed: set(removed), ..Trim::default() }, "DESIGN [236], [486] on {os:?}: logs {held:?}");
+    assert_eq!(trim, Trim { removed: set(removed), ..Trim::default() }, "on {os:?}: logs {held:?}");
 }
 
 // --- [OWN_COPIES]
@@ -374,7 +374,7 @@ fn timer_naming(version: &str) -> BTreeMap<PathBuf, Vec<u8>> {
 #[case::named_with_no_copy(&[], timer_naming("1.5.0"), &[])]
 fn own_copy_no_job_names_is_removed(#[case] versions: &[&str], #[case] jobs: BTreeMap<PathBuf, Vec<u8>>, #[case] removed: &[&str]) {
     let held = Held { copies: copies(versions), jobs, logs: BTreeMap::new() };
-    assert_eq!(trimmed(Os::Macos, &held), Trim { copies: set(removed), ..Trim::default() }, "DESIGN [241], [252]: copies {versions:?}");
+    assert_eq!(trimmed(Os::Macos, &held), Trim { copies: set(removed), ..Trim::default() }, "copies {versions:?}");
 }
 
 #[rstest]
@@ -386,7 +386,7 @@ fn own_copy_the_timer_runs_stays(#[case] os: Os, #[case] home: &str) -> Result<(
     let home = Path::new(home);
     let copies = ["1.4.2", "1.5.0"].map(|version| (version.to_owned(), kept(Scope::User, home, Own::Engine { version })));
     let held = Held { copies: copies.into(), jobs: timer(os, Scope::User, home, "1.5.0")?, logs: BTreeMap::new() };
-    assert_eq!(trimmed(os, &held), Trim { copies: set(&["1.4.2"]), ..Trim::default() }, "DESIGN [241] on {os:?} under {}", home.display());
+    assert_eq!(trimmed(os, &held), Trim { copies: set(&["1.4.2"]), ..Trim::default() }, "the copy the timer runs stays, on {os:?} under {}", home.display());
     Ok(())
 }
 
@@ -399,5 +399,5 @@ fn trim_rotates_removes_and_keeps_each_file_at_once() {
         logs: [sync_log(1_048_577), logs(&["zirbana.tools.local.idle.log", "zirbana.tools.local.old.log", "zirbana.tools.local.old.log.3", "session.log"])].into_iter().flatten().collect(),
     };
     let want = Trim { copies: set(&["1.4.2"]), rotated: set(&["zirbana.tools.local.sync"]), removed: set(&["zirbana.tools.local.old.log", "zirbana.tools.local.old.log.3"]) };
-    assert_eq!(trimmed(Os::Macos, &held), want, "DESIGN [236], [241], [485], [486]: an unnamed copy, a log past its limit, one within it, an unnamed daemon's logs, and the session's");
+    assert_eq!(trimmed(Os::Macos, &held), want, "an unnamed copy, a log past its limit, one within it, an unnamed daemon's logs, and the session's");
 }

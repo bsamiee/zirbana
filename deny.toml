@@ -10,11 +10,11 @@ unmaintained = "all" # cargo-deny 0.22 reads the workspace's own crates alone by
 unsound      = "all"
 yanked       = "deny"
 ignore       = [ # One row per advisory a crate the ledger names brings by its own graph alone, each leaving when its owner moves
-    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, read by i18n-config 0.4.8 inside the macros of age's messages at str4d/rage eaa85530ba, the one form of age that passes the bans (ledger row 25)" },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, read by i18n-config 0.4.8 inside the macros of age's messages at str4d/rage eaa85530ba, the one form of age that passes the bans" },
 ]
 
 # --- [BANS] -----------------------------------------------------------------------------
-# Rows of `deny` state the edges of `docs/ARCHITECTURE.md` section 06.3 the workspace holds: `wrappers` lists each crate that names the
+# Rows of `deny` state which crates may name each crate of the workspace: `wrappers` lists each crate that names the
 # row's crate in its manifest, and the gate denies a wrapper no edge meets, so a new edge enters this file with its manifest row. A crate
 # no other may name, `xtask` and `zirbana-worker`, and what the pure crates link through every edge, direct or not, are tests in
 # `tests/src/metrics.rs`, since `wrappers` reads direct edges alone and an empty list refuses the crate outright.
@@ -26,7 +26,7 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and the census" },
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
     { crate = "relative-path@1.9", reason = "rstest's macros pin it, beside the 2.0 genco reads" },
-    { crate = "hashbrown@0.14", reason = "gix 0.91.0's gix-tempfile turns on dashmap 6.2.1 by its default `hp-hashmap`, which gix-lock and gix-index name; dashmap 7 is no release (owner's gap 04.7 row 01 of research/phase-07-plan.md)" },
+    { crate = "hashbrown@0.14", reason = "gix 0.91.0's gix-tempfile turns on dashmap 6.2.1 by its default `hp-hashmap`, which gix-lock and gix-index name; dashmap 7 is no release" },
     { crate = "hashbrown@0.16", reason = "clru 0.6.3, the newest, names it under gix-pack 0.78.0, beside the 0.17 of gix-hashtable" },
     { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
     { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },
@@ -84,7 +84,7 @@ deny                          = [
 # --- [LICENSES] -------------------------------------------------------------------------
 
 [licenses]
-allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"] # CDLA-Permissive-2.0 is the Mozilla root list `webpki-roots` holds, the roots of a worker's TLS in any image (decision 639)
+allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"] # CDLA-Permissive-2.0 is the Mozilla root list `webpki-roots` holds, the roots of a worker's TLS in any image
 private = { ignore = true }
 
 # --- [SOURCES] --------------------------------------------------------------------------
@@ -92,7 +92,7 @@ private = { ignore = true }
 [sources]
 unknown-git      = "deny"
 allow-git        = [
-    "https://github.com/launchbadge/sqlx", # `sqlx` at the commit of decision 532, leaving with the first release past 0.9.1
-    "https://github.com/str4d/rage",       # `age` at `main`'s eaa85530ba on the workspace's `rand` and `sha2`, leaving with the first release past 0.12.1 (ledger row 25)
+    "https://github.com/launchbadge/sqlx", # `sqlx` at the commit that holds one `hashbrown` and builds on every target, leaving with the first release past 0.9.1
+    "https://github.com/str4d/rage",       # `age` at `main`'s eaa85530ba on the workspace's `rand` and `sha2`, leaving with the first release past 0.12.1
 ]
 unknown-registry = "deny"

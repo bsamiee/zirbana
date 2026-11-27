@@ -66,7 +66,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
 
 const LIMIT: &str = "ZirbanaLogsMaxSize";
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A file whose limit reads as no count above zero states none, and its log stays unrotated"))]
 pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(true);

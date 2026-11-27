@@ -259,8 +259,7 @@ pub enum Form {
     #[display("cloudflare.r2")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
     Cloudflare,
-    #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names (decisions \
-        191 and 622).")]
+    #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.")]
     #[serde(rename = "doppler.project")]
     #[display("doppler.project")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "project", "module": "zirbana/doppler", "positional": [] } }))]

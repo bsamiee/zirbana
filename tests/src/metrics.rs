@@ -238,7 +238,7 @@ fn registry_crates_are_named_without_their_default_features() -> Result<(), carg
             package.dependencies.iter().filter(|dependency| dependency.source.is_some() && dependency.uses_default_features).map(|dependency| (package.name.as_str(), dependency.name.as_str()))
         })
         .collect::<Vec<_>>();
-    assert_eq!(defaulted, Vec::<(&str, &str)>::new(), "each row of `[workspace.dependencies]` states `default-features = false` (`docs/STANDARD.md` section 03)");
+    assert_eq!(defaulted, Vec::<(&str, &str)>::new(), "each row of `[workspace.dependencies]` states `default-features = false`");
     Ok(())
 }
 
@@ -246,7 +246,7 @@ fn registry_crates_are_named_without_their_default_features() -> Result<(), carg
 fn no_member_holds_a_build_script() -> Result<(), cargo_metadata::Error> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
     let built = metadata.packages.iter().filter(|package| package.targets.iter().any(cargo_metadata::Target::is_custom_build)).map(|package| package.name.as_str()).collect::<Vec<_>>();
-    assert_eq!(built, Vec::<&str>::new(), "`build.rs` exists only for napi-build and the C header, which no member holds yet (`docs/ARCHITECTURE.md` section 06.4)");
+    assert_eq!(built, Vec::<&str>::new(), "`build.rs` exists only for napi-build and the C header, which no member holds yet");
     Ok(())
 }
 

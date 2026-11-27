@@ -43,7 +43,7 @@ pub struct Retry {
     pub cap: Duration,
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Decision 504: field defaults are a nightly feature"))]
+#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Field defaults are a nightly feature"))]
 impl Default for Retry {
     fn default() -> Self { Self { attempts: const { NonZero::new(5).unwrap() }, cap: Duration::from_mins(5) } }
 }
@@ -56,7 +56,7 @@ pub struct Shutdown {
     pub grace: Duration,
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Decision 504: field defaults are a nightly feature"))]
+#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Field defaults are a nightly feature"))]
 impl Default for Shutdown {
     fn default() -> Self { Self { grace: Duration::from_secs(8) } }
 }

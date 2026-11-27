@@ -38,7 +38,7 @@ impl Drop for Worker {
 
 impl Worker {
     pub fn open(open: Open) -> Result<Self, WorkerError> {
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "Decision 639: one runtime serves a process that has none"))]
+        #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One runtime serves a process that has none"))]
         static RUNTIME: LazyLock<Result<Runtime, Arc<io::Error>>> = LazyLock::new(|| Builder::new_multi_thread().enable_all().build().map_err(Arc::new));
         let handle = match Handle::try_current() {
             Ok(current) => current,

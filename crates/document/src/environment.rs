@@ -29,9 +29,9 @@ pub struct Environment {
     #[schemars(description = "Identity of this environment: `environment:` and the name its writer chose, which is never `local`.")]
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Environment }>,
-    #[schemars(description = "Zone its routes answer under, where a route names no zone of its own (decision 627).")]
+    #[schemars(description = "Zone its routes answer under, where a route names no zone of its own.")]
     pub zone: Option<Zone> = None,
-    #[schemars(description = "Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625).")]
+    #[schemars(description = "Prefix of each of its names, so it shares a zone and a list of routes with another environment.")]
     #[schemars(with = "Option<String>")]
     pub label: Option<Name> = None,
     #[schemars(description = "Machines this environment can place things on, each of which sits in this environment alone.")]
@@ -41,7 +41,7 @@ pub struct Environment {
     #[schemars(description = "Docker per machine, or one cluster across them: `'machine'` unless stated.")]
     #[serde_as(deserialize_as = "Option<Word<Scheduling>>")]
     pub scheduling: Option<Scheduling> = None,
-    #[schemars(description = "Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620).")]
+    #[schemars(description = "Each category, and each slot of the backend, whose form here differs from the backend's `forms`.")]
     #[serde_as(deserialize_as = "Vec<Word<Form>>")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),
@@ -58,7 +58,7 @@ pub struct Environment {
     #[schemars(description = "Apps of the backend that run here: every app unless stated.")]
     #[schemars(with = "Option<Vec<Id<{ Kind::App }>>>", length(min = 1))]
     pub apps: Option<NEVec<Id<{ Kind::App }>>> = None,
-    #[schemars(description = "Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623).")]
+    #[schemars(description = "Where a process, a container, a daemon, or an instance runs, and how many copies.")]
     #[serde_as(deserialize_as = "Vec<Object<Place>>")]
     #[serde(default)]
     pub place: Vec<Place> = Vec::new(),
@@ -129,21 +129,21 @@ pub struct Instance {
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Instance }>,
     #[schemars(description = "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its \
-        vendor serves it (decision 638).")]
+        vendor serves it.")]
     pub major: Option<NonZero<u16>> = None,
     #[schemars(description = "Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: \
         every app unless stated.")]
     #[schemars(with = "Option<Vec<Serve>>", length(min = 1))]
     pub serves: Option<NEVec<Serve>> = None,
     #[schemars(description = "Method of the move a change of its machine or form takes, where its writer states one in place of the method the \
-        plan derives (decision 624).")]
+        plan derives.")]
     #[serde_as(deserialize_as = "Option<Word<Move>>")]
     #[serde(default)]
     pub r#move: Option<Move> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624).")]
+#[schemars(description = "How a stateful instance moves to another machine or form, from the closed set a writer states one from.")]
 #[serde(rename_all = "lowercase")]
 pub enum Move {
     #[schemars(description = "A physical standby of the source, promoted.")]
@@ -199,7 +199,7 @@ impl<'de> Deserialize<'de> for Serve {
 
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "Where a thing of an environment runs, and how many copies run (decision 623).")]
+#[schemars(description = "Where a thing of an environment runs, and how many copies run.")]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "place", "module": "zirbana", "positional": ["thing"] } }))]
 pub struct Place {

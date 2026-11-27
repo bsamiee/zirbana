@@ -210,7 +210,7 @@ pub fn folder(os: Os, scope: Scope, home: &Path) -> PathBuf {
     }
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Decision 485: a file whose limit reads as no count above zero states none, and its log stays unrotated"))]
+#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A file whose limit reads as no count above zero states none, and its log stays unrotated"))]
 pub(crate) fn limit(os: Os, path: &Path, bytes: &[u8]) -> Option<Size> {
     match (os, path.extension().and_then(OsStr::to_str)) {
         (Os::Macos, Some("plist")) => launchd::limit(bytes),

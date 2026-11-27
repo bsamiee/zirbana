@@ -79,7 +79,7 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
     for tag in ["zirbana-trial-bases:once", "zirbana-trial-bases:twice"] {
         removed(&docker, tag).await?;
     }
-    assert_eq!(second, first, "trial 15: the epoch and the rewritten layer times make one input one image");
+    assert_eq!(second, first, "the epoch and the rewritten layer times make one input one image");
     Ok(())
 }
 
@@ -102,7 +102,7 @@ async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() 
     assert_matches!(
         (made, held),
         (Ok(made), (Ok(Some(id)), Ok(()))) if made == id,
-        "gap 04.9 row 04: a solve with no session takes no registry's token, so the driver pulls a base the daemon lacks first"
+        "a solve with no session takes no registry's token, so the driver pulls a base the daemon lacks first"
     );
     Ok(())
 }
@@ -134,7 +134,7 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     })?;
     removed(&docker, &tag).await?;
     let (held, said) = ran?;
-    assert_eq!(held, wanted, "trial 13 on Linux: the machine's image holds the id its solve answered and the engine's labels");
+    assert_eq!(held, wanted, "on Linux, the machine's image holds the id its solve answered and the engine's labels");
     assert_eq!(said, "ui 1\n", "the image the machine's daemon built runs its app there");
     Ok(())
 }
@@ -222,7 +222,7 @@ async fn a_second_fetch_through_the_forward_after_one_changed_file_is_small() ->
         removed(&docker, name).await?;
     }
     let (first, second) = (first?, second?);
-    tokio::io::stdout().write_all(format!("trial 23: a first fetch took {first} bytes, a second after one changed file {second}\n").as_bytes()).await?;
-    assert!(first > HELD as u64 && second < 64 << 10, "trial 23: the first fetch moves the whole tree, {first} bytes, and the second the changed file's objects, {second} bytes");
+    tokio::io::stdout().write_all(format!("a first fetch took {first} bytes, a second after one changed file {second}\n").as_bytes()).await?;
+    assert!(first > HELD as u64 && second < 64 << 10, "the first fetch moves the whole tree, {first} bytes, and the second the changed file's objects, {second} bytes");
     Ok(())
 }

@@ -41,7 +41,7 @@ type Attempts = Literal["unlimited"] | int
 """How many starts a supervisor tries: a count, or no limit."""
 
 class BackblazeB2(TypedDict):
-    """A bucket of B2 a person named, held as written for Backblaze to refuse (decision 389)."""
+    """A bucket of B2 a person named, held as written for Backblaze to refuse."""
 
     bucket: str
     """Name of the bucket."""
@@ -101,13 +101,13 @@ CapacityDigitaloceanServer = TypedDict("CapacityDigitaloceanServer", {"digitaloc
 """A server DigitalOcean rents."""
 
 class CloudflareR2(TypedDict):
-    """A bucket of R2 a person named, held as written for Cloudflare to refuse (decision 389)."""
+    """A bucket of R2 a person named, held as written for Cloudflare to refuse."""
 
     bucket: str
     """Name of the bucket."""
 
 class CloudflareZone(TypedDict):
-    """A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does (decision 369)."""
+    """A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does."""
 
     id: cloudflare.ZoneId
     """Identity of this zone: `zone:` and its domain."""
@@ -171,12 +171,12 @@ class Daemon(TypedDict):
     """User it runs as, under system scope."""
 
 type Days = str
-"""A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it (decision 467)."""
+"""A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it."""
 
 class DigitaloceanServer(TypedDict):
     """A server DigitalOcean rents, a Droplet, by its plan and its region.
 
-    Each is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning (decisions 183, 184, and 185).
+    Each is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning.
     """
 
     region: NotRequired[Literal["nyc1", "nyc2", "sgp1", "lon1", "nyc3", "ams3", "fra1", "tor1", "sfo2", "blr1", "sfo3", "syd1", "atl1", "ric1", "mkc1", "mem1"] | str | None]
@@ -208,12 +208,12 @@ class Document(TypedDict):
     """Environments of the backend beside `local`."""
     forms: NotRequired[Sequence[Form] | None]
     """Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
-    its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+    its object storage form holds stored state and each environment's first backup target, and a backend with machines states one.
     """
     local: NotRequired[Local | None]
     """This computer, an environment every backend has whether or not it is stated."""
     network: NotRequired[tailscale.Network | None]
-    """The private network every machine and CI join, which a backend with machines states with its first machine (decision 621)."""
+    """The private network every machine and CI join, which a backend with machines states with its first machine."""
     schema: str
     """Release that printed this document."""
 
@@ -247,19 +247,19 @@ class Environment(TypedDict):
     daemons: NotRequired[Sequence[Daemon] | None]
     """Programs a host's supervisor runs here."""
     forms: NotRequired[Sequence[Form] | None]
-    """Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620)."""
+    """Each category, and each slot of the backend, whose form here differs from the backend's `forms`."""
     id: EnvironmentId
     """Identity of this environment: `environment:` and the name its writer chose, which is never `local`."""
     instances: NotRequired[Sequence[Instance] | None]
     """Instances that need their own values, where the requests of the apps derive the rest."""
     label: NotRequired[str | None]
-    """Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625)."""
+    """Prefix of each of its names, so it shares a zone and a list of routes with another environment."""
     machines: NotRequired[Sequence[Machine] | None]
     """Machines this environment can place things on, each of which sits in this environment alone."""
     members: NotRequired[Sequence[Member] | None]
     """Each category served by a member other than its default."""
     place: NotRequired[Sequence[Place] | None]
-    """Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623)."""
+    """Where a process, a container, a daemon, or an instance runs, and how many copies."""
     routes: NotRequired[Sequence[Route] | None]
     """Host names and paths that reach a process or a container, beside the routes the resolver derives."""
     scheduling: NotRequired[Scheduling | None]
@@ -267,7 +267,7 @@ class Environment(TypedDict):
     settings: NotRequired[Sequence[Set] | None]
     """Values of an app's settings here, one row per app."""
     zone: NotRequired[cloudflare.Zone | None]
-    """Zone its routes answer under, where a route names no zone of its own (decision 627)."""
+    """Zone its routes answer under, where a route names no zone of its own."""
 
 class ExecProbe(TypedDict):
     """Ready once a command exits with success."""
@@ -299,7 +299,7 @@ class HttpProbe(TypedDict):
     """How long a start may take to answer: 60 seconds unless stated."""
 
 class Identity(TypedDict):
-    """The roles an app holds at its environment's directory beside a resource server's, each stated by its field (decision 626)."""
+    """The roles an app holds at its environment's directory beside a resource server's, each stated by its field."""
 
     callback: NotRequired[str | None]
     """Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a
@@ -320,9 +320,9 @@ class Instance(TypedDict):
     id: InstanceId
     """Identity of this instance: `instance:` and the name its writer chose, its part no part of it."""
     major: NotRequired[int | None]
-    """Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638)."""
+    """Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it."""
     move: NotRequired[Move | None]
-    """Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624)."""
+    """Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives."""
     part: Part
     """Part it runs, by the word of its request's builder."""
     serves: NotRequired[Sequence[InstanceServesItemQueue | AppId] | None]
@@ -399,21 +399,19 @@ type Member = Literal["rustfs"]
 """A member of the catalog that serves its category in place of the category's default."""
 
 type Move = Literal["physical", "logical", "copy", "import"]
-"""How a stateful instance moves to another machine or form, from the closed set a writer states one from (decision 624)."""
+"""How a stateful instance moves to another machine or form, from the closed set a writer states one from."""
 
 class Objects(TypedDict):
-    """How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it
-    (decision 464).
-    """
+    """How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it."""
 
     cors: NotRequired[Sequence[str] | None]
-    """Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466)."""
+    """Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated."""
     expire: NotRequired[Days | None]
-    """Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467)."""
+    """Time in whole days after which an object, and a noncurrent version, expires: never unless stated."""
     public: NotRequired[bool | None]
-    """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465)."""
+    """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated."""
     versions: NotRequired[bool | None]
-    """Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468)."""
+    """Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated."""
 
 class Package(TypedDict):
     """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
@@ -434,7 +432,7 @@ An instance runs one, and a place row places the instance its requests derive. A
 """
 
 class Place(TypedDict):
-    """Where a thing of an environment runs, and how many copies run (decision 623)."""
+    """Where a thing of an environment runs, and how many copies run."""
 
     on: NotRequired[MachineId | Sequence[MachineId] | Form | None]
     """Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine
@@ -454,7 +452,7 @@ class Postgres(TypedDict):
     """Wanted structure of the database, written as its folder alone or with the hazards a change may carry."""
 
 class Process(TypedDict):
-    """A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits (decision 629)."""
+    """A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits."""
 
     cpus: NotRequired[int | None]
     """Processors one copy needs, and may use: no limit unless stated."""
@@ -484,7 +482,7 @@ class Queue(TypedDict):
 
     database: NotRequired[str | Request | None]
     """The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-    its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+    its key: a private queue's alone, since a named queue's receiver states its own.
     """
     name: NotRequired[str | None]
     """Name of the queue, under which the backend owns it."""
@@ -495,13 +493,11 @@ type Ready = Literal["notify"] | HttpProbe | TcpProbe | ExecProbe
 """When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
 
 class Receive(TypedDict):
-    """A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in
-    (decision 559).
-    """
+    """A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in."""
 
     database: NotRequired[str | Request | None]
     """The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-    its key (decision 559).
+    its key.
     """
     queue: ReceiveQueue
     """The queue, as `needs` prints its value."""
@@ -544,7 +540,7 @@ class RequestReceive(TypedDict):
 
 class RequestIdentity(TypedDict):
     """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it
-    states one (decision 626).
+    states one.
     """
 
     identity: Identity
@@ -621,7 +617,7 @@ type Start = Literal["boot", "login", "manual"]
 class Steady(TypedDict):
     """How an app process is kept, as its writer departs from no probe and a stop's own defaults.
 
-    It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling (decision 629).
+    It states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.
     """
 
     ready: NotRequired[Ready | None]
@@ -638,7 +634,7 @@ class Stop(TypedDict):
     """How long it may take to exit before it is killed: 10 seconds unless stated."""
 
 class Stream(TypedDict):
-    """How long a stream keeps an entry no group read, each send trimming by it (decisions 470 and 541)."""
+    """How long a stream keeps an entry no group read, each send trimming by it."""
 
     retention: NotRequired[Duration | None]
     """How long an entry no group read is kept: 7 days unless stated."""
@@ -778,9 +774,9 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments:
         apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
         environments: Environments of the backend beside `local`.
         forms: Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:
-            its object storage form holds stored state and each environment's first backup target, and a backend with machines states one (decision 620).
+            its object storage form holds stored state and each environment's first backup target, and a backend with machines states one.
         local: This computer, an environment every backend has whether or not it is stated.
-        network: The private network every machine and CI join, which a backend with machines states with its first machine (decision 621).
+        network: The private network every machine and CI join, which a backend with machines states with its first machine.
     """
     return _kernel.written({"backend": backend, "apps": apps, "environments": environments, "forms": forms, "local": local, "network": network, "schema": _kernel.version}, _kernel.Declared)
 
@@ -793,16 +789,16 @@ def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Buck
         backup: Where every stateful part of this environment backs up.
         containers: Containers of this environment.
         daemons: Programs a host's supervisor runs here.
-        forms: Each category, and each slot of the backend, whose form here differs from the backend's `forms` (decision 620).
+        forms: Each category, and each slot of the backend, whose form here differs from the backend's `forms`.
         instances: Instances that need their own values, where the requests of the apps derive the rest.
-        label: Prefix of each of its names, so it shares a zone and a list of routes with another environment (decision 625).
+        label: Prefix of each of its names, so it shares a zone and a list of routes with another environment.
         machines: Machines this environment can place things on, each of which sits in this environment alone.
         members: Each category served by a member other than its default.
-        place: Where a process, a container, a daemon, or an instance runs, and how many copies (decision 623).
+        place: Where a process, a container, a daemon, or an instance runs, and how many copies.
         routes: Host names and paths that reach a process or a container, beside the routes the resolver derives.
         scheduling: Docker per machine, or one cluster across them: `'machine'` unless stated.
         settings: Values of an app's settings here, one row per app.
-        zone: Zone its routes answer under, where a route names no zone of its own (decision 627).
+        zone: Zone its routes answer under, where a route names no zone of its own.
     """
     return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment")), "apps": None if apps is None else [AppId(_kernel.thing(value, ("app", "id", ()), "environment", "apps")) for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "instances": instances, "label": label, "machines": machines, "members": members, "place": place, "routes": routes, "scheduling": scheduling, "settings": settings, "zone": zone})
 
@@ -812,8 +808,8 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
     Args:
         part: Part it runs, by the word of its request's builder.
         name: Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
-        major: Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it (decision 638).
-        move: Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives (decision 624).
+        major: Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it.
+        move: Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives.
         serves: Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.
     """
     return _kernel.written({"part": cast(Part, _kernel.word(part, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance")), "major": major, "move": move, "serves": None if serves is None else [cast(InstanceServesItemQueue | AppId, _kernel.among(value, (("app", "id", ()),), False)) for value in serves]})
@@ -849,7 +845,7 @@ def rustfs() -> Literal["rustfs"]:
     return "rustfs"
 
 def place(thing: Process | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None = None, replicas: int | None = None) -> Place:
-    """Where a thing of an environment runs, and how many copies run (decision 623).
+    """Where a thing of an environment runs, and how many copies run.
 
     Args:
         thing: What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
@@ -872,10 +868,10 @@ def bucket(*, cors: Sequence[str] | None = None, expire: Days | None = None, pub
     """A bucket of object storage, with how its objects are served and kept.
 
     Args:
-        cors: Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated (decision 466).
-        expire: Time in whole days after which an object, and a noncurrent version, expires: never unless stated (decision 467).
-        public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated (decision 465).
-        versions: Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated (decision 468).
+        cors: Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated.
+        expire: Time in whole days after which an object, and a noncurrent version, expires: never unless stated.
+        public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
+        versions: Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated.
     """
     return _kernel.written({"bucket": {"cors": cors, "expire": expire, "public": public, "versions": versions}})
 
@@ -905,7 +901,7 @@ def queue(name: str, /, *, database: Request | None = None, retention: Duration 
     Args:
         name: Name of the queue, under which the backend owns it.
         database: The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-            its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+            its key: a private queue's alone, since a named queue's receiver states its own.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
 @overload
@@ -923,7 +919,7 @@ def queue(name: str | None = None, /, *, database: Request | None = None, retent
     Args:
         name: Name of the queue, under which the backend owns it.
         database: The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-            its key (decision 559): a private queue's alone, since a named queue's receiver states its own.
+            its key: a private queue's alone, since a named queue's receiver states its own.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
     return _kernel.written("queue" if name is None and database is None and retention is None else {"queue": {"name": name, "database": database, "retention": retention}})
@@ -934,13 +930,13 @@ def receive(queue: ReceiveQueue, /, *, database: Request | None = None) -> Reque
     Args:
         queue: The queue, as `needs` prints its value.
         database: The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as
-            its key (decision 559).
+            its key.
     """
     return _kernel.written({"receive": {"queue": queue, "database": database}})
 
 def identity(*, callback: str | None = None, native: Sequence[str] | None = None) -> RequestIdentity:
     """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it
-    states one (decision 626).
+    states one.
 
     Args:
         callback: Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a

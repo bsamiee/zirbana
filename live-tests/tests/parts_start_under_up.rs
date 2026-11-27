@@ -187,9 +187,9 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
     let (runs, labelled, beside) = outcome?;
     swept?;
     let (project, identity) = (format!("{}.local", case.backend), format!("container:{}", case.instance));
-    assert_eq!(labelled, [Some(project), Some(identity), None], "decisions 216 and 457: the volume made with its project and identity, and no session");
+    assert_eq!(labelled, [Some(project), Some(identity), None], "the volume made with its project and identity, and no session");
     let unchanged = runs[0].0.iter().filter(|act| act.starts_with("create zirbana.")).map(|act| act.replacen("create ", "unchanged ", 1)).collect::<Vec<_>>();
-    assert_eq!(beside, unchanged, "decision 360 as slice S6 amends it: a plan beside the running part changes nothing of it");
+    assert_eq!(beside, unchanged, "a plan beside the running part changes nothing of it");
     Ok(runs)
 }
 
@@ -228,13 +228,13 @@ async fn valkey_reads_its_acl_file_and_answers_at_its_kept_port_twice() -> Resul
         Ok((port, format!("{}{mode}", String::from_utf8_lossy(&said)), reported(under.docker, &name, 6379).await?))
     };
     let [(first_steps, _, (first_port, first, first_docker)), (second_steps, _, (second_port, second, second_docker))] = Box::pin(twice(&case, reach)).await?;
-    assert_eq!([first_steps, second_steps], steps_of(&backend, "valkey-cache", false), "decisions 457 and 460: the volume made once, before the server");
+    assert_eq!([first_steps, second_steps], steps_of(&backend, "valkey-cache", false), "the volume made once, before the server");
     let read = "+OK\r\n+PONG\r\n+OK\r\n600 999\n";
-    assert_eq!((first.as_str(), second.as_str()), (read, read), "decisions 262 and 452: the uploaded ACL file read at each start, at mode 0600 and owned by `valkey`");
+    assert_eq!((first.as_str(), second.as_str()), (read, read), "the uploaded ACL file read at each start, at mode 0600 and owned by `valkey`");
     assert_eq!(
         (first_docker, second_docker, second_port),
         (Some(first_port.to_string()), Some(first_port.to_string()), first_port),
-        "decisions 332 and 360: Docker publishes the port the store drew, and the second start takes it again"
+        "Docker publishes the port the store drew, and the second start takes it again"
     );
     Ok(())
 }
@@ -250,8 +250,8 @@ async fn seaweedfs_answers_its_health_check_at_its_kept_port_twice() -> Result<(
         Ok((port, String::from_utf8(said).map_err(io::Error::other)?))
     };
     let [(first_steps, _, (first_port, first)), (second_steps, _, (second_port, second))] = Box::pin(twice(&case, reach)).await?;
-    assert_eq!([first_steps, second_steps], steps_of(&backend, "seaweedfs", false), "decisions 457 and 460: the volume made once, before the server");
-    assert_eq!((first.as_str(), second.as_str(), second_port), ("HTTP/1.1 200 OK", "HTTP/1.1 200 OK", first_port), "decisions 261 and 360: `/healthz` at the kept port, twice");
+    assert_eq!([first_steps, second_steps], steps_of(&backend, "seaweedfs", false), "the volume made once, before the server");
+    assert_eq!((first.as_str(), second.as_str(), second_port), ("HTTP/1.1 200 OK", "HTTP/1.1 200 OK", first_port), "`/healthz` at the kept port, twice");
     Ok(())
 }
 
@@ -282,8 +282,8 @@ async fn postgresql_keeps_its_data_and_pgbouncer_reads_its_files_at_kept_ports_t
         Ok((ports, said, reached))
     };
     let [(first_steps, _, (first_ports, first, first_reached)), (second_steps, _, (second_ports, second, second_reached))] = Box::pin(twice(&case, reach)).await?;
-    assert_eq!([first_steps, second_steps], steps_of(&backend, "postgres", true), "decisions 457 and 460: the volume made once, then the server, then its pooler");
-    assert_eq!((first.as_str(), second.as_str()), ("1\n", "1\n"), "decisions 452 and 494: `PgBouncer` logs in by its two files, and the second start reads the first's row");
-    assert_eq!((first_reached, second_reached, second_ports), ([b"N".to_vec(), b"N".to_vec()], [b"N".to_vec(), b"N".to_vec()], first_ports), "decision 360: both kept ports, twice");
+    assert_eq!([first_steps, second_steps], steps_of(&backend, "postgres", true), "the volume made once, then the server, then its pooler");
+    assert_eq!((first.as_str(), second.as_str()), ("1\n", "1\n"), "`PgBouncer` logs in by its two files, and the second start reads the first's row");
+    assert_eq!((first_reached, second_reached, second_ports), ([b"N".to_vec(), b"N".to_vec()], [b"N".to_vec(), b"N".to_vec()], first_ports), "both kept ports, twice");
     Ok(())
 }

@@ -19,7 +19,7 @@ async fn a_registry_docker_cannot_reach_fails_naming_the_reference() -> Result<(
     assert_matches!(
         &asked,
         Err(DriverError::Registry { image, source: Error::DockerResponseServerError { status_code: 500, message: _ } }) if image == IMAGE,
-        "decision 402: the driver's error names the reference whose registry `plan` cannot reach"
+        "the driver's error names the reference whose registry `plan` cannot reach"
     );
     Ok(())
 }
@@ -33,7 +33,7 @@ async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_c
     assert_eq!(
         refusal.to_string(),
         format!("client version 1.53 is too new. Maximum supported API version is 1.48, and `{command}` installs Docker {RELEASE}, the release the engine pins"),
-        "decisions 200 and 203: Docker 28.0.4's own refusal of API 1.53, then the pinned script, its hash, and the release the engine pins"
+        "Docker 28.0.4's own refusal of API 1.53, then the pinned script, its hash, and the release the engine pins"
     );
     assert_matches!(refusal, DriverError::Outdated { message: _ }, "the refusal is the variant a Mac's guest replacement reads");
     Ok(())
@@ -57,7 +57,7 @@ async fn a_wait_on_an_exit_outlasts_the_limit() -> Result<(), Error> {
     let removed = docker.remove_container(NAME, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await;
     let (codes, waited) = waited?;
     removed?;
-    assert_eq!(codes, [0], "decision 397: a wait on a container's exit answers its code under a limit of 2 seconds");
+    assert_eq!(codes, [0], "a wait on a container's exit answers its code under a limit of 2 seconds");
     assert!(waited > Duration::from_secs(4), "the wait lasted past the limit, {waited:?}, since the limit bounds the head of an answer and Docker sends that at once");
     Ok(())
 }

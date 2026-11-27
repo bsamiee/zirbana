@@ -157,8 +157,8 @@ impl Postgres {
 }
 
 pub(crate) fn pool(url: &str) -> Result<PgPool, PostgresError> {
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "Decision 639: one pool per URL is a fact of the process"))]
-    #[expect(clippy::disallowed_types, reason = "Decision 504: the `nonpoison` lock is a nightly feature, and no insert panics while it holds the lock")]
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One pool per URL is a fact of the process"))]
+    #[expect(clippy::disallowed_types, reason = "The `nonpoison` lock is a nightly feature, and no insert panics while it holds the lock")]
     static POOLS: std::sync::Mutex<BTreeMap<String, PgPool>> = std::sync::Mutex::new(BTreeMap::new());
     let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
     match pools.entry(url.to_owned()) {

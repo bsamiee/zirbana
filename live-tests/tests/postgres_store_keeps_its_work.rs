@@ -195,11 +195,11 @@ async fn w1_a_crash_after_the_home_commits_leaves_one_job_per_row() -> Result<()
         Ok((again, count(&media, "SELECT count(*) FROM zirbana.job").await?, receipts, count(&api, "SELECT count(*) FROM zirbana.outbox WHERE acked_at IS NULL").await?))
     })
     .await?;
-    assert_eq!((again, jobs, receipts, unacknowledged), (vec![Disposition::Duplicate; 2], 2, "job,job".to_owned(), 0), "W1: the retry answers duplicate (decision 562)");
+    assert_eq!((again, jobs, receipts, unacknowledged), (vec![Disposition::Duplicate; 2], 2, "job,job".to_owned(), 0), "the retry answers duplicate");
     Ok(())
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(single_reader, reason = "Case W2 runs two of it at once, and a closure there nests past clippy's depth"))]
+#[cfg_attr(dylint_lib = "rasm_lints", expect(single_reader, reason = "The case of two movers runs two of it at once, and a closure there nests past clippy's depth"))]
 async fn drained(source: &PgPool, home: &PgPool) -> Result<(), PostgresError> {
     while !transfer(source, home, BOUND).await?.is_empty() {}
     Ok(())
@@ -220,7 +220,7 @@ async fn w2_two_movers_draining_one_source_at_once_move_each_row_once() -> Resul
         ))
     })
     .await?;
-    assert_eq!(moved, (50_000, 50_000, 0), "W2: two movers moved every row once, with no lock held (decision 562)");
+    assert_eq!(moved, (50_000, 50_000, 0), "two movers moved every row once, with no lock held");
     Ok(())
 }
 
@@ -239,7 +239,7 @@ async fn w3_a_receipt_outlives_an_acknowledgment_that_never_committed() -> Resul
         Ok((unacknowledged, retried, jobs, retire(&api, &media).await?))
     })
     .await?;
-    assert_eq!(retired, (0, vec![Disposition::Duplicate], 1, 1), "W3: no receipt goes while its row is unacknowledged, and it goes once acknowledged past the window (decision 562)");
+    assert_eq!(retired, (0, vec![Disposition::Duplicate], 1, 1), "no receipt goes while its row is unacknowledged, and it goes once acknowledged past the window");
     Ok(())
 }
 
@@ -263,7 +263,7 @@ async fn w4_a_restored_home_reopens_what_it_lost_and_nothing_retired() -> Result
         Ok((retired, reopened, moved, jobs))
     })
     .await?;
-    assert_eq!(reopened, (1, 1, vec![Disposition::Job], "B".to_owned()), "W4: the restored home's high-water reopens B alone (decision 562)");
+    assert_eq!(reopened, (1, 1, vec![Disposition::Job], "B".to_owned()), "the restored home's high-water reopens B alone");
     Ok(())
 }
 
@@ -277,7 +277,7 @@ async fn w5_a_lapsed_lease_no_other_delivery_took_completes_nothing() -> Result<
         Ok(code(sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&id).bind(&delivery).execute(&media).await)?)
     })
     .await?;
-    assert_eq!(lapsed, Some("ZW001".to_owned()), "W5: a delivery whose lease lapsed completes nothing (decision 563)");
+    assert_eq!(lapsed, Some("ZW001".to_owned()), "a delivery whose lease lapsed completes nothing");
     Ok(())
 }
 
@@ -309,8 +309,8 @@ async fn w6_a_rerun_after_its_home_is_restored_sends_the_ids_of_its_first_run() 
         Ok((sent, resent, first, moved, count(&api, "SELECT count(*) FROM zirbana.job").await?, derived))
     })
     .await?;
-    assert_eq!((&sent, &resent), (&derived, &derived), "W6: the first run and its rerun send the ids decision 561 derives");
-    assert_eq!((first, moved, jobs), (vec![Disposition::Job; 2], vec![Disposition::Duplicate; 2], 2), "W6: the home answers the rerun's sends duplicate and holds two jobs");
+    assert_eq!((&sent, &resent), (&derived, &derived), "the first run and its rerun send the ids derived from the run's id and each send's position");
+    assert_eq!((first, moved, jobs), (vec![Disposition::Job; 2], vec![Disposition::Duplicate; 2], 2), "the home answers the rerun's sends duplicate and holds two jobs");
     Ok(())
 }
 
@@ -345,7 +345,7 @@ async fn w7_a_wait_and_an_emission_of_one_name_meet_under_one_lock_and_an_early_
     })
     .await?;
     let event = |by: &str| Some(format!(r#"{{"event": {{"by": "{by}"}}}}"#));
-    assert_eq!(waited, (None, true, 1, 1, event("ana"), 1, event("bo")), "W7: the emission waits on the wait's lock and wakes its run, and the early event is kept (decision 565)");
+    assert_eq!(waited, (None, true, 1, 1, event("ana"), 1, event("bo")), "the emission waits on the wait's lock and wakes its run, and the early event is kept");
     Ok(())
 }
 
@@ -371,7 +371,7 @@ async fn w8_a_replayed_sleep_keeps_its_first_deadline() -> Result<(), Failed> {
     })
     .await?;
     let (no, yes) = (Some("false".to_owned()), Some("true".to_owned()));
-    assert_eq!(slept, (no.clone(), no, true, yes, 1), "W8: replayed at 1 s it keeps its deadline, past it it returns, and its suspensions gave back their attempts (decision 565)");
+    assert_eq!(slept, (no.clone(), no, true, yes, 1), "replayed at 1 s it keeps its deadline, past it it returns, and its suspensions gave back their attempts");
     Ok(())
 }
 
@@ -403,9 +403,9 @@ async fn a_step_returns_its_first_result_to_its_replay_and_a_renamed_step_diverg
     assert_eq!(
         stepped.0,
         (None, charged.clone(), refused("ZW004"), charged, refused("22004"), true),
-        "decision 565: a step's first result is kept, a renamed step and a wait with no timeout are refused, and a key is derived"
+        "a step's first result is kept, a renamed step and a wait with no timeout are refused, and a key is derived"
     );
-    assert_eq!(stepped.1, (refused("ZW004"), "dead diverged".to_owned()), "decision 565: a replay meeting a renamed step fails its run as `diverged`");
+    assert_eq!(stepped.1, (refused("ZW004"), "dead diverged".to_owned()), "a replay meeting a renamed step fails its run as `diverged`");
     Ok(())
 }
 
@@ -453,7 +453,7 @@ async fn install_again_changes_nothing_and_another_version_is_refused_by_its_num
         }
     })
     .await?;
-    assert_eq!(refused, Some(2), "decision 560: a schema of another version is refused by its number");
+    assert_eq!(refused, Some(2), "a schema of another version is refused by its number");
     Ok(())
 }
 
@@ -474,8 +474,8 @@ async fn store_merges_a_key_keeps_a_payload_as_sent_and_a_late_delivery_changes_
         Ok(((held == merged, id == held, attempt, payload), (still, done, queue.poll(now, true).await?.is_none())))
     })
     .await?;
-    assert_eq!(sends, (true, true, 1, r#"{ "b" : 1, "a" : [ 2 ] }"#.to_owned()), "decision 561: a key merges into its waiting job, whose payload is the text sent");
-    assert_eq!(ends, (true, "done".to_owned(), true), "decision 563: a late delivery changes nothing its holder holds, and the handler's transaction completes it once");
+    assert_eq!(sends, (true, true, 1, r#"{ "b" : 1, "a" : [ 2 ] }"#.to_owned()), "a key merges into its waiting job, whose payload is the text sent");
+    assert_eq!(ends, (true, "done".to_owned(), true), "a late delivery changes nothing its holder holds, and the handler's transaction completes it once");
     Ok(())
 }
 
@@ -495,7 +495,7 @@ async fn store_retries_after_a_delay_and_kills_at_the_last_attempt() -> Result<(
         Ok((hidden, attempt, dead))
     })
     .await?;
-    assert_eq!(ended, (true, 2, "dead attempts".to_owned()), "decisions 94, 95, and 390: a retry after its delay, then the dead place at the last attempt");
+    assert_eq!(ended, (true, 2, "dead attempts".to_owned()), "a retry after its delay, then the dead place at the last attempt");
     Ok(())
 }
 
@@ -519,11 +519,7 @@ async fn store_cancels_at_a_timeout_and_a_shutdown_releases_what_runs_at_its_gra
         Ok((before, timed, inside, ended, released, last_poll))
     })
     .await?;
-    assert_eq!(
-        cancels,
-        (true, true, true, true, true, true),
-        "decisions 128, 305, and 321: a poll that may not lease takes nothing and a timeout cancels, and a shutdown cancels at its grace's end, releases, and ends"
-    );
+    assert_eq!(cancels, (true, true, true, true, true, true), "a poll that may not lease takes nothing and a timeout cancels, and a shutdown cancels at its grace's end, releases, and ends");
     Ok(())
 }
 
@@ -561,8 +557,8 @@ async fn sends_made_at_once_share_one_statement_and_a_refused_one_fails_alone() 
         Ok((ids, transactions, (refused, count(&pool, "SELECT count(*) FROM zirbana.intake").await?)))
     })
     .await?;
-    assert_eq!((ids, transactions), (GATHERED, 2), "decision 572: one process's sends made at once are gathered into one statement");
-    assert_eq!(alone, (Some("ZW003".to_owned()), 2), "decision 572 and section 05.6: a refused send fails its own sender alone");
+    assert_eq!((ids, transactions), (GATHERED, 2), "one process's sends made at once are gathered into one statement");
+    assert_eq!(alone, (Some("ZW003".to_owned()), 2), "a refused send fails its own sender alone");
     Ok(())
 }
 
@@ -582,7 +578,7 @@ async fn sender_role_with_no_table_grant_sends_and_emits_through_the_schema_alon
         Ok((emitted, held, read))
     })
     .await?;
-    assert_eq!(sent, (None, (1, 1, 1), Some("42501".to_owned())), "decision 283: a sender role granted the schema alone sends and emits, reading no table of it");
+    assert_eq!(sent, (None, (1, 1, 1), Some("42501".to_owned())), "a sender role granted the schema alone sends and emits, reading no table of it");
     Ok(())
 }
 
@@ -604,7 +600,7 @@ async fn store_renews_a_running_lease_on_the_real_clock_past_its_length() -> Res
         Ok((taken, held))
     })
     .await?;
-    assert_eq!(renewed, (Vec::new(), true), "decisions 97 and 309: polls on the process clock renew a lease every 15 s past its 30 s, and no rival reads its job");
+    assert_eq!(renewed, (Vec::new(), true), "polls on the process clock renew a lease every 15 s past its 30 s, and no rival reads its job");
     Ok(())
 }
 
@@ -669,9 +665,9 @@ async fn task_renews_a_lease_no_poll_asks_for_past_a_failed_renewal_and_no_rival
         Ok((mine, ([coded(rival)?, coded(second)?].concat(), (60..=83).contains(&reads)), (held, done)))
     })
     .await?;
-    assert_eq!(mine, ["42883".to_owned()], "decisions 97 and 639: the first poll after hears the failed renewal, and no cancel");
-    assert_eq!(rivals, (Vec::new(), true), "decisions 305 and 639: no rival reads the job its task kept renewing, and each reads once a second, no more and no less");
-    assert_eq!(held, (true, "done".to_owned()), "decision 563: the lease holds at its first attempt under its first delivery, and its holder completes it");
+    assert_eq!(mine, ["42883".to_owned()], "the first poll after hears the failed renewal, and no cancel");
+    assert_eq!(rivals, (Vec::new(), true), "no rival reads the job its task kept renewing, and each reads once a second, no more and no less");
+    assert_eq!(held, (true, "done".to_owned()), "the lease holds at its first attempt under its first delivery, and its holder completes it");
     Ok(())
 }
 
@@ -706,7 +702,7 @@ async fn workers_on_one_url_share_one_pool_of_four_over_tls_where_its_sslmode_as
     })
     .await?;
     assert_eq!(leased, WORKERS, "setup: each worker leased its own job at once");
-    assert!(matches!(sessions, (1..=4, true)), "decisions 306 and 639: {WORKERS} workers on one URL hold at most four sessions, each over TLS: {sessions:?}");
+    assert!(matches!(sessions, (1..=4, true)), "{WORKERS} workers on one URL hold at most four sessions, each over TLS: {sessions:?}");
     Ok(())
 }
 
@@ -737,7 +733,11 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_homed_elsewhere_is_r
         Ok((taken, payload, refused))
     })
     .await?;
-    assert_eq!(slots, (vec![true, false], r#""2026-11-25T03:00:00Z""#.to_owned(), Some("ZW005".to_owned())), "decisions 98, 304, and 564");
+    assert_eq!(
+        slots,
+        (vec![true, false], r#""2026-11-25T03:00:00Z""#.to_owned(), Some("ZW005".to_owned())),
+        "two copies of a schedule enqueue its 03:00 slot once, as its timestamp, and a lease of a queue homed elsewhere fails with `ZW005`"
+    );
     Ok(())
 }
 
@@ -772,8 +772,8 @@ async fn stream_takes_its_outbox_and_intake_into_one_log_and_one_replica_of_a_gr
         Ok((moved, (second, batch, entries(2).await?)))
     })
     .await?;
-    assert_eq!(moved, (Some("ZW003".to_owned()), 15, 25, 25), "decisions 561 and 572: outbox and intake reach one log, positions given once each, and a key is refused");
-    assert_eq!(read, (None, vec![0, 1, 2, 3], vec![4, 5]), "decision 572: one replica of a group reads in order past its kept position");
+    assert_eq!(moved, (Some("ZW003".to_owned()), 15, 25, 25), "outbox and intake reach one log, positions given once each, and a key is refused");
+    assert_eq!(read, (None, vec![0, 1, 2, 3], vec![4, 5]), "one replica of a group reads in order past its kept position");
     Ok(())
 }
 
@@ -788,7 +788,7 @@ async fn stream_past_its_allocation_drops_its_oldest_partitions_counting_what_no
         Ok((unread, count(events, "SELECT dropped FROM zirbana.head").await?, kept))
     })
     .await?;
-    assert_eq!(trimmed, (16, 16, (20..25).collect()), "decision 574: the two oldest whole partitions go, their entries past the group's position counted unread");
+    assert_eq!(trimmed, (16, 16, (20..25).collect()), "the two oldest whole partitions go, their entries past the group's position counted unread");
     Ok(())
 }
 
@@ -819,9 +819,9 @@ async fn partition_detaches_while_a_group_reads_it_refusing_no_read_and_dropping
     })
     .await?;
     let (reads, waits, trimmed) = read;
-    assert_eq!(reads, ((0..10).collect(), (10..20).collect()), "decision 571: the reader's reads go on in order across the detach");
-    assert_eq!(waits, (true, true), "decision 571: the detach waits on the open read, which another session's read never does");
-    assert_eq!(trimmed, (0, (20..25).collect()), "decisions 571 and 574: the two whole partitions past retention go, every entry of them read");
+    assert_eq!(reads, ((0..10).collect(), (10..20).collect()), "the reader's reads go on in order across the detach");
+    assert_eq!(waits, (true, true), "the detach waits on the open read, which another session's read never does");
+    assert_eq!(trimmed, (0, (20..25).collect()), "the two whole partitions past retention go, every entry of them read");
     Ok(())
 }
 
@@ -840,6 +840,6 @@ async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_no
         Ok((removed, sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.op)").fetch_one(&jobs).await?))
     })
     .await?;
-    assert_eq!(swept, (1, (1, 1)), "decision 571: a finished job past retention goes with its operation, and an unfinished run keeps its own");
+    assert_eq!(swept, (1, (1, 1)), "a finished job past retention goes with its operation, and an unfinished run keeps its own");
     Ok(())
 }

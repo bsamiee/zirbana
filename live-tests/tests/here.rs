@@ -81,7 +81,7 @@ async fn a_registry_that_answers_no_digest_fails_naming_the_reference() -> Resul
     let (answering, asked) =
         time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, answer.as_bytes()), digest(&docker, "busybox:1.37.0")) }).await.map_err(io::Error::from)?;
     answering?;
-    assert_matches!(asked, Err(DriverError::Unanswered { subject }) if subject == "busybox:1.37.0", "decision 217: a tag's digest is the registry's, and an answer with none names the tag");
+    assert_matches!(asked, Err(DriverError::Unanswered { subject }) if subject == "busybox:1.37.0", "a tag's digest is the registry's, and an answer with none names the tag");
     Ok(())
 }
 
@@ -99,7 +99,7 @@ async fn an_upgraded_call_carries_its_stream_through_the_transport() -> Result<(
     };
     let (upgraded, read) = time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, answer), attaching) }).await.map_err(io::Error::from)?;
     let _open = upgraded?;
-    assert_eq!(read?, Some(b"ok".to_vec()), "decision 202: an attached exec's stream, which Docker sends once it upgrades the connection, reaches the engine");
+    assert_eq!(read?, Some(b"ok".to_vec()), "an attached exec's stream, which Docker sends once it upgrades the connection, reaches the engine");
     Ok(())
 }
 
@@ -120,7 +120,7 @@ async fn a_daemon_that_never_answers_ends_at_the_limit() -> Result<(), Error> {
         }
     });
     let answered = asked.await.map_err(io::Error::from)?;
-    assert_matches!(answered, Err(Error::RequestTimeoutError), "decision 397: a daemon that sends no answer ends the call at the limit, 2 seconds here");
+    assert_matches!(answered, Err(Error::RequestTimeoutError), "a daemon that sends no answer ends the call at the limit, 2 seconds here");
     Ok(())
 }
 
@@ -132,7 +132,7 @@ async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::R
     assert_matches!(
         reached,
         Err(DriverError::Stopped { socket }) if socket == folder.path().join("docker.sock"),
-        "gap 04.5 row 02: a socket file no daemon listens on"
+        "a socket file no daemon listens on"
     );
     Ok(())
 }
@@ -156,7 +156,7 @@ async fn a_second_command_waits_on_the_first_ones_lock_and_wakes_at_its_release(
     let waited = !waiting.is_finished();
     drop(first);
     time::timeout(Duration::from_millis(300), waiting).await?.map_err(io::Error::from)??;
-    assert!(waited, "decision 415: a second command still waited {HELD:?} into the first's hold of `lima/start.lock`");
+    assert!(waited, "a second command still waited {HELD:?} into the first's hold of `lima/start.lock`");
     Ok(())
 }
 
@@ -182,7 +182,7 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
     assert_eq!(
         (left, guest_s.is_some()),
         (top.iter().map(Into::into).collect::<Vec<_>>(), made.contains(&"lima/zirbana")),
-        "`docs/SHAPE.md` section 04: `plan` changes nothing, so an observation makes no folder and fetches no program"
+        "`plan` changes nothing, so an observation makes no folder and fetches no program"
     );
     Ok(())
 }
@@ -198,7 +198,7 @@ async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_fold
     assert_eq!(
         ran.lines().collect::<Vec<_>>(),
         [LISTED.join(" "), folder.join("lima").display().to_string(), format!("{}:{PATH}", folder.join("bin").display())],
-        "decision 206: the listing under `LIMA_HOME` of the engine's folder, with the engine's `bin/` first on `PATH`"
+        "the listing under `LIMA_HOME` of the engine's folder, with the engine's `bin/` first on `PATH`"
     );
     assert_eq!(observation, Some(format!("{PRINTED}\n").into_bytes()), "the bytes Lima printed, for the planner to read");
     Ok(())

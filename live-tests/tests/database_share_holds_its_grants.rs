@@ -264,7 +264,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     let written = |per: i32| u64::from(per.unsigned_abs()) * 1024 * 20;
     assert!(
         temp.count_ones() == 1 && written(temp) * 2 < free && (temp == 1 << 30 || written(temp * 2) * 2 >= free),
-        "decision 566: {temp} kB per process is the largest power of two under half of {free} free bytes shared by 20 connections"
+        "{temp} kB per process is the largest power of two under half of {free} free bytes shared by 20 connections"
     );
     let bounded = |database: &str, connections: i32, per: i32| Step::Bound { database: database.to_owned(), bound: Bound { connections, temp: per } };
     let created_role = |role: &str| Step::CreateRole { role: role.to_owned() };
@@ -283,15 +283,15 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         Step::Grant { database: "shop_db".to_owned(), owner: "shop_db".to_owned() },
         bounded("shop_db", 10, temp),
     ];
-    assert_eq!(first, want, "decisions 277, 329, and 337: two fresh shares, the structured one owned by its migrator, its folder's files alone");
-    assert_eq!((second, before.len(), before == after), (Vec::new(), 3, true), "decision 461: a second plan takes nothing, and no role takes a new salt");
-    assert_eq!(made, ("portfolio_db_owner".to_owned(), Some(FOLDER_SHA256.to_owned())), "decisions 329 and 462: the migrator owns it, its comment the folder's hash");
-    assert_eq!(read_back, ("kept".to_owned(), 1, 42, Some("42501".to_owned())), "decisions 329 and 330: data and functions reach the runtime role, and structure does not");
-    assert_eq!((foreign, owns), (Some("42501".to_owned()), None), "decisions 277 and 328: `PUBLIC` holds no `CONNECT`, and an unstructured share owns its schema");
+    assert_eq!(first, want, "two fresh shares, the structured one owned by its migrator, its folder's files alone");
+    assert_eq!((second, before.len(), before == after), (Vec::new(), 3, true), "a second plan takes nothing, and no role takes a new salt");
+    assert_eq!(made, ("portfolio_db_owner".to_owned(), Some(FOLDER_SHA256.to_owned())), "the migrator owns it, its comment the folder's hash");
+    assert_eq!(read_back, ("kept".to_owned(), 1, 42, Some("42501".to_owned())), "data and functions reach the runtime role, and structure does not");
+    assert_eq!((foreign, owns), (Some("42501".to_owned()), None), "`PUBLIC` holds no `CONNECT`, and an unstructured share owns its schema");
     assert_eq!(
         (limits, timed, held),
         (vec![("portfolio_db".to_owned(), 10), ("shop_db".to_owned(), 10)], ("1min".to_owned(), temp.to_string()), (Some("53300".to_owned()), 10)),
-        "decision 566: each runtime role's limit of its replicas' pools and two more, and its session's timeout and temporary limit in its database"
+        "each runtime role's limit of its replicas' pools and two more, and its session's timeout and temporary limit in its database"
     );
     let alone = (temp * 2).min(1 << 30);
     let retired_steps = vec![bounded("shop_db", 10, alone), Step::Retire { role: "portfolio_db".to_owned() }, Step::Retire { role: "portfolio_db_owner".to_owned() }];
@@ -299,7 +299,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     assert_eq!(
         (retire, retired, kept, back, returned),
         (retired_steps, Some("08P01".to_owned()), 1, enabled, None),
-        "decisions 278, 461, and 463: retired with its data kept, `PgBouncer` refusing it, and asked again logging in with its held password"
+        "retired with its data kept, `PgBouncer` refusing it, and asked again logging in with its held password"
     );
     Ok(())
 }
@@ -316,8 +316,8 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
         let address = Address { server: server.parse()?, pooler: pooler.parse()?, password: &password };
         let seen = zirbana_drivers::postgres::observed(&address, ["blog_db"], &BTreeMap::new()).await;
         match (env::var_os("PGOPTIONS"), seen) {
-            (Some(_), seen) => assert_matches!(seen, Err(ShareError::Options), "decision 546: `PGOPTIONS` refused, naming the variable"),
-            (None, seen) => assert!(seen?.shares.get("blog_db").is_some_and(|share| share.database.is_some()), "decision 546: `PGHOST` and the rest leave the part reached"),
+            (Some(_), seen) => assert_matches!(seen, Err(ShareError::Options), "`PGOPTIONS` refused, naming the variable"),
+            (None, seen) => assert!(seen?.shares.get("blog_db").is_some_and(|share| share.database.is_some()), "`PGHOST` and the rest leave the part reached"),
         }
         return Ok(());
     }
@@ -356,9 +356,9 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
     let (spelled, migrator) = ("blog_db".to_owned(), "blog_db_owner".to_owned());
     let fresh = vec![made("blog_db"), made("blog_db_owner"), Step::CreateDatabase { name: spelled.clone(), owner: migrator.clone() }, Step::Grant { database: spelled, owner: migrator }];
     assert_eq!(broken.get(..4), Some(fresh.as_slice()), "a fresh structured share");
-    assert_matches!(broken.get(4), Some(Step::Bound { database, bound: Bound { connections: 6, temp: _ } }) if database == "blog_db", "decision 566: its runtime role's bound");
+    assert_matches!(broken.get(4), Some(Step::Bound { database, bound: Bound { connections: 6, temp: _ } }) if database == "blog_db", "its runtime role's bound");
     assert_matches!(failed, Err(ShareError::Postgres { role, database, source: _ }) if role == "blog_db_owner" && database == "blog_db", "the folder's transaction failed as its migrator");
-    assert_matches!(&mend, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "decision 462: a failed folder's database takes its folder as fresh");
-    assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and decision 546 holds under the caller's variables");
+    assert_matches!(&mend, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
+    assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and the caller's `PG` variables leave the part reached");
     Ok(())
 }

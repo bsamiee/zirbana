@@ -45,7 +45,7 @@ const HOLD: &str = "hold";
 mod fixture;
 
 #[derive(Debug, clap::Subcommand)]
-#[command(about = "`zirbana session`, each in the engine's folder of user scope (decision 205)", long_about = None)]
+#[command(about = "`zirbana session`, each in the engine's folder of user scope", long_about = None)]
 pub(crate) enum Session {
     #[command(about = "Counts the connections holding each session label and removes a label's objects once its last closes, as `attach` starts \
         it", long_about = None)]
